@@ -189,7 +189,7 @@ study.stages.add_relax(stage_id="prepare", algorithm="projected_gradient_bb", ma
     assert air["airbox_curvature_factor"] == 0.15
     assert air["gap_cells"] == 4
     assert settings["bodies"] == {}
-    assert settings["algorithm_3d"] == 10
+    assert settings["algorithm_3d"] == 1
     assert settings["optimize"] == "Netgen" and settings["optimize_iterations"] == 2
 
 

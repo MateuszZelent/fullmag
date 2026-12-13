@@ -7987,6 +7987,7 @@ def generate_swept_hex_shared_domain_mesh(
     options: MeshOptions | None = None,
     geometry_name: str | None = None,
     requested_direction: str | None = None,
+    center: tuple[float, float, float] | None = None,
 ) -> MeshData:
     """Generate a conforming swept hexahedral (hex8) Box mesh with optional airbox.
 
@@ -8033,8 +8034,13 @@ def generate_swept_hex_shared_domain_mesh(
         raise ValueError("hmax must be finite and positive")
 
     body_size = np.asarray([sx, sy, sz], dtype=np.float64)
-    body_min = -0.5 * body_size
-    body_max = 0.5 * body_size
+    body_center = (
+        np.zeros(3, dtype=np.float64)
+        if center is None
+        else np.asarray([float(c) for c in center], dtype=np.float64)
+    )
+    body_min = body_center - 0.5 * body_size
+    body_max = body_center + 0.5 * body_size
 
     w_axis = thin_axis
     u_axis = (w_axis + 1) % 3
@@ -8160,7 +8166,7 @@ def generate_swept_hex_shared_domain_mesh(
             else np.asarray(airbox.size, dtype=np.float64)
         )
         airbox_center = (
-            np.zeros(3, dtype=np.float64)
+            body_center
             if airbox.center is None
             else np.asarray(airbox.center, dtype=np.float64)
         )

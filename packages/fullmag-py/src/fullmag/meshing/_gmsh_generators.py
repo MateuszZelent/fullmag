@@ -1599,6 +1599,7 @@ def _generate_shared_domain_mesh_from_components_once(
         has_airbox = airbox is not None
         airbox_field_ids: list[int] = []
         airbox_lower_bound_field_ids: list[int] = []
+        air_volume_tags: list[int] = []
         interface_surface_tags: list[int] = list(all_body_surfs)
         outer_boundary_surface_tags: list[int] = []
 
@@ -1638,6 +1639,21 @@ def _generate_shared_domain_mesh_from_components_once(
                     3,component_volume_tags[comp.geometry_name],tag=marker)
                 gmsh.model.setPhysicalName(3,marker,comp.geometry_name)
 
+        from ._gmsh_occ import AUTOMATIC_AIR_OWNER
+
+        size_field_volumes = component_volume_tags
+        if (
+            has_airbox
+            and air_volume_tags
+            and any(
+                isinstance(field, dict)
+                and field.get("params", {}).get("GeometryName") == AUTOMATIC_AIR_OWNER
+                for field in shared_stl_opts.size_fields
+            )
+            and AUTOMATIC_AIR_OWNER not in component_volume_tags
+        ):
+            size_field_volumes = {**component_volume_tags, AUTOMATIC_AIR_OWNER: air_volume_tags}
+
         emit_progress("Gmsh: generating 3D tetrahedral mesh (component-aware)")
         application_report = _apply_mesh_options(
             gmsh,
@@ -1647,7 +1663,7 @@ def _generate_shared_domain_mesh_from_components_once(
             hscale=coordinate_scale,
             preexisting_field_ids=airbox_field_ids,
             preexisting_lower_bound_field_ids=airbox_lower_bound_field_ids,
-            component_volume_tags=component_volume_tags,
+            component_volume_tags=size_field_volumes,
             component_surface_tags=component_surface_tags,
             airbox_maximum_element_size=airbox.maximum_element_size if airbox is not None else None,
         )

@@ -1472,15 +1472,31 @@ pub struct SceneObjectRegionPatch {
     pub shape: Option<fullmag_authoring::SceneRegionShape>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<fullmag_authoring::SceneRegionFrame>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::common::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mesh_policy: Option<Option<fullmag_authoring::SceneRegionMeshPolicy>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_overrides: Option<Vec<fullmag_authoring::SceneRegionMaterialOverride>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::common::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub texture_override: Option<Option<fullmag_authoring::SceneTextureOverride>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::common::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub material_transition: Option<Option<fullmag_authoring::SceneMaterialTransition>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::common::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub realization_policy: Option<Option<fullmag_authoring::SceneRegionRealizationPolicy>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,

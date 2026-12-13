@@ -886,6 +886,9 @@ fn validate_tiny_features(
     if *backend_target != GeometryBackendTarget::Fem {
         return;
     }
+    if scene.study.automatic_mesh.is_some() {
+        return;
+    }
     let Some(mesh_size) = object_mesh_reference_size(scene, object) else {
         return;
     };
@@ -906,6 +909,13 @@ fn validate_tiny_features(
     }
     let roundoff = 8.0 * f64::EPSILON * smallest_scale;
     if smallest_extent.is_finite() && smallest_extent < mesh_size - roundoff {
+        let blocks: &[&str] = if object_mesh_effective_hmin(scene, object)
+            .is_some_and(|hmin| hmin <= smallest_extent + roundoff)
+        {
+            &[]
+        } else {
+            &["build_mesh"]
+        };
         diagnostics.push(warning(
             "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE",
             format!(
@@ -914,7 +924,7 @@ fn validate_tiny_features(
             ),
             Some(object.id.clone()),
             Some(object_path.to_string()),
-            &["build_mesh"],
+            blocks,
         ));
     }
 }
@@ -3327,6 +3337,19 @@ fn object_mesh_reference_size(scene: &SceneDocument, object: &SceneObject) -> Op
         if mesh.through_thickness_elements.is_some_and(|n| n >= 1) {
             return None;
         }
+        if mesh
+            .mesh_strategy
+            .as_deref()
+            .map(|strategy| strategy.trim().to_ascii_lowercase())
+            .is_some_and(|strategy| {
+                matches!(
+                    strategy.as_str(),
+                    "swept_hex" | "swept_prism" | "thin_film_tetrahedral"
+                )
+            })
+        {
+            return None;
+        }
         if let Some(override_size) = parse_mesh_size(mesh.maximum_element_size.as_deref())
             .or_else(|| parse_mesh_size(Some(mesh.hmax.as_str())))
             .or_else(|| parse_mesh_size(mesh.bulk_hmax.as_deref()))
@@ -3337,6 +3360,33 @@ fn object_mesh_reference_size(scene: &SceneDocument, object: &SceneObject) -> Op
         }
     }
     mesh_reference_size(scene)
+}
+
+fn object_mesh_effective_hmin(scene: &SceneDocument, object: &SceneObject) -> Option<f64> {
+    if let Some(mesh) = object
+        .object_mesh
+        .as_ref()
+        .or(object.mesh_override.as_ref())
+        .filter(|mesh| !mesh.mode.trim().eq_ignore_ascii_case("inherit"))
+    {
+        if let Some(override_hmin) = parse_mesh_size(mesh.minimum_element_size.as_deref())
+            .or_else(|| parse_mesh_size(Some(mesh.hmin.as_str())))
+        {
+            return Some(override_hmin);
+        }
+    }
+    parse_mesh_size(scene.study.mesh_defaults.minimum_element_size.as_deref())
+        .or_else(|| parse_mesh_size(Some(scene.study.mesh_defaults.hmin.as_str())))
+        .or_else(|| {
+            parse_mesh_size(
+                scene
+                    .study
+                    .shared_domain_mesh
+                    .minimum_element_size
+                    .as_deref(),
+            )
+        })
+        .or_else(|| parse_mesh_size(Some(scene.study.shared_domain_mesh.hmin.as_str())))
 }
 
 fn mesh_reference_size(scene: &SceneDocument) -> Option<f64> {
@@ -4255,5 +4305,93 @@ mod tests {
             .iter()
             .any(|d| d.code == "GEOMETRY_UNIVERSE_INVALID_BOUNDS"
                 && d.blocks.iter().any(|b| b == "build_mesh")));
+    }
+
+    #[test]
+    fn mo4_and_mo4b_tiny_feature_respects_automatic_mesh_swept_strategies_and_hmin() {
+        // 1. MO-4: scene.study.automatic_mesh active skips tiny-feature diagnostic completely.
+        let mut auto_scene = scene_with_object(SceneGeometry {
+            geometry_name: None,
+            source_asset: None,
+            geometry_kind: "Box".into(),
+            geometry_params: json!({"size": [120e-9, 60e-9, 12e-9]}),
+            bounds_min: None,
+            bounds_max: None,
+        });
+        auto_scene.objects[0].tags.clear();
+        auto_scene.study.mesh_defaults.maximum_element_size = Some("40e-9".into());
+        auto_scene.study.automatic_mesh = Some(
+            serde_json::from_value(json!({
+                "airbox": {},
+                "body_object_ids": [auto_scene.objects[0].id]
+            }))
+            .unwrap(),
+        );
+        let auto_validation = validate_geometry_scene(&auto_scene, GeometryBackendTarget::Fem);
+        assert!(
+            !auto_validation
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE"),
+            "automatic_mesh must suppress GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE"
+        );
+        assert!(geometry_blocks_mesh_build(&auto_scene, GeometryBackendTarget::Fem).is_none());
+
+        // 2. MO-4b: swept_hex / swept_prism / thin_film_tetrahedral skip tiny-feature even without explicit layer count.
+        for strategy in ["swept_hex", "swept_prism", "thin_film_tetrahedral"] {
+            let mut swept_scene = scene_with_object(SceneGeometry {
+                geometry_name: None,
+                source_asset: None,
+                geometry_kind: "Box".into(),
+                geometry_params: json!({"size": [120e-9, 60e-9, 12e-9]}),
+                bounds_min: None,
+                bounds_max: None,
+            });
+            swept_scene.objects[0].tags.clear();
+            swept_scene.study.mesh_defaults.maximum_element_size = Some("40e-9".into());
+            swept_scene.objects[0].object_mesh = Some(crate::ScriptBuilderPerGeometryMeshState {
+                mode: "custom".into(),
+                mesh_strategy: Some(strategy.into()),
+                ..crate::ScriptBuilderPerGeometryMeshState::default()
+            });
+            let validation = validate_geometry_scene(&swept_scene, GeometryBackendTarget::Fem);
+            assert!(
+                !validation
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE"),
+                "strategy {strategy} must skip tiny-feature check"
+            );
+            assert!(geometry_blocks_mesh_build(&swept_scene, GeometryBackendTarget::Fem).is_none());
+        }
+
+        // 3. MO-4b: explicit positive h_min <= smallest_extent downgrades warning to non-blocking advisory.
+        let mut hmin_scene = scene_with_object(SceneGeometry {
+            geometry_name: None,
+            source_asset: None,
+            geometry_kind: "Box".into(),
+            geometry_params: json!({"size": [120e-9, 60e-9, 12e-9]}),
+            bounds_min: None,
+            bounds_max: None,
+        });
+        hmin_scene.objects[0].tags.clear();
+        hmin_scene.objects[0].object_mesh = Some(crate::ScriptBuilderPerGeometryMeshState {
+            mode: "custom".into(),
+            mesh_strategy: Some("free_tetrahedral".into()),
+            maximum_element_size: Some("16e-9".into()),
+            minimum_element_size: Some("4e-9".into()),
+            ..crate::ScriptBuilderPerGeometryMeshState::default()
+        });
+        let hmin_validation = validate_geometry_scene(&hmin_scene, GeometryBackendTarget::Fem);
+        let tiny_diag = hmin_validation
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE")
+            .expect("advisory warning should still be reported");
+        assert!(
+            tiny_diag.blocks.is_empty(),
+            "explicit h_min <= smallest_extent must make GEOMETRY_TINY_FEATURE_BELOW_MESH_SIZE non-blocking"
+        );
+        assert!(geometry_blocks_mesh_build(&hmin_scene, GeometryBackendTarget::Fem).is_none());
     }
 }

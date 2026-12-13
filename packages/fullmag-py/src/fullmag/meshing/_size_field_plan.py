@@ -2065,13 +2065,25 @@ def _mesh_options_from_runtime_metadata(
         "sweep_direction",
     })
 
+    _PER_GEOMETRY_STRATEGY_KEYS = frozenset({
+        "mesh_strategy",
+        "through_thickness_elements",
+        "through_thickness_distribution",
+        "through_thickness_element_ratio",
+        "through_thickness_symmetric",
+        "sweep_face_meshing",
+        "sweep_direction",
+    })
+
     def _custom_per_geometry_value(*keys: str) -> object | None:
         values: list[object] = []
+        custom_count = 0
         for entry in raw_per_geometry:
             if not isinstance(entry, Mapping):
                 continue
             if entry.get("mode") == "inherit":
                 continue
+            custom_count += 1
             for key in keys:
                 val = entry.get(key)
                 if val is None or (isinstance(val, str) and not val.strip()):
@@ -2081,6 +2093,11 @@ def _mesh_options_from_runtime_metadata(
         if not values:
             return None
         first = values[0]
+        if any(key in _PER_GEOMETRY_STRATEGY_KEYS for key in keys) and len(geometries) > 1:
+            # In multi-object scenes, do not hoist a single body's strategy/sweep
+            # control onto the global MeshOptions unless every object agrees.
+            if len(values) < len(geometries) or any(value != first for value in values[1:]):
+                return None
         if all(value == first for value in values[1:]):
             return first
         return first

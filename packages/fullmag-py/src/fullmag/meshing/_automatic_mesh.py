@@ -1072,7 +1072,7 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
             local_sizes, candidate, workflow, max(far, reference_hmax), name_by_id, layered_air=film is not None,
         )
         default_options = (
-            {"algorithm_3d": 10, "optimize": "Netgen", "optimize_iterations": 2}
+            {"algorithm_3d": 1, "optimize": "Netgen", "optimize_iterations": 2}
             if film is None else {}
         )
         prepared_options = {

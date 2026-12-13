@@ -1036,6 +1036,34 @@ def resolve_geometry_sources(
     return geometry
 
 
+def _has_active_mesh_blocking_regions(
+    object_regions: Sequence[dict[str, object]] | None,
+) -> bool:
+    """Return True only when an enabled region specifies conformal realization or mesh sizing."""
+    if not object_regions:
+        return False
+    for region in object_regions:
+        if not isinstance(region, Mapping):
+            continue
+        if not region.get("enabled", True):
+            continue
+        if region.get("realization_policy") == "conformal":
+            return True
+        mesh_policy = region.get("mesh_policy")
+        if isinstance(mesh_policy, Mapping) and any(
+            mesh_policy.get(key) is not None
+            for key in (
+                "maximum_element_size",
+                "minimum_element_size",
+                "hmax",
+                "hmin",
+                "mesh_strategy",
+            )
+        ):
+            return True
+    return False
+
+
 def build_geometry_assets_for_request(
     *,
     requested_backend: "BackendTarget",
@@ -1131,7 +1159,7 @@ def build_geometry_assets_for_request(
             or (mesh_workflow or {}).get("domain_mesh_source")
             or (mesh_workflow or {}).get("frozen_magnetic_submesh_source")
             or (mesh_workflow or {}).get("operations")
-            or object_regions
+            or _has_active_mesh_blocking_regions(object_regions)
         ):
             raise ValueError(
                 "automatic FEM mesh requires generated CAD geometry without pinned meshes, "

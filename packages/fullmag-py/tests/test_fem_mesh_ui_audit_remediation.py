@@ -1122,6 +1122,416 @@ class TestFemMeshUiAuditRemediation(unittest.TestCase):
         finally:
             gmsh.finalize()
 
+    def test_mo1_mo2_multi_object_mixed_topologies_gap_and_touching(self) -> None:
+        """MO-1 & MO-2: multi-object heterogeneous & touching mixed topologies realize cleanly via OCC."""
+        import fullmag as fm
+        from fullmag.meshing.asset_pipeline import (
+            realize_fem_domain_mesh_asset_from_components_with_report,
+        )
+
+        def _run_case(
+            geometries: list[object],
+            per_geometry: list[dict[str, object]],
+            *,
+            hmax: float = 24e-9,
+            order: int = 1,
+        ) -> tuple[object, list[dict[str, object]], object]:
+            return realize_fem_domain_mesh_asset_from_components_with_report(
+                geometries,
+                fm.FEM(order=order, hmax=hmax),
+                study_universe={
+                    "mode": "manual",
+                    "size": [360e-9, 220e-9, 140e-9],
+                    "center": [0.0, 0.0, 0.0],
+                },
+                mesh_workflow={
+                    "mesh_options": {
+                        "hmax": hmax,
+                        "optimize": "Netgen",
+                        "algorithm_3d": 10,
+                    },
+                    "per_geometry": per_geometry,
+                },
+            )
+
+        # 1. gap_hex_tet: Box A (swept_hex, 2 layers) + Box B (free_tetrahedral) separated by 20 nm
+        mesh_gh, rows_gh, rep_gh = _run_case(
+            [
+                fm.Translate(fm.Box(size=(100e-9, 60e-9, 12e-9)), offset=(0.0, 0.0, -16e-9), name="bot_hex"),
+                fm.Translate(fm.Box(size=(100e-9, 60e-9, 12e-9)), offset=(0.0, 0.0, 16e-9), name="top_tet"),
+            ],
+            [
+                {
+                    "geometry": "bot_hex",
+                    "mode": "custom",
+                    "mesh_strategy": "swept_hex",
+                    "through_thickness_elements": 2,
+                    "hmax": 24e-9,
+                },
+                {
+                    "geometry": "top_tet",
+                    "mode": "custom",
+                    "mesh_strategy": "free_tetrahedral",
+                    "hmax": 24e-9,
+                },
+            ],
+        )
+        self.assertEqual(rep_gh.build_mode, "conformal_occ_multi_object_mixed")
+        self.assertFalse(rep_gh.degraded, f"gap_hex_tet must not degrade: {rep_gh.to_dict()}")
+        mesh_gh.validate_strict(require_positive_orientation=True)
+        self.assertGreater(rep_gh.element_counts_by_type.get("hex8", 0), 0)
+        self.assertGreater(rep_gh.element_counts_by_type.get("pyramid5", 0), 0)
+        self.assertGreater(rep_gh.element_counts_by_type.get("tet4", 0), 0)
+        markers_gh = {r["geometry_name"]: r["marker"] for r in rows_gh}
+        self.assertEqual(
+            set(mesh_gh.cell_types[mesh_gh.element_markers == markers_gh["bot_hex"]].tolist()),
+            {"hex8"},
+        )
+        self.assertEqual(
+            set(mesh_gh.cell_types[mesh_gh.element_markers == markers_gh["top_tet"]].tolist()),
+            {"tet4"},
+        )
+
+        # 2. gap_prism_tet: Box A (swept_prism, 2 layers) + Box B (free_tetrahedral) separated by 20 nm
+        mesh_gp, rows_gp, rep_gp = _run_case(
+            [
+                fm.Translate(fm.Box(size=(100e-9, 60e-9, 12e-9)), offset=(0.0, 0.0, -16e-9), name="bot_prism"),
+                fm.Translate(fm.Box(size=(100e-9, 60e-9, 12e-9)), offset=(0.0, 0.0, 16e-9), name="top_tet"),
+            ],
+            [
+                {
+                    "geometry": "bot_prism",
+                    "mode": "custom",
+                    "mesh_strategy": "swept_prism",
+                    "through_thickness_elements": 2,
+                    "hmax": 24e-9,
+                },
+                {
+                    "geometry": "top_tet",
+                    "mode": "custom",
+                    "mesh_strategy": "free_tetrahedral",
+                    "hmax": 24e-9,
+                },
+            ],
+        )
+        self.assertEqual(rep_gp.build_mode, "conformal_occ_multi_object_mixed")
+        self.assertFalse(rep_gp.degraded, f"gap_prism_tet must not degrade: {rep_gp.to_dict()}")
+        mesh_gp.validate_strict(require_positive_orientation=True)
+        self.assertGreater(rep_gp.element_counts_by_type.get("prism6", 0), 0)
+        self.assertGreater(rep_gp.element_counts_by_type.get("pyramid5", 0), 0)
+        self.assertGreater(rep_gp.element_counts_by_type.get("tet4", 0), 0)
+        markers_gp = {r["geometry_name"]: r["marker"] for r in rows_gp}
+        self.assertEqual(
+            set(mesh_gp.cell_types[mesh_gp.element_markers == markers_gp["bot_prism"]].tolist()),
+            {"prism6"},
+        )
+
+        # 3. touching_hex_tet: bottom_fm (swept_hex, z in [-12, 0]) + top_fm (free_tetrahedral, z in [0, +12])
+        mesh_th, rows_th, rep_th = _run_case(
+            [
+                fm.Translate(fm.Box(size=(120e-9, 60e-9, 12e-9)), offset=(0.0, 0.0, -6e-9), name="bottom_fm"),
+                fm.Translate(fm.Box(size=(120e-9, 60e-9, 12e-9)), offset=(0.0, 0.0, 6e-9), name="top_fm"),
+            ],
+            [
+                {
+                    "geometry": "bottom_fm",
+                    "mode": "custom",
+                    "mesh_strategy": "swept_hex",
+                    "through_thickness_elements": 2,
+                    "hmax": 24e-9,
+                },
+                {
+                    "geometry": "top_fm",
+                    "mode": "custom",
+                    "mesh_strategy": "free_tetrahedral",
+                    "hmax": 24e-9,
+                },
+            ],
+        )
+        self.assertEqual(rep_th.build_mode, "conformal_occ_multi_object_mixed")
+        self.assertFalse(rep_th.degraded, f"touching_hex_tet must not degrade: {rep_th.to_dict()}")
+        mesh_th.validate_strict(require_positive_orientation=True)
+        self.assertGreater(rep_th.element_counts_by_type.get("hex8", 0), 0)
+        self.assertGreater(rep_th.element_counts_by_type.get("pyramid5", 0), 0)
+        self.assertGreater(rep_th.element_counts_by_type.get("tet4", 0), 0)
+        markers_th = {r["geometry_name"]: r["marker"] for r in rows_th}
+        self.assertEqual(
+            set(mesh_th.cell_types[mesh_th.element_markers == markers_th["bottom_fm"]].tolist()),
+            {"hex8"},
+        )
+        self.assertIn(
+            "material_interface",
+            set(mesh_th.facet_roles.tolist()),
+            "touching bilayer must emit material_interface facets",
+        )
+
+        # 4. touching_prism_prism: bottom_fm (swept_prism, 2 layers) + top_fm (swept_prism, 3 layers)
+        mesh_tp, rows_tp, rep_tp = _run_case(
+            [
+                fm.Translate(fm.Box(size=(120e-9, 60e-9, 12e-9)), offset=(0.0, 0.0, -6e-9), name="bottom_fm"),
+                fm.Translate(fm.Box(size=(120e-9, 60e-9, 12e-9)), offset=(0.0, 0.0, 6e-9), name="top_fm"),
+            ],
+            [
+                {
+                    "geometry": "bottom_fm",
+                    "mode": "custom",
+                    "mesh_strategy": "swept_prism",
+                    "through_thickness_elements": 2,
+                    "hmax": 24e-9,
+                },
+                {
+                    "geometry": "top_fm",
+                    "mode": "custom",
+                    "mesh_strategy": "swept_prism",
+                    "through_thickness_elements": 3,
+                    "hmax": 24e-9,
+                },
+            ],
+        )
+        self.assertEqual(rep_tp.build_mode, "conformal_occ_multi_object_mixed")
+        self.assertFalse(rep_tp.degraded, f"touching_prism_prism must not degrade: {rep_tp.to_dict()}")
+        mesh_tp.validate_strict(require_positive_orientation=True)
+        self.assertGreater(rep_tp.element_counts_by_type.get("prism6", 0), 0)
+        self.assertGreater(rep_tp.element_counts_by_type.get("pyramid5", 0), 0)
+        self.assertGreater(rep_tp.element_counts_by_type.get("tet4", 0), 0)
+        markers_tp = {r["geometry_name"]: r["marker"] for r in rows_tp}
+        self.assertEqual(
+            set(mesh_tp.cell_types[mesh_tp.element_markers == markers_tp["bottom_fm"]].tolist()),
+            {"prism6"},
+        )
+        self.assertEqual(
+            set(mesh_tp.cell_types[mesh_tp.element_markers == markers_tp["top_fm"]].tolist()),
+            {"prism6"},
+        )
+
+        # 5. P2 order=2 on swept multi-object fails cleanly before Gmsh
+        with self.assertRaises(ValueError) as ctx:
+            _run_case(
+                [
+                    fm.Translate(fm.Box(size=(100e-9, 60e-9, 12e-9)), offset=(0.0, 0.0, -16e-9), name="bot_hex"),
+                    fm.Translate(fm.Box(size=(100e-9, 60e-9, 12e-9)), offset=(0.0, 0.0, 16e-9), name="top_tet"),
+                ],
+                [
+                    {
+                        "geometry": "bot_hex",
+                        "mode": "custom",
+                        "mesh_strategy": "swept_hex",
+                        "through_thickness_elements": 2,
+                    },
+                    {"geometry": "top_tet", "mode": "custom", "mesh_strategy": "free_tetrahedral"},
+                ],
+                order=2,
+            )
+        self.assertIn("first-order", str(ctx.exception))
+
+    def test_mo3_automesh_two_separated_boxes_completes_cleanly_with_delaunay(self) -> None:
+        """MO-3: Automesh on 2 separated boxes (12 nm gap) must finish cleanly via conformal OCC without HXT crash or fallback."""
+        scene = {
+            "schema_version": "scene_document.v1",
+            "revision": 1,
+            "study": {
+                "requested_backend": "fem",
+                "backend": "fem",
+                "requested_device": "cpu",
+                "demag_enabled": True,
+                "demag_method": "poisson_open",
+                "exchange_enabled": True,
+                "shared_domain_mesh": {"hmax": "12e-9", "order": 1},
+                "universe_mesh": {"mode": "auto", "padding": [24e-9, 24e-9, 24e-9]},
+                "automatic_mesh": {
+                    "airbox": {"field_atol": 12000.0, "field_rtol": 0.20},
+                    "body_object_ids": [],
+                },
+            },
+            "universe": {"mode": "auto", "padding": [24e-9, 24e-9, 24e-9]},
+            "materials": [
+                {
+                    "id": "mat-1",
+                    "name": "Permalloy",
+                    "properties": {"Ms": 400e3, "Aex": 13e-12, "alpha": 0.5},
+                }
+            ],
+            "magnetization_assets": [
+                {"id": "mag-1", "name": "UniformX", "kind": "uniform", "direction": [1.0, 0.0, 0.0]}
+            ],
+            "objects": [
+                {
+                    "id": "bot-box",
+                    "name": "bottom_box",
+                    "role": "magnet",
+                    "enabled": True,
+                    "material_ref": "mat-1",
+                    "magnetization_ref": "mag-1",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": {"size": [12e-9, 10e-9, 8e-9]},
+                    },
+                    "transform": {"translation": [0.0, 0.0, -10e-9]},
+                },
+                {
+                    "id": "top-box",
+                    "name": "top_box",
+                    "role": "magnet",
+                    "enabled": True,
+                    "material_ref": "mat-1",
+                    "magnetization_ref": "mag-1",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": {"size": [12e-9, 10e-9, 8e-9]},
+                    },
+                    "transform": {"translation": [0.0, 0.0, 10e-9]},
+                },
+            ],
+        }
+        payload = {
+            "geometries": [
+                {
+                    "kind": "translate",
+                    "name": "bot-box",
+                    "by": [0.0, 0.0, -10e-9],
+                    "base": _box_geometry_ir("bot-box", size=(12e-9, 10e-9, 8e-9)),
+                },
+                {
+                    "kind": "translate",
+                    "name": "top-box",
+                    "by": [0.0, 0.0, 10e-9],
+                    "base": _box_geometry_ir("top-box", size=(12e-9, 10e-9, 8e-9)),
+                },
+            ],
+            "geometry_object_ids": {"bot-box": "bot-box", "top-box": "top-box"},
+            "declared_universe": {"mode": "auto"},
+            "hmax": 12e-9,
+            "order": 1,
+            "mesh_name": "study_domain",
+            "mesh_options": {"per_geometry": []},
+            "automatic_mesh": scene["study"]["automatic_mesh"],
+            "scene_document": scene,
+        }
+        t0 = time.monotonic()
+        res = build_geometry_only_mesh(payload)
+        elapsed = time.monotonic() - t0
+        report = res["mesh_provenance"]["shared_domain_build_report"]
+        self.assertLess(elapsed, 35.0, f"MO-3 two-box Automesh took {elapsed:.2f}s (limit 35s)")
+        self.assertEqual(report.get("build_mode"), "conformal_occ")
+        self.assertFalse(report.get("degraded"), f"MO-3 Automesh must not degrade: {report}")
+        self.assertEqual(report.get("fallbacks_triggered"), [])
+        auto_statuses = [
+            s
+            for s in (res["mesh_provenance"].get("operation_statuses") or [])
+            if isinstance(s, dict) and s.get("kind") == "automatic_mesh"
+        ]
+        self.assertTrue(auto_statuses, f"Missing automatic_mesh status: {res['mesh_provenance']}")
+        self.assertEqual(
+            auto_statuses[0]["details"]["effective_settings"]["algorithm_3d"],
+            1,
+        )
+
+        # Also verify MO-1/MO-2 end-to-end via build_geometry_only_mesh JSON wire payload (touching hex + tet).
+        mixed_wire_res = build_geometry_only_mesh(
+            {
+                "geometries": [
+                    {
+                        "kind": "translate",
+                        "name": "bot-hex-wire",
+                        "by": [0.0, 0.0, -6e-9],
+                        "base": _box_geometry_ir("bot-hex-wire", size=(120e-9, 60e-9, 12e-9)),
+                    },
+                    {
+                        "kind": "translate",
+                        "name": "top-tet-wire",
+                        "by": [0.0, 0.0, 6e-9],
+                        "base": _box_geometry_ir("top-tet-wire", size=(120e-9, 60e-9, 12e-9)),
+                    },
+                ],
+                "geometry_object_ids": {
+                    "bot-hex-wire": "bot-hex-wire",
+                    "top-tet-wire": "top-tet-wire",
+                },
+                "declared_universe": {
+                    "mode": "manual",
+                    "size": [360e-9, 220e-9, 140e-9],
+                    "center": [0.0, 0.0, 0.0],
+                },
+                "hmax": 24e-9,
+                "order": 1,
+                "mesh_name": "study_domain",
+                "mesh_options": {
+                    "hmax": 24e-9,
+                    "optimize": "Netgen",
+                    "per_geometry": [
+                        {
+                            "geometry": "bot-hex-wire",
+                            "mode": "custom",
+                            "mesh_strategy": "swept_hex",
+                            "through_thickness_elements": 2,
+                            "hmax": 24e-9,
+                        },
+                        {
+                            "geometry": "top-tet-wire",
+                            "mode": "custom",
+                            "mesh_strategy": "free_tetrahedral",
+                            "hmax": 24e-9,
+                        },
+                    ],
+                },
+            }
+        )
+        mixed_rep = mixed_wire_res["mesh_provenance"]["shared_domain_build_report"]
+        self.assertEqual(mixed_rep.get("build_mode"), "conformal_occ_multi_object_mixed")
+        self.assertFalse(mixed_rep.get("degraded"))
+        self.assertGreater(mixed_rep.get("element_counts_by_type", {}).get("hex8", 0), 0)
+        self.assertGreater(mixed_rep.get("element_counts_by_type", {}).get("pyramid5", 0), 0)
+        self.assertGreater(mixed_rep.get("element_counts_by_type", {}).get("tet4", 0), 0)
+
+    def test_mo5_disabled_and_inherited_regions_do_not_block_automesh(self) -> None:
+        """MO-5: disabled or material-only/inherited object_regions must not block Automesh."""
+        from fullmag.model.problem import _has_active_mesh_blocking_regions
+
+        self.assertFalse(_has_active_mesh_blocking_regions(None))
+        self.assertFalse(_has_active_mesh_blocking_regions([]))
+        self.assertFalse(
+            _has_active_mesh_blocking_regions(
+                [
+                    {
+                        "region_id": "disabled-conformal",
+                        "enabled": False,
+                        "realization_policy": "conformal",
+                        "mesh_policy": {"maximum_element_size": 5e-9},
+                    },
+                    {
+                        "region_id": "material-only",
+                        "enabled": True,
+                        "realization_policy": "inherit",
+                        "mesh_policy": None,
+                    },
+                ]
+            )
+        )
+        self.assertTrue(
+            _has_active_mesh_blocking_regions(
+                [
+                    {
+                        "region_id": "active-conformal",
+                        "enabled": True,
+                        "realization_policy": "conformal",
+                        "mesh_policy": None,
+                    }
+                ]
+            )
+        )
+        self.assertTrue(
+            _has_active_mesh_blocking_regions(
+                [
+                    {
+                        "region_id": "active-mesh-policy",
+                        "enabled": True,
+                        "realization_policy": "inherit",
+                        "mesh_policy": {"maximum_element_size": 6e-9},
+                    }
+                ]
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

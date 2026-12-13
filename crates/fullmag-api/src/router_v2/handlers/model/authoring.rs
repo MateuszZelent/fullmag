@@ -4521,23 +4521,51 @@ fn apply_create_object_transaction(
                 .flatten()
         })
         .unwrap_or_default();
+    let mut cloned_default_magnetization_asset = None;
     let magnetization_ref = magnetization_ref
         .or_else(|| magnetization_asset.as_ref().map(|asset| asset.id.clone()))
         .or_else(|| {
-            is_magnet
-                .then(|| {
-                    scene
+            if !is_magnet {
+                return None;
+            }
+            let first = scene.magnetization_assets.first()?;
+            if let Some(rest) = first.id.strip_prefix("mag:") {
+                let own_prefix = format!("mag:{object_id}:");
+                let foreign_suffix = (!first.id.starts_with(&own_prefix)).then(|| {
+                    scene.objects.iter().find_map(|existing| {
+                        rest.strip_prefix(&existing.id)
+                            .and_then(|tail| tail.strip_prefix(':'))
+                            .filter(|suffix| !suffix.is_empty())
+                    })
+                }).flatten();
+                if let Some(suffix) = foreign_suffix {
+                    let base_id = format!("mag:{object_id}:{suffix}");
+                    let mut candidate_id = base_id.clone();
+                    let mut counter = 2usize;
+                    while scene
                         .magnetization_assets
-                        .first()
-                        .map(|asset| asset.id.clone())
-                })
-                .flatten()
+                        .iter()
+                        .any(|asset| asset.id == candidate_id)
+                    {
+                        candidate_id = format!("{base_id}-{counter}");
+                        counter += 1;
+                    }
+                    let mut cloned = first.clone();
+                    cloned.id = candidate_id.clone();
+                    cloned_default_magnetization_asset = Some(cloned);
+                    return Some(candidate_id);
+                }
+            }
+            Some(first.id.clone())
         });
     if let Some(material_asset) = material_asset {
         upsert_material_asset(scene, material_asset);
     }
     if let Some(magnetization_asset) = magnetization_asset {
         upsert_magnetization_asset(scene, magnetization_asset);
+    }
+    if let Some(cloned_asset) = cloned_default_magnetization_asset {
+        upsert_magnetization_asset(scene, cloned_asset);
     }
     if let Some(universe) = universe {
         scene.universe = Some(universe);
@@ -9612,5 +9640,153 @@ mod tests {
                 .is_none(),
             "apply_scene_merge_patch must defensively clear stale compute_resources.gpu when switching to cpu"
         );
+    }
+
+    #[test]
+    fn mo5_region_patch_explicit_null_clears_mesh_policy_and_omitted_preserves_it() {
+        let mut scene: fullmag_authoring::SceneDocument = serde_json::from_value(serde_json::json!({
+            "version": "scene.v2",
+            "objects": [{
+                "id": "slab-1",
+                "name": "Slab",
+                "role": "magnet",
+                "geometry": { "geometry_kind": "Box", "geometry_params": { "size": [100e-9, 60e-9, 10e-9] } },
+                "material_ref": "",
+                "regions": [{
+                    "region_id": "core",
+                    "name": "Core",
+                    "owner_object": "slab-1",
+                    "enabled": true,
+                    "shape": { "kind": "box", "center": [0.0, 0.0, 0.0], "size": [40e-9, 30e-9, 10e-9] },
+                    "mesh_policy": { "maximum_element_size": 5e-9 },
+                    "realization_policy": "conformal"
+                }]
+            }]
+        }))
+        .unwrap();
+
+        // 1. Omitted mesh_policy preserves existing mesh_policy.
+        let omitted_patch: crate::schemas::authoring::SceneObjectRegionPatch =
+            serde_json::from_value(serde_json::json!({ "name": "Core Renamed" })).unwrap();
+        assert!(omitted_patch.mesh_policy.is_none());
+        apply_patch_object_region_transaction(&mut scene, None, "slab-1", "core", omitted_patch)
+            .expect("omitted patch must succeed");
+        assert!(scene.objects[0].regions[0].mesh_policy.is_some());
+
+        // 2. Explicit JSON null clears mesh_policy to None and resets realization_policy to Inherit.
+        let clear_patch: crate::schemas::authoring::SceneObjectRegionPatch =
+            serde_json::from_value(serde_json::json!({
+                "mesh_policy": null,
+                "realization_policy": null
+            }))
+            .unwrap();
+        assert_eq!(clear_patch.mesh_policy, Some(None));
+        assert_eq!(clear_patch.realization_policy, Some(None));
+        apply_patch_object_region_transaction(&mut scene, None, "slab-1", "core", clear_patch)
+            .expect("explicit null patch must succeed");
+        assert!(
+            scene.objects[0].regions[0].mesh_policy.is_none(),
+            "PATCH with mesh_policy: null must clear region.mesh_policy to None"
+        );
+        assert_eq!(
+            scene.objects[0].regions[0].realization_policy,
+            fullmag_authoring::SceneRegionRealizationPolicy::Inherit
+        );
+    }
+
+    #[test]
+    fn mo8c_create_second_magnet_clones_foreign_object_scoped_magnetization_asset() {
+        let mut scene: fullmag_authoring::SceneDocument = serde_json::from_value(serde_json::json!({
+            "version": "scene.v2",
+            "magnetization_assets": [{
+                "id": "mag:bottom-fm:uniform",
+                "name": "Uniform +X",
+                "kind": "uniform",
+                "params": { "direction": [1.0, 0.0, 0.0] }
+            }],
+            "objects": [{
+                "id": "bottom-fm",
+                "name": "bottom_fm",
+                "role": "magnet",
+                "geometry": { "geometry_kind": "Box", "geometry_params": { "size": [120e-9, 60e-9, 12e-9] } },
+                "material_ref": "",
+                "magnetization_ref": "mag:bottom-fm:uniform"
+            }]
+        }))
+        .unwrap();
+
+        apply_create_object_transaction(
+            &mut scene,
+            None,
+            "top-fm".into(),
+            "top_fm".into(),
+            Some("magnet".into()),
+            serde_json::json!({ "geometry_kind": "Box", "geometry_params": { "size": [120e-9, 60e-9, 12e-9] } }),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("creating second magnet should succeed");
+        let created = scene
+            .objects
+            .iter()
+            .find(|obj| obj.id == "top-fm")
+            .expect("created second magnet");
+        assert_eq!(
+            created.magnetization_ref.as_deref(),
+            Some("mag:top-fm:uniform"),
+            "second magnet must receive its own cloned object-scoped magnetization asset ID"
+        );
+        assert_eq!(scene.objects[0].magnetization_ref.as_deref(), Some("mag:bottom-fm:uniform"));
+        assert!(scene.magnetization_assets.iter().any(|a| a.id == "mag:bottom-fm:uniform"));
+        assert!(scene.magnetization_assets.iter().any(|a| a.id == "mag:top-fm:uniform"));
+
+        // Shared non-object-scoped IDs (e.g. "mag-default") stay shared for backward compatibility.
+        let mut shared_scene: fullmag_authoring::SceneDocument = serde_json::from_value(serde_json::json!({
+            "version": "scene.v2",
+            "magnetization_assets": [{
+                "id": "mag-default",
+                "name": "Default",
+                "kind": "uniform",
+                "params": { "direction": [1.0, 0.0, 0.0] }
+            }],
+            "objects": [{
+                "id": "obj-1",
+                "name": "obj_1",
+                "role": "magnet",
+                "geometry": { "geometry_kind": "Box", "geometry_params": { "size": [100e-9, 60e-9, 10e-9] } },
+                "material_ref": "",
+                "magnetization_ref": "mag-default"
+            }]
+        }))
+        .unwrap();
+        apply_create_object_transaction(
+            &mut shared_scene,
+            None,
+            "obj-2".into(),
+            "obj_2".into(),
+            Some("magnet".into()),
+            serde_json::json!({ "geometry_kind": "Box", "geometry_params": { "size": [100e-9, 60e-9, 10e-9] } }),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("creating second magnet with shared default asset should succeed");
+        let shared_created = shared_scene
+            .objects
+            .iter()
+            .find(|obj| obj.id == "obj-2")
+            .expect("created shared magnet");
+        assert_eq!(shared_created.magnetization_ref.as_deref(), Some("mag-default"));
     }
 }

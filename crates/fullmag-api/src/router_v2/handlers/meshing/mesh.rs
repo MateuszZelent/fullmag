@@ -674,14 +674,60 @@ fn typed_shared_domain_build_report_from_ir(
             report.build_mode.as_str(),
             "swept_hex_mixed_shared_domain" | "swept_hex_pure_shared_domain"
         );
+        let is_multi_object_mixed_mode =
+            report.build_mode == "conformal_occ_multi_object_mixed";
         if resource.element_counts_by_type.is_empty()
-            && (mesh_has_non_tet4_cells(mesh) || is_swept_hex_mode)
+            && (mesh_has_non_tet4_cells(mesh)
+                || is_swept_hex_mode
+                || is_multi_object_mixed_mode)
         {
             resource.element_counts_by_type = mesh_cell_family_counts(mesh);
             if resource.facet_counts_by_type_and_role.is_empty() && !mesh.facets.types.is_empty() {
                 resource.facet_counts_by_type_and_role = mesh_facet_counts_by_role(mesh);
             }
             resource.topology_schema_version = Some(2);
+        }
+        if is_multi_object_mixed_mode && resource.mixed_topology_provenance.is_none() {
+            let requested_device = snapshot
+                .scene_document
+                .as_ref()
+                .map(|scene| scene.study.requested_device.clone())
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| snapshot.session.requested_device.clone());
+            let has_hex = resource
+                .element_counts_by_type
+                .get("hex8")
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            let has_prism = resource
+                .element_counts_by_type
+                .get("prism6")
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            let resolved_topology = match (has_hex, has_prism) {
+                (true, true) => "mixed_hex_prism_pyramid_tet",
+                (true, false) => "mixed_hex_pyramid_tet",
+                (false, true) => "mixed_prism_pyramid_tet",
+                (false, false) => "mixed_p1",
+            };
+            resource.mixed_topology_provenance = Some(MeshMixedTopologyProvenanceResource {
+                requested_topology: "multi_object_mixed".to_string(),
+                resolved_topology: resolved_topology.to_string(),
+                accepted_certificate_fingerprint: mesh.topology_fingerprint().to_string(),
+                requested_device,
+                precision: snapshot
+                    .session
+                    .resolved_precision
+                    .clone()
+                    .unwrap_or_else(|| "double".to_string()),
+                capability_status: "supported".to_string(),
+                capability_reason: Some(
+                    "Conformal OCC multi-object mixed topology mesh realized with conforming interfaces."
+                        .to_string(),
+                ),
+            });
         }
         if is_swept_hex_mode {
             let swept_status = report.operation_statuses.iter().find(|status| {
@@ -3631,27 +3677,27 @@ fn derive_mesh_quality_gates(snapshot: &SessionStateResponse, mesh_workspace: &V
         .unwrap_or(false);
     json!({
         "source": "derived_from_current_fem_mesh",
-        "status": if element_count > 0 && marker_coverage { "pass" } else { "unknown" },
+        "status": if element_count > 0 && marker_coverage { "pass" } else { "pending" },
         "reason": "mesh_quality_gates is missing from the current mesh workspace/build report",
         "checks": [
             {
                 "id": "non_empty_tetrahedra",
-                "status": if element_count > 0 { "pass" } else { "unknown" },
+                "status": if element_count > 0 { "pass" } else { "pending" },
                 "value": element_count
             },
             {
                 "id": "non_empty_nodes",
-                "status": if node_count > 0 { "pass" } else { "unknown" },
+                "status": if node_count > 0 { "pass" } else { "pending" },
                 "value": node_count
             },
             {
                 "id": "element_marker_coverage",
-                "status": if marker_coverage { "pass" } else { "unknown" },
+                "status": if marker_coverage { "pass" } else { "pending" },
                 "value": marker_coverage
             },
             {
                 "id": "outer_boundary_marker_present",
-                "status": if outer_boundary_present { "pass" } else { "unknown" },
+                "status": if outer_boundary_present { "pass" } else { "pending" },
                 "value": outer_boundary_present
             }
         ],
@@ -7388,5 +7434,143 @@ mod tests {
             })
             .expect("spawn test thread");
         handle.join().expect("h9a test thread panicked");
+    }
+
+    #[tokio::test]
+    async fn mo6_derive_mesh_quality_gates_emits_pending_when_no_mesh_exists() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let guard = state.current_live_state.read().await;
+        let mut snapshot = guard.as_ref().expect("live snapshot").clone();
+        snapshot.fem_mesh = None;
+        let gates = derive_mesh_quality_gates(&snapshot, &json!({}));
+        assert_eq!(gates["status"], json!("pending"));
+        let checks = gates["checks"].as_array().expect("checks array");
+        assert!(!checks.is_empty());
+        for check in checks {
+            assert_eq!(
+                check["status"],
+                json!("pending"),
+                "missing mesh quality check must report 'pending', never 'unknown': {check}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mo1_mo2_multi_object_mixed_manifest_populates_provenance_and_counts() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("live snapshot");
+            let mut mesh = fullmag_ir::MeshIR::default();
+            mesh.mesh_name = "shared_domain".into();
+            mesh.nodes = vec![
+                [0.0, 0.0, 0.0],
+                [1e-8, 0.0, 0.0],
+                [1e-8, 1e-8, 0.0],
+                [0.0, 1e-8, 0.0],
+                [0.0, 0.0, 1e-8],
+                [1e-8, 0.0, 1e-8],
+                [1e-8, 1e-8, 1e-8],
+                [0.0, 1e-8, 1e-8],
+                [0.5e-8, 0.5e-8, 2e-8],
+            ];
+            mesh.cells = fullmag_ir::FemConnectivityIR {
+                types: vec![
+                    fullmag_ir::FemCellTypeIR::Hex8,
+                    fullmag_ir::FemCellTypeIR::Pyramid5,
+                    fullmag_ir::FemCellTypeIR::Tet4,
+                ],
+                offsets: vec![0, 8, 13, 17],
+                nodes: vec![
+                    0, 1, 2, 3, 4, 5, 6, 7,
+                    4, 5, 6, 7, 8,
+                    0, 1, 2, 8,
+                ],
+                global_ordinals: vec![0, 1, 2],
+                mesh_parts: vec![
+                    fullmag_ir::FemCellMeshPartIR::Magnetic,
+                    fullmag_ir::FemCellMeshPartIR::FarAir,
+                    fullmag_ir::FemCellMeshPartIR::Magnetic,
+                ],
+            };
+            mesh.element_markers = vec![1, 0, 2];
+            let build_report: fullmag_ir::FemSharedDomainBuildReportIR = serde_json::from_value(
+                json!({
+                    "build_mode": "conformal_occ_multi_object_mixed",
+                    "degraded": false,
+                    "fallbacks_triggered": []
+                }),
+            )
+            .unwrap();
+            let mut fem_mesh = fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(
+                &mesh,
+                &[],
+                &[],
+                Some(build_report),
+            );
+            fem_mesh.mesh_parts = vec![
+                FemMeshPartPayload {
+                    id: "bot-hex".into(),
+                    label: "bot_hex".into(),
+                    role: "magnetic_object".into(),
+                    object_id: Some("bot-hex".into()),
+                    geometry_id: Some("bot-hex".into()),
+                    material_id: None,
+                    element_start: 0,
+                    element_count: 1,
+                    boundary_face_start: 0,
+                    boundary_face_count: 0,
+                    boundary_face_indices: vec![],
+                    facet_global_ordinals: vec![],
+                    node_start: 0,
+                    node_count: 8,
+                    node_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+                    bounds_min: None,
+                    bounds_max: None,
+                },
+                FemMeshPartPayload {
+                    id: "top-tet".into(),
+                    label: "top_tet".into(),
+                    role: "magnetic_object".into(),
+                    object_id: Some("top-tet".into()),
+                    geometry_id: Some("top-tet".into()),
+                    material_id: None,
+                    element_start: 2,
+                    element_count: 1,
+                    boundary_face_start: 0,
+                    boundary_face_count: 0,
+                    boundary_face_indices: vec![],
+                    facet_global_ordinals: vec![],
+                    node_start: 0,
+                    node_count: 4,
+                    node_indices: vec![0, 1, 2, 8],
+                    bounds_min: None,
+                    bounds_max: None,
+                },
+            ];
+            snapshot.fem_mesh = Some(fem_mesh.into());
+            snapshot.mesh_revision = 5;
+        }
+        let response = get_mesh_shared_domain_manifest(State(state), HeaderMap::new())
+            .await
+            .expect("manifest should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(manifest["element_counts_by_type"]["hex8"], json!(1));
+        assert_eq!(manifest["element_counts_by_type"]["pyramid5"], json!(1));
+        assert_eq!(manifest["element_counts_by_type"]["tet4"], json!(1));
+        assert_eq!(
+            manifest["mixed_topology_provenance"]["requested_topology"],
+            json!("multi_object_mixed")
+        );
+        assert_eq!(
+            manifest["mixed_topology_provenance"]["resolved_topology"],
+            json!("mixed_hex_pyramid_tet")
+        );
+        assert_eq!(manifest["mesh_parts"][0]["element_counts_by_type"]["hex8"], json!(1));
+        assert_eq!(manifest["mesh_parts"][1]["element_counts_by_type"]["tet4"], json!(1));
     }
 }

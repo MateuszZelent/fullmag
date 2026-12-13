@@ -328,6 +328,8 @@ def _shared_domain_swept_fallback_reason(
     airbox: AirboxOptions | None,
     build_mode: str,
 ) -> str | None:
+    if build_mode == "conformal_occ_multi_object_mixed":
+        return None
     geometry_count = len(geometries)
     if (
         geometry_count == 1
@@ -636,6 +638,90 @@ def _build_mesh_operation_statuses(
     requested_swept = _requested_swept_method(opts)
     requested_thin_film = _requested_thin_film_method(opts)
     requested_sweep_direction = opts.sweep_direction or "auto"
+    if build_mode == "conformal_occ_multi_object_mixed":
+        raw_per_geo = (
+            mesh_workflow.get("per_geometry")
+            if isinstance(mesh_workflow, Mapping)
+            and isinstance(mesh_workflow.get("per_geometry"), list)
+            else []
+        )
+        per_geo_by_name: dict[str, Mapping[str, object]] = {}
+        for entry in raw_per_geo:
+            if not isinstance(entry, Mapping):
+                continue
+            for key_field in ("geometry", "object_id", "geometry_name", "name"):
+                raw_k = entry.get(key_field)
+                if isinstance(raw_k, str) and raw_k.strip():
+                    per_geo_by_name[raw_k.strip()] = entry
+        for geometry in geometries:
+            scope = str(getattr(geometry, "geometry_name", type(geometry).__name__))
+            entry = per_geo_by_name.get(scope)
+            if entry is None:
+                for k, cand in per_geo_by_name.items():
+                    if k == scope or scope.endswith(f":{k}") or k.endswith(f":{scope}"):
+                        entry = cand
+                        break
+            is_custom = (
+                entry is not None
+                and str(entry.get("mode", "")).strip().lower() != "inherit"
+            )
+            strat = (
+                str(entry.get("mesh_strategy")).strip().lower()
+                if is_custom and isinstance(entry.get("mesh_strategy"), str) and str(entry.get("mesh_strategy")).strip()
+                else (str(opts.mesh_strategy).strip().lower() if opts.mesh_strategy else "free_tetrahedral")
+            )
+            sweepability = classify_sweepability(geometry)
+            req_dir = (
+                str(entry.get("sweep_direction")).strip().lower()
+                if is_custom and isinstance(entry.get("sweep_direction"), str) and str(entry.get("sweep_direction")).strip()
+                else requested_sweep_direction
+            )
+            resolved_dir = (
+                req_dir
+                if req_dir in {"x", "y", "z"}
+                else ("xyz"[sweepability.thin_axis] if sweepability.thin_axis is not None else None)
+            )
+            n_layers = (
+                entry.get("through_thickness_elements")
+                if is_custom and entry.get("through_thickness_elements") is not None
+                else opts.through_thickness_elements
+            )
+            if strat in {"swept_hex", "swept_prism"}:
+                statuses.append(
+                    MeshOperationStatus(
+                        kind="swept_prism",
+                        scope=scope,
+                        requested=True,
+                        status="applied",
+                        requested_method=strat,
+                        actual_method=strat,
+                        details={
+                            "build_mode": build_mode,
+                            "through_thickness_elements": n_layers,
+                            "requested_sweep_direction": req_dir,
+                            "resolved_sweep_direction": resolved_dir,
+                        },
+                    )
+                )
+            elif strat == "thin_film_tetrahedral":
+                statuses.append(
+                    MeshOperationStatus(
+                        kind="thin_film",
+                        scope=scope,
+                        requested=True,
+                        status="applied",
+                        requested_method="thin_film_tetrahedral",
+                        actual_method="feature_aware_tetrahedral",
+                        details={
+                            "build_mode": build_mode,
+                            "through_thickness_elements": n_layers,
+                            "requested_sweep_direction": req_dir,
+                            "resolved_sweep_direction": resolved_dir,
+                            "airbox_present": airbox is not None,
+                        },
+                    )
+                )
+        return statuses
     if requested_thin_film is not None:
         exact_box_layers = build_mode == "single_geometry_geo_layered_box"
         for geometry in geometries:
@@ -832,16 +918,14 @@ def _actual_mesh_method_for_geometry(
     requested_thin_film: str | None = None,
     operation_statuses: list[MeshOperationStatus],
 ) -> str:
+    for status in operation_statuses:
+        if status.scope == geometry_name and status.kind in {"swept_prism", "thin_film"}:
+            if status.actual_method:
+                return status.actual_method
     if requested_thin_film is not None:
-        for status in operation_statuses:
-            if status.kind == "thin_film" and status.scope == geometry_name:
-                return status.actual_method or "feature_aware_tetrahedral"
         return "feature_aware_tetrahedral"
     if requested_swept is None:
         return "free_tetrahedral"
-    for status in operation_statuses:
-        if status.kind == "swept_prism" and status.scope == geometry_name:
-            return status.actual_method or "free_tetrahedral"
     return "free_tetrahedral"
 
 
@@ -901,6 +985,7 @@ def _build_thin_film_diagnostics(
             "swept_hex_mixed_shared_domain",
             "swept_hex_pure_shared_domain",
             "pure_prism_extruded_shared_domain",
+            "conformal_occ_multi_object_mixed",
         }
         if not layer_planes_are_realized and estimated_layers is not None and estimated_layers < 4:
             warnings.append("estimated layers from maximum element size across thickness is below 4")
