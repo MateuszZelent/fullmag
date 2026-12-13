@@ -316,4 +316,53 @@ describe("ObjectRegionMeshInspectorPanel", () => {
     expect(cmdId).toBe("mesh.build-shared-domain");
     expect(ctx.resourceData?.[SCENE_RESOURCE_KEY]).toEqual(committedScene);
   });
+
+  it("labels project mode as Graded (project) and immediately commits Reset to Inherited (MO-5)", async () => {
+    mocks.patchObjectRegion.mockResolvedValue({
+      committed_scene: { ...mocks.sceneData, revision: 14 },
+      new_revision: 14,
+      revision: 14,
+    });
+    const mounted = mountWave4TestElement(
+      <ObjectRegionMeshInspectorPanel
+        selection={{
+          kind: "object.region.mesh",
+          label: "Inner Core Mesh",
+          nodeId: "model:object:slab:region:inner_core:mesh",
+          objectId: "slab",
+          ref: { type: "scene-object", objectId: "slab", regionId: "inner_core" },
+        }}
+      />,
+    );
+    unmount = mounted.unmount;
+
+    const projectBtn = findElement(
+      mounted.host,
+      (el) =>
+        el.tagName === "BUTTON" &&
+        (el.textContent ?? "").includes("Graded (project)"),
+      "Graded (project) segmented option",
+    );
+    expect(projectBtn).not.toBeNull();
+
+    const resetBtn = findElement(
+      mounted.host,
+      (el) =>
+        el.tagName === "BUTTON" &&
+        (el.textContent ?? "").includes("Reset to Inherited"),
+      "Reset to Inherited button",
+    );
+    expect(resetBtn).not.toBeNull();
+
+    await act(async () => {
+      resetBtn!.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+
+    expect(mocks.patchObjectRegion).toHaveBeenCalledTimes(1);
+    const [, , patchPayload] = mocks.patchObjectRegion.mock.calls[0]!;
+    expect(patchPayload).toMatchObject({
+      mesh_policy: null,
+      realization_policy: "inherit",
+    });
+  });
 });

@@ -177,6 +177,24 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function isForeignObjectScopedMagnetizationAssetId(
+  assetId: string,
+  targetObjectId: string,
+  sceneObjectIds?: ReadonlySet<string> | null,
+): boolean {
+  if (!assetId.startsWith("mag:")) return false;
+  if (assetId.startsWith(`mag:${targetObjectId}:`)) return false;
+  const rest = assetId.slice("mag:".length);
+  const sepIndex = rest.indexOf(":");
+  if (sepIndex <= 0) return false;
+  const ownerCandidate = rest.slice(0, sepIndex);
+  if (ownerCandidate === targetObjectId) return false;
+  if (sceneObjectIds && sceneObjectIds.size > 0) {
+    return sceneObjectIds.has(ownerCandidate);
+  }
+  return true;
+}
+
 export function resolveSavedObjectMagnetizationAssetId(options: {
   target: Extract<MagnetizationTextureTarget, { kind: "object" }>;
   sourceMode: MagneticTextureDraft["sourceMode"];
@@ -184,6 +202,7 @@ export function resolveSavedObjectMagnetizationAssetId(options: {
   draftMagnetizationRef: unknown;
   committedAsset: UnknownRecord | null;
   committedObjectRef: string | null;
+  sceneObjectIds?: ReadonlySet<string> | null;
 }): string {
   const {
     target,
@@ -192,6 +211,7 @@ export function resolveSavedObjectMagnetizationAssetId(options: {
     draftMagnetizationRef,
     committedAsset,
     committedObjectRef,
+    sceneObjectIds,
   } = options;
   const defaultNextId =
     sourceMode === "field-file"
@@ -199,6 +219,17 @@ export function resolveSavedObjectMagnetizationAssetId(options: {
       : magnetizationTextureAssetId(target, presetKind);
   const draftRef = normalizeMagnetizationRef(draftMagnetizationRef);
   if (!draftRef) {
+    return defaultNextId;
+  }
+
+  // MO-8c: never reuse or overwrite a peer object's object-scoped auto-ID.
+  if (
+    isForeignObjectScopedMagnetizationAssetId(
+      draftRef,
+      target.objectId,
+      sceneObjectIds,
+    )
+  ) {
     return defaultNextId;
   }
 
@@ -355,6 +386,19 @@ export function MagneticTextureInspectorPanel({ selection }: InspectorPanelProps
       objectRec.regions.map(asRecord).find((r) => r && r.region_id === target.regionId) ?? null
     );
   }, [objectRec, target]);
+
+  const sceneObjectIds = useMemo(() => {
+    const ids = new Set<string>();
+    const objects = scene.data?.objects;
+    if (Array.isArray(objects)) {
+      for (const obj of objects) {
+        if (obj && typeof obj.id === "string" && obj.id.trim()) {
+          ids.add(obj.id.trim());
+        }
+      }
+    }
+    return ids;
+  }, [scene.data]);
 
   const domainModel = useMemo(
     () =>
@@ -806,10 +850,22 @@ export function MagneticTextureInspectorPanel({ selection }: InspectorPanelProps
           };
         }
       } else if (unchanged && domainModel.asset) {
+        const safeUnchangedId = resolveSavedObjectMagnetizationAssetId({
+          target,
+          sourceMode: draftToSave.sourceMode,
+          presetKind: canonicalPresetKind(draftToSave.presetKind),
+          draftMagnetizationRef: domainModel.asset.id ?? draftToSave.magnetizationRef,
+          committedAsset: asRecord(domainModel.asset),
+          committedObjectRef: domainModel.objectMagnetizationRef,
+          sceneObjectIds,
+        });
         applyTarget = {
           kind: "object",
           object_id: target.objectId,
-          asset: domainModel.asset as unknown as JsonObject,
+          asset: {
+            ...(domainModel.asset as unknown as JsonObject),
+            id: safeUnchangedId,
+          },
         };
       } else if (draftToSave.sourceMode === "field-file") {
         const initializer = serializeMagneticTextureDraftToInitializer(draftToSave, bounds);
@@ -820,6 +876,7 @@ export function MagneticTextureInspectorPanel({ selection }: InspectorPanelProps
           draftMagnetizationRef: draftToSave.magnetizationRef,
           committedAsset: asRecord(domainModel.asset),
           committedObjectRef: domainModel.objectMagnetizationRef,
+          sceneObjectIds,
         });
         applyTarget = {
           kind: "object",
@@ -839,6 +896,7 @@ export function MagneticTextureInspectorPanel({ selection }: InspectorPanelProps
           draftMagnetizationRef: draftToSave.magnetizationRef,
           committedAsset: asRecord(domainModel.asset),
           committedObjectRef: domainModel.objectMagnetizationRef,
+          sceneObjectIds,
         });
         const presetSpec = buildPresetSpecFromDraft(draftToSave, bounds);
         const assetMapping = buildSceneTextureMapping(presetSpec.mapping);
@@ -869,6 +927,7 @@ export function MagneticTextureInspectorPanel({ selection }: InspectorPanelProps
       domainModel.objectMagnetizationRef,
       domainModel.regionTextureOverride,
       executeApplyTargetMutation,
+      sceneObjectIds,
       target,
     ],
   );

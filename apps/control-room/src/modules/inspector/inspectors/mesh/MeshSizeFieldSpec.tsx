@@ -9,6 +9,8 @@ import {
   type InspectorPanelProps,
   type InspectorSpec,
 } from "@/modules/inspector/shared";
+import { Badge } from "@/shared/ui/Badge";
+import { Button } from "@/shared/ui/Button";
 
 import { sizeFieldParamSummary } from "../../panels/mesh-details/meshDetailsSectionUtils";
 import {
@@ -141,48 +143,114 @@ export function MeshSizeFieldsInspectorSpecPanel({
               type: "select",
             },
             {
-              columns: [
-                {
-                  header: "Kind & source",
-                  id: "kind",
-                  renderCell: (row) => {
-                    const r = row as (typeof rawFields)[number];
-                    return `${r.kind} · ${r.source}`;
-                  },
-                },
-                {
-                  header: "Status",
-                  id: "status",
-                  renderCell: (row) => (row as (typeof rawFields)[number]).status,
-                },
-                {
-                  align: "right",
-                  header: "Parameters",
-                  id: "params",
-                  mono: true,
-                  renderCell: (row) => (row as (typeof rawFields)[number]).paramSummary,
-                },
-              ],
-              label: "Realized size fields",
-              onSelectRow: (row, ctx) => {
-                const r = row as (typeof rawFields)[number];
-                if (r.objectId) {
-                  ctx.selectNode({
-                    kind: "object.mesh",
-                    label: "Mesh",
-                    nodeId: `model:object:${r.objectId}:mesh`,
-                    objectId: r.objectId,
-                    ref: null,
-                  });
+              render: (ctx) => {
+                const visibleFields =
+                  ctx.draft.sourceFilter === "all"
+                    ? rawFields
+                    : rawFields.filter((f) => f.source === ctx.draft.sourceFilter);
+                if (visibleFields.length === 0) {
+                  return (
+                    <p className="text-xs text-[var(--fm-text-muted)]">
+                      No realized size fields match this source filter.
+                    </p>
+                  );
                 }
+                return (
+                  <div className="fm-inspector-table" data-slot="realized-size-fields-table">
+                    <div
+                      aria-label="Realized size fields"
+                      className="fm-inspector-table__wrap"
+                      role="region"
+                      tabIndex={0}
+                    >
+                      <table className="fm-inspector-table__el fm-inspector-table__el--stackable">
+                        <thead>
+                          <tr>
+                            <th scope="col">Kind &amp; source</th>
+                            <th scope="col">Status</th>
+                            <th data-align="right" scope="col">
+                              Parameters
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {visibleFields.map((field) => {
+                            const statusLower = field.status.toLowerCase();
+                            const badgeVariant =
+                              statusLower.includes("fail") || statusLower.includes("err")
+                                ? "danger"
+                                : statusLower.includes("warn") || statusLower.includes("skip")
+                                  ? "warning"
+                                  : "success";
+                            const objectId = field.objectId;
+                            return (
+                              <tr
+                                key={field.id}
+                                data-clickable={objectId ? "true" : undefined}
+                                onClick={
+                                  objectId
+                                    ? () =>
+                                        ctx.selectNode({
+                                          kind: "object.mesh",
+                                          label: "Mesh",
+                                          nodeId: `model:object:${objectId}:mesh`,
+                                          objectId,
+                                          ref: null,
+                                        })
+                                    : undefined
+                                }
+                              >
+                                <th scope="row">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <div className="break-words font-medium text-[var(--fm-text)]">
+                                        {field.kind}
+                                      </div>
+                                      <div className="break-words text-xs font-normal text-[var(--fm-text-muted)]">
+                                        {field.source}
+                                      </div>
+                                    </div>
+                                    {objectId ? (
+                                      <Button
+                                        size="sm"
+                                        type="button"
+                                        variant="ghost"
+                                        onClick={(event) => {
+                                          event.stopPropagation();
+                                          ctx.selectNode({
+                                            kind: "object.mesh",
+                                            label: "Mesh",
+                                            nodeId: `model:object:${objectId}:mesh`,
+                                            objectId,
+                                            ref: null,
+                                          });
+                                        }}
+                                      >
+                                        Edit policy
+                                      </Button>
+                                    ) : null}
+                                  </div>
+                                </th>
+                                <td>
+                                  <Badge variant={badgeVariant}>{field.status}</Badge>
+                                </td>
+                                <td
+                                  className="break-words font-mono text-xs text-[var(--fm-text-secondary)]"
+                                  data-align="right"
+                                >
+                                  {field.paramSummary}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
               },
-              rowKey: (row) => (row as (typeof rawFields)[number]).id,
-              rows: (d) =>
-                d.sourceFilter === "all"
-                  ? rawFields
-                  : rawFields.filter((f) => f.source === d.sourceFilter),
               showWhen: () => rawFields.length > 0,
-              type: "table",
+              type: "custom",
               wide: true,
             },
           ],

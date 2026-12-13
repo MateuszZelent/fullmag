@@ -1549,10 +1549,67 @@ button.fm-inspector__breadcrumb:hover {
 }
 
 .fm-inspector-table__wrap {
+  max-inline-size: 100%;
+  min-inline-size: 0;
   overflow-x: auto;
+  container-type: inline-size;
   border: 1px solid var(--fm-border-subtle);
   border-radius: var(--fm-radius-field);
   background: var(--fm-field-bg);
+}
+
+.fm-inspector-table__el--stackable {
+  --fm-table-label-2: "Status";
+  --fm-table-label-3: "Parameters";
+}
+
+@container (width < 30rem) {
+  .fm-inspector-table__el--stackable,
+  .fm-inspector-table__el--stackable tbody,
+  .fm-inspector-table__el--stackable tr,
+  .fm-inspector-table__el--stackable th,
+  .fm-inspector-table__el--stackable td {
+    display: block;
+    width: 100%;
+  }
+
+  .fm-inspector-table__el--stackable thead {
+    display: none;
+  }
+
+  .fm-inspector-table__el--stackable tbody tr {
+    display: flex;
+    flex-direction: column;
+    gap: var(--fm-space-1);
+    padding: var(--fm-space-2);
+    border-bottom: 1px solid var(--fm-border-subtle);
+  }
+
+  .fm-inspector-table__el--stackable tbody tr:last-child {
+    border-bottom: 0;
+  }
+
+  .fm-inspector-table__el--stackable tbody th,
+  .fm-inspector-table__el--stackable tbody td,
+  .fm-inspector-table__el--stackable tbody td[data-align="right"] {
+    padding: 0;
+    border-bottom: 0;
+    text-align: left;
+  }
+
+  .fm-inspector-table__el--stackable tbody td:nth-child(2)::before {
+    content: var(--fm-table-label-2) ": ";
+    color: var(--fm-text-muted);
+    font-family: var(--fm-font-sans);
+    font-weight: var(--fm-font-weight-medium);
+  }
+
+  .fm-inspector-table__el--stackable tbody td:nth-child(3)::before {
+    content: var(--fm-table-label-3) ": ";
+    color: var(--fm-text-muted);
+    font-family: var(--fm-font-sans);
+    font-weight: var(--fm-font-weight-medium);
+  }
 }
 
 .fm-inspector-table__el {

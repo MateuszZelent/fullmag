@@ -354,6 +354,7 @@ vi.mock("@/kernel/resources/useActiveLaneCapabilities", async (importOriginal) =
 import {
   MagneticTextureInspectorPanel,
   resolveMagneticTextureCapabilityGate,
+  resolveSavedObjectMagnetizationAssetId,
 } from "./MagneticTextureInspectorPanel";
 import { applyCoupledDraftFieldChange } from "./MagneticTextureCoreSections";
 import {
@@ -2015,5 +2016,48 @@ describe("MagneticTextureInspectorPanel & StageTextureAssignmentsEditor on 8-slo
       await act(async () => root.unmount());
       dom.restore();
     }
+  });
+
+  it("allocates a target-scoped asset ID instead of overwriting a peer object's auto-ID (MO-8c)", () => {
+    const target = {
+      kind: "object" as const,
+      objectId: "top-fm-abc",
+      label: "top_fm",
+    };
+    const sceneObjectIds = new Set(["bottom-fm-xyz", "top-fm-abc"]);
+
+    // Peer object's object-scoped auto-ID must NEVER be reused or overwritten
+    expect(
+      resolveSavedObjectMagnetizationAssetId({
+        committedAsset: {
+          id: "mag:bottom-fm-xyz:uniform",
+          kind: "uniform",
+          preset_kind: "uniform",
+        },
+        committedObjectRef: "mag:bottom-fm-xyz:uniform",
+        draftMagnetizationRef: "mag:bottom-fm-xyz:uniform",
+        presetKind: "vortex",
+        sceneObjectIds,
+        sourceMode: "preset",
+        target,
+      }),
+    ).toBe("mag:top-fm-abc:vortex");
+
+    // Non-object-scoped shared IDs (like "mag-default") remain preserved
+    expect(
+      resolveSavedObjectMagnetizationAssetId({
+        committedAsset: {
+          id: "mag-default",
+          kind: "uniform",
+          preset_kind: "uniform",
+        },
+        committedObjectRef: "mag-default",
+        draftMagnetizationRef: "mag-default",
+        presetKind: "vortex",
+        sceneObjectIds,
+        sourceMode: "preset",
+        target,
+      }),
+    ).toBe("mag-default");
   });
 });

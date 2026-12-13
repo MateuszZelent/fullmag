@@ -33,10 +33,22 @@ export interface MeshBuildTechnicalDetail {
   value: string;
 }
 
-interface SceneObjectSummary {
+export interface SceneObjectSummary {
   id?: string | null;
   mesh_config?: Record<string, unknown> | null;
+  mesh_override?: Record<string, unknown> | null;
   name?: string | null;
+  object_mesh?: Record<string, unknown> | null;
+}
+
+export function resolveSceneObjectMeshConfig(
+  obj: SceneObjectSummary | null | undefined,
+): JsonObject | null {
+  return (
+    asRecord(obj?.object_mesh) ??
+    asRecord(obj?.mesh_override) ??
+    asRecord(obj?.mesh_config)
+  );
 }
 
 interface SceneRegionSummary {
@@ -137,6 +149,15 @@ function resolveEffectiveLength(
   return null;
 }
 
+function shortStrategyLabel(strategyRaw: string): string {
+  const normalized = strategyRaw.toLowerCase();
+  if (normalized === "swept_hex") return "Swept hex";
+  if (normalized === "swept_prism" || normalized === "prismatic") return "Swept prism";
+  if (normalized === "thin_film_tetrahedral") return "Thin-film tet";
+  if (normalized === "free_tetrahedral" || normalized === "tetrahedral") return "Free tet";
+  return strategyRaw.replace(/_/g, " ");
+}
+
 function resolveStrategyLabel(
   strategyRaw: string | null,
   order: number,
@@ -152,8 +173,8 @@ function resolveStrategyLabel(
   }
   if (normalized === "swept_prism" || normalized === "prismatic") {
     return isMixedAcrossObjects
-      ? `${orderTag} Mixed · Layered prism`
-      : `${orderTag} Prism6 · Layered prism`;
+      ? `${orderTag} Mixed · Swept prism`
+      : `${orderTag} Prism6 · Swept prism`;
   }
   if (normalized === "thin_film_tetrahedral") {
     return `${orderTag} ${tetLabel} · Thin-film tet`;
@@ -283,40 +304,50 @@ export function buildFemHeroCards(input: {
     1;
   const order = orderNum === 2 ? 2 : 1;
 
-  let strategy: string | null = null;
-  let isMixedAcrossObjects = false;
+  let topologyValue: string;
   if (input.objectId) {
-    strategy =
+    const strategy =
       asNonEmptyString(objConfig?.mesh_strategy) ??
       asNonEmptyString(objConfig?.topology) ??
       asNonEmptyString(objEffective?.mesh_strategy) ??
       asNonEmptyString(sharedConfig?.mesh_strategy) ??
       asNonEmptyString(sharedEffective?.mesh_strategy);
+    topologyValue = resolveStrategyLabel(strategy, order, false);
   } else {
-    const objectStrategies = objects
-      .map((obj) =>
-        asNonEmptyString(asRecord(obj.mesh_config)?.mesh_strategy) ??
-        asNonEmptyString(asRecord(obj.mesh_config)?.topology),
-      )
-      .filter((s): s is string => s !== null);
-    const sweptStrategy = objectStrategies.find(
-      (s) => s === "swept_hex" || s === "swept_prism" || s === "prismatic",
-    );
-    if (sweptStrategy) {
-      strategy = sweptStrategy;
-      isMixedAcrossObjects =
-        objects.length > 1 &&
-        objectStrategies.length < objects.length;
+    const sharedFallbackStrategy =
+      asNonEmptyString(sharedConfig?.mesh_strategy) ??
+      asNonEmptyString(sharedEffective?.mesh_strategy) ??
+      "free_tetrahedral";
+    const uniqueStrategies: string[] = [];
+    const seen = new Set<string>();
+    for (const obj of objects) {
+      const cfg = resolveSceneObjectMeshConfig(obj);
+      const effective =
+        asNonEmptyString(cfg?.mesh_strategy) ??
+        asNonEmptyString(cfg?.topology) ??
+        sharedFallbackStrategy;
+      const key = effective.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        uniqueStrategies.push(effective);
+      }
+    }
+    if (uniqueStrategies.length > 1) {
+      const orderTag = order === 2 ? "P2" : "P1";
+      const summary =
+        uniqueStrategies.length === 2
+          ? `${shortStrategyLabel(uniqueStrategies[0]!)} + ${shortStrategyLabel(uniqueStrategies[1]!)}`
+          : `${shortStrategyLabel(uniqueStrategies[0]!)} + ${uniqueStrategies.length - 1} more`;
+      topologyValue = `${orderTag} Mixed · ${summary}`;
+    } else if (uniqueStrategies.length === 1) {
+      topologyValue = resolveStrategyLabel(uniqueStrategies[0]!, order, false);
     } else {
-      strategy =
+      const strategy =
         asNonEmptyString(sharedConfig?.mesh_strategy) ??
-        asNonEmptyString(sharedEffective?.mesh_strategy) ??
-        objectStrategies[0] ??
-        null;
+        asNonEmptyString(sharedEffective?.mesh_strategy);
+      topologyValue = resolveStrategyLabel(strategy, order, false);
     }
   }
-
-  const topologyValue = resolveStrategyLabel(strategy, order, isMixedAcrossObjects);
 
   const rawOptimize =
     objConfig?.optimize ??
@@ -429,6 +460,82 @@ export function buildFemHeroCards(input: {
   ];
 }
 
+function normalizePreviousObjectSnapshots(
+  raw: unknown,
+): Record<string, JsonObject> {
+  const result: Record<string, JsonObject> = {};
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const key =
+        asNonEmptyString(rec.object_id) ??
+        asNonEmptyString(rec.geometry) ??
+        asNonEmptyString(rec.geometry_name) ??
+        asNonEmptyString(rec.object_name) ??
+        asNonEmptyString(rec.id);
+      if (key) {
+        result[key] = rec;
+      }
+    }
+    return result;
+  }
+  const map = asRecord(raw);
+  if (map) {
+    for (const [key, val] of Object.entries(map)) {
+      const rec = asRecord(val);
+      if (rec) result[key] = rec;
+    }
+  }
+  return result;
+}
+
+function normalizePreviousRegionSnapshotEntry(
+  rec: JsonObject,
+): JsonObject | null {
+  const nestedPolicy = asRecord(rec.mesh_policy);
+  const realization = asNonEmptyString(rec.realization_policy);
+  if (nestedPolicy || realization || "owner_object" in rec || "owner_geometry_name" in rec) {
+    const combined: JsonObject = {
+      ...(nestedPolicy ?? {}),
+      ...(realization ? { realization_policy: realization } : {}),
+    };
+    return Object.keys(combined).length > 0 ? combined : null;
+  }
+  return rec;
+}
+
+function normalizePreviousRegionSnapshots(
+  raw: unknown,
+): Record<string, JsonObject> {
+  const result: Record<string, JsonObject> = {};
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const regId = asNonEmptyString(rec.region_id) ?? asNonEmptyString(rec.id);
+      if (!regId) continue;
+      const normalized = normalizePreviousRegionSnapshotEntry(rec);
+      if (normalized) {
+        result[regId] = normalized;
+      }
+    }
+    return result;
+  }
+  const map = asRecord(raw);
+  if (map) {
+    for (const [regId, val] of Object.entries(map)) {
+      const rec = asRecord(val);
+      if (!rec) continue;
+      const normalized = normalizePreviousRegionSnapshotEntry(rec);
+      if (normalized) {
+        result[regId] = normalized;
+      }
+    }
+  }
+  return result;
+}
+
 export function buildFemPolicyDiffRows(input: {
   objectDisplayName?: string | null;
   objectId: string | null;
@@ -441,10 +548,16 @@ export function buildFemPolicyDiffRows(input: {
 }): MeshPolicyDiffRow[] {
   const previousSnapshot = input.previousSnapshot;
   const rows: MeshPolicyDiffRow[] = [];
+  const prevObjects = normalizePreviousObjectSnapshots(previousSnapshot?.objects);
+  const prevRegions = normalizePreviousRegionSnapshots(previousSnapshot?.regions);
 
   if (input.objectId) {
-    const prevObjects = asRecord(previousSnapshot?.objects);
-    const prevObject = asRecord(prevObjects?.[input.objectId]);
+    const targetObj = input.sceneObjects?.find((obj) => obj.id === input.objectId);
+    const targetName = asNonEmptyString(targetObj?.name);
+    const prevObject =
+      prevObjects[input.objectId] ??
+      (targetName ? prevObjects[targetName] : undefined) ??
+      null;
     rows.push(
       ...diffMeshPolicies({
         current: prevObject,
@@ -478,71 +591,83 @@ export function buildFemPolicyDiffRows(input: {
     }),
   );
 
-  // Per-object override diffs (when snapshot tracks objects or on first build with authored overrides)
-  const prevObjects = asRecord(previousSnapshot?.objects);
-  if (prevObjects || !previousSnapshot) {
-    const sceneObjects = input.sceneObjects ?? [];
-    const seenIds = new Set<string>();
-    for (const obj of sceneObjects) {
-      const objId = asNonEmptyString(obj.id);
-      if (!objId) continue;
-      seenIds.add(objId);
-      const prevCfg = asRecord(prevObjects?.[objId]);
-      const nextCfg = asRecord(obj.mesh_config);
-      if (!prevCfg && !nextCfg) continue;
-      rows.push(
-        ...diffMeshPolicies({
-          current: prevCfg,
-          draft: nextCfg,
-          scope: "object",
-          scopeLabel: asNonEmptyString(obj.name) ?? objId,
-        }),
-      );
+  // Per-object override diffs: always diff scene objects against normalized
+  // canonical_policy_snapshot.objects (array or record, including empty []).
+  const sceneObjects = input.sceneObjects ?? [];
+  const seenObjectKeys = new Set<string>();
+  for (const obj of sceneObjects) {
+    const objId = asNonEmptyString(obj.id);
+    if (!objId) continue;
+    const objName = asNonEmptyString(obj.name);
+    let prevCfg: JsonObject | null = null;
+    if (prevObjects[objId]) {
+      prevCfg = prevObjects[objId]!;
+      seenObjectKeys.add(objId);
+    } else if (objName && prevObjects[objName]) {
+      prevCfg = prevObjects[objName]!;
+      seenObjectKeys.add(objName);
     }
-    if (prevObjects) {
-      for (const [objId, rawPrev] of Object.entries(prevObjects)) {
-        if (seenIds.has(objId)) continue;
-        const prevCfg = asRecord(rawPrev);
-        if (!prevCfg) continue;
-        rows.push(
-          ...diffMeshPolicies({
-            current: prevCfg,
-            draft: null,
-            scope: "object",
-            scopeLabel: objId,
-          }),
-        );
-      }
-    }
+    const nextCfg = resolveSceneObjectMeshConfig(obj);
+    if (!prevCfg && !nextCfg) continue;
+    rows.push(
+      ...diffMeshPolicies({
+        current: prevCfg,
+        draft: nextCfg,
+        scope: "object",
+        scopeLabel: objName ?? objId,
+      }),
+    );
+  }
+  for (const [objKey, prevCfg] of Object.entries(prevObjects)) {
+    if (seenObjectKeys.has(objKey)) continue;
+    rows.push(
+      ...diffMeshPolicies({
+        current: prevCfg,
+        draft: null,
+        scope: "object",
+        scopeLabel: objKey,
+      }),
+    );
   }
 
-  // Per-region mesh policy diffs (only when snapshot includes regions or region carries an explicit policy)
-  const prevRegions = asRecord(previousSnapshot?.regions);
-  if (prevRegions || !previousSnapshot) {
-    const sceneRegions = input.sceneRegions ?? [];
-    for (const reg of sceneRegions) {
-      const regId = asNonEmptyString(reg.region_id) ?? asNonEmptyString(reg.id);
-      if (!regId) continue;
-      const prevReg = asRecord(prevRegions?.[regId]);
-      const nextPolicy = asRecord(reg.mesh_policy);
-      const nextRealization = asNonEmptyString(reg.realization_policy);
-      const nextReg: JsonObject | null =
-        nextPolicy || nextRealization
-          ? {
-              ...(nextPolicy ?? {}),
-              ...(nextRealization ? { realization_policy: nextRealization } : {}),
-            }
-          : null;
-      if (!prevReg && !nextReg) continue;
-      rows.push(
-        ...diffMeshPolicies({
-          current: prevReg,
-          draft: nextReg,
-          scope: "region",
-          scopeLabel: asNonEmptyString(reg.name) ?? regId,
-        }),
-      );
-    }
+  // Per-region mesh policy diffs: always diff scene regions against normalized
+  // canonical_policy_snapshot.regions (array or record, including empty []).
+  const sceneRegions = input.sceneRegions ?? [];
+  const seenRegionIds = new Set<string>();
+  for (const reg of sceneRegions) {
+    const regId = asNonEmptyString(reg.region_id) ?? asNonEmptyString(reg.id);
+    if (!regId) continue;
+    seenRegionIds.add(regId);
+    const prevReg = prevRegions[regId] ?? null;
+    const nextPolicy = asRecord(reg.mesh_policy);
+    const nextRealization = asNonEmptyString(reg.realization_policy);
+    const nextReg: JsonObject | null =
+      nextPolicy || nextRealization
+        ? {
+            ...(nextPolicy ?? {}),
+            ...(nextRealization ? { realization_policy: nextRealization } : {}),
+          }
+        : null;
+    if (!prevReg && !nextReg) continue;
+    rows.push(
+      ...diffMeshPolicies({
+        current: prevReg,
+        draft: nextReg,
+        scope: "region",
+        scopeLabel: asNonEmptyString(reg.name) ?? regId,
+      }),
+    );
+  }
+  for (const [regId, prevReg] of Object.entries(prevRegions)) {
+    if (seenRegionIds.has(regId)) continue;
+    rows.push(
+      ...diffMeshPolicies({
+        current: prevReg,
+        draft: null,
+        scope: "region",
+        scopeLabel: regId,
+      }),
+    );
   }
 
   return rows.filter((row) => row.state !== "unchanged");

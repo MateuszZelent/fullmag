@@ -53,6 +53,10 @@ type FlatValue = string | number | boolean | null | typeof MISSING;
 const IGNORED_DIFF_LEAF_KEYS = new Set([
   "build_requested",
   "config_synchronized",
+  "geometry",
+  "geometry_name",
+  "object_id",
+  "object_name",
   "present",
   "revision",
   "schema_version",
@@ -98,6 +102,7 @@ function flatten(
 
 function primitiveValue(value: unknown): FlatValue {
   if (value === undefined || value === null) return MISSING;
+  if (Array.isArray(value) && value.length === 0) return MISSING;
   if (
     typeof value === "string" ||
     typeof value === "number" ||
@@ -160,6 +165,7 @@ function impactForPath(
     lower.includes("element_size") ||
     lower.includes("growth") ||
     lower.includes("resolution") ||
+    lower.includes("size_field") ||
     lower.includes("size_preset") ||
     lower.includes("size_factor") ||
     lower.includes("curvature") ||

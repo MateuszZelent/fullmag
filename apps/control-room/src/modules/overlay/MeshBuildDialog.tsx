@@ -61,6 +61,7 @@ import {
   buildLiveMeshBuildProgress,
   buildTechnicalDetails,
   resolveObjectDisplayName,
+  resolveSceneObjectMeshConfig,
 } from "./mesh-build/meshBuildDialogPresentation";
 import {
   initialMeshBuildDialogState,
@@ -303,7 +304,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
       : {
           objects: sceneObjects.map((obj) => ({
             id: obj.id,
-            mesh_config: (obj as { mesh_config?: unknown }).mesh_config ?? null,
+            mesh_config: resolveSceneObjectMeshConfig(obj),
           })),
           regions: sceneRegions.map((reg) => {
             const rec = asRecord(reg);

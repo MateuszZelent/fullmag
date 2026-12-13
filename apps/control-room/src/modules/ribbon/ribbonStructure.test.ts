@@ -771,7 +771,7 @@ describe("ribbon structure", () => {
 
     expect(source).toContain("--fm-ribbon-action-width");
     expect(source).toContain("-webkit-line-clamp: 2");
-    expect(source).toContain("overflow-wrap: anywhere");
+    expect(source).toContain("overflow-wrap: normal");
     expect(source).toContain(".fm-ribbon-group::before");
   });
 

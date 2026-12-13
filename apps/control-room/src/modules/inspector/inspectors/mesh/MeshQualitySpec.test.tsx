@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => ({
     },
     statistics: null,
   } as Record<string, unknown>,
+  sharedQualityData: null as Record<string, unknown> | null,
   semanticsData: {
     mesh_build_diagnostics: {
       mesh_statistics: {
@@ -75,7 +76,11 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", async (importOriginal) 
     }),
     useMeshSemanticsResource: () => ({ data: mocks.semanticsData, status: "ready", error: null }),
     useMeshSharedDomainReportResource: () => ({ data: null, status: "idle", error: null }),
-    useMeshSharedDomainQualityResource: () => ({ data: null, status: "idle", error: null }),
+    useMeshSharedDomainQualityResource: () => ({
+      data: mocks.sharedQualityData,
+      status: mocks.sharedQualityData ? "ready" : "idle",
+      error: null,
+    }),
     useMeshSharedDomainManifestResource: () => ({
       data: mocks.manifestData,
       status: "ready",
@@ -181,6 +186,92 @@ describe("MeshQualityInspectorSpecPanel", () => {
       expect(html).not.toContain("pure tetrahedral mesh");
     } finally {
       mocks.manifestData = prevManifest;
+    }
+  });
+
+  it("maps unknown/pending checks to Pending (never Passed) and prefers revision-matched quality metrics (MO-6)", () => {
+    const prevGates = mocks.qualityGatesData;
+    const prevSemantics = mocks.semanticsData;
+    const prevSharedQuality = mocks.sharedQualityData;
+    try {
+      // Case 1: No mesh built yet -> checks have status "unknown", zero metrics -> Pending
+      mocks.qualityGatesData = {
+        revision: 5,
+        gates: {
+          checks: [{ id: "min_sicn", status: "unknown", value: null }],
+        },
+        statistics: null,
+      };
+      mocks.semanticsData = {};
+      mocks.sharedQualityData = null;
+
+      const emptyHtml = renderToStaticMarkup(
+        <MeshQualityInspectorSpecPanel
+          selection={{
+            kind: "mesh.quality",
+            label: "Quality Gates",
+            nodeId: "model:mesh:quality",
+            objectId: null,
+            ref: null,
+          }}
+        />,
+      );
+      expect(mocks.capturedSpec?.identity.statePill({ metric: "all" })).toEqual({
+        label: "Pending",
+        tone: "neutral",
+      });
+      expect(emptyHtml).toContain("pending");
+      expect(emptyHtml.toLowerCase()).not.toContain("unknown");
+
+      // Case 2: Stale semantics (rev 3, 9999 elems) vs fresh sharedQuality (rev 5, 2049 elems)
+      mocks.qualityGatesData = {
+        revision: 5,
+        gates: { checks: [{ id: "min_sicn", status: "pass", value: "0.61" }] },
+        statistics: { element_count: 2049 },
+      };
+      mocks.semanticsData = {
+        revision: 3,
+        mesh_build_diagnostics: {
+          mesh_statistics: {
+            global: {
+              element_count: 9999,
+              sicn: { min: 0.11, mean: 0.5, max: 0.9, p05: 0.2, threshold: 0.1, histogram: [] },
+            },
+          },
+        },
+      };
+      mocks.sharedQualityData = {
+        revision: 5,
+        quality: {
+          global: {
+            element_count: 2049,
+            sicn: { min: 0.61, mean: 0.85, max: 1.0, p05: 0.72, threshold: 0.1, histogram: [] },
+          },
+        },
+      };
+
+      renderToStaticMarkup(
+        <MeshQualityInspectorSpecPanel
+          selection={{
+            kind: "mesh.quality",
+            label: "Quality Gates",
+            nodeId: "model:mesh:quality",
+            objectId: null,
+            ref: null,
+          }}
+        />,
+      );
+      const spec = mocks.capturedSpec as unknown as {
+        facts: () => Array<{ id: string; value: string | null }>;
+      };
+      const elemFact = spec.facts().find((f) => f.id === "elements");
+      const minFact = spec.facts().find((f) => f.id === "min-q");
+      expect(elemFact?.value).toBe("2,049");
+      expect(minFact?.value).toBe("0.610");
+    } finally {
+      mocks.qualityGatesData = prevGates;
+      mocks.semanticsData = prevSemantics;
+      mocks.sharedQualityData = prevSharedQuality;
     }
   });
 });

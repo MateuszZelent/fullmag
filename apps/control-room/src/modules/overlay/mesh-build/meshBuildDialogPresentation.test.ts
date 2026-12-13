@@ -6,7 +6,9 @@ import {
   buildLiveMeshBuildProgress,
   buildTechnicalDetails,
   resolveObjectDisplayName,
+  resolveSceneObjectMeshConfig,
 } from "./meshBuildDialogPresentation";
+import { formatPolicyValue } from "./MeshBuildParameterDiff";
 
 describe("meshBuildDialogPresentation", () => {
   it("resolves human object display names instead of raw slugs", () => {
@@ -181,6 +183,165 @@ describe("meshBuildDialogPresentation", () => {
       { label: "Mesh revision", value: "Rev 4" },
       { label: "Scene revision", value: "Rev 15" },
       { label: "Policy baseline", value: "No prior build baseline" },
+    ]);
+  });
+
+  it("reads object_mesh/mesh_override overrides, summarizes heterogeneous mixed strategies, and formats size_fields cleanly (MO-7a/b)", () => {
+    const objHex = {
+      id: "bottom-fm",
+      name: "bottom_fm",
+      object_mesh: { hmax: 6e-9, mesh_strategy: "swept_hex", through_thickness_elements: 2 },
+    };
+    const objFree = {
+      id: "top-fm",
+      name: "top_fm",
+      mesh_override: { hmax: 16e-9, mesh_strategy: "free_tetrahedral" },
+    };
+    expect(resolveSceneObjectMeshConfig(objHex)).toEqual(objHex.object_mesh);
+    expect(resolveSceneObjectMeshConfig(objFree)).toEqual(objFree.mesh_override);
+
+    const mixedCards = buildFemHeroCards({
+      currentManifest: null,
+      currentQuality: null,
+      meshRevision: null,
+      objectId: null,
+      objects: [objHex, objFree],
+      sharedPolicy: { config: { order: 1 } },
+    });
+    expect(mixedCards.find((c) => c.id === "topology")?.value).toBe(
+      "P1 Mixed · Swept hex + Free tet",
+    );
+
+    const prismThinCards = buildFemHeroCards({
+      currentManifest: null,
+      currentQuality: null,
+      meshRevision: null,
+      objectId: null,
+      objects: [
+        { id: "bottom-fm", object_mesh: { mesh_strategy: "swept_prism" } },
+        { id: "top-fm", object_mesh: { mesh_strategy: "thin_film_tetrahedral" } },
+      ],
+      sharedPolicy: { config: { order: 1 } },
+    });
+    expect(prismThinCards.find((c) => c.id === "topology")?.value).toBe(
+      "P1 Mixed · Swept prism + Thin-film tet",
+    );
+
+    const diffRows = buildFemPolicyDiffRows({
+      objectId: null,
+      objectPolicyConfig: null,
+      previousSnapshot: null,
+      sceneObjects: [objHex, objFree],
+      sceneRegions: [],
+      sharedPolicyConfig: {
+        size_fields: [{ kind: "box", v_in: 3e-9, v_out: 18e-9 }],
+      },
+      universePolicyConfig: null,
+    });
+    expect(diffRows.some((r) => r.scope === "object" && r.scopeLabel === "bottom_fm" && r.path === "mesh_strategy")).toBe(true);
+    const sizeFieldRow = diffRows.find((r) => r.path === "size_fields");
+    expect(sizeFieldRow).toBeDefined();
+    expect(sizeFieldRow?.impact).toBe("resolution");
+    expect(formatPolicyValue("size_fields", sizeFieldRow!.draftValue)).toBe("1 field (Box)");
+    expect(formatPolicyValue("size_fields", "[]")).toBe("None");
+  });
+
+  it("diffs backend array-shaped canonical_policy_snapshot.objects and .regions on rebuild without bogus identity or empty-array rows (MO-7b)", () => {
+    // Case 1: previous snapshot has empty objects: [] and regions: [] -> adding size_fields & region policy on rebuild
+    const addedRows = buildFemPolicyDiffRows({
+      objectId: null,
+      objectPolicyConfig: null,
+      previousSnapshot: {
+        objects: [],
+        regions: [],
+        shared_domain: { hmax: 18e-9, size_fields: [] },
+        universe: { mode: "auto" },
+      },
+      sceneObjects: [
+        {
+          id: "bottom-fm-1",
+          name: "bottom_fm",
+          object_mesh: {
+            mesh_strategy: "swept_hex",
+            size_fields: [{ kind: "box", v_in: 3e-9, v_out: 18e-9 }],
+          },
+        },
+      ],
+      sceneRegions: [
+        {
+          mesh_policy: { maximum_element_size: 2.6e-9 },
+          name: "Center Graded",
+          realization_policy: "project",
+          region_id: "center_graded",
+        },
+      ],
+      sharedPolicyConfig: { hmax: 18e-9 },
+      universePolicyConfig: { mode: "auto" },
+    });
+
+    expect(
+      addedRows.map((r) => [r.scope, r.scopeLabel, r.path, r.state]),
+    ).toEqual([
+      ["object", "bottom_fm", "mesh_strategy", "added"],
+      ["object", "bottom_fm", "size_fields", "added"],
+      ["region", "Center Graded", "maximum_element_size", "added"],
+      ["region", "Center Graded", "realization_policy", "added"],
+    ]);
+
+    // Case 2: previous snapshot has populated per_geometry & object_regions arrays -> strategy change & no bogus geometry/object_id/[] rows
+    const changedRows = buildFemPolicyDiffRows({
+      objectId: null,
+      objectPolicyConfig: null,
+      previousSnapshot: {
+        objects: [
+          {
+            geometry: "bottom_fm",
+            geometry_name: "bottom_fm",
+            mesh_strategy: "free_tetrahedral",
+            object_id: "bottom-fm-1",
+            object_name: "bottom_fm",
+            size_fields: [],
+          },
+        ],
+        regions: [
+          {
+            mesh_policy: { maximum_element_size: 4e-9 },
+            owner_geometry_name: "bottom_fm",
+            owner_object: "bottom-fm-1",
+            realization_policy: "conformal",
+            region_id: "center_graded",
+          },
+        ],
+        shared_domain: { hmax: 18e-9 },
+        universe: { mode: "auto" },
+      },
+      sceneObjects: [
+        {
+          id: "bottom-fm-1",
+          name: "bottom_fm",
+          object_mesh: {
+            mesh_strategy: "swept_prism",
+          },
+        },
+      ],
+      sceneRegions: [
+        {
+          mesh_policy: { maximum_element_size: 2.6e-9 },
+          name: "Center Graded",
+          realization_policy: "project",
+          region_id: "center_graded",
+        },
+      ],
+      sharedPolicyConfig: { hmax: 18e-9 },
+      universePolicyConfig: { mode: "auto" },
+    });
+
+    expect(
+      changedRows.map((r) => [r.scope, r.scopeLabel, r.path, r.state]),
+    ).toEqual([
+      ["object", "bottom_fm", "mesh_strategy", "changed"],
+      ["region", "Center Graded", "maximum_element_size", "changed"],
+      ["region", "Center Graded", "realization_policy", "changed"],
     ]);
   });
 });

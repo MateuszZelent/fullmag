@@ -68,8 +68,10 @@ import {
   MESHING_OBJECT_TOPOLOGY_PATH,
   MESHING_PERIODIC_PAIRS_PATH,
   MESHING_SHARED_DOMAIN_MANIFEST_PATH,
+  MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH,
   MESHING_SHARED_DOMAIN_QUALITY_PATH,
   MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
+  MESHING_SHARED_DOMAIN_REPORT_PATH,
   MESHING_UNIVERSE_QUALITY_PATH,
   MESHING_UNIVERSE_REPORT_PATH,
   MESHING_SUMMARY_PATH,
@@ -627,6 +629,18 @@ describe("RealtimeInvalidationBridge", () => {
       dependentRevision(MODEL_SCENE_PATH, 12),
     );
     expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(
+      dependentRevision(MODEL_SCENE_PATH, 12),
+    );
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH)).toBe(
+      dependentRevision(MODEL_SCENE_PATH, 12),
+    );
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_QUALITY_PATH)).toBe(
+      dependentRevision(MODEL_SCENE_PATH, 12),
+    );
+    expect(resources.getRevision(MESHING_SHARED_DOMAIN_REPORT_PATH)).toBe(
+      dependentRevision(MODEL_SCENE_PATH, 12),
+    );
+    expect(resources.getRevision(MESHING_SUMMARY_PATH)).toBe(
       dependentRevision(MODEL_SCENE_PATH, 12),
     );
     expect(resources.getRevision("session:status")).toBe(

@@ -59,6 +59,7 @@ const PARAM_LABELS: Record<string, string> = {
   realization_policy: "Region realization",
   size: "Manual Airbox size",
   size_factor: "Size factor",
+  size_fields: "Size fields",
   size_preset: "Size preset",
   smoothing_steps: "Smoothing steps",
   surface_sampling: "Surface sampling",
@@ -204,16 +205,44 @@ export function formatPolicyValue(path: string, value: string): string {
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
     try {
       const parsed = JSON.parse(trimmed) as unknown;
-      if (
-        Array.isArray(parsed) &&
-        parsed.every((entry) => typeof entry === "number" && Number.isFinite(entry))
-      ) {
-        const formatted = parsed.map((entry) =>
-          parameter && LENGTH_PARAMETERS.has(parameter)
-            ? formatLength(entry)
-            : trimPrecision(entry),
-        );
-        return formatted.join(" × ");
+      if (Array.isArray(parsed)) {
+        if (parsed.length === 0) return "None";
+        if (
+          parsed.every((entry) => typeof entry === "number" && Number.isFinite(entry))
+        ) {
+          const formatted = parsed.map((entry) =>
+            parameter && LENGTH_PARAMETERS.has(parameter)
+              ? formatLength(entry)
+              : trimPrecision(entry),
+          );
+          return formatted.join(" × ");
+        }
+        if (
+          parameter === "size_fields" ||
+          parsed.every(
+            (entry) => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry),
+          )
+        ) {
+          const kinds = parsed
+            .map((entry) => {
+              const rec = entry as Record<string, unknown>;
+              const rawKind =
+                typeof rec.kind === "string"
+                  ? rec.kind
+                  : typeof rec.type === "string"
+                    ? rec.type
+                    : null;
+              if (!rawKind) return null;
+              const label = formatEnumFallback(rawKind);
+              return label.charAt(0).toUpperCase() + label.slice(1);
+            })
+            .filter((kind): kind is string => Boolean(kind));
+          const uniqueKinds = [...new Set(kinds)];
+          const noun = parsed.length === 1 ? "field" : "fields";
+          return uniqueKinds.length > 0
+            ? `${parsed.length} ${noun} (${uniqueKinds.join(", ")})`
+            : `${parsed.length} ${noun}`;
+        }
       }
     } catch {
       // Keep original string if not valid JSON numeric array.

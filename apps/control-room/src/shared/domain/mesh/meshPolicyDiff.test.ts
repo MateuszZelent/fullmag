@@ -97,4 +97,27 @@ describe("mesh policy diff", () => {
     expect(rows.some((row) => row.path.includes("resolved_"))).toBe(false);
     expect(rows.every((row) => (row.impact as string) !== "unknown")).toBe(true);
   });
+
+  it("treats empty arrays as unset and ignores backend per_geometry identity keys (MO-7b)", () => {
+    const rows = diffMeshPolicies({
+      current: {
+        geometry: "bottom_fm",
+        geometry_name: "bottom_fm",
+        mesh_strategy: "free_tetrahedral",
+        object_id: "bottom-fm-1",
+        object_name: "bottom_fm",
+        size_fields: [],
+      },
+      draft: {
+        mesh_strategy: "swept_hex",
+      },
+      scope: "object",
+      scopeLabel: "bottom_fm",
+    });
+
+    const changed = rows.filter((row) => row.state !== "unchanged");
+    expect(changed.map((row) => [row.path, row.currentValue, row.draftValue])).toEqual([
+      ["mesh_strategy", "free_tetrahedral", "swept_hex"],
+    ]);
+  });
 });

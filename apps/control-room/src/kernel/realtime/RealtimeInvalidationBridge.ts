@@ -1136,9 +1136,14 @@ export class RealtimeInvalidationBridge {
     this.resources.invalidate(MODEL_EXTERNAL_CIRCUITS_PATH, dependentRevision);
     this.resources.invalidate(MODEL_READINESS_PATH, dependentRevision);
     this.resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, dependentRevision);
-    // Mesh policies are projections of the scene document; their revision is
-    // the mesh revision that the policy PUT routes check as expected_revision.
+    // Mesh policies and quality projections follow scene/mesh updates; invalidating
+    // quality gates, quality stats, report, and summary alongside semantics prevents
+    // stale enclosing-revision certificate mismatches after scene mutations (MO-6).
     this.resources.invalidate(MESHING_SEMANTICS_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_REPORT_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SUMMARY_PATH, dependentRevision);
     this.resources.invalidate(MESHING_UNIVERSE_POLICY_PATH, dependentRevision);
     this.resources.invalidate(MESHING_SHARED_DOMAIN_POLICY_PATH, dependentRevision);
     this.resources.invalidatePrefix(

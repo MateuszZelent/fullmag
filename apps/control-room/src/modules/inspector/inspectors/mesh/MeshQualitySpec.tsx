@@ -160,13 +160,15 @@ export function MeshQualityInspectorSpecPanel({
     const rawChecks = Array.isArray(gatesObj?.checks) ? gatesObj.checks : [];
     return rawChecks.map((entry, index) => {
       const c = asRecord(entry) ?? {};
-      const rawStatus = (asString(c.status) ?? "pass").toLowerCase();
-      const status: "pass" | "warn" | "failed" =
-        rawStatus.includes("fail") || rawStatus.includes("reject")
+      const rawStatus = (asString(c.status) ?? "pending").toLowerCase();
+      const status: "pass" | "warn" | "failed" | "pending" =
+        rawStatus.includes("fail") || rawStatus.includes("reject") || rawStatus.includes("err")
           ? "failed"
           : rawStatus.includes("warn")
             ? "warn"
-            : "pass";
+            : rawStatus.includes("pass") || rawStatus === "ok" || rawStatus === "qualified"
+              ? "pass"
+              : "pending";
       return {
         id: asString(c.id) ?? `check_${index}`,
         status,
@@ -176,20 +178,67 @@ export function MeshQualityInspectorSpecPanel({
   }, [rawData?.gates]);
 
   const qualityStatistics = useMemo<MeshQualityStatistics | null>(() => {
-    const primarySource =
-      asRecord(asRecord(semanticsRes.data)?.mesh_build_diagnostics)?.mesh_statistics ??
-      asRecord(asRecord(sharedReportRes.data)?.report)?.mesh_statistics ??
-      asRecord(sharedQualityRes.data)?.quality ??
-      null;
-    const normalizedPrimary = normalizeMeshQualityStatistics(primarySource);
-    if (normalizedPrimary && normalizedPrimary.metrics.length > 0) {
-      return normalizedPrimary;
+    const extractRevision = (resource: unknown): number | null => {
+      const rec = asRecord(resource);
+      return asNumber(rec?.revision) ?? asNumber(rec?.mesh_revision);
+    };
+    const candidates: Array<{
+      revision: number | null;
+      stats: MeshQualityStatistics | null;
+    }> = [
+      {
+        revision: extractRevision(semanticsRes.data),
+        stats: normalizeMeshQualityStatistics(
+          asRecord(asRecord(semanticsRes.data)?.mesh_build_diagnostics)?.mesh_statistics ?? null,
+        ),
+      },
+      {
+        revision: extractRevision(sharedReportRes.data),
+        stats: normalizeMeshQualityStatistics(
+          asRecord(asRecord(sharedReportRes.data)?.report)?.mesh_statistics ?? null,
+        ),
+      },
+      {
+        revision: extractRevision(sharedQualityRes.data),
+        stats: normalizeMeshQualityStatistics(
+          asRecord(sharedQualityRes.data)?.quality ?? null,
+        ),
+      },
+      {
+        revision: extractRevision(rawData),
+        stats: adaptQualityGatesStatisticsFallback(asRecord(rawData?.statistics)),
+      },
+    ];
+    // Prefer candidates explicitly stamped with currentMeshRevision so a stale
+    // semantics or quality projection never overrides the current build (MO-6).
+    if (currentMeshRevision !== null) {
+      const exactWithMetrics = candidates.find(
+        (candidate) =>
+          candidate.revision === currentMeshRevision &&
+          candidate.stats !== null &&
+          candidate.stats.metrics.length > 0,
+      );
+      if (exactWithMetrics?.stats) return exactWithMetrics.stats;
     }
-    return (
-      adaptQualityGatesStatisticsFallback(asRecord(rawData?.statistics)) ??
-      normalizedPrimary
+    const eligible = candidates.filter(
+      (candidate) =>
+        currentMeshRevision === null ||
+        candidate.revision === null ||
+        candidate.revision === currentMeshRevision,
     );
-  }, [rawData?.statistics, semanticsRes.data, sharedQualityRes.data, sharedReportRes.data]);
+    const firstWithMetrics = eligible.find(
+      (candidate) => candidate.stats !== null && candidate.stats.metrics.length > 0,
+    );
+    if (firstWithMetrics?.stats) return firstWithMetrics.stats;
+    const firstNonNull = eligible.find((candidate) => candidate.stats !== null);
+    return firstNonNull?.stats ?? null;
+  }, [
+    currentMeshRevision,
+    rawData,
+    semanticsRes.data,
+    sharedQualityRes.data,
+    sharedReportRes.data,
+  ]);
 
   const refinementState = useMemo(
     () => resolveMeshQualityRefinementState(qualityStatistics),
@@ -295,6 +344,10 @@ export function MeshQualityInspectorSpecPanel({
   );
 
   const statsRec = asRecord(rawData?.statistics);
+  const manifestTopology = asRecord(asRecord(manifestRes.data)?.topology_counts);
+  const manifestElementCount =
+    asNumber(manifestTopology?.element_count) ??
+    asNumber(asRecord(manifestRes.data)?.element_count);
   const minQuality =
     qualityStatistics?.metrics[0]?.min ?? asNumber(statsRec?.min_quality);
   const p05Quality =
@@ -302,13 +355,16 @@ export function MeshQualityInspectorSpecPanel({
   const meanEdgeM =
     qualityStatistics?.edgeLength?.mean ?? asNumber(statsRec?.mean_edge_length_m);
   const elementCount =
-    qualityStatistics?.elementCount ?? asNumber(statsRec?.element_count);
+    qualityStatistics?.elementCount ??
+    asNumber(statsRec?.element_count) ??
+    manifestElementCount;
 
   const hasFailure =
     mixedCertificate.status === "rejected" ||
     mixedCertificate.familyGates.some((g) => g.status === "failed") ||
     checks.some((c) => c.status === "failed");
   const hasWarning = checks.some((c) => c.status === "warn");
+  const hasPassedCheck = checks.some((c) => c.status === "pass");
 
   const cellFamilyCounts = useMemo(() => {
     const manifestRecord = asRecord(manifestRes.data);
@@ -418,7 +474,7 @@ export function MeshQualityInspectorSpecPanel({
           }
           if (hasWarning) return { label: "Warning", tone: "warn" };
           if (
-            checks.length > 0 ||
+            hasPassedCheck ||
             (qualityStatistics !== null && qualityStatistics.metrics.length > 0)
           ) {
             return { label: "Passed", tone: "ok" };
@@ -563,6 +619,7 @@ export function MeshQualityInspectorSpecPanel({
       handleSelectWorstElement,
       hasFailure,
       hasMixedTopology,
+      hasPassedCheck,
       hasWarning,
       isMixedFailure,
       meanEdgeM,

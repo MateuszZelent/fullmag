@@ -252,7 +252,7 @@ export function QualityGatesSpecView({
   mixedCertificate,
 }: {
   cellFamilyCounts?: QualityCellFamilyCounts;
-  checks: readonly { id: string; status: "pass" | "warn" | "failed"; value: string }[];
+  checks: readonly { id: string; status: "pass" | "warn" | "failed" | "pending"; value: string }[];
   gates: readonly MixedCertificateFamilyGate[];
   isMixedTopology?: boolean;
   mixedCertificate: MixedCertificateQualityPresentation;

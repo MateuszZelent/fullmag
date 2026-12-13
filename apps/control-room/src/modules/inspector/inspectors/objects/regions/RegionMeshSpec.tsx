@@ -101,6 +101,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
   const activeLane = useActiveLaneCapabilities();
   const sessionScopeKey = useRegionSessionScopeKey(kernel);
   const [buildPending, setBuildPending] = useState(false);
+  const [resetPending, setResetPending] = useState(false);
   const [buildFeedbackError, setBuildFeedbackError] = useState<string | null>(null);
   const [controllerSlot] = useState(createRegionControllerSlot);
   const sessionStatusData = useSessionStatusSelector((s) => s.data, {
@@ -354,6 +355,36 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
     ],
   );
 
+  const handleResetToInherited = useCallback(
+    async (
+      draft: RegionMeshPolicyDraft,
+      patchDraft: (patch: Partial<RegionMeshPolicyDraft>) => void,
+    ) => {
+      if (resetPending || buildPending) return;
+      const nextDraft: RegionMeshPolicyDraft = {
+        ...draft,
+        realizationMode: "inherit",
+        enableMeshPolicy: false,
+      };
+      patchDraft({ realizationMode: "inherit", enableMeshPolicy: false });
+      setResetPending(true);
+      setBuildFeedbackError(null);
+      try {
+        await commitMeshDraft(nextDraft);
+        controllerSlot.acknowledgeCommitted();
+      } catch (error) {
+        setBuildFeedbackError(
+          error instanceof Error
+            ? error.message
+            : "Failed to reset region mesh policy to inherited.",
+        );
+      } finally {
+        setResetPending(false);
+      }
+    },
+    [buildPending, commitMeshDraft, controllerSlot, resetPending],
+  );
+
   const meshPolicySupported = useMemo(() => {
     if (!femLane) return true;
     const rawLane = activeLane as unknown as Record<string, unknown> | null | undefined;
@@ -567,7 +598,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
               options: [
                 { value: "inherit", label: "Inherit" },
                 { value: "conformal", label: "Conformal" },
-                { value: "project", label: "Project" },
+                { value: "project", label: "Graded (project)" },
               ],
             },
             {
@@ -813,18 +844,16 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
           footer: (ctx) =>
             ctx.draft.enableMeshPolicy || ctx.draft.realizationMode !== "inherit" ? (
               <Button
+                disabled={resetPending || buildPending}
                 size="sm"
                 type="button"
                 variant="ghost"
-                onClick={() =>
-                  ctx.patchDraft({
-                    realizationMode: "inherit",
-                    enableMeshPolicy: false,
-                  })
-                }
+                onClick={() => {
+                  void handleResetToInherited(ctx.draft, ctx.patchDraft);
+                }}
               >
                 <RotateCcw aria-hidden="true" size={12} />
-                <span>Reset to Inherited</span>
+                <span>{resetPending ? "Resetting\u2026" : "Reset to Inherited"}</span>
               </Button>
             ) : null,
         },
@@ -881,6 +910,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       femMembership.data,
       femQuality.status,
       handleBuildRegionMesh,
+      handleResetToInherited,
       hoverSizeDistributionBin,
       meshLaneInfo.factValue,
       meshLaneInfo.lane,
@@ -888,6 +918,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       objectId,
       qualityStatistics,
       regionId,
+      resetPending,
     ],
   );
 
