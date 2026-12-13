@@ -719,10 +719,23 @@ fn bind_mesh_asset(
     for marker in &mut asset.region_markers {
         marker.geometry_name = names[&marker.geometry_name].clone();
     }
+    let automatic_mesh_result = asset.build_report.as_ref().and_then(|report| {
+        report
+            .operation_statuses
+            .iter()
+            .find(|status| status.kind == "automatic_mesh")
+            .and_then(|status| (!status.details.is_empty()).then(|| Value::Object(status.details.clone())))
+    });
     problem.geometry_assets = Some(fullmag_ir::GeometryAssetsIR {
         fem_domain_mesh_asset: Some(asset),
         ..Default::default()
     });
+    if let Some(result) = automatic_mesh_result {
+        problem
+            .problem_meta
+            .runtime_metadata
+            .insert("automatic_mesh_result".into(), result);
+    }
     problem
         .problem_meta
         .runtime_metadata
@@ -770,6 +783,29 @@ pub(crate) fn bind_geometry_for_prepared_fields(
     Ok(())
 }
 
+fn automatic_mesh_physics_signature(problem: &ProblemIR) -> Result<Value, ApiError> {
+    let demag_terms: Vec<&fullmag_ir::EnergyTermIR> = problem
+        .energy_terms
+        .iter()
+        .filter(|term| matches!(term, fullmag_ir::EnergyTermIR::Demag { .. }))
+        .collect();
+    serde_json::to_value(json!({
+        "magnets": &problem.magnets,
+        "materials": &problem.materials,
+        "demag_terms": demag_terms,
+    }))
+    .map_err(|error| ApiError::internal(format!("failed to encode automatic-mesh physics signature: {error}")))
+}
+
+fn scene_has_stage_magnetization_override(scene: &SceneDocument) -> bool {
+    scene.study.stages.iter().any(|stage| {
+        stage
+            .extra
+            .get("stage_magnetization_assignments")
+            .is_some_and(|val| !val.is_null() && val != &json!({}) && val != &json!([]))
+    })
+}
+
 pub(crate) fn bind_reused_geometry_to_inputs(
     repo_root: &Path,
     scene: &SceneDocument,
@@ -777,6 +813,11 @@ pub(crate) fn bind_reused_geometry_to_inputs(
     provenance: &Value,
     inputs: &mut [fullmag_application::StudyStepExecutionInput],
 ) -> Result<bool, ApiError> {
+    let has_automatic = scene.study.automatic_mesh.is_some();
+    if has_automatic && scene_has_stage_magnetization_override(scene) {
+        return Ok(false);
+    }
+    let mut baseline_auto_physics: Option<Value> = None;
     let mut recipes = Vec::with_capacity(inputs.len());
     let mut geometry_names = Vec::with_capacity(inputs.len());
     for input in inputs.iter() {
@@ -797,13 +838,25 @@ pub(crate) fn bind_reused_geometry_to_inputs(
         {
             return Ok(false);
         }
-        let Some(hints) = problem
+        if has_automatic {
+            let signature = automatic_mesh_physics_signature(problem)?;
+            if let Some(expected) = baseline_auto_physics.as_ref() {
+                if expected != &signature {
+                    return Ok(false);
+                }
+            } else {
+                baseline_auto_physics = Some(signature);
+            }
+        }
+        let (hint_order, hint_hmax, hint_mesh) = match problem
             .backend_policy
             .discretization_hints
             .as_ref()
             .and_then(|hints| hints.fem.as_ref())
-        else {
-            return Ok(false);
+        {
+            Some(hints) => (hints.order, Some(hints.hmax), hints.mesh.clone()),
+            None if has_automatic => (1, None, None),
+            None => return Ok(false),
         };
         let Some(owner_to_geometry) = geometry_names_by_owner(problem, asset) else {
             return Ok(false);
@@ -814,9 +867,9 @@ pub(crate) fn bind_reused_geometry_to_inputs(
             .collect::<BTreeMap<_, _>>();
         let metadata = &problem.problem_meta.runtime_metadata;
         recipes.push(json!({
-            "order": hints.order,
-            "hmax": hints.hmax,
-            "mesh": hints.mesh,
+            "order": hint_order,
+            "hmax": hint_hmax,
+            "mesh": hint_mesh,
             "geometries": problem.geometry.entries,
             "geometry_object_ids": geometry_to_owner,
             "object_regions": problem.object_regions,
@@ -2769,6 +2822,287 @@ mod tests {
         assert!(
             snapshot.field_catalog_revision > old_catalog_rev,
             "field_catalog_revision must bump when stale fields are retired"
+        );
+    }
+
+    #[test]
+    fn mo11b_automatic_mesh_study_reuses_published_cas_asset_after_adding_relax_stage() {
+        let mut scene: SceneDocument = serde_json::from_value(json!({
+            "version": "scene.v2",
+            "revision": 25,
+            "study": {
+                "requested_backend": "fem",
+                "requested_device": "cpu",
+                "demag_enabled": true,
+                "exchange_enabled": true,
+                "shared_domain_mesh": {
+                    "hmax": "",
+                    "maximum_element_size": null,
+                    "order": 1
+                },
+                "mesh_defaults": {
+                    "hmax": "",
+                    "maximum_element_size": null,
+                    "order": 1
+                },
+                "universe_mesh": {
+                    "mode": "auto"
+                },
+                "automatic_mesh": {
+                    "airbox": {
+                        "field_atol": 3000.0,
+                        "field_rtol": 0.08,
+                        "max_dofs": 25000
+                    },
+                    "body_object_ids": []
+                },
+                "stages": []
+            },
+            "universe": {
+                "mode": "auto"
+            },
+            "materials": [{
+                "id": "mat-1",
+                "name": "Permalloy",
+                "properties": { "Ms": 800e3, "Aex": 13e-12, "alpha": 0.5 }
+            }],
+            "magnetization_assets": [{
+                "id": "mag-1",
+                "name": "UniformX",
+                "kind": "uniform",
+                "direction": [1.0, 0.0, 0.0]
+            }],
+            "objects": [
+                {
+                    "id": "bot-box",
+                    "name": "bottom_box",
+                    "role": "magnet",
+                    "enabled": true,
+                    "material_ref": "mat-1",
+                    "magnetization_ref": "mag-1",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": { "size": [60e-9, 40e-9, 16e-9] }
+                    },
+                    "transform": { "translation": [0.0, 0.0, -14e-9] },
+                    "regions": [{
+                        "region_id": "core_graded",
+                        "name": "core_graded",
+                        "owner_object": "bot-box",
+                        "enabled": true,
+                        "priority": 0,
+                        "frame": "object",
+                        "shape": {
+                            "kind": "box",
+                            "center": [0.0, 0.0, 0.0],
+                            "size": [30e-9, 20e-9, 12e-9]
+                        },
+                        "realization_policy": "inherit",
+                        "mesh_policy": null
+                    }]
+                },
+                {
+                    "id": "top-box",
+                    "name": "top_box",
+                    "role": "magnet",
+                    "enabled": true,
+                    "material_ref": "mat-1",
+                    "magnetization_ref": "mag-1",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": { "size": [60e-9, 40e-9, 16e-9] }
+                    },
+                    "transform": { "translation": [0.0, 0.0, 14e-9] }
+                }
+            ]
+        }))
+        .unwrap();
+
+        let input_sha = mesh_input_sha256(&scene, &geometry_only_mesh_payload(&scene).unwrap());
+        let mut mesh = MeshIR::default();
+        mesh.mesh_name = MESH_NAME.into();
+        mesh.nodes = vec![
+            [0.0, 0.0, -14e-9],
+            [1e-8, 0.0, -14e-9],
+            [0.0, 1e-8, -14e-9],
+            [0.0, 0.0, -6e-9],
+            [0.0, 0.0, 14e-9],
+            [1e-8, 0.0, 14e-9],
+            [0.0, 1e-8, 14e-9],
+            [0.0, 0.0, 22e-9],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3], [4, 5, 6, 7]]);
+        mesh.element_markers = vec![1, 2];
+        let build_report: fullmag_ir::FemSharedDomainBuildReportIR = serde_json::from_value(json!({
+            "build_mode": "conformal_occ",
+            "degraded": false,
+            "fallbacks_triggered": [],
+            "operation_statuses": [{
+                "kind": "automatic_mesh",
+                "scope": "global",
+                "requested": true,
+                "status": "applied",
+                "details": {
+                    "selected_attempt": 1,
+                    "effective_settings": { "algorithm_3d": 1, "optimize": "Netgen" }
+                }
+            }]
+        }))
+        .unwrap();
+        let asset = FemDomainMeshAssetIR {
+            mesh_source: None,
+            mesh: Some(mesh.clone()),
+            region_markers: vec![
+                FemDomainRegionMarkerIR {
+                    geometry_name: "bot-box".into(),
+                    marker: 1,
+                },
+                FemDomainRegionMarkerIR {
+                    geometry_name: "top-box".into(),
+                    marker: 2,
+                },
+            ],
+            object_region_markers: vec![],
+            build_report: Some(build_report.clone()),
+        };
+
+        let request = serde_json::from_value(json!({"session_id": "mo11b-auto-reuse"})).unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let fem_payload = fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(
+            &mesh,
+            &[],
+            &[],
+            Some(build_report),
+        );
+        snapshot.mesh_workspace = Some(
+            json!({
+                "geometry_input_binding": geometry_input_binding(&fem_payload, &input_sha),
+                "mesh_summary": { "source_kind": "geometry_only_shared_domain" },
+                "last_build_summary": { "source_scene_revision": 25 }
+            })
+            .into(),
+        );
+        snapshot.fem_mesh = Some(fem_payload.into());
+
+        // Add Study -> Stages -> Relax 1 and bump scene.revision from 25 -> 28.
+        scene.revision = 28;
+        scene.study.stages = vec![serde_json::from_value(json!({
+            "kind": "relax",
+            "entrypoint_kind": "relax",
+            "algorithm": "projected_gradient_bb",
+            "max_steps": 2000
+        }))
+        .unwrap()];
+        snapshot.scene_document = Some(scene.clone());
+
+        assert!(
+            crate::router_v2::handlers::meshing::mesh::shared_domain_mesh_is_current(
+                &snapshot, &scene
+            ),
+            "adding a Relax stage must keep the built automatic mesh current"
+        );
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repo root");
+        let tmp_ws = tempfile::tempdir().expect("temp workspace");
+        let requested_execution = fullmag_application::RequestedExecution {
+            backend: "fem".into(),
+            device: "cpu".into(),
+            precision: "double".into(),
+            mode: "strict".into(),
+            minimum_resources: None,
+        };
+        let defaults = fullmag_authoring::StudyPlanMigrationDefaults {
+            model: fullmag_authoring::StudyModelReference {
+                model_id: "model:mo11b".into(),
+                version: "v1".into(),
+            },
+            solver_config: fullmag_authoring::StudySolverConfigReference {
+                preset_id: "solver:default".into(),
+                version: "v1".into(),
+            },
+            discretization: fullmag_authoring::StudyDiscretizationReference {
+                recipe_id: "mesh:default".into(),
+                version: "v1".into(),
+            },
+            execution_profile: fullmag_authoring::StudyExecutionProfileReference {
+                profile_id: "exec:auto".into(),
+                version: "v1".into(),
+            },
+        };
+        let study = fullmag_authoring::scene_document_to_study_plan(
+            &scene,
+            "mo11b-study",
+            scene.revision,
+            &defaults,
+        )
+        .expect("study plan from scene");
+        let provenance = json!({
+            "source": "geometry_only_shared_domain",
+            "input_sha256": input_sha
+        });
+
+        let mut reused = crate::script::try_reuse_live_geometry_for_study(
+            repo_root,
+            tmp_ws.path(),
+            None,
+            &scene,
+            &requested_execution,
+            &study,
+            &asset,
+            &provenance,
+        )
+        .expect("try_reuse_live_geometry_for_study should not error")
+        .expect("automatic_mesh study must reuse the already-built CAS FemDomainMeshAssetIR");
+
+        assert_eq!(reused.len(), 1);
+        let bound_problem = &reused[0].problem;
+        assert!(
+            bound_problem
+                .geometry_assets
+                .as_ref()
+                .and_then(|assets| assets.fem_domain_mesh_asset.as_ref())
+                .is_some(),
+            "reused input must have fem_domain_mesh_asset bound"
+        );
+        assert_eq!(
+            bound_problem
+                .problem_meta
+                .runtime_metadata
+                .get("live_geometry_mesh_reuse"),
+            Some(&provenance)
+        );
+        assert_eq!(
+            bound_problem
+                .problem_meta
+                .runtime_metadata
+                .get("automatic_mesh_result")
+                .and_then(|val| val.get("effective_settings"))
+                .and_then(|val| val.get("algorithm_3d")),
+            Some(&json!(1)),
+            "reused automatic_mesh input must propagate automatic_mesh_result metadata"
+        );
+
+        // Negative guard: per-stage magnetization override must decline reuse.
+        let mut overridden_scene = scene.clone();
+        overridden_scene.study.stages[0].extra.insert(
+            "stage_magnetization_assignments".into(),
+            json!({"bot-box": "mag-override"}),
+        );
+        reused[0].problem.geometry_assets = None;
+        let declined = bind_reused_geometry_to_inputs(
+            repo_root,
+            &overridden_scene,
+            &asset,
+            &provenance,
+            &mut reused,
+        )
+        .expect("overridden guard should return Ok(false)");
+        assert!(
+            !declined,
+            "per-stage magnetization override must decline automatic-mesh reuse"
         );
     }
 }

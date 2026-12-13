@@ -333,6 +333,10 @@ fn current_live_mesh_resource_fetches(snapshot: &SessionStateResponse) -> Vec<St
         "/v2/sessions/current/meshing/meshes/shared-domain/manifest".to_string(),
         "/v2/sessions/current/meshing/meshes/shared-domain/topology".to_string(),
         "/v2/sessions/current/meshing/meshes/shared-domain/quality".to_string(),
+        "/v2/sessions/current/meshing/meshes/shared-domain/quality/data".to_string(),
+        "/v2/sessions/current/meshing/meshes/shared-domain/quality-gates".to_string(),
+        "/v2/sessions/current/meshing/meshes/shared-domain/report".to_string(),
+        "/v2/sessions/current/meshing/semantics".to_string(),
         "/v2/sessions/current/meshing/meshes/shared-domain/realized-size-fields".to_string(),
         "/v2/sessions/current/meshing/mesh/periodic_pairs.v1".to_string(),
     ];
@@ -861,6 +865,66 @@ mod realtime_change_tests {
         assert!(fetches.contains("/v2/sessions/current/model/scene"));
         assert!(fetches.contains("/v2/sessions/current/model/planar-monitors"));
         assert!(fetches.contains("/v2/sessions/current/visualization/state"));
+    }
+
+    #[test]
+    fn mo6b_mesh_resource_fetches_and_realtime_changes_include_quality_gates_report_semantics_and_quality_data() {
+        let request = serde_json::from_value(serde_json::json!({"session_id": "mo6b-test"})).unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let mut mesh = fullmag_ir::MeshIR::default();
+        mesh.mesh_name = "study_domain".into();
+        mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1e-8, 0.0, 0.0],
+            [0.0, 1e-8, 0.0],
+            [0.0, 0.0, 1e-8],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        mesh.element_markers = vec![1];
+        snapshot.fem_mesh = Some(
+            fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(&mesh, &[], &[], None)
+                .into(),
+        );
+
+        let mesh_fetches = current_live_mesh_resource_fetches(&snapshot);
+        for required in [
+            "/v2/sessions/current/meshing/meshes/shared-domain/quality-gates",
+            "/v2/sessions/current/meshing/meshes/shared-domain/report",
+            "/v2/sessions/current/meshing/semantics",
+            "/v2/sessions/current/meshing/meshes/shared-domain/quality/data",
+        ] {
+            assert!(
+                mesh_fetches.iter().any(|path| path == required),
+                "current_live_mesh_resource_fetches missing {required}: {mesh_fetches:?}"
+            );
+        }
+
+        let previous = revisions();
+        let mut current = previous.clone();
+        current.mesh_revision += 1;
+        let state = CurrentLiveRealtimeState {
+            session_id: "mo6b-test".to_string(),
+            run_id: None,
+            revisions: current,
+            mesh_resource_fetches: mesh_fetches,
+            runtime_active: false,
+            diagnostics_revision: 0,
+        };
+        let emitted = current_live_realtime_changes_since(&state, Some(&previous))
+            .into_iter()
+            .filter_map(|change| change.recommended_fetch)
+            .collect::<BTreeSet<_>>();
+        for required in [
+            "/v2/sessions/current/meshing/meshes/shared-domain/quality-gates",
+            "/v2/sessions/current/meshing/meshes/shared-domain/report",
+            "/v2/sessions/current/meshing/semantics",
+            "/v2/sessions/current/meshing/meshes/shared-domain/quality/data",
+        ] {
+            assert!(
+                emitted.contains(required),
+                "mesh_revision bump realtime changes missing {required}: {emitted:?}"
+            );
+        }
     }
 
     #[test]

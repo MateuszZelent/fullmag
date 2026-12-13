@@ -1532,6 +1532,274 @@ class TestFemMeshUiAuditRemediation(unittest.TestCase):
             )
         )
 
+    def test_mo11b_matches_solver_geometry_reuse_supports_automatic_mesh_and_rejects_drift(
+        self,
+    ) -> None:
+        """MO-11b: matches_solver_geometry_reuse must qualify unchanged automatic_mesh studies and reject drift."""
+        from copy import deepcopy
+        from fullmag.runtime.scene_document_ir import scene_document_to_execution_config
+
+        scene = {
+            "version": "scene.v2",
+            "revision": 28,
+            "study": {
+                "requested_backend": "fem",
+                "backend": "fem",
+                "requested_device": "cpu",
+                "demag_enabled": True,
+                "exchange_enabled": True,
+                "shared_domain_mesh": {
+                    "hmax": "",
+                    "maximum_element_size": None,
+                    "order": 1,
+                    "optimize": "Netgen",
+                    "optimize_iterations": 2,
+                },
+                "mesh_defaults": {"hmax": "", "maximum_element_size": None, "order": 1},
+                "universe_mesh": {"mode": "auto", "padding": [60e-9, 60e-9, 60e-9]},
+                "automatic_mesh": {
+                    "airbox": {"field_atol": 3000.0, "field_rtol": 0.08, "max_dofs": 25000},
+                    "body_object_ids": ["bot-box", "top-box"],
+                    "forced_body_object_ids": ["bot-box"],
+                },
+                "stages": [
+                    {
+                        "kind": "relax",
+                        "entrypoint_kind": "relax",
+                        "algorithm": "projected_gradient_bb",
+                        "max_steps": 2000,
+                    }
+                ],
+            },
+            "universe": {"mode": "auto", "padding": [60e-9, 60e-9, 60e-9]},
+            "materials": [
+                {
+                    "id": "mat-1",
+                    "name": "Permalloy",
+                    "properties": {"Ms": 800e3, "Aex": 13e-12, "alpha": 0.5},
+                }
+            ],
+            "magnetization_assets": [
+                {"id": "mag-1", "name": "UniformX", "kind": "uniform", "direction": [1.0, 0.0, 0.0]}
+            ],
+            "objects": [
+                {
+                    "id": "bot-box",
+                    "name": "bottom_box",
+                    "role": "magnet",
+                    "enabled": True,
+                    "material_ref": "mat-1",
+                    "magnetization_ref": "mag-1",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": {"size": [60e-9, 40e-9, 16e-9]},
+                    },
+                    "transform": {"translation": [0.0, 0.0, -14e-9]},
+                },
+                {
+                    "id": "top-box",
+                    "name": "top_box",
+                    "role": "magnet",
+                    "enabled": True,
+                    "material_ref": "mat-1",
+                    "magnetization_ref": "mag-1",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": {"size": [60e-9, 40e-9, 16e-9]},
+                    },
+                    "transform": {"translation": [0.0, 0.0, 14e-9]},
+                },
+            ],
+        }
+        cfg = scene_document_to_execution_config(
+            scene,
+            requested_backend="fem",
+            requested_device="cpu",
+            requested_precision="double",
+            requested_mode="strict",
+            materialize_geometry_assets=False,
+        )
+        prob = cfg["stages"][0]["ir"]
+        rm = prob["problem_meta"]["runtime_metadata"]
+        hints = prob["backend_policy"]["discretization_hints"]["fem"]
+        geom_to_owner = {
+            prob["regions"][0]["geometry"]: "bot-box",
+            prob["regions"][1]["geometry"]: "top-box",
+        }
+        recipe = {
+            "order": hints["order"],
+            "hmax": hints["hmax"],
+            "mesh": hints["mesh"],
+            "geometries": prob["geometry"]["entries"],
+            "geometry_object_ids": geom_to_owner,
+            "object_regions": prob.get("object_regions", []),
+            "study_universe": rm.get("study_universe"),
+            "mesh_workflow": rm.get("mesh_workflow"),
+        }
+        # Payload matching Rust geometry_only_mesh_payload (including hmax=None & Rust default fields).
+        payload = {
+            "geometries": [
+                {
+                    "kind": "translate",
+                    "name": "bot-box",
+                    "by": [0.0, 0.0, -14e-9],
+                    "base": _box_geometry_ir("bot-box", size=(60e-9, 40e-9, 16e-9)),
+                },
+                {
+                    "kind": "translate",
+                    "name": "top-box",
+                    "by": [0.0, 0.0, 14e-9],
+                    "base": _box_geometry_ir("top-box", size=(60e-9, 40e-9, 16e-9)),
+                },
+            ],
+            "geometry_object_ids": {"bot-box": "bot-box", "top-box": "top-box"},
+            "object_regions": [],
+            "declared_universe": {"mode": "auto", "padding": [60e-9, 60e-9, 60e-9]},
+            "hmax": None,
+            "order": 1,
+            "mesh_name": "study_domain",
+            "mesh_options": {
+                "optimize": "Netgen",
+                "optimize_iterations": 2,
+                "size_factor": 1.0,
+                "size_from_curvature": 0,
+                "narrow_regions": 0,
+                "smoothing_steps": 1,
+                "adaptive_enabled": False,
+                "per_geometry": [],
+                "object_name_aliases": {"bottom_box": "bot-box", "top_box": "top-box"},
+            },
+            "automatic_mesh": {
+                "airbox": {"field_atol": 3000.0, "field_rtol": 0.08, "max_dofs": 25000, "force": False},
+                "body_object_ids": ["top-box", "bot-box"],
+                "forced_body_object_ids": ["bot-box"],
+            },
+        }
+        self.assertTrue(
+            matches_solver_geometry_reuse(payload, [recipe]),
+            "unchanged automatic_mesh study must qualify for live CAS geometry reuse",
+        )
+
+        # Drift checks: each mutation must cleanly return False.
+        drift_cases: list[tuple[str, dict[str, Any]]] = []
+        p_rtol = deepcopy(payload)
+        p_rtol["automatic_mesh"]["airbox"]["field_rtol"] = 0.02
+        drift_cases.append(("airbox.field_rtol", p_rtol))
+
+        p_bodies = deepcopy(payload)
+        p_bodies["automatic_mesh"]["body_object_ids"] = ["bot-box"]
+        drift_cases.append(("body_object_ids", p_bodies))
+
+        p_forced = deepcopy(payload)
+        p_forced["automatic_mesh"]["forced_body_object_ids"] = []
+        drift_cases.append(("forced_body_object_ids", p_forced))
+
+        p_per_geo = deepcopy(payload)
+        p_per_geo["mesh_options"]["per_geometry"] = [
+            {"geometry": "bot-box", "mode": "custom", "hmax": 8e-9}
+        ]
+        drift_cases.append(("per_geometry", p_per_geo))
+
+        p_reg = deepcopy(payload)
+        p_reg["object_regions"] = [
+            {
+                "region_id": "core",
+                "owner_object": "bot-box",
+                "enabled": True,
+                "realization_policy": "conformal",
+                "shape": {"kind": "box", "size": [20e-9, 20e-9, 10e-9], "center": [0.0, 0.0, 0.0]},
+            }
+        ]
+        drift_cases.append(("object_regions", p_reg))
+
+        for label, mutated_payload in drift_cases:
+            self.assertFalse(
+                matches_solver_geometry_reuse(mutated_payload, [recipe]),
+                f"drift in {label} must reject automatic_mesh reuse",
+            )
+
+        # Verifier #184 real Control Room variants: optimize unset/None, auto without padding,
+        # manual airbox, default airbox_shape='bbox', body_object_ids=[], and inherited object_regions.
+        inherited_region = {
+            "region_id": "core_graded",
+            "name": "core_graded",
+            "owner_object": "bot-box",
+            "enabled": True,
+            "priority": 0,
+            "frame": "object",
+            "shape": {"kind": "box", "center": [0.0, 0.0, 0.0], "size": [30e-9, 20e-9, 12e-9]},
+            "realization_policy": "inherit",
+            "mesh_policy": None,
+        }
+        variant_specs = [
+            (
+                "auto_no_padding_opt_none_empty_bodies_inherited_region",
+                {"mode": "auto"},
+                {"mode": "auto", "airbox_shape": "bbox", "airbox_grading": "auto"},
+                {"airbox": {"field_atol": 3000.0, "field_rtol": 0.08}, "body_object_ids": []},
+                [dict(inherited_region)],
+            ),
+            (
+                "manual_airbox_opt_none",
+                {"mode": "manual", "size": [300e-9, 200e-9, 160e-9], "center": [0.0, 0.0, 0.0]},
+                {
+                    "mode": "manual",
+                    "size": [300e-9, 200e-9, 160e-9],
+                    "center": [0.0, 0.0, 0.0],
+                    "airbox_shape": "bbox",
+                },
+                {"airbox": {"field_atol": 3000.0, "field_rtol": 0.08}, "body_object_ids": []},
+                [],
+            ),
+        ]
+        for label, scene_univ, declared_univ, auto_cfg, regions in variant_specs:
+            v_scene = deepcopy(scene)
+            v_scene["study"]["shared_domain_mesh"] = {
+                "hmax": "",
+                "maximum_element_size": None,
+                "order": 1,
+            }
+            v_scene["study"]["universe_mesh"] = dict(scene_univ)
+            v_scene["universe"] = dict(scene_univ)
+            v_scene["study"]["automatic_mesh"] = dict(auto_cfg)
+            v_scene["objects"][0]["regions"] = list(regions)
+            v_cfg = scene_document_to_execution_config(
+                v_scene,
+                requested_backend="fem",
+                requested_device="cpu",
+                requested_precision="double",
+                requested_mode="strict",
+                materialize_geometry_assets=False,
+            )
+            v_prob = v_cfg["stages"][0]["ir"]
+            v_rm = v_prob["problem_meta"]["runtime_metadata"]
+            v_hints = v_prob["backend_policy"]["discretization_hints"]["fem"]
+            v_recipe = {
+                "order": v_hints["order"],
+                "hmax": v_hints["hmax"],
+                "mesh": v_hints["mesh"],
+                "geometries": v_prob["geometry"]["entries"],
+                "geometry_object_ids": {
+                    v_prob["regions"][0]["geometry"]: "bot-box",
+                    v_prob["regions"][1]["geometry"]: "top-box",
+                },
+                "object_regions": v_prob.get("object_regions", []),
+                "study_universe": v_rm.get("study_universe"),
+                "mesh_workflow": v_rm.get("mesh_workflow"),
+            }
+            v_payload = deepcopy(payload)
+            v_payload["declared_universe"] = dict(declared_univ)
+            v_payload["automatic_mesh"] = dict(auto_cfg)
+            v_payload["object_regions"] = [
+                {**r, "owner_geometry_name": r["owner_object"]} for r in regions
+            ]
+            v_payload["mesh_options"].pop("optimize", None)
+            v_payload["mesh_options"]["optimize_iterations"] = 1
+            self.assertTrue(
+                matches_solver_geometry_reuse(v_payload, [v_recipe]),
+                f"real-scene automatic_mesh variant '{label}' must qualify for CAS reuse",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
