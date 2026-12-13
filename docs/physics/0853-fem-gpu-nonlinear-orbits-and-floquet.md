@@ -1782,3 +1782,5 @@ bifurkacji i generalizacja na falowody.
 | `examples/validation/_fem_execution_attestation.py` | `require_orbit_point_identity` | Kontrola parametrów gałęzi w atrybutach Zarr i w każdym odczytanym manifeście punktu przed wydaniem końcowego potwierdzenia |
 | `examples/validation/_fem_execution_attestation.py` | `_require_point_publication` | Zgodność liczby publikacji z historią PALC i przedziału ich trwania z pomiarem wywołania GPU |
 | `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_resealed_spectra_from_an_inconsistent_frc_point` | Podmiana skrótu próbek lub tożsamości w źródle mimo ponownego przeliczenia skrótu punktu w widmach |
+| `crates/fullmag-runner/src/floquet_orbit_source.rs` | `validate_gpu_publication` | Sprawdzenie liczby punktów, czasu wywołania GPU i publikacji przy otwieraniu źródła przez analizę Hilla |
+| `crates/fullmag-runner/src/floquet_orbit_source.rs` | `validate_branch_attributes` | Powiązanie atrybutów zapisu z pierwotną tożsamością punktów przed odczytem próbek |

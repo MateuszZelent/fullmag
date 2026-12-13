@@ -414,7 +414,9 @@
         "larmor-copies",
         "larmor-copies-test",
         "gpu-point-snapshot",
-        "gpu-point-integrity-test"
+        "gpu-point-integrity-test",
+        "gpu-hill-point-time",
+        "gpu-hill-point-store"
       ]
     }
   ],
@@ -1758,6 +1760,18 @@
       "path": "packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py",
       "symbol": "test_checker_rejects_resealed_spectra_from_an_inconsistent_frc_point",
       "responsibility": "Podmiana skrótu próbek lub tożsamości w źródle mimo ponownego przeliczenia skrótu punktu w widmach"
+    },
+    {
+      "id": "gpu-hill-point-time",
+      "path": "crates/fullmag-runner/src/floquet_orbit_source.rs",
+      "symbol": "validate_gpu_publication",
+      "responsibility": "Sprawdzenie liczby punktów, czasu wywołania GPU i publikacji przy otwieraniu źródła przez analizę Hilla"
+    },
+    {
+      "id": "gpu-hill-point-store",
+      "path": "crates/fullmag-runner/src/floquet_orbit_source.rs",
+      "symbol": "validate_branch_attributes",
+      "responsibility": "Powiązanie atrybutów zapisu z pierwotną tożsamością punktów przed odczytem próbek"
     }
   ],
   "public_api": {
