@@ -529,6 +529,19 @@ case "${recipe}" in
     fi
     exec "${python_cmd}" -B "${script_dir}/docker_volume_frontend_refresh_reconcile.py" "${frontend_completion_args[@]}"
     ;;
+  *"scripts/docker_volume_idle_restart_interrupted.py"*)
+    idle_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_idle_restart_interrupted.py\" --source-root '(/[^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
+    if [[ ! "$recipe" =~ $idle_interrupted_pattern || "${BASH_REMATCH[1]}" != "$repo_root" ]]; then
+      echo "[fullmag just] invalid interrupted idle restart recipe or source checkout" >&2
+      exit 2
+    fi
+    idle_interrupted_args=(--source-root "$repo_root" --attempt "${BASH_REMATCH[2]}"
+      --receipt-sha256 "${BASH_REMATCH[3]}")
+    if [[ -n "${BASH_REMATCH[4]:-}" ]]; then
+      idle_interrupted_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[5]}")
+    fi
+    exec "$python_cmd" -B "$script_dir/docker_volume_idle_restart_interrupted.py" "${idle_interrupted_args[@]}"
+    ;;
   *"scripts/docker_volume_verification_interrupted.py"*)
     verification_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_verification_interrupted.py\" --source-root '([^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --active-sha256 '([0-9a-f]{64})' --development-attempt '([0-9a-f]{32})' --development-terminal-sha256 '([0-9a-f]{64})' --compose-sha256 '([0-9a-f]{64})' --engine-id '([0-9a-f-]{36})' --boot-id '([0-9a-f-]{36})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${verification_interrupted_pattern} ]]; then

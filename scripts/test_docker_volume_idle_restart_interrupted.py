@@ -1,6 +1,12 @@
 import copy
 import hashlib
 import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from docker_build_control import BuildControlError, canonical
@@ -99,6 +105,38 @@ class InterruptedIdleRestartTests(unittest.TestCase):
                 altered = canonical({**resume, **change}) + b"\n"
                 control.records = {k: altered if k.startswith("resume/") else v for k, v in records.items()}
                 validate()
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("just"), "Linux DEV recipe")
+    def test_idle_recovery_recipe_pins_its_checkout_and_requires_the_preview_for_apply(self):
+        root = Path(__file__).resolve().parents[1]
+        script = root / "scripts/docker_volume_idle_restart_interrupted.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "python-probe"
+            probe.write_text(f"#!{sys.executable}\nimport json, sys\n"
+                             "if sys.argv[1:2] != ['-c']: print(json.dumps(sys.argv[1:]))\n")
+            probe.chmod(0o700)
+
+            def run(*args):
+                return subprocess.run(
+                    ["just", "docker-dev-reconcile-interrupted-idle", *args], cwd=root,
+                    env={**os.environ, "FULLMAG_STORAGE_PYTHON": str(probe)},
+                    capture_output=True, text=True, timeout=15,
+                )
+
+            attempt, receipt, plan = "1" * 32, "2" * 64, "3" * 64
+            base = ["-B", str(script), "--source-root", str(root),
+                    "--attempt", attempt, "--receipt-sha256", receipt]
+            for args, tail in [((), []), (("true", plan), ["--apply", "--expected-plan-sha256", plan])]:
+                result = run(attempt, receipt, *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), base + tail)
+            for args in [(attempt, receipt, "true"), (attempt, receipt, "false", plan),
+                         (attempt, receipt, "true", plan[:-1]), (attempt, receipt, "yes", plan),
+                         (attempt + " extra", receipt), (attempt, receipt + "; echo extra")]:
+                with self.subTest(args=args):
+                    result = run(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
 
     def test_interruption_may_publish_failure_but_cannot_replace_verified_success(self):
         class Control:
