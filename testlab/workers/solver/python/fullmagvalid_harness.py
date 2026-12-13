@@ -517,6 +517,9 @@ def _extract_characteristic_lengths_nm(
     problem: Any = None,
     spec: Mapping[str, Any] | None = None,
 ) -> tuple[float | None, float | None]:
+    if not _is_exchange_enabled(backend_plan, problem):
+        return None, None
+
     for container in (spec, metadata):
         if isinstance(container, Mapping):
             char_map = container.get("characteristic_lengths_nm")
@@ -529,9 +532,6 @@ def _extract_characteristic_lengths_nm(
             dw_top = _positive_finite_float(container.get("delta_w_nm"))
             if lex_top is not None or dw_top is not None:
                 return lex_top, dw_top
-
-    if not _is_exchange_enabled(backend_plan, problem):
-        return None, None
 
     material_tuples: list[tuple[float, float, float]] = []
 
@@ -712,7 +712,10 @@ def _extract_body_hmax_nm(
                     return edge_m * 1.0e9
             build_rep = backend_plan.get("mesh_build_report")
             if isinstance(build_rep, Mapping):
-                per_obj = build_rep.get("per_object_mesh_configs")
+                per_obj = (
+                    build_rep.get("effective_per_object_targets")
+                    or build_rep.get("per_object_mesh_configs")
+                )
                 if isinstance(per_obj, Mapping):
                     obj_sizes = [
                         _positive_finite_float(
@@ -3127,7 +3130,9 @@ def execute_captured_study(
 
     for stage_rec in stage_results:
         prov = stage_rec["provenance"]
-        if prov.get("exchange_enabled") is False:
+        if prov.get("exchange_enabled") is False or not _is_exchange_enabled(
+            None, stage_rec["problem"]
+        ):
             continue
         stage_lex_nm = prov.get("l_ex_nm")
         stage_dw_nm = prov.get("delta_w_nm")

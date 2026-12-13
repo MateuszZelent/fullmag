@@ -2695,6 +2695,15 @@ function findPythonCallSpan(source: string, callRegex: RegExp): PythonCallSpan |
   return null;
 }
 
+function stripPythonArgComments(piece: string): string {
+  return piece
+    .split("\n")
+    .map((line) => stripPythonInlineComment(line).trimEnd())
+    .filter((line) => line.trim().length > 0)
+    .join("\n")
+    .trim();
+}
+
 function splitPythonTopLevelArgs(inner: string): string[] | null {
   const args: string[] = [];
   let depth = 0;
@@ -2729,13 +2738,13 @@ function splitPythonTopLevelArgs(inner: string): string[] | null {
       depth -= 1;
       if (depth < 0) return null;
     } else if (ch === "," && depth === 0) {
-      const piece = inner.slice(start, i).trim();
+      const piece = stripPythonArgComments(inner.slice(start, i));
       if (piece) args.push(piece);
       start = i + 1;
     }
   }
   if (depth !== 0 || quote !== null) return null;
-  const tail = inner.slice(start).trim();
+  const tail = stripPythonArgComments(inner.slice(start));
   if (tail) args.push(tail);
   return args;
 }
@@ -2881,6 +2890,58 @@ interface StudyGeometryInfo {
   readonly dims: [number, number, number];
 }
 
+interface StudyBodyHandleInfo {
+  readonly varName: string;
+  readonly geomInfo: StudyGeometryInfo | null;
+  readonly center: [number, number, number];
+}
+
+interface ParsedTupleTripleConst {
+  readonly exprs: [string, string, string];
+  readonly dims: [number, number, number];
+}
+
+function escapeRegExpLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractTupleConstantsFromPython(
+  source: string,
+  constants: ReadonlyMap<string, number>,
+): Map<string, ParsedTupleTripleConst> {
+  const out = new Map<string, ParsedTupleTripleConst>();
+  for (const rawLine of source.split("\n")) {
+    const clean = stripPythonInlineComment(rawLine).trim();
+    const m = clean.match(/^([A-Za-z_]\w*)\s*=\s*\((.*)\)\s*$/);
+    if (!m) continue;
+    const parts = splitPythonTopLevelArgs(m[2]!);
+    if (!parts || parts.length !== 3) continue;
+    const parsed = parseTripleFromArgs(parts, constants);
+    if (parsed) {
+      out.set(m[1]!, { exprs: [parts[0]!, parts[1]!, parts[2]!], dims: parsed });
+    }
+  }
+  return out;
+}
+
+function parseCellExprsFromValue(
+  rawValue: string,
+  tupleConsts?: ReadonlyMap<string, ParsedTupleTripleConst>,
+): [string, string, string] | null {
+  const trimmed = rawValue.trim().replace(/^\*\s*/, "");
+  if (trimmed.startsWith("(")) {
+    const tupleInner = extractBalancedInnerFromOffset(trimmed, 0);
+    const tupleParts = tupleInner !== null ? splitPythonTopLevelArgs(tupleInner) : null;
+    if (tupleParts && tupleParts.length === 3) {
+      return [tupleParts[0]!, tupleParts[1]!, tupleParts[2]!];
+    }
+  }
+  if (tupleConsts && /^[A-Za-z_]\w*$/.test(trimmed)) {
+    return tupleConsts.get(trimmed)?.exprs ?? null;
+  }
+  return null;
+}
+
 function parseTupleTripleArg(
   rawArg: string,
   constants: ReadonlyMap<string, number>,
@@ -2902,46 +2963,81 @@ function extractKwargValue(parts: readonly string[], key: string): string | null
   return found ? found.replace(re, "").trim() : null;
 }
 
-function extractGeometryInfoFromStudy(
-  source: string,
-  constants?: ReadonlyMap<string, number>,
-): StudyGeometryInfo | null {
-  const env = constants ?? extractNumericConstantsFromPython(source);
+function parseShapeWithCenterFromSnippet(
+  snippet: string,
+  env: ReadonlyMap<string, number>,
+): { readonly geomInfo: StudyGeometryInfo; readonly center: [number, number, number] } | null {
+  let center: [number, number, number] = [0.0, 0.0, 0.0];
+  const translateRe = /\.translate\s*\(/g;
+  let trMatch: RegExpExecArray | null;
+  while ((trMatch = translateRe.exec(snippet)) !== null) {
+    const trOpen = trMatch.index + trMatch[0].length - 1;
+    const trInner = extractBalancedInnerFromOffset(snippet, trOpen);
+    if (!trInner) continue;
+    const trParts = splitPythonTopLevelArgs(trInner);
+    if (!trParts) continue;
+    const vec =
+      trParts.length === 1 && trParts[0]!.startsWith("(")
+        ? parseTupleTripleArg(trParts[0]!, env)
+        : trParts.length >= 3
+          ? (() => {
+              const tx = evalNumericExprWithConstants(trParts[0]!, env);
+              const ty = evalNumericExprWithConstants(trParts[1]!, env);
+              const tz = evalNumericExprWithConstants(trParts[2]!, env);
+              return tx !== null && ty !== null && tz !== null
+                ? ([tx, ty, tz] as [number, number, number])
+                : null;
+            })()
+          : null;
+    if (vec) {
+      center = [center[0] + vec[0], center[1] + vec[1], center[2] + vec[2]];
+    }
+  }
 
-  const boxRe = /\bfm\.Box\s*\(/g;
+  const addCenterArg = (parts: readonly string[]) => {
+    const centerRaw = extractKwargValue(parts, "center");
+    const cVec = centerRaw ? parseTupleTripleArg(centerRaw, env) : null;
+    if (cVec) {
+      center = [center[0] + cVec[0], center[1] + cVec[1], center[2] + cVec[2]];
+    }
+  };
+
   let match: RegExpExecArray | null;
-  while ((match = boxRe.exec(source)) !== null) {
+  const boxRe = /\bfm\.Box\s*\(/g;
+  while ((match = boxRe.exec(snippet)) !== null) {
     const openIdx = match.index + match[0].length - 1;
-    const inner = extractBalancedInnerFromOffset(source, openIdx);
+    const inner = extractBalancedInnerFromOffset(snippet, openIdx);
     if (!inner) continue;
     const parts = splitPythonTopLevelArgs(inner);
     if (!parts) continue;
+    addCenterArg(parts);
     const sizeArg = parts.find((p) => /^size\s*=/.test(p));
     if (sizeArg) {
       const tupleOpen = sizeArg.indexOf("(");
       const tupleInner = tupleOpen >= 0 ? extractBalancedInnerFromOffset(sizeArg, tupleOpen) : null;
       const tupleParts = tupleInner ? splitPythonTopLevelArgs(tupleInner) : null;
       const parsed = tupleParts ? parseTripleFromArgs(tupleParts, env) : null;
-      if (parsed) return { kind: "box", dims: parsed };
+      if (parsed) return { geomInfo: { kind: "box", dims: parsed }, center };
     }
     const positional = parts.filter((p) => !/^[A-Za-z_]\w*\s*=/.test(p));
     if (positional.length === 1 && positional[0]!.startsWith("(")) {
       const tupleInner = extractBalancedInnerFromOffset(positional[0]!, 0);
       const tupleParts = tupleInner ? splitPythonTopLevelArgs(tupleInner) : null;
       const parsed = tupleParts ? parseTripleFromArgs(tupleParts, env) : null;
-      if (parsed) return { kind: "box", dims: parsed };
+      if (parsed) return { geomInfo: { kind: "box", dims: parsed }, center };
     }
     const parsedPos = parseTripleFromArgs(positional, env);
-    if (parsedPos) return { kind: "box", dims: parsedPos };
+    if (parsedPos) return { geomInfo: { kind: "box", dims: parsedPos }, center };
   }
 
   const cylRe = /\bfm\.Cylinder\s*\(/g;
-  while ((match = cylRe.exec(source)) !== null) {
+  while ((match = cylRe.exec(snippet)) !== null) {
     const openIdx = match.index + match[0].length - 1;
-    const inner = extractBalancedInnerFromOffset(source, openIdx);
+    const inner = extractBalancedInnerFromOffset(snippet, openIdx);
     if (!inner) continue;
     const parts = splitPythonTopLevelArgs(inner);
     if (!parts) continue;
+    addCenterArg(parts);
     const positional = parts.filter((p) => !/^[A-Za-z_]\w*\s*=/.test(p));
     const rExpr = extractKwargValue(parts, "radius") ?? positional[0] ?? null;
     const hExpr = extractKwargValue(parts, "height") ?? positional[1] ?? null;
@@ -2955,36 +3051,38 @@ function extractGeometryInfoFromStudy(
         const ax = Math.abs(axisVec[0]);
         const ay = Math.abs(axisVec[1]);
         const az = Math.abs(axisVec[2]);
-        if (ax > ay && ax > az) return { kind: "cylinder", dims: [h, d, d] };
-        if (ay > ax && ay > az) return { kind: "cylinder", dims: [d, h, d] };
+        if (ax > ay && ax > az) return { geomInfo: { kind: "cylinder", dims: [h, d, d] }, center };
+        if (ay > ax && ay > az) return { geomInfo: { kind: "cylinder", dims: [d, h, d] }, center };
       }
-      return { kind: "cylinder", dims: [d, d, h] };
+      return { geomInfo: { kind: "cylinder", dims: [d, d, h] }, center };
     }
   }
 
   const sphereRe = /\bfm\.Sphere\s*\(/g;
-  while ((match = sphereRe.exec(source)) !== null) {
+  while ((match = sphereRe.exec(snippet)) !== null) {
     const openIdx = match.index + match[0].length - 1;
-    const inner = extractBalancedInnerFromOffset(source, openIdx);
+    const inner = extractBalancedInnerFromOffset(snippet, openIdx);
     if (!inner) continue;
     const parts = splitPythonTopLevelArgs(inner);
     if (!parts) continue;
+    addCenterArg(parts);
     const positional = parts.filter((p) => !/^[A-Za-z_]\w*\s*=/.test(p));
     const rExpr = extractKwargValue(parts, "radius") ?? positional[0] ?? null;
     const r = rExpr !== null ? evalNumericExprWithConstants(rExpr, env) : null;
     if (r !== null && r > 0) {
       const d = 2.0 * r;
-      return { kind: "sphere", dims: [d, d, d] };
+      return { geomInfo: { kind: "sphere", dims: [d, d, d] }, center };
     }
   }
 
   const ellipsoidRe = /\bfm\.Ellipsoid\s*\(/g;
-  while ((match = ellipsoidRe.exec(source)) !== null) {
+  while ((match = ellipsoidRe.exec(snippet)) !== null) {
     const openIdx = match.index + match[0].length - 1;
-    const inner = extractBalancedInnerFromOffset(source, openIdx);
+    const inner = extractBalancedInnerFromOffset(snippet, openIdx);
     if (!inner) continue;
     const parts = splitPythonTopLevelArgs(inner);
     if (!parts) continue;
+    addCenterArg(parts);
     const positional = parts.filter((p) => !/^[A-Za-z_]\w*\s*=/.test(p));
     const rxExpr = extractKwargValue(parts, "rx") ?? positional[0] ?? null;
     const ryExpr = extractKwargValue(parts, "ry") ?? positional[1] ?? null;
@@ -2993,8 +3091,100 @@ function extractGeometryInfoFromStudy(
     const ry = ryExpr !== null ? evalNumericExprWithConstants(ryExpr, env) : null;
     const rz = rzExpr !== null ? evalNumericExprWithConstants(rzExpr, env) : null;
     if (rx !== null && ry !== null && rz !== null && rx > 0 && ry > 0 && rz > 0) {
-      return { kind: "ellipsoid", dims: [2.0 * rx, 2.0 * ry, 2.0 * rz] };
+      return { geomInfo: { kind: "ellipsoid", dims: [2.0 * rx, 2.0 * ry, 2.0 * rz] }, center };
     }
+  }
+  return null;
+}
+
+function extractStudyGeometryBodies(
+  source: string,
+  studyVar: string,
+  constants?: ReadonlyMap<string, number>,
+): StudyBodyHandleInfo[] {
+  const env = constants ?? extractNumericConstantsFromPython(source);
+  const escStudy = escapeRegExpLiteral(studyVar);
+  const assignRe = new RegExp(`^\\s*([A-Za-z_]\\w*)\\s*=\\s*${escStudy}\\.geometry\\s*\\(`);
+  const lines = source.split("\n");
+  const seen = new Map<string, StudyBodyHandleInfo>();
+  let i = 0;
+  while (i < lines.length) {
+    const clean = stripPythonInlineComment(lines[i]!);
+    const m = clean.match(assignRe);
+    if (!m) {
+      i += 1;
+      continue;
+    }
+    const varName = m[1]!;
+    const endLine = scanPythonStatementEnd(lines, i);
+    const fullStmt = lines.slice(i, endLine + 1).join("\n");
+    const openIdx = m[0].length - 1;
+    const inner = extractBalancedInnerFromOffset(fullStmt, openIdx);
+    const args = inner !== null ? splitPythonTopLevelArgs(inner) : null;
+    const shapeExpr = args && args.length > 0 ? args[0]! : (inner ?? "");
+    const parsedShape = parseShapeWithCenterFromSnippet(shapeExpr, env);
+    seen.set(varName, {
+      varName,
+      geomInfo: parsedShape?.geomInfo ?? null,
+      center: parsedShape?.center ?? [0.0, 0.0, 0.0],
+    });
+    i = endLine + 1;
+  }
+  return [...seen.values()];
+}
+
+function extractGeometryInfoFromStudy(
+  source: string,
+  constants?: ReadonlyMap<string, number>,
+  studyVar?: string,
+): StudyGeometryInfo | null {
+  const env = constants ?? extractNumericConstantsFromPython(source);
+  const resolvedStudyVar =
+    studyVar ?? source.match(/^\s*([A-Za-z_]\w*)\s*=\s*fm\.study\s*\(/m)?.[1] ?? "study";
+  const bodies = extractStudyGeometryBodies(source, resolvedStudyVar, env).filter(
+    (b): b is StudyBodyHandleInfo & { readonly geomInfo: StudyGeometryInfo } => b.geomInfo !== null,
+  );
+  if (bodies.length === 1) {
+    return bodies[0]!.geomInfo;
+  }
+  if (bodies.length >= 2) {
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    let minZ = Number.POSITIVE_INFINITY;
+    let maxZ = Number.NEGATIVE_INFINITY;
+    for (const b of bodies) {
+      const [dx, dy, dz] = b.geomInfo.dims;
+      const [cx, cy, cz] = b.center;
+      minX = Math.min(minX, cx - 0.5 * dx);
+      maxX = Math.max(maxX, cx + 0.5 * dx);
+      minY = Math.min(minY, cy - 0.5 * dy);
+      maxY = Math.max(maxY, cy + 0.5 * dy);
+      minZ = Math.min(minZ, cz - 0.5 * dz);
+      maxZ = Math.max(maxZ, cz + 0.5 * dz);
+    }
+    const uniCenterExpr = extractUniverseCenterExpr(source, resolvedStudyVar);
+    const uniCenter = parseTupleTripleArg(uniCenterExpr, env);
+    const spanForAxis = (lo: number, hi: number, refCenter: number | null): number => {
+      if (refCenter !== null) {
+        return Math.max(hi - lo, 2.0 * Math.max(Math.abs(lo - refCenter), Math.abs(hi - refCenter)));
+      }
+      return hi - lo;
+    };
+    return {
+      kind: bodies.every((b) => b.geomInfo.kind === "box") ? "box" : "universe",
+      dims: [
+        spanForAxis(minX, maxX, uniCenter?.[0] ?? null),
+        spanForAxis(minY, maxY, uniCenter?.[1] ?? null),
+        spanForAxis(minZ, maxZ, uniCenter?.[2] ?? null),
+      ],
+    };
+  }
+
+  const fallbackShape = parseShapeWithCenterFromSnippet(source, env);
+  if (fallbackShape) {
+    return fallbackShape.geomInfo;
   }
 
   const uniSpan = findPythonCallSpan(source, /^\s*[A-Za-z_]\w*\.universe\s*\(/);
@@ -3015,25 +3205,39 @@ function extractGeometryInfoFromStudy(
 function extractCellArgExprsFromStudy(
   source: string,
   studyVar: string,
+  tupleConsts?: ReadonlyMap<string, ParsedTupleTripleConst>,
 ): [string, string, string] | null {
-  const cellSpan = findPythonCallSpan(source, new RegExp(`^\\s*${studyVar}\\.cell\\s*\\(`));
+  const escStudy = escapeRegExpLiteral(studyVar);
+  const cellSpan = findPythonCallSpan(source, new RegExp(`^\\s*${escStudy}\\.cell\\s*\\(`));
   if (cellSpan) {
     const parts = splitPythonTopLevelArgs(cellSpan.innerArgs);
     if (parts && parts.length === 3) {
       return [parts[0]!, parts[1]!, parts[2]!];
     }
+    if (parts && parts.length === 1) {
+      const resolved = parseCellExprsFromValue(parts[0]!, tupleConsts);
+      if (resolved) return resolved;
+    }
   }
-  const fdmSpan = findPythonCallSpan(source, new RegExp(`^\\s*${studyVar}\\.fdm\\s*\\(`));
+  const fdmSpan = findPythonCallSpan(source, new RegExp(`^\\s*${escStudy}\\.fdm\\s*\\(`));
   if (fdmSpan) {
     const parts = splitPythonTopLevelArgs(fdmSpan.innerArgs);
     const defaultCellArg = parts?.find((p) => /^(?:default_cell|cell)\s*=/.test(p));
     if (defaultCellArg) {
-      const tupleOpen = defaultCellArg.indexOf("(");
-      const tupleInner = tupleOpen >= 0 ? extractBalancedInnerFromOffset(defaultCellArg, tupleOpen) : null;
-      const tupleParts = tupleInner ? splitPythonTopLevelArgs(tupleInner) : null;
-      if (tupleParts && tupleParts.length === 3) {
-        return [tupleParts[0]!, tupleParts[1]!, tupleParts[2]!];
-      }
+      const rhs = defaultCellArg.replace(/^(?:default_cell|cell)\s*=\s*/, "");
+      const resolved = parseCellExprsFromValue(rhs, tupleConsts);
+      if (resolved) return resolved;
+    }
+  }
+  // Fallback: inspect per-layer <bodyVar>.mesh(cell_size=...) if neither study.cell nor study.fdm(default_cell=...) is present
+  const bodyMeshSpan = findPythonCallSpan(source, /^\s*[A-Za-z_]\w*\.mesh\s*\(/);
+  if (bodyMeshSpan) {
+    const parts = splitPythonTopLevelArgs(bodyMeshSpan.innerArgs);
+    const cellSizeArg = parts?.find((p) => /^cell_size\s*=/.test(p));
+    if (cellSizeArg) {
+      const rhs = cellSizeArg.replace(/^cell_size\s*=\s*/, "");
+      const resolved = parseCellExprsFromValue(rhs, tupleConsts);
+      if (resolved) return resolved;
     }
   }
   return null;
@@ -3043,10 +3247,79 @@ function extractCellDimensionsFromStudy(
   source: string,
   studyVar: string,
   constants: ReadonlyMap<string, number>,
+  tupleConsts?: ReadonlyMap<string, ParsedTupleTripleConst>,
 ): [number, number, number] | null {
-  const exprs = extractCellArgExprsFromStudy(source, studyVar);
+  const resolvedTuples = tupleConsts ?? extractTupleConstantsFromPython(source, constants);
+  const exprs = extractCellArgExprsFromStudy(source, studyVar, resolvedTuples);
   if (!exprs) return null;
   return parseTripleFromArgs(exprs, constants);
+}
+
+function extractBodyFdmCellDimensionsMap(
+  source: string,
+  bodyVars: readonly string[],
+  constants: ReadonlyMap<string, number>,
+  tupleConsts: ReadonlyMap<string, ParsedTupleTripleConst>,
+): Map<string, [number, number, number]> {
+  const out = new Map<string, [number, number, number]>();
+  for (const bv of bodyVars) {
+    const escBv = escapeRegExpLiteral(bv);
+    const span = findPythonCallSpan(source, new RegExp(`^\\s*${escBv}\\.mesh\\s*\\(`));
+    if (!span) continue;
+    const parts = splitPythonTopLevelArgs(span.innerArgs);
+    const cellArg = parts?.find((p) => /^cell_size\s*=/.test(p));
+    if (!cellArg) continue;
+    const exprs = parseCellExprsFromValue(cellArg.replace(/^cell_size\s*=\s*/, ""), tupleConsts);
+    const dims = exprs ? parseTripleFromArgs(exprs, constants) : null;
+    if (dims) {
+      out.set(bv, dims);
+    }
+  }
+  return out;
+}
+
+function extractFdmCommonCellDimensions(
+  source: string,
+  studyVar: string,
+  constants: ReadonlyMap<string, number>,
+  tupleConsts: ReadonlyMap<string, ParsedTupleTripleConst>,
+): [number, number, number] | null {
+  const escStudy = escapeRegExpLiteral(studyVar);
+  const uniMeshSpan = findPythonCallSpan(
+    source,
+    new RegExp(`^\\s*${escStudy}\\.universe\\.mesh\\s*\\(`),
+  );
+  if (uniMeshSpan) {
+    const parts = splitPythonTopLevelArgs(uniMeshSpan.innerArgs);
+    const cellArg = parts?.find((p) => /^cell_size\s*=/.test(p));
+    if (cellArg) {
+      const exprs = parseCellExprsFromValue(cellArg.replace(/^cell_size\s*=\s*/, ""), tupleConsts);
+      const dims = exprs ? parseTripleFromArgs(exprs, constants) : null;
+      if (dims) return dims;
+    }
+  }
+  const fdmSpan = findPythonCallSpan(source, new RegExp(`^\\s*${escStudy}\\.fdm\\s*\\(`));
+  if (fdmSpan) {
+    const parts = splitPythonTopLevelArgs(fdmSpan.innerArgs);
+    const demagArg = parts?.find((p) => /^demag\s*=/.test(p));
+    if (demagArg) {
+      const callMatch = demagArg.match(/^demag\s*=\s*(?:fm\.)?FDMDemag\s*\(/);
+      if (callMatch) {
+        const inner = extractBalancedInnerFromOffset(demagArg, callMatch[0].length - 1);
+        const demagParts = inner !== null ? splitPythonTopLevelArgs(inner) : null;
+        const commonArg = demagParts?.find((p) => /^common_cell_size\s*=/.test(p));
+        if (commonArg) {
+          const exprs = parseCellExprsFromValue(
+            commonArg.replace(/^common_cell_size\s*=\s*/, ""),
+            tupleConsts,
+          );
+          const dims = exprs ? parseTripleFromArgs(exprs, constants) : null;
+          if (dims) return dims;
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function extractUniverseCenterExpr(source: string, studyVar: string): string {
@@ -3269,7 +3542,9 @@ function rewriteRelaxationCalls(
 
     let args = [...parsedArgs];
     if (alg !== "llg_overdamped") {
-      args = args.filter((a) => !LLG_ONLY_RELAX_KWARG_RE.test(a));
+      args = args.filter(
+        (a) => !LLG_ONLY_RELAX_KWARG_RE.test(a) && !/^\*\*relax(?:_llg)?_kwargs$/.test(a),
+      );
     }
 
     const algLiteral = `algorithm=${pyStringLiteral(alg)}`;
@@ -3286,8 +3561,8 @@ function rewriteRelaxationCalls(
     }
 
     if (alg === "llg_overdamped" && /(?:add_relax|relax_stage)$/.test(callee)) {
-      const hasTimestepPolicy = args.some((a) =>
-        /^(?:dt|dt_min|dt_max|adaptive_timestep)\s*=/.test(a),
+      const hasTimestepPolicy = args.some(
+        (a) => /^(?:dt|dt_min|dt_max|adaptive_timestep)\s*=/.test(a) || /^\*\*/.test(a),
       );
       if (!hasTimestepPolicy) {
         if (sweepDtS !== null && sweepDtS > 0) {
@@ -3315,7 +3590,11 @@ function rewriteRelaxationCalls(
   return out.join("\n");
 }
 
-function updateFdmDemagStrategyArg(demagArg: string, targetStrategy: string): string {
+function updateFdmDemagStrategyArg(
+  demagArg: string,
+  targetStrategy: string,
+  scaledCommonCellTuple: [string, string, string] | null = null,
+): string {
   const callMatch = demagArg.match(/^demag\s*=\s*((?:fm\.)?FDMDemag)\s*\(/);
   if (!callMatch) {
     return `demag=fm.FDMDemag(strategy=${pyStringLiteral(targetStrategy)})`;
@@ -3334,18 +3613,139 @@ function updateFdmDemagStrategyArg(demagArg: string, targetStrategy: string): st
   } else {
     nextParts.unshift(stratLiteral);
   }
+  if (scaledCommonCellTuple !== null) {
+    const commonIdx = nextParts.findIndex((p) => /^common_cell_size\s*=/.test(p));
+    if (commonIdx >= 0) {
+      nextParts[commonIdx] = `common_cell_size=(${scaledCommonCellTuple.join(", ")})`;
+    }
+  }
   return `demag=${callMatch[1]!}(${nextParts.join(", ")})`;
+}
+
+function scaleFdmCellTripleForSweep(
+  baseCell: [number, number, number],
+  refGeomDims: [number, number, number] | null,
+  spatialRefinementFactor: number | null,
+  fallbackSpacingM: number | null = null,
+): [string, string, string] | null {
+  if (spatialRefinementFactor !== null && spatialRefinementFactor > 0) {
+    return [0, 1, 2].map((axis) => {
+      const c0 = baseCell[axis]!;
+      const g0 = refGeomDims?.[axis];
+      const isSingleCellAxis = g0 !== undefined && c0 >= g0 * (1.0 - 1.0e-6);
+      return formatScaledNumber(isSingleCellAxis ? c0 : c0 / spatialRefinementFactor);
+    }) as [string, string, string];
+  }
+  if (fallbackSpacingM !== null && fallbackSpacingM > 0) {
+    const s = formatScaledNumber(fallbackSpacingM);
+    return [s, s, s];
+  }
+  return null;
+}
+
+function isFdmCellSizeOnlyMeshArgs(args: readonly string[]): boolean {
+  const hasCellSize = args.some((a) => /^cell_size\s*=/.test(a));
+  if (!hasCellSize) return false;
+  const hasFemArg = args.some((a) =>
+    /^(?:minimum_element_size|maximum_element_size|hmin|hmax|growth_rate|maximum_element_growth_rate|order|algorithm_2d|algorithm_3d|optimize|optimize_iterations|calibrate_for|size_preset|narrow_regions|source)\s*=/.test(
+      a,
+    ),
+  );
+  return !hasFemArg;
+}
+
+function rewriteOrStripFdmMeshCallsForOwner(
+  source: string,
+  ownerExpr: string,
+  keepFdmCellSize: boolean,
+  scaledCellTuple: [string, string, string] | null,
+): string {
+  const escOwner = escapeRegExpLiteral(ownerExpr);
+  const callRe = new RegExp(`^(\\s*)${escOwner}\\.mesh\\s*\\(`);
+  const lines = source.split("\n");
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const cleanFirst = stripPythonInlineComment(lines[i]!);
+    const m = cleanFirst.match(callRe);
+    if (!m) {
+      out.push(lines[i]!);
+      i += 1;
+      continue;
+    }
+    const endLine = scanPythonStatementEnd(lines, i);
+    if (!keepFdmCellSize) {
+      i = endLine + 1;
+      continue;
+    }
+    const fullStmt = lines.slice(i, endLine + 1).join("\n");
+    const openIdx = m[0].length - 1;
+    const inner = extractBalancedInnerFromOffset(fullStmt, openIdx);
+    const args = inner !== null ? splitPythonTopLevelArgs(inner) : null;
+    if (!args || !isFdmCellSizeOnlyMeshArgs(args)) {
+      i = endLine + 1;
+      continue;
+    }
+    if (scaledCellTuple !== null) {
+      const indent = m[1] ?? "";
+      const nextArgs = args.map((a) =>
+        /^cell_size\s*=/.test(a) ? `cell_size=(${scaledCellTuple.join(", ")})` : a,
+      );
+      out.push(`${indent}${ownerExpr}.mesh(${nextArgs.join(", ")})`);
+    } else {
+      out.push(...lines.slice(i, endLine + 1));
+    }
+    i = endLine + 1;
+  }
+  return out.join("\n");
+}
+
+function insertOrReplaceBodyMeshCall(
+  source: string,
+  callRegex: RegExp,
+  replacement: string,
+  studyVar: string,
+  bodyVar: string,
+): string {
+  const escBv = escapeRegExpLiteral(bodyVar);
+  const escStudy = escapeRegExpLiteral(studyVar);
+  const mAnchor = new RegExp(`^\\s*${escBv}\\.m\\s*=`);
+  const lines = source.split("\n");
+  if (lines.some((line) => callRegex.test(line) || mAnchor.test(line))) {
+    return replaceOrInsertCall(source, callRegex, replacement, mAnchor, "after");
+  }
+  const fallbackAnchor = new RegExp(
+    `^\\s*${escBv}(?:\\.[A-Za-z_]\\w*\\s*=|\\s*=\\s*${escStudy}\\.geometry\\s*\\()`,
+  );
+  let lastMatchLine = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (fallbackAnchor.test(stripPythonInlineComment(lines[i]!))) {
+      lastMatchLine = i;
+    }
+  }
+  if (lastMatchLine >= 0) {
+    const insertAt = scanPythonStatementEnd(lines, lastMatchLine) + 1;
+    return [
+      ...lines.slice(0, insertAt),
+      ...replacement.split("\n"),
+      ...lines.slice(insertAt),
+    ].join("\n");
+  }
+  return replaceOrInsertCall(source, callRegex, replacement, mAnchor, "after");
 }
 
 function applyFdmDiscretizationLayout(
   source: string,
   studyVar: string,
   isMultilayer: boolean,
+  tupleConsts?: ReadonlyMap<string, ParsedTupleTripleConst>,
+  scaledCommonCellTuple: [string, string, string] | null = null,
 ): string {
   let code = source;
-  const cellRe = new RegExp(`^\\s*${studyVar}\\.cell\\s*\\(`);
-  const fdmRe = new RegExp(`^\\s*${studyVar}\\.fdm\\s*\\(`);
-  const cellExprs = extractCellArgExprsFromStudy(code, studyVar) ?? [
+  const escStudy = escapeRegExpLiteral(studyVar);
+  const cellRe = new RegExp(`^\\s*${escStudy}\\.cell\\s*\\(`);
+  const fdmRe = new RegExp(`^\\s*${escStudy}\\.fdm\\s*\\(`);
+  const cellExprs = extractCellArgExprsFromStudy(code, studyVar, tupleConsts) ?? [
     "4.0e-9",
     "4.0e-9",
     "4.0e-9",
@@ -3364,6 +3764,7 @@ function applyFdmDiscretizationLayout(
         nextArgs[demagIdx] = updateFdmDemagStrategyArg(
           nextArgs[demagIdx]!,
           "multilayer_convolution",
+          scaledCommonCellTuple,
         );
       } else {
         nextArgs.push('demag=fm.FDMDemag(strategy="multilayer_convolution")');
@@ -3383,7 +3784,7 @@ function applyFdmDiscretizationLayout(
           code,
           cellRe,
           fdmCall,
-          new RegExp(`^\\s*${studyVar}\\.(?:universe|mode)\\s*\\(`),
+          new RegExp(`^\\s*${escStudy}\\.(?:universe|mode)\\s*\\(`),
           "after",
         );
       } else {
@@ -3391,7 +3792,7 @@ function applyFdmDiscretizationLayout(
           code,
           fdmRe,
           fdmCall,
-          new RegExp(`^\\s*${studyVar}\\.(?:universe|mode)\\s*\\(`),
+          new RegExp(`^\\s*${escStudy}\\.(?:universe|mode)\\s*\\(`),
           "after",
         );
       }
@@ -3401,29 +3802,15 @@ function applyFdmDiscretizationLayout(
 
   // Standard single-grid FDM
   if (fdmSpan) {
-    const parsed = splitPythonTopLevelArgs(fdmSpan.innerArgs) ?? [];
-    const hasPerMagnet = parsed.some((a) => /^per_magnet\s*=/.test(a));
-    if (hasPerMagnet) {
-      const nextArgs = parsed.map((a) =>
-        /^demag\s*=/.test(a) ? updateFdmDemagStrategyArg(a, "single_grid") : a,
-      );
-      const lines = code.split("\n");
-      code = [
-        ...lines.slice(0, fdmSpan.startLine),
-        `${fdmSpan.indent}${studyVar}.fdm(${nextArgs.join(", ")})`,
-        ...lines.slice(fdmSpan.endLine + 1),
-      ].join("\n");
-      return code;
-    }
     code = stripCallStatement(code, fdmRe);
   }
 
-  if (!new RegExp(`^\\s*${studyVar}\\.cell\\s*\\(`, "m").test(code)) {
+  if (!new RegExp(`^\\s*${escStudy}\\.cell\\s*\\(`, "m").test(code)) {
     code = replaceOrInsertCall(
       code,
       cellRe,
       `${studyVar}.cell(${cellExprs.join(", ")})`,
-      new RegExp(`^\\s*${studyVar}\\.(?:universe|mode)\\s*\\(`),
+      new RegExp(`^\\s*${escStudy}\\.(?:universe|mode)\\s*\\(`),
       "after",
     );
   }
@@ -3435,16 +3822,18 @@ function updateFdmCellTupleInStudy(
   studyVar: string,
   newTuple: [string, string, string],
 ): string {
-  const cellSpan = findPythonCallSpan(source, new RegExp(`^\\s*${studyVar}\\.cell\\s*\\(`));
+  const escStudy = escapeRegExpLiteral(studyVar);
+  let code = source;
+  const cellSpan = findPythonCallSpan(code, new RegExp(`^\\s*${escStudy}\\.cell\\s*\\(`));
   if (cellSpan) {
-    const lines = source.split("\n");
-    return [
+    const lines = code.split("\n");
+    code = [
       ...lines.slice(0, cellSpan.startLine),
       `${cellSpan.indent}${studyVar}.cell(${newTuple.join(", ")})`,
       ...lines.slice(cellSpan.endLine + 1),
     ].join("\n");
   }
-  const fdmSpan = findPythonCallSpan(source, new RegExp(`^\\s*${studyVar}\\.fdm\\s*\\(`));
+  const fdmSpan = findPythonCallSpan(code, new RegExp(`^\\s*${escStudy}\\.fdm\\s*\\(`));
   if (fdmSpan) {
     const parsed = splitPythonTopLevelArgs(fdmSpan.innerArgs);
     if (parsed) {
@@ -3456,15 +3845,15 @@ function updateFdmCellTupleInStudy(
       } else {
         nextArgs.unshift(cellArg);
       }
-      const lines = source.split("\n");
-      return [
+      const lines = code.split("\n");
+      code = [
         ...lines.slice(0, fdmSpan.startLine),
         `${fdmSpan.indent}${studyVar}.fdm(${nextArgs.join(", ")})`,
         ...lines.slice(fdmSpan.endLine + 1),
       ].join("\n");
     }
   }
-  return source;
+  return code;
 }
 
 function formatThinFilmMeshBlockPreservingAuthoredLayers(
@@ -3474,9 +3863,10 @@ function formatThinFilmMeshBlockPreservingAuthoredLayers(
   bodyHmaxM: number,
   interfaceH: number,
 ): string {
+  const escBv = escapeRegExpLiteral(bodyVar);
   const existingSpan = findPythonCallSpan(
     source,
-    new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`),
+    new RegExp(`^\\s*${escBv}\\.mesh\\.thin_film\\s*\\(`),
   );
   const existingArgs = existingSpan ? splitPythonTopLevelArgs(existingSpan.innerArgs) ?? [] : [];
   const preservedExtras = existingArgs.filter(
@@ -3508,10 +3898,7 @@ function formatThinFilmMeshBlockPreservingAuthoredLayers(
 function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutionSpec): string {
   const studyMatch = baseStudyPy.match(/^\s*([A-Za-z_]\w*)\s*=\s*fm\.study\s*\(/m);
   const studyVar = studyMatch?.[1] ?? "study";
-  const bodyMatch = baseStudyPy.match(
-    new RegExp(`^\\s*([A-Za-z_]\\w*)\\s*=\\s*${studyVar}\\.geometry\\s*\\(`, "m"),
-  );
-  const bodyVar = bodyMatch?.[1] ?? "film";
+  const escStudy = escapeRegExpLiteral(studyVar);
 
   const disc = spec.discretization ?? "fdm";
   const isFem = disc === "fem";
@@ -3533,10 +3920,31 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
 
   // Capture baseline geometry and cell dimensions BEFORE sweep constant updates so s_k = h_0 / h_k is exact.
   const preConstants = extractNumericConstantsFromPython(code);
-  const preGeomInfo = extractGeometryInfoFromStudy(code, preConstants);
+  const preTupleConsts = extractTupleConstantsFromPython(code, preConstants);
+  const preBodyHandles = extractStudyGeometryBodies(code, studyVar, preConstants);
+  const preBodyVars =
+    preBodyHandles.length > 0 ? preBodyHandles.map((b) => b.varName) : ["film"];
+  const preBodyGeomMap = new Map<string, [number, number, number]>(
+    preBodyHandles
+      .filter((b): b is StudyBodyHandleInfo & { readonly geomInfo: StudyGeometryInfo } => b.geomInfo !== null)
+      .map((b) => [b.varName, b.geomInfo.dims]),
+  );
+  const preBodyCellMap = extractBodyFdmCellDimensionsMap(
+    code,
+    preBodyVars,
+    preConstants,
+    preTupleConsts,
+  );
+  const preCommonCellDims = extractFdmCommonCellDimensions(
+    code,
+    studyVar,
+    preConstants,
+    preTupleConsts,
+  );
+  const preGeomInfo = extractGeometryInfoFromStudy(code, preConstants, studyVar);
   const preGeomDims = preGeomInfo?.dims ?? null;
-  const preCellDims = extractCellDimensionsFromStudy(code, studyVar, preConstants);
-  const preCellExprs = extractCellArgExprsFromStudy(code, studyVar);
+  const preCellDims = extractCellDimensionsFromStudy(code, studyVar, preConstants, preTupleConsts);
+  const preCellExprs = extractCellArgExprsFromStudy(code, studyVar, preTupleConsts);
 
   const rawReqAirbox = requestedAirbox as CoupledAirboxConfigInput | null;
   const reqAirboxHAir0M = rawReqAirbox
@@ -3768,9 +4176,15 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
 
   // Resolve numeric constants, geometry dimensions (Box/Cylinder/Sphere/Ellipsoid), and cell dimensions AFTER sweep constant updates.
   const constants = extractNumericConstantsFromPython(code);
-  const geomInfo = extractGeometryInfoFromStudy(code, constants);
+  const tupleConsts = extractTupleConstantsFromPython(code, constants);
+  const parsedBodies = extractStudyGeometryBodies(code, studyVar, constants);
+  const bodyHandles: readonly StudyBodyHandleInfo[] =
+    parsedBodies.length > 0
+      ? parsedBodies
+      : [{ varName: "film", geomInfo: null, center: [0.0, 0.0, 0.0] }];
+  const geomInfo = extractGeometryInfoFromStudy(code, constants, studyVar);
   const geomDims = geomInfo?.dims ?? null;
-  const cellDims = extractCellDimensionsFromStudy(code, studyVar, constants);
+  const cellDims = extractCellDimensionsFromStudy(code, studyVar, constants, tupleConsts);
   const existingCenterExpr = extractUniverseCenterExpr(code, studyVar);
 
   // 3. Discretization-specific canonical Fullmag DSL blocks (FDM vs FDM Multilayer vs FEM Automesh vs FEM Manual Airbox vs FEM Fredkin-Koehler)
@@ -3785,8 +4199,8 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
 
   if (isFem) {
     // FEM does not use study.cell(...) or study.fdm(...)
-    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.cell\\s*\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fdm\\s*\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${escStudy}\\.cell\\s*\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${escStudy}\\.fdm\\s*\\(`));
 
     const airboxAsCoupled = airbox as CoupledAirboxConfigInput | null;
     const airboxHmaxM =
@@ -3873,9 +4287,19 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
 
     const meshOpt = resolveFemMeshOptimize(airbox);
     const forceAuto = airbox?.force === true;
-    const hasAuthoredThinFilm = new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`, "m").test(code);
 
-    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.configure\\s*\\(`));
+    for (const body of bodyHandles) {
+      const escBv = escapeRegExpLiteral(body.varName);
+      code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.configure\\s*\\(`));
+      // Strip any FDM cell_size=... mesh call on this body before inserting/replacing FEM mesh directives.
+      const existingMeshSpan = findPythonCallSpan(code, new RegExp(`^\\s*${escBv}\\.mesh\\s*\\(`));
+      if (existingMeshSpan) {
+        const existingMeshArgs = splitPythonTopLevelArgs(existingMeshSpan.innerArgs) ?? [];
+        if (existingMeshArgs.some((a) => /^cell_size\s*=/.test(a))) {
+          code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\s*\\(`));
+        }
+      }
+    }
 
     if (useAutoMesh) {
       usedAutoMesh = true;
@@ -3884,101 +4308,113 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       const pilotHmaxM = cellDims
         ? Math.min(airboxHmaxM, Math.max(cellDims[0], cellDims[1]))
         : airboxHmaxM;
-      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${escStudy}\\.universe\\.mesh\\s*\\(`));
       // Automatic FEM meshing prepares the shared domain mesh during problem.to_ir()/Prepare;
       // explicit study.build_domain_mesh() enforces manual study.universe.mesh(maximum_element_size=...).
-      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\s*\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${escStudy}\\.build_domain_mesh\\s*\\(`));
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.universe\\s*\\(`),
         `${studyVar}.universe(mode="auto")`,
-        new RegExp(`^\\s*${studyVar}\\.mode\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.mode\\s*\\(`),
         "after",
       );
-      if (hasAuthoredThinFilm) {
-        // Preserve authored thin_film() layered recipe (supported by automatic-fem-mesh.v10).
-        code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`));
-        if (meshOpt.method !== null) {
+      for (const body of bodyHandles) {
+        const bv = body.varName;
+        const escBv = escapeRegExpLiteral(bv);
+        const hasAuthoredThinFilm = new RegExp(`^\\s*${escBv}\\.mesh\\.thin_film\\s*\\(`, "m").test(
+          code,
+        );
+        if (hasAuthoredThinFilm) {
+          // Preserve authored thin_film() layered recipe (supported by automatic-fem-mesh.v10).
+          code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\s*\\(`));
+          if (meshOpt.method !== null) {
+            code = replaceOrInsertCall(
+              code,
+              new RegExp(`^\\s*${escBv}\\.mesh\\.optimize\\s*\\(`),
+              formatBodyMeshOptimizeCall(bv, meshOpt.method, meshOpt.iterations),
+              new RegExp(`^\\s*${escBv}\\.mesh\\.thin_film\\s*\\(`),
+              "after",
+            );
+          } else {
+            code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.optimize\\s*\\(`));
+          }
           code = replaceOrInsertCall(
             code,
-            new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`),
-            formatBodyMeshOptimizeCall(bodyVar, meshOpt.method, meshOpt.iterations),
-            new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`),
+            new RegExp(`^\\s*${escBv}\\.mesh\\.auto\\s*\\(`),
+            forceAuto ? `${bv}.mesh.auto(True, force=True)` : `${bv}.mesh.auto(True)`,
+            meshOpt.method !== null
+              ? new RegExp(`^\\s*${escBv}\\.mesh\\.optimize\\s*\\(`)
+              : new RegExp(`^\\s*${escBv}\\.mesh\\.thin_film\\s*\\(`),
             "after",
           );
         } else {
-          code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`));
-        }
-        code = replaceOrInsertCall(
-          code,
-          new RegExp(`^\\s*${bodyVar}\\.mesh\\.auto\\s*\\(`),
-          forceAuto ? `${bodyVar}.mesh.auto(True, force=True)` : `${bodyVar}.mesh.auto(True)`,
-          meshOpt.method !== null
-            ? new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`)
-            : new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`),
-          "after",
-        );
-      } else {
-        code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`));
-        code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`));
-        const autoBodyMeshLines = [
-          `${bodyVar}.mesh(`,
-          `    maximum_element_size=${formatScaledNumber(pilotHmaxM)},`,
-          "    algorithm_3d=10,",
-        ];
-        if (meshOpt.method !== null) {
-          autoBodyMeshLines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);
-          if (meshOpt.iterations !== null) {
-            autoBodyMeshLines.push(`    optimize_iterations=${formatPythonInt(meshOpt.iterations)},`);
+          code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.thin_film\\s*\\(`));
+          code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.optimize\\s*\\(`));
+          const autoBodyMeshLines = [
+            `${bv}.mesh(`,
+            `    maximum_element_size=${formatScaledNumber(pilotHmaxM)},`,
+            "    algorithm_3d=10,",
+          ];
+          if (meshOpt.method !== null) {
+            autoBodyMeshLines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);
+            if (meshOpt.iterations !== null) {
+              autoBodyMeshLines.push(
+                `    optimize_iterations=${formatPythonInt(meshOpt.iterations)},`,
+              );
+            }
           }
+          autoBodyMeshLines.push("    order=1,", ")");
+          const autoBodyMeshBlock = autoBodyMeshLines.join("\n");
+          code = insertOrReplaceBodyMeshCall(
+            code,
+            new RegExp(`^\\s*${escBv}\\.mesh\\s*\\(`),
+            autoBodyMeshBlock,
+            studyVar,
+            bv,
+          );
+          code = replaceOrInsertCall(
+            code,
+            new RegExp(`^\\s*${escBv}\\.mesh\\.auto\\s*\\(`),
+            forceAuto ? `${bv}.mesh.auto(True, force=True)` : `${bv}.mesh.auto(True)`,
+            new RegExp(`^\\s*${escBv}\\.mesh\\s*\\(`),
+            "after",
+          );
         }
-        autoBodyMeshLines.push("    order=1,", ")");
-        const autoBodyMeshBlock = autoBodyMeshLines.join("\n");
-        code = replaceOrInsertCall(
-          code,
-          new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`),
-          autoBodyMeshBlock,
-          new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
-          "after",
-        );
-        code = replaceOrInsertCall(
-          code,
-          new RegExp(`^\\s*${bodyVar}\\.mesh\\.auto\\s*\\(`),
-          forceAuto ? `${bodyVar}.mesh.auto(True, force=True)` : `${bodyVar}.mesh.auto(True)`,
-          new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`),
-          "after",
-        );
       }
 
       const realization = airbox!.boundary ?? demagStrategy ?? "poisson_robin";
-      const hasExplicitExchange = new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`, "m").test(code);
+      const hasExplicitExchange = new RegExp(`^\\s*${escStudy}\\.exchange\\s*\\(`, "m").test(code);
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.demag\\s*\\(`),
         `${studyVar}.demag(realization=${pyStringLiteral(realization)})`,
         hasExplicitExchange
-          ? new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`)
-          : new RegExp(`^\\s*${studyVar}\\.solver\\s*\\(`),
+          ? new RegExp(`^\\s*${escStudy}\\.exchange\\s*\\(`)
+          : new RegExp(`^\\s*${escStudy}\\.solver\\s*\\(`),
         hasExplicitExchange ? "after" : "before",
       );
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.fem_demag_solver\\s*\\(`),
         `${studyVar}.fem_demag_solver(solver="CG", preconditioner="AMG", rtol=1.0e-12, max_iterations=1000)`,
-        new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.demag\\s*\\(`),
         "after",
       );
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.airbox\\.auto\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.airbox\\.auto\\s*\\(`),
         formatAutoAirboxCall(studyVar, airbox!),
-        new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.fem_demag_solver\\s*\\(`),
         "after",
       );
     } else {
       // Strip automesh calls when running manual airbox, spatial sweep, Fredkin-Koehler, periodic PBC, or no-demag FEM.
-      code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.airbox\\.auto\\s*\\(`));
-      code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.auto\\s*\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${escStudy}\\.airbox\\.auto\\s*\\(`));
+      for (const body of bodyHandles) {
+        const escBv = escapeRegExpLiteral(body.varName);
+        code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.auto\\s*\\(`));
+      }
 
       // Coupled outer airbox scaling R_air(s_k) = R_air,0 * s_k^beta and h_air(s_k) = h_air,0 / s_k
       // without the legacy 30 nm / 0.25 * min(airboxDims) floor.
@@ -4019,23 +4455,23 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
 
         code = replaceOrInsertCall(
           code,
-          new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`),
+          new RegExp(`^\\s*${escStudy}\\.universe\\s*\\(`),
           universeBlock,
-          new RegExp(`^\\s*${studyVar}\\.mode\\s*\\(`),
+          new RegExp(`^\\s*${escStudy}\\.mode\\s*\\(`),
           "after",
         );
         code = replaceOrInsertCall(
           code,
-          new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`),
+          new RegExp(`^\\s*${escStudy}\\.universe\\.mesh\\s*\\(`),
           universeMeshBlock,
-          new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`),
+          new RegExp(`^\\s*${escStudy}\\.universe\\s*\\(`),
           "after",
         );
       } else {
         // A periodic cell can be exactly the magnetic domain. Its shared
         // topology is needed to sample the initial state even without demag.
-        const universe = new RegExp(`^\\s*${studyVar}\\.universe\\s*\\(`);
-        const mesh = new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`);
+        const universe = new RegExp(`^\\s*${escStudy}\\.universe\\s*\\(`);
+        const mesh = new RegExp(`^\\s*${escStudy}\\.universe\\.mesh\\s*\\(`);
         if (!demagDisabled || !periodicActive) {
           code = stripCallStatement(code, mesh);
           code = stripCallStatement(code, universe);
@@ -4045,83 +4481,98 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
             universe, "after",
           );
         }
-        code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`));
+        code = stripCallStatement(code, new RegExp(`^\\s*${escStudy}\\.fem_demag_solver\\s*\\(`));
       }
 
-      // Choose thin_film() when explicitly authored (preserving prism6/tet4 layers) OR for genuine
-      // thin-film Box slab geometries (both lateral dimensions >= 4 * thickness) WITH an explicit airbox.
-      const sortedDims = geomDims ? [...geomDims].sort((a, b) => b - a) : null;
-      const isThinFilmBoxGeometry =
-        geomInfo?.kind === "box" &&
-        sortedDims !== null &&
-        sortedDims[2]! > 0 &&
-        sortedDims[1]! >= 4.0 * sortedDims[2]!;
-      const useThinFilmMesh =
-        (hasAuthoredThinFilm && airbox !== null) || (isThinFilmBoxGeometry && airbox !== null);
-      // Use Gmsh's standard Delaunay recipe for isolated exchange-only boxes.
-      // HXT with the Netgen post-pass can introduce internal boundary triangles.
-      const bodyMeshBlock = useThinFilmMesh
-        ? (() => {
-            const interfaceH =
-              sortedDims !== null
-                ? Math.min(bodyHminM, 0.25 * sortedDims[1]!)
-                : bodyHminM;
-            return formatThinFilmMeshBlockPreservingAuthoredLayers(
-              code,
-              bodyVar,
-              bodyHminM,
-              bodyHmaxM,
-              interfaceH,
-            );
-          })()
-        : (() => {
-            const lines = [
-              `${bodyVar}.mesh(`,
-              `    minimum_element_size=${formatScaledNumber(bodyHminM)},`,
-              `    maximum_element_size=${formatScaledNumber(bodyHmaxM)},`,
-              standaloneBox ? "    algorithm_3d=1," : "    algorithm_3d=10,",
-            ];
-            if (!standaloneBox && meshOpt.method !== null) {
-              lines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);
-              if (meshOpt.iterations !== null) {
-                lines.push(`    optimize_iterations=${formatPythonInt(meshOpt.iterations)},`);
-              }
-            }
-            lines.push("    order=1,", ")");
-            return lines.join("\n");
-          })();
+      // Apply FEM mesh directives across EVERY magnetic geometry handle in the study.
+      for (const body of bodyHandles) {
+        const bv = body.varName;
+        const escBv = escapeRegExpLiteral(bv);
+        const hasAuthoredThinFilm = new RegExp(`^\\s*${escBv}\\.mesh\\.thin_film\\s*\\(`, "m").test(
+          code,
+        );
+        const effectiveBodyGeom =
+          body.geomInfo ?? (bodyHandles.length === 1 ? geomInfo : null);
+        const sortedDims = effectiveBodyGeom
+          ? [...effectiveBodyGeom.dims].sort((a, b) => b - a)
+          : geomDims
+            ? [...geomDims].sort((a, b) => b - a)
+            : null;
+        const isThinFilmBoxGeometry =
+          effectiveBodyGeom?.kind === "box" &&
+          sortedDims !== null &&
+          sortedDims[2]! > 0 &&
+          sortedDims[1]! >= 4.0 * sortedDims[2]!;
+        const useThinFilmMesh =
+          (hasAuthoredThinFilm && airbox !== null) || (isThinFilmBoxGeometry && airbox !== null);
 
-      // Strip any alternate body mesh form before inserting/replacing so thin_film and mesh never duplicate.
-      if (useThinFilmMesh) {
-        code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`));
-        code = replaceOrInsertCall(
-          code,
-          new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`),
-          bodyMeshBlock,
-          new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
-          "after",
-        );
-        if (meshOpt.method !== null) {
-          code = replaceOrInsertCall(
+        // Use Gmsh's standard Delaunay recipe for isolated exchange-only boxes.
+        // HXT with the Netgen post-pass can introduce internal boundary triangles.
+        const bodyMeshBlock = useThinFilmMesh
+          ? (() => {
+              const interfaceH =
+                sortedDims !== null
+                  ? Math.min(bodyHminM, 0.25 * sortedDims[1]!)
+                  : bodyHminM;
+              return formatThinFilmMeshBlockPreservingAuthoredLayers(
+                code,
+                bv,
+                bodyHminM,
+                bodyHmaxM,
+                interfaceH,
+              );
+            })()
+          : (() => {
+              const lines = [
+                `${bv}.mesh(`,
+                `    minimum_element_size=${formatScaledNumber(bodyHminM)},`,
+                `    maximum_element_size=${formatScaledNumber(bodyHmaxM)},`,
+                standaloneBox ? "    algorithm_3d=1," : "    algorithm_3d=10,",
+              ];
+              if (!standaloneBox && meshOpt.method !== null) {
+                lines.push(`    optimize=${pyStringLiteral(meshOpt.method)},`);
+                if (meshOpt.iterations !== null) {
+                  lines.push(
+                    `    optimize_iterations=${formatPythonInt(meshOpt.iterations)},`,
+                  );
+                }
+              }
+              lines.push("    order=1,", ")");
+              return lines.join("\n");
+            })();
+
+        // Strip any alternate body mesh form before inserting/replacing so thin_film and mesh never duplicate.
+        if (useThinFilmMesh) {
+          code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\s*\\(`));
+          code = insertOrReplaceBodyMeshCall(
             code,
-            new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`),
-            formatBodyMeshOptimizeCall(bodyVar, meshOpt.method, meshOpt.iterations),
-            new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`),
-            "after",
+            new RegExp(`^\\s*${escBv}\\.mesh\\.thin_film\\s*\\(`),
+            bodyMeshBlock,
+            studyVar,
+            bv,
           );
+          if (meshOpt.method !== null) {
+            code = replaceOrInsertCall(
+              code,
+              new RegExp(`^\\s*${escBv}\\.mesh\\.optimize\\s*\\(`),
+              formatBodyMeshOptimizeCall(bv, meshOpt.method, meshOpt.iterations),
+              new RegExp(`^\\s*${escBv}\\.mesh\\.thin_film\\s*\\(`),
+              "after",
+            );
+          } else {
+            code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.optimize\\s*\\(`));
+          }
         } else {
-          code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`));
+          code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.thin_film\\s*\\(`));
+          code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.optimize\\s*\\(`));
+          code = insertOrReplaceBodyMeshCall(
+            code,
+            new RegExp(`^\\s*${escBv}\\.mesh\\s*\\(`),
+            bodyMeshBlock,
+            studyVar,
+            bv,
+          );
         }
-      } else {
-        code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`));
-        code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`));
-        code = replaceOrInsertCall(
-          code,
-          new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`),
-          bodyMeshBlock,
-          new RegExp(`^\\s*${bodyVar}\\.m\\s*=`),
-          "after",
-        );
       }
 
       if (!demagDisabled) {
@@ -4129,62 +4580,108 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
           demagStrategy === "fredkin_koehler"
             ? "fredkin_koehler"
             : (airbox?.boundary ?? demagStrategy ?? "poisson_robin");
-        const hasExplicitExchange = new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`, "m").test(code);
+        const hasExplicitExchange = new RegExp(`^\\s*${escStudy}\\.exchange\\s*\\(`, "m").test(code);
         code = replaceOrInsertCall(
           code,
-          new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`),
+          new RegExp(`^\\s*${escStudy}\\.demag\\s*\\(`),
           `${studyVar}.demag(realization=${pyStringLiteral(realization)})`,
           hasExplicitExchange
-            ? new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`)
-            : new RegExp(`^\\s*${studyVar}\\.solver\\s*\\(`),
+            ? new RegExp(`^\\s*${escStudy}\\.exchange\\s*\\(`)
+            : new RegExp(`^\\s*${escStudy}\\.solver\\s*\\(`),
           hasExplicitExchange ? "after" : "before",
         );
         if (airbox) {
           code = replaceOrInsertCall(
             code,
-            new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`),
+            new RegExp(`^\\s*${escStudy}\\.fem_demag_solver\\s*\\(`),
             `${studyVar}.fem_demag_solver(solver="CG", preconditioner="AMG", rtol=1.0e-12, max_iterations=1000)`,
-            new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`),
+            new RegExp(`^\\s*${escStudy}\\.demag\\s*\\(`),
             "after",
           );
         }
       } else {
         // Preserve explicitly disabled demag (disable_demag() or demag(enabled=False)) untouched
         // and avoid injecting an unused FEM demag Poisson solver.
-        code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`));
+        code = stripCallStatement(code, new RegExp(`^\\s*${escStudy}\\.fem_demag_solver\\s*\\(`));
       }
     }
 
     code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS, dtConstUpdated);
-    const explicitDomain = new RegExp(`^\\s*${studyVar}\\.domain_mesh\\s*\\(`, "m").test(code);
+    const explicitDomain = new RegExp(`^\\s*${escStudy}\\.domain_mesh\\s*\\(`, "m").test(code);
     if (!useAutoMesh && !explicitDomain) {
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.build_domain_mesh\\s*\\(`),
         `${studyVar}.build_domain_mesh()`,
-        new RegExp(`^\\s*${studyVar}\\.solver\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.solver\\s*\\(`),
         "after",
       );
     }
   } else {
-    // FDM / FDM Multilayer structured grid: strip FEM-only mesh/airbox/automesh/solver directives cleanly.
-    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.configure\\s*\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.auto\\s*\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.optimize\\s*\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.airbox\\.auto\\s*\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.universe\\.mesh\\s*\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\.thin_film\\s*\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${bodyVar}\\.mesh\\s*\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.fem_demag_solver\\s*\\(`));
-    code = stripCallStatement(code, new RegExp(`^\\s*${studyVar}\\.build_domain_mesh\\s*\\(`));
+    // FDM / FDM Multilayer structured grid: strip FEM-only mesh/airbox/automesh/solver directives
+    // across ALL geometry handles while preserving per-layer <var>.mesh(cell_size=...) for fdm_multilayer.
+    const isSpatialCellSweep =
+      (spatialRefinementFactor !== null && spatialRefinementFactor > 0) ||
+      (sweepDirectMeshH !== null && sweepDirectMeshH > 0);
+    const scaledCommonCellTuple =
+      isFdmMultilayer && isSpatialCellSweep && preCommonCellDims
+        ? scaleFdmCellTripleForSweep(
+            preCommonCellDims,
+            preGeomDims,
+            spatialRefinementFactor,
+            sweepDirectMeshH,
+          )
+        : null;
 
-    code = applyFdmDiscretizationLayout(code, studyVar, isFdmMultilayer);
-    if (!demagDisabled && new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`, "m").test(code)) {
+    for (const body of bodyHandles) {
+      const bv = body.varName;
+      const escBv = escapeRegExpLiteral(bv);
+      code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.configure\\s*\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.auto\\s*\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.optimize\\s*\\(`));
+      code = stripCallStatement(code, new RegExp(`^\\s*${escBv}\\.mesh\\.thin_film\\s*\\(`));
+      const baseBodyCell = preBodyCellMap.get(bv) ?? null;
+      const refBodyGeom = preBodyGeomMap.get(bv) ?? preGeomDims;
+      const scaledBodyCellTuple =
+        isFdmMultilayer && isSpatialCellSweep && baseBodyCell
+          ? scaleFdmCellTripleForSweep(
+              baseBodyCell,
+              refBodyGeom,
+              spatialRefinementFactor,
+              sweepDirectMeshH,
+            )
+          : null;
+      code = rewriteOrStripFdmMeshCallsForOwner(
+        code,
+        bv,
+        isFdmMultilayer,
+        scaledBodyCellTuple,
+      );
+    }
+
+    code = stripCallStatement(code, new RegExp(`^\\s*${escStudy}\\.airbox\\.auto\\s*\\(`));
+    code = rewriteOrStripFdmMeshCallsForOwner(
+      code,
+      `${studyVar}.universe`,
+      isFdmMultilayer,
+      scaledCommonCellTuple,
+    );
+    code = stripCallStatement(code, new RegExp(`^\\s*${escStudy}\\.fem_demag_solver\\s*\\(`));
+    code = stripCallStatement(code, new RegExp(`^\\s*${escStudy}\\.build_domain_mesh\\s*\\(`));
+
+    code = applyFdmDiscretizationLayout(
+      code,
+      studyVar,
+      isFdmMultilayer,
+      tupleConsts,
+      scaledCommonCellTuple,
+    );
+    if (!demagDisabled && new RegExp(`^\\s*${escStudy}\\.demag\\s*\\(`, "m").test(code)) {
       code = replaceOrInsertCall(
         code,
-        new RegExp(`^\\s*${studyVar}\\.demag\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.demag\\s*\\(`),
         `${studyVar}.demag()`,
-        new RegExp(`^\\s*${studyVar}\\.exchange\\s*\\(`),
+        new RegExp(`^\\s*${escStudy}\\.exchange\\s*\\(`),
         "after",
       );
     }

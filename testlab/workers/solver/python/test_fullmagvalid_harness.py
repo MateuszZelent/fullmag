@@ -1962,7 +1962,12 @@ class FdmMultilayerAndExchangeLengthFidelityTests(unittest.TestCase):
         )
         stages = [SimpleNamespace(stage_id="stage_1", problem=prob, default_until_seconds=1e-12)]
 
-        def run_with_cell(cell_m: list[float], ku1: float = 1.3e6, enable_exchange: bool = True) -> dict:
+        def run_with_cell(
+            cell_m: list[float],
+            ku1: float = 1.3e6,
+            enable_exchange: bool = True,
+            extra_spec: dict | None = None,
+        ) -> dict:
             class CoarseSim:
                 def __init__(self, _: object) -> None:
                     pass
@@ -1999,7 +2004,12 @@ class FdmMultilayerAndExchangeLengthFidelityTests(unittest.TestCase):
                     workspace_problem=None,
                     script_globals={},
                     out_dir=sub_dir,
-                    spec={"discretization": "fdm", "device": "cpu", "precision": "double"},
+                    spec={
+                        "discretization": "fdm",
+                        "device": "cpu",
+                        "precision": "double",
+                        **(extra_spec or {}),
+                    },
                 )
             return json.loads(exec_path.read_text(encoding="utf-8"))
 
@@ -2031,8 +2041,14 @@ class FdmMultilayerAndExchangeLengthFidelityTests(unittest.TestCase):
             [c["check_id"] for c in clean_manifest["fidelity_checks"]],
         )
 
-        # 4. Exchange disabled (enable_exchange=False): coarse cell must not trigger exchange-length warning
-        no_ex_manifest = run_with_cell([50.0e-9, 50.0e-9, 50.0e-9], ku1=0.0, enable_exchange=False)
+        # 4. Exchange disabled (enable_exchange=False): coarse cell must not trigger exchange-length warning,
+        # even if study-level characteristic_lengths_nm metadata/spec overrides are present.
+        no_ex_manifest = run_with_cell(
+            [50.0e-9, 50.0e-9, 50.0e-9],
+            ku1=0.0,
+            enable_exchange=False,
+            extra_spec={"characteristic_lengths_nm": {"l_ex_nm": 5.0}},
+        )
         self.assertNotIn(
             "UNDER_RESOLVED_EXCHANGE_LENGTH",
             [c["check_id"] for c in no_ex_manifest["fidelity_checks"]],
