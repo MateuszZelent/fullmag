@@ -136,6 +136,14 @@ def _static_probe_tests():
     )
 
 
+def _check_timeout(scope, command):
+    # The private test target must compile the API and both native solver
+    # paths. A cold link can outlive a short source-test observation.
+    if scope == 'static-field-probes' and '/root/.cargo/bin/cargo' in command:
+        return 2 * 60 * 60
+    return 30 * 60
+
+
 def run(control, selected: Path, identity, *, scope="authoring-contracts") -> int:
     commands = {
         "static-field-probes": _static_probe_tests(),
@@ -348,7 +356,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         for command in commands:
             operation['daemon_pending'] = True
             result = docker_capture('exec', backend, '/usr/local/bin/python3', '-B', '-c',
-                                    CHECK_SCRIPT, *command, allow_failure=True, timeout=1800)
+                                    CHECK_SCRIPT, *command, allow_failure=True,
+                                    timeout=_check_timeout(scope, command))
             operation['daemon_pending'] = False
             outputs.append((result.stdout, result.stderr))
             if result.returncode:

@@ -208,6 +208,13 @@ Ta procedura nie przyznaje automatycznie prawa zapisu do `examples`.
 
 ## Iteracje i awarie
 
+Przy uruchamianiu środowiska DEV launcher czeka do czterech godzin na
+przygotowanie źródeł i start kompilacji. Po pierwszym wpisie o starcie
+`install-cli-dev` w tej samej instancji backendu ma do czterech godzin na
+odebranie pakietu. Kolejne odczyty tego samego wpisu nie wydłużają czasu.
+Jawny limit i operacje odzyskiwania zachowują jeden wspólny budżet czasu.
+Po przekroczeniu limitu launcher zachowuje usługi, wolumeny i dzierżawę.
+
 Gotowy kandydat pakietu po nieudanej publikacji jest odrębny od działającego
 pakietu. Backend najpierw sprawdza jego kompletność i dowody Make oraz
 zachowuje oryginalny manifest przed następnym capture źródeł. Dopiero świeże
@@ -1200,7 +1207,10 @@ pola względem próbek solvera. Log zawiera skróty SHA-256 wygenerowanych skryp
 urządzenie, precyzję i wartości w teslach. Osobne testy Rust kontrolują wykonanie
 operatorów na GPU i porównują pola FEM na siatce z dwóch czworościanów. Zakres wymaga
 czystego commita, zgodnego pakietu, CUDA i natywnego rozwiązywania problemu
-Poissona na GPU. Porównanie FEM na małej siatce nie dowodzi zbieżności dla
+Poissona na GPU. Na pojedyncze polecenie Cargo w tym zakresie launcher
+przewiduje do dwóch godzin ze względu na kompilację w osobnym katalogu.
+Testy Pythona i odczyt stanu GPU zachowują limit 30 minut na polecenie.
+Porównanie FEM na małej siatce nie dowodzi zbieżności dla
 sześcianu z otwartą granicą.
 
 Zakres `fem-live-control-contracts` sprawdza przekazanie żądania Stop przez

@@ -8,6 +8,16 @@ import docker_volume_checks as checks
 
 
 class FdmCudaPackageBindingTests(unittest.TestCase):
+    def test_static_probe_cold_compile_budget_only_applies_to_its_cargo_commands(self):
+        import docker_authoring_contract_checks as authoring
+
+        for command in authoring._static_probe_tests():
+            with self.subTest(command=command[-1]):
+                cargo = '/root/.cargo/bin/cargo' in command
+                self.assertEqual(authoring._check_timeout('static-field-probes', command),
+                                 7200 if cargo else 1800)
+                self.assertEqual(authoring._check_timeout('authoring-contracts', command), 1800)
+
     def test_static_probe_runs_both_generated_worker_variants_against_the_admitted_core(self):
         import docker_authoring_contract_checks as authoring
 

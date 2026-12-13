@@ -3117,11 +3117,18 @@ def _read_publication_observation(read, *, deadline):
             time.sleep(min(attempt + 1, remaining))
 
 
-def _wait_for_publication(control, operation, backend_id, *, timeout=14400, publication_pins=None,
+_PUBLICATION_PHASE_SECONDS = 4 * 60 * 60
+
+
+def _wait_for_publication(control, operation, backend_id, *, timeout=None, publication_pins=None,
                           defer_handoff_log=False):
     """A previous succeeded package is not evidence that this start finished."""
     import fullmag_docker_runtime as runtime
-    deadline = time.monotonic() + timeout
+    # A cold sync can spend over an hour flushing thousands of files. Give
+    # Make its own bounded window on its first observed start in this boot.
+    # Explicit caller limits and recovery attempts retain their total budget.
+    separate_make = timeout is None and operation["receipt"].get("phase") == "development"
+    deadline = time.monotonic() + (_PUBLICATION_PHASE_SECONDS if timeout is None else timeout)
     started_at = operation["receipt"].get("backend_started_at")
     handoff_seen = False
     last_report = 0.0
@@ -3146,6 +3153,15 @@ def _wait_for_publication(control, operation, backend_id, *, timeout=14400, publ
                 "logs", "--since", started_at, "--tail", "200", backend_id,
                 combined=True, timeout=budget), deadline=deadline)
             handoff_seen = "phase=start state=handoff" in logs
+            if separate_make and not handoff_seen and any(
+                line.startswith("backend-dev: phase=make state=start target=install-cli-dev ")
+                for line in logs.splitlines()
+            ):
+                observed = time.monotonic()
+                if observed < deadline:
+                    deadline = observed + _PUBLICATION_PHASE_SECONDS
+                    operation["receipt"]["make_observation_seconds"] = _PUBLICATION_PHASE_SECONDS
+                separate_make = False
             if handoff_seen:
                 operation["receipt"]["backend_package_cache_hit"] = "phase=start state=cache-hit" in logs
                 handoff_record = {"started_at": started_at, "log": logs}
