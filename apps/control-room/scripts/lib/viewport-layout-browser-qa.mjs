@@ -43,7 +43,7 @@ export async function checkFooterReadability(page, { assertCanvas, timeout }) {
     const errors = [];
     const seen = new Set();
     const collect = () => {
-      for (const node of document.querySelectorAll('.fm-notifications__toast[data-kind="error"]')) {
+      for (const node of document.querySelectorAll('.fm-toast[data-variant="error"]')) {
         const text = node.textContent?.trim();
         if (text && !seen.has(text) && errors.length < 10) {
           seen.add(text);
@@ -52,7 +52,13 @@ export async function checkFooterReadability(page, { assertCanvas, timeout }) {
       }
     };
     const observer = new MutationObserver(collect);
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    observer.observe(document.body, {
+      attributes: true,
+      attributeFilter: ["data-variant"],
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
     window.__FM_FOOTER_ERROR_PROBE__ = { errors, observer };
     collect();
   });

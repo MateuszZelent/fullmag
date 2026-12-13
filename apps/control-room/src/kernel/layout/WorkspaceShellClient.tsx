@@ -14,6 +14,7 @@ import {
 } from "@/kernel/analysis";
 import { DeleteObjectImpactDialogHost } from "@/modules/inspector/public";
 import { Button } from "@/shared/ui/Button";
+import { ToastHost } from "@/shared/ui/Toast";
 
 import { createCommandContext } from "../commands/commandContext";
 import { useKernel } from "../KernelContext";
@@ -33,6 +34,7 @@ import { useStageExecutionResource } from "../resources/studyRuntimeResources";
 import {
   StageRecoveryResourceContext,
   useStageRecoveryResource,
+  type StageRecoveryResourceState,
 } from "../resources/stageRecoveryResources";
 import { useSessionCollection } from "../resources/useSessionCollection";
 import {
@@ -50,6 +52,7 @@ import {
 import { setBottomDockExpanded } from "./bottomDockPreference";
 import { CommandFeedbackPresenter } from "./CommandFeedbackPresenter";
 import { homeView, useHomeViewOpen } from "./homeView";
+import { KernelNotificationBridge } from "./KernelNotificationBridge";
 import {
   SimulationStartupOverlayView,
   useSimulationStartupOverlayState,
@@ -65,8 +68,34 @@ import {
   type WorkspaceSessionMode,
 } from "./workspaceSessionMode";
 
+function stageRecoveryStateEqual(
+  prev: StageRecoveryResourceState | null,
+  next: StageRecoveryResourceState | null,
+): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  return (
+    prev.activeRunId === next.activeRunId &&
+    prev.data === next.data &&
+    prev.error === next.error &&
+    prev.revision === next.revision &&
+    prev.sessionIdentityKey === next.sessionIdentityKey &&
+    prev.status === next.status
+  );
+}
+
 export function WorkspaceShellClient() {
   const kernel = useKernel();
+  const [stageRecovery, setStageRecovery] =
+    useState<StageRecoveryResourceState | null>(null);
+  const handleStageRecoveryChange = useCallback(
+    (next: StageRecoveryResourceState | null) => {
+      setStageRecovery((prev) =>
+        stageRecoveryStateEqual(prev, next) ? prev : next,
+      );
+    },
+    [],
+  );
   const savedPlayback = useSavedResultsPlaybackSelection();
   const savedRun = useSavedRunSelection();
   const sessions = useSessionCollection();
@@ -208,43 +237,51 @@ export function WorkspaceShellClient() {
     }
   }, [emptySessionAnalyzeActive, sessionState]);
 
-  if (workspaceSessionMode !== null) {
-    return (
-      <UnifiedWorkspaceShell
-        key={
-          activeAnalyzeTab
-            ? `analyze-tab:${activeAnalyzeTab.id}`
-            : `workspace-live:${identity?.sessionId ?? "current"}`
-        }
-        mode={workspaceSessionMode}
-      />
-    );
-  }
-
   // The static shell has no address until hydration. Keep it neutral until
   // the address is known, or a requested session is confirmed or ruled out.
   const awaitingSession =
     !homeOpen && sessionTabAddress !== false && sessionState !== "no-session";
   const homeState = sessionState === "ready" ? "loading" : sessionState;
   return (
-    <>
-      <SlotHost slotId="app-menu" />
-      {awaitingSession ? (
-        <SessionReconnectShell
-          canRetry={sessionState !== "loading"}
-          onRetry={onRetry}
+    <StageRecoveryResourceContext.Provider value={stageRecovery}>
+      {workspaceSessionMode !== null ? (
+        <UnifiedWorkspaceShell
+          key={
+            activeAnalyzeTab
+              ? `analyze-tab:${activeAnalyzeTab.id}`
+              : `workspace-live:${identity?.sessionId ?? "current"}`
+          }
+          mode={workspaceSessionMode}
+          onStageRecoveryChange={handleStageRecoveryChange}
         />
       ) : (
-        <HomeShell state={homeState} onRetry={onRetry} />
+        <>
+          <SlotHost slotId="app-menu" />
+          {awaitingSession ? (
+            <SessionReconnectShell
+              canRetry={sessionState !== "loading"}
+              onRetry={onRetry}
+            />
+          ) : (
+            <HomeShell state={homeState} onRetry={onRetry} />
+          )}
+        </>
       )}
-    </>
+      <KernelNotificationBridge bus={kernel.bus} />
+      <CommandFeedbackPresenter />
+      <ToastHost />
+    </StageRecoveryResourceContext.Provider>
   );
 }
 
 function LiveSimulationStartupOverlayHost({
   children,
+  onStageRecoveryChange,
 }: {
   readonly children?: ReactNode;
+  readonly onStageRecoveryChange?: (
+    state: StageRecoveryResourceState | null,
+  ) => void;
 }) {
   const startupState = useSimulationStartupOverlayState();
   const stageExecution = useStageExecutionResource();
@@ -270,6 +307,14 @@ function LiveSimulationStartupOverlayHost({
     setRecoverySessionKey(nextRecoverySessionKey);
   }
   const stageRecovery = useStageRecoveryResource(sessionIdentity, recoveryEnabled);
+  useEffect(() => {
+    onStageRecoveryChange?.(stageRecovery);
+  }, [onStageRecoveryChange, stageRecovery]);
+  useEffect(() => {
+    return () => {
+      onStageRecoveryChange?.(null);
+    };
+  }, [onStageRecoveryChange]);
   const managedRecoveryActive = Boolean(stageRecovery.data?.notice);
   const stageRecoverySettled =
     stageRecovery.sessionIdentity === null ||
@@ -302,8 +347,12 @@ function LiveSimulationStartupOverlayHost({
  */
 function UnifiedWorkspaceShell({
   mode,
+  onStageRecoveryChange,
 }: {
   readonly mode: WorkspaceSessionMode;
+  readonly onStageRecoveryChange?: (
+    state: StageRecoveryResourceState | null,
+  ) => void;
 }) {
   const kernel = useKernel();
   const homeOpen = useHomeViewOpen();
@@ -383,14 +432,14 @@ function UnifiedWorkspaceShell({
       <div className="fm-workspace-overlay-host">
         <SlotHost slotId="overlay" />
         {mode === "live-session" ? (
-          <LiveSimulationStartupOverlayHost>
+          <LiveSimulationStartupOverlayHost
+            onStageRecoveryChange={onStageRecoveryChange}
+          >
             <DeleteObjectImpactDialogHost />
             <StlImportLimitDialogHost />
             <ScriptAuthoringSessionBridge />
-            <CommandFeedbackPresenter />
           </LiveSimulationStartupOverlayHost>
         ) : null}
-        {mode !== "live-session" ? <CommandFeedbackPresenter /> : null}
       </div>
     </WorkspaceContentScopeProvider>
   );
@@ -432,7 +481,6 @@ function SessionReconnectShell({
           </div>
         ) : null}
       </section>
-      <CommandFeedbackPresenter />
     </>
   );
 }
@@ -502,7 +550,6 @@ function HomeShell({
       <div className="fm-workspace-overlay-host">
         <SlotHost slotId="overlay" />
       </div>
-      <CommandFeedbackPresenter />
     </div>
   );
 }
@@ -535,7 +582,28 @@ function StartScreenLoadingFallback({
 }
 
 export function ActiveWorkspaceShell() {
-  return <UnifiedWorkspaceShell mode="live-session" />;
+  const kernel = useKernel();
+  const [stageRecovery, setStageRecovery] =
+    useState<StageRecoveryResourceState | null>(null);
+  const handleStageRecoveryChange = useCallback(
+    (next: StageRecoveryResourceState | null) => {
+      setStageRecovery((prev) =>
+        stageRecoveryStateEqual(prev, next) ? prev : next,
+      );
+    },
+    [],
+  );
+  return (
+    <StageRecoveryResourceContext.Provider value={stageRecovery}>
+      <UnifiedWorkspaceShell
+        mode="live-session"
+        onStageRecoveryChange={handleStageRecoveryChange}
+      />
+      <KernelNotificationBridge bus={kernel.bus} />
+      <CommandFeedbackPresenter />
+      <ToastHost />
+    </StageRecoveryResourceContext.Provider>
+  );
 }
 function RuntimeDegradedBanner({
   hasWorkspaceDiagnostics = false,

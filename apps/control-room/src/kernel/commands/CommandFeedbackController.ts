@@ -18,6 +18,8 @@ export interface CommandFeedbackNotice {
   invocationId: string;
   message: string;
   repeatCount: number;
+  /** Monotonic per-controller write revision so toast bridges detect updates even within 1 ms. */
+  revision: number;
   sessionScopeKey: string | null;
   status: CommandOutcomeEvent["status"];
   title: string;
@@ -56,6 +58,7 @@ export class CommandFeedbackController {
   private readonly listeners = new Set<() => void>();
   private readonly maxNotices: number;
   private readonly disposers: Array<() => void> = [];
+  private nextRevision = 1;
   private scopeKey: string | null;
 
   constructor(
@@ -111,6 +114,14 @@ export class CommandFeedbackController {
   dismiss(id: string): void {
     const next = this.notices.filter((notice) => notice.id !== id);
     if (next.length !== this.notices.length) this.replace(next);
+  }
+
+  reset(): void {
+    const hadPending = this.pendingBackendCommands.size > 0;
+    this.pendingBackendCommands.clear();
+    if (this.notices.length > 0 || hadPending) {
+      this.replace([]);
+    }
   }
 
   /** Consume the existing session-scoped HTTP ledger, never infer completion
@@ -329,8 +340,13 @@ export class CommandFeedbackController {
             repeatCount: existing.status === notice.status && existing.message === notice.message
               ? existing.repeatCount + 1
               : existing.repeatCount,
+            revision: this.nextRevision++,
+            updatedAtMs: Date.now(),
           }
-        : notice;
+        : {
+            ...notice,
+            revision: this.nextRevision++,
+          };
       next = [...rest, merged].slice(-this.maxNotices);
     }
     this.replace(next);
@@ -369,6 +385,7 @@ function noticeFromOutcome(event: CommandOutcomeEvent): CommandFeedbackNotice {
     invocationId: event.invocationId,
     message,
     repeatCount: 1,
+    revision: 0,
     sessionScopeKey: event.sessionScopeKey,
     status: event.status,
     title: noticeTitle(title, event.status),
