@@ -898,6 +898,18 @@
       "responsibility": "Przedziały przeciwnych znaków w podpisanych sektorach Q."
     },
     {
+      "id": "reader-spectrum-pairs",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "_floquet_pairs",
+      "responsibility": "Weryfikuje powiązanie mnożnika z wykładnikiem i zachowuje surowe pasma fali biegnącej."
+    },
+    {
+      "id": "reader-growth-resolution",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "_spectral_error_resolution",
+      "responsibility": "Odtwarza rozdzielczość znaku z certyfikatów residuum i obcięcia oraz odrzuca zbyt duży błąd orbity względem zapisanej tolerancji."
+    },
+    {
       "id": "periodic-orbit-demag",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
       "symbol": "bool prepare_periodic_bloch_demag",
@@ -944,6 +956,36 @@
       "path": "packages/fullmag-py/tests/test_parametric_stability.py",
       "symbol": "test_forced_source_rejects_a_gamma_goldstone_certificate",
       "responsibility": "Testuje źródło wymuszone, spójność wzrostu z wyemitowanymi wykładnikami i zgodność braku opcjonalnej polityki dla historycznego TW-Bloch-S2."
+    },
+    {
+      "id": "reader-required-phase",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_autonomous_gamma_requires_a_phase_certificate",
+      "responsibility": "Odrzuca usunięcie certyfikatu fazy w Γ dla autonomicznej orbity HBM oraz fali biegnącej."
+    },
+    {
+      "id": "reader-band-regression",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_hbm_exponents_must_use_the_principal_floquet_strip",
+      "responsibility": "Odrzuca wykładnik przesunięty o pełną częstość podstawową w HBM, mimo zgodności odpowiadającego mu mnożnika."
+    },
+    {
+      "id": "reader-multiplier-regression",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_non_dc_spectrum_binds_multipliers_to_exponents",
+      "responsibility": "Odrzuca mnożnik niespójny z wykładnikiem nawet przy poprawnie podanym maksymalnym wzroście."
+    },
+    {
+      "id": "reader-growth-regression",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_growth_resolution_is_recomputed_from_spectral_error_certificates",
+      "responsibility": "Sprawdza, czy rozdzielczość znaku wzrostu wynika z zapisanych błędów numerycznych."
+    },
+    {
+      "id": "reader-phase-regression",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_goldstone_certificate_is_bound_to_tolerance_and_emitted_spectrum",
+      "responsibility": "Weryfikuje zadaną tolerancję fazy i odrzuca wynik sprzeczny z zapisanym widmem."
     },
     {
       "id": "forced-2b-demag-source",

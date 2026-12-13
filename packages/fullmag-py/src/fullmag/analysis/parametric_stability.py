@@ -5,7 +5,7 @@ from __future__ import annotations
 import cmath
 import json
 from dataclasses import dataclass, replace
-from math import hypot, inf, isfinite, log1p, sqrt, tau, ulp
+from math import hypot, inf, isclose, isfinite, log1p, sqrt, tau, ulp
 from pathlib import Path
 from typing import Literal
 
@@ -149,46 +149,158 @@ def _digest(value: object) -> str:
     return value
 
 
-def _exponent_real_parts(spectrum: dict) -> list[float]:
-    exponents = spectrum["exponents_per_s"]
-    if not isinstance(exponents, list) or not exponents:
-        raise ValueError("Floquet spectrum must contain emitted exponents")
-    real_parts = []
-    for exponent in exponents:
+def _finite_scalar(value: object, label: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not isfinite(value)
+    ):
+        raise ValueError(f"{label} must be a finite scalar")
+    return float(value)
+
+
+def _floquet_pairs(
+    spectrum: dict,
+    omega: float,
+    *,
+    temporal_replicas: bool,
+) -> tuple[list[tuple[float, float]], list[complex]]:
+    raw_exponents = spectrum["exponents_per_s"]
+    raw_multipliers = spectrum["multipliers"]
+    if (
+        not isinstance(raw_exponents, list)
+        or not raw_exponents
+        or not isinstance(raw_multipliers, list)
+        or len(raw_multipliers) != len(raw_exponents)
+    ):
+        raise ValueError("Floquet exponents and multipliers must be nonempty paired lists")
+
+    exponents = []
+    multipliers = []
+    for exponent, multiplier in zip(raw_exponents, raw_multipliers, strict=True):
         if not isinstance(exponent, list) or len(exponent) != 2:
             raise ValueError("Floquet exponents must be [real, imaginary] pairs")
-        real, imaginary = exponent
-        if any(
-            isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value)
-            for value in (real, imaginary)
+        real, imaginary = (
+            _finite_scalar(value, "Floquet exponent component") for value in exponent
+        )
+        if temporal_replicas and not -0.5 * omega <= imaginary < 0.5 * omega:
+            raise ValueError("HBM Floquet exponent lies outside the principal strip")
+        if not isinstance(multiplier, list) or len(multiplier) != 2:
+            raise ValueError("Floquet multipliers must be [real, imaginary] pairs")
+        value = complex(
+            _finite_scalar(multiplier[0], "Floquet multiplier component"),
+            _finite_scalar(multiplier[1], "Floquet multiplier component"),
+        )
+        try:
+            expected = cmath.exp(complex(tau * real / omega, tau * imaginary / omega))
+        except (OverflowError, ValueError) as error:
+            raise ValueError("Floquet multiplier is not representable") from error
+        if (
+            not cmath.isfinite(expected)
+            or abs(value - expected) > 128.0 * ulp(abs(expected))
         ):
-            raise ValueError("Floquet exponents must be finite complex pairs")
-        real_parts.append(float(real))
-    return real_parts
+            raise ValueError("Floquet multipliers disagree with their exponents")
+        exponents.append((real, imaginary))
+        multipliers.append(value)
+    return exponents, multipliers
+
+
+def _spectral_error_resolution(
+    spectrum: dict,
+    omega: float,
+    *,
+    temporal_replicas: bool,
+    orbit_residual_tolerance: float | None,
+) -> float:
+    hill_error = _finite_scalar(spectrum["max_backward_error"], "Hill residual")
+    orbit_error = _finite_scalar(
+        spectrum["orbit_relative_gilbert_residual"], "orbit residual"
+    )
+    refinement_error = _finite_scalar(
+        spectrum["spectrum_refinement_relative_error"], "spectrum refinement error"
+    )
+    outer_fraction = _finite_scalar(
+        spectrum["maximum_outer_harmonic_fraction"], "outer harmonic fraction"
+    )
+    if not (
+        0.0 <= hill_error <= 1.0e-8
+        and 0.0 <= refinement_error <= 1.0e-5
+        and 0.0 <= outer_fraction <= 1.0e-3
+    ):
+        raise ValueError("Floquet residual or truncation certificate is outside its accepted bound")
+    if not 0.0 <= orbit_error < 1.0:
+        raise ValueError("Floquet orbit residual is outside its accepted bound")
+    if orbit_residual_tolerance is not None and orbit_error > orbit_residual_tolerance:
+        raise ValueError("Floquet orbit residual exceeds its source-orbit tolerance")
+
+    replica_value = spectrum.get("replica_shift_relative_error")
+    if temporal_replicas:
+        if replica_value is None:
+            raise ValueError("HBM spectrum is missing its temporal replica certificate")
+        replica_error = _finite_scalar(replica_value, "replica shift error")
+        if replica_error < 0.0 or replica_error > 1.0e-5:
+            raise ValueError("Floquet replica shift certificate is outside its accepted bound")
+    else:
+        if replica_value is not None:
+            raise ValueError("TW spectrum must not carry a temporal replica certificate")
+        replica_error = 0.0
+
+    expected = max(omega, 1.0) * (
+        max(hill_error, orbit_error, refinement_error, replica_error) + 1.0e-8
+    )
+    reported = _finite_scalar(
+        spectrum["growth_sign_resolution_per_s"], "growth sign resolution"
+    )
+    if reported <= 0.0 or not isclose(reported, expected, rel_tol=2.0e-14):
+        raise ValueError(
+            "Floquet growth resolution disagrees with its spectral error certificates"
+        )
+    return reported
 
 
 def _stability_sample(
     record: dict,
     q: Wavevector,
     *,
-    goldstone_allowed: bool,
+    manifest: dict,
+    orbit_residual_tolerance: float | None,
 ) -> FloquetStabilitySample:
+    source_orbit_kind = manifest["source_orbit_kind"]
+    parameters = manifest["parameters"]
     index = record["source_point_index"]
     if type(index) is not int or index < 0:
         raise ValueError("Floquet source point index must be a nonnegative integer")
-    omega = record["pump_angular_frequency_rad_s"]
+    omega = _finite_scalar(record["pump_angular_frequency_rad_s"], "pump frequency")
+    if omega <= 0.0:
+        raise ValueError("pump angular frequency must be positive")
     spectrum = record["analysis"]
-    growth = spectrum["max_growth_per_s"]
-    resolution = spectrum["growth_sign_resolution_per_s"]
+    if not isinstance(spectrum, dict):
+        raise ValueError("Floquet analysis must be an object")
+    temporal_replicas = source_orbit_kind != "tw_bloch_s2_conservative_nnm"
+    exponents, multipliers = _floquet_pairs(
+        spectrum, omega, temporal_replicas=temporal_replicas
+    )
+    requested = parameters.get("num_exponents")
+    active_nodes = spectrum.get("active_node_count")
     if (
-        any(isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v)
-            for v in (omega, growth, resolution))
-        or omega <= 0 or resolution <= 0
+        type(requested) is not int
+        or requested != len(exponents)
+        or type(active_nodes) is not int
+        or active_nodes <= 0
+        or len(exponents) > 2 * active_nodes
     ):
-        raise ValueError("invalid Floquet frequency, growth or sign resolution")
-    exponent_growth = max(_exponent_real_parts(spectrum))
+        raise ValueError("Floquet spectrum count disagrees with its requested or active dimensions")
+
+    growth = _finite_scalar(spectrum["max_growth_per_s"], "maximum growth")
+    exponent_growth = max(real for real, _ in exponents)
     if growth != exponent_growth:
         raise ValueError("Floquet maximum growth disagrees with emitted exponents")
+    resolution = _spectral_error_resolution(
+        spectrum,
+        omega,
+        temporal_replicas=temporal_replicas,
+        orbit_residual_tolerance=orbit_residual_tolerance,
+    )
     if growth > resolution:
         sign = "positive"
     elif growth < -resolution:
@@ -199,22 +311,52 @@ def _stability_sample(
         raise ValueError("Floquet growth sign disagrees with certified resolution")
 
     goldstone_distance = spectrum.get("goldstone_multiplier_distance")
-    if goldstone_distance is not None:
-        if not goldstone_allowed:
+    is_dc = source_orbit_kind == "auto_oscillator"
+    forced = source_orbit_kind in {"driven_frc", "periodic_driven_frc_2b"}
+    if goldstone_distance is None:
+        if is_dc or (not forced and q == (0.0, 0.0, 0.0)):
+            raise ValueError("missing autonomous Goldstone phase certificate at Gamma")
+    else:
+        if forced:
             raise ValueError("forced source must not carry a Floquet Goldstone certificate")
+        distance = _finite_scalar(goldstone_distance, "Goldstone multiplier distance")
+        phase_tolerance = _finite_scalar(
+            parameters.get("goldstone_multiplier_tol"), "Goldstone multiplier tolerance"
+        )
         if (
             q != (0.0, 0.0, 0.0)
-            or isinstance(goldstone_distance, bool)
-            or not isinstance(goldstone_distance, (int, float))
-            or not isfinite(goldstone_distance)
-            or goldstone_distance < 0.0
+            or not 0.0 < phase_tolerance <= 1.0e-2
+            or not 0.0 <= distance <= phase_tolerance
         ):
-            raise ValueError("invalid Floquet Goldstone certificate")
-        goldstone_growth_bound = log1p(goldstone_distance) * (omega / tau)
+            raise ValueError("invalid Floquet Goldstone certificate or tolerance")
+
+        # TW keeps raw fixed-Q exponents, so a temporal replica outside the
+        # principal band must not stand in for the phase line at Gamma.
+        phase_candidates = [
+            abs(multiplier - 1.0)
+            for (_, imaginary), multiplier in zip(exponents, multipliers, strict=True)
+            if temporal_replicas or abs(imaginary) < 0.5 * omega
+        ]
+        roundoff = 128.0 * ulp(1.0)
+        nearest = min(phase_candidates, default=inf)
+        if nearest + roundoff < distance:
+            raise ValueError("Goldstone certificate contradicts the emitted Floquet spectrum")
+
+        lower_growth_bound = log1p(-distance) * (omega / tau) - resolution
+        phase_is_required = (
+            temporal_replicas and len(exponents) == 2 * active_nodes
+        ) or any(real < lower_growth_bound for real, _ in exponents)
+        phase_is_present = nearest <= phase_tolerance and abs(nearest - distance) <= roundoff
+        if phase_is_required and not phase_is_present:
+            raise ValueError(
+                "Goldstone phase certificate requires a phase line in the emitted spectrum"
+            )
+
+        goldstone_growth_bound = log1p(distance) * (omega / tau)
         if growth <= goldstone_growth_bound + resolution:
             sign = "near_neutral"
 
-    return FloquetStabilitySample(
+    sample = FloquetStabilitySample(
         point_index=index,
         point_certificate_sha256=_digest(record["source_point_certificate_sha256"]),
         phase_samples_sha256=_digest(record["source_phase_samples_sha256"]),
@@ -223,6 +365,13 @@ def _stability_sample(
         growth_sign_resolution_per_s=resolution,
         leading_exponent_sign=sign,
     )
+    if is_dc and goldstone_distance is not None:
+        # All 2C modes use the principal HBM strip, so distances and
+        # exponents remain in the same order, including repeated values.
+        return _dc_sample(manifest, record, sample, phase_candidates, phase_is_present)
+    if record.get("dc_torque_linearized") is not None:
+        raise ValueError("unexpected DC torque certificate for this source")
+    return sample
 
 
 def _zero_rf(value: object) -> bool:
@@ -294,17 +443,13 @@ def _dc_sample(
     manifest: dict,
     record: dict,
     sample: FloquetStabilitySample,
+    distances: list[float],
+    matches: bool,
 ) -> FloquetStabilitySample:
     """Resolve growth transverse to one isolated time-translation mode."""
 
     def scalar(value: object) -> float:
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not isfinite(value)
-        ):
-            raise ValueError("invalid scalar in the 2C orbit certificate")
-        return float(value)
+        return _finite_scalar(value, "2C orbit certificate")
 
     params = manifest["source_orbit_parameters"]
     controls = manifest["parameters"]
@@ -347,43 +492,8 @@ def _dc_sample(
     goldstone = scalar(result["goldstone_multiplier_distance"])
     phase_tol = scalar(controls["goldstone_multiplier_tol"])
     exponents = result["exponents_per_s"]
-    multipliers = result["multipliers"]
-    active_nodes = result["active_node_count"]
-    if (
-        not 0.0 < phase_tol <= 1.0e-2
-        or not 0.0 <= goldstone <= phase_tol
-        or type(controls["num_exponents"]) is not int
-        or type(active_nodes) is not int
-        or len(exponents) > 2 * active_nodes
-        or len(exponents) != controls["num_exponents"]
-        or not isinstance(multipliers, list)
-        or len(multipliers) != len(exponents)
-    ):
-        raise ValueError("missing or inconsistent 2C Goldstone and Floquet spectrum")
-    distances = []
-    for (real, imag), pair in zip(exponents, multipliers, strict=True):
-        if (
-            not -0.5 * omega <= imag < 0.5 * omega
-            or not isinstance(pair, list)
-            or len(pair) != 2
-        ):
-            raise ValueError("invalid principal 2C exponent or multiplier")
-        target = cmath.exp(complex(tau * real / omega, tau * imag / omega))
-        value = complex(*(scalar(x) for x in pair))
-        if not cmath.isfinite(target) or abs(value - target) > 128 * ulp(abs(target)):
-            raise ValueError("2C multipliers disagree with their exponents")
-        distances.append(abs(value - 1))
-    # The diagnostic covers the full spectrum, whereas the file may carry
-    # only its leading modes. A multiplier at distance d from 1 has modulus
-    # in [1-d, 1+d]. It must rank ahead of every clearly slower mode.
     resolution = sample.growth_sign_resolution_per_s
-    lower = log1p(-goldstone) * (omega / tau) - resolution
     upper = log1p(goldstone) * (omega / tau) + resolution
-    nearest = min(distances)
-    required = len(exponents) == 2 * active_nodes or min(x for x, _ in exponents) < lower
-    matches = nearest <= phase_tol and abs(nearest - goldstone) <= 128 * ulp(1.0)
-    if nearest + 128 * ulp(1.0) < goldstone or (required and not matches):
-        raise ValueError("the leading spectrum contradicts the 2C phase certificate")
     # The phase tolerance is an acceptance threshold, not a frequency
     # resolution. A distinct unstable mode can also lie inside that disk.
     rates = [
@@ -455,13 +565,21 @@ def floquet_stability_crossings(
             raise ValueError(
                 "Floquet Goldstone policy disagrees with the source orbit kind"
             )
-        goldstone_allowed = source_orbit_kind in {
-            "conservative_nnm",
-            "tw_bloch_s2_conservative_nnm",
-            "auto_oscillator",
-        }
         digest = _digest(manifest["source_physics_sha256"])
-        sectors = [_wavevector(q) for q in manifest["parameters"]["modulation_q_grid"]]
+        parameters = manifest["parameters"]
+        if not isinstance(parameters, dict):
+            raise ValueError("Floquet parameters must be an object")
+        source_orbit_parameters = manifest.get("source_orbit_parameters")
+        if source_orbit_parameters is not None and not isinstance(source_orbit_parameters, dict):
+            raise ValueError("Floquet source orbit parameters must be an object")
+        orbit_residual_tolerance = None
+        if source_orbit_parameters is not None and "llg_residual_rtol" in source_orbit_parameters:
+            orbit_residual_tolerance = _finite_scalar(
+                source_orbit_parameters["llg_residual_rtol"], "source LLG residual tolerance"
+            )
+            if not 0.0 < orbit_residual_tolerance < 1.0:
+                raise ValueError("source LLG residual tolerance must be in (0, 1)")
+        sectors = [_wavevector(q) for q in parameters["modulation_q_grid"]]
         dc = source_orbit_kind == "auto_oscillator"
         if dc and sectors != [(0.0, 0.0, 0.0)]:
             raise ValueError("autonomous 2C has only the finite Q=0 sector")
@@ -476,14 +594,15 @@ def floquet_stability_crossings(
             for line in spectra:
                 record = json.loads(line)
                 q = _wavevector(record["modulation_q_rad_per_m"])
+                if q not in samples:
+                    raise ValueError("unexpected Floquet Bloch sector")
                 sample = _stability_sample(
-                    record, q, goldstone_allowed=goldstone_allowed
+                    record,
+                    q,
+                    manifest=manifest,
+                    orbit_residual_tolerance=orbit_residual_tolerance,
                 )
-                if dc:
-                    sample = _dc_sample(manifest, record, sample)
-                elif record.get("dc_torque_linearized") is not None:
-                    raise ValueError("unexpected DC torque certificate for this source")
-                if q not in samples or sample.point_index in samples[q]:
+                if sample.point_index in samples[q]:
                     raise ValueError(
                         "unexpected or repeated point in the Floquet Bloch sectors"
                     )

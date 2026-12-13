@@ -395,23 +395,40 @@ pokrywających się rezonansów analizuje się widmo Hilla.
 zakończony artefakt `fullmag.floquet_stability.v1`. Wymaga rozpoznanego
 `source_orbit_kind` i sprawdza w każdym rekordzie, że `max_growth_per_s`
 jest maksimum części rzeczywistych zapisanych `exponents_per_s` z tego
-samego sektora i punktu. Certyfikat Goldstone'a może dotyczyć tylko
-autonomicznego źródła przy $Q=0$; dla `driven_frc` i
+samego sektora i punktu. Czytnik porównuje także każdy zespolony
+mnożnik z wykładnikiem według $\rho=\exp(2\pi\mu/\omega_p)$.
+Dla HBM obowiązuje pas główny. W TW czytnik zachowuje surowy wykładnik.
+Przy ocenie certyfikatu fazy sprawdza jego tolerancję i uwzględnia
+możliwość zapisania tylko wiodącej części widma. W TW przy $\Gamma$
+mnożnik z innej wstęgi może być równy jedności po wykładniczym
+odwzorowaniu. Weryfikacja fazy dotyczy wstęgi przy
+$|\operatorname{Im}\mu|<\omega_p/2$.
+Dla autonomicznej orbity przy $Q=0$ certyfikat Goldstone'a jest wymagany
+także wtedy, gdy lista wiodących wykładników pomija kierunek fazy.
+Przy niezerowym $Q$ czytnik odrzuca ten certyfikat. Dla `driven_frc` i
 `periodic_driven_frc_2b` obecność certyfikatu przerywa analizę, również
-przy $Q=0$. `goldstone_policy` jest sprawdzane, jeśli pole występuje;
-jego brak pozostaje zgodny z zapisanymi artefaktami TW-Bloch-S2.
+przy $Q=0$. `goldstone_policy` jest sprawdzane, jeśli pole występuje.
+Jego brak pozostaje zgodny z zapisanymi artefaktami TW-Bloch-S2.
 
-W każdym podpisanym sektorze $\mathbf Q$ analizator porównuje wiodący
-wzrost z rozdzielczością znaku podaną przez solver. Zwraca oba końce
-każdego przedziału o przeciwnych rozstrzygniętych znakach, wraz z
+Dla każdego wektora $\mathbf Q$ czytnik odtwarza rozdzielczość znaku
+wzrostu $\max(\omega_p,1\,\mathrm{s}^{-1})(10^{-8}+e)$ i porównuje ją
+z wartością zapisaną przez solver. Wielkość $e$ to największa z czterech
+względnych miar błędu obejmujących residuum orbity, błąd wsteczny pary
+własnej, zmianę widma po zwiększeniu obcięcia i przesunięcie repliki.
+W TW ostatni składnik pomijamy. Residuum orbity musi być mniejsze
+od jedności i mieścić się w tolerancji źródłowej, jeśli zapisano ją
+w metadanych. Starsze wyniki TW pomijają tę tolerancję. Składnik $10^{-8}$ uwzględnia szerokość
+grupowania bliskich temp wzrostu przy wyborze wiodących modów.
+
+Analizator zwraca oba końce każdego przedziału o przeciwnych
+rozstrzygniętych znakach wzrostu, wraz z
 indeksami i certyfikatami oryginalnych punktów. Nierozstrzygnięte punkty
 mogą znaleźć się wewnątrz przedziału. Kolejność kontynuacji stosuje indeks
 przyjętego punktu. Na zagięciu częstość może maleć. Przedziały opisują
 przejścia w opublikowanych widmach, a dokładny próg wymaga gęstszych
 punktów źródłowych. Rozpoznanie procesu Suhla wymaga dodatkowo
-identyfikacji rezonansowej pary i jej sprzężenia. Przy certyfikowanej
-neutralnej modzie Goldstone'a nierozstrzygnięty znak pozostaje
-nierozstrzygnięty. Narzędzia analizy czytają wyniki po zakończeniu
+identyfikacji rezonansowej pary i jej sprzężenia. Obecność neutralnego modu
+Goldstone'a sama w sobie nie rozstrzyga o stabilności poprzecznej. Narzędzia analizy czytają wyniki po zakończeniu
 symulacji i działają poza `ProblemIR`.
 
 | Parametr | Typ | Domyślnie | SI | Walidacja | Znaczenie | Realizacja | IR |
@@ -777,7 +794,14 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `packages/fullmag-py/tests/test_parametric_stability.py` | `test_lighthill_on_in_plane_film_uses_finite_amplitude_kerr_slope` | Sprawdza znak kryterium w dwóch kierunkach z krzywizny filmu oraz porównuje Kerra z pełnym LLG. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Oblicza próg z tłumienia, sprzężenia i odstrojenia pary. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Waliduje pochodzenie artefaktu, spójność wzrostu z wykładnikami i wyłączne użycie Goldstone'a dla autonomicznego źródła. |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `_floquet_pairs` | Weryfikuje powiązanie mnożnika z wykładnikiem i zachowuje surowe pasma fali biegnącej. |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `_spectral_error_resolution` | Odtwarza rozdzielczość znaku z certyfikatów residuum i obcięcia oraz odrzuca zbyt duży błąd orbity względem zapisanej tolerancji. |
 | `packages/fullmag-py/tests/test_parametric_stability.py` | `test_forced_source_rejects_a_gamma_goldstone_certificate` | Odrzuca certyfikat Goldstone'a dla wymuszonej orbity przy Γ i sprawdza zgodność wzrostu z emitowanym widmem. |
+| `packages/fullmag-py/tests/test_parametric_stability.py` | `test_autonomous_gamma_requires_a_phase_certificate` | Odrzuca usunięcie certyfikatu fazy w Γ dla autonomicznej orbity HBM oraz fali biegnącej. |
+| `packages/fullmag-py/tests/test_parametric_stability.py` | `test_hbm_exponents_must_use_the_principal_floquet_strip` | Odrzuca wykładnik przesunięty o pełną częstość podstawową w HBM, mimo zgodności odpowiadającego mu mnożnika. |
+| `packages/fullmag-py/tests/test_parametric_stability.py` | `test_non_dc_spectrum_binds_multipliers_to_exponents` | Odrzuca mnożnik niespójny z wykładnikiem nawet przy poprawnie podanym maksymalnym wzroście. |
+| `packages/fullmag-py/tests/test_parametric_stability.py` | `test_growth_resolution_is_recomputed_from_spectral_error_certificates` | Sprawdza, czy rozdzielczość znaku wzrostu wynika z zapisanych błędów numerycznych. |
+| `packages/fullmag-py/tests/test_parametric_stability.py` | `test_goldstone_certificate_is_bound_to_tolerance_and_emitted_spectrum` | Weryfikuje zadaną tolerancję fazy i odrzuca wynik sprzeczny z zapisanym widmem. |
 | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` | `bool prepare_periodic_bloch_demag` | Redukuje źródło Poissona przez fazy węzłowe i certyfikuje odpowiedź dopełniacza. |
 | `examples/validation/fem_forced_2b_bloch_demag.py` | `study` | Ustawia początek PALC na 13,9 GHz i wybiera punkt zero do fixture Floqueta. |
 | `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Porównuje 24 mnożniki w czterech sektorach i wiąże je z punktem zero źródła. |

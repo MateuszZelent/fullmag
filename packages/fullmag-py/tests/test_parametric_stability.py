@@ -210,17 +210,23 @@ def test_invalid_pair_input_fails_closed(bad):
         suhl_pair_threshold(**(options | bad))
 
 
-def write_test_spectra(folder: Path, *, source_orbit_kind: str = "conservative_nnm") -> list[dict]:
+def _write_rows(folder, records):
+    (folder / "spectra.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8"
+    )
+
+
+def write_test_spectra(folder: Path, *, source_orbit_kind: str = "driven_frc") -> list[dict]:
     q_grid = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]
     records = []
     for index, frequency, signs in [
-        (2, 3e9, [-2.0, -3.0, -2.0]),
-        (8, 4e9, [-0.2, 3.0, -2.0]),
-        (10, 3e9, [3.0, 4.0, -3.0]),
-        (19, 2e9, [-2.0, 5.0, -4.0]),
+        (2, 3e9, [-2000.0, -3000.0, -2000.0]),
+        (8, 4e9, [-20.0, 3000.0, -2000.0]),
+        (10, 3e9, [3000.0, 4000.0, -3000.0]),
+        (19, 2e9, [-2000.0, 5000.0, -4000.0]),
     ]:
         for q, growth in zip(q_grid, signs, strict=True):
-            records.append({
+            record = {
                 "source_point_index": index,
                 "source_point_certificate_sha256": f"{index:064x}",
                 "source_phase_samples_sha256": f"{2 * index:064x}",
@@ -233,20 +239,50 @@ def write_test_spectra(folder: Path, *, source_orbit_kind: str = "conservative_n
                         [math.exp((growth - 10.0) * math.tau / frequency), 0.0],
                     ],
                     "max_growth_per_s": growth,
-                    "growth_sign_resolution_per_s": 1.0,
+                    "growth_sign_resolution_per_s": frequency * 1.0e-8,
                     "leading_exponent_sign": (
-                        "positive" if growth > 1 else "negative" if growth < -1 else "near_neutral"
+                        "positive"
+                        if growth > frequency * 1.0e-8
+                        else "negative"
+                        if growth < -frequency * 1.0e-8
+                        else "near_neutral"
                     ),
+                    "max_backward_error": 0.0,
+                    "orbit_relative_gilbert_residual": 0.0,
+                    "spectrum_refinement_relative_error": 0.0,
+                    "maximum_outer_harmonic_fraction": 0.0,
+                    "active_node_count": 3,
+                    "complex_matrix_dimension": 54,
                     "goldstone_multiplier_distance": None,
                 },
-            })
+            }
+            if source_orbit_kind != "tw_bloch_s2_conservative_nnm":
+                record["analysis"]["replica_shift_relative_error"] = 0.0
+            if q[0] == 0.0 and source_orbit_kind in {
+                "conservative_nnm", "tw_bloch_s2_conservative_nnm"
+            }:
+                analysis = record["analysis"]
+                analysis["exponents_per_s"][1] = [0.0, 0.0]
+                analysis["multipliers"][1] = [1.0, 0.0]
+                analysis["max_growth_per_s"] = max(growth, 0.0)
+                analysis["leading_exponent_sign"] = (
+                    "positive" if growth > frequency * 1.0e-8 else "near_neutral"
+                )
+                analysis["goldstone_multiplier_distance"] = 0.0
+            records.append(record)
     manifest = {
         "schema_version": "fullmag.floquet_stability.v1", "state": "completed",
         "sample_count": len(records), "spectra": "spectra.jsonl",
         "source_orbit_stage_id": "frc", "source_orbit_kind": source_orbit_kind,
         "goldstone_policy": "autonomous_source_only", "source_physics_sha256": "1" * 64,
-        "parameters": {"modulation_q_grid": q_grid},
+        "parameters": {
+            "modulation_q_grid": q_grid,
+            "num_exponents": 2,
+            "goldstone_multiplier_tol": 1.0e-6,
+        },
     }
+    if source_orbit_kind != "tw_bloch_s2_conservative_nnm":
+        manifest["source_orbit_parameters"] = {"llg_residual_rtol": 1.0e-8}
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (folder / "spectra.jsonl").write_text(
         "".join(json.dumps(record) + "\n" for record in reversed(records)), encoding="utf-8"
@@ -286,15 +322,18 @@ def test_missing_sector_and_invalid_certificate_fail_closed(tmp_path):
 
 
 def test_goldstone_does_not_create_transverse_stability_claim(tmp_path):
-    records = write_test_spectra(tmp_path)
-    for record in records:
-        if record["modulation_q_rad_per_m"] == [0, 0, 0]:
-            record["analysis"]["goldstone_multiplier_distance"] = 1e-8
-    (tmp_path / "spectra.jsonl").write_text(
-        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
-    )
+    write_test_spectra(tmp_path, source_orbit_kind="conservative_nnm")
     crossings = floquet_stability_crossings(tmp_path)
     assert [event.modulation_q_rad_per_m for event in crossings] == [(1.0, 0.0, 0.0)]
+
+
+@pytest.mark.parametrize("kind", ["conservative_nnm", "tw_bloch_s2_conservative_nnm"])
+def test_autonomous_gamma_requires_a_phase_certificate(tmp_path, kind):
+    records = write_test_spectra(tmp_path, source_orbit_kind=kind)
+    del records[0]["analysis"]["goldstone_multiplier_distance"]
+    _write_rows(tmp_path, records)
+    with pytest.raises(ValueError, match="Goldstone"):
+        floquet_stability_crossings(tmp_path)
 
 
 def test_forced_source_rejects_a_gamma_goldstone_certificate(tmp_path):
@@ -317,20 +356,155 @@ def test_aggregate_growth_must_match_the_emitted_exponents(tmp_path):
     records = write_test_spectra(tmp_path)
     records[0]["analysis"]["max_growth_per_s"] += 100.0
     records[0]["analysis"]["leading_exponent_sign"] = "positive"
-    (tmp_path / "spectra.jsonl").write_text(
-        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
-    )
+    _write_rows(tmp_path, records)
 
     with pytest.raises(ValueError, match="maximum growth.*exponents"):
         floquet_stability_crossings(tmp_path)
 
 
-def test_actual_waveguide_artifact_without_optional_policy_stays_compatible(tmp_path):
-    write_test_spectra(tmp_path, source_orbit_kind="tw_bloch_s2_conservative_nnm")
+def test_non_dc_spectrum_binds_multipliers_to_exponents(tmp_path):
+    records = write_test_spectra(tmp_path, source_orbit_kind="driven_frc")
+    row = records[0]
+    row["analysis"]["multipliers"][0] = [0.5, 0.0]
+    _write_rows(tmp_path, records)
+
+    with pytest.raises(ValueError, match="multiplier"):
+        floquet_stability_crossings(tmp_path)
+
+
+def test_growth_resolution_is_recomputed_from_spectral_error_certificates(tmp_path):
+    records = write_test_spectra(tmp_path, source_orbit_kind="driven_frc")
+    for point_index, growth in ((2, -20.0), (8, 20.0)):
+        row = next(
+            record for record in records
+            if record["source_point_index"] == point_index
+            and record["modulation_q_rad_per_m"] == [0.0, 0.0, 0.0]
+        )
+        analysis = row["analysis"]
+        frequency = row["pump_angular_frequency_rad_s"]
+        analysis["exponents_per_s"] = [[growth, 0.0], [growth - 10.0, 0.0]]
+        analysis["multipliers"] = [
+            [math.exp(value * math.tau / frequency), 0.0]
+            for value, _ in analysis["exponents_per_s"]
+        ]
+        analysis["max_growth_per_s"] = growth
+        # Both values are inside the actual solver resolution, but forged as
+        # resolved signs by shrinking the published resolution.
+        analysis["growth_sign_resolution_per_s"] = 1.0
+        analysis["leading_exponent_sign"] = "positive" if growth > 0 else "negative"
+    _write_rows(tmp_path, records)
+
+    with pytest.raises(ValueError, match="resolution"):
+        floquet_stability_crossings(tmp_path)
+
+
+def test_growth_resolution_rejects_an_orbit_residual_above_its_source_tolerance(tmp_path):
+    records = write_test_spectra(tmp_path, source_orbit_kind="driven_frc")
+    row = records[0]
+    analysis = row["analysis"]
+    analysis["orbit_relative_gilbert_residual"] = 0.1
+    analysis["growth_sign_resolution_per_s"] = (
+        row["pump_angular_frequency_rad_s"] * (0.1 + 1.0e-8)
+    )
+    analysis["leading_exponent_sign"] = "near_neutral"
+    _write_rows(tmp_path, records)
+
+    with pytest.raises(ValueError, match="orbit residual"):
+        floquet_stability_crossings(tmp_path)
+
+
+def test_orbit_residual_must_be_less_than_one_without_optional_tw_tolerance(tmp_path):
+    records = write_test_spectra(
+        tmp_path, source_orbit_kind="tw_bloch_s2_conservative_nnm"
+    )
+    row = records[1]
+    analysis = row["analysis"]
+    analysis["orbit_relative_gilbert_residual"] = 1.0
+    analysis["growth_sign_resolution_per_s"] = (
+        row["pump_angular_frequency_rad_s"] * (1.0 + 1.0e-8)
+    )
+    analysis["leading_exponent_sign"] = "near_neutral"
+    _write_rows(tmp_path, records)
+
+    with pytest.raises(ValueError, match="orbit residual"):
+        floquet_stability_crossings(tmp_path)
+
+
+def test_goldstone_certificate_is_bound_to_tolerance_and_emitted_spectrum(tmp_path):
+    records = write_test_spectra(tmp_path, source_orbit_kind="conservative_nnm")
+    row = records[0]
+    analysis = row["analysis"]
+    frequency = row["pump_angular_frequency_rad_s"]
+    analysis["goldstone_multiplier_distance"] = 1.1e-6
+    _write_rows(tmp_path, records)
+    with pytest.raises(ValueError, match="Goldstone"):
+        floquet_stability_crossings(tmp_path)
+
+    records = write_test_spectra(tmp_path, source_orbit_kind="conservative_nnm")
+    row = records[0]
+    analysis = row["analysis"]
+    analysis["exponents_per_s"] = [[-20.0, 0.0], [-30.0, 0.0]]
+    analysis["multipliers"] = [
+        [math.exp(value * math.tau / frequency), 0.0]
+        for value, _ in analysis["exponents_per_s"]
+    ]
+    analysis["max_growth_per_s"] = -20.0
+    analysis["leading_exponent_sign"] = "near_neutral"
+    analysis["goldstone_multiplier_distance"] = 1.0e-6
+    _write_rows(tmp_path, records)
+    with pytest.raises(ValueError, match="Goldstone"):
+        floquet_stability_crossings(tmp_path)
+
+
+def test_hbm_exponents_must_use_the_principal_floquet_strip(tmp_path):
+    records = write_test_spectra(tmp_path, source_orbit_kind="driven_frc")
+    row = records[0]
+    analysis = row["analysis"]
+    frequency = row["pump_angular_frequency_rad_s"]
+    analysis["exponents_per_s"][0][1] = frequency
+    # Adding one temporal replica preserves the multiplier. It remains an
+    # invalid representation for an HBM artifact because HBM writes the principal strip.
+    _write_rows(tmp_path, records)
+
+    with pytest.raises(ValueError, match="principal"):
+        floquet_stability_crossings(tmp_path)
+
+
+@pytest.mark.parametrize("raw_imaginary_ratio", [1.0, 39.495585827522305])
+def test_actual_waveguide_artifact_without_optional_policy_stays_compatible(
+    tmp_path, raw_imaginary_ratio
+):
+    records = write_test_spectra(tmp_path, source_orbit_kind="tw_bloch_s2_conservative_nnm")
     manifest_path = tmp_path / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest.pop("goldstone_policy")
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    gamma = next(
+        record for record in records
+        if record["modulation_q_rad_per_m"] == [0.0, 0.0, 0.0]
+    )
+    analysis = gamma["analysis"]
+    # Even 2N raw TW lines can omit the phase when other bands lead.
+    analysis["active_node_count"] = 1
+    analysis["complex_matrix_dimension"] = 18
+    omega = gamma["pump_angular_frequency_rad_s"]
+    raw_imaginary = raw_imaginary_ratio * omega
+    growth = 0.0
+    analysis["exponents_per_s"] = [
+        [growth, -raw_imaginary],
+        [growth, raw_imaginary],
+    ]
+    analysis["multipliers"] = [
+        [
+            math.exp(math.tau * real / omega) * math.cos(math.tau * imag / omega),
+            math.exp(math.tau * real / omega) * math.sin(math.tau * imag / omega),
+        ]
+        for real, imag in analysis["exponents_per_s"]
+    ]
+    analysis["max_growth_per_s"] = growth
+    analysis["leading_exponent_sign"] = "near_neutral"
+    analysis["goldstone_multiplier_distance"] = 6.852977990723768e-15
+    _write_rows(tmp_path, records)
 
     crossings = floquet_stability_crossings(tmp_path)
     assert crossings
@@ -395,9 +569,12 @@ def _write_dc_branch(folder):
             exponents_per_s=[[mu, 0.0], [0.0, 0.0]],
             multipliers=[[math.exp(mu * math.tau / w), 0.0], [1.0, 0.0]],
             max_growth_per_s=max(mu, 0.0),
-            leading_exponent_sign="positive" if mu > 0 else "near_neutral",
+            leading_exponent_sign=(
+                "positive" if mu > w * (1.0e-10 + 1.0e-8) else "near_neutral"
+            ),
             goldstone_multiplier_distance=0.0,
             orbit_relative_gilbert_residual=1e-10,
+            growth_sign_resolution_per_s=w * (1.0e-10 + 1.0e-8),
             active_node_count=2,
         )
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -535,11 +712,21 @@ def test_dc_resolved_growth_remains_visible_inside_phase_acceptance_disk(tmp_pat
     assert 0.0 < rho - 1.0 < 1e-6 and growth > result["growth_sign_resolution_per_s"]
     result["exponents_per_s"][0][0] = result["max_growth_per_s"] = growth
     result["multipliers"][0][0] = rho
+    result["leading_exponent_sign"] = "positive"
     (tmp_path / "spectra.jsonl").write_text(
         "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
     )
     (event,) = floquet_stability_crossings(tmp_path)
     assert event.after.transverse_growth_per_s == growth
+
+
+def test_dc_growth_resolution_is_recomputed_from_spectral_error_certificates(tmp_path):
+    records = _write_dc_branch(tmp_path)
+    records[0]["analysis"]["growth_sign_resolution_per_s"] = 1.0
+    _write_rows(tmp_path, records)
+
+    with pytest.raises(ValueError, match="resolution"):
+        floquet_stability_crossings(tmp_path)
 
 
 def test_dc_crossing_honors_explicit_sparse_last_and_single_selection(tmp_path):
