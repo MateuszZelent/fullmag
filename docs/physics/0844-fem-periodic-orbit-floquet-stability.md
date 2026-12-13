@@ -914,9 +914,30 @@ W tym przebiegu różnica między promieniami FEM CPU i bezpośrednio całkowane
 monodromii wyniosła najwyżej $2{,}33\cdot10^{-13}$.
 Podwojenie operatora demagnetyzacji zmienia promień o $0{,}009762$,
 czyli około 19 razy więcej niż dopuszczalny błąd.
-Osobno wymagamy zgodności sześciu zespolonych mnożników w każdym
-sektorze z błędem bezwzględnym do $10^{-6}$. Dopasowanie jeden do jednego
-uwzględnia krotności. Testy obejmują zmianę argumentu bez zmiany modułu,
+Dla tej siatki i tego punktu PALC porównujemy po sześć zespolonych
+mnożników w każdym z czterech sektorów. Przyporządkowanie jeden do
+jednego uwzględnia krotności. Zbiór wektorów modulacji w wynikach musi
+odpowiadać żądanej siatce $Q$ w manifeście, niezależnie od kolejności
+wierszy. Dopuszczalny błąd bezwzględny pojedynczego mnożnika wynosi
+$2{,}5\cdot10^{-10}$. Ta granica dotyczy porównania z niezależnym
+odniesieniem dla konkretnego przykładu. Tolerancje korektora LLG
+i rozwiązywania problemu Hilla pozostają bez zmian.
+
+Rozróżnienie $\Gamma$ i $Q=100\,\mathrm{rad/m}$ wymaga kontroli fazy.
+Przy $L=40\,\mathrm{nm}$ przesunięcie $QL$ wynosi zaledwie
+$4\cdot10^{-6}\,\mathrm{rad}$. Najmniejsza odległość między odpowiadającymi
+sobie mnożnikami obu widm wynosi $6{,}79\cdot10^{-10}$, a największa
+$4{,}64\cdot10^{-7}$. Poprzedni próg $10^{-6}$ dopuszczał podstawienie
+całego widma $\Gamma$ oraz odwrócenie znaku małego $Q$. Nowy próg jest
+mniejszy od połowy najmniejszej odległości i ponad siedmiokrotnie większy
+od największego zaobserwowanego błędu poprawnego wyniku FEM CPU.
+
+W dodatkowej kontroli zachowaliśmy orbitę przy $\Gamma$ i wymianę dla
+$Q=100\,\mathrm{rad/m}$. W równaniu wariacyjnym podstawiliśmy wyłącznie
+przyrost demagnetyzacji z sektora $\Gamma$. Po scałkowaniu przez okres
+promień zmienił się o $2{,}78\cdot10^{-11}$, a największa odległość
+mnożników wyniosła $1{,}83\cdot10^{-9}$. Porównanie zespolone wykrywa
+tę podmianę. Testy obejmują też zmianę argumentu bez zmiany modułu,
 powtórzenie pierwiastka, opuszczenie ściany powietrza, niespójny wzrost,
 błąd próbki orbity i skale 0, $-1$ oraz 2 operatora demagnetyzacji.
 
@@ -1054,6 +1075,7 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `examples/validation/fem_forced_2b_bloch_demag.py` | `study` | Ustawia początek PALC na 13,9 GHz i wybiera punkt zero do fixture Floqueta. |
 | `examples/validation/check_fem_forced_2b_bloch_demag.py` | `check_bloch_demag` | Porównuje 24 mnożniki w czterech sektorach i wiąże je z punktem zero źródła. |
 | `examples/validation/_fem_forced_2b_monodromy.py` | `recompute` | Wyznacza nieliniową orbitę z kolokacji kartezjańskiej i całkuje monodromię po jednym okresie pompy. |
+| `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_distinguishes_near_gamma_bloch_sectors` | Odrzuca podmianę widma między Γ a małym Q, odwrócenie znaku Q oraz użycie samego Poissona z Γ. |
 | `packages/fullmag-py/tests/test_fem_forced_2b_bloch_demag_checker.py` | `test_checker_rejects_the_three_audited_demag_operator_scale_mutations` | Odrzuca niezależnie obliczone mutacje skali operatora 0, -1 i 2 oraz weryfikuje częstość punktu źródłowego. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `larmor_phase_vector_requires_connection_subtraction` | Sprawdza transport wektora fazowego z poprawnym i odwróconym znakiem koneksji oraz mnożniki przy dwóch kątach. |
 | `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_weak_form` | Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q. |
