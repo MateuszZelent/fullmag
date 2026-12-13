@@ -244,8 +244,8 @@ docker-dev-script script source_root="" port="" request_id="":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" script --script {{quote(script)}} {{if source_root == "" { "" } else { "--source-root " + quote(source_root) } }} {{if port == "" { "" } else { "--port " + quote(port) } }} {{if request_id == "" { "" } else { "--request-id " + quote(request_id) } }}
 
 # Execute one batch MPI script via mpirun inside the selected group's running backend container.
-docker-dev-mpi-script np script source_root="" port="":
-    @{{storage_python}} "{{repo_root}}/scripts/docker_dev_mpi.py" --repo-root "{{repo_root}}" --np {{quote(np)}} --script {{quote(script)}} {{if source_root == "" { "" } else { "--source-root " + quote(source_root) } }} {{if port == "" { "" } else { "--port " + quote(port) } }}
+docker-dev-mpi-script np script source_root="" port="" output_group="" nonlinear_cuda_trace="false":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev_mpi.py" --repo-root "{{repo_root}}" --np {{quote(np)}} --script {{quote(script)}} {{if source_root == "" { "" } else { "--source-root " + quote(source_root) } }} {{if port == "" { "" } else { "--port " + quote(port) } }} {{if output_group == "" { "" } else { "--output-group " + quote(output_group) + " --bind-to 'none'" } }} {{if nonlinear_cuda_trace == "true" { "--nonlinear-cuda-trace" } else if nonlinear_cuda_trace == "false" { "" } else { error("nonlinear_cuda_trace must be true or false") } }}
 
 # Run in the foreground with live progress and exact-run Ctrl+C cancellation.
 # Explicit attempt/config/source pins are verified before activation.

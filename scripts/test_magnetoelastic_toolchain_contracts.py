@@ -257,6 +257,26 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
             self.assertEqual(exec_args[exec_args.index("--existing-output") + 1], "timestamp")
             self.assertIn("OMP_NUM_THREADS=2", exec_args)
 
+            self.assertNotIn("FULLMAG_FEM_NONLINEAR_CUDA_TRACE=1", exec_args)
+            single_rank = dict(backend_container_id="a" * 64, np=1, container_script=container_script)
+            traced = module.build_docker_exec_mpi_args(
+                **single_rank, output_group="gpu.2a-01", nonlinear_cuda_trace=True,
+            )
+            self.assertIn("FULLMAG_FEM_NONLINEAR_CUDA_TRACE=1", traced)
+            self.assertEqual(traced[traced.index("--output-dir") + 1], "/user-data/gpu.2a-01/demo_mpi.zarr")
+            self.assertEqual(traced[traced.index("--existing-output") + 1], "error")
+            for bad in ("..", "/outside", "group/child", ".hidden", "a" * 97):
+                with self.assertRaises(ValueError):
+                    module.build_docker_exec_mpi_args(**single_rank, output_group=bad)
+            with self.assertRaises(ValueError):
+                module.build_docker_exec_mpi_args(**single_rank, nonlinear_cuda_trace=True)
+            with self.assertRaises(ValueError):
+                module.build_docker_exec_mpi_args(
+                    **single_rank, output_group="guarded", extra_cli_args=("--output-dir=/tmp",))
+            with self.assertRaises(ValueError):
+                module.build_docker_exec_mpi_args(
+                    **{**single_rank, "np": 2}, output_group="guarded")
+
             # Respect explicit caller overrides in extra_cli_args without duplicating flags.
             custom_args = module.build_docker_exec_mpi_args(
                 backend_container_id="a" * 64,
@@ -305,6 +325,37 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
             self.assertEqual(plan["backend_container_id"], "a" * 64)
             self.assertEqual(plan["container_script"], "/opt/fullmag/source/examples/demo_mpi.py")
             self.assertTrue(plan["scratch_root"].startswith("/tmp/fullmag-mpi-"))
+
+            user_data = Path(tmp) / "user-data"
+            user_data.mkdir()
+            with (mock.patch.object(module, "discover_backend_pins", return_value=fake_pins),
+                  mock.patch.object(module, "resolve_container_cli_binary", return_value=module.CONTAINER_CLI_BINARY),
+                  mock.patch.object(module, "_session_root", return_value=user_data),
+                  mock.patch.object(module.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as run):
+                case = dict(repo_root=source_root, np=1, script=example_script, output_group="gpu.2a-01")
+                module.run_mpi_script(**case, dry_run=True)
+                self.assertFalse(any(user_data.iterdir()))
+                self.assertEqual(run.call_count, 0)
+                attempt = module.run_mpi_script(**case, nonlinear_cuda_trace=True)
+                session = user_data / "gpu.2a-01"
+                self.assertEqual((session / "demo_mpi.py").read_bytes(), example_script.read_bytes())
+                record = module.json.loads((session / "demo_mpi.cli.json").read_text())
+                self.assertEqual(record, attempt)
+                self.assertEqual(record["script_sha256"], module.hashlib.sha256(example_script.read_bytes()).hexdigest())
+                self.assertEqual(record["script_sha256_after"], record["script_sha256"])
+                self.assertEqual(record["config_sha256"], fake_pins.config_sha256)
+                self.assertTrue(record["nonlinear_cuda_trace"])
+                with self.assertRaises(FileExistsError):
+                    module.run_mpi_script(**case)
+                self.assertEqual(run.call_count, 1)
+
+                def mutate_source(*args, **kwargs):
+                    example_script.write_text("# changed during solve\n")
+                    return types.SimpleNamespace(returncode=0)
+
+                run.side_effect = mutate_source
+                with self.assertRaisesRegex(ValueError, "script changed"):
+                    module.run_mpi_script(**{**case, "output_group": "mutated"})
 
     @unittest.skipUnless(os.name == "posix", "POSIX executable shell fixture")
     def test_just_storage_shell_dispatches_docker_dev_mpi_script_directly_and_fails_closed(self) -> None:
@@ -358,6 +409,12 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
                     ["-B", str(REPO_ROOT / "scripts" / "docker_dev_mpi.py"), "--repo-root", str(REPO_ROOT), "--np", "4", "--script", "examples/fdm_cpu_relax_smoke.py", "--source-root", "/selected/worktree", "--port", "3371"],
                 ),
             )
+            cases += ((
+                "--np '1' --script 'examples/demo.py' --output-group 'gpu_2a' --bind-to 'none' --nonlinear-cuda-trace",
+                ["-B", str(REPO_ROOT / "scripts" / "docker_dev_mpi.py"), "--repo-root", str(REPO_ROOT),
+                 "--np", "1", "--script", "examples/demo.py", "--output-group", "gpu_2a",
+                 "--bind-to", "none", "--nonlinear-cuda-trace"],
+            ),)
             for suffix, expected in cases:
                 with self.subTest(suffix=suffix):
                     result = dispatch(prefix + suffix)
@@ -369,6 +426,8 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
 
             # Malformed or smuggled recipes must fail closed with exit code 2 without invoking the runner.
             for bad_suffix in (
+                "--np '1' --script 'examples/demo.py' --output-group '../test' --bind-to 'none'",
+                "--np '1' --script 'examples/demo.py' --nonlinear-cuda-trace",
                 "--np '2' --script 'examples/fdm_cpu_relax_smoke.py'; true",
                 "--np 'abc' --script 'examples/fdm_cpu_relax_smoke.py'",
                 "--np '2' --script 'examples/fdm_cpu_relax_smoke.py' --port 'notaport'",

@@ -689,7 +689,7 @@ case "${recipe}" in
     # MPI batch runner owns its resolver, Compose project discovery, and
     # read-only control-volume verification; do not create host compatibility
     # links or enter the generic linux-host storage wrapper.
-    mpi_script_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev_mpi.py\" --repo-root \"[^\"]+\"[[:space:]]+--np '([0-9]{1,4})'[[:space:]]+--script '([^']+)'([[:space:]]+--source-root '([^']+)')?([[:space:]]+--port '([0-9]{1,5})')?[[:space:]]*$"
+    mpi_script_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev_mpi.py\" --repo-root \"[^\"]+\"[[:space:]]+--np '([0-9]{1,4})'[[:space:]]+--script '([^']+)'([[:space:]]+--source-root '([^']+)')?([[:space:]]+--port '([0-9]{1,5})')?([[:space:]]+--output-group '([A-Za-z0-9][A-Za-z0-9_.-]{0,95})'[[:space:]]+--bind-to 'none'([[:space:]]+--nonlinear-cuda-trace)?)?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${mpi_script_pattern} ]]; then
       echo "[fullmag just] invalid managed Docker DEV MPI script recipe" >&2
       exit 2
@@ -700,6 +700,12 @@ case "${recipe}" in
     fi
     if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
       mpi_script_args+=(--port "${BASH_REMATCH[6]}")
+    fi
+    if [[ -n "${BASH_REMATCH[8]:-}" ]]; then
+      mpi_script_args+=(--output-group "${BASH_REMATCH[8]}" --bind-to none)
+      if [[ -n "${BASH_REMATCH[9]:-}" ]]; then
+        mpi_script_args+=(--nonlinear-cuda-trace)
+      fi
     fi
     exec "${python_cmd}" -B "${script_dir}/docker_dev_mpi.py" "${mpi_script_args[@]}"
     ;;
