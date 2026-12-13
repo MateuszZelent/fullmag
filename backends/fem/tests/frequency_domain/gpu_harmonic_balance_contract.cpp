@@ -19,9 +19,10 @@ namespace {
 using namespace fullmag::fem::test::tetrahedron;
 namespace gpu = fullmag::fem::nonlinear::gpu;
 
-void solve(double cone, double origin, double ratio, bool perturb_seed, bool change_action) {
+void solve(double cone, double origin, double ratio, bool perturb_seed, bool change_action,
+           unsigned harmonics = 2) {
     constexpr double mu0 = 4.e-7 * pi;
-    constexpr int phases = 24;
+    const int phases = harmonics > 2 ? 257 : 24;
     std::array<double, kFieldLength> reference{};
     for (std::size_t node = 0; node < kNodeCount; ++node) reference[3*node+2] = 1.0;
     auto plan = zeeman_tetrahedron(reference);
@@ -53,7 +54,7 @@ void solve(double cone, double origin, double ratio, bool perturb_seed, bool cha
     fullmag_fem_conservative_orbit_request_v1 request{};
     request.abi_version = FULLMAG_FEM_CONSERVATIVE_ORBIT_ABI_V1;
     request.struct_size = sizeof(request);
-    request.harmonics = 2;
+    request.harmonics = harmonics;
     request.seed_phase_count = phases;
     request.reference_m_xyz = reference.data();
     request.reference_len = reference.size();
@@ -120,6 +121,29 @@ void solve(double cone, double origin, double ratio, bool perturb_seed, bool cha
                  target_angle, origin, ratio, cert.angular_frequency_rad_s, cert.action_j_s,
                  cert.relative_llg_residual, static_cast<unsigned long long>(receipt.kernel_count),
                  static_cast<unsigned long long>(receipt.linear_solve_count));
+    if (harmonics > 2) {
+        const std::size_t rows = 2 * kNodeCount * (2 * harmonics + 1) + 2;
+        const auto matrix_bytes = sizeof(double) * rows * rows;
+        check(cert.harmonics == harmonics && cert.output_phase_count == static_cast<unsigned>(phases) &&
+              cert.phase_samples == 8 * harmonics + 1 &&
+              cert.validation_samples == 2 * cert.phase_samples + 1,
+              "large HBM solve used a different time grid");
+        check(receipt.peak_workspace_bytes >= matrix_bytes &&
+              receipt.h2d_bytes + receipt.d2h_bytes < matrix_bytes,
+              "HBM workspace or explicit transfers disagree with a device-resident Newton matrix");
+        std::fprintf(stderr,
+            "GPU HBM scale K=%u rows=%zu phases=%u verification=%u defect=%.12g "
+            "peak=%llu upload=%llu download=%llu prepare=%.9g assembly=%.9g "
+            "iteration=%.9g solve=%.9g total=%.9g kernels=%llu solves=%llu\n",
+            harmonics, rows, cert.phase_samples, cert.validation_samples, cert.relative_llg_residual,
+            static_cast<unsigned long long>(receipt.peak_workspace_bytes),
+            static_cast<unsigned long long>(receipt.h2d_bytes),
+            static_cast<unsigned long long>(receipt.d2h_bytes),
+            receipt.preparation_seconds, receipt.assembly_seconds, receipt.iteration_seconds,
+            receipt.linear_solve_seconds, receipt.total_seconds,
+            static_cast<unsigned long long>(receipt.kernel_count),
+            static_cast<unsigned long long>(receipt.linear_solve_count));
+    }
     std::array<double, kFieldLength> after{};
     check(fullmag_fem_backend_copy_field_f64(backend.get(), FULLMAG_FEM_OBSERVABLE_M,
           after.data(), after.size()) == FULLMAG_FEM_OK && after == reference,
@@ -160,5 +184,8 @@ int main() {
     solve(1.e-9, 0.42, 7.3, false, false);
     solve(0.5 * fullmag::fem::test::tetrahedron::pi, 0.3, 1.1, false, false);
     solve(0.65, 0.71, 50000.1, false, false);
+    for (unsigned harmonics : {16u, 32u, 64u}) {
+        solve(0.65, -1.2, 7.3, false, true, harmonics);
+    }
     return 0;
 }

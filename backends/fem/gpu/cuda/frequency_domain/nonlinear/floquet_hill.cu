@@ -3,7 +3,7 @@
 #include "gpu/cuda/frequency_domain/nonlinear/orbit_field.cuh"
 #include "gpu/cuda/frequency_domain/nonlinear/floquet_hill_internal.cuh"
 #include "gpu/cuda/frequency_domain/nonlinear/workspace.cuh"
-#include "shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp"
+#include "shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp"
 
 #include <cuComplex.h>
 #include <cuda_runtime.h>
@@ -29,7 +29,7 @@ namespace fullmag::fem::nonlinear::gpu {
 namespace {
 
 constexpr double kTwoPi = 6.283185307179586476925286766559005768;
-constexpr double kSpectralTolerance = 1.0e-8;
+constexpr double kSpectralTolerance = spectral::kRelativeSpectralTolerance;
 constexpr std::size_t kJvpDirectionBatch = 16u;
 constexpr std::size_t kHostCertificateByteLimit = std::size_t{256} << 20;
 
@@ -967,7 +967,7 @@ bool resolve_physical_phase(
 using HostComplex = std::complex<double>;
 using HostCandidate = HillHostCandidate;
 using GpuSpectrum = HillSpectrum;
-using spectral::append_independent_column;
+using spectral::floquet_distance;
 using spectral::retain_independent_gamma_modes;
 using spectral::same_shifted_hill_vector;
 using spectral::shifted_hill_vector_in_subspace;
@@ -980,13 +980,6 @@ HostComplex canonical_exponent(HostComplex value, double omega) noexcept
     if (imag < -0.5 * omega) imag += omega;
     return {value.real(), imag};
 }
-
-double floquet_distance(HostComplex left, HostComplex right, double omega) noexcept
-{
-    return std::hypot(left.real() - right.real(),
-                      std::remainder(left.imag() - right.imag(), omega));
-}
-
 
 void sort_spectrum(GpuSpectrum &spectrum, double omega)
 {
@@ -1078,236 +1071,6 @@ double replica_shift_error(const GpuSpectrum &spectrum,
     if (minus > tolerance && shifted_hill_vector_in_subspace(candidate, minus_span,
             spectrum.dof, spectrum.harmonics, -1)) minus = minus_span_error;
     return std::max(plus, minus);
-}
-
-std::vector<std::size_t> spectral_cluster_indices(
-    const GpuSpectrum &spectrum, const HostCandidate &center, double omega)
-{
-    std::vector<std::size_t> indices;
-    const double tolerance = kSpectralTolerance * omega;
-    for (std::size_t i = 0u; i < spectrum.unique_candidates.size(); ++i) {
-        if (floquet_distance(spectrum.unique_candidates[i].principal_mu,
-                center.principal_mu, omega) <= tolerance) indices.push_back(i);
-    }
-    return indices;
-}
-
-std::vector<std::vector<HostComplex>> periodic_cluster_basis(
-    const GpuSpectrum &spectrum, const std::vector<std::size_t> &indices,
-    HostComplex reference_mu, std::size_t common_harmonics, double omega)
-{
-    const std::size_t common_dimension = spectrum.dof * (2u * common_harmonics + 1u);
-    std::vector<std::vector<HostComplex>> basis;
-    basis.reserve(indices.size());
-    for (const std::size_t index : indices) {
-        if (index >= spectrum.unique_candidates.size()) return {};
-        const HostCandidate &candidate = spectrum.unique_candidates[index];
-        const std::size_t expected_dimension = spectrum.dof * (2u * spectrum.harmonics + 1u);
-        if (candidate.vector.size() != expected_dimension) return {};
-        const double offset = std::round((candidate.raw_mu.imag() - reference_mu.imag()) / omega);
-        if (!std::isfinite(offset) || std::abs(offset) >
-                static_cast<double>(spectrum.harmonics + common_harmonics)) return {};
-        const long long shift = static_cast<long long>(offset);
-        std::vector<HostComplex> aligned(common_dimension, HostComplex{});
-        long double full_norm = 0.0L, common_norm = 0.0L;
-        for (const HostComplex value : candidate.vector) full_norm += std::norm(value);
-        for (long long h = -static_cast<long long>(common_harmonics);
-             h <= static_cast<long long>(common_harmonics); ++h) {
-            const long long source_h = h - shift;
-            if (source_h < -static_cast<long long>(spectrum.harmonics) ||
-                source_h > static_cast<long long>(spectrum.harmonics)) continue;
-            const std::size_t target = static_cast<std::size_t>(h +
-                static_cast<long long>(common_harmonics)) * spectrum.dof;
-            const std::size_t source = static_cast<std::size_t>(source_h +
-                static_cast<long long>(spectrum.harmonics)) * spectrum.dof;
-            for (std::size_t component = 0u; component < spectrum.dof; ++component) {
-                aligned[target + component] = candidate.vector[source + component];
-                common_norm += std::norm(aligned[target + component]);
-            }
-        }
-        if (!(full_norm > 0.0L) || !(common_norm > 0.0L) || common_norm / full_norm < 0.5L)
-            return {};
-        basis.push_back(std::move(aligned));
-    }
-    return basis;
-}
-
-double periodic_degenerate_cluster_mismatch(
-    const GpuSpectrum &coarse, const std::vector<std::size_t> &coarse_indices,
-    const GpuSpectrum &refined, const std::vector<std::size_t> &refined_indices,
-    double omega)
-{
-    if (coarse_indices.empty() || coarse_indices.size() != refined_indices.size() ||
-        coarse_indices.front() >= coarse.unique_candidates.size() ||
-        refined_indices.front() >= refined.unique_candidates.size()) return 1.0;
-    const std::size_t common_harmonics = std::min(coarse.harmonics, refined.harmonics);
-    const HostComplex reference_mu = coarse.unique_candidates[coarse_indices.front()].raw_mu;
-    const auto left = periodic_cluster_basis(
-        coarse, coarse_indices, reference_mu, common_harmonics, omega);
-    const auto right = periodic_cluster_basis(
-        refined, refined_indices, reference_mu, common_harmonics, omega);
-    if (left.size() != coarse_indices.size() || right.size() != refined_indices.size()) return 1.0;
-    return spectral::basis_invariant_subspace_mismatch(left, right);
-}
-
-// Compare finite-sample multiplicities in a common temporal gauge. Two
-// different high exchange frequencies can fold to the same exponent. Their
-// Fourier supports may be thousands of periods apart; preserve this distance
-// algebraically without allocating rows for all intervening zero coefficients.
-double finite_eigenspace_mismatch(
-    const GpuSpectrum &coarse, const std::vector<std::size_t> &left,
-    const GpuSpectrum &refined, const std::vector<std::size_t> &right,
-    double omega)
-{
-    if (left.empty() || left.size() != right.size() || coarse.dof != refined.dof ||
-        !coarse.dof || !(omega > 0) || !std::isfinite(omega)) return 1.0;
-    if (left.size() == 1) return 0.0;
-    struct Band {
-        long long start;
-        const std::vector<HostComplex> *vector;
-        bool refined;
-        std::size_t offset = 0;
-    };
-    std::vector<Band> bands;
-    const auto reference = coarse.unique_candidates.at(left.front()).raw_mu.imag();
-    const auto collect = [&](const GpuSpectrum &spectrum,
-                             const std::vector<std::size_t> &indices, bool is_refined) {
-        const auto size = checked_product(spectrum.dof, 2 * spectrum.harmonics + 1);
-        for (const auto i : indices) {
-            const auto &candidate = spectrum.unique_candidates.at(i);
-            const double shift = std::round((candidate.raw_mu.imag() - reference) / omega);
-            // Reject unresolved integer shifts before converting to an index.
-            if (!(std::abs(shift) < 0x1p52) || candidate.vector.size() != size) return false;
-            bands.push_back({static_cast<long long>(shift) - static_cast<long long>(spectrum.harmonics),
-                             &candidate.vector, is_refined});
-        }
-        return true;
-    };
-    if (!collect(coarse, left, false) || !collect(refined, right, true)) return 1.0;
-    std::sort(bands.begin(), bands.end(), [](const Band &a, const Band &b) { return a.start < b.start; });
-    long long end = bands.front().start;
-    std::size_t blocks = 0;
-    for (auto &band : bands) {
-        const auto overlap = static_cast<std::size_t>(std::max(0LL, end - band.start));
-        band.offset = blocks - overlap;
-        const auto width = band.vector->size() / coarse.dof;
-        blocks = std::max(blocks, band.offset + width);
-        end = std::max(end, band.start + static_cast<long long>(width));
-    }
-    const auto dimension = checked_product(blocks, coarse.dof);
-    const auto bytes = checked_product(checked_product(dimension, left.size()), sizeof(HostComplex));
-    // Include both bases and their two orthonormal copies.
-    if (bytes > kHostCertificateByteLimit / 4)
-        throw std::length_error("aligned finite Hill cluster exceeds the 256 MiB host certification bound");
-    std::vector<std::vector<HostComplex>> a, b;
-    for (const auto &band : bands) {
-        auto &basis = band.refined ? b : a;
-        auto &column = basis.emplace_back(dimension);
-        std::copy(band.vector->begin(), band.vector->end(), column.data() + band.offset * coarse.dof);
-    }
-    return spectral::basis_invariant_subspace_mismatch(a, b);
-}
-
-// A request can end inside a multiplet. Keep all centered members for
-// certification and reuse the projection cost for the selected rows.
-struct LeadingCluster {
-    std::vector<std::size_t> members;
-    std::vector<std::size_t> rows;
-};
-
-std::vector<LeadingCluster> leading_clusters(const GpuSpectrum &spectrum, std::size_t count, double omega)
-{
-    std::vector<LeadingCluster> groups;
-    for (std::size_t i = 0; i < count; ++i) {
-        auto members = spectral_cluster_indices(spectrum, spectrum.unique_candidates[i], omega);
-        auto it = std::find_if(groups.begin(), groups.end(),
-            [&](const LeadingCluster &g) { return g.members == members; });
-        if (it == groups.end()) groups.push_back({std::move(members), {i}});
-        else it->rows.push_back(i);
-    }
-    return groups;
-}
-
-std::vector<std::size_t> minimum_cost_matching(
-    const GpuSpectrum &coarse, const GpuSpectrum &refined,
-    std::size_t count, double omega, double &maximum_error)
-{
-    maximum_error = 0.0;
-    if (coarse.unique_candidates.size() < count ||
-        refined.unique_candidates.size() < count || count == 0u) return {};
-    if (!(omega > 0) || !std::isfinite(omega) ||
-        coarse.periodic_cell_bloch != refined.periodic_cell_bloch) return {};
-    std::vector<double> cost(checked_product(count, count));
-    std::vector<double> refinement(cost.size());
-    const auto left = leading_clusters(coarse, count, omega);
-    const auto right = leading_clusters(refined, count, omega);
-    for (const auto &a : left) {
-        for (const auto &b : right) {
-            const double mismatch = coarse.periodic_cell_bloch
-                ? periodic_degenerate_cluster_mismatch(coarse, a.members, refined, b.members, omega)
-                : finite_eigenspace_mismatch(coarse, a.members, refined, b.members, omega);
-            for (const std::size_t i : a.rows) {
-                for (const std::size_t j : b.rows) {
-                    const double distance = floquet_distance(coarse.unique_candidates[i].principal_mu,
-                        refined.unique_candidates[j].principal_mu, omega) / omega;
-                    cost[i * count + j] = distance + mismatch;
-                    refinement[i * count + j] = std::max(distance, mismatch);
-                }
-            }
-        }
-    }
-    std::vector<double> row_potential(count + 1u, 0.0);
-    std::vector<double> column_potential(count + 1u, 0.0);
-    std::vector<std::size_t> row_at_column(count + 1u, 0u);
-    std::vector<std::size_t> previous_column(count + 1u, 0u);
-    for (std::size_t row = 1u; row <= count; ++row) {
-        row_at_column[0] = row;
-        std::size_t current = 0u;
-        std::vector<double> best(count + 1u, INFINITY);
-        std::vector<bool> used(count + 1u, false);
-        do {
-            used[current] = true;
-            const std::size_t current_row = row_at_column[current];
-            double delta = INFINITY;
-            std::size_t next = 0u;
-            for (std::size_t column = 1u; column <= count; ++column) {
-                if (used[column]) continue;
-                const double reduced = cost[(current_row - 1u) * count + column - 1u] -
-                    row_potential[current_row] - column_potential[column];
-                if (reduced < best[column]) {
-                    best[column] = reduced;
-                    previous_column[column] = current;
-                }
-                if (best[column] < delta) {
-                    delta = best[column];
-                    next = column;
-                }
-            }
-            if (!std::isfinite(delta) || next == 0u) return {};
-            for (std::size_t column = 0u; column <= count; ++column) {
-                if (used[column]) {
-                    row_potential[row_at_column[column]] += delta;
-                    column_potential[column] -= delta;
-                } else {
-                    best[column] -= delta;
-                }
-            }
-            current = next;
-        } while (row_at_column[current] != 0u);
-        do {
-            const std::size_t next = previous_column[current];
-            row_at_column[current] = row_at_column[next];
-            current = next;
-        } while (current != 0u);
-    }
-    std::vector<std::size_t> matching(count, count);
-    for (std::size_t column = 1u; column <= count; ++column) {
-        const std::size_t row = row_at_column[column];
-        if (row == 0u || row > count || matching[row - 1u] != count) return {};
-        matching[row - 1u] = column - 1u;
-        maximum_error = std::max(maximum_error, refinement[(row - 1u) * count + column - 1u]);
-    }
-    return matching;
 }
 
 bool run_spectrum(Workspace &workspace, const FloquetHillProblem &problem,
@@ -1759,7 +1522,18 @@ std::vector<std::size_t> match_gpu_hill_spectra(
     const HillSpectrum &coarse, const HillSpectrum &refined,
     std::size_t count, double omega, double &maximum_error)
 {
-    return minimum_cost_matching(coarse, refined, count, omega, maximum_error);
+    maximum_error = 0.0;
+    if (coarse.dof != refined.dof || coarse.periodic_cell_bloch != refined.periodic_cell_bloch)
+        return {};
+    const auto matches = spectral::minimum_cost_spectrum_matching(
+        coarse, refined, count, omega, true, coarse.dof, kHostCertificateByteLimit);
+    std::vector<std::size_t> result;
+    result.reserve(matches.size());
+    for (const auto &match : matches) {
+        result.push_back(match.refined_index);
+        maximum_error = std::max(maximum_error, match.refinement_error);
+    }
+    return result;
 }
 
 FloquetHillStatus solve_floquet_hill(const FloquetHillProblem &problem,

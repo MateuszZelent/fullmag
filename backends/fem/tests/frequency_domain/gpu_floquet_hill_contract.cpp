@@ -7,7 +7,7 @@
 #include "gpu/frequency_domain/nonlinear/floquet_hill.hpp"
 #include "gpu/frequency_domain/nonlinear/orbit_field.hpp"
 #include "nonlinear_dc_fixture.hpp"
-#include "shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp"
+#include "shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp"
 
 #include <algorithm>
 #include <array>
@@ -340,6 +340,7 @@ void compare_2a_device_spectrum_to_cpu_reference(
 }
 
 struct SyntheticGpuSpectrum {
+    std::size_t dof = 0u;
     std::size_t harmonics = 0u;
     std::vector<std::complex<double>> eigenvalues;
     // cuSOLVER Xgeev stores each eigenvector as one column.
@@ -348,12 +349,14 @@ struct SyntheticGpuSpectrum {
 
 SyntheticGpuSpectrum run_synthetic_periodic_hill_gpu(
     fullmag::fem::nonlinear::gpu::Workspace &workspace,
-    double omega, std::size_t harmonics, double pump_rotation_sign)
+    double omega, std::size_t harmonics, double pump_rotation_sign,
+    std::size_t spins = 1u, std::size_t pumped = 1u)
 {
     using namespace fullmag::fem::nonlinear::gpu;
     constexpr std::size_t phases = 32u;
-    constexpr std::size_t spins = 1u;
-    constexpr std::size_t dof = 2u;
+    check(spins >= 1u && spins <= 3u && pumped <= std::min(spins, std::size_t{2}),
+          "invalid synthetic oscillator layout");
+    const std::size_t dof = 2u * spins;
     constexpr double bias = 1.5e-6;
     constexpr double pump = 3.0e-3;
     constexpr double alpha = 0.02;
@@ -361,28 +364,34 @@ SyntheticGpuSpectrum run_synthetic_periodic_hill_gpu(
     std::vector<double> field(phases * spins * 3u, 0.0);
     std::vector<double> e1(phases * spins * 3u, 0.0);
     std::vector<double> e2(phases * spins * 3u, 0.0);
-    std::vector<double> damping{alpha};
+    std::vector<double> damping(spins, alpha);
+    // The third spin has the same decay and folded frequency as the
+    // unpumped slow pair. Its eigenvector lives 50000 carriers away.
+    constexpr double slow = bias / (1.0 + alpha * alpha);
+    constexpr double fast = 50000.0 + slow;
+    if (spins == 3u) damping[2] = alpha * slow / fast;
     std::vector<double> phase(phases);
     std::vector<double> connection(phases * spins, 0.0);
     std::vector<Complex64> delta_h(phases * dof * spins * 3u, Complex64{0.0, 0.0});
     for (std::size_t p = 0u; p < phases; ++p) {
         phase[p] = 2.0 * kPi * static_cast<double>(p) / static_cast<double>(phases);
-        const std::size_t i = 3u * p;
-        magnetization[i + 2u] = 1.0;
-        field[i + 2u] = bias;
-        e1[i] = 1.0;
-        e2[i + 1u] = 1.0;
         const double c = pump * std::cos(3.0 * phase[p]);
         const double s = pump_rotation_sign * pump * std::sin(3.0 * phase[p]);
-        // This manufactures opposite pump rotations; it does not represent a
-        // change of spatial Bloch Q. The LLG generator, Hill assembly, and Xgeev
-        // remain GPU work.
-        const std::size_t x = (p * dof) * 3u;
-        const std::size_t y = (p * dof + 1u) * 3u;
-        delta_h[x] = {c, 0.0};
-        delta_h[x + 1u] = {-s, 0.0};
-        delta_h[y] = {-s, 0.0};
-        delta_h[y + 1u] = {-c, 0.0};
+        for (std::size_t spin = 0; spin < spins; ++spin) {
+            const std::size_t i = 3u * (p * spins + spin);
+            magnetization[i + 2u] = 1.0;
+            field[i + 2u] = spin == 2u ? fast * (1.0 + damping[spin] * damping[spin]) : bias;
+            e1[i] = 1.0;
+            e2[i + 1u] = 1.0;
+            if (spin >= pumped) continue;
+            // Pump rotation changes the temporal generator, not the spatial Q.
+            const std::size_t x = ((p * dof + 2u * spin) * spins + spin) * 3u;
+            const std::size_t y = x + 3u * spins;
+            delta_h[x] = {c, 0.0};
+            delta_h[x + 1u] = {-s, 0.0};
+            delta_h[y] = {-s, 0.0};
+            delta_h[y + 1u] = {-c, 0.0};
+        }
     }
 
     Buffer<double> d_m(workspace, magnetization.size());
@@ -428,6 +437,7 @@ SyntheticGpuSpectrum run_synthetic_periodic_hill_gpu(
     d_values.download(values.data(), values.size());
     d_vectors.download(vectors.data(), vectors.size());
     SyntheticGpuSpectrum result;
+    result.dof = dof;
     result.harmonics = harmonics;
     result.eigenvalues.resize(dimension);
     result.eigenvectors.resize(dimension * dimension);
@@ -444,7 +454,7 @@ fullmag::fem::nonlinear::gpu::HillSpectrum select_and_order_synthetic_spectrum(
     const SyntheticGpuSpectrum &source, std::size_t requested, double omega)
 {
     using namespace fullmag::fem::nonlinear::gpu;
-    constexpr std::size_t dof = 2u;
+    const std::size_t dof = source.dof;
     const std::size_t dimension = source.eigenvalues.size();
     std::vector<Complex64> eigenvalues(dimension);
     std::vector<std::size_t> valid(dimension), centered;
@@ -669,22 +679,51 @@ bool periodic_gpu_operator_preserves_polarization_under_time_rescaling()
                   "two requested GPU modes must match the analytic K/K+1 refinement error");
         }
     }
+    // Even a single requested line needs every independent polarization at
+    // the cutoff. Compare actual GPU eigenvectors, including the remote carrier.
+    for (double omega : {1.e-3, 0.5, 1.0, 1.e9}) {
+        for (std::size_t spins : {2u, 3u}) {
+            for (std::size_t pumped = 0u; pumped <= (spins == 2u ? 2u : 1u); ++pumped) {
+                const auto a = run_synthetic_periodic_hill_gpu(workspace, omega, 2u, 1., spins, pumped);
+                const auto b = run_synthetic_periodic_hill_gpu(workspace, omega, 3u, 1., spins, pumped);
+                for (std::size_t count : {std::size_t{1}, 2u * spins}) {
+                    if (count > 1u && pumped && pumped < spins) continue;
+                    const auto coarse = select_and_order_synthetic_spectrum(a, count, omega);
+                    const auto refined = select_and_order_synthetic_spectrum(b, count, omega);
+                    check(coarse.unique_candidates.size() == spins * 2u &&
+                              refined.unique_candidates.size() == spins * 2u,
+                          "GPU centered modes lost a polarization or retained a duplicate");
+                    double error = 0.;
+                    const auto match = match_gpu_hill_spectra(coarse, refined, count, omega, error);
+                    const double expected = count == 1u
+                        ? static_cast<double>(pumped) / spins : (pumped ? 2. * scaled_bias : 0.);
+                    std::printf("GPU folded multiplet omega=%.2e spins=%zu pumped=%zu "
+                                "requested=%zu error=%.15e expected=%.15e\n",
+                                omega, spins, pumped, count, error, expected);
+                    check(match.size() == count &&
+                              std::abs(error - expected) < (spins == 2u ? 1.e-10 : 1.e-7),
+                          "a truncated request did not compare the full folded polarization space");
+                }
+            }
+        }
+    }
     const auto receipt = workspace.finish();
-    check(receipt.linear_solve_count == 16u,
-          "synthetic periodic regression must execute both GPU eigensolves at every scale and pump rotation");
-    std::printf("PASS: GPU synthetic periodic operator/Xgeev scales=4 pump_rotations=2 modes=1,2 solves=%llu\n",
+    check(receipt.linear_solve_count == 56u,
+          "all raw GPU polarization and multiplet spectra must have been solved");
+    std::printf("PASS: GPU synthetic periodic operator/Xgeev scales=4 pump_rotations=2 spins=1,2,3 solves=%llu\n",
         static_cast<unsigned long long>(receipt.linear_solve_count));
     return true;
 }
 
 // Isospectral K/K+1 truncations can still disagree on the physical span.
 // Exercise the same matcher that consumes the device eigenvectors.
-void finite_refinement_preserves_complete_eigenspaces()
+void refinement_preserves_complete_eigenspaces()
 {
     using namespace fullmag::fem::nonlinear::gpu;
-    for (double omega : {1.e-3, 0.5, 1.0, 1.e9}) {
-        const auto make = [omega](std::size_t k, std::size_t gauge) {
+    const auto exercise = [](double omega, bool periodic) {
+        const auto make = [omega, periodic](std::size_t k, std::size_t gauge) {
             HillSpectrum result;
+            result.periodic_cell_bloch = periodic;
             result.dof = 4;
             result.harmonics = k;
             result.dimension = (2 * k + 1) * result.dof;
@@ -700,8 +739,23 @@ void finite_refinement_preserves_complete_eigenspaces()
             }
             return result;
         };
-        const auto coarse = make(2, 0);
+        auto coarse = make(2, 0);
         auto rotated = make(3, 1);
+        using fullmag::fem::nonlinear::spectral::minimum_cost_spectrum_matching;
+        // Only occupied Fourier windows enter the allocation, independent
+        // of the size of the gap. A genuinely undersized budget must fail.
+        check(minimum_cost_spectrum_matching(coarse, rotated, 3u, omega, true, 4u,
+                                              16384u).size() == 3u,
+              "an empty carrier gap exhausted the bounded matching workspace");
+        for (const std::size_t limit : {128u, 1024u}) {
+            bool refused = false;
+            try {
+                (void)minimum_cost_spectrum_matching(coarse, rotated, 3u, omega, true, 4u, limit);
+            } catch (const std::length_error &) {
+                refused = true;
+            }
+            check(refused, "an undersized cost or multiplet workspace was accepted");
+        }
         auto &a = rotated.unique_candidates[0].vector;
         auto &b = rotated.unique_candidates[1].vector;
         const double scale = std::sqrt(0.5);
@@ -711,12 +765,12 @@ void finite_refinement_preserves_complete_eigenspaces()
         const auto error = [&](const HillSpectrum &trial, std::size_t count) {
             double maximum = 0.0;
             const auto pairing = match_gpu_hill_spectra(coarse, trial, count, omega, maximum);
-            check(pairing.size() == count, "finite eigenspace matching lost a leading index");
+            check(pairing.size() == count, "eigenspace matching lost a leading index");
             return maximum;
         };
         for (const std::size_t count : {1u, 3u}) {
             check(error(rotated, count) < 1.e-12,
-                  "finite refinement must accept a rotated basis and an equivalent temporal gauge");
+                  "refinement must accept a rotated basis and an equivalent temporal gauge");
             auto changed = rotated;
             auto &v = changed.unique_candidates[2].vector;
             v[10] = 0.0;
@@ -729,7 +783,36 @@ void finite_refinement_preserves_complete_eigenspaces()
         }
         rotated.unique_candidates.pop_back();
         check(error(rotated, 1) == 1.0, "a single request must not hide a change of multiplicity");
+
+        // A single resolved line uses the absolute vector correlation on
+        // common support. Select the same gauge in two different zones.
+        coarse.unique_candidates.resize(1);
+        auto single = make(3, 1);
+        single.unique_candidates.resize(1);
+        auto &v = single.unique_candidates.front().vector;
+        const HillHostComplex phase{0., 1.};
+        v[8] = phase;
+        v[6 * single.dof] = 0.5; // outside K, but less power than in the common band
+        check(error(single, 1) < 1.e-14, "a phase or harmless unmatched edge changed polarization");
+        v[8] = 0.6 * phase;
+        v[9] = 0.8;
+        check(std::abs(error(single, 1) - 0.4) < 1.e-13,
+              "an isolated polarization must use one minus absolute correlation");
+        v[8] = 0.0;
+        check(error(single, 1) == 1.0, "a single orthogonal polarization must be rejected");
+        v[8] = 1.0;
+        v[9] = 0.0;
+        v[6 * single.dof] = 2.0;
+        check(error(single, 1) == 1.0, "a dominant tail outside the shared band invalidates a match");
+        v[6 * single.dof] = 0.0;
+        single.unique_candidates[0].raw_mu += HillHostComplex{0.0, 50000.0 * omega};
+        check(error(single, 1) == 1.0, "a far carrier cannot substitute for a singleton");
+    };
+    for (double omega : {1.e-3, 0.5, 1.0, 1.e9}) {
+        exercise(omega, false);
+        exercise(omega, true);
     }
+    std::puts("PASS: GPU K/K+1 finite and periodic common bands, scales=4, ranks=1,3");
 }
 
 void verify_gpu_2c_hill(
@@ -883,7 +966,7 @@ void finite_gpu_2c_llgs_phase_and_fold_contract()
 
 int main()
 {
-    finite_refinement_preserves_complete_eigenspaces();
+    refinement_preserves_complete_eigenspaces();
     compare_2a_device_spectrum_to_cpu_reference(1000.1, false);
     // Weak-bias regression: preserve the eight Larmor lines and their
     // multiplicities when the Zeeman scale is small relative to exchange.

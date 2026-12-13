@@ -68,7 +68,7 @@
     },
     {
       "id": "match",
-      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp",
       "symbol": "minimum_cost_spectrum_matching",
       "responsibility": "Matches leading modes and compares degenerate subspaces in finite samples and Bloch sectors."
     },

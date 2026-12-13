@@ -1091,6 +1091,45 @@ oczekujemy błędu $2{,}998806475029\cdot10^{-6}$.
 Sprawdzamy oba przypadki odrębnie dla
 $\omega\in\{0{,}001;\ 0{,}5;\ 1;\ 10^9\}\,\mathrm{s^{-1}}$.
 
+### Wzrost liczby niewiadomych korektora CUDA
+
+Dodatkowa próba natywna izoluje wpływ obcięcia czasowego w 2A.
+Dla jednego czworościanu z czterema spinami i stosunkiem częstości
+wymiany do częstości precesji 7,3 zadajemy wyjściowy kąt 0,65 rad,
+fazę początkową $-1{,}2$ rad i częstość $0{,}98\omega_\mathrm{L}$.
+Działanie odpowiada kątowi 1,04 rad. Przy $K=16,32,64$ układ z dwiema
+dodatkowymi niewiadomymi ma odpowiednio $266,522,1034$ wiersze.
+Próbki wejścia i wyjścia zachowują 257 faz. Projekcja ma $8K+1$ faz,
+a niezależna weryfikacja $16K+3$ faz.
+
+Dla każdego obcięcia sprawdzamy pełny przebieg, częstość, działanie
+i wektorowe residuum LLG. Mierzymy szczyt jawnych buforów, transfery
+i czasy. Suma jawnych kopii w obu kierunkach musi być mniejsza niż
+rozmiar jednej macierzy Newtona w FP64. To kontrola przenoszenia
+danych przez implementację Fullmaga. Nie obejmuje operacji wewnątrz
+bibliotek CUDA. Ta próba dotyczy Tier 2 i rozdzielczości czasowej
+przy stałej liczbie węzłów. W Tier 3 obowiązują osobne ograniczenia
+liczby faz wejściowych i obcięcia Hilla.
+
+Próba natywna na jednej RTX 4080 SUPER w FP64 wykonała po jednym
+rozwiązaniu układu liniowego i po 33 wywołania własnych kerneli.
+Szczyt i jawne kopie w tabeli podano w bajtach. Czasy w milisekundach
+dotyczą pojedynczych wywołań. Czas rozwiązania wchodzi do czasu
+iteracji. Szczególnie długi czas rozwiązania przy $K=32$ nie pozwala
+wyznaczyć prawa skalowania czasu z tych trzech próbek.
+
+| $K$ | Wiersze | Defekt LLG | Szczyt | H2D | D2H | Przygotowanie | Składanie | Iteracja | LU i podstawienia | Całość |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 266 | $5{,}21\cdot10^{-16}$ | 1 573 768 | 25 296 | 27 028 | 5,396 | 0,178 | 1,980 | 1,404 | 8,623 |
+| 32 | 522 | $1{,}44\cdot10^{-14}$ | 4 570 120 | 25 296 | 29 204 | 5,664 | 0,660 | 39,417 | 38,354 | 46,749 |
+| 64 | 1034 | $9{,}94\cdot10^{-14}$ | 14 888 488 | 25 296 | 33 556 | 5,932 | 4,243 | 10,957 | 6,243 | 19,129 |
+
+Przy $K=64$ jawne kopie zajęły 58 852 B wobec 8 553 248 B dla
+pojedynczej macierzy. Gęsta macierz pozostaje głównym ograniczeniem
+skali przestrzennej. Pomiar pochodzi z próby natywnej
+`5fd7f167168c45fea685b004ad1e1306` na migawce źródeł
+`b9cdffb57119eedbb2230686e758a6bc22cc1349978eaf304be910947a511b4e`.
+
 ### Pomiary 2A na jednej karcie
 
 Pierwsza aktywacja DEV z 13 grudnia 2026 r. użyła RTX 4080 SUPER, celu
@@ -1319,6 +1358,30 @@ Podmiana trzeciego kierunku na ortogonalny daje $\eta=1/3$ dla
 jednego i trzech żądanych modów. Zastąpienie go kopią pierwszego
 kierunku daje błąd 1. Wykonujemy test przy
 $\omega=0{,}001,\ 0{,}5,\ 1,\ 10^9\ \mathrm{s^{-1}}$.
+
+W obliczeniu GPU limit 256 MiB stosujemy osobno do danych zespolonych
+wybranych wektorów własnych w danym paśmie oraz do tabeli kosztów
+wraz z dwiema bazami wyrównanymi i ich dwiema kopiami ortonormalnymi
+dla bieżącej pary grup. Przed przydziałem miejsca dla tych czterech
+macierzy bierzemy pod uwagę liczbę zajętych wspólnych indeksów,
+liczbę składowych stycznych i krotność. Przekroczenie budżetu oznacza
+odmowę certyfikacji. Ten limit nie wyznacza całkowitego użycia RAM
+procesu. W szczególności nie obejmuje indeksów, metadanych i odrębnej
+przestrzeni roboczej biblioteki obliczającej widmo.
+
+W tej samej próbie natywnej co pomiary wzrostu układu HBM
+wykonano 56 rozwiązań widmowych dla jednego, dwóch i trzech spinów
+z użyciem macierzy Hilla złożonych na GPU i procedury Xgeev.
+Dla jednego spinu przy $s=+1$ kontrola pojedynczej polaryzacji
+odrzuciła zamianę kierunków przy wszystkich czterech skalach.
+Błąd pary wynosił od $2{,}99880047979\cdot10^{-6}$ do
+$2{,}99880047992\cdot10^{-6}$. Przy $s=-1$ dla pary uzyskano
+$2{,}9988064751\cdot10^{-6}$ z dokładnością $10^{-16}$.
+Spośród 32 porównań dla większych krotności 16 dotyczyło układów
+bez pompy. W tych 16 porównaniach błąd nie przekroczył $1{,}12\cdot10^{-16}$. Gdy pompa zmieniała
+polaryzację jednego z dwóch lub jednego z trzech kierunków, dla
+jednego żądanego modu otrzymano odpowiednio $1/2$ i $1/3$
+z błędem bezwzględnym poniżej $4{,}0\cdot10^{-13}$.
 
 ### Czas publikacji w kontynuacji PALC
 
@@ -1664,8 +1727,8 @@ bifurkacji i generalizacja na falowody.
 | `examples/validation/check_fem_autonomous_2c_fold.py` | `check_phase_sections` | Odtwarza przesunięcie wzdłuż stycznej fazy z pełnych próbek każdej zaakceptowanej orbity |
 | `packages/fullmag-py/tests/test_fem_autonomous_2c_fold.py` | `test_axial_phase_section_allows_global_time_translation_only` | Weryfikuje wspólne przesunięcie początku czasu, dryf pojedynczego punktu i odwrócenie zwrotu |
 | `backends/fem/tests/frequency_domain/gpu_autonomous_orbit_contract.cpp` | `void verify_cpp_step` | Niezależna kontrola metryki, płaszczyzny siecznej i orientacji na całej osiowej gałęzi CPP |
-| `backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu` | `double finite_eigenspace_mismatch` | Wyrównanie harmonicznych kierunków zdegenerowanych i porównanie pełnych podprzestrzeni w geometrii skończonej |
-| `backends/fem/tests/frequency_domain/gpu_floquet_hill_contract.cpp` | `void finite_refinement_preserves_complete_eigenspaces` | Obrót dubletu, odległa linia wymiany o tym samym mnożniku, utrata rzędu i podmiana poza żądanym zakresem |
+| `backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp` | `double polarization_cluster_mismatch` | Sprawdzenie polaryzacji pojedynczych linii, wspólnych pasm i niezależności całych podprzestrzeni w obu geometriach |
+| `backends/fem/tests/frequency_domain/gpu_floquet_hill_contract.cpp` | `void refinement_preserves_complete_eigenspaces` | Obrót dubletu, odległa linia wymiany, utrata rzędu, granica pamięci i podmiana poza żądanym zakresem |
 | `crates/fullmag-runner/src/orbit_branch.rs` | `OrbitPublicationTime` | Czas weryfikacji i trwałego zapisu zaakceptowanych punktów obu kontynuacji w funkcji zwrotnej hosta |
 | `examples/validation/analyze_fem_2b_preconditioner.py` | `class DrivenProduct` | Macierzowo swobodna pochodna LLG z polem P1/P2 oraz zamrożone bloki harmoniczne w 2B |
 | `packages/fullmag-py/tests/test_fem_2b_preconditioner.py` | `test_frozen_operator_inverts_all_real_harmonic_pairs` | Dokładność rozwiązania obu kwadratur w granicy nieruchomej i kontrola wkładu pola Poissona |

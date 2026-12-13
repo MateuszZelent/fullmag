@@ -1482,15 +1482,15 @@
     },
     {
       "id": "finite-eigenspaces",
-      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
-      "symbol": "double finite_eigenspace_mismatch",
-      "responsibility": "Wyrównanie harmonicznych kierunków zdegenerowanych i porównanie pełnych podprzestrzeni w geometrii skończonej"
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp",
+      "symbol": "double polarization_cluster_mismatch",
+      "responsibility": "Sprawdzenie polaryzacji pojedynczych linii, wspólnych pasm i niezależności całych podprzestrzeni w obu geometriach"
     },
     {
       "id": "finite-eigenspace-test",
       "path": "backends/fem/tests/frequency_domain/gpu_floquet_hill_contract.cpp",
-      "symbol": "void finite_refinement_preserves_complete_eigenspaces",
-      "responsibility": "Obrót dubletu, odległa linia wymiany o tym samym mnożniku, utrata rzędu i podmiana poza żądanym zakresem"
+      "symbol": "void refinement_preserves_complete_eigenspaces",
+      "responsibility": "Obrót dubletu, odległa linia wymiany, utrata rzędu, granica pamięci i podmiana poza żądanym zakresem"
     },
     {
       "id": "gpu-host-point-time",
