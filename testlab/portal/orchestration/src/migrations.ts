@@ -1288,6 +1288,10 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE oracle_result_cache ADD COLUMN ovf_path TEXT;
       ALTER TABLE oracle_result_cache ADD COLUMN ovf_sha256 TEXT;
 
+      UPDATE oracle_result_cache
+         SET epilogue_version = 'fmv-epilogue-v2'
+       WHERE epilogue_version = 'ovf_epilogue_v2';
+
       CREATE INDEX IF NOT EXISTS idx_oracle_cache_v4_lookup
         ON oracle_result_cache(script_sha256, oracle_version, epilogue_version, created_at DESC);
     `,

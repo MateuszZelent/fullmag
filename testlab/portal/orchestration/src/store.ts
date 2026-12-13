@@ -811,6 +811,16 @@ function scalarOracleObservations(payload: Record<string, unknown>): Record<stri
   return observations;
 }
 
+export const CANONICAL_MUMAX3_EPILOGUE_VERSION = "fmv-epilogue-v2";
+
+function normalizeOracleEpilogueVersion(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === "ovf_epilogue_v2") return CANONICAL_MUMAX3_EPILOGUE_VERSION;
+  return trimmed;
+}
+
 export interface LookupOracleCacheParams {
   readonly scriptSha256: string;
   readonly oracleVersion?: string | null;
@@ -4529,7 +4539,11 @@ export class TestLabStore {
             .filter((rule): rule is ParityCloseAssertion => rule.kind === "parity.close" && rule.baseline.source === "oracle_mumax3")
             .map(rule => rule.baseline.field);
           if (hasEnergyRatioAssertion(version.manifest.assertions)) baselineFields.push("energy_ratio_R");
-          const oracleHit = this.lookupOracleCache(oracleScriptSha, baselineFields);
+          const oracleHit = this.lookupOracleCache({
+            scriptSha256: oracleScriptSha,
+            epilogueVersion: CANONICAL_MUMAX3_EPILOGUE_VERSION,
+            requiredFields: baselineFields,
+          });
           if (oracleHit) {
             return {
               labRunId: oracleHit.lab_run_id,
@@ -7848,102 +7862,102 @@ export class TestLabStore {
           if (!file || sha256Buffer(file.content) !== record.sha256) return null;
           return parseJsonObjectSafe<Record<string, unknown>>(file.content.toString("utf8"));
         };
-          fidelityChecks.push(verifyEnergyRatio({
-            checks: fidelityChecks, target: targetExecutionId, resolved: req.resolved_solver_spec ?? null,
-            requestedIntegrator: requestedSpecObj?.integrator ?? null,
-            requestedStepSeconds: requestedStudyTimestepSeconds(requestedSpecObj),
-            observables: readProof("observables.json"), series: readProof("series.json"),
-          }));
-        }
+        fidelityChecks.push(verifyEnergyRatio({
+          checks: fidelityChecks, target: targetExecutionId, resolved: req.resolved_solver_spec ?? null,
+          requestedIntegrator: requestedSpecObj?.integrator ?? null,
+          requestedStepSeconds: requestedStudyTimestepSeconds(requestedSpecObj),
+          observables: readProof("observables.json"), series: readProof("series.json"),
+        }));
+      }
 
-        let executionManifest: {
-          stages_provenance?: readonly StageProvenanceRecord[] | null;
-          fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
-        } | null = null;
-        if (req.stages_provenance === undefined || req.fem_gpu_receipt === undefined) {
-          const manifestArt =
-            findAttemptArtifact("fullmag_execution.json") ??
-            findAttemptArtifact("execution_manifest.json");
-          if (manifestArt && manifestArt.producer === "worker") {
-            const manifestFile = this.readAttemptArtifactFile(attemptId, manifestArt.relative_path);
-            if (manifestFile && sha256Buffer(manifestFile.content) === manifestArt.sha256) {
-              executionManifest = parseJsonObjectSafe<{
-                stages_provenance?: readonly StageProvenanceRecord[] | null;
-                fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
-              }>(manifestFile.content.toString("utf8"));
-            }
+      let executionManifest: {
+        stages_provenance?: readonly StageProvenanceRecord[] | null;
+        fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
+      } | null = null;
+      if (req.stages_provenance === undefined || req.fem_gpu_receipt === undefined) {
+        const manifestArt =
+          findAttemptArtifact("fullmag_execution.json") ??
+          findAttemptArtifact("execution_manifest.json");
+        if (manifestArt && manifestArt.producer === "worker") {
+          const manifestFile = this.readAttemptArtifactFile(attemptId, manifestArt.relative_path);
+          if (manifestFile && sha256Buffer(manifestFile.content) === manifestArt.sha256) {
+            executionManifest = parseJsonObjectSafe<{
+              stages_provenance?: readonly StageProvenanceRecord[] | null;
+              fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
+            }>(manifestFile.content.toString("utf8"));
           }
         }
-        const stagesProvenance: readonly StageProvenanceRecord[] | null = Array.isArray(
-          req.stages_provenance,
-        )
-          ? req.stages_provenance
-          : Array.isArray(executionManifest?.stages_provenance)
-            ? executionManifest.stages_provenance
+      }
+      const stagesProvenance: readonly StageProvenanceRecord[] | null = Array.isArray(
+        req.stages_provenance,
+      )
+        ? req.stages_provenance
+        : Array.isArray(executionManifest?.stages_provenance)
+          ? executionManifest.stages_provenance
+          : null;
+      const femGpuReceipt: FemGpuExecutionReceiptV1 | null =
+        req.fem_gpu_receipt !== undefined
+          ? (req.fem_gpu_receipt ?? null)
+          : executionManifest?.fem_gpu_receipt &&
+              typeof executionManifest.fem_gpu_receipt === "object" &&
+              !Array.isArray(executionManifest.fem_gpu_receipt)
+            ? executionManifest.fem_gpu_receipt
             : null;
-        const femGpuReceipt: FemGpuExecutionReceiptV1 | null =
-          req.fem_gpu_receipt !== undefined
-            ? (req.fem_gpu_receipt ?? null)
-            : executionManifest?.fem_gpu_receipt &&
-                typeof executionManifest.fem_gpu_receipt === "object" &&
-                !Array.isArray(executionManifest.fem_gpu_receipt)
-              ? executionManifest.fem_gpu_receipt
-              : null;
-        const stagesProvenanceJson = stagesProvenance ? JSON.stringify(stagesProvenance) : null;
-        const femGpuReceiptJson = femGpuReceipt ? JSON.stringify(femGpuReceipt) : null;
+      const stagesProvenanceJson = stagesProvenance ? JSON.stringify(stagesProvenance) : null;
+      const femGpuReceiptJson = femGpuReceipt ? JSON.stringify(femGpuReceipt) : null;
 
-        const isMumaxOracleAttempt =
-          attempt.solver_engine === "mumax3" ||
-          requestedSpecObj?.engine === "mumax3" ||
-          req.resolved_solver_spec?.engine === "mumax3";
-        const fidelityDiagGate = this.evaluateVersionFidelityDiagnosticsGate(
-          version,
-          isMumaxOracleAttempt,
-        );
-        let effectiveExplicitFidelityStatus: FidelityStatusKind | null =
-          req.fidelity_status ?? null;
-        if (fidelityDiagGate.state === "blocked") {
-          effectiveExplicitFidelityStatus = "blocked_by_fidelity";
-        } else if (fidelityDiagGate.state === "waived_exploratory") {
-          if (
-            effectiveExplicitFidelityStatus !== "diverged" &&
-            effectiveExplicitFidelityStatus !== "blocked_by_fidelity"
-          ) {
-            effectiveExplicitFidelityStatus = "warning";
-          }
+      const isMumaxOracleAttempt =
+        attempt.solver_engine === "mumax3" ||
+        requestedSpecObj?.engine === "mumax3" ||
+        req.resolved_solver_spec?.engine === "mumax3";
+      const fidelityDiagGate = this.evaluateVersionFidelityDiagnosticsGate(
+        version,
+        isMumaxOracleAttempt,
+      );
+      let effectiveExplicitFidelityStatus: FidelityStatusKind | null =
+        req.fidelity_status ?? null;
+      if (fidelityDiagGate.state === "blocked") {
+        effectiveExplicitFidelityStatus = "blocked_by_fidelity";
+      } else if (fidelityDiagGate.state === "waived_exploratory") {
+        if (
+          effectiveExplicitFidelityStatus !== "diverged" &&
+          effectiveExplicitFidelityStatus !== "blocked_by_fidelity"
+        ) {
+          effectiveExplicitFidelityStatus = "warning";
         }
+      }
 
-        const threePart = evaluateThreePartVerdict({
-          baseExecutionStatus: baseExecStatus,
-          basePhysicsVerdict: finalVerdict,
-          requestedSpec: requestedSpecObj,
-          resolvedSpec: req.resolved_solver_spec ?? null,
-          fidelityChecks,
-          stagesProvenance,
-          explicitFidelityStatus: effectiveExplicitFidelityStatus,
-          unsupportedReason: req.unsupported_reason ?? null,
-          commitMismatch: hasCommitMismatch,
-        });
+      const threePart = evaluateThreePartVerdict({
+        baseExecutionStatus: baseExecStatus,
+        basePhysicsVerdict: finalVerdict,
+        requestedSpec: requestedSpecObj,
+        resolvedSpec: req.resolved_solver_spec ?? null,
+        fidelityChecks,
+        stagesProvenance,
+        explicitFidelityStatus: effectiveExplicitFidelityStatus,
+        unsupportedReason: req.unsupported_reason ?? null,
+        commitMismatch: hasCommitMismatch,
+      });
 
-        // Enforce 3-part orthogonal gate (fidelity divergence / precision or device fallback blocks 'passed').
-        if (threePart.overallVerdict !== finalVerdict) {
-          finalVerdict = threePart.overallVerdict;
+      // Enforce 3-part orthogonal gate (fidelity divergence / precision or device fallback blocks 'passed').
+      if (threePart.overallVerdict !== finalVerdict) {
+        finalVerdict = threePart.overallVerdict;
+      }
+      for (const reason of threePart.reasons) {
+        if (!evaluationReasons.includes(reason)) {
+          evaluationReasons.push(reason);
         }
-        for (const reason of threePart.reasons) {
-          if (!evaluationReasons.includes(reason)) {
-            evaluationReasons.push(reason);
-          }
+      }
+      if (fidelityDiagGate.state === "blocked") {
+        const diagReason = `BLOCKED_BY_FIDELITY_DIAGNOSTIC:${fidelityDiagGate.codes.join(",")}`;
+        if (!evaluationReasons.includes(diagReason)) {
+          evaluationReasons.push(diagReason);
         }
-        if (fidelityDiagGate.state === "blocked") {
-          const diagReason = `BLOCKED_BY_FIDELITY_DIAGNOSTIC:${fidelityDiagGate.codes.join(",")}`;
-          if (!evaluationReasons.includes(diagReason)) {
-            evaluationReasons.push(diagReason);
-          }
-        } else if (fidelityDiagGate.state === "waived_exploratory") {
-          if (!evaluationReasons.includes("WAIVED_EXPLORATORY")) {
-            evaluationReasons.push("WAIVED_EXPLORATORY");
-          }
+      } else if (fidelityDiagGate.state === "waived_exploratory") {
+        if (!evaluationReasons.includes("WAIVED_EXPLORATORY")) {
+          evaluationReasons.push("WAIVED_EXPLORATORY");
         }
+      }
       const resolvedSolverSpecJson = req.resolved_solver_spec
         ? JSON.stringify(req.resolved_solver_spec)
         : null;
@@ -13593,10 +13607,11 @@ export class TestLabStore {
       isObjectArg && scriptShaOrParams.gpuArch !== undefined
         ? scriptShaOrParams.gpuArch
         : null;
-    const epilogueVersion =
-      isObjectArg && scriptShaOrParams.epilogueVersion !== undefined
-        ? scriptShaOrParams.epilogueVersion
-        : null;
+    const rawEpilogueVersion = isObjectArg
+      ? scriptShaOrParams.epilogueVersion === undefined
+        ? CANONICAL_MUMAX3_EPILOGUE_VERSION
+        : scriptShaOrParams.epilogueVersion
+      : CANONICAL_MUMAX3_EPILOGUE_VERSION;
     const requiredFields = isObjectArg
       ? (scriptShaOrParams.requiredFields ?? [])
       : requiredFieldsArg;
@@ -13610,9 +13625,11 @@ export class TestLabStore {
     if (oracleVersion !== null && !oracleVersion.trim()) {
       return null;
     }
-    if (epilogueVersion !== null && !epilogueVersion.trim()) {
+    if (rawEpilogueVersion !== null && !rawEpilogueVersion.trim()) {
       return null;
     }
+    const epilogueVersion =
+      rawEpilogueVersion === null ? null : normalizeOracleEpilogueVersion(rawEpilogueVersion);
     const normalizedGpuArch =
       typeof gpuArch === "string" && gpuArch.trim().length > 0 ? gpuArch.trim() : null;
 
@@ -13628,7 +13645,7 @@ export class TestLabStore {
            JOIN run_attempts a ON a.attempt_id = c.attempt_id AND a.lab_run_id = c.lab_run_id
           WHERE c.script_sha256 = ?
             AND (? IS NULL OR c.oracle_version = ?)
-            AND (? IS NULL OR c.epilogue_version = ?)
+            AND (? IS NULL OR (CASE WHEN c.epilogue_version = 'ovf_epilogue_v2' THEN 'fmv-epilogue-v2' ELSE c.epilogue_version END) = ?)
             AND (? IS NULL OR c.gpu_arch = ?)
             AND (? IS NULL OR c.lab_run_id != ?)
             AND TRIM(c.observables_json) NOT IN ('{}', '')
@@ -13648,32 +13665,31 @@ export class TestLabStore {
       ) as unknown as OracleCacheRow[];
 
     const artifactsRoot = path.resolve(this.artifactsDir);
-    const verifyTrackedDiskFile = (
+    const readAndVerifyTrackedDiskFile = (
       relPath: string | null | undefined,
       expectedSha: string | null | undefined,
-    ): boolean => {
-      if (
-        (relPath === null || relPath === undefined) &&
-        (expectedSha === null || expectedSha === undefined)
-      ) {
-        return true;
-      }
+    ): { readonly content: Buffer; readonly sha256: string; readonly safeRel: string } | null => {
       if (!relPath || !expectedSha) {
-        return false;
+        return null;
       }
       try {
         const safeRel = sanitizeRelativePath(relPath, "relative_path");
         const fullPath = path.resolve(artifactsRoot, safeRel);
         if (!fullPath.startsWith(`${artifactsRoot}${path.sep}`) || !existsSync(fullPath)) {
-          return false;
+          return null;
         }
         const st = lstatSync(fullPath);
         if (st.isSymbolicLink() || !st.isFile()) {
-          return false;
+          return null;
         }
-        return sha256Buffer(readFileSync(fullPath)) === expectedSha;
+        const content = readFileSync(fullPath);
+        const sha256 = sha256Buffer(content);
+        if (sha256 !== expectedSha) {
+          return null;
+        }
+        return { content, sha256, safeRel };
       } catch {
-        return false;
+        return null;
       }
     };
 
@@ -13682,26 +13698,91 @@ export class TestLabStore {
       this.db
         .prepare("DELETE FROM oracle_result_cache WHERE oracle_cache_key = ?")
         .run(cacheKey);
+      if (/^[a-zA-Z0-9._-]+$/.test(cacheKey) && cacheKey !== "." && cacheKey !== "..") {
+        try {
+          const oracleCacheRoot = path.resolve(artifactsRoot, "oracle-cache");
+          const cacheEntryDir = path.resolve(oracleCacheRoot, cacheKey);
+          if (
+            cacheEntryDir.startsWith(`${oracleCacheRoot}${path.sep}`) &&
+            existsSync(cacheEntryDir)
+          ) {
+            rmSync(cacheEntryDir, { recursive: true, force: true });
+          }
+        } catch {
+          // Best-effort cleanup of orphaned cache directory.
+        }
+      }
     };
 
-    for (const row of rows) {
-      const file = this.readOracleObservables(row.attempt_id, row.observables_json);
-      const obsOk =
-        file !== null &&
-        verifyTrackedDiskFile(row.observables_path, row.observables_sha256);
+    const workerArtifactMetaStmt = this.db.prepare(
+      `SELECT 1 FROM attempt_artifacts
+        WHERE attempt_id = ? AND relative_path = ? AND producer = 'worker' AND sha256 = ?`,
+    );
 
-      let seriesOk = verifyTrackedDiskFile(row.series_path, row.series_sha256);
-      if (
-        seriesOk &&
+    for (const row of rows) {
+      const isPre013Row =
+        (row.observables_path === null || row.observables_path === undefined) &&
+        (row.observables_sha256 === null || row.observables_sha256 === undefined);
+
+      let obsArtifactMeta: { readonly path: string; readonly sha256: string } | null = null;
+      if (!isPre013Row) {
+        const verifiedObs = readAndVerifyTrackedDiskFile(
+          row.observables_path,
+          row.observables_sha256,
+        );
+        if (verifiedObs && verifiedObs.content.toString("utf8") === row.observables_json) {
+          const attemptPrefix = `attempts/${row.attempt_id}/`;
+          const relInsideAttempt = verifiedObs.safeRel.startsWith(attemptPrefix)
+            ? verifiedObs.safeRel.slice(attemptPrefix.length)
+            : path.posix.basename(verifiedObs.safeRel);
+          const metaOk = workerArtifactMetaStmt.get(
+            row.attempt_id,
+            relInsideAttempt,
+            verifiedObs.sha256,
+          );
+          if (metaOk) {
+            obsArtifactMeta = { path: relInsideAttempt, sha256: verifiedObs.sha256 };
+          }
+        }
+      } else {
+        const legacyObs = this.readOracleObservables(row.attempt_id, row.observables_json);
+        if (legacyObs) {
+          obsArtifactMeta = {
+            path: legacyObs.record.relative_path,
+            sha256: legacyObs.record.sha256,
+          };
+        }
+      }
+
+      if (!obsArtifactMeta) {
+        deleteStaleRow(row.oracle_cache_key);
+        continue;
+      }
+
+      const hasTrackedSeriesCols =
+        (row.series_path !== null && row.series_path !== undefined) ||
+        (row.series_sha256 !== null && row.series_sha256 !== undefined);
+      let seriesOk = true;
+      if (hasTrackedSeriesCols) {
+        seriesOk =
+          readAndVerifyTrackedDiskFile(row.series_path, row.series_sha256) !== null;
+      } else if (
         typeof row.series_json === "string" &&
         row.series_json.trim().startsWith('{"__disk_ref_v1":')
       ) {
         seriesOk = this.resolveOracleSeriesColumn(row.series_json) !== null;
       }
 
-      let ovfOk = verifyTrackedDiskFile(row.ovf_path, row.ovf_sha256);
+      const hasTrackedOvfCols =
+        (row.ovf_path !== null && row.ovf_path !== undefined) ||
+        (row.ovf_sha256 !== null && row.ovf_sha256 !== undefined);
+      let ovfOk = true;
+      if (hasTrackedOvfCols) {
+        ovfOk = readAndVerifyTrackedDiskFile(row.ovf_path, row.ovf_sha256) !== null;
+      }
 
-      if (obsOk && (seriesOk || ovfOk)) {
+      // Legacy fallback strictly for pre-013 rows lacking explicit series_path / ovf_path columns
+      if (isPre013Row && seriesOk && ovfOk) {
         const trackedAttemptArts = this.db
           .prepare(
             `SELECT relative_path, sha256
@@ -13713,6 +13794,9 @@ export class TestLabStore {
           .all(row.attempt_id) as Array<{ relative_path: string; sha256: string }>;
         for (const art of trackedAttemptArts) {
           const lower = art.relative_path.toLowerCase();
+          if (lower.endsWith("series.json") && typeof row.series_json === "string" && row.series_json.trim().startsWith('{"__disk_ref_v1":')) {
+            continue;
+          }
           const diskArt = this.readAttemptArtifactFile(row.attempt_id, art.relative_path);
           const intact =
             diskArt !== null && sha256Buffer(diskArt.content) === art.sha256;
@@ -13725,7 +13809,7 @@ export class TestLabStore {
         }
       }
 
-      if (!obsOk || !seriesOk || !ovfOk || !file) {
+      if (!seriesOk || !ovfOk) {
         deleteStaleRow(row.oracle_cache_key);
         continue;
       }
@@ -13747,7 +13831,7 @@ export class TestLabStore {
         ...row,
         payload,
         observables,
-        artifact: { path: file.record.relative_path, sha256: file.record.sha256 },
+        artifact: obsArtifactMeta,
       };
     }
     return null;
@@ -13846,10 +13930,10 @@ export class TestLabStore {
       params.resolvedSpec?.gpu_name?.trim() ||
       "cuda-unknown";
     const epilogueVersion =
-      params.resolvedSpec?.epilogue_version?.trim() ||
-      parsedExec?.epilogue_version?.trim() ||
-      parsedExec?.oracle_capture_version?.trim() ||
-      "fmv-epilogue-v2";
+      normalizeOracleEpilogueVersion(params.resolvedSpec?.epilogue_version) ??
+      normalizeOracleEpilogueVersion(parsedExec?.epilogue_version) ??
+      normalizeOracleEpilogueVersion(parsedExec?.oracle_capture_version) ??
+      CANONICAL_MUMAX3_EPILOGUE_VERSION;
 
     // Never poison oracle_result_cache with an empty observables payload.
     const parsedObs = parseOraclePayload(observablesJson);
@@ -14088,7 +14172,12 @@ export class TestLabStore {
       }
       const refMx3 = this.readVersionPackageFile(params.versionId, "reference.mx3");
       if (!refMx3) return null;
-      const cacheRow = this.lookupOracleCache(refMx3.sha256, [params.assertion.baseline.field], params.currentLabRunId);
+      const cacheRow = this.lookupOracleCache({
+        scriptSha256: refMx3.sha256,
+        epilogueVersion: CANONICAL_MUMAX3_EPILOGUE_VERSION,
+        requiredFields: [params.assertion.baseline.field],
+        excludeRunId: params.currentLabRunId,
+      });
       if (!cacheRow) return null;
       const extracted = extractNumericPayloadField(
         cacheRow.payload,
@@ -16258,7 +16347,10 @@ export class TestLabStore {
         }
       : null;
 
-    const cacheRow = this.lookupOracleCache(scriptSha);
+    const cacheRow = this.lookupOracleCache({
+      scriptSha256: scriptSha,
+      epilogueVersion: CANONICAL_MUMAX3_EPILOGUE_VERSION,
+    });
 
     if (!cacheRow) {
       return {

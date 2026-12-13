@@ -33,7 +33,8 @@ test("Mumax3OracleAdapter captures full mumax3 -v + Docker RepoDigests[0], detec
       }
       if (bin === "docker" && args[0] === "run" && args.includes("-v")) {
         return {
-          stdout: "mumax 3.10 [linux_amd64 go1.22.2 cuda12.4]\n(c) Arne Vansteenkiste\n",
+          stdout:
+            "mumax 3.10 [linux_amd64 go1.22.2 cuda12.4]\n(c) Arne Vansteenkiste, Dynamat Lab, Gent University, Belgium\nThis is free software without any warranty. See license.txt\n",
           stderr: "",
         };
       }
@@ -48,6 +49,10 @@ test("Mumax3OracleAdapter captures full mumax3 -v + Docker RepoDigests[0], detec
   assert.ok(
     version.includes("mumax 3.10 [linux_amd64 go1.22.2 cuda12.4]"),
     `Expected full mumax3 -v banner in detectVersion(), got '${version}'`,
+  );
+  assert.ok(
+    !version.toLowerCase().includes("free software"),
+    `Expected license boilerplate to be stripped from detectVersion(), got '${version}'`,
   );
   assert.ok(
     version.includes("@sha256:aaa111bbb222ccc333ddd444eee555fff666777888999000aaabbbcccdddeee1"),

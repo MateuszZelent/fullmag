@@ -223,6 +223,8 @@ function extractMumaxVersionBanner(stdout: string, stderr: string): string | nul
       (l) =>
         l.length > 0 &&
         !/^\(c\)\s/i.test(l) &&
+        !/^this is free software\b/i.test(l) &&
+        !/^see license\b/i.test(l) &&
         !/^\/\/\s*(?:GPU info:|Using CUDA)/i.test(l),
     );
   if (lines.length === 0) return null;

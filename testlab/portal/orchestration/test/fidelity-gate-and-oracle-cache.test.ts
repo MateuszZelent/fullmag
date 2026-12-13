@@ -953,6 +953,11 @@ test("invalidates and purges oracle_result_cache row when on-disk series.json or
         .prepare("SELECT COUNT(*) AS cnt FROM oracle_result_cache WHERE oracle_cache_key = ?")
         .get(ctxSeries.cacheKey) as { cnt: number };
       assert.equal(Number(rem.cnt), 0);
+      assert.equal(
+        existsSync(path.dirname(ctxSeries.seriesDiskPath)),
+        false,
+        "Expected orphaned oracle-cache/<cacheKey> directory to be removed on purge",
+      );
     } finally {
       db1.close();
     }
@@ -988,5 +993,301 @@ test("invalidates and purges oracle_result_cache row when on-disk series.json or
     }
   } finally {
     ctxObs.cleanup();
+  }
+});
+
+test("production Hub flows (enqueueRun, standalone parity, getScenarioOracleReference) filter out stale fmv-epilogue-v1 entries and normalize ovf_epilogue_v2 -> fmv-epilogue-v2", async () => {
+  const ctx = await seedCachedMumax3OracleRun({
+    oracleVersion: "mumax3.10-cuda12.4@sha256:aaa111",
+    gpuArch: "sm_86",
+    epilogueVersion: "fmv-epilogue-v1",
+  });
+  try {
+    // 1. getScenarioOracleReference must NOT return stale fmv-epilogue-v1 entry
+    const refStale = ctx.store.getScenarioOracleReference("oracle-cache-attest-study");
+    assert.equal(
+      refStale.found,
+      false,
+      "Expected getScenarioOracleReference to reject stale fmv-epilogue-v1 entry",
+    );
+
+    // 2. enqueueRun for MuMax3 oracle must NOT reuse stale fmv-epilogue-v1 entry
+    const enqOracle = ctx.store.enqueueRun({
+      scenario_id: "oracle-cache-attest-study",
+      environment_id: "env-mumax3-oracle",
+      requested_profile: "mumax3-cuda-fp32",
+      requested_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        script_path: "reference.mx3",
+      },
+    });
+    assert.equal(
+      enqOracle.reused,
+      false,
+      "Expected enqueueRun to miss stale fmv-epilogue-v1 cache entry and enqueue a fresh oracle run",
+    );
+
+    // Cancel the leftover queued Fullmag campaign variant from seedCachedMumax3OracleRun
+    for (const r of ctx.store.listRuns()) {
+      if (r.status === "queued" && r.lab_run_id !== enqOracle.run.lab_run_id) {
+        ctx.store.cancelRun(r.lab_run_id, { requested_by: "test-cleanup" });
+      }
+    }
+
+    // 3. Standalone Fullmag parity.close run (not part of any campaign) must NOT match stale fmv-epilogue-v1 baseline
+    const standaloneFm = ctx.store.enqueueRun({
+      scenario_id: "oracle-cache-attest-study",
+      environment_id: "env-fullmag-solver",
+      requested_profile: "fullmag-fdm-cpu-fp64",
+      target_commit: "d".repeat(40),
+      force_rerun: true,
+    });
+    const fmClaim = ctx.store.claimNextAttempt({
+      worker_id: "w-fm-standalone",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu", "fullmag-checkout-provision"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(fmClaim);
+    assert.equal(fmClaim.lab_run_id, standaloneFm.run.lab_run_id);
+    ctx.store.uploadAttemptArtifact(fmClaim.attempt_id, {
+      worker_id: "w-fm-standalone",
+      lease_token: fmClaim.lease_token,
+      lease_generation: fmClaim.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(JSON.stringify({ mx_final: 0.625 }), "utf8").toString("base64"),
+    });
+    const fmDoneStale = ctx.store.completeWorkerAttempt(fmClaim.attempt_id, {
+      worker_id: "w-fm-standalone",
+      lease_token: fmClaim.lease_token,
+      lease_generation: fmClaim.lease_generation,
+      status: "completed",
+      resolved_profile: "fullmag-fdm-cpu-fp64",
+      resolved_lane: "fdm_cpu",
+      target_execution_id: "fm_standalone_1",
+      executed_commit_sha: "d".repeat(40),
+      build_identity: {
+        git_commit: "d".repeat(40),
+        built_at_utc: "2026-12-13T00:00:00.000Z",
+        worktree_state: "clean",
+        source_snapshot_sha256: "f".repeat(64),
+      },
+      solver_completed: true,
+      solver_duration_ms: 35,
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+      },
+      telemetry: makeCompliantTelemetry("fullmag-fdm-cpu-fp64", "fm_standalone_1", false),
+    });
+    assert.equal(
+      fmDoneStale.run.verdict,
+      "incomplete",
+      "Standalone parity run must stay incomplete (BASELINE_PENDING) when only fmv-epilogue-v1 exists",
+    );
+    assert.ok(
+      fmDoneStale.result?.verification_reasons.some((r) => r.startsWith("BASELINE_PENDING:")),
+    );
+
+    // 4. Complete the fresh MuMax3 oracle run with legacy oracle_capture_version: "ovf_epilogue_v2"
+    //    (and no explicit epilogue_version on resolved_solver_spec) -> must normalize to "fmv-epilogue-v2"
+    const mxClaim2 = ctx.store.claimNextAttempt({
+      worker_id: "w-mumax3-2",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "gpu", "mumax3"],
+      environment_ids: ["env-mumax3-oracle"],
+    });
+    assert.ok(mxClaim2);
+    assert.equal(mxClaim2.lab_run_id, enqOracle.run.lab_run_id);
+    ctx.store.uploadAttemptArtifact(mxClaim2.attempt_id, {
+      worker_id: "w-mumax3-2",
+      lease_token: mxClaim2.lease_token,
+      lease_generation: mxClaim2.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(JSON.stringify({ mx_final: 0.625 }), "utf8").toString("base64"),
+    });
+    ctx.store.uploadAttemptArtifact(mxClaim2.attempt_id, {
+      worker_id: "w-mumax3-2",
+      lease_token: mxClaim2.lease_token,
+      lease_generation: mxClaim2.lease_generation,
+      relative_path: "oracle_execution.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(
+        JSON.stringify({ oracle_capture_version: "ovf_epilogue_v2" }),
+        "utf8",
+      ).toString("base64"),
+    });
+    ctx.store.completeAttempt(mxClaim2.attempt_id, {
+      worker_id: "w-mumax3-2",
+      lease_token: mxClaim2.lease_token,
+      lease_generation: mxClaim2.lease_generation,
+      status: "completed",
+      resolved_profile: "mumax3-cuda-fp32",
+      target_execution_id: "mumax3_exec_2",
+      solver_completed: true,
+      solver_duration_ms: 70,
+      telemetry: makeCompliantTelemetry("mumax3-cuda-fp32", "mumax3_exec_2", true),
+      resolved_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        oracle_version: "mumax3.10-cuda12.4@sha256:aaa111",
+        gpu_arch: "sm_86",
+        script_sha256: ctx.scriptSha,
+      },
+      fidelity_status: "verified",
+    });
+
+    // Normalized ovf_epilogue_v2 -> fmv-epilogue-v2 now hits in all 3 production flows AND object API
+    assert.equal(ctx.store.getScenarioOracleReference("oracle-cache-attest-study").found, true);
+    const enqOracleHit = ctx.store.enqueueRun({
+      scenario_id: "oracle-cache-attest-study",
+      environment_id: "env-mumax3-oracle",
+      requested_profile: "mumax3-cuda-fp32",
+      requested_solver_spec: {
+        engine: "mumax3",
+        discretization: "fdm",
+        device: "gpu",
+        precision: "single",
+        script_path: "reference.mx3",
+      },
+    });
+    assert.equal(enqOracleHit.reused, true);
+    assert.equal(enqOracleHit.run.lab_run_id, enqOracle.run.lab_run_id);
+
+    // Standalone parity.close run now resolves against the fresh normalized fmv-epilogue-v2 entry and passes
+    const standaloneFm2 = ctx.store.enqueueRun({
+      scenario_id: "oracle-cache-attest-study",
+      environment_id: "env-fullmag-solver",
+      requested_profile: "fullmag-fdm-cpu-fp64",
+      target_commit: "e".repeat(40),
+      force_rerun: true,
+    });
+    const fmClaim2 = ctx.store.claimNextAttempt({
+      worker_id: "w-fm-standalone",
+      worker_type: "runner-solver",
+      capabilities: ["python3", "cpu", "fullmag-checkout-provision"],
+      environment_ids: ["env-fullmag-solver"],
+    });
+    assert.ok(fmClaim2);
+    assert.equal(fmClaim2.lab_run_id, standaloneFm2.run.lab_run_id);
+    ctx.store.uploadAttemptArtifact(fmClaim2.attempt_id, {
+      worker_id: "w-fm-standalone",
+      lease_token: fmClaim2.lease_token,
+      lease_generation: fmClaim2.lease_generation,
+      relative_path: "observables.json",
+      content_type: "application/json",
+      content_base64: Buffer.from(JSON.stringify({ mx_final: 0.625 }), "utf8").toString("base64"),
+    });
+    const fmDoneHit = ctx.store.completeWorkerAttempt(fmClaim2.attempt_id, {
+      worker_id: "w-fm-standalone",
+      lease_token: fmClaim2.lease_token,
+      lease_generation: fmClaim2.lease_generation,
+      status: "completed",
+      resolved_profile: "fullmag-fdm-cpu-fp64",
+      resolved_lane: "fdm_cpu",
+      target_execution_id: "fm_standalone_2",
+      executed_commit_sha: "e".repeat(40),
+      build_identity: {
+        git_commit: "e".repeat(40),
+        built_at_utc: "2026-12-13T00:00:00.000Z",
+        worktree_state: "clean",
+        source_snapshot_sha256: "f".repeat(64),
+      },
+      solver_completed: true,
+      solver_duration_ms: 35,
+      resolved_solver_spec: {
+        engine: "fullmag",
+        discretization: "fdm",
+        device: "cpu",
+        precision: "double",
+      },
+      telemetry: makeCompliantTelemetry("fullmag-fdm-cpu-fp64", "fm_standalone_2", false),
+    });
+    assert.equal(fmDoneHit.run.verdict, "passed");
+
+    assert.ok(
+      ctx.store.lookupOracleCache({
+        scriptSha256: ctx.scriptSha,
+        oracleVersion: "mumax3.10-cuda12.4@sha256:aaa111",
+        gpuArch: "sm_86",
+        epilogueVersion: "fmv-epilogue-v2",
+        requiredFields: ["mx_final"],
+      }),
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test("lookupOracleCache verifies each tracked post-013 artifact at most once without duplicate synchronous disk reads or SHA-256 passes", async () => {
+  const ctx = await seedCachedMumax3OracleRun({
+    oracleVersion: "mumax3.10-cuda12.4@sha256:aaa111",
+    gpuArch: "sm_86",
+    epilogueVersion: "fmv-epilogue-v2",
+  });
+  try {
+    let legacyObsReads = 0;
+    let legacySeriesResolves = 0;
+    let legacyAttemptArtReads = 0;
+    const internalStore = ctx.store as any;
+    const origReadObs = internalStore.readOracleObservables.bind(internalStore);
+    const origResolveSeries = internalStore.resolveOracleSeriesColumn.bind(internalStore);
+    const origReadAttemptArt = internalStore.readAttemptArtifactFile.bind(internalStore);
+
+    internalStore.readOracleObservables = (...args: unknown[]) => {
+      legacyObsReads += 1;
+      return origReadObs(...args);
+    };
+    internalStore.resolveOracleSeriesColumn = (...args: unknown[]) => {
+      legacySeriesResolves += 1;
+      return origResolveSeries(...args);
+    };
+    internalStore.readAttemptArtifactFile = (...args: unknown[]) => {
+      legacyAttemptArtReads += 1;
+      return origReadAttemptArt(...args);
+    };
+
+    let hit: ReturnType<TestLabStore["lookupOracleCache"]>;
+    try {
+      hit = ctx.store.lookupOracleCache({
+        scriptSha256: ctx.scriptSha,
+        oracleVersion: "mumax3.10-cuda12.4@sha256:aaa111",
+        gpuArch: "sm_86",
+        epilogueVersion: "fmv-epilogue-v2",
+        requiredFields: ["mx_final"],
+      });
+    } finally {
+      internalStore.readOracleObservables = origReadObs;
+      internalStore.resolveOracleSeriesColumn = origResolveSeries;
+      internalStore.readAttemptArtifactFile = origReadAttemptArt;
+    }
+
+    assert.ok(hit);
+    assert.equal(
+      legacyObsReads,
+      0,
+      `Post-013 row must verify observables_path directly once without second readOracleObservables pass (got ${legacyObsReads})`,
+    );
+    assert.equal(
+      legacySeriesResolves,
+      0,
+      `Post-013 row must verify series_path directly once without second resolveOracleSeriesColumn pass (got ${legacySeriesResolves})`,
+    );
+    assert.equal(
+      legacyAttemptArtReads,
+      0,
+      `Post-013 row must not re-read attempt_artifacts files on disk (got ${legacyAttemptArtReads})`,
+    );
+  } finally {
+    ctx.cleanup();
   }
 });
