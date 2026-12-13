@@ -56,7 +56,25 @@ export interface StageExecutionContext {
   lastSubmittedCommandId?: string | null;
   lastSubmittedRunId?: string | null;
   mutationTracker?: StageMutationActivityTracker;
+  resolvedSessionScope?: StageSessionScopePin | null;
 }
+
+const SIMULATION_RUN_COMMAND_KINDS: ReadonlySet<string> = new Set([
+  "solve",
+  "run",
+  "relax",
+  "start",
+  "resume",
+  "compute_fields",
+  "compute_energies",
+]);
+
+const TERMINAL_COMMAND_STATUSES: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "rejected",
+  "cancelled",
+]);
 
 export interface SceneRevisionBarrierCheckInput {
   readonly baselineRevision: number | null | undefined;
@@ -141,23 +159,168 @@ function buildApiHeaders(
   return headers;
 }
 
+export interface FetchStageApiV2Options {
+  readonly requireSessionScope?: boolean;
+  readonly root?: Page | Frame;
+}
+
+async function resolveActiveStageSessionScope(
+  root: Page | Frame | undefined,
+  baseUrl: string,
+  ctx: StageExecutionContext | undefined,
+  forceRefresh = false,
+): Promise<StageSessionScopePin | null> {
+  if (!forceRefresh) {
+    const trackerPin = ctx?.scopeTracker?.current() ?? null;
+    if (trackerPin) {
+      return trackerPin;
+    }
+    if (ctx?.resolvedSessionScope) {
+      return ctx.resolvedSessionScope;
+    }
+  }
+
+  if (ctx?.scopeTracker) {
+    try {
+      const refreshed = await ctx.scopeTracker.refreshFromStatus();
+      if (ctx) {
+        ctx.resolvedSessionScope = refreshed;
+      }
+      if (refreshed) {
+        return refreshed;
+      }
+    } catch {
+      // Fall through to hook / status probe.
+    }
+  }
+
+  if (!forceRefresh && root) {
+    try {
+      const hookPin = await root.evaluate(() => {
+        const hooks = (
+          globalThis as unknown as {
+            __FULLMAG_TEST_HOOKS__?: {
+              getSessionScope?: () => {
+                session_id?: string;
+                session_epoch?: string | number;
+                request_scope_epoch?: string;
+              } | null;
+            };
+          }
+        ).__FULLMAG_TEST_HOOKS__;
+        const scope = hooks?.getSessionScope?.() ?? null;
+        if (
+          !scope ||
+          typeof scope.session_id !== "string" ||
+          scope.session_id.trim().length === 0
+        ) {
+          return null;
+        }
+        const epoch =
+          scope.session_epoch !== undefined && scope.session_epoch !== null
+            ? String(scope.session_epoch)
+            : "1";
+        const reqEpoch =
+          typeof scope.request_scope_epoch === "string" &&
+          scope.request_scope_epoch.trim().length > 0
+            ? scope.request_scope_epoch.trim()
+            : `local:${epoch}`;
+        return {
+          session_id: scope.session_id.trim(),
+          session_epoch: epoch,
+          request_scope_epoch: reqEpoch,
+        };
+      });
+      if (hookPin) {
+        if (ctx) {
+          ctx.resolvedSessionScope = hookPin;
+        }
+        return hookPin;
+      }
+    } catch {
+      // Fall through to status endpoint.
+    }
+  }
+
+  const fetchFn = ctx?.fetchImpl ?? globalThis.fetch;
+  try {
+    const res = await fetchFn(`${baseUrl}/v2/sessions/current/status`, {
+      method: "GET",
+      headers: buildApiHeaders(ctx, null),
+    });
+    if (!res.ok) {
+      if (ctx && res.status === 404) {
+        ctx.resolvedSessionScope = null;
+      }
+      return null;
+    }
+    const text = await res.text();
+    const body = text.trim() ? (JSON.parse(text) as Record<string, unknown>) : null;
+    const rawSession =
+      body && typeof body.session === "object" && body.session !== null
+        ? (body.session as Record<string, unknown>)
+        : null;
+    if (
+      !rawSession ||
+      typeof rawSession.session_id !== "string" ||
+      rawSession.session_id.trim().length === 0
+    ) {
+      return null;
+    }
+    const sessionEpoch =
+      rawSession.session_epoch !== undefined && rawSession.session_epoch !== null
+        ? String(rawSession.session_epoch)
+        : "1";
+    const requestScopeEpoch =
+      typeof rawSession.request_scope_epoch === "string" &&
+      rawSession.request_scope_epoch.trim().length > 0
+        ? rawSession.request_scope_epoch.trim()
+        : `local:${sessionEpoch}`;
+    const pin: StageSessionScopePin = {
+      session_id: rawSession.session_id.trim(),
+      session_epoch: sessionEpoch,
+      request_scope_epoch: requestScopeEpoch,
+    };
+    if (ctx) {
+      ctx.resolvedSessionScope = pin;
+    }
+    return pin;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchStageApiV2Json<T = Record<string, unknown>>(
   baseUrl: string,
   route: string,
   ctx?: StageExecutionContext,
+  options?: FetchStageApiV2Options,
 ): Promise<{ readonly status: number; readonly data: T | null }> {
   const fetchFn = ctx?.fetchImpl ?? globalThis.fetch;
-  const pin = ctx?.scopeTracker?.current() ?? null;
+  let pin = ctx?.scopeTracker?.current() ?? ctx?.resolvedSessionScope ?? null;
+  if (!pin && options?.requireSessionScope) {
+    pin = await resolveActiveStageSessionScope(options.root, baseUrl, ctx, false);
+  }
   let res = await fetchFn(`${baseUrl}${route}`, {
     method: "GET",
     headers: buildApiHeaders(ctx, pin),
   });
-  if (res.status === 409 && ctx?.scopeTracker) {
-    const refreshedPin = await ctx.scopeTracker.refreshFromStatus();
-    res = await fetchFn(`${baseUrl}${route}`, {
-      method: "GET",
-      headers: buildApiHeaders(ctx, refreshedPin),
-    });
+  if (
+    res.status === 409 ||
+    (options?.requireSessionScope && res.status === 400)
+  ) {
+    const refreshedPin = await resolveActiveStageSessionScope(
+      options?.root,
+      baseUrl,
+      ctx,
+      true,
+    );
+    if (refreshedPin) {
+      res = await fetchFn(`${baseUrl}${route}`, {
+        method: "GET",
+        headers: buildApiHeaders(ctx, refreshedPin),
+      });
+    }
   }
   if (!res.ok) {
     return { status: res.status, data: null };
@@ -510,7 +673,11 @@ export async function captureStageBaseline(
       const cmds = Array.isArray(commandsRes.data.commands) ? commandsRes.data.commands : [];
       for (const item of cmds) {
         const rec = asRecord(item);
-        if (rec && typeof rec.command_id === "string" && rec.status === "completed") {
+        if (
+          rec &&
+          typeof rec.command_id === "string" &&
+          TERMINAL_COMMAND_STATUSES.has(String(rec.status ?? "").toLowerCase())
+        ) {
           completedCommandIds.add(rec.command_id);
         }
       }
@@ -684,6 +851,9 @@ export async function waitForApiV2Barrier(
           timeoutMessage: () =>
             `BARRIER_TIMEOUT(mesh_build_completed): mesh build did not complete and publish a new revision within ${timeoutMs} ms.`,
           check: async () => {
+            if (activeTracker && activeTracker.inFlightCount() > 0) {
+              return false;
+            }
             const [currentRes, latestRes, commandsRes] = await Promise.all([
               fetchStageApiV2Json<Record<string, unknown>>(
                 baseUrl,
@@ -780,6 +950,22 @@ export async function waitForApiV2Barrier(
             `BARRIER_TIMEOUT(simulation_run_completed): simulation command/run did not reach 'completed' within ${timeoutMs} ms ` +
             `(command=${String(trackedCommandId)}, run=${String(trackedRunId)}).`,
           check: async () => {
+            if (!trackedCommandId) {
+              trackedCommandId =
+                ctx.lastSubmittedCommandId ??
+                activeTracker?.getLastSubmittedCommandId() ??
+                null;
+            }
+            if (!trackedRunId) {
+              trackedRunId =
+                ctx.lastSubmittedRunId ??
+                activeTracker?.getLastSubmittedRunId() ??
+                null;
+            }
+            if (!trackedCommandId && activeTracker && activeTracker.inFlightCount() > 0) {
+              return false;
+            }
+
             const queueRes = await fetchStageApiV2Json<Record<string, unknown>>(
               baseUrl,
               "/v2/sessions/current/simulation/commands",
@@ -795,10 +981,14 @@ export async function waitForApiV2Barrier(
                   const rec = asRecord(commands[i]);
                   if (!rec || typeof rec.command_id !== "string") continue;
                   if (baselineCompletedCmds.has(rec.command_id)) continue;
-                  if (
-                    barrier.command_kind &&
-                    typeof rec.kind === "string" &&
-                    rec.kind !== barrier.command_kind
+                  const cmdKind = typeof rec.kind === "string" ? rec.kind.trim() : "";
+                  if (barrier.command_kind) {
+                    if (cmdKind && cmdKind !== barrier.command_kind) {
+                      continue;
+                    }
+                  } else if (
+                    cmdKind &&
+                    !SIMULATION_RUN_COMMAND_KINDS.has(cmdKind.toLowerCase())
                   ) {
                     continue;
                   }
@@ -899,28 +1089,37 @@ export async function waitForApiV2Barrier(
               baseUrl,
               "/v2/sessions/current/diagnostics/session-errors",
               ctx,
+              { requireSessionScope: true, root },
             );
-            if (errorsRes.data) {
-              const rawEntries = Array.isArray(errorsRes.data.entries)
-                ? errorsRes.data.entries
-                : Array.isArray(errorsRes.data.errors)
-                  ? errorsRes.data.errors
-                  : [];
-              const fatalEntries = rawEntries.filter((entry) => {
-                const rec = asRecord(entry);
-                if (!rec) return false;
-                const sev = String(rec.severity ?? "error").toLowerCase();
-                return sev === "error";
-              });
-              if (fatalEntries.length > 0) {
-                const first = asRecord(fatalEntries[0]);
-                const summary = String(
-                  first?.message ?? first?.title ?? first?.code ?? "session diagnostic error",
-                );
-                throw new Error(
-                  `SESSION_ERRORS_PRESENT: /v2/sessions/current/diagnostics/session-errors reported ${fatalEntries.length} error(s): ${summary}`,
-                );
-              }
+            if (errorsRes.status !== 200 || !errorsRes.data) {
+              throw new Error(
+                `SESSION_ERRORS_CHECK_FAILED: GET /v2/sessions/current/diagnostics/session-errors failed with HTTP ${errorsRes.status} (required 200 OK with X-Fullmag-Session-Scope).`,
+              );
+            }
+            const rawEntries = Array.isArray(errorsRes.data.entries)
+              ? errorsRes.data.entries
+              : Array.isArray(errorsRes.data.errors)
+                ? errorsRes.data.errors
+                : null;
+            if (!rawEntries) {
+              throw new Error(
+                "SESSION_ERRORS_CHECK_FAILED: /v2/sessions/current/diagnostics/session-errors payload missing 'entries' array.",
+              );
+            }
+            const fatalEntries = rawEntries.filter((entry) => {
+              const rec = asRecord(entry);
+              if (!rec) return false;
+              const sev = String(rec.severity ?? "error").toLowerCase();
+              return sev === "error";
+            });
+            if (fatalEntries.length > 0) {
+              const first = asRecord(fatalEntries[0]);
+              const summary = String(
+                first?.message ?? first?.title ?? first?.code ?? "session diagnostic error",
+              );
+              throw new Error(
+                `SESSION_ERRORS_PRESENT: /v2/sessions/current/diagnostics/session-errors reported ${fatalEntries.length} error(s): ${summary}`,
+              );
             }
 
             return true;
@@ -1115,8 +1314,14 @@ export async function waitForApiV2Barrier(
 
       case "project_lifecycle_state": {
         const timeoutMs = barrier.timeout_ms ?? ctx.defaultBarrierTimeoutMs ?? 30_000;
-        const expectNoSession = barrier.expect_no_session === true;
         const expectedState = barrier.expected_state?.trim();
+        const normalizedExpectedLower = expectedState?.toLowerCase() ?? "";
+        const expectsEmptyProjectState =
+          normalizedExpectedLower === "no project" ||
+          normalizedExpectedLower === "no-session" ||
+          normalizedExpectedLower === "empty";
+        const expectNoSession =
+          barrier.expect_no_session === true || expectsEmptyProjectState;
         const baselineSessionId = ctx.baseline?.sessionId ?? null;
         const baselineSessionEpoch = ctx.baseline?.sessionEpoch ?? null;
 
@@ -1134,6 +1339,7 @@ export async function waitForApiV2Barrier(
             if (ctx.scopeTracker) {
               try {
                 const refreshed = await ctx.scopeTracker.refreshFromStatus();
+                ctx.resolvedSessionScope = refreshed;
                 statusHttpCode = refreshed ? 200 : 404;
                 observedSessionId = refreshed?.session_id ?? null;
                 observedSessionEpoch = refreshed?.session_epoch ?? null;
@@ -1147,6 +1353,9 @@ export async function waitForApiV2Barrier(
                 ctx,
               );
               statusHttpCode = statusRes.status;
+              if (statusHttpCode === 404) {
+                ctx.resolvedSessionScope = null;
+              }
               const sess = asRecord(statusRes.data?.session);
               if (sess && typeof sess.session_id === "string") {
                 observedSessionId = sess.session_id;
@@ -1160,12 +1369,7 @@ export async function waitForApiV2Barrier(
               if (statusHttpCode !== null && statusHttpCode !== 404) {
                 return false;
               }
-            } else if (
-              statusHttpCode !== null &&
-              statusHttpCode !== 200 &&
-              expectedState !== "No project" &&
-              expectedState !== "no-session"
-            ) {
+            } else if (statusHttpCode !== null && statusHttpCode !== 200) {
               return false;
             } else if (
               !expectedState &&
@@ -1178,33 +1382,56 @@ export async function waitForApiV2Barrier(
             }
 
             const domMatched = await root.evaluate(
-              (args: { expectNoSession: boolean; expectedState?: string }) => {
+              (args: {
+                expectNoSession: boolean;
+                expectsEmptyProjectState: boolean;
+                expectedState?: string;
+                statusHttpCode: number | null;
+              }) => {
                 const doc = (globalThis as any).document;
                 if (!doc || typeof doc.querySelector !== "function") {
                   return !args.expectedState;
                 }
                 const statusEl = doc.querySelector("[data-project-document-state]");
-                const attrVal = statusEl?.getAttribute?.("data-project-document-state")?.trim() ?? "";
-                const textVal = (statusEl?.textContent ?? "").trim();
+                const attrVal =
+                  statusEl?.getAttribute?.("data-project-document-state")?.trim() ?? "";
+                const fullTextVal = (statusEl?.textContent ?? "").trim();
+                const nameSpanVal = (
+                  statusEl?.querySelector?.(".fm-header__project-status-name")?.textContent ?? ""
+                ).trim();
+                const strippedTextVal = fullTextVal
+                  .replace(/\s*·\s*(?:unsaved|saving\u2026?|saving\.{0,3})$/i, "")
+                  .trim();
                 const hasNoSessionMarker = Boolean(
                   doc.querySelector(
                     '[data-state="no-session"], [data-project-workspace-session-state="no-session"]',
                   ),
                 );
 
-                if (args.expectedState) {
-                  if (attrVal === args.expectedState || textVal === args.expectedState) {
-                    return true;
+                if (args.expectNoSession || args.expectsEmptyProjectState) {
+                  // In real Control Room, ProjectDocumentStatus returns null when state === "empty".
+                  if (!statusEl) {
+                    return hasNoSessionMarker || args.statusHttpCode === 404;
                   }
-                  return false;
+                  return (
+                    attrVal === "empty" ||
+                    attrVal === "no-session" ||
+                    attrVal === "No project" ||
+                    fullTextVal === "No project" ||
+                    (args.expectedState !== undefined &&
+                      (attrVal === args.expectedState || fullTextVal === args.expectedState))
+                  );
                 }
 
-                if (args.expectNoSession) {
+                if (args.expectedState) {
+                  if (!statusEl) {
+                    return false;
+                  }
                   return (
-                    hasNoSessionMarker ||
-                    attrVal === "no-session" ||
-                    textVal === "No project" ||
-                    !statusEl
+                    attrVal === args.expectedState ||
+                    fullTextVal === args.expectedState ||
+                    nameSpanVal === args.expectedState ||
+                    strippedTextVal === args.expectedState
                   );
                 }
 
@@ -1213,7 +1440,12 @@ export async function waitForApiV2Barrier(
                 }
                 return true;
               },
-              { expectNoSession, expectedState },
+              {
+                expectNoSession,
+                expectsEmptyProjectState,
+                expectedState,
+                statusHttpCode,
+              },
             );
 
             return domMatched;

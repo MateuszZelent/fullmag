@@ -69,12 +69,19 @@ export function normalizeScopeSelector(scope?: string): string | undefined {
   return trimmed;
 }
 
-function buildSceneNodeKindSelector(nodeKind?: string): string {
+function buildSceneNodeKindSelector(nodeKind?: string, extraAttr = ""): string {
   if (nodeKind && nodeKind.trim().length > 0) {
-    const quoted = quoteCssAttributeValue(nodeKind.trim());
-    return `[data-node-id*=${quoted}], [data-node-kind=${quoted}]`;
+    const trimmedKind = nodeKind.trim();
+    const quoted = quoteCssAttributeValue(trimmedKind);
+    const childAspectExclusion =
+      trimmedKind === "object"
+        ? ':not([data-node-id$=":visualization"]):not([data-node-id$=":mesh"]):not([data-node-id$=":regions"])'
+        : "";
+    return `[data-node-id*=${quoted}]${childAspectExclusion}${extraAttr}, [data-node-kind=${quoted}]${extraAttr}`;
   }
-  return '[data-node-id], [role="treeitem"]';
+  return extraAttr
+    ? `[data-node-id]${extraAttr}, [role="treeitem"]${extraAttr}`
+    : '[data-node-id], [role="treeitem"]';
 }
 
 export function buildLocatorDescriptor(locator: SemanticTargetLocator): LocatorDescriptor {
@@ -210,6 +217,19 @@ export function buildLocatorDescriptor(locator: SemanticTargetLocator): LocatorD
   }
 }
 
+function buildSceneNodeLabelLocator(
+  container: Page | Frame | Locator,
+  label: string,
+  nodeKind?: string,
+): Locator {
+  const quotedLabel = quoteCssAttributeValue(label);
+  const ariaSelector = buildSceneNodeKindSelector(nodeKind, `[aria-label=${quotedLabel}]`);
+  const textFiltered = container
+    .locator(buildSceneNodeKindSelector(nodeKind))
+    .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(label)}\\s*$`) });
+  return container.locator(ariaSelector).or(textFiltered);
+}
+
 export function resolveSemanticLocator(
   root: Page | Frame,
   locator: SemanticTargetLocator,
@@ -256,29 +276,27 @@ export function resolveSemanticLocator(
     }
 
     case "scene_node": {
-      const byNodeId = desc.nodeId
-        ? container.locator(`[data-node-id=${quoteCssAttributeValue(desc.nodeId)}]`)
-        : null;
-
-      let byLabel: Locator | null = null;
-      if (desc.label) {
-        const quotedLabel = quoteCssAttributeValue(desc.label);
-        const ariaSelector = desc.nodeKind
-          ? `[data-node-id*=${quoteCssAttributeValue(desc.nodeKind)}][aria-label=${quotedLabel}], [data-node-kind=${quoteCssAttributeValue(desc.nodeKind)}][aria-label=${quotedLabel}]`
-          : `[data-node-id][aria-label=${quotedLabel}], [role="treeitem"][aria-label=${quotedLabel}]`;
-        const textFiltered = container
-          .locator(buildSceneNodeKindSelector(desc.nodeKind))
-          .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(desc.label)}(?:\\b|\\s*$)`) });
-        byLabel = container.locator(ariaSelector).or(textFiltered);
+      if (desc.nodeId && desc.label) {
+        const quotedId = quoteCssAttributeValue(desc.nodeId);
+        const byNodeId = container.locator(`[data-node-id=${quotedId}]`);
+        // Guard label fallback with :not(:has([data-node-id=...])) so `byNodeId` holds strict
+        // priority when present in DOM without Playwright Locator.or() matching earlier siblings.
+        const fallbackContainer = desc.scope
+          ? root.locator(`:is(${desc.scope}):not(:has([data-node-id=${quotedId}]))`)
+          : root.locator(`:root:not(:has([data-node-id=${quotedId}]))`);
+        const byLabelFallback = buildSceneNodeLabelLocator(
+          fallbackContainer,
+          desc.label,
+          desc.nodeKind,
+        );
+        return byNodeId.or(byLabelFallback);
       }
 
-      if (byNodeId && byLabel) {
-        return byNodeId.or(byLabel).first();
+      if (desc.nodeId) {
+        return container.locator(`[data-node-id=${quoteCssAttributeValue(desc.nodeId)}]`);
       }
-      if (byNodeId) {
-        return byNodeId;
-      }
-      return byLabel!;
+
+      return buildSceneNodeLabelLocator(container, desc.label!, desc.nodeKind);
     }
   }
 }

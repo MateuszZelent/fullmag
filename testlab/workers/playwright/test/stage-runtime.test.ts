@@ -15,6 +15,7 @@ import {
   resolveSemanticLocator,
 } from "../dist/stages/locators.js";
 import {
+  captureStageBaseline,
   checkSceneRevisionBarrier,
   waitForApiV2Barrier,
   type StageExecutionContext,
@@ -108,16 +109,28 @@ function matchesSingleSelector(el: FakeDomElement, rawSel: string): boolean {
     return (el.className ?? "").split(/\s+/).includes(cls);
   }
 
+  // Handle `:not([...])` attribute exclusions before positive `[...]` clauses
+  const negatedSelectors: string[] = [];
+  const strippedSel = sel.replace(/:not\((\[[^)\]]+\])\)/g, (_full, inner: string) => {
+    negatedSelectors.push(inner);
+    return "";
+  });
+  for (const neg of negatedSelectors) {
+    if (matchesSingleSelector(el, neg)) {
+      return false;
+    }
+  }
+
   // Attribute selectors (may be chained like `[role="option"][data-value="v"]`)
   const attrPattern = /\[([a-zA-Z0-9_-]+)([*^$]?=)?(?:"([^"]*)"|'([^']*)')?\]/g;
-  if (sel.includes("[")) {
-    const tagPrefix = sel.slice(0, sel.indexOf("[")).trim();
+  if (strippedSel.includes("[")) {
+    const tagPrefix = strippedSel.slice(0, strippedSel.indexOf("[")).trim();
     if (tagPrefix && el.tagName.toLowerCase() !== tagPrefix.toLowerCase()) {
       return false;
     }
     let matchedAny = false;
     let m: RegExpExecArray | null;
-    while ((m = attrPattern.exec(sel)) !== null) {
+    while ((m = attrPattern.exec(strippedSel)) !== null) {
       matchedAny = true;
       const attrName = m[1]!;
       const op = m[2];
@@ -141,11 +154,61 @@ function matchesSingleSelector(el: FakeDomElement, rawSel: string): boolean {
   return el.tagName.toLowerCase() === sel.toLowerCase();
 }
 
-function queryElementsInScope(scopeEls: readonly FakeDomElement[], selector: string): FakeDomElement[] {
-  const branches = selector
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+function splitTopLevelCommas(selector: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let start = 0;
+  for (let i = 0; i < selector.length; i += 1) {
+    const ch = selector[i]!;
+    if (quote) {
+      if (ch === "\\" && i + 1 < selector.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(" || ch === "[") {
+      depth += 1;
+    } else if (ch === ")" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === "," && depth === 0) {
+      const part = selector.slice(start, i).trim();
+      if (part) out.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = selector.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function queryElementsInScope(
+  scopeEls: readonly FakeDomElement[],
+  selector: string,
+  allRoots: readonly FakeDomElement[] = scopeEls,
+): FakeDomElement[] {
+  const trimmed = selector.trim();
+  const rootNotHasMatch = /^:root:not\(:has\((.+)\)\)$/.exec(trimmed);
+  if (rootNotHasMatch) {
+    const forbiddenSel = rootNotHasMatch[1]!.trim();
+    const hits = queryElementsInScope(allRoots, forbiddenSel, allRoots);
+    return hits.length === 0 ? [...allRoots] : [];
+  }
+  const scopedIsNotHasMatch = /^:is\((.+)\):not\(:has\((.+)\)\)$/.exec(trimmed);
+  if (scopedIsNotHasMatch) {
+    const innerScopeSel = scopedIsNotHasMatch[1]!.trim();
+    const forbiddenSel = scopedIsNotHasMatch[2]!.trim();
+    const scopedContainers = queryElementsInScope(scopeEls, innerScopeSel, allRoots);
+    return scopedContainers.filter(
+      (container) => queryElementsInScope([container], forbiddenSel, allRoots).length === 0,
+    );
+  }
+
+  const branches = splitTopLevelCommas(selector);
   const all = flattenElements(scopeEls);
   return all.filter((el) => branches.some((b) => matchesSingleSelector(el, b)));
 }
@@ -159,8 +222,22 @@ function createFakeLocator(
   resolveEls: () => FakeDomElement[],
   log: RecordedActionLog[],
   screenshotPng?: Buffer,
+  getAllDocumentRoots: () => FakeDomElement[] = resolveEls,
 ): any {
   const build = (resolver: () => FakeDomElement[]): any => {
+    const requireSingle = (opName: string): FakeDomElement => {
+      const found = resolver();
+      if (found.length === 0) {
+        throw new Error(`Element not found for ${opName}()`);
+      }
+      if (found.length > 1) {
+        throw new Error(
+          `Playwright strict mode violation: locator resolved to ${found.length} elements in ${opName}()`,
+        );
+      }
+      return found[0]!;
+    };
+
     const loc: any = {
       first: () => build(() => {
         const found = resolver();
@@ -177,10 +254,15 @@ function createFakeLocator(
       locator: (selector: string) =>
         build(() => {
           const roots = resolver();
+          if (roots.length === 0) return [];
+          const docRoots = getAllDocumentRoots();
+          if (selector.trim().startsWith(":root")) {
+            return queryElementsInScope(docRoots, selector, docRoots);
+          }
           const descendants = roots.flatMap((r) => r.children);
-          const matchedInChildren = queryElementsInScope(descendants, selector);
+          const matchedInChildren = queryElementsInScope(descendants, selector, docRoots);
           if (matchedInChildren.length > 0) return matchedInChildren;
-          return queryElementsInScope(roots, selector);
+          return queryElementsInScope(roots, selector, docRoots);
         }),
       getByTestId: (testId: string) =>
         loc.locator(`[data-testid="${testId}"]`),
@@ -217,62 +299,75 @@ function createFakeLocator(
         build(() =>
           resolver().filter((el) => {
             if (!opts.hasText) return true;
-            const combined = `${el.attributes["aria-label"] ?? ""} ${el.textContent ?? ""}`.trim();
-            if (opts.hasText instanceof RegExp) return opts.hasText.test(combined);
-            return combined.includes(opts.hasText);
+            const childText = flattenElements(el.children)
+              .map((c) => c.textContent ?? "")
+              .join("");
+            const fullText = `${el.textContent ?? ""}${childText}`;
+            if (opts.hasText instanceof RegExp) return opts.hasText.test(fullText);
+            return fullText.includes(opts.hasText);
           }),
         ),
       or: (other: any) =>
         build(() => {
-          const a = resolver();
-          if (a.length > 0) return a;
-          return other.__resolve();
+          // Match real Playwright Locator.or(): DOM-ordered deduplicated set union.
+          const unionSet = new Set<FakeDomElement>([...resolver(), ...other.__resolve()]);
+          if (unionSet.size === 0) return [];
+          const domOrder = flattenElements(getAllDocumentRoots());
+          const ordered = domOrder.filter((el) => unionSet.has(el));
+          for (const extra of unionSet) {
+            if (!ordered.includes(extra)) ordered.push(extra);
+          }
+          return ordered;
         }),
       __resolve: resolver,
       count: async () => resolver().length,
       isVisible: async () => {
-        const el = resolver()[0];
+        const found = resolver();
+        if (found.length > 1) {
+          throw new Error(
+            `Playwright strict mode violation: locator resolved to ${found.length} elements in isVisible()`,
+          );
+        }
+        const el = found[0];
         return Boolean(el && el.visible && el.rect.width > 0 && el.rect.height > 0);
       },
       boundingBox: async () => {
-        const el = resolver()[0];
-        if (!el || !el.visible) return null;
+        const el = requireSingle("boundingBox");
+        if (!el.visible) return null;
         return { ...el.rect };
       },
       textContent: async () => {
-        const el = resolver()[0];
-        if (!el) return null;
+        const found = resolver();
+        if (found.length === 0) return null;
+        const el = requireSingle("textContent");
         const childText = flattenElements(el.children)
           .map((c) => c.textContent ?? "")
           .join("");
         return `${el.textContent ?? ""}${childText}`;
       },
       inputValue: async () => {
-        const el = resolver()[0];
-        if (!el) throw new Error("Element not found for inputValue()");
+        const el = requireSingle("inputValue");
         return el.value ?? "";
       },
       getAttribute: async (name: string) => {
-        const el = resolver()[0];
-        if (!el) return null;
+        const found = resolver();
+        if (found.length === 0) return null;
+        const el = requireSingle("getAttribute");
         if (name === "id") return el.id ?? null;
         if (name === "class") return el.className ?? null;
         return el.attributes[name] ?? null;
       },
       focus: async () => {
-        const el = resolver()[0];
-        if (!el) throw new Error("Element not found for focus()");
+        const el = requireSingle("focus");
         log.push({ op: "focus", detail: el.attributes["data-testid"] ?? el.tagName });
       },
       blur: async () => {
-        const el = resolver()[0];
-        if (!el) throw new Error("Element not found for blur()");
+        const el = requireSingle("blur");
         log.push({ op: "blur", detail: el.attributes["data-testid"] ?? el.tagName });
         await el.onBlur?.();
       },
       click: async (opts?: Record<string, unknown>) => {
-        const el = resolver()[0];
-        if (!el) throw new Error("Element not found for click()");
+        const el = requireSingle("click");
         log.push({
           op: "click",
           detail: {
@@ -283,18 +378,15 @@ function createFakeLocator(
         await el.onClick?.(opts);
       },
       dblclick: async (opts?: Record<string, unknown>) => {
-        const el = resolver()[0];
-        if (!el) throw new Error("Element not found for dblclick()");
+        const el = requireSingle("dblclick");
         log.push({ op: "dblclick", detail: { target: el.tagName, opts } });
       },
       hover: async () => {
-        const el = resolver()[0];
-        if (!el) throw new Error("Element not found for hover()");
+        const el = requireSingle("hover");
         log.push({ op: "hover", detail: el.tagName });
       },
       fill: async (val: string) => {
-        const el = resolver()[0];
-        if (!el) throw new Error("Element not found for fill()");
+        const el = requireSingle("fill");
         el.value = val;
         if (el.attributes.contenteditable === "true") {
           el.textContent = val;
@@ -303,8 +395,7 @@ function createFakeLocator(
         await el.onFill?.(val);
       },
       press: async (key: string) => {
-        const el = resolver()[0];
-        if (!el) throw new Error("Element not found for press()");
+        const el = requireSingle("press");
         log.push({ op: "press", detail: key });
         await el.onPress?.(key);
       },
@@ -497,7 +588,7 @@ function createFakePageHarness(
     }
   };
 
-  const rootLoc = () => createFakeLocator(() => roots, log, currentPng);
+  const rootLoc = () => createFakeLocator(() => roots, log, currentPng, () => roots);
 
   const pageObj: any = {
     url: () => url,
@@ -1170,6 +1261,16 @@ test("waitForApiV2Barrier handles all 6 OpenAPI v2 barriers against real backend
     }
 
     if (url === "/v2/sessions/current/diagnostics/session-errors") {
+      const scopeHdr = String(req.headers["x-fullmag-session-scope"] ?? "").trim();
+      if (!scopeHdr) {
+        res.writeHead(400);
+        res.end(
+          JSON.stringify({
+            error: "session error history requires X-Fullmag-Session-Scope",
+          }),
+        );
+        return;
+      }
       res.writeHead(200);
       res.end(
         JSON.stringify({
@@ -1932,6 +2033,526 @@ test("waitForApiV2Barrier retries HTTP 409 via scopeTracker, detects client-ack 
   } finally {
     srv.close();
   }
+});
+
+test("Fix Round 1 (Critical & Minor): simulation_run_completed sends X-Fullmag-Session-Scope without scopeTracker, fails closed on 400/500, ignores mesh_build commands, and reads async mutationTracker command_id", async () => {
+  let forceSessionErrorsStatus = 200;
+  let seenSessionErrorsScopeHeader = "";
+
+  const srv = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    const url = req.url ?? "";
+
+    if (url === "/v2/sessions/current/status") {
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          session: {
+            session_id: "sess_auto_scope",
+            session_epoch: "4",
+            request_scope_epoch: "scope:4",
+          },
+          resources: { scene_revision: 1, field_revision: 1 },
+        }),
+      );
+      return;
+    }
+
+    if (url === "/v2/sessions/current/simulation/commands") {
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          revision: 3,
+          pending_count: 0,
+          accepted_count: 0,
+          dispatched_count: 0,
+          running_count: 0,
+          completed_count: 2,
+          rejected_count: 1,
+          failed_count: 0,
+          commands: [
+            // Historical rejected command before stage
+            { command_id: "cmd_old_rejected", kind: "run", status: "rejected", run_id: null },
+            // Run command executed in this stage
+            { command_id: "cmd_real_solve", kind: "solve", status: "completed", run_id: "run_99" },
+            // Non-solver mesh_build command later in queue that must NOT shadow cmd_real_solve
+            { command_id: "cmd_mesh_1", kind: "mesh_build", status: "failed", run_id: null },
+          ],
+        }),
+      );
+      return;
+    }
+
+    if (url === "/v2/sessions/current/simulation/commands/cmd_real_solve") {
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          command_id: "cmd_real_solve",
+          kind: "solve",
+          run_id: "run_99",
+          status: "completed",
+          error: null,
+        }),
+      );
+      return;
+    }
+
+    if (url === "/v2/sessions/current/simulation/commands/cmd_mesh_1") {
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          command_id: "cmd_mesh_1",
+          kind: "mesh_build",
+          run_id: null,
+          status: "failed",
+          error: "should not be queried as simulation run",
+        }),
+      );
+      return;
+    }
+
+    if (url === "/v2/sessions/current/simulation/runs/run_99") {
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          run_id: "run_99",
+          session_id: "sess_auto_scope",
+          revision: 7,
+          status: "completed",
+        }),
+      );
+      return;
+    }
+
+    if (url === "/v2/sessions/current/diagnostics/session-errors") {
+      seenSessionErrorsScopeHeader = String(req.headers["x-fullmag-session-scope"] ?? "");
+      if (forceSessionErrorsStatus !== 200) {
+        res.writeHead(forceSessionErrorsStatus);
+        res.end(JSON.stringify({ error: "forced session-errors failure" }));
+        return;
+      }
+      if (!seenSessionErrorsScopeHeader.includes("session=sess_auto_scope")) {
+        res.writeHead(400);
+        res.end(
+          JSON.stringify({
+            error: "session error history requires X-Fullmag-Session-Scope",
+          }),
+        );
+        return;
+      }
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          sessionId: "sess_auto_scope",
+          revision: 1,
+          clearGeneration: 0,
+          entries: [],
+        }),
+      );
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const apiBaseUrl = `http://127.0.0.1:${(srv.address() as any).port}`;
+
+  try {
+    const harness = createFakePageHarness([], `${apiBaseUrl}/workspace`);
+
+    // 1. Without scopeTracker: resolves X-Fullmag-Session-Scope from /status, filters out mesh_build, succeeds!
+    await waitForApiV2Barrier(
+      harness.page,
+      { kind: "simulation_run_completed", timeout_ms: 1000 },
+      {
+        apiBaseUrl,
+        pollIntervalMs: 15,
+        baseline: {
+          sceneRevision: 1,
+          meshBuildRevision: 0,
+          latestMeshSuccessKey: null,
+          activeRunId: null,
+          activeRunStatus: null,
+          completedCommandIds: new Set(["cmd_old_rejected"]),
+          commandsRevision: 1,
+          fieldRevision: 1,
+          workspaceRevision: 1,
+          visualizationStateRevision: 1,
+          displayRevision: 1,
+          sessionId: "sess_auto_scope",
+          sessionEpoch: "4",
+        },
+      },
+    );
+    assert.ok(seenSessionErrorsScopeHeader.includes("session=sess_auto_scope"));
+    assert.ok(seenSessionErrorsScopeHeader.includes("epoch=4"));
+
+    // 2. captureStageBaseline captures ALL terminal command IDs (completed, rejected, failed)
+    const captured = await captureStageBaseline(harness.page, { apiBaseUrl });
+    assert.equal(captured.completedCommandIds.has("cmd_old_rejected"), true);
+    assert.equal(captured.completedCommandIds.has("cmd_real_solve"), true);
+    assert.equal(captured.completedCommandIds.has("cmd_mesh_1"), true);
+
+    // 3. Async in-flight POST /simulation/commands completing AFTER waitForApiV2Barrier starts:
+    // activeTracker delays polling while inFlightCount > 0 and picks up response command_id dynamically!
+    const postCmdReq = {
+      method: () => "POST",
+      url: () => `${apiBaseUrl}/v2/sessions/current/simulation/commands`,
+    };
+    const asyncBarrierPromise = waitForApiV2Barrier(
+      harness.page,
+      { kind: "simulation_run_completed", timeout_ms: 1000 },
+      {
+        apiBaseUrl,
+        pollIntervalMs: 15,
+        baseline: captured,
+      },
+    );
+    harness.emitEvent("request", postCmdReq);
+    setTimeout(() => {
+      harness.emitEvent("response", {
+        url: () => `${apiBaseUrl}/v2/sessions/current/simulation/commands`,
+        status: () => 202,
+        request: () => ({ method: () => "POST" }),
+        json: async () => ({ command_id: "cmd_real_solve", run_id: "run_99" }),
+      });
+      harness.emitEvent("requestfinished", postCmdReq);
+    }, 25);
+    await asyncBarrierPromise;
+
+    // 4. When /diagnostics/session-errors returns HTTP 500 or HTTP 400, must FAIL CLOSED (never pass as clean!)
+    forceSessionErrorsStatus = 500;
+    await assert.rejects(
+      () =>
+        waitForApiV2Barrier(
+          harness.page,
+          { kind: "simulation_run_completed", timeout_ms: 400 },
+          { apiBaseUrl, pollIntervalMs: 15 },
+        ),
+      /SESSION_ERRORS_CHECK_FAILED/,
+    );
+  } finally {
+    srv.close();
+  }
+});
+
+test("Fix Round 1 (Important #1): project_lifecycle_state matches real ProjectDocumentStatus.tsx (null on empty + dirty ' · unsaved' suffix)", async () => {
+  let hasActiveSession = true;
+  const srv = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/v2/sessions/current/status") {
+      if (!hasActiveSession) {
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: "no active workspace" }));
+        return;
+      }
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          session: {
+            session_id: "sess_proj",
+            session_epoch: "1",
+            request_scope_epoch: "scope:1",
+          },
+          resources: {},
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const apiBaseUrl = `http://127.0.0.1:${(srv.address() as any).port}`;
+
+  try {
+    // Real ProjectDocumentStatusLabel DOM for dirty "Untitled project":
+    // data-project-document-state="ready", child .fm-header__project-status-name="Untitled project",
+    // child .fm-header__project-status-dirty=" · unsaved"
+    const dirtyProjectHeader = makeFakeElement({
+      tagName: "span",
+      className: "fm-header__project-status",
+      attributes: { "data-project-document-state": "ready" },
+      children: [
+        makeFakeElement({
+          tagName: "span",
+          className: "fm-header__project-status-name",
+          textContent: "Untitled project",
+        }),
+        makeFakeElement({
+          tagName: "span",
+          className: "fm-header__project-status-dirty",
+          textContent: " · unsaved",
+        }),
+      ],
+    });
+
+    const harness = createFakePageHarness([dirtyProjectHeader], `${apiBaseUrl}/workspace`);
+
+    // Spec §3.4 canonical expected_state: "Untitled project" must match dirty "Untitled project · unsaved"
+    await waitForApiV2Barrier(
+      harness.page,
+      {
+        kind: "project_lifecycle_state",
+        expected_state: "Untitled project",
+        timeout_ms: 800,
+      },
+      { apiBaseUrl, pollIntervalMs: 15 },
+    );
+
+    // Real ProjectDocumentStatus returns null on empty/closed project (zero [data-project-document-state] in DOM!),
+    // leaving only [data-state="no-session"]. Both expected_state: "No project" + expect_no_session: true AND
+    // expected_state: "no-session" must succeed!
+    hasActiveSession = false;
+    harness.roots.length = 0;
+    harness.roots.push(
+      makeFakeElement({
+        tagName: "main",
+        attributes: { "data-state": "no-session" },
+        textContent: "Start screen",
+      }),
+    );
+
+    await waitForApiV2Barrier(
+      harness.page,
+      {
+        kind: "project_lifecycle_state",
+        expected_state: "No project",
+        expect_no_session: true,
+        timeout_ms: 800,
+      },
+      { apiBaseUrl, pollIntervalMs: 15 },
+    );
+
+    await waitForApiV2Barrier(
+      harness.page,
+      {
+        kind: "project_lifecycle_state",
+        expected_state: "no-session",
+        timeout_ms: 800,
+      },
+      { apiBaseUrl, pollIntervalMs: 15 },
+    );
+  } finally {
+    srv.close();
+  }
+});
+
+test("Fix Round 1 (Important #2): CommitBar.tsx support in commitInspectorStagedEdit/inspector_clean and post-barrier DOM root re-verification in executeUiStage", async () => {
+  let sceneRevision = 10;
+  const srv = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/v2/sessions/current/model/scene") {
+      res.writeHead(200);
+      res.end(JSON.stringify({ revision: sceneRevision, objects: [] }));
+      return;
+    }
+    if (req.url === "/v2/sessions/current/status") {
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          session: { session_id: "s1", session_epoch: "1", request_scope_epoch: "sc:1" },
+          resources: { scene_revision: sceneRevision },
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const apiBaseUrl = `http://127.0.0.1:${(srv.address() as any).port}`;
+
+  try {
+    // 1. Unified CommitBar with data-tone="warn" / .fm-inspector__commit-status--conflict must FAIL inspector_clean
+    const commitStatus = makeFakeElement({
+      tagName: "div",
+      className: "fm-inspector__commit-status fm-inspector__commit-status--conflict",
+      textContent: "1 field conflict with server",
+    });
+    const commitBtn = makeFakeElement({
+      tagName: "button",
+      className: "fm-inspector__commit-btn",
+      attributes: { "data-testid": "commit-apply" },
+      textContent: "ApplyCtrl ↵",
+    });
+    const commitBar = makeFakeElement({
+      tagName: "footer",
+      className: "fm-inspector__commit-bar",
+      attributes: {
+        "data-mode": "staged",
+        "data-slot": "inspector-commit-bar",
+        "data-tone": "warn",
+      },
+      children: [commitStatus, commitBtn],
+    });
+    const inspector = makeFakeElement({
+      tagName: "section",
+      className: "fm-inspector",
+      children: [commitBar],
+    });
+
+    const harness = createFakePageHarness([inspector], `${apiBaseUrl}/workspace`);
+
+    await assert.rejects(
+      () =>
+        evaluateUiStageAssertion(
+          harness.page,
+          { kind: "inspector_clean", scope: "#fm-inspector" },
+          { defaultAssertionTimeoutMs: 80, pollIntervalMs: 15 },
+        ),
+      /STAGE_ASSERTION_FAILED\(inspector_clean\)/,
+    );
+
+    // 2. Async remount of .fm-inspector occurring DURING scene_revision_advance barrier (after click already returned!)
+    // must be caught by executeUiStage post-barrier DOM root identity re-check!
+    commitBtn.onClick = () => {
+      commitBar.attributes["data-tone"] = "neutral";
+      commitStatus.className = "fm-inspector__commit-status";
+      commitStatus.textContent = "Up to date";
+      setTimeout(() => {
+        // React receives WebSocket/HTTP scene_revision=11 and remounts .fm-inspector asynchronously!
+        harness.roots[0] = makeFakeElement({
+          tagName: "section",
+          className: "fm-inspector",
+          children: [commitBar],
+        });
+        sceneRevision = 11;
+      }, 25);
+    };
+
+    const stage: UiStageSpec = {
+      stage_id: "stage_post_barrier_remount",
+      title: "Detect async post-barrier .fm-inspector remount",
+      setup_actions: [],
+      seal_action: {
+        kind: "inspector_apply",
+        target: { strategy: "scoped_testid", scope: "#fm-inspector", testid: "commit-apply" },
+        assert_dom_root_preserved: true,
+      },
+      barriers: [{ kind: "scene_revision_advance", min_delta: 1, timeout_ms: 1000 }],
+      assertions: [{ kind: "inspector_clean", scope: "#fm-inspector" }],
+      guardian_checkpoint: "none",
+    };
+
+    await assert.rejects(
+      () =>
+        executeUiStage(harness.page, stage, {
+          apiBaseUrl,
+          pollIntervalMs: 10,
+          defaultBarrierTimeoutMs: 1000,
+        }),
+      /INSPECTOR_ROOT_REMOUNTED/,
+    );
+  } finally {
+    srv.close();
+  }
+});
+
+test("Fix Round 1 (Important #3): scene_node locator avoids strict-mode prefix collisions ('Box' vs 'Box 1') and preserves node_id priority over earlier DOM siblings", async () => {
+  const harness = createFakePageHarness([
+    // Earlier sibling in DOM order with overlapping prefix "Box 1" and another "Layer" in a different group
+    makeFakeElement({
+      tagName: "div",
+      attributes: {
+        "data-node-id": "model:object:box_1",
+        role: "treeitem",
+        "aria-label": "Box 1",
+      },
+      textContent: "Box 1",
+    }),
+    makeFakeElement({
+      tagName: "div",
+      attributes: {
+        "data-node-id": "model:object:box",
+        role: "treeitem",
+        "aria-label": "Box",
+      },
+      textContent: "Box",
+    }),
+    makeFakeElement({
+      tagName: "div",
+      attributes: {
+        "data-node-id": "model:object:box:visualization",
+        role: "treeitem",
+        "aria-label": "Visualization",
+      },
+      textContent: "Visualization",
+    }),
+    makeFakeElement({
+      tagName: "div",
+      attributes: {
+        "data-node-id": "model:region:layer_early",
+        role: "treeitem",
+        "aria-label": "Layer",
+      },
+      textContent: "EarlySibling",
+    }),
+    makeFakeElement({
+      tagName: "div",
+      attributes: {
+        "data-node-id": "model:object:layer_target",
+        role: "treeitem",
+        "aria-label": "Layer",
+      },
+      textContent: "TargetLayer",
+    }),
+    makeFakeElement({
+      tagName: "div",
+      attributes: {
+        "data-node-id": "model:object:vis_obj",
+        role: "treeitem",
+        "aria-label": "Visualization",
+      },
+      textContent: "Visualization",
+    }),
+    makeFakeElement({
+      tagName: "div",
+      attributes: {
+        "data-node-id": "model:object:vis_obj:visualization",
+        role: "treeitem",
+        "aria-label": "Visualization",
+      },
+      textContent: "Visualization",
+    }),
+  ]);
+
+  // 0. Even if an object is named "Visualization", node_kind: "object" excludes child ":visualization" rows
+  const visObjLoc = resolveSemanticLocator(harness.page, {
+    strategy: "scene_node",
+    label: "Visualization",
+    node_kind: "object",
+  });
+  assert.equal(await visObjLoc.count(), 1);
+  assert.equal(await visObjLoc.getAttribute("data-node-id"), "model:object:vis_obj");
+
+  // 1. Label "Box" without node_id must match ONLY "Box" (count === 1), never "Box 1" or ":visualization"
+  const boxLoc = resolveSemanticLocator(harness.page, {
+    strategy: "scene_node",
+    label: "Box",
+    node_kind: "object",
+  });
+  assert.equal(await boxLoc.count(), 1);
+  assert.equal(await boxLoc.getAttribute("data-node-id"), "model:object:box");
+
+  // 2. When node_id "model:object:layer_target" exists, it must win strictly over earlier DOM sibling with aria-label="Layer"!
+  const layerByIdLoc = resolveSemanticLocator(harness.page, {
+    strategy: "scene_node",
+    node_id: "model:object:layer_target",
+    label: "Layer",
+    node_kind: "object",
+  });
+  assert.equal(await layerByIdLoc.count(), 1);
+  assert.equal(await layerByIdLoc.textContent(), "TargetLayer");
+
+  // 3. When node_id is stale/regenerated, it falls back cleanly to label="Layer" with node_kind="object"
+  const layerFallbackLoc = resolveSemanticLocator(harness.page, {
+    strategy: "scene_node",
+    node_id: "model:object:stale_uuid_deleted",
+    label: "Layer",
+    node_kind: "object",
+  });
+  assert.equal(await layerFallbackLoc.count(), 1);
+  assert.equal(await layerFallbackLoc.getAttribute("data-node-id"), "model:object:layer_target");
 });
 
 test("src/stages/ contains zero waitForTimeout calls anywhere", () => {

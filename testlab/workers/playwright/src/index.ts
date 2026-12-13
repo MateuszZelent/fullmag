@@ -639,6 +639,7 @@ export {
   resolveStageApiBaseUrl,
   waitForAnimationFrames,
   waitForApiV2Barrier,
+  type FetchStageApiV2Options,
   type SceneRevisionBarrierCheckInput,
   type StageBaselineSnapshot,
   type StageExecutionContext,

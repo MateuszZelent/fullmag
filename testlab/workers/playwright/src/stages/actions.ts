@@ -129,6 +129,59 @@ export async function commitNumericDraftInput(
   }
 }
 
+async function stampInspectorDomRootToken(
+  root: Page | Frame,
+  inspectorSelector: string,
+): Promise<string | null> {
+  return await root.evaluate((selector: string) => {
+    const win = globalThis as unknown as {
+      document?: { querySelector?: (sel: string) => object | null };
+      __FMV_INSPECTOR_WEAK_TOKENS__?: WeakMap<object, string>;
+      __FMV_INSPECTOR_TOKEN_SEQ__?: number;
+    };
+    const el = win.document?.querySelector?.(selector) ?? null;
+    if (!el || typeof el !== "object") {
+      return null;
+    }
+    if (!win.__FMV_INSPECTOR_WEAK_TOKENS__) {
+      win.__FMV_INSPECTOR_WEAK_TOKENS__ = new WeakMap<object, string>();
+    }
+    let token = win.__FMV_INSPECTOR_WEAK_TOKENS__.get(el);
+    if (!token) {
+      const nextSeq = (win.__FMV_INSPECTOR_TOKEN_SEQ__ ?? 0) + 1;
+      win.__FMV_INSPECTOR_TOKEN_SEQ__ = nextSeq;
+      token = `insp_root_ref_${nextSeq}`;
+      win.__FMV_INSPECTOR_WEAK_TOKENS__.set(el, token);
+    }
+    const sym = Symbol.for("__fmv_inspector_dom_root_token__");
+    (el as Record<symbol, unknown>)[sym] = token;
+    return token;
+  }, inspectorSelector);
+}
+
+async function readInspectorDomRootToken(
+  root: Page | Frame,
+  inspectorSelector: string,
+): Promise<string | null> {
+  return await root.evaluate((selector: string) => {
+    const win = globalThis as unknown as {
+      document?: { querySelector?: (sel: string) => object | null };
+      __FMV_INSPECTOR_WEAK_TOKENS__?: WeakMap<object, string>;
+    };
+    const el = win.document?.querySelector?.(selector) ?? null;
+    if (!el || typeof el !== "object") {
+      return null;
+    }
+    const sym = Symbol.for("__fmv_inspector_dom_root_token__");
+    const symToken = (el as Record<symbol, unknown>)[sym];
+    const weakToken = win.__FMV_INSPECTOR_WEAK_TOKENS__?.get(el) ?? null;
+    if (typeof symToken === "string" && weakToken === symToken) {
+      return weakToken;
+    }
+    return "insp_root_ref_remounted";
+  }, inspectorSelector);
+}
+
 export async function commitInspectorStagedEdit(
   root: Page | Frame,
   applyLocator: SemanticTargetLocator,
@@ -138,30 +191,7 @@ export async function commitInspectorStagedEdit(
   const inspectorSelector = normalizeScopeSelector(options?.inspectorSelector ?? "#fm-inspector")!;
 
   const beforeToken = shouldAssertDomRoot
-    ? await root.evaluate((selector: string) => {
-        const win = globalThis as unknown as {
-          document?: { querySelector?: (sel: string) => object | null };
-          __FMV_INSPECTOR_WEAK_TOKENS__?: WeakMap<object, string>;
-          __FMV_INSPECTOR_TOKEN_SEQ__?: number;
-        };
-        const el = win.document?.querySelector?.(selector) ?? null;
-        if (!el || typeof el !== "object") {
-          return null;
-        }
-        if (!win.__FMV_INSPECTOR_WEAK_TOKENS__) {
-          win.__FMV_INSPECTOR_WEAK_TOKENS__ = new WeakMap<object, string>();
-        }
-        let token = win.__FMV_INSPECTOR_WEAK_TOKENS__.get(el);
-        if (!token) {
-          const nextSeq = (win.__FMV_INSPECTOR_TOKEN_SEQ__ ?? 0) + 1;
-          win.__FMV_INSPECTOR_TOKEN_SEQ__ = nextSeq;
-          token = `insp_root_ref_${nextSeq}`;
-          win.__FMV_INSPECTOR_WEAK_TOKENS__.set(el, token);
-        }
-        const sym = Symbol.for("__fmv_inspector_dom_root_token__");
-        (el as Record<symbol, unknown>)[sym] = token;
-        return token;
-      }, inspectorSelector)
+    ? await stampInspectorDomRootToken(root, inspectorSelector)
     : null;
 
   const target = resolveSemanticLocator(root, applyLocator);
@@ -172,7 +202,8 @@ export async function commitInspectorStagedEdit(
     await target.click();
   }
 
-  // Wait for any in-progress staged Apply transition to settle + 2 animation frames.
+  // Wait for any in-progress staged Apply transition to settle on both legacy InspectorFooter
+  // and unified InspectorTemplate CommitBar + 2 animation frames.
   await pollCondition({
     timeoutMs: options?.timeoutMs ?? 5_000,
     pollIntervalMs: 25,
@@ -184,33 +215,29 @@ export async function commitInspectorStagedEdit(
         if (!insp || typeof insp.querySelector !== "function") {
           return true;
         }
-        const applyBtn = insp.querySelector(".fm-inspector__action-btn--apply");
-        const btnText = (applyBtn?.textContent ?? "").trim();
-        return !btnText.startsWith("Applying");
+        if (insp.querySelector(".fm-inspector-spinner")) {
+          return false;
+        }
+        const legacyBtn = insp.querySelector(".fm-inspector__action-btn--apply");
+        if (((legacyBtn?.textContent ?? "") as string).trim().startsWith("Applying")) {
+          return false;
+        }
+        const commitBtns = Array.from(
+          insp.querySelectorAll?.(
+            '.fm-inspector__commit-bar .fm-inspector__commit-btn, [data-slot="inspector-commit-bar"] button',
+          ) ?? [],
+        ) as Array<{ textContent?: string | null }>;
+        if (commitBtns.some((b) => (b.textContent ?? "").trim().startsWith("Applying"))) {
+          return false;
+        }
+        return true;
       }, inspectorSelector);
     },
   });
   await waitForAnimationFrames(root, 2);
 
   if (shouldAssertDomRoot) {
-    const afterToken = await root.evaluate((selector: string) => {
-      const win = globalThis as unknown as {
-        document?: { querySelector?: (sel: string) => object | null };
-        __FMV_INSPECTOR_WEAK_TOKENS__?: WeakMap<object, string>;
-      };
-      const el = win.document?.querySelector?.(selector) ?? null;
-      if (!el || typeof el !== "object") {
-        return null;
-      }
-      const sym = Symbol.for("__fmv_inspector_dom_root_token__");
-      const symToken = (el as Record<symbol, unknown>)[sym];
-      const weakToken = win.__FMV_INSPECTOR_WEAK_TOKENS__?.get(el) ?? null;
-      if (typeof symToken === "string" && weakToken === symToken) {
-        return weakToken;
-      }
-      return "insp_root_ref_remounted";
-    }, inspectorSelector);
-
+    const afterToken = await readInspectorDomRootToken(root, inspectorSelector);
     if (!beforeToken || !afterToken || beforeToken !== afterToken) {
       options?.runtimeCollector?.recordInspectorRootRemount?.(".fm-inspector");
     }
@@ -1057,16 +1084,24 @@ export async function evaluateUiStageAssertion(
             if (insp.getAttribute?.("data-inspector-dirty") === "true") {
               return { ok: false, reason: "data-inspector-dirty is true" };
             }
-            const bar = insp.querySelector?.(".fm-inspector__action-bar");
-            const tone = bar?.getAttribute?.("data-tone") ?? "";
-            if (tone === "draft" || tone === "error") {
-              return { ok: false, reason: `Inspector footer data-tone is '${tone}'` };
+            const bars = Array.from(
+              insp.querySelectorAll?.(
+                '.fm-inspector__action-bar, .fm-inspector__commit-bar, [data-slot="inspector-commit-bar"]',
+              ) ?? [],
+            ) as Array<{ getAttribute?: (name: string) => string | null }>;
+            for (const bar of bars) {
+              const tone = bar.getAttribute?.("data-tone") ?? "";
+              if (tone === "draft" || tone === "error" || tone === "warn") {
+                return { ok: false, reason: `Inspector commit/action bar data-tone is '${tone}'` };
+              }
             }
-            const errAlert = insp.querySelector?.(".fm-inspector__action-error");
-            if (errAlert && (errAlert.textContent ?? "").trim().length > 0) {
+            const statusIssue = insp.querySelector?.(
+              ".fm-inspector__action-error, .fm-inspector__commit-status--error, .fm-inspector__commit-status--conflict, .fm-inspector__commit-status--dirty",
+            );
+            if (statusIssue && (statusIssue.textContent ?? "").trim().length > 0) {
               return {
                 ok: false,
-                reason: `Inspector error alert: ${(errAlert.textContent ?? "").trim()}`,
+                reason: `Inspector status issue: ${(statusIssue.textContent ?? "").trim()}`,
               };
             }
             const invalidField = insp.querySelector?.('[aria-invalid="true"]');
@@ -1104,6 +1139,14 @@ export async function executeUiStage(
       await executeUiAction(root, setupAction, stageCtx);
     }
 
+    const shouldVerifyPostBarrierInspectorRoot =
+      stage.seal_action.kind === "inspector_apply" &&
+      stage.seal_action.assert_dom_root_preserved !== false;
+    const inspectorSelector = normalizeScopeSelector("#fm-inspector")!;
+    const preSealInspectorToken = shouldVerifyPostBarrierInspectorRoot
+      ? await stampInspectorDomRootToken(root, inspectorSelector)
+      : undefined;
+
     await executeUiAction(root, stage.seal_action, stageCtx);
 
     if (tracker.getLastSubmittedCommandId() && !stageCtx.lastSubmittedCommandId) {
@@ -1115,6 +1158,19 @@ export async function executeUiStage(
 
     for (const barrier of stage.barriers) {
       await waitForApiV2Barrier(root, barrier, stageCtx);
+    }
+
+    if (shouldVerifyPostBarrierInspectorRoot) {
+      await waitForAnimationFrames(root, 1);
+      const postBarriersInspectorToken = await readInspectorDomRootToken(root, inspectorSelector);
+      if (
+        !preSealInspectorToken ||
+        !postBarriersInspectorToken ||
+        preSealInspectorToken !== postBarriersInspectorToken
+      ) {
+        stageCtx.runtimeCollector?.recordInspectorRootRemount?.(".fm-inspector");
+      }
+      verifyInspectorDomRootIdentity(preSealInspectorToken, postBarriersInspectorToken);
     }
 
     for (const assertion of stage.assertions) {
