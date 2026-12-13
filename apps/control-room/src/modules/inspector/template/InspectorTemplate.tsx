@@ -64,6 +64,7 @@ import {
 } from "@/shared/ui/InputGroup";
 import { usePanelChromeControls } from "@/shared/ui/PanelFrame";
 import { Tabs, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
+import { toastStore, type ToastVariant } from "@/shared/ui/toastStore";
 import {
   Tooltip,
   TooltipContent,
@@ -86,6 +87,7 @@ import type {
   InspectorActionContext,
   InspectorFact,
   InspectorNotice,
+  InspectorNotifyOptions,
   InspectorSpec,
   InspectorTone,
 } from "./types";
@@ -98,6 +100,57 @@ import {
 const MAX_FACTS = 4;
 const FORBIDDEN_FACT_RE =
   /^(?:unknown|unavailable|n\/a|not\s+available|unresolved|identity\s+unknown)(?:\s+.*)?$/i;
+
+const INSPECTOR_COPIED_TITLE_RE = /^\s*copied\b/i;
+const INSPECTOR_ERROR_RE =
+  /\b(?:failed|failure|errors?|unable|cannot|can't|could\s+not|invalid|missing|rejected)\b/i;
+const INSPECTOR_WARNING_RE =
+  /\b(?:warnings?|warn|unsupported|skipped|unavailable|blocked|required|delete\s+\S+(?:\s+\S+)?\s+first|must\s+\S+\s+first)\b/i;
+const INSPECTOR_INFO_RE =
+  /\b(?:queued|started|scheduled|requested|resuming|restoring|discarding|saving|exporting)\b/i;
+const INSPECTOR_SUCCESS_RE =
+  /\b(?:copied|saved|restored|assigned|completed|duplicated|applied|fitted|created|updated|deleted|discarded|reset)\b/i;
+
+export type { InspectorNotifyOptions };
+
+/**
+ * Infers the canonical semantic toast variant for Inspector `ctx.notify(title, description)`
+ * messages. Evaluates the title first so arbitrary copied payload values or entity IDs in
+ * `description` never misclassify clipboard/status confirmations.
+ */
+export function inferInspectorToastVariant(
+  title: string,
+  description?: string,
+): ToastVariant {
+  if (INSPECTOR_COPIED_TITLE_RE.test(title)) return "success";
+  if (INSPECTOR_ERROR_RE.test(title)) return "error";
+  if (INSPECTOR_WARNING_RE.test(title)) return "warning";
+  if (INSPECTOR_INFO_RE.test(title)) return "info";
+  if (INSPECTOR_SUCCESS_RE.test(title)) return "success";
+
+  if (description) {
+    if (INSPECTOR_ERROR_RE.test(description)) return "error";
+    if (INSPECTOR_WARNING_RE.test(description)) return "warning";
+  }
+
+  return "info";
+}
+
+/** Pushes an Inspector notification into the canonical unified `toastStore`. */
+export function notifyInspectorToast(
+  title: string,
+  description?: string,
+  options?: InspectorNotifyOptions,
+): void {
+  toastStore.notify({
+    source: "inspector",
+    variant: options?.variant ?? inferInspectorToastVariant(title, description),
+    title,
+    description,
+    technical: options?.technical,
+    durationMs: options?.durationMs,
+  });
+}
 
 /**
  * Strips null, undefined, empty, non-finite, and forbidden placeholder fact literals
@@ -271,7 +324,7 @@ export interface InspectorTemplateProps<TDraft> {
   pinned?: boolean;
   onHideInspector?: () => void;
   onOpenCodePreview?: (title: string, language: "python" | "json", code: string) => void;
-  onNotify?: (title: string, description?: string) => void;
+  onNotify?: (title: string, description?: string, options?: InspectorNotifyOptions) => void;
   activeModeTabId?: string;
   onActiveModeTabChange?: (tabId: string) => void;
   displayUnits?: Readonly<Record<string, string>>;
@@ -481,6 +534,17 @@ export function InspectorTemplate<TDraft>({
     [currentModeTabId, handleModeTabChange, onFocusField, setSectionOpen, spec.sections],
   );
 
+  const handleNotify = useCallback(
+    (title: string, description?: string, options?: InspectorNotifyOptions) => {
+      if (onNotify) {
+        onNotify(title, description, options);
+        return;
+      }
+      notifyInspectorToast(title, description, options);
+    },
+    [onNotify],
+  );
+
   const actionContext = useMemo<InspectorActionContext<TDraft>>(
     () => ({
       specId: spec.id,
@@ -501,14 +565,14 @@ export function InspectorTemplate<TDraft>({
       focusField,
       selectNode: (next) => onSelectNode?.(next),
       openCodePreview: (title, language, code) => onOpenCodePreview?.(title, language, code),
-      notify: (title, description) => onNotify?.(title, description),
+      notify: handleNotify,
     }),
     [
       baseline,
       draft,
       focusField,
+      handleNotify,
       onFieldChange,
-      onNotify,
       onOpenCodePreview,
       onPatchDraft,
       onRevertField,
@@ -1402,7 +1466,7 @@ export function InspectorTemplate<TDraft>({
               <InspectorDetailsSection
                 entries={detailsEntries}
                 open={detailsOpen}
-                onNotify={onNotify}
+                onNotify={handleNotify}
                 onOpenChange={setDetailsOpen}
               />
             ) : null}

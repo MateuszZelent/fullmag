@@ -1068,7 +1068,6 @@ export function TransportTemplateRenderer<TDraft extends object>({
     code: string;
   } | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
-  const [statusToast, setStatusToast] = useState<string | null>(null);
 
   const handleSelectNode = useCallback(
     (next: Omit<Selection, "moduleSource">) => {
@@ -1096,10 +1095,6 @@ export function TransportTemplateRenderer<TDraft extends object>({
     },
     [],
   );
-
-  const handleNotify = useCallback((title: string, description?: string) => {
-    setStatusToast(description ? `${title}: ${description}` : title);
-  }, []);
 
   const handleFieldChange = useCallback(
     <K extends keyof TDraft & string>(key: K, value: TDraft[K]) => {
@@ -1138,7 +1133,6 @@ export function TransportTemplateRenderer<TDraft extends object>({
         onFitView={handleFitView}
         onFocusField={(key) => controller.focusField(key as keyof TDraft & string)}
         onHideInspector={handleHideInspector}
-        onNotify={handleNotify}
         onOpenCodePreview={handleOpenCodePreview}
         onParseErrorChange={controller.setParseError}
         onPatchDraft={controller.patchDraft}
@@ -1147,12 +1141,6 @@ export function TransportTemplateRenderer<TDraft extends object>({
         onRevertField={controller.revertField}
         onSelectNode={handleSelectNode}
       />
-
-      {statusToast ? (
-        <span className="sr-only" role="status">
-          {statusToast}
-        </span>
-      ) : null}
 
       {children}
 

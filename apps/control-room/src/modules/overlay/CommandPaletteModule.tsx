@@ -26,7 +26,6 @@ import {
 } from "@/shared/ui/Command";
 
 import { MeshBuildDialog } from "./MeshBuildDialog";
-import { NotificationsSurface } from "./NotificationsSurface";
 import { useCommandPalette } from "./useCommandPalette";
 import { type PaletteCommandItem, filterPaletteCommands, resolvePaletteCommandItems, projectWorkspacePaletteCommands, executePaletteCommand, paletteCommandResourceData } from "./CommandPaletteModule.model";
 
@@ -200,7 +199,6 @@ export default function CommandPaletteModule({ kernel }: ModuleProps) {
         />
       ) : null}
       <MeshBuildDialog kernel={kernel} />
-      <NotificationsSurface bus={kernel.bus} />
     </>
   );
 }

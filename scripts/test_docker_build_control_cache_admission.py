@@ -105,7 +105,7 @@ class FakeControl:
         self.build_calls.append((operation, document, service))
 
 
-def _toolchain_config(repo):
+def _toolchain_config(repo, *, cuda_target="86-real"):
     return {
         "name": "fullmag-cache-test",
         "services": {
@@ -116,10 +116,7 @@ def _toolchain_config(repo):
                     "target": "fem-gpu-dev",
                     "args": {
                         "FULLMAG_CUDA_BASE_IMAGE": HELPER,
-                        "FULLMAG_CUDA_ARCHITECTURES": "86-real",
-                        "FULLMAG_HYPRE_GPU_ARCHITECTURES": "86",
-                        "FULLMAG_PETSC_CUDA_ARCHITECTURES": "86",
-                        "FULLMAG_LIBCEED_CUDA_ARCHITECTURE": "86",
+                        **control._dev_cuda_build_args(cuda_target),
                     },
                 },
                 "image": "fullmag/toolchain:inputs-test",
@@ -130,9 +127,9 @@ def _toolchain_config(repo):
 
 class BuildSpaceAdmissionTests(unittest.TestCase):
     def _run_toolchain(self, fake, *, base_present=True, inspected_image=IMAGE,
-                       pull_events=None):
+                       pull_events=None, cuda_target="86-real", installed_manifest=None):
         repo = Path(__file__).resolve().parent
-        configured = _toolchain_config(repo)
+        configured = _toolchain_config(repo, cuda_target=cuda_target)
         tracked = [Path("docker/fem-gpu/Dockerfile")]
         source_bytes = {tracked[0].as_posix(): b"FROM pinned\n"}
 
@@ -191,7 +188,7 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
              mock.patch.object(control, "docker_capture", side_effect=capture), \
              mock.patch.object(control, "compose_capture", side_effect=pull) as compose, \
              mock.patch.object(control, "bounded_capture", return_value=subprocess.CompletedProcess(
-                 [], 0, json.dumps(MANIFEST).encode(), b"")), \
+                 [], 0, json.dumps(MANIFEST if installed_manifest is None else installed_manifest).encode(), b"")), \
              mock.patch.object(control, "BuildControl", new=build_control_factory), \
              mock.patch.object(storage, "resolve_layout", side_effect=AssertionError("Image-only build must not resolve host storage")), \
              mock.patch.object(compose_identity, "compose_source_identity", return_value={
@@ -304,6 +301,45 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
             "minimum_free_bytes": control.MIN_FREE_CONTROL_BYTES,
         })
         compose.assert_not_called()
+
+    def test_multi_arch_toolchain_manifest_attests_all_dependency_targets(self):
+        multi_manifest = {
+            "schema": "fullmag.docker.fem-gpu-dependencies.v1",
+            "build": {"phase": "runtime"},
+            "declared": {
+                "cuda": {"architectures": "75-real;86-real"},
+                "hypre": {"gpu_architectures": "75 86"},
+                "petsc": {"cuda_architectures": "75,86"},
+                "libceed": {"cuda_architecture": "75;86"},
+            },
+            "actual": {"source_commits": {"mfem": "m"}},
+        }
+        fake = FakeControl(receipt={
+            "state": "succeeded", "source_digest": "MATCH",
+            "compose_project": "fullmag-cache-test", "image_id": IMAGE,
+        })
+        result, _ = self._run_toolchain(
+            fake, cuda_target="75-real;86-real", installed_manifest=multi_manifest,
+        )
+        self.assertEqual(result["state"], "succeeded")
+
+        for field, bad_value in (
+            ("hypre", {"gpu_architectures": "75;86"}),
+            ("petsc", {"cuda_architectures": "75 86"}),
+            ("libceed", {"cuda_architecture": "75,86"}),
+        ):
+            with self.subTest(field=field):
+                bad_manifest = json.loads(json.dumps(multi_manifest))
+                bad_manifest["declared"][field] = bad_value
+                with self.assertRaisesRegex(control.BuildControlError, "attest the selected DEV CUDA target"):
+                    self._run_toolchain(
+                        FakeControl(receipt={
+                            "state": "succeeded", "source_digest": "MATCH",
+                            "compose_project": "fullmag-cache-test", "image_id": IMAGE,
+                        }),
+                        cuda_target="75-real;86-real",
+                        installed_manifest=bad_manifest,
+                    )
 
     def test_image_id_drift_requires_full_guard_even_when_inspect_succeeds(self):
         fake = FakeControl(receipt={

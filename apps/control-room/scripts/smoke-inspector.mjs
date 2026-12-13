@@ -3701,21 +3701,22 @@ async function inspectorResonanceLeafRoutingState(page, expectedNodeId = null) {
       inspectorOwner: inspector?.getAttribute("data-inspector-owner") ?? null,
       inspectorTitle:
         inspector?.querySelector(".fm-inspector__title")?.textContent?.trim() ?? null,
-      notifications: [...document.querySelectorAll(".fm-notifications__toast")].map(
+      notifications: [...document.querySelectorAll(".fm-toast")].map(
         (toast) => ({
-          kind: toast.getAttribute("data-kind"),
+          source: toast.getAttribute("data-toast-source"),
           title:
             toast
-              .querySelector(".fm-notifications__toast-header strong")
+              .querySelector(".fm-toast__title")
               ?.textContent?.trim() ?? null,
+          variant: toast.getAttribute("data-variant"),
         }),
       ),
       visibleErrorNotifications: document.querySelectorAll(
-        '.fm-notifications__toast[data-kind="error"]',
+        '.fm-toast[data-variant="error"]',
       ).length,
-      visibleNotifications: document.querySelectorAll(".fm-notifications__toast").length,
+      visibleNotifications: document.querySelectorAll(".fm-toast").length,
       visibleSuccessNotifications: document.querySelectorAll(
-        '.fm-notifications__toast[data-kind="success"]',
+        '.fm-toast[data-variant="success"]',
       ).length,
     };
   }, expectedNodeId);
