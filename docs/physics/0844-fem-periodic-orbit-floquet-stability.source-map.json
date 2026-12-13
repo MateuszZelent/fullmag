@@ -272,6 +272,20 @@
       ]
     },
     {
+      "id": "floquet-dc-cpp-fold",
+      "symbols": [
+        "mu",
+        "alpha",
+        "tet-mz",
+        "omega"
+      ],
+      "sources": [
+        "dc-hill-contract",
+        "hill-core",
+        "dc-growth"
+      ]
+    },
+    {
       "id": "floquet-larmor-tetrahedron",
       "symbols": [
         "tet-edge",
@@ -1229,7 +1243,7 @@
       "id": "dc-hill-contract",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
       "symbol": "auto_oscillator_checks_full_llgs_before_linearizing",
-      "responsibility": "Sprawdza kierunek fazowy, znak wzrostu przy minimum prądu oraz błędną pochodną momentu."
+      "responsibility": "Sprawdza kierunek fazowy, współistnienie dwóch mnożników przy minimum prądu CPP, zmianę znaku wzrostu oraz błędną pochodną momentu."
     },
     {
       "id": "dc-reference-spectrum",

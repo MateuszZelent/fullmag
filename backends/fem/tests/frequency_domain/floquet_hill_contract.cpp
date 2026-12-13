@@ -14,6 +14,7 @@
 #include <complex>
 #include <exception>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -1164,7 +1165,9 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
     }
     struct Case { double u; double exchange; };
     for (const Case sample : {Case{0.25, 0.0}, Case{0.02, 0.0},
-                              Case{0.0965, 60.0}, Case{0.0755, 60.0}}) {
+                              Case{0.0965, 60.0}, Case{0.0755, 60.0},
+                              Case{1.0 / 12.0, 60.0}, Case{1.0 / 12.0 + 1.0e-7, 60.0},
+                              Case{1.0 / 12.0 - 1.0e-7, 60.0}}) {
         const double u = sample.u;
         model.reference = u;
         model.exchange = sample.exchange;
@@ -1202,6 +1205,31 @@ bool auto_oscillator_checks_full_llgs_before_linearizing()
         };
         const double predicted = factor * (model.anisotropy - 3.0 * omega / (5.0 - 3.0 * u));
         const auto status = solve();
+        if (std::abs(predicted) <= 1.0e-8 * omega) {
+            // At the fold, the common phase and amplitude span a Jordan
+            // block. Requesting two leading exponents must not replace its
+            // unresolved second member by a strongly damped exchange mode.
+            const bool neutral_pair = status == FloquetHillStatus::success &&
+                result.certified && result.goldstone_checked && result.goldstone_valid &&
+                result.exponents_s_inv.size() == 2u &&
+                std::all_of(result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
+                    [](std::complex<double> mu) { return std::abs(mu) < 1.0e-8; });
+            const bool unresolved = status == FloquetHillStatus::convergence_rejected &&
+                !result.certified && std::strstr(error.data(), "2C phase multiplicity") != nullptr;
+            std::fprintf(stdout,
+                "CPP fold u=%.12f expected=%.12e status=%d certified=%d "
+                "first_re=%.12e second_re=%.12e reason=%s\n",
+                u, predicted, static_cast<int>(status), static_cast<int>(result.certified),
+                result.exponents_s_inv.empty() ? 0.0 : result.exponents_s_inv[0].real(),
+                result.exponents_s_inv.size() < 2u ? 0.0 : result.exponents_s_inv[1].real(),
+                error.data());
+            if (!check(neutral_pair || unresolved,
+                       "2C must not certify exchange decay for a coalescing CPP phase pair")) {
+                report_diagnostics("2C CPP fold", status, result, error.data());
+                return false;
+            }
+            continue;
+        }
         if (!check(status == FloquetHillStatus::success && result.certified &&
                    result.goldstone_checked && result.goldstone_valid &&
                    result.exponents_s_inv.size() == 2u && has(0.0) && has(predicted),

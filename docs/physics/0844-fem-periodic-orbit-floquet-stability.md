@@ -95,6 +95,30 @@ Moment $\mathbf T_J$ zawiera już przeliczenie Gilberta. Dwa znormalizowane odch
 
 Mnożnik równy jedności wynika z dowolności początku czasu. Do oceny zaniku zaburzeń poprzecznych pomijamy tylko jeden odizolowany mod fazowy. Przy zlewaniu się dwóch mnożników blisko jedności znak zaniku pozostaje nierozstrzygnięty. Inny wykładnik o wyraźnie dodatniej części rzeczywistej nadal stwierdza niestabilność. Punkty po dwóch stronach minimum prądu mają różne indeksy kontynuacji, również wtedy, gdy wartości prądu są identyczne.
 
+W teście osiowego CPP na czworościanie wszystkie cztery spiny wykonują
+ten sam obrót. Częstość wynosi $\omega_p=(0{,}6+0{,}4m_z)\,\mathrm{s^{-1}}$,
+a sprawność momentu jest proporcjonalna do $1/(5-3m_z)$. Współczynnik
+momentu w równaniu dla $m_z$ przy ustalonym prądzie dobieramy tak,
+aby zrównoważyć tłumienie $\alpha=0{,}018$ na wybranym stożku.
+Po zróżniczkowaniu przy **stałym** prądzie jednorodny mod amplitudowy
+ma wykładnik
+
+```{math}
+:label: floquet-dc-cpp-fold
+\mu =
+\frac{\alpha(1-m_z^2)}{1+\alpha^2}
+\left(0{,}4\,\mathrm{s^{-1}}-\frac{3\omega_p}{5-3m_z}\right).
+```
+
+Przy $m_z=1/12$ ten wykładnik znika. Szybkość obrotu zależy od
+$m_z$, więc przyrost amplitudy powoduje liniowo narastające przesunięcie
+fazy. Dwa mnożniki równe jedności mają wspólny wektor własny. Na każdą
+z sześciu krawędzi przypada wymiana o częstości $60\,\mathrm{s^{-1}}$.
+Pozostałe sześć mnożników ma wtedy moduł około $2{,}47\cdot 10^{-19}$.
+Test przy $m_z=1/12$ i po obu stronach w odległości $10^{-7}$ sprawdza,
+czy żądanie dwóch wiodących wykładników nie prowadzi do zastąpienia
+nierozdzielonego modu amplitudowego silnie tłumionym modem wymiennym.
+
 ### 2.1. Niezależny przestrzenny $Q$ dla wymuszonej komórki 2B
 
 Dla wymuszonej 2B orbity na jawnie periodycznej P1-komórce zaburzenie ma niezależny od harmonicznej czasowej Blochowski wektor przestrzenny $\mathbf Q$:
@@ -996,7 +1020,7 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `crates/fullmag-runner/src/orbit_branch.rs` | `phase_samples_sha256` | Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool fixed_q_tw_operator_keeps_raw_modes_and_checks_goldstone_only_at_gamma` | Sprawdza blok Jordana w Γ, odrzuca błędną pochodną wymiany w kierunku fazy i zachowuje surowe wykładniki dla niezerowego Q. |
 | `backends/fem/src/frequency_domain/floquet_hill_abi.cpp` | `fullmag_fem_backend_solve_dc_floquet_hill_v1` | Wiąże perturbacje z prądem wybranego punktu i jawnym momentem LLGS. |
-| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `auto_oscillator_checks_full_llgs_before_linearizing` | Sprawdza kierunek fazowy, znak wzrostu przy minimum prądu oraz błędną pochodną momentu. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `auto_oscillator_checks_full_llgs_before_linearizing` | Sprawdza kierunek fazowy, współistnienie dwóch mnożników przy minimum prądu CPP, zmianę znaku wzrostu oraz błędną pochodną momentu. |
 | `examples/validation/check_fem_autonomous_2c_floquet.py` | `reference_spectrum` | Porównuje niezależny jakobian w obracającym się układzie z całkowaniem przez okres dla jednorodnej orbity osiowej. |
 | `packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py` | `test_cartesian_jacobian_includes_spin_efficiency_and_damping` | Weryfikuje analityczną pochodną momentu CPP i SOT krokiem zespolonym. |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `_dc_sample` | Weryfikuje położenie modu przesunięcia czasu w zwróconym widmie i określa znak wzrostu poprzecznego. |
