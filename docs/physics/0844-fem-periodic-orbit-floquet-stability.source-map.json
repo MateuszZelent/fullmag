@@ -352,6 +352,22 @@
       ]
     },
     {
+      "id": "floquet-driven-real-basis",
+      "symbols": [
+        "eta-h",
+        "h",
+        "drive-cos-mode",
+        "drive-sin-mode",
+        "drive-real-map"
+      ],
+      "sources": [
+        "real-harmonic-map",
+        "signed-q-realification",
+        "polarization-test",
+        "test-signed-q-realification"
+      ]
+    },
+    {
       "id": "floquet-cell-matching",
       "symbols": [
         "mode-cost",
@@ -540,6 +556,24 @@
       "id": "eta-h",
       "latex": "$\\widehat\\eta_h$",
       "meaning": "Harmoniczna współrzędnych stycznych.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "drive-cos-mode",
+      "latex": "$a_h$",
+      "meaning": "Współczynnik unormowanej funkcji kosinusowej dla dodatniego indeksu.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "drive-sin-mode",
+      "latex": "$b_h$",
+      "meaning": "Współczynnik unormowanej funkcji sinusowej dla dodatniego indeksu.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "drive-real-map",
+      "latex": "$S_h$",
+      "meaning": "Unitarny blok zmiany bazy między parą funkcji rzeczywistych i parą harmonicznych zespolonych.",
       "si_unit": "$1$"
     },
     {
@@ -1281,6 +1315,12 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "void refine_separated_exponent",
       "responsibility": "Koryguje wykładnik na nieprzesuniętej macierzy Hilla i ponownie sprawdza względne residuum."
+    },
+    {
+      "id": "real-harmonic-map",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "real_harmonic_basis",
+      "responsibility": "Tworzy rzeczywistą bazę 2B w punkcie Γ do rozwiązania problemu Hilla bez podwojenia wymiaru."
     },
     {
       "id": "signed-q-realification",

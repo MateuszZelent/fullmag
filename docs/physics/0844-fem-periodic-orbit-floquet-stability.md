@@ -323,6 +323,9 @@ implementacja przyjmuje stałe odstrojenie.
 | $k_0$ | Osiowa liczba falowa nośnej. | $\mathrm{rad\,m^{-1}}$ |
 | $x$ | Współrzędna osiowa. | $\mathrm m$ |
 | $\widehat\eta_h$ | Harmoniczna współrzędnych stycznych. | $1$ |
+| $a_h$ | Współczynnik unormowanej funkcji kosinusowej dla dodatniego indeksu. | $1$ |
+| $b_h$ | Współczynnik unormowanej funkcji sinusowej dla dodatniego indeksu. | $1$ |
+| $S_h$ | Unitarny blok zmiany bazy między parą funkcji rzeczywistych i parą harmonicznych zespolonych. | $1$ |
 | $\xi$ | Okresowa amplituda kartezjańskiego zaburzenia. | $1$ |
 | $\widehat{\xi}_h$ | Harmoniczna amplitudy kartezjańskiej. | $1$ |
 | $\kappa_h$ | Osiowa liczba falowa $h$-tej wstęgi. | $\mathrm{rad\,m^{-1}}$ |
@@ -573,10 +576,45 @@ $4\cdot10^{-11}\omega_p$. Samo odjęcie przesunięcia nie może więc
 spełnić tego kryterium, nawet gdyby wartość przesunięta została
 zaokrąglona prawidłowo.
 
-Dokładnie w punkcie $\Gamma$ zachodzi $P\overline{L_0}P=L_0$, gdzie $P$ odwraca kolejność harmonicznych. Solver zachowuje macierz bez przesunięcia, odwraca harmoniczne drugiej kopii i sprawdza oba rzuty na macierzy $L_0$. Pozwala to uniknąć sztucznego rozszczepienia neutralnego bloku Jordana przez błędy zaokrągleń. W teście równikowej fali biegnącej blok $h=0$ ma dwie zerowe wartości własne i jeden niezależny wektor. Kolejny niezależny mod pochodzi z $|h|=1$ i przed redukcją do pasma podstawowego ma $|\operatorname{Im}\mu|=\omega$.
+Dokładnie w punkcie $\Gamma$ zachodzi $P\overline{L_0}P=L_0$, gdzie
+$P$ odwraca kolejność harmonicznych. Rzeczywista reprezentacja
+o podwojonym wymiarze może dać dwie niemal równoległe kopie wektora.
+Przy dużej rozpiętości częstości normalizacja małego rzutu wzmacnia
+błąd zaokrąglenia. W efekcie test rzędu może policzyć dodatkowy kierunek.
 
-W punkcie $\Gamma$ oba rzuty mogą dać różne kombinacje tych samych
-wektorów przy wielokrotnej wartości własnej. Po sprawdzeniu zgodności
+Dla wymuszonej orbity 2B w skończonym obszarze i przy $\mathbf Q=0$
+w komórce periodycznej solver używa rzeczywistej bazy funkcji
+$1$, $\sqrt 2\cos(h\theta)$ i $\sqrt 2\sin(h\theta)$.
+Zerowa harmoniczna pozostaje bez zmian. Dla $1\le h\le K_F$ przejście
+do współczynników wykładniczych ma postać
+
+```{math}
+:label: floquet-driven-real-basis
+\begin{pmatrix}\widehat\eta_{-h}\\ \widehat\eta_{+h}\end{pmatrix}
+= S_h \begin{pmatrix}a_h\\ b_h\end{pmatrix},\qquad
+S_h=\frac{1}{\sqrt{2}}\begin{pmatrix}1&\mathrm i\\1&-\mathrm i\end{pmatrix}.
+```
+
+Macierz $S$ złożona z bloków $S_h$ i jednostkowego bloku stałego
+jest unitarna. Macierz $S^\dagger L_0 S$ jest rzeczywista i ma wymiar
+równy zespolonemu wymiarowi $L_0$. Każdy element przechodzi kontrolę
+części urojonej względem skali lokalnych składników i częstości orbity
+z tolerancją 64-krotności epsilonu FP64. Wykładniki i współczynniki
+$a_h,b_h$ mogą być zespolone. Po odtworzeniu obu znaków harmonicznych
+solver oblicza residuum na pierwotnej macierzy $L_0$. Tę samą procedurę
+stosuje dla obu obcięć. Dla dowolnego niezerowego $\mathbf Q$ zachowuje
+pełną macierz zespoloną i rozdzielenie kopii opisane wyżej.
+
+Dla autonomicznych 2A i 2C w $\Gamma$ solver zachowuje macierz bez
+przesunięcia, odwraca harmoniczne drugiej kopii i sprawdza oba rzuty
+na macierzy $L_0$. Pozwala to uniknąć sztucznego rozszczepienia
+neutralnego bloku Jordana przez błędy zaokrągleń. W teście równikowej
+fali biegnącej blok $h=0$ ma dwie zerowe wartości własne i jeden
+niezależny wektor. Kolejny niezależny mod pochodzi z $|h|=1$ i przed
+redukcją do pasma podstawowego ma $|\operatorname{Im}\mu|=\omega$.
+
+W obu rzutach mogą wystąpić różne kombinacje tych samych wektorów
+przy wielokrotnej wartości własnej. Po sprawdzeniu zgodności
 parami solver wyznacza liczbę niezależnych kierunków w grupie.
 Dla HBM najpierw wyrównuje wykładniki o całkowitą wielokrotność
 $\mathrm i\omega_p$. Przy przesunięciu wykładnika o $+\mathrm i\ell\omega_p$
@@ -908,6 +946,10 @@ pokrywają się z wykładnikami pierwszych dwóch spinów. Fizycznie
 jest to trzeci niezależny kierunek, odległy w indeksach Fouriera.
 Przy żądaniu jednej linii trzy zachowane kierunki dają $d_{ij}=0$,
 a zamiana polaryzacji jednego z nich daje $d_{ij}=1/3$.
+Kontrola obejmuje też obie polaryzacje wszystkich trzech spinów
+w skończonej próbce. Dla wymuszonej komórki z $\mathbf Q=0$ domieszka
+urojona w odpowiedzi pola na rzeczywisty kierunek musi uniemożliwić
+certyfikację, jeśli przekracza błąd zaokrągleń.
 
 Kontrole obejmują autonomiczną precesję w polu jednorodnym oraz stabilne i niestabilne rozwiązania na zagiętej krzywej RF. Dla [periodycznej komórki 2B](../../examples/validation/fem_forced_2b_periodic_q.py) o okresie 40 nm badamy cztery punkty PALC (32, 140, 320, 460). W każdym z nich źródłem jest ta sama orbita przy $\Gamma$. Dla zaburzeń uwzględniamy sektor $\Gamma$ oraz oba znaki $Q$ dla długości fali 480 nm i 160 nm. Odpowiada to pierwszej i trzeciej harmonicznej przestrzennej pierścienia złożonego z 12 komórek. Znak w warunku na granicy komórki jest zgodny z fazą $\exp(-\mathrm i\mathbf Q\cdot\mathbf R_a)$.
 
@@ -1179,6 +1221,7 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `scripts/ci/run_fem_positive_mass_contract.py` | `CONTRACT_PROFILES` | Dołącza test ABI wymuszonej orbity do profilu MFEM/SLEPc i wymaga potwierdzenia po sprawdzeniu wszystkich sektorów. |
 | `backends/fem/tests/frequency_domain/driven_orbit_abi_contract.cpp` | `void test_periodic_demag_weak_form` | Sprawdza przyrost pola P1 i P2 z dokładnych całek elementowych dla Γ, małego Q i obu znaków Q. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `void refine_separated_exponent` | Koryguje wykładnik na nieprzesuniętej macierzy Hilla i ponownie sprawdza względne residuum. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `real_harmonic_basis` | Tworzy rzeczywistą bazę 2B w punkcie Γ do rozwiązania problemu Hilla bez podwojenia wymiaru. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `FloquetHillStatus solve_dense_spectrum` | Rozdziela sprzężone kopie dla niezerowego Q, weryfikuje pary na pierwotnym operatorze i sprawdza krotność wokół fazy 2C. |
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `near_gamma_preserves_signed_complex_bloch_exponents` | Sprawdza obie kołowe polaryzacje przy małych dodatnich i ujemnych Q, także po dołączeniu niezależnego szybkiego spinu. |
 | `crates/fullmag-runner/src/orbit_branch.rs` | `phase_samples_sha256` | Wiąże punkt kontynuacji z próbkami namagnesowania za pomocą SHA-256. |

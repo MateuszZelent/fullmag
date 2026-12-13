@@ -800,6 +800,7 @@ struct PeriodicCellLinearizedField {
     std::size_t calls = 0u;
     bool q_matches = true;
     bool omit_last = false;
+    double imaginary_response = 0.0;
 };
 
 bool evaluate_periodic_cell_linearized_field(
@@ -834,7 +835,7 @@ bool evaluate_periodic_cell_linearized_field(
     const double q_squared = q_xyz_rad_per_m[0] * q_xyz_rad_per_m[0] +
         q_xyz_rad_per_m[1] * q_xyz_rad_per_m[1] +
         q_xyz_rad_per_m[2] * q_xyz_rad_per_m[2];
-    const double stiffness = 0.25 * q_squared;
+    const std::complex<double> stiffness(0.25 * q_squared, field->imaginary_response);
     const std::size_t value_count = phase_count * spin_count * 3u;
     const std::size_t written = field->omit_last ? value_count - 1u : value_count;
     for (std::size_t value = 0u; value < written; ++value) {
@@ -908,6 +909,17 @@ bool periodic_cell_driven_orbit_keeps_signed_q_and_never_claims_goldstone()
             report_diagnostics(names[q_index], status, result, error.data());
             return false;
         }
+        if (q_index == 0u) {
+            // A real perturbation at Gamma must have a real response.
+            // Silently projecting a broken complex callback would certify
+            // the unchanged real part of this test operator.
+            bloch_field.imaginary_response = 0.25;
+            const auto bad = solve_floquet_hill(problem, &result, error.data(), error.size());
+            passed &= check(bad == FloquetHillStatus::residual_rejected && !result.certified &&
+                            std::strstr(error.data(), "real Fourier basis") != nullptr,
+                            "Gamma cannot discard an imaginary tangent response");
+            bloch_field.imaginary_response = 0.0;
+        }
         bloch_field.omit_last = true;
         passed &= check(solve_floquet_hill(problem, &result, error.data(), error.size()) ==
                         FloquetHillStatus::callback_failed && !result.certified,
@@ -942,12 +954,14 @@ struct PolarizationField {
     }
 };
 
-bool refinement_preserves_polarization_under_time_rescaling(bool periodic)
+enum class PolarizationGeometry { finite, gamma, bloch };
+
+bool refinement_preserves_polarization_under_time_rescaling(PolarizationGeometry sample_kind)
 {
     using namespace fullmag::fem::nonlinear;
     using C = std::complex<double>;
-    // The same Hessian in a finite sample and at nonzero Q. The base m=z is
-    // stationary. In circular coordinates the h=0 (+) component couples
+    // Use the same Hessian in a finite sample, at Gamma and at nonzero Q.
+    // The base m=z is stationary. In circular coordinates h=0 (+) couples
     // only to h=3 (-). With pump^2 = 6*bias, the central exponent
     // divided by omega changes from (-alpha+i) to (-alpha-i) times
     // bias/(1+alpha^2). The opposite polarization is its conjugate.
@@ -959,7 +973,9 @@ bool refinement_preserves_polarization_under_time_rescaling(bool periodic)
     for (std::size_t i = 0u; i < phases.size(); ++i) {
         phases[i] = kTwoPi * static_cast<double>(i) / phases.size();
     }
-    const char *geometry = periodic ? "periodic" : "finite";
+    const bool periodic = sample_kind != PolarizationGeometry::finite;
+    const bool gamma = sample_kind == PolarizationGeometry::gamma;
+    const char *geometry = gamma ? "gamma" : (periodic ? "periodic" : "finite");
     PolarizationField field{};
     field.bias.fill(bias);
     FloquetHillProblem problem{};
@@ -981,7 +997,7 @@ bool refinement_preserves_polarization_under_time_rescaling(bool periodic)
     if (periodic) {
         problem.fixed_q_bloch = true;
         problem.periodic_cell_bloch = true;
-        problem.periodic_cell_modulation_q_xyz_rad_per_m = {1.0, 0.0, 0.0};
+        problem.periodic_cell_modulation_q_xyz_rad_per_m = {gamma ? 0.0 : 1.0, 0.0, 0.0};
         problem.periodic_cell_bloch_field = {
             &field, [](void *user, const double *, std::size_t count, std::size_t spins,
                        const double *theta, const double *, const C *dm, C *dh,
@@ -1057,7 +1073,8 @@ bool refinement_preserves_polarization_under_time_rescaling(bool periodic)
     };
     for (const Case sample : {Case{2u, 0u, 1u, 0.0}, Case{2u, 1u, 1u, 0.5},
                               Case{2u, 2u, 1u, 1.0}, Case{2u, 2u, 4u, 2.0 * scaled_bias},
-                              Case{3u, 0u, 1u, 0.0}, Case{3u, 1u, 1u, 1.0 / 3.0}}) {
+                              Case{3u, 0u, 1u, 0.0}, Case{3u, 1u, 1u, 1.0 / 3.0},
+                              Case{3u, 0u, 6u, 0.0}}) {
         std::vector<double> spins(3u * sample.spins * phases.size(), 0.0);
         for (std::size_t i = 2u; i < spins.size(); i += 3u) {
             spins[i] = 1.0;
@@ -1082,6 +1099,19 @@ bool refinement_preserves_polarization_under_time_rescaling(bool periodic)
                    "the full multiplet must be compared even across the leading-mode cutoff")) {
             report_diagnostics("2B polarization multiplet", status, result, error.data());
             passed = false;
+        }
+        if (sample.requested == 6u) {
+            // The fast line folds onto a doublet. A duplicate direction
+            // must not displace any of the three conjugate partners.
+            for (double sign : {-1.0, 1.0}) {
+                const C expected(-alpha * scaled_bias, sign * scaled_bias);
+                const auto count = std::count_if(
+                    result.exponents_s_inv.begin(), result.exponents_s_inv.end(),
+                    [&](C mu) {
+                        return std::abs(mu / problem.angular_frequency_rad_s - expected) < 1.e-8;
+                    });
+                passed &= check(count == 3, "the folded spectrum needs three modes of each sign");
+            }
         }
     }
     return passed;
@@ -1420,13 +1450,16 @@ int main(int argc, char **argv)
     const bool auto_passed = auto_oscillator_checks_full_llgs_before_linearizing();
     const bool near_gamma_passed = near_gamma_preserves_signed_complex_bloch_exponents();
     const bool periodic_crossing_passed =
-        refinement_preserves_polarization_under_time_rescaling(true);
+        refinement_preserves_polarization_under_time_rescaling(PolarizationGeometry::bloch);
+    const bool gamma_crossing_passed =
+        refinement_preserves_polarization_under_time_rescaling(PolarizationGeometry::gamma);
     const bool finite_crossing_passed =
-        refinement_preserves_polarization_under_time_rescaling(false);
+        refinement_preserves_polarization_under_time_rescaling(PolarizationGeometry::finite);
     const bool passed = subspace_passed && autonomous_passed && shear_passed &&
         phase_vector_passed && driven_passed && stationary_passed &&
         fixed_q_passed && periodic_cell_passed && near_gamma_passed &&
-        periodic_crossing_passed && finite_crossing_passed && local_passed && auto_passed;
+        periodic_crossing_passed && gamma_crossing_passed && finite_crossing_passed &&
+        local_passed && auto_passed;
     if (passed) {
         std::fprintf(stdout, "PASS: fem_floquet_hill_phase_vector_and_multipliers\n");
     }

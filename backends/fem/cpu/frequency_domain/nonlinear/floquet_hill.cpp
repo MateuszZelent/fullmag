@@ -2240,6 +2240,70 @@ void refine_separated_exponent(
     }
 }
 
+#if FULLMAG_FEM_WITH_SLEPC && !defined(PETSC_USE_COMPLEX)
+// Column j of the unitary map from the real Fourier basis to exp(i h theta)
+// has entries only at j and its opposite harmonic. Keep zero in the middle,
+// cosines in the negative slots and sines in the positive slots.
+struct RealHarmonicColumn {
+    std::size_t opposite;
+    Complex diagonal;
+    Complex reflected;
+};
+
+std::vector<RealHarmonicColumn> real_harmonic_basis(
+    std::size_t harmonics, std::size_t dof)
+{
+    const double scale = std::sqrt(0.5);
+    std::vector<RealHarmonicColumn> basis;
+    basis.reserve((2u * harmonics + 1u) * dof);
+    for (std::size_t mode = 0u; mode <= 2u * harmonics; ++mode) {
+        for (std::size_t component = 0u; component < dof; ++component) {
+            const std::size_t opposite = (2u * harmonics - mode) * dof + component;
+            if (mode < harmonics) {
+                basis.push_back({opposite, scale, scale});
+            } else if (mode > harmonics) {
+                basis.push_back({opposite, Complex(0.0, -scale), Complex(0.0, scale)});
+            } else {
+                basis.push_back({opposite, 1.0, 0.0});
+            }
+        }
+    }
+    return basis;
+}
+
+// S* L S is real at Gamma because L(-h,-k) = conj(L(h,k)). Check this
+// before passing the real part to EPS. Test each entry on its local scale
+// so an unrelated stiff spin cannot mask a complex field at Gamma.
+bool write_real_harmonic_matrix(
+    const std::vector<Complex> &matrix,
+    const std::vector<RealHarmonicColumn> &basis,
+    double omega,
+    std::vector<PetscScalar> &column_major)
+{
+    const std::size_t n = basis.size();
+    constexpr double tolerance = 64.0 * std::numeric_limits<double>::epsilon();
+    for (std::size_t j = 0u; j < n; ++j) {
+        const auto &column = basis[j];
+        const auto mapped = [&](std::size_t row) {
+            return matrix[row * n + j] * column.diagonal +
+                matrix[row * n + column.opposite] * column.reflected;
+        };
+        for (std::size_t i = 0u; i < n; ++i) {
+            const auto &row = basis[i];
+            const Complex a = std::conj(row.diagonal) * mapped(i);
+            const Complex b = std::conj(row.reflected) * mapped(row.opposite);
+            const Complex value = a + b;
+            if (!std::isfinite(value.real()) || !std::isfinite(value.imag()) ||
+                std::abs(value.imag()) > tolerance * std::max({omega, std::abs(a), std::abs(b)})) {
+                return false;
+            }
+            column_major[j * n + i] = value.real();
+        }
+    }
+    return true;
+}
+#endif
+
 FloquetHillStatus solve_dense_spectrum(
     const std::vector<Complex> &hill_matrix,
     std::size_t complex_dimension,
@@ -2290,16 +2354,6 @@ FloquetHillStatus solve_dense_spectrum(
         error = "failed to install the non-terminating PETSc error handler";
         return FloquetHillStatus::eigenproblem_failed;
     }
-    const std::size_t real_dimension_size = 2u * complex_dimension;
-    if (real_dimension_size > static_cast<std::size_t>(std::numeric_limits<PetscInt>::max())) {
-        error = "realified Hill matrix dimension exceeds PETSc integer range";
-        return FloquetHillStatus::eigenproblem_failed;
-    }
-    const PetscInt real_dimension = static_cast<PetscInt>(real_dimension_size);
-    std::vector<PetscScalar> realified(real_dimension_size * real_dimension_size, 0.0);
-    const auto set_realified = [&](std::size_t row, std::size_t column, double value) {
-        realified[row + column * real_dimension_size] = static_cast<PetscScalar>(value);
-    };
     const double matrix_norm = matrix_frobenius_norm(hill_matrix);
     // At exactly Gamma the two channels describe the same real problem:
     // reversing the Fourier blocks maps conj(L_0) back to L_0. A large
@@ -2310,6 +2364,25 @@ FloquetHillStatus solve_dense_spectrum(
         (problem.periodic_cell_bloch
             ? std::any_of(cell_q.begin(), cell_q.end(), [](double q) { return q != 0.0; })
             : problem.modulation_q_rad_per_m != 0.0);
+    // A real driven generator needs one copy of each physical mode.
+    // Autonomous problems keep their phase-isolated realification.
+    const bool real_driven = !split_channels &&
+        problem.orbit_kind == FloquetHillOrbitKind::driven_2b;
+    const std::size_t mode_count = 2u * harmonics + 1u;
+    if (complex_dimension != dof * mode_count) {
+        error = "Hill matrix has an inconsistent harmonic layout";
+        return FloquetHillStatus::eigenproblem_failed;
+    }
+    const std::size_t real_dimension_size = real_driven ? complex_dimension : 2u * complex_dimension;
+    if (real_dimension_size > static_cast<std::size_t>(std::numeric_limits<PetscInt>::max())) {
+        error = "realified Hill matrix dimension exceeds PETSc integer range";
+        return FloquetHillStatus::eigenproblem_failed;
+    }
+    const PetscInt real_dimension = static_cast<PetscInt>(real_dimension_size);
+    std::vector<PetscScalar> realified(real_dimension_size * real_dimension_size, 0.0);
+    const auto set_realified = [&](std::size_t row, std::size_t column, double value) {
+        realified[row + column * real_dimension_size] = static_cast<PetscScalar>(value);
+    };
     std::vector<Complex> reflector;
     std::vector<Complex> reversed_reflector;
     if (is_autonomous(problem) &&
@@ -2369,16 +2442,25 @@ FloquetHillStatus solve_dense_spectrum(
             return FloquetHillStatus::eigenproblem_failed;
         }
     }
-    for (std::size_t row = 0u; row < complex_dimension; ++row) {
-        for (std::size_t column = 0u; column < complex_dimension; ++column) {
-            Complex value = solve_matrix[row * complex_dimension + column];
-            if (row == column) {
-                value += Complex(0.0, separation);
+    std::vector<RealHarmonicColumn> real_basis;
+    if (real_driven) {
+        real_basis = real_harmonic_basis(harmonics, dof);
+        if (!write_real_harmonic_matrix(solve_matrix, real_basis, omega, realified)) {
+            error = "Gamma driven Hill operator is not real in the real Fourier basis";
+            return FloquetHillStatus::residual_rejected;
+        }
+    } else {
+        for (std::size_t row = 0u; row < complex_dimension; ++row) {
+            for (std::size_t column = 0u; column < complex_dimension; ++column) {
+                Complex value = solve_matrix[row * complex_dimension + column];
+                if (row == column) {
+                    value += Complex(0.0, separation);
+                }
+                set_realified(row, column, value.real());
+                set_realified(row, column + complex_dimension, -value.imag());
+                set_realified(row + complex_dimension, column, value.imag());
+                set_realified(row + complex_dimension, column + complex_dimension, value.real());
             }
-            set_realified(row, column, value.real());
-            set_realified(row, column + complex_dimension, -value.imag());
-            set_realified(row + complex_dimension, column, value.imag());
-            set_realified(row + complex_dimension, column + complex_dimension, value.real());
         }
     }
 
@@ -2478,11 +2560,6 @@ FloquetHillStatus solve_dense_spectrum(
             return FloquetHillStatus::eigenproblem_failed;
         }
 
-        const std::size_t mode_count = 2u * harmonics + 1u;
-        if (complex_dimension != dof * mode_count) {
-            error = "realified Hill eigenvector has an inconsistent harmonic layout";
-            return FloquetHillStatus::eigenproblem_failed;
-        }
         const double realified_norm = vector_norm(z);
         if (!std::isfinite(realified_norm) ||
             realified_norm <= std::numeric_limits<double>::min()) {
@@ -2501,11 +2578,19 @@ FloquetHillStatus solve_dense_spectrum(
         // allows independent vectors in a degenerate eigenspace even when one
         // valid projection has substantially smaller norm than the other.
         std::vector<Complex> mode_plus(complex_dimension);
-        std::vector<Complex> mode_minus(split_channels ? 0u : complex_dimension);
+        std::vector<Complex> mode_minus(real_driven || split_channels ? 0u : complex_dimension);
         for (std::size_t mode = 0u; mode < mode_count; ++mode) {
             const std::size_t reversed_mode = mode_count - 1u - mode;
             for (std::size_t component = 0u; component < dof; ++component) {
                 const std::size_t index = mode * dof + component;
+                if (real_driven) {
+                    // z can be complex. Apply S, without imposing conjugacy
+                    // on the eigenvector, before testing the original L.
+                    const auto &column = real_basis[index];
+                    mode_plus[index] = column.diagonal * z[index] +
+                        real_basis[column.opposite].reflected * z[column.opposite];
+                    continue;
+                }
                 const Complex upper = z[index];
                 const Complex lower = z[index + complex_dimension];
                 mode_plus[index] = 0.5 * (upper + Complex(0.0, 1.0) * lower);
@@ -2526,8 +2611,7 @@ FloquetHillStatus solve_dense_spectrum(
             apply_reflector(reversed_reflector, mode_minus.data());
         }
         const double plus_norm = vector_norm(mode_plus);
-        const double minus_norm = split_channels
-            ? 0.0 : vector_norm(mode_minus);
+        const double minus_norm = mode_minus.empty() ? 0.0 : vector_norm(mode_minus);
         double plus_residual = std::numeric_limits<double>::infinity();
         double minus_residual = std::numeric_limits<double>::infinity();
         if (plus_norm > projection_floor) {
@@ -2535,7 +2619,7 @@ FloquetHillStatus solve_dense_spectrum(
                 hill_matrix, matrix_norm, complex_dimension, mode_plus, eigenvalue,
                 split_channels ? &unshifted_action : nullptr);
         }
-        if (!split_channels && minus_norm > projection_floor) {
+        if (minus_norm > projection_floor) {
             minus_residual = hill_relative_residual(
                 hill_matrix, matrix_norm, complex_dimension, mode_minus, eigenvalue);
         }
@@ -2628,8 +2712,8 @@ FloquetHillStatus solve_dense_spectrum(
         error = "PETSc error-handler cleanup failed after Floquet-Hill eigensolve";
         return FloquetHillStatus::eigenproblem_failed;
     }
-    if (split_channels && out.raw_candidates.size() != complex_dimension) {
-        error = "fixed-Q Hill realification did not recover a complete physical spectrum";
+    if ((split_channels || real_driven) && out.raw_candidates.size() != complex_dimension) {
+        error = "Hill solver did not recover a complete physical spectrum";
         return FloquetHillStatus::eigenproblem_failed;
     }
     if (out.raw_candidates.empty()) {
