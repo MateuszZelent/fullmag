@@ -7045,12 +7045,17 @@ export class TestLabStore {
     if (version.source_kind !== "mx3" || !version.package_files.includes("reference.mx3")) return null;
     // The version, not a worker-supplied check, selects the protocol. Preserve
     // existing dynamic studies that use the same reference for manual scripts.
-    const entry = this.readVersionPackageFile(version.version_id, version.entrypoint);
-    if (!entry || !hasOnlyStaticProbes(entry.content)) return null;
-    const source = this.verifiedSnapshotFiles(version)?.["reference.mx3"];
-    if (!source) return [];
+    // Verify both files together before trusting the entrypoint to opt out.
+    const files = this.verifiedSnapshotFiles(version);
+    const entry = files?.[version.entrypoint];
+    const source = files?.["reference.mx3"];
+    if (!entry || !source) return [];
+    if (!hasOnlyStaticProbes(entry)) return null;
     const bindings = analyzeMx3Source(source).static_demag_bindings;
-    return bindings?.length ? bindings : null;
+    if (bindings?.length) return bindings;
+    // A reference without reproducible demag bindings cannot certify these
+    // measurements. Other quantities may have their own manual reporting hook.
+    return /\bB_demag\s*\.\s*Average\s*\(/i.test(source) ? [] : null;
   }
 
   private hasExploratoryFidelityWaiverReview(version: ScenarioVersionRecord): boolean {

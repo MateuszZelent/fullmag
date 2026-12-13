@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -181,4 +181,11 @@ test("the portal independently binds the saved .mx3 to the solver measurements b
   assert.equal(forged.verdict, "failed");
   const valid = complete(false);
   assert.equal(valid.verdict, "passed", valid.attempts[0]?.result?.verification_reasons.join(", "));
+  // A damaged entrypoint must not turn a static job into an exempt time study.
+  const snapshot = store.getScenario(scenario_id)!.latest_version;
+  writeFileSync(path.join(artifactsDir, "packages", snapshot.package_sha256, snapshot.entrypoint),
+    "study.stages.add_run(duration=1e-17)\n");
+  const damaged = complete(false);
+  assert.equal(damaged.physics_verdict, "blocked_by_fidelity");
+  assert.equal(damaged.verdict, "failed");
 });

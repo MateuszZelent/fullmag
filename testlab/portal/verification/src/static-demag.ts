@@ -23,6 +23,7 @@ function vector(value: unknown): value is Vector {
 }
 
 function invalidMeasurement({ bindings, checks, target, series, observables }: StaticDemagEvidence): string | null {
+  if (!bindings.length) return "static_demag_bindings";
   const boundaries = series?.stage_boundaries;
   const count = new Set(bindings.map(b => b.stage_id)).size;
   if (!count || !observables || observables.stages_executed !== count ||
