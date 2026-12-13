@@ -328,6 +328,17 @@ class AbsorbingBoundaryDef:
     line: int
 
 
+@dataclass(frozen=True)
+class StaticExpectation:
+    line: int
+    label: str
+    observable_key: str
+    stage_id: str
+    component: int
+    expected_value: float
+    tolerance: float
+
+
 @dataclass
 class StageEvent:
     kind: str
@@ -371,6 +382,7 @@ class Mx3ModelState:
     solver_history: list[tuple[int, int]] = field(default_factory=list)
     therm_seed: int | None = None
     stages: list[StageEvent] = field(default_factory=list)
+    static_expects: list[StaticExpectation] = field(default_factory=list)
     table_autosave_period: float | None = None
     table_add: list[tuple[str, int]] = field(default_factory=list)
     table_add_vars: list[tuple[str, str, str, int]] = field(default_factory=list)

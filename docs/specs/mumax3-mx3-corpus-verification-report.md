@@ -1,6 +1,34 @@
 # Raport weryfikacji korpusu MuMax3 (`.mx3`) i audytu jakości importera
 
-- **Data aktualizacji:** 2026-12-02 (po zamknięciu ustaleń audytu PR #611 w gałęzi `codex/fix-mx3-importer-audit`)
+## Statyczne odczyty pola demagnetyzującego, 13 grudnia 2026
+
+W rewizji `899177ce99b1d2c24e8166f0f5a90bf7ab0f40a6` submodułu `external_solvers/3` katalog `test/` zawiera 178 skryptów. Test `TestMx3Mumax3Corpus.test_external_solvers_pinned_corpus` objął wszystkie 178 plików i zakończył się pomyślnie. Importer rozpoznał wszystkie symbole i wygenerował poprawny składniowo Python dla każdego pliku. Zestaw 73 skryptów z `runnable=True` obejmuje 1400 etapów, a 19 z tych skryptów ma pustą listę `unsupported`.
+
+Spośród 13 plików z `B_demag.Average()` osiem przeszło translację i kontrolę wszystkich 24 etapów `ProblemIR`. W tabeli podano liczby dla pojedynczego pliku.
+
+| Skrypt | `runnable` | Etapy statyczne | `harness` | `unsupported` |
+|---|---|---:|---:|---:|
+| `demagcube.mx3` | `True` | 3 | 9 | 0 |
+| `demag2D.mx3`, `demag2D_long.mx3`, `demag3Dfilm.mx3` | `True` | 3 | 9 | 0 |
+| `demagSmall.mx3`, `demagSmall3D.mx3`, `demagodd.mx3`, `demagrod.mx3` | `True` | 3 | 9 | 0 |
+| `demag2Dpbc.mx3`, `demagrodpbc.mx3` | `False` | 0 | 9 | 1 |
+| `demag2Dpbc2.mx3` | `False` | 0 | 18 | 2 |
+| `demagRegion.mx3` | `False` | 0 | 10 | 3 |
+| `smoothdemag.mx3` | `False` | 0 | 6 | 2 |
+
+W `demagcube.mx3` trzy przypisania `m = uniform(...)` wyznaczają trzy niezależne pomiary. Każde wywołanie `study.stages.add_static_probe` ma czas trwania $0\,\mathrm{s}$. Bez zadanego `Aex` importer wyłącza wymianę przez `study.disable_exchange()`. W `problem_meta.runtime_metadata.static_field_probe` pole `H_demag` ma jednostkę $\mathrm{A/m}$. Wygenerowana funkcja `compute_observables` przypisuje kluczom od `kxx` do `kzz` składowe zmierzonego `B_demag` w $\mathrm{T}$ według identyfikatora etapu. Dziewięć wpisów `Expect` pozostaje w `harness` w kolejności źródłowej. Pliki z periodycznymi warunkami brzegowymi, regionami lub wygładzaniem geometrii pozostają zablokowane w tej ścieżce.
+
+- W `packages/fullmag-py/src/fullmag/importers/mx3/static_probes.py` metody `StaticDemagProbes.average` i `StaticDemagProbes.finish` wiążą odczyty ze stanami. Funkcja `emit_static_observables` generuje mapowanie wyników.
+- W `packages/fullmag-py/tests/test_mx3_static_probes.py` zestaw `StaticProbeTests` sprawdza kolejność, przypisania pośrednie i odrzucanie niepełnych protokołów. W `packages/fullmag-py/tests/test_mx3_mumax3_corpus.py` funkcje `audit_fullmag_script` i `_audit_ir_and_planner` sprawdzają skrypt oraz kolejne etapy dla `fdm`, `extended`, `double`.
+- Audyt dotyczy translacji i struktury `ProblemIR`. W tej próbie nie uruchamiano solverów FDM CPU, FDM GPU, FEM CPU ani FEM GPU. Porównanie numeryczne wymaga osobnego wykonania.
+
+---
+
+## Archiwalny audyt PR #611 z 2 grudnia 2026
+
+Sekcje 1–6 zachowują ówczesne wyniki dla 176 skryptów. Aktualne wyniki dla statycznego `B_demag` podano powyżej.
+
+- **Data audytu:** 2026-12-02 (po zamknięciu ustaleń audytu PR #611 w gałęzi `codex/fix-mx3-importer-audit`)
 - **Zakres roboczy:** worktree `codex/fix-mx3-importer-audit`
 - **Korpus źródłowy (read-only):**
   - `external_solvers/3/test/*.mx3` (**176** plików w **18** kategoriach, łącznie **6652** linii)
