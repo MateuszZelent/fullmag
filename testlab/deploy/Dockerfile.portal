@@ -30,7 +30,16 @@ COPY deploy/windows/prepare-hub.mjs ./deploy/windows/prepare-hub.mjs
 
 RUN npm run build
 
+# The test target overrides this empty stage with --build-context ci-scripts=./scripts/ci.
+# Without that input the copy must fail locally instead of resolving a registry image.
+FROM scratch AS ci-scripts
 FROM builder AS test
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 openssl \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=ci-scripts /verify_fullmagvalid_release_gate.py /scripts/ci/verify_fullmagvalid_release_gate.py
+COPY adapters/fullmag-provisioner ./adapters/fullmag-provisioner
+COPY deploy/backup-restore.mjs ./deploy/backup-restore.mjs
 COPY deploy/windows/install-hub.ps1 ./deploy/windows/install-hub.ps1
 COPY deploy/windows/update-hub.ps1 ./deploy/windows/update-hub.ps1
 COPY deploy/windows/prepare-hub.test.mjs ./deploy/windows/prepare-hub.test.mjs

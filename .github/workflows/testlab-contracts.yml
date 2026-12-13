@@ -10,6 +10,7 @@ jobs:
   contracts:
     name: TestLab ${{ matrix.target }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -21,7 +22,12 @@ jobs:
       - name: Build and run the TestLab test target
         env:
           TARGET: ${{ matrix.target }}
-        run: docker build --target test --progress=plain -f "testlab/deploy/Dockerfile.$TARGET" testlab
+        run: |
+          contexts=()
+          if [[ "$TARGET" == portal ]]; then
+            contexts+=(--build-context ci-scripts=./scripts/ci)
+          fi
+          docker build "${contexts[@]}" --target test --progress=plain -f "testlab/deploy/Dockerfile.$TARGET" testlab
       - name: Exercise the production portal in an isolated browser
         if: matrix.target == 'portal'
         run: docker build --target browser-test --progress=plain -f testlab/deploy/Dockerfile.portal testlab

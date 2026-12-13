@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -482,23 +483,25 @@ describe("4-tier RBAC, Four-Eyes criteria approval, soft archive, security_audit
       assert.equal(camp2.status, 429);
       assert.ok(Number(camp2.headers.get("retry-after") ?? "0") >= 1);
 
-      // SSE connection cap per principal (max 2) + slot release on abort
-      const ac1 = new AbortController();
-      const ac2 = new AbortController();
+      // Wait until the server has actually released the first SSE slot.
+      const firstStream = new AbortController();
+      const otherStreams = new AbortController();
       const sseHeaders = hdr(viewer.user_id);
-      const sse1 = await fetch(`${base}/api/stream`, { headers: sseHeaders, signal: ac1.signal });
-      const sse2 = await fetch(`${base}/api/stream`, { headers: sseHeaders, signal: ac2.signal });
-      assert.equal(sse1.status, 200);
-      assert.equal(sse2.status, 200);
-      const sse3 = await fetch(`${base}/api/stream`, { headers: sseHeaders });
-      assert.equal(sse3.status, 429);
-      ac1.abort();
-      await new Promise((r) => setTimeout(r, 40));
-      const ac4 = new AbortController();
-      const sse4 = await fetch(`${base}/api/stream`, { headers: sseHeaders, signal: ac4.signal });
-      assert.equal(sse4.status, 200);
-      ac2.abort();
-      ac4.abort();
+      const connect = (signal: AbortSignal) => fetch(`${base}/api/stream`, { headers: sseHeaders, signal });
+      try {
+        const request = once(server, "request");
+        assert.equal((await connect(firstStream.signal)).status, 200);
+        const [, firstResponse] = await request;
+        assert.equal((await connect(otherStreams.signal)).status, 200);
+        assert.equal((await connect(otherStreams.signal)).status, 429);
+        const closed = once(firstResponse, "close", { signal: AbortSignal.timeout(3000) });
+        firstStream.abort();
+        await closed;
+        assert.equal((await connect(otherStreams.signal)).status, 200);
+      } finally {
+        firstStream.abort();
+        otherStreams.abort();
+      }
 
       // Verify audit log contains role update, token creation, review, activation, and archive
       const auditRes = await fetch(`${base}/api/admin/audit-log?limit=50`, { headers: chairHdr });
@@ -514,7 +517,8 @@ describe("4-tier RBAC, Four-Eyes criteria approval, soft archive, security_audit
         assert.ok(entries.some((e) => e.action === expectedAction), `Missing audit action ${expectedAction}`);
       }
     } finally {
-      server.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
       store.close();
       rmSync(dir, { recursive: true, force: true });
     }

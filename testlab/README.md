@@ -40,7 +40,8 @@ Portal dostępny jest pod jednym wewnętrznym adresem:
 
 ```bash
 # Pełny powtarzalny build (npm ci), typecheck 10 pakietów i pakiet testów portalu oraz CLI
-docker build --target test --progress=plain -f testlab/deploy/Dockerfile.portal testlab
+# Test podpisu korzysta z tego samego skryptu co proces wydania.
+docker build --build-context ci-scripts=./scripts/ci --target test --progress=plain -f testlab/deploy/Dockerfile.portal testlab
 
 # Realne testy wykonawcy solvera (Python + telemetry.jsonl multi-GPU + weryfikator portalu)
 docker build --target test --progress=plain -f testlab/deploy/Dockerfile.solver testlab
