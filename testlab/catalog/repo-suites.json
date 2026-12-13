@@ -159,40 +159,121 @@
       ]
     },
     {
-      "scenario_id": "control-room-workspace-smoke",
-      "title": "Control Room Workspace & Viewport Smoke",
-      "goal": "Verify Control Room UI loads cleanly, exposes healthy WebGL canvas, and confirms live x-fullmag-build-identity.",
+      "scenario_id": "fullmag-control-room-smoke",
+      "title": "Fullmag Control Room — dymny test powłoki UI, palety komend i WebGL2",
+      "goal": "Zweryfikować załadowanie rzeczywistej aplikacji Fullmag Control Room po seedowaniu sesji OpenAPI v2, widoczność głównej powłoki i drzewa sceny, obsługę palety poleceń Command search, zdrowie kontekstu WebGL2 oraz pełną macierz rozdzielczości i motywów GuardianSuite.",
       "mode": "ui",
       "ui_scope": "interface_only",
       "target": "fullmag-control-room",
       "profile": "fullmag-chromium",
       "timeout_s": 180,
-      "catalog_tier": "exploratory",
+      "catalog_tier": "pr_gate",
       "test_level": "ui_e2e",
-      "purposes": ["smoke", "regression"],
+      "purposes": ["smoke", "pr_gate", "regression"],
       "product_area": "control_room",
       "evidence_tier": "runtime_api",
       "execution_adapter": "playwright_ui",
+      "webgl_profile": "swiftshader",
+      "ui_seed": {
+        "kind": "python_script",
+        "script_path": "fixtures/auto_seed.py"
+      },
+      "ui_guardian_policy": {
+        "quick_on_every_stage": true,
+        "full_matrix_stages": ["stage_2"],
+        "viewports": ["1920x1080", "1440x900", "1280x800", "1024x768", "720x1000"],
+        "themes": ["dark", "light"],
+        "check_reduced_transparency": true,
+        "fail_on_warning": false
+      },
       "watch_paths": [
         "apps/control-room/**",
         "crates/fullmag-api/**",
         "crates/fullmag-cli/**",
         "crates/fullmag-session/**",
         "crates/fullmag-build-info/**",
+        "testlab/adapters/fullmag-scenarios/fullmag-control-room-smoke/**",
         "pnpm-lock.yaml",
         "package.json"
       ],
       "steps": [
-        { "step_id": "open", "action": "Open Fullmag Control Room workspace and verify primary shell + WebGL viewport." }
+        {
+          "step_id": "stage_1",
+          "action": "Weryfikacja głównej powłoki Control Room, wyboru węzła Waveguide i aktywnego kontekstu WebGL2"
+        },
+        {
+          "step_id": "stage_2",
+          "action": "Otwarcie i zamknięcie palety poleceń Command search oraz pełna macierz GuardianSuite"
+        }
+      ],
+      "assertions": []
+    },
+    {
+      "scenario_id": "control-room-workspace-e2e",
+      "title": "Fullmag Control Room — pełny przebieg E2E: edycja staged w Inspectorze, siatka FEM, solver i GuardianSuite",
+      "goal": "Zweryfikować wieloetapowy przepływ pracy Control Room z sesją FEM CPU: wybór obiektu Waveguide, edycję Ms w trybie staged z zachowaniem tożsamości korzenia DOM .fm-inspector i awansem scene_revision, budowę siatki współdzielonej FEM, uruchomienie solvera z wykresem analizy oraz pełną macierz rozdzielczości i motywów GuardianSuite.",
+      "mode": "ui",
+      "ui_scope": "interface_and_solver",
+      "target": "fullmag-control-room",
+      "profile": "fullmag-chromium",
+      "timeout_s": 300,
+      "catalog_tier": "release_gate",
+      "test_level": "ui_e2e",
+      "purposes": ["regression", "release_gate"],
+      "product_area": "control_room",
+      "evidence_tier": "runtime_solver",
+      "execution_adapter": "playwright_ui",
+      "requested_lane": "fem_cpu",
+      "webgl_profile": "swiftshader",
+      "ui_seed": {
+        "kind": "python_script",
+        "script_path": "fixtures/auto_seed.py"
+      },
+      "ui_guardian_policy": {
+        "quick_on_every_stage": true,
+        "full_matrix_stages": ["stage_2", "stage_3", "stage_4"],
+        "viewports": ["1920x1080", "1440x900", "1280x800", "1024x768", "720x1000"],
+        "themes": ["dark", "light"],
+        "check_reduced_transparency": true,
+        "fail_on_warning": false
+      },
+      "watch_paths": [
+        "apps/control-room/**",
+        "crates/fullmag-api/**",
+        "crates/fullmag-cli/**",
+        "crates/fullmag-session/**",
+        "crates/fullmag-mesh*/**",
+        "crates/fullmag-fem-*/**",
+        "crates/fullmag-runner/**",
+        "backends/fem/**",
+        "testlab/adapters/fullmag-scenarios/control-room-workspace-e2e/**",
+        "pnpm-lock.yaml",
+        "package.json"
+      ],
+      "steps": [
+        {
+          "step_id": "stage_1",
+          "action": "Wybór falowodu Waveguide i zatwierdzenie Ms = 860 kA/m w Inspectorze z zachowaniem korzenia DOM"
+        },
+        {
+          "step_id": "stage_2",
+          "action": "Przejście do zakładki Mesh i zbudowanie siatki współdzielonej FEM"
+        },
+        {
+          "step_id": "stage_3",
+          "action": "Uruchomienie relaksacji FEM CPU w zakładce Study i weryfikacja pola 3D WebGL2"
+        },
+        {
+          "step_id": "stage_4",
+          "action": "Przełączenie na zakładkę Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
+        }
       ],
       "assertions": [
         {
-          "assertion_id": "main_visible",
-          "step_id": "open",
-          "kind": "ui.visible",
-          "locator": { "role": "main" },
-          "expected": true,
-          "description": "Primary Control Room workspace shell is visible."
+          "assertion_id": "solver_ok",
+          "step_id": "stage_3",
+          "kind": "solver.completed",
+          "description": "Przebieg relaksacji FEM CPU uruchomiony z poziomu Control Room kończy się statusem completed i powiązanym target_execution_id."
         }
       ]
     },

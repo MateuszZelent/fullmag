@@ -1,30 +1,79 @@
 schema_version: testlab/v1
 scenario_id: fullmag-control-room-smoke
-title: "Fullmag Control Room — dymny test powłoki UI"
-goal: "Zweryfikować załadowanie rzeczywistej aplikacji Fullmag Control Room dla wybranego checkoutu, widoczność głównej powłoki i paska stanu oraz przełączenie motywu."
+title: "Fullmag Control Room — dymny test powłoki UI, palety komend i WebGL2"
+goal: "Zweryfikować załadowanie rzeczywistej aplikacji Fullmag Control Room po seedowaniu sesji OpenAPI v2, widoczność głównej powłoki i drzewa sceny, obsługę palety poleceń Command search, zdrowie kontekstu WebGL2 oraz pełną macierz rozdzielczości i motywów GuardianSuite."
 mode: ui
 ui_scope: interface_only
 entrypoint: scenario.spec.ts
 target: fullmag-control-room
 profile: fullmag-chromium
 timeout_s: 180
+webgl_profile: swiftshader
+ui_seed:
+  kind: python_script
+  script_path: fixtures/auto_seed.py
+ui_guardian_policy:
+  quick_on_every_stage: true
+  full_matrix_stages:
+    - stage_2
+  viewports:
+    - "1920x1080"
+    - "1440x900"
+    - "1280x800"
+    - "1024x768"
+    - "720x1000"
+  themes:
+    - dark
+    - light
+  check_reduced_transparency: true
+  fail_on_warning: false
 inputs: []
 steps:
-  - step_id: s1
-    action: "Otwórz /workspace w uruchomionym kontenerze Fullmag Control Room i poczekaj na główną powłokę."
-  - step_id: s2
-    action: "Otwórz paletę poleceń Command search w Fullmag Control Room i sprawdź jej widoczność."
-assertions:
-  - assertion_id: a1
-    step_id: s1
-    kind: ui.visible
-    locator:
-      role: main
-    expected: true
-  - assertion_id: a2
-    step_id: s2
-    kind: ui.visible
-    locator:
-      role: button
-      name: Command search
-    expected: true
+  - step_id: stage_1
+    action: "Weryfikacja głównej powłoki Control Room, wyboru węzła Waveguide i aktywnego kontekstu WebGL2"
+  - step_id: stage_2
+    action: "Otwarcie i zamknięcie palety poleceń Command search oraz pełna macierz GuardianSuite"
+assertions: []
+ui_stages:
+  - stage_id: stage_1
+    title: "Weryfikacja głównej powłoki Control Room, wyboru węzła Waveguide i aktywnego kontekstu WebGL2"
+    setup_actions: []
+    seal_action:
+      kind: click
+      target:
+        strategy: scene_node
+        label: Waveguide
+        node_kind: object
+    barriers:
+      - kind: workspace_state_settled
+    assertions:
+      - kind: dom_visible
+        target:
+          strategy: aria_role
+          role: main
+        expected: true
+      - kind: viewport_3d_healthy
+        min_pixel_entropy_bits: 0.15
+    guardian_checkpoint: quick
+  - stage_id: stage_2
+    title: "Otwarcie i zamknięcie palety poleceń Command search oraz pełna macierz GuardianSuite"
+    setup_actions:
+      - kind: click
+        target:
+          strategy: aria_role
+          role: button
+          name: Command search
+    seal_action:
+      kind: press_key
+      key: Escape
+    barriers: []
+    assertions:
+      - kind: dom_visible
+        target:
+          strategy: aria_role
+          role: button
+          name: Command search
+        expected: true
+      - kind: viewport_3d_healthy
+        min_pixel_entropy_bits: 0.15
+    guardian_checkpoint: full_matrix

@@ -20347,6 +20347,12 @@ export class TestLabStore {
         watch_paths: entry.watch_paths ?? [],
         catalog_managed: true,
         catalog_tier: catalogTier,
+        ...(entry.webgl_profile !== undefined ? { webgl_profile: entry.webgl_profile } : {}),
+        ...(entry.ui_seed !== undefined ? { ui_seed: entry.ui_seed } : {}),
+        ...(entry.ui_stages !== undefined ? { ui_stages: entry.ui_stages } : {}),
+        ...(entry.ui_guardian_policy !== undefined
+          ? { ui_guardian_policy: entry.ui_guardian_policy }
+          : {}),
       };
 
       const targetStatus = shouldQualify ? "active" : "draft";

@@ -1,0 +1,146 @@
+schema_version: testlab/v1
+scenario_id: control-room-workspace-e2e
+title: "Fullmag Control Room — pełny przebieg E2E: edycja staged w Inspectorze, siatka FEM, solver i GuardianSuite"
+goal: "Zweryfikować wieloetapowy przepływ pracy Control Room z sesją FEM CPU: wybór obiektu Waveguide, edycję Ms w trybie staged z zachowaniem tożsamości korzenia DOM .fm-inspector i awansem scene_revision, budowę siatki współdzielonej FEM, uruchomienie solvera z wykresem analizy oraz pełną macierz rozdzielczości i motywów GuardianSuite."
+mode: ui
+ui_scope: interface_and_solver
+entrypoint: scenario.spec.ts
+target: fullmag-control-room
+profile: fullmag-chromium
+timeout_s: 300
+webgl_profile: swiftshader
+ui_seed:
+  kind: python_script
+  script_path: fixtures/auto_seed.py
+ui_guardian_policy:
+  quick_on_every_stage: true
+  full_matrix_stages:
+    - stage_2
+    - stage_3
+    - stage_4
+  viewports:
+    - "1920x1080"
+    - "1440x900"
+    - "1280x800"
+    - "1024x768"
+    - "720x1000"
+  themes:
+    - dark
+    - light
+  check_reduced_transparency: true
+  fail_on_warning: false
+inputs: []
+steps:
+  - step_id: stage_1
+    action: "Wybór falowodu Waveguide i zatwierdzenie Ms = 860 kA/m w Inspectorze z zachowaniem korzenia DOM"
+  - step_id: stage_2
+    action: "Przejście do zakładki Mesh i zbudowanie siatki współdzielonej FEM"
+  - step_id: stage_3
+    action: "Uruchomienie relaksacji FEM CPU w zakładce Study i weryfikacja pola 3D WebGL2"
+  - step_id: stage_4
+    action: "Przełączenie na zakładkę Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
+assertions:
+  - assertion_id: solver_ok
+    step_id: stage_3
+    kind: solver.completed
+    description: "Przebieg relaksacji FEM CPU uruchomiony z poziomu Control Room kończy się statusem completed i powiązanym target_execution_id."
+ui_stages:
+  - stage_id: stage_1
+    title: "Wybór falowodu Waveguide i zatwierdzenie Ms = 860 kA/m w Inspectorze z zachowaniem korzenia DOM"
+    setup_actions:
+      - kind: click
+        target:
+          strategy: scene_node
+          label: Waveguide
+          node_kind: object
+      - kind: click
+        target:
+          strategy: aria_role
+          scope: "#fm-inspector"
+          role: tab
+          name: Material
+      - kind: numeric_commit
+        target:
+          strategy: form_label
+          scope: "#fm-inspector"
+          label: Saturation magnetization
+        value: "860"
+        commit_via: Enter
+    seal_action:
+      kind: inspector_apply
+      target:
+        strategy: aria_role
+        scope: "#fm-inspector"
+        role: button
+        name: Apply
+        exact: true
+      assert_dom_root_preserved: true
+    barriers:
+      - kind: scene_revision_advance
+        min_delta: 1
+    assertions:
+      - kind: inspector_clean
+        scope: "#fm-inspector"
+    guardian_checkpoint: quick
+  - stage_id: stage_2
+    title: "Przejście do zakładki Mesh i zbudowanie siatki współdzielonej FEM"
+    setup_actions:
+      - kind: click
+        target:
+          strategy: aria_role
+          role: tab
+          name: Mesh
+          exact: true
+    seal_action:
+      kind: click
+      target:
+        strategy: action_id
+        action_id: mesh.build-shared-domain
+    barriers:
+      - kind: mesh_build_completed
+        timeout_ms: 60000
+      - kind: field_revision_rendered
+    assertions:
+      - kind: viewport_3d_healthy
+        min_pixel_entropy_bits: 0.35
+    guardian_checkpoint: full_matrix
+  - stage_id: stage_3
+    title: "Uruchomienie relaksacji FEM CPU w zakładce Study i weryfikacja pola 3D WebGL2"
+    setup_actions:
+      - kind: click
+        target:
+          strategy: aria_role
+          role: tab
+          name: Study
+          exact: true
+    seal_action:
+      kind: click
+      target:
+        strategy: action_id
+        action_id: study.run
+    barriers:
+      - kind: simulation_run_completed
+        timeout_ms: 180000
+      - kind: field_revision_rendered
+    assertions:
+      - kind: viewport_3d_healthy
+        min_pixel_entropy_bits: 0.35
+    guardian_checkpoint: full_matrix
+  - stage_id: stage_4
+    title: "Przełączenie na zakładkę Charts i weryfikacja wykresu ECharts oraz pełnej macierzy GuardianSuite"
+    setup_actions: []
+    seal_action:
+      kind: click
+      target:
+        strategy: aria_role
+        role: tab
+        name: Charts
+        exact: true
+    barriers:
+      - kind: workspace_state_settled
+    assertions:
+      - kind: echarts_non_empty
+        target:
+          strategy: scoped_testid
+          testid: live-chart-stage
+    guardian_checkpoint: full_matrix
