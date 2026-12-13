@@ -1,0 +1,1165 @@
+{
+  "document": {
+    "path": "docs/physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "Brak węzłowej przestrzeni MFEM P1."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "Brak węzłowej przestrzeni MFEM P1."
+    }
+  ],
+  "equations": [
+    {
+      "id": "gpu-orbit-llgs",
+      "symbols": [
+        "H",
+        "H0",
+        "Hc",
+        "Hs",
+        "theta",
+        "omega",
+        "t",
+        "m",
+        "F",
+        "gamma",
+        "alpha",
+        "T",
+        "J"
+      ],
+      "sources": [
+        "2A",
+        "2B",
+        "2C"
+      ]
+    },
+    {
+      "id": "gpu-orbit-chart",
+      "symbols": [
+        "m",
+        "m0",
+        "s",
+        "E",
+        "q",
+        "D"
+      ],
+      "sources": [
+        "2A",
+        "2B",
+        "2C"
+      ]
+    },
+    {
+      "id": "gpu-orbit-hbm",
+      "symbols": [
+        "R",
+        "h",
+        "b",
+        "r",
+        "S",
+        "gamma",
+        "D",
+        "H",
+        "omega",
+        "omega0",
+        "nu",
+        "q",
+        "alpha",
+        "m",
+        "F",
+        "avg"
+      ],
+      "sources": [
+        "2A",
+        "2B",
+        "2C"
+      ]
+    },
+    {
+      "id": "gpu-orbit-constraints",
+      "symbols": [
+        "j",
+        "w",
+        "q",
+        "qs",
+        "a",
+        "I",
+        "mu0",
+        "Ms",
+        "V",
+        "gamma",
+        "i",
+        "avg"
+      ],
+      "sources": [
+        "2A",
+        "2C"
+      ]
+    },
+    {
+      "id": "gpu-orbit-palc",
+      "symbols": [
+        "p",
+        "x0",
+        "x1",
+        "x",
+        "W",
+        "dl"
+      ],
+      "sources": [
+        "2B",
+        "palc"
+      ]
+    },
+    {
+      "id": "gpu-orbit-power",
+      "symbols": [
+        "PJ",
+        "Pa",
+        "gamma",
+        "j",
+        "a",
+        "H",
+        "T",
+        "alpha",
+        "m",
+        "avg"
+      ],
+      "sources": [
+        "2C"
+      ]
+    },
+    {
+      "id": "gpu-orbit-bloch",
+      "symbols": [
+        "C",
+        "i",
+        "rep",
+        "imag",
+        "Q",
+        "pos",
+        "M",
+        "K",
+        "P",
+        "B",
+        "Wm",
+        "Cp",
+        "Hex",
+        "Hd",
+        "m",
+        "mu0",
+        "var",
+        "adj"
+      ],
+      "sources": [
+        "field"
+      ]
+    },
+    {
+      "id": "gpu-orbit-hill",
+      "symbols": [
+        "g",
+        "F",
+        "m",
+        "H",
+        "var",
+        "gamma",
+        "alpha",
+        "T",
+        "U",
+        "A",
+        "omega",
+        "h",
+        "k",
+        "Kf",
+        "v",
+        "mu",
+        "rho",
+        "imag"
+      ],
+      "sources": [
+        "hill",
+        "2C"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "m",
+      "latex": "\\mathbf m",
+      "meaning": "Zredukowana magnetyzacja",
+      "si_unit": "1"
+    },
+    {
+      "id": "t",
+      "latex": "t",
+      "meaning": "Czas",
+      "si_unit": "\\mathrm{s}"
+    },
+    {
+      "id": "theta",
+      "latex": "\\theta",
+      "meaning": "Faza",
+      "si_unit": "\\mathrm{rad}"
+    },
+    {
+      "id": "omega",
+      "latex": "\\omega",
+      "meaning": "Częstość kątowa orbity",
+      "si_unit": "\\mathrm{rad\\,s^{-1}}"
+    },
+    {
+      "id": "omega0",
+      "latex": "\\omega_0",
+      "meaning": "Stała skala częstości",
+      "si_unit": "\\mathrm{rad\\,s^{-1}}"
+    },
+    {
+      "id": "gamma",
+      "latex": "\\gamma_0",
+      "meaning": "Dodatnia stała żyromagnetyczna dla pola H",
+      "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}"
+    },
+    {
+      "id": "alpha",
+      "latex": "\\alpha",
+      "meaning": "Tłumienie Gilberta",
+      "si_unit": "1"
+    },
+    {
+      "id": "H",
+      "latex": "\\mathbf H",
+      "meaning": "Pole całkowite",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "H0",
+      "latex": "\\mathbf H_0",
+      "meaning": "Pole statyczne wraz z oddziaływaniami wewnętrznymi",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "Hc",
+      "latex": "\\mathbf H_c",
+      "meaning": "Kwadratura kosinusowa",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "Hs",
+      "latex": "\\mathbf H_s",
+      "meaning": "Kwadratura sinusowa",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "T",
+      "latex": "\\mathbf T",
+      "meaning": "Moment prądowy w jawnej postaci LLGS",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "J",
+      "latex": "J",
+      "meaning": "Podpisana gęstość prądu",
+      "si_unit": "\\mathrm{A\\,m^{-2}}"
+    },
+    {
+      "id": "F",
+      "latex": "\\mathbf F",
+      "meaning": "Pełna prędkość z równania ruchu",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "q",
+      "latex": "\\mathbf q",
+      "meaning": "Współrzędne w mapie Lamberta",
+      "si_unit": "1"
+    },
+    {
+      "id": "s",
+      "latex": "s",
+      "meaning": "Czynnik poprzeczny mapy",
+      "si_unit": "1"
+    },
+    {
+      "id": "E",
+      "latex": "E",
+      "meaning": "Para ortonormalnych wektorów stycznych do bieguna",
+      "si_unit": "1"
+    },
+    {
+      "id": "m0",
+      "latex": "\\mathbf m_0",
+      "meaning": "Ustalony biegun mapy",
+      "si_unit": "1"
+    },
+    {
+      "id": "D",
+      "latex": "D",
+      "meaning": "Jakobian mapy",
+      "si_unit": "1"
+    },
+    {
+      "id": "b",
+      "latex": "b_h",
+      "meaning": "Rzeczywista funkcja bazowa",
+      "si_unit": "1"
+    },
+    {
+      "id": "h",
+      "latex": "h",
+      "meaning": "Indeks harmonicznej lub funkcji bazowej",
+      "si_unit": "1"
+    },
+    {
+      "id": "r",
+      "latex": "\\mathbf r",
+      "meaning": "Bezwymiarowe residuum punktowe właściwego reżimu",
+      "si_unit": "1"
+    },
+    {
+      "id": "R",
+      "latex": "\\mathbf R_h",
+      "meaning": "Współczynnik rzutu residuum",
+      "si_unit": "1"
+    },
+    {
+      "id": "S",
+      "latex": "S",
+      "meaning": "Obrót w płaszczyźnie o kąt prosty",
+      "si_unit": "1"
+    },
+    {
+      "id": "nu",
+      "latex": "\\nu",
+      "meaning": "Dodatkowa niewiadoma fazowa 2A",
+      "si_unit": "1"
+    },
+    {
+      "id": "j",
+      "latex": "j",
+      "meaning": "Indeks aktywnego spinu",
+      "si_unit": "1"
+    },
+    {
+      "id": "i",
+      "latex": "i",
+      "meaning": "Indeks węzła albo spinu w sumie",
+      "si_unit": "1"
+    },
+    {
+      "id": "w",
+      "latex": "w_j",
+      "meaning": "Znormalizowana waga spinu",
+      "si_unit": "1"
+    },
+    {
+      "id": "a",
+      "latex": "a_j",
+      "meaning": "Waga działania spinu",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "qs",
+      "latex": "\\mathbf q_{*,j}",
+      "meaning": "Współrzędne fazowej orbity odniesienia",
+      "si_unit": "1"
+    },
+    {
+      "id": "I",
+      "latex": "\\mathcal I",
+      "meaning": "Docelowe działanie",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "mu0",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{N\\,A^{-2}}"
+    },
+    {
+      "id": "Ms",
+      "latex": "M_{s,j}",
+      "meaning": "Magnetyzacja nasycenia",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "V",
+      "latex": "V_j",
+      "meaning": "Objętość węzłowa",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "p",
+      "latex": "\\mathbf p",
+      "meaning": "Zorientowana sieczna",
+      "si_unit": "1"
+    },
+    {
+      "id": "W",
+      "latex": "W",
+      "meaning": "Metryka kontynuacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "x",
+      "latex": "\\mathbf x",
+      "meaning": "Stan korektora po skalowaniu",
+      "si_unit": "1"
+    },
+    {
+      "id": "x0",
+      "latex": "\\mathbf x_0",
+      "meaning": "Poprzednia kotwica",
+      "si_unit": "1"
+    },
+    {
+      "id": "x1",
+      "latex": "\\mathbf x_1",
+      "meaning": "Bieżąca kotwica",
+      "si_unit": "1"
+    },
+    {
+      "id": "dl",
+      "latex": "\\Delta l",
+      "meaning": "Krok pseudołuku",
+      "si_unit": "1"
+    },
+    {
+      "id": "PJ",
+      "latex": "P_J",
+      "meaning": "Średnia moc dostarczona przez prąd",
+      "si_unit": "\\mathrm{W}"
+    },
+    {
+      "id": "Pa",
+      "latex": "P_\\alpha",
+      "meaning": "Średnia moc tracona przez tłumienie",
+      "si_unit": "\\mathrm{W}"
+    },
+    {
+      "id": "Q",
+      "latex": "\\mathbf Q",
+      "meaning": "Wektor Blocha perturbacji",
+      "si_unit": "\\mathrm{rad\\,m^{-1}}"
+    },
+    {
+      "id": "pos",
+      "latex": "\\mathbf r_i",
+      "meaning": "Położenie węzła",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "rep",
+      "latex": "r(i)",
+      "meaning": "Reprezentant klasy węzła",
+      "si_unit": "1"
+    },
+    {
+      "id": "C",
+      "latex": "C",
+      "meaning": "Rozwinięcie magnetyzacji z klas periodycznych",
+      "si_unit": "1"
+    },
+    {
+      "id": "Cp",
+      "latex": "C_\\phi",
+      "meaning": "Rozwinięcie potencjału z klas swobodnych",
+      "si_unit": "1"
+    },
+    {
+      "id": "M",
+      "latex": "M",
+      "meaning": "Masa magnetyczna ważona magnetyzacją nasycenia",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "K",
+      "latex": "K",
+      "meaning": "Sztywność z materiałowym współczynnikiem wymiany",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "P",
+      "latex": "P",
+      "meaning": "Sztywność skalarnego potencjału",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "B",
+      "latex": "B",
+      "meaning": "Operator obciążenia równania Poissona",
+      "si_unit": "\\mathrm{A\\,m}"
+    },
+    {
+      "id": "Wm",
+      "latex": "W_m",
+      "meaning": "Skupiona masa magnetyczna klas",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "Hex",
+      "latex": "\\delta\\mathbf H_{\\rm ex}",
+      "meaning": "Przyrost pola wymiany",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "Hd",
+      "latex": "\\delta\\mathbf H_{\\rm d}",
+      "meaning": "Przyrost pola demagnetyzacyjnego",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "g",
+      "latex": "\\mathbf g",
+      "meaning": "Iloczyn wektorowy magnetyzacji i pola",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "U",
+      "latex": "U",
+      "meaning": "Okresowy reper styczny",
+      "si_unit": "1"
+    },
+    {
+      "id": "A",
+      "latex": "A",
+      "meaning": "Generator w ruchomej bazie",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "k",
+      "latex": "k",
+      "meaning": "Indeks harmonicznej w splotach",
+      "si_unit": "1"
+    },
+    {
+      "id": "Kf",
+      "latex": "K_f",
+      "meaning": "Obcięcie harmoniczne Hilla",
+      "si_unit": "1"
+    },
+    {
+      "id": "v",
+      "latex": "\\mathbf v_h",
+      "meaning": "Harmoniczna stycznego wektora Floqueta",
+      "si_unit": "1"
+    },
+    {
+      "id": "mu",
+      "latex": "\\mu",
+      "meaning": "Wykładnik Floqueta",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rho",
+      "latex": "\\rho",
+      "meaning": "Mnożnik Floqueta",
+      "si_unit": "1"
+    },
+    {
+      "id": "imag",
+      "latex": "\\mathrm i",
+      "meaning": "Jednostka urojona",
+      "si_unit": "1"
+    },
+    {
+      "id": "avg",
+      "latex": "\\langle\\cdot\\rangle",
+      "meaning": "Średnia po fazie, zachowuje jednostkę argumentu",
+      "si_unit": "1"
+    },
+    {
+      "id": "var",
+      "latex": "\\delta",
+      "meaning": "Wariacja przy ustalonym prądzie i fazie, zachowuje jednostkę argumentu",
+      "si_unit": "1"
+    },
+    {
+      "id": "adj",
+      "latex": "\\dagger",
+      "meaning": "Sprzężenie hermitowskie, zachowuje jednostkę argumentu",
+      "si_unit": "1"
+    }
+  ],
+  "sources": [
+    {
+      "id": "dsl2A",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_nonlinear_dispersion",
+      "responsibility": "Python, etap 2A"
+    },
+    {
+      "id": "dsl2B",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_nonlinear_frequency_response",
+      "responsibility": "Python, etap 2B"
+    },
+    {
+      "id": "dsl2C",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_nonlinear_auto_oscillator",
+      "responsibility": "Python, etap 2C"
+    },
+    {
+      "id": "dsl3",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_floquet_stability",
+      "responsibility": "Python, etap 3"
+    },
+    {
+      "id": "example",
+      "path": "examples/fem_floquet_larmor_stability_gpu.py",
+      "symbol": "study",
+      "responsibility": "Przykład 2A GPU i Tier 3"
+    },
+    {
+      "id": "dispatch",
+      "path": "crates/fullmag-runner/src/solver_runtime/registry.rs",
+      "symbol": "resolve_fem_nonlinear_orbit_runtime",
+      "responsibility": "Wybór realizacji etapu"
+    },
+    {
+      "id": "ir",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "NonlinearOrbitParametersIR",
+      "responsibility": "Opis nieliniowej orbity"
+    },
+    {
+      "id": "2A",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp",
+      "symbol": "bool evaluate_residual",
+      "responsibility": "Wzorzec działania i fazy 2A"
+    },
+    {
+      "id": "2B",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp",
+      "symbol": "continue_driven_orbit_branch",
+      "responsibility": "Wzorzec kontynuacji 2B"
+    },
+    {
+      "id": "2C",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "bool materialize_and_certify",
+      "responsibility": "Wzorzec LLGS i mocy 2C"
+    },
+    {
+      "id": "palc",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp",
+      "symbol": "continue_autonomous_current_branch",
+      "responsibility": "Wzorzec PALC po prądzie"
+    },
+    {
+      "id": "field",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp",
+      "symbol": "bool prepare_periodic_bloch_demag",
+      "responsibility": "Wzorzec redukcji P2"
+    },
+    {
+      "id": "hill",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "solve_floquet_hill",
+      "responsibility": "Wzorzec obcięć i widma"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "study.engine",
+        "type": "str",
+        "default": "auto",
+        "si_unit": "1",
+        "validation": "fem",
+        "meaning": "Rodzina solvera",
+        "backend_support": "FEM P1",
+        "problem_ir": "backend_policy.requested_backend"
+      },
+      {
+        "python": "study.device",
+        "type": "str",
+        "default": "auto",
+        "si_unit": "1",
+        "validation": "gpu lub cpu albo auto",
+        "meaning": "Intencja urządzenia",
+        "backend_support": "FEM P1",
+        "problem_ir": "problem_meta.runtime_metadata.runtime_selection.device"
+      },
+      {
+        "python": "study.device.precision",
+        "type": "str",
+        "default": "double",
+        "si_unit": "1",
+        "validation": "double",
+        "meaning": "Precyzja wykonania",
+        "backend_support": "FEM P1",
+        "problem_ir": "backend_policy.execution_precision"
+      },
+      {
+        "python": "study.mode",
+        "type": "str",
+        "default": "strict",
+        "si_unit": "1",
+        "validation": "strict dla GPU",
+        "meaning": "Polityka wykonania",
+        "backend_support": "FEM P1",
+        "problem_ir": "problem_meta.runtime_metadata.runtime_selection.execution_mode"
+      },
+      {
+        "python": "stage_id",
+        "type": "str lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Unikalny identyfikator lub automatyczny",
+        "meaning": "Nazwa etapu w grafie",
+        "backend_support": "FEM P1",
+        "problem_ir": "stages[].stage_id"
+      },
+      {
+        "python": "2A.seed_angle_rad",
+        "type": "float",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{rad}",
+        "validation": "W przedziale $(0,\\pi)$",
+        "meaning": "Kąt startowego stożka",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.seed_angle_rad"
+      },
+      {
+        "python": "2A.frequency_seed_rad_s",
+        "type": "float",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{rad\\,s^{-1}}",
+        "validation": "Dodatnia, skończona",
+        "meaning": "Częstość startowego stożka",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.frequency_seed_rad_s"
+      },
+      {
+        "python": "2A.action_target_j_s",
+        "type": "float lub None",
+        "default": "działanie stożka",
+        "si_unit": "\\mathrm{J\\,s}",
+        "validation": "Dodatnie, skończone",
+        "meaning": "Działanie docelowe orbity",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.action_target_j_s"
+      },
+      {
+        "python": "2A.harmonics",
+        "type": "int",
+        "default": "8",
+        "si_unit": "1",
+        "validation": "Co najmniej jeden",
+        "meaning": "Rząd obcięcia współrzędnych kanonicznych",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.harmonics"
+      },
+      {
+        "python": "2A.phase_samples",
+        "type": "int lub None",
+        "default": "max(8K+1, 64)",
+        "si_unit": "1",
+        "validation": "Co najmniej $4K+1$",
+        "meaning": "Liczba faz projekcji",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.phase_samples"
+      },
+      {
+        "python": "2A.validation_samples",
+        "type": "int lub None",
+        "default": "2M+1",
+        "si_unit": "1",
+        "validation": "Co najmniej $2M+1$ dla $M$ faz projekcji",
+        "meaning": "Liczba faz niezależnej kontroli LLG",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.validation_samples"
+      },
+      {
+        "python": "2A.output_phase_count",
+        "type": "int",
+        "default": "64",
+        "si_unit": "1",
+        "validation": "Co najmniej $2K+1$",
+        "meaning": "Liczba zapisywanych faz cyklu",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.output_phase_count"
+      },
+      {
+        "python": "2A.llg_residual_rtol",
+        "type": "float",
+        "default": "1e-8",
+        "si_unit": "1",
+        "validation": "W przedziale $(0,1)$",
+        "meaning": "Próg względnego pełnego residuum",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.llg_residual_rtol"
+      },
+      {
+        "python": "2A.waveguide",
+        "type": "WaveguideOrbit lub None",
+        "default": "None",
+        "si_unit": "\\mathrm{m},\\ \\mathrm{rad\\,m^{-1}},\\ \\mathrm{J\\,s\\,m^{-1}}",
+        "validation": "Przekrój P1 i prawoskrętny układ, wektor falowy równoległy do osi, magnetyzacja referencyjna zgodna z siatką",
+        "meaning": "Orbita fali biegnącej przy ustalonym $k$",
+        "backend_support": "FEM CPU",
+        "problem_ir": "study.waveguide"
+      },
+      {
+        "python": "2B.method",
+        "type": "Literal[\"hbm_s2\"]",
+        "default": "\"hbm_s2\"",
+        "si_unit": "1",
+        "validation": "Jedyna dozwolona wartość to `\"hbm_s2\"`",
+        "meaning": "Metoda bilansu harmonicznych we współrzędnych sferycznych",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.method"
+      },
+      {
+        "python": "2B.frequency_start_hz, frequency_stop_hz",
+        "type": "float",
+        "default": "wymagane",
+        "si_unit": "\\mathrm{Hz}",
+        "validation": "Skończone, dodatnie, różne, także $2\\pi f$ musi być skończone, kolejność wyznacza kierunek gałęzi",
+        "meaning": "Zakres częstotliwości i kierunek śledzenia gałęzi",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.driven_response.{frequency_start_hz,frequency_stop_hz}"
+      },
+      {
+        "python": "2B.excitation_field_a_per_m",
+        "type": "tuple[float,float,float]",
+        "default": "wymagane",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "Skończone składowe, razem z wektorem sinusowym pole nie może być zerowe",
+        "meaning": "Kosinusowy wektor pola RF w osiach laboratoryjnych",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.driven_response.excitation_field_a_per_m"
+      },
+      {
+        "python": "2B.excitation_quadrature_field_a_per_m",
+        "type": "tuple[float,float,float] | None",
+        "default": "None (normalizowane do (0,0,0))",
+        "si_unit": "\\mathrm{A\\,m^{-1}}",
+        "validation": "Skończone składowe",
+        "meaning": "Sinusowy wektor RF, razem z kosinusem definiuje polaryzację",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.driven_response.excitation_quadrature_field_a_per_m"
+      },
+      {
+        "python": "2B.excitation_phase_rad",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{rad}",
+        "validation": "Skończona wartość",
+        "meaning": "Wspólne przesunięcie fazy obu kwadratur RF",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.driven_response.excitation_phase_rad"
+      },
+      {
+        "python": "2B.continuation",
+        "type": "fm.PalcContinuationPolicy | Mapping[str, object] | None",
+        "default": "`None` (polityka domyślna)",
+        "si_unit": "1",
+        "validation": "`0 < min_arc_step <= initial_arc_step <= max_arc_step <= 2`, `max_steps` 1–10000, `newton_rtol` $(0,1)$, iteracje 1–200",
+        "meaning": "Predyktor-korektor PALC",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.driven_response.continuation"
+      },
+      {
+        "python": "2B.continuation.initial_arc_step, min_arc_step, max_arc_step",
+        "type": "float",
+        "default": "`0.01`, `1e-5`, `0.05`",
+        "si_unit": "1",
+        "validation": "Skończone, spełniają wspólny porządek i górny limit 2",
+        "meaning": "Początkowa, minimalna i maksymalna długość łuku",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.driven_response.continuation.*"
+      },
+      {
+        "python": "2B.continuation.max_steps",
+        "type": "int",
+        "default": "160",
+        "si_unit": "1",
+        "validation": "Liczba całkowita 1–10000",
+        "meaning": "Górna granica zaakceptowanych kroków kontynuacji",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.driven_response.continuation.max_steps"
+      },
+      {
+        "python": "2B.continuation.newton_rtol",
+        "type": "float",
+        "default": "1e-10",
+        "si_unit": "1",
+        "validation": "Skończone w $(0,1)$",
+        "meaning": "Względna tolerancja korektora Newtona",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.driven_response.continuation.newton_rtol"
+      },
+      {
+        "python": "2B.continuation.max_newton_iterations",
+        "type": "int",
+        "default": "20",
+        "si_unit": "1",
+        "validation": "Liczba całkowita 1–200",
+        "meaning": "Limit iteracji korektora",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.driven_response.continuation.max_newton_iterations"
+      },
+      {
+        "python": "2B.harmonics",
+        "type": "int",
+        "default": "5",
+        "si_unit": "1",
+        "validation": "Dodatnia liczba całkowita wspierana przez solver",
+        "meaning": "Najwyższy rząd współczynników harmonicznych",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.harmonics"
+      },
+      {
+        "python": "2B.phase_samples",
+        "type": "int | None",
+        "default": "`None` (domyślnie $\\max(8K+1,64)$)",
+        "si_unit": "1",
+        "validation": "Co najmniej $4K+1$",
+        "meaning": "Siatka fazowa projekcji harmonicznej",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.phase_samples"
+      },
+      {
+        "python": "2B.validation_samples",
+        "type": "int | None",
+        "default": "`None` (domyślnie $2M_t+1$)",
+        "si_unit": "1",
+        "validation": "Gęsta niezależna siatka, co najmniej $2M_t+1$ z przesunięciem fazy",
+        "meaning": "Niezależny audyt pełnego LLG",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.validation_samples"
+      },
+      {
+        "python": "2B.output_phase_count",
+        "type": "int",
+        "default": "64",
+        "si_unit": "1",
+        "validation": "Co najmniej $2K+1$",
+        "meaning": "Liczba faz zapisywanych dla orbity każdego zaakceptowanego punktu",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.output_phase_count"
+      },
+      {
+        "python": "2B.llg_residual_rtol",
+        "type": "float",
+        "default": "1e-8",
+        "si_unit": "1",
+        "validation": "Skończone w $(0,1)$",
+        "meaning": "Próg certyfikacji względnego pełnego residuum LLG",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.llg_residual_rtol"
+      },
+      {
+        "python": "2C.seed_angle_rad",
+        "type": "float",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{rad}",
+        "validation": "Kąt skończony w $(0,\\pi)$.",
+        "meaning": "Kąt stożka startowego pierwszej kotwicy.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.seed_angle_rad"
+      },
+      {
+        "python": "2C.frequency_seed_rad_s",
+        "type": "float",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{rad\\,s^{-1}}",
+        "validation": "Wartość skończona i dodatnia.",
+        "meaning": "Przybliżona częstość kątowa pierwszej kotwicy. Solver dobiera częstość orbity.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.frequency_seed_rad_s"
+      },
+      {
+        "python": "2C.current_density_a_per_m2",
+        "type": "float",
+        "default": "wymagany",
+        "si_unit": "\\mathrm{A\\,m^{-2}}",
+        "validation": "Skończona, niezerowa i zgodna z wybranym źródłem momentu.",
+        "meaning": "Gęstość prądu stałego ze znakiem w pierwszej kotwicy.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.auto_oscillator.current_density_a_per_m2"
+      },
+      {
+        "python": "2C.power_balance_rtol",
+        "type": "float",
+        "default": "1e-6",
+        "si_unit": "1",
+        "validation": "Wartość skończona w $(0,1)$.",
+        "meaning": "Górna granica względnego niezbilansowania mocy.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.auto_oscillator.power_balance_rtol"
+      },
+      {
+        "python": "2C.second_current_density_a_per_m2",
+        "type": "float lub None",
+        "default": "None",
+        "si_unit": "\\mathrm{A\\,m^{-2}}",
+        "validation": "Skończona, niezerowa, inna niż pierwsza, o tym samym znaku.",
+        "meaning": "Gęstość prądu w drugiej, niezależnej kotwicy.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.auto_oscillator.second_current_density_a_per_m2"
+      },
+      {
+        "python": "2C.second_seed_angle_rad",
+        "type": "float lub None",
+        "default": "None",
+        "si_unit": "\\mathrm{rad}",
+        "validation": "Kąt skończony w $(0,\\pi)$.",
+        "meaning": "Kąt startowy drugiej kotwicy.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.auto_oscillator.second_seed_angle_rad"
+      },
+      {
+        "python": "2C.second_frequency_seed_rad_s",
+        "type": "float lub None",
+        "default": "None",
+        "si_unit": "\\mathrm{rad\\,s^{-1}}",
+        "validation": "Wartość skończona i dodatnia.",
+        "meaning": "Przybliżona częstość kątowa drugiej kotwicy.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.auto_oscillator.second_frequency_seed_rad_s"
+      },
+      {
+        "python": "2C.continuation",
+        "type": "PalcContinuationPolicy lub Mapping lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Wymaga kompletu parametrów drugiej kotwicy i poprawnych granic kroków.",
+        "meaning": "Korektor pseudołukowy i sterowanie krokiem.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.auto_oscillator.continuation"
+      },
+      {
+        "python": "2C.harmonics",
+        "type": "int",
+        "default": "8",
+        "si_unit": "1",
+        "validation": "Liczba całkowita $K\\geq 1$.",
+        "meaning": "Liczba zachowanych harmonicznych dodatnich współrzędnych na sferze.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.harmonics"
+      },
+      {
+        "python": "2C.phase_samples",
+        "type": "int lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "$M\\geq 4K+1$. Domyślnie $\\max(8K+1,64)$.",
+        "meaning": "Liczba faz projekcji harmonicznej.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.phase_samples"
+      },
+      {
+        "python": "2C.validation_samples",
+        "type": "int lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Co najmniej $2M+1$, domyślnie $2M+1$.",
+        "meaning": "Liczba niezależnych próbek do sprawdzenia pełnego LLGS.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.validation_samples"
+      },
+      {
+        "python": "2C.output_phase_count",
+        "type": "int",
+        "default": "64",
+        "si_unit": "1",
+        "validation": "Co najmniej $2K+1$.",
+        "meaning": "Liczba zapisanych równomiernych faz bez powtórzenia początku okresu.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.output_phase_count"
+      },
+      {
+        "python": "2C.llg_residual_rtol",
+        "type": "float",
+        "default": "1e-8",
+        "si_unit": "1",
+        "validation": "Wartość skończona w $(0,1)$.",
+        "meaning": "Próg względnego residuum pełnego trójskładowego LLGS.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.llg_residual_rtol"
+      },
+      {
+        "python": "3.orbit_stage_id",
+        "type": "str",
+        "default": "wymagany",
+        "si_unit": "1",
+        "validation": "Niepusty identyfikator wcześniejszego etapu HBM 2A, 2B, 2C albo TW-Bloch-S2 2A.",
+        "meaning": "Źródło okresowego stanu FEM. Dla 2B natywny runner ponownie wiąże obie kwadratury RF, skrót parametrów fizycznych, właściwą siatkę MeshIR i `periodic_mesh_certificate_v6`.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.orbit_stage_id"
+      },
+      {
+        "python": "3.arc_step_selector",
+        "type": "str | Sequence[int]",
+        "default": "last",
+        "si_unit": "1",
+        "validation": "last, all albo rosnąca lista indeksów FRC lub gałęzi prądowej 2C.",
+        "meaning": "Wybór punktów z kontynuacji PALC.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.arc_step_selector"
+      },
+      {
+        "python": "3.modulation_q_grid",
+        "type": "Sequence[Sequence[float]]",
+        "default": "[(0, 0, 0)]",
+        "si_unit": "\\mathrm{rad\\,m^{-1}}",
+        "validation": "Wektory muszą być skończone i różne. W falowodzie 2A TW każdy wektor jest osiowy. W skończonym HBM jedynym sektorem jest Q=0. W periodycznym 2B wektor leży w przestrzeni translacji komórki P1.",
+        "meaning": "Sektor zaburzenia wykorzystuje pełną transformację węzłową $C(Q)$. W 2B Q pozostaje stałe dla wszystkich harmonicznych czasowych.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.modulation_q_grid"
+      },
+      {
+        "python": "3.hill_harmonics",
+        "type": "int | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "1..31, co najmniej rząd źródła, ograniczenie pamięci FEM.",
+        "meaning": "Obcięcie szeregu Floqueta.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.hill_harmonics"
+      },
+      {
+        "python": "3.num_exponents",
+        "type": "int",
+        "default": "12",
+        "si_unit": "1",
+        "validation": "1..256 i najwyżej rozmiar przestrzeni stycznej.",
+        "meaning": "Liczba wiodących wykładników.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.num_exponents"
+      },
+      {
+        "python": "3.goldstone_multiplier_tol",
+        "type": "float",
+        "default": "1e-06",
+        "si_unit": "1",
+        "validation": "(0, 1e-2].",
+        "meaning": "Tolerancja neutralnego mnożnika dla autonomicznych 2A i 2C przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone’a, także w Γ.",
+        "backend_support": "FEM P1 FP64",
+        "problem_ir": "study.goldstone_multiplier_tol"
+      }
+    ]
+  }
+}
