@@ -1582,7 +1582,7 @@ async function verifyZoomChartViewport(page, canvas) {
 
 async function verifyNoVisibleErrorNotifications(page) {
   const visibleErrors = page.locator(
-    ".fm-notifications__toast[data-kind='error']:visible, .fm-toast[data-variant='error']:visible",
+    '.fm-toast[data-variant="error"]:visible',
   );
   const count = await visibleErrors.count();
   if (count > 0) {

@@ -818,7 +818,6 @@ function SharedGeometrySpecPanel({
   /* ── Standard Chrome Callbacks & Code Preview Dialog ── */
   const [codePreview, setCodePreview] = useState<GeometryCodePreviewState | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
-  const [statusToast, setStatusToast] = useState<string | null>(null);
 
   const handleSelectNode = useCallback(
     (next: Omit<Selection, "moduleSource">) => {
@@ -846,10 +845,6 @@ function SharedGeometrySpecPanel({
     },
     [],
   );
-
-  const handleNotify = useCallback((title: string, description?: string) => {
-    setStatusToast(description ? `${title}: ${description}` : title);
-  }, []);
 
   const handleCopyCodePreview = useCallback(() => {
     if (codePreview) {
@@ -891,7 +886,6 @@ function SharedGeometrySpecPanel({
         onFitView={handleFitView}
         onFocusField={(key) => controller.focusField(key as keyof ObjectGeometrySpecDraft & string)}
         onHideInspector={handleHideInspector}
-        onNotify={handleNotify}
         onOpenCodePreview={handleOpenCodePreview}
         onParseErrorChange={controller.setParseError}
         onPatchDraft={handlePatchDraft}
@@ -903,12 +897,6 @@ function SharedGeometrySpecPanel({
 
       {revisionConflictPhase !== null ? (
         <span className="sr-only" data-revision-conflict="true" />
-      ) : null}
-
-      {statusToast ? (
-        <span className="sr-only" role="status">
-          {statusToast}
-        </span>
       ) : null}
 
       <GeometryCodePreviewDialog

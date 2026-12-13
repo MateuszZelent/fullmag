@@ -24,5 +24,13 @@ export const overlayManifest: ModuleManifest = {
       },
     ],
   },
-  listens: ["mesh:build-confirm-requested", "mesh:topology-rendered"],
+  // MeshBuildDialog still listens to mesh lifecycle events; shell toasts moved to KernelNotificationBridge.
+  listens: [
+    "command:submitted",
+    "mesh:build-confirm-requested",
+    "mesh:build-observation-requested",
+    "mesh:build-submitted",
+    "mesh:build-observed",
+    "mesh:topology-rendered",
+  ],
 };

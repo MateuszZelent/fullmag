@@ -18,9 +18,12 @@ export {
   type InspectorSectionProps,
 } from "./InspectorSection";
 export {
+  inferInspectorToastVariant,
   InspectorTemplate,
+  notifyInspectorToast,
   sanitizeInspectorFacts,
   StatePill,
+  type InspectorNotifyOptions,
   type InspectorTemplateProps,
 } from "./InspectorTemplate";
 export {

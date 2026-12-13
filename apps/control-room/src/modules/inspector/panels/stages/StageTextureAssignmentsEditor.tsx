@@ -37,6 +37,7 @@ import { InspectorGroup } from "../../primitives/InspectorGroup";
 import {
   InspectorSection,
   inspectorValuesEqual,
+  notifyInspectorToast,
   type InspectorActionContext,
   type InspectorSpec,
 } from "../../template";
@@ -489,7 +490,7 @@ function StageTextureCoreSubform({
       selectNode: () => undefined,
       fitView: () => undefined,
       openCodePreview: () => undefined,
-      notify: () => undefined,
+      notify: notifyInspectorToast,
     }),
     [
       baselineDraft,

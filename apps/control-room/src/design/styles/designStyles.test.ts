@@ -558,17 +558,22 @@ describe("control-room design styles", () => {
     expect(themeCss).toContain('[data-theme="light"]');
   });
 
-  it("styles resource failures as bounded danger notifications", () => {
-    const notificationsCss = readAppFile(
-      "src/design/styles/dialog-notifications.css",
-    );
+  it("styles unified toast notifications as bounded responsive top-layer cards", () => {
+    const toastCss = readAppFile("src/design/styles/toast.css");
+    const globalsCss = readAppFile("app/globals.css");
 
-    expect(notificationsCss).toContain(
-      '.fm-notifications__toast[data-kind="error"]',
-    );
-    expect(notificationsCss).toContain("var(--fm-danger)");
-    expect(notificationsCss).toContain("max-height:");
-    expect(notificationsCss).toContain("overflow-y: auto;");
+    expect(globalsCss).toContain('toast.css" layer(fm-primitives)');
+    expect(globalsCss).not.toContain("dialog-notifications.css");
+    expect(toastCss).toContain('.fm-toast[data-variant="error"]');
+    expect(toastCss).toContain("var(--fm-danger)");
+    expect(toastCss).toContain("max-block-size:");
+    expect(toastCss).toContain("overflow-y: auto;");
+    expect(toastCss).toContain("color-mix(in oklab");
+    expect(toastCss).toContain("@container fm-toast");
+    expect(toastCss).toContain("@starting-style");
+    expect(toastCss).toContain("prefers-reduced-motion: no-preference");
+    expect(toastCss).toContain("forced-colors: active");
+    expect(toastCss).toContain("env(safe-area-inset-");
   });
 
   it("keeps Inspector select indicators token-aware", () => {

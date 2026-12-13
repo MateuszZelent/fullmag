@@ -912,19 +912,25 @@ async function verifyFixtureResourceFailureGuard(browser) {
     await page.goto("data:text/html,<html><body></body></html>");
     await assertNoRecordedFixtureResourceFailures(page);
     await page.evaluate(() => {
-      // Match NotificationsView's rendered output, independently of the real
+      // Match ToastHost's rendered output, independently of the real
       // measurement pages; never clear their recorded failures.
-      const notification = document.createElement("output");
-      notification.className = "fm-notifications__toast";
-      notification.setAttribute("data-kind", "error");
+      const toast = document.createElement("article");
+      toast.className = "fm-toast";
+      toast.setAttribute("data-variant", "error");
+      toast.setAttribute("data-toast-source", "resource");
+      const body = document.createElement("div");
+      body.className = "fm-toast__body";
       const title = document.createElement("strong");
+      title.className = "fm-toast__title";
       title.textContent = "Resource load failed";
-      const detail = document.createElement("span");
+      const detail = document.createElement("p");
+      detail.className = "fm-toast__description";
       detail.textContent = "Injected guard control. Log resource:load-failed resource-hook.";
-      notification.append(title, detail);
-      document.body.appendChild(notification);
+      body.append(title, detail);
+      toast.append(body);
+      document.body.appendChild(toast);
     });
-    await page.locator('output.fm-notifications__toast[data-kind="error"]').waitFor({ state: "visible" });
+    await page.locator('article.fm-toast[data-variant="error"]').waitFor({ state: "visible" });
     await page.waitForFunction(() => window.__FM_FEM_AUDIT_RESOURCE_FAILURES__?.length === 1);
     const assertRejected = async () => {
       try {
@@ -936,7 +942,7 @@ async function verifyFixtureResourceFailureGuard(browser) {
       throw new Error("Fixture resource failure guard accepted the injected notification.");
     };
     await assertRejected();
-    await page.locator("output.fm-notifications__toast").evaluate((notification) => notification.remove());
+    await page.locator("article.fm-toast").evaluate((toast) => toast.remove());
     await assertRejected();
     if (errors.length) throw new Error(`Resource failure guard control emitted API errors: ${errors.join("\n")}`);
     return { detectedNotificationCount: 1, rejectedWhileVisible: true, retainedAfterRemoval: true };
@@ -969,14 +975,23 @@ async function installFixtureResourceFailureAudit(page, errors) {
     const failures = [];
     window.__FM_FEM_AUDIT_RESOURCE_FAILURES__ = failures;
     new MutationObserver(() => {
-      for (const toast of document.querySelectorAll("output.fm-notifications__toast")) {
+      for (const toast of document.querySelectorAll("article.fm-toast")) {
         const text = toast.textContent ?? "";
-        const failed = toast.getAttribute("data-kind") === "error" || text.includes("resource:load-failed");
+        const failed =
+          toast.getAttribute("data-variant") === "error" ||
+          toast.getAttribute("data-toast-source") === "resource" ||
+          text.includes("resource:load-failed");
         if (failed && !failures.includes(text) && failures.length < 16) {
           failures.push(text);
         }
       }
-    }).observe(document, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["data-kind"] });
+    }).observe(document, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["data-variant", "data-toast-source"],
+    });
   });
   return abortedRequests;
 }

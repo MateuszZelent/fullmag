@@ -1116,7 +1116,6 @@ export function FrozenSpinsEditor({
         onHideInspector={() => {
           kernel.layout.setPanelVisible?.("right", false);
         }}
-        onNotify={() => undefined}
         onOpenCodePreview={() => undefined}
         onParseErrorChange={() => undefined}
         onPatchDraft={(partial) => setDraft((current) => ({ ...current, ...partial }))}
