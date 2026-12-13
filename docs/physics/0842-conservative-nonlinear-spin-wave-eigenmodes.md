@@ -294,7 +294,7 @@ W przekroju falowodu macierz równania potencjału zależy od kwadratu osiowej l
 | FDM CPU | Model referencyjny dla stanów komórkowych, w tym fali biegnącej w wielowarstwie. Integracja z natywnym backendem stanowi kolejny etap. |
 | FDM GPU | Planowany solver macierzowo swobodny. |
 | FEM CPU | Natywny tor P1/FP64 dla okresowych orbit w pełnej geometrii bez periodycznych par węzłów. Operator przekrojowy P1 obsługuje falę biegnącą przy ustalonym $k$. Kwalifikacja obejmuje oddzielne przypadki dla obu geometrii. |
-| FEM GPU | Planowana integracja z natywną realizacją FEM. |
+| FEM GPU | Skończony układ P1 FP64 bez demagnetyzacji. Natywny HBM-S2 w trybie `strict`, z kontrolą fazy i działania oraz osobnym sprawdzeniem pełnego LLG. Przykład i dowody wykonania zawiera [nota 0853](0853-fem-gpu-nonlinear-orbits-and-floquet.md). |
 
 
 (python-api)=
@@ -410,12 +410,19 @@ Funkcja referencyjna przyjmuje pole jako wywołanie Pythona i działa lokalnie. 
 (round-trip-and-failure-semantics)=
 ## Semantyka wykonania i błędów
 
-Requested intent określa model zachowawczy, działanie i rozdzielczość fazową. Resolved execution etapu to FP64 FEM CPU. Planer odrzuca m.in. wymaganie GPU, aktywne tłumienie i momenty prądowe. Zarr zapisuje pełne pole magnetyzacji dla punktów jednego okresu wraz z certyfikatem. Dla HBM zapis zawiera zrealizowany plan pola FEM w `resolved_fem_orbit_plan.json` oraz jego skrót SHA-256 w manifeście. Referencja działa jako lokalna funkcja CPU. Validation errors obejmują niezgodność kształtów i jednostkowej normy, złą częstotliwość początkową lub niepoprawne harmoniczne. Unsupported combinations w tej funkcji obejmują niekonserwatywne pola RF i momenty prądowe. Brak zbieżności albo opuszczenie mapy zgłaszane jest jako `OrbitConvergenceError`.
+Requested intent określa model zachowawczy, działanie i rozdzielczość fazową. Resolved execution wskazuje faktycznie wybrane urządzenie i FEM w FP64. Urządzenie `auto` zachowuje wybór CPU. Dla jawnego żądania GPU wymagane są obsługiwane pola i skończona geometria HBM. Aktywne tłumienie, momenty prądowe i próba uruchomienia TW-Bloch-S2 na GPU powodują odmowę. Zarr zapisuje pełne pole magnetyzacji dla punktów jednego okresu wraz z certyfikatem. Dla HBM zapis zawiera zrealizowany plan pola FEM w `resolved_fem_orbit_plan.json` oraz jego skrót SHA-256 w manifeście. Referencja działa jako lokalna funkcja CPU. Validation errors obejmują niezgodność kształtów i jednostkowej normy, złą częstotliwość początkową lub niepoprawne harmoniczne. Unsupported combinations w tej funkcji obejmują niekonserwatywne pola RF i momenty prądowe. Brak zbieżności albo opuszczenie mapy zgłaszane jest jako `OrbitConvergenceError`.
 
 Przed zapisem orbity FEM program weryfikuje pełną siatkę faz. Dla aktywnych węzłów odchylenie kwadratu normy zredukowanej magnetyzacji od jedności nie może przekraczać $2\times10^{-8}$. W pełnym modelu 3D węzły nieaktywne zachowują wartość referencyjną. Na przekroju falowodu węzły należące wyłącznie do powietrza zachowują wektor zerowy. Próbki niespełniające tych warunków powodują błąd przed publikacją. Program odmawia zapisu w razie kolizji z magazynem lub metadanymi wcześniejszej orbity.
 
 (validation)=
 ## Weryfikacja
+
+Dla [sesji CLI na GPU](../../examples/fem_floquet_larmor_stability_gpu.py)
+z polem 18 mT, stożkiem 0,65 rad i początkowym błędem częstości 2%
+otrzymano $3{,}167024212585625\cdot 10^9$ rad/s. Dla pełnego widma
+sprawdzono osobno [28 mnożników](../../examples/validation/fem_floquet_larmor_full_gpu.py)
+z uwzględnieniem krotności P1. Parametry i granice tych pomiarów podaje
+[nota 0853](0853-fem-gpu-nonlinear-orbits-and-floquet.md).
 
 Testy obejmują stożek Larmora, niezależne całkowanie anizotropowej orbity makrospinu, odrzucenie fałszywej zbieżności przy $K=2$, falę wymienną o niezerowym $k$ oraz niezależną integrację wszystkich 24 spinów anharmonicznej fali biegnącej. Dla warstw sprawdzono granicę Kittela, harmoniczne demagnetyzacji i odwrócenie wektora falowego z DMI.
 
@@ -431,7 +438,7 @@ Próba FEM CPU w zarządzanym backendzie dla stożka $65^\circ$ z częstością 
 
 Dwie dodatkowe próby FEM CPU z $K_1=1.7\cdot10^4\,\mathrm{J/m^3}$, $M_s=8\cdot10^5\,\mathrm{A/m}$ i $B_0=18\,\mathrm{mT}$ dały $\omega(35^\circ)=9.292394225\cdot10^9\,\mathrm{rad/s}$ oraz $\omega(70^\circ)=5.724546890\cdot10^9\,\mathrm{rad/s}$. Oba wyniki zgadzają się z $\omega=\gamma_0[B_0+2K_1\cos\theta/M_s]/\mu_0$. Niezależne względne residua z eksportów są poniżej $2.5\cdot10^{-15}$. Test natywny z innym działaniem docelowym sprawdza korektę kształtu orbity. Trzy natywne przypadki fali wymiennej sprawdzają znak wektora falowego dla $k=0$ i $k=\pm5\cdot10^7\,\mathrm{rad/m}$. Niezależny test pola porównuje składowe poprzeczne i osiowe z układem P1 dla skończonego obszaru powietrza.
 
-Publiczny skan FEM CPU wykonał trzy etapy w jednym przebiegu. Dla $k=\pm5\cdot10^7\,\mathrm{rad/m}$ i $\theta=0.8\,\mathrm{rad}$ uzyskano $\omega=1.312686144\cdot10^{10}\,\mathrm{rad/s}$, a dla dodatniego $k$ i $\theta=0.5\,\mathrm{rad}$ uzyskano $\omega=1.571258945\cdot10^{10}\,\mathrm{rad/s}$. Wszystkie trzy eksporty zawierają po 24 fazy i dają niezależne względne residua poniżej $2.5\cdot10^{-15}$. Tory GPU pozostają planowane.
+Publiczny skan FEM CPU wykonał trzy etapy w jednym przebiegu. Dla $k=\pm5\cdot10^7\,\mathrm{rad/m}$ i $\theta=0.8\,\mathrm{rad}$ uzyskano $\omega=1.312686144\cdot10^{10}\,\mathrm{rad/s}$, a dla dodatniego $k$ i $\theta=0.5\,\mathrm{rad}$ uzyskano $\omega=1.571258945\cdot10^{10}\,\mathrm{rad/s}$. Wszystkie trzy eksporty zawierają po 24 fazy i dają niezależne względne residua poniżej $2.5\cdot10^{-15}$. Wariant fali biegnącej na GPU pozostaje poza zakresem.
 
 (limitations)=
 ## Ograniczenia
@@ -477,3 +484,5 @@ Wykorzystany korektor gęsty jest przeznaczony dla małych układów. Pojedynczy
 | `packages/fullmag-py/tests/test_nonlinear_eigenmodes.py` | `test_light_spin_cannot_hide_a_conservative_fourfold_anisotropy` | Odtwarza przypadek z małą wagą i anizotropią czterokrotną w referencji CPU. |
 | `backends/fem/cpu/frequency_domain/nonlinear/orbit_residual.hpp` | `local_relative_defect` | Sprawdza lokalne residuum wektorowe ze skalą całej orbity przy małej prędkości. |
 | `backends/fem/tests/frequency_domain/conservative_orbit_contract.cpp` | `bool small_volume_cannot_hide_local_fourfold_error` | Bada odrzucenie odpowiedzi z nierozwiązaną składową od anizotropii czterokrotnej. |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/harmonic_balance.cu` | `solve_conservative_orbit` | Korektor CUDA, warunki fazy i działania oraz niezależna weryfikacja. |
+| `examples/validation/check_fem_2a_larmor.py` | `check_larmor_2a` | Kontrola próbek, pola wymiany P1 i widma z krotnościami. |
