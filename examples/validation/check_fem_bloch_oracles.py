@@ -7,19 +7,21 @@ published per-stage artifact path; no Fullmag or native solver module is loaded.
 from __future__ import annotations
 
 import argparse
+import cmath
 import hashlib
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any
 
 if __package__:
     from ._fem_spectral_certificates import (
-        check_hill_certificates, check_nep_certificates, check_slab_fields, read_nep_plan,
+        bounded, check_hill_certificates, check_nep_certificates, check_slab_fields, read_nep_plan,
     )
 else:
     from _fem_spectral_certificates import (
-        check_hill_certificates, check_nep_certificates, check_slab_fields, read_nep_plan,
+        bounded, check_hill_certificates, check_nep_certificates, check_slab_fields, read_nep_plan,
     )
 
 MU0 = 4.0e-7 * math.pi
@@ -35,101 +37,134 @@ def relative_error(actual: complex, expected: complex) -> float:
     return abs(actual - expected) / max(abs(expected), 1.0)
 
 
+def _waveguide_lines(q: float, omega: float, d_omega: float, k0: float, beta: float, k: int) -> list[complex]:
+    """Raw exchange exponents of the right P1 triangle with consistent mass."""
+    lines = []
+    # In the closed parallel frame, a rotating-frame sideband occupies h±1.
+    # Both harmonics must fit in the coarser of the two Hill truncations.
+    for h in range(1 - k, k):
+        p = q + h * k0
+        drift = 2.0 * d_omega * math.cos(beta) * k0 * p - h * omega
+        for transverse in (0.0, 12.0, 36.0):
+            a = p**2 + transverse / (20.0e-9)**2
+            split = d_omega * cmath.sqrt(a * ((k0 * math.sin(beta))**2 - a))
+            lines.append(1j * drift + split)
+            # At Gamma the Jordan block has just one phase eigenvector.
+            if split != 0:
+                lines.append(1j * drift - split)
+    return lines
+
+
+def _axial_q(vector: Any) -> float:
+    require(
+        isinstance(vector, list) and len(vector) == 3
+        and all(type(x) in (float, int) and math.isfinite(x) for x in vector)
+        and vector[:2] == [0.0, 0.0],
+        f"invalid axial waveguide vector {vector!r}",
+    )
+    return vector[2]
+
+
+def _digest(value: Any) -> str:
+    require(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None, "invalid SHA-256")
+    return value
+
+
 def check_floquet(folder: Path) -> None:
     q_m = 1.0e7
+    expected_qs = {0.0, q_m, -q_m, 2 * q_m, -2 * q_m}
     k0 = -5.0e7
-    theta = 0.8
+    beta = 0.8
     ms = 800.0e3
     aex = 13.0e-12
     bias_t = 0.018
     d_omega = 2.0 * GAMMA0 * aex / (MU0 * ms)
-    # D_omega already includes gamma, so add its exchange contribution directly.
-    omega_p = GAMMA0 * bias_t / MU0 + d_omega * k0**2 * math.cos(theta)
-    def growing_exponent(q: float, harmonic: int) -> complex:
-        sideband = q + harmonic * k0
-        growth = d_omega * abs(sideband) * math.sqrt((math.sin(theta) * k0) ** 2 - sideband**2)
-        drift = 2.0 * d_omega * math.cos(theta) * k0 * sideband - harmonic * omega_p
-        return complex(growth, drift)
-
-    targets = {
-        (0.0, 0.0, +q_m): (growing_exponent(+q_m, 0),),
-        (0.0, 0.0, -q_m): (growing_exponent(-q_m, 0),),
-        (0.0, 0.0, +2 * q_m): (growing_exponent(+2 * q_m, 0), growing_exponent(+2 * q_m, 1)),
-        (0.0, 0.0, -2 * q_m): (growing_exponent(-2 * q_m, 0), growing_exponent(-2 * q_m, -1)),
-    }
+    omega_p = GAMMA0 * bias_t / MU0 + d_omega * k0**2 * math.cos(beta)
+    tolerance = 1.0e-8 * omega_p
 
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    require(manifest.get("state") == "completed", "Floquet manifest is not completed")
-    require(manifest.get("resolved_backend") == "fem", "Floquet result is not FEM")
-    require(manifest.get("resolved_device") == "cpu", "Floquet result is not CPU")
-    require(manifest.get("resolved_precision") == "double", "Floquet result is not FP64")
-    require(manifest.get("exponent_representation") == "raw_fixed_q", "fixed-Q exponents were wrapped")
-    require(manifest.get("carrier_wave_number_rad_per_m") == k0, "carrier wave number changed")
+    for name, value in {
+        "schema_version": "fullmag.floquet_stability.v1", "state": "completed", "failure": None,
+        "resolved_backend": "fem", "requested_device": "cpu", "resolved_device": "cpu",
+        "resolved_precision": "double", "engine": "fem_cpu_waveguide_fixed_q_fourier_hill",
+        "exponent_representation": "raw_fixed_q", "spectra": "spectra.jsonl",
+        "carrier_wave_number_rad_per_m": k0, "carrier_phase_convention": "theta=omega_p*t-k0*x",
+        "fourier_convention": "exp(mu*t-i*Q*x) W(theta) sum_h eta_h exp(+i*h*theta)",
+        "source_orbit_kind": "tw_bloch_s2_conservative_nnm", "source_orbit_stage_id": "exchange_orbit",
+    }.items():
+        require(name in manifest and manifest[name] == value, f"unexpected TW manifest {name}")
+    _digest(manifest.get("source_physics_sha256"))
+    params = manifest["parameters"]
     require(
-        manifest.get("source_orbit_kind") == "tw_bloch_s2_conservative_nnm",
-        "source is not the conservative TW-Bloch S2 orbit",
+        params.get("orbit_stage_id") == manifest["source_orbit_stage_id"]
+        and params.get("orbit_method") == "tw_bloch_s2" and params.get("arc_step_selector") == "last"
+        and params.get("goldstone_multiplier_tol") == 1.0e-6,
+        "wrong waveguide orbit or phase tolerance",
     )
-
+    k, count = params.get("hill_harmonics"), params.get("num_exponents")
+    require(type(k) is int and k == 3 and type(count) is int and count == 2, "wrong requested Hill band or count")
+    grid = params.get("modulation_q_grid")
+    require(
+        isinstance(grid, list) and len(grid) == len(expected_qs) and {_axial_q(v) for v in grid} == expected_qs,
+        "wrong signed Q grid in waveguide request",
+    )
     records = [
         json.loads(line)
         for line in (folder / "spectra.jsonl").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    require(len(records) == len(targets) + 1, f"wrong number of Q records: {len(records)}")
-    by_q: dict[tuple[float, float, float], dict[str, Any]] = {}
+    n = manifest.get("sample_count")
+    require(type(n) is int and n == len(records) == len(grid), "wrong number of waveguide records")
+    growing: dict[float, list[complex]] = {}
+    source = None
     for record in records:
-        q = tuple(float(component) for component in record["modulation_q_rad_per_m"])
-        require(len(q) == 3, f"malformed modulation vector {q!r}")
-        require(q not in by_q, f"duplicate modulation vector {q!r}")
-        require(
-            math.isclose(
-                float(record["modulation_q_axial_rad_per_m"]), q[2], rel_tol=0.0, abs_tol=1.0e-9
-            ),
-            f"signed axial Q disagrees with global Q in radians per metre: {record!r}",
-        )
-        omega = record["pump_angular_frequency_rad_s"]
+        q = _axial_q(record.get("modulation_q_rad_per_m"))
+        require(q in expected_qs and q not in growing, f"unexpected or duplicate Q={q}")
+        axial = record.get("modulation_q_axial_rad_per_m")
+        require(type(axial) in (int, float) and axial == q, f"axial and global Q disagree at Q={q}")
+        index = record.get("source_point_index")
+        require(type(index) is int and index == 0, "wrong waveguide orbit point")
+        omega = bounded(record.get("pump_angular_frequency_rad_s"), "TW frequency", math.inf)
         require(math.isclose(omega, omega_p, rel_tol=1.0e-8), f"wrong TW carrier frequency at Q={q}")
+        identity = (
+            _digest(record.get("source_point_certificate_sha256")),
+            _digest(record.get("source_phase_samples_sha256")),
+            bounded(record.get("source_relative_llg_residual"), "TW source residual", 1.0e-8),
+            omega,
+        )
+        if source is None:
+            source = identity
+        require(source == identity, f"inconsistent source orbit at Q={q}")
         analysis = record["analysis"]
         check_hill_certificates(
-            analysis, temporal_replicas=False, goldstone=(q == (0.0, 0.0, 0.0)),
-            omega=omega, num_exponents=2, saved_phases=24,
+            analysis, temporal_replicas=False, goldstone=(q == 0.0),
+            omega=omega, num_exponents=count, saved_phases=24,
         )
         require(analysis["active_node_count"] == 3, "expected a single P1 triangle")
-        require(analysis["hill_harmonics"] == 3, "expected the K=3 traveling-wave example")
-        by_q[q] = analysis
-    expected_qs = {(0.0, 0.0, 0.0), *targets}
-    require(set(by_q) == expected_qs, f"signed Q sectors differ: {sorted(by_q)}")
+        require(analysis["hill_harmonics"] == k, "wrong waveguide Hill band")
 
-    # The Hill solver publishes leading-growth-limited exponents. At Gamma a
-    # different exact neutral mode can be ahead of the phase tangent, so use
-    # its dedicated Goldstone certificate rather than assuming mode ordering.
-
-    matched: dict[tuple[float, float, float], list[complex]] = {}
-    tolerance = 2.0e-5
-    for q, expected_roots in targets.items():
-        analysis = by_q[q]
-        available = [complex(*pair) for pair in analysis["exponents_per_s"]]
-        matched[q] = []
-        for expected in expected_roots:
-            index = min(range(len(available)), key=lambda i: relative_error(available[i], expected))
-            actual = available.pop(index)
-            matched[q].append(actual)
-            error = relative_error(actual, expected)
+        # Each line must be physical and have the correct growth rank. Do not
+        # impose an order on tied neutral modes or identify mu modulo i*omega.
+        lines = _waveguide_lines(q, omega_p, d_omega, k0, beta, k)
+        expected_growth = sorted((z.real for z in lines), reverse=True)[:count]
+        actual = sorted((complex(*v) for v in analysis["exponents_per_s"]), key=lambda z: -z.real)
+        for mu, growth in zip(actual, expected_growth, strict=True):
+            require(abs(mu.real - growth) <= tolerance, f"wrong leading growth at Q={q}: {mu}")
+            nearest = min(range(len(lines)), key=lambda i: abs(lines[i] - mu))
+            expected = lines.pop(nearest)
             require(
-                error <= tolerance,
-                f"Q={q}: unstable exponent {actual} differs from analytic {expected} by {error:.3g}",
+                abs(mu - expected) <= tolerance,
+                f"Q={q}: raw exponent {mu} has no distinct exchange mode, nearest is {expected}",
             )
-        require(analysis["leading_exponent_sign"] == "positive", f"expected unstable exchange mode at Q={q}")
+        growing[q] = [z for z in actual if z.real > tolerance]
 
     for q in (q_m, 2 * q_m):
-        plus = matched[(0.0, 0.0, +q)]
-        minus = matched[(0.0, 0.0, -q)]
         require(
-            all(relative_error(a.conjugate(), b) <= tolerance for a, b in zip(plus, minus)),
-            f"negative-Q spectrum is not the signed conjugate of positive Q at |Q|={q}",
+            all(abs(a.conjugate() - b) <= 2 * tolerance for a, b in zip(growing[q], growing[-q], strict=True)),
+            f"growing lines at opposite Q are not conjugate at |Q|={q}",
         )
-    require(abs(matched[(0.0, 0.0, 2 * q_m)][0].imag) > 0.5 * omega_p, "raw exponent was wrapped")
-    print("PASS Tier 3: signed Q, distinct growing sidebands, Gamma Goldstone and Hill residuals")
+    require(abs(growing[2 * q_m][0].imag) > 0.5 * omega_p, "raw exponent was wrapped")
+    print("PASS Tier 3: five signed Q sectors, ten raw P1 exchange modes, Gamma Goldstone and Hill residuals")
 
 
 def complex_poly_roots_at_crossing(
