@@ -29,7 +29,7 @@ def fingerprint(root, tracked=None):
 
     def visit(directory):
         for path in sorted(directory.iterdir()):
-            if path.name in {"node_modules", "dist"}:
+            if path.name in {"node_modules", "dist", ".env", "__pycache__"} or path.suffix == ".pyc":
                 continue
             if directory == root and (path.name == ".DS_Store" or path.suffix in {
                 ".tsbuildinfo", ".sqlite", ".sqlite-wal", ".sqlite-shm",
