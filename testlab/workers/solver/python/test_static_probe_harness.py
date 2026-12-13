@@ -48,11 +48,11 @@ class StaticProbeHarnessTests(unittest.TestCase):
             self.rows.append([dict(step=0, time=0., dt=0., mx=direction[0], my=direction[1], mz=0.)])
         self.hook = Mock(return_value={"observables": {}})
 
-    def execute(self, *, change=None, binary=False, receipt=True):
+    def execute(self, *, change=None, binary=False, receipt=True, workspace=False):
         fixture = self
 
         def write(root, problem):
-            idx = [s.stage_id for s in fixture.stages].index(root.name)
+            idx = int(root.name.removeprefix("stage_"))
             meta, proof = native_records(root, run_id=fixture.ids[idx], gpu=None)
             meta["problem_meta"]["runtime_metadata"].update(problem.runtime_metadata)
             if "static_field_probe" in problem.runtime_metadata:
@@ -83,7 +83,7 @@ class StaticProbeHarnessTests(unittest.TestCase):
         def run_bin(cmd, **kwargs):
             payload = runpy.run_path(cmd[1])
             root = Path(cmd[cmd.index("--output-dir") + 1])
-            expected = next(stage.default_until_seconds for stage in self.stages if stage.stage_id == root.name)
+            expected = self.stages[int(root.name.removeprefix("stage_"))].default_until_seconds
             self.assertEqual(payload["DEFAULT_UNTIL"], expected)
             write(root, payload["problem"])
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"workspace_dir": str(root)}), "")
@@ -105,8 +105,10 @@ class StaticProbeHarnessTests(unittest.TestCase):
               patch("subprocess.run", side_effect=run_bin)):
             path = execute_captured_study(
                 fm_module=SimpleNamespace(Simulation=Simulation, Problem=SimpleNamespace),
-                captured_stages=self.stages, workspace_problem=None, out_dir=tmp, spec={},
-                script_globals={"compute_observables": self.hook},
+                captured_stages=[] if workspace else self.stages,
+                workspace_problem=self.stages[0].problem if workspace else None,
+                out_dir=tmp, spec={},
+                script_globals={"compute_observables": self.hook, "DEFAULT_UNTIL": self.stages[0].default_until_seconds},
             )
             return json.loads(path.read_text()), json.loads((path.parent / "series.json").read_text())
 
@@ -117,6 +119,8 @@ class StaticProbeHarnessTests(unittest.TestCase):
                 execution, series = self.execute(binary=binary)
                 self.assertEqual(execution["fidelity_status"], "verified")
                 self.assertEqual(len(execution["fidelity_checks"]), 2)
+                self.assertEqual(series["x"], [0.0])
+                self.assertEqual([p["stage_id"] for p in execution["stages_provenance"]], ["probe_y", "probe_x"])
                 self.assertEqual(self.parser.call_count, 2)
                 self.parser.assert_called_with(SAMPLE, "H_demag", expected_time_s=0.0)
                 records = self.hook.call_args.args[0]
@@ -199,6 +203,20 @@ class StaticProbeHarnessTests(unittest.TestCase):
             self.rows[1][0].update({"step": 0, "time": origin, **change})
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 self.execute(binary=True)
+
+    def test_workspace_probe_requires_explicit_zero_and_time_evolution(self):
+        stage = self.stages[0]
+        execution, series = self.execute(binary=True, workspace=True)
+        self.assertEqual(series["x"], [0.0])
+        self.assertEqual([s["stage_id"] for s in execution["stages_provenance"]], ["stage_1"])
+        for horizon in (None, False, 1e-17):
+            stage.default_until_seconds = horizon
+            with self.subTest(horizon=horizon), self.assertRaisesRegex(RuntimeError, "explicit zero"):
+                self.execute(workspace=True)
+        stage.default_until_seconds = 0.0
+        stage.problem.study = SimpleNamespace(kind="Relaxation")
+        with self.assertRaisesRegex(RuntimeError, "TimeEvolution"):
+            self.execute(workspace=True)
 
     def test_rejects_a_probe_with_nonzero_execution_horizon(self):
         self.stages[0].default_until_seconds = 1e-17

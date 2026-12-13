@@ -41,14 +41,15 @@ async function verifyMx3Draft(page, origin, show) {
   const script = id("definition-code-editor").locator(".cm-content");
   await editCode(page, "definition-code-editor", manual, true);
   await editCode(page, "def-mx3-textarea", mx3 + '\nexpect("bad", B_demag.Average()[4], 0, 1e-4)', true);
-  await id("def-analyze-mx3-btn").click();
-  const summary = id("mx3-import-summary");
-  await expect(summary).toContainText("Bez mapowania · 1");
-  await expect(summary).toHaveClass(/tl-alert--warn/);
-  await expect(summary).not.toContainText(/bez (zgłoszonych )?uwag/i);
+  await id("def-translate-mx3-btn").click();
+  await expect(id("mx3-import-error")).toContainText("Linia 16 · Indeks 4 jest poza zakresem");
+  await expect(id("mx3-import-error")).toContainText("0, 1 lub 2");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(script).toContainText("manual_metric");
 
   await editCode(page, "def-mx3-textarea", mx3, true);
+  await expect(id("mx3-import-error")).toHaveCount(0);
+  const summary = id("mx3-import-summary");
   await expect(summary).toHaveCount(0);
   await id("def-analyze-mx3-btn").click();
   await expect(summary).toContainText("Odczyty statyczne · 3");

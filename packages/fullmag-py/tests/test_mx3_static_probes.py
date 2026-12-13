@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ast
+import json
 import unittest
 
 try:
     from mx3 import interpret_mx3, parse_mx3, translate_mx3
+    from mx3.valid_bridge import build_valid_bridge_payload
 except ModuleNotFoundError:
     from fullmag.importers.mx3 import interpret_mx3, parse_mx3, translate_mx3
+    from fullmag.importers.mx3.valid_bridge import build_valid_bridge_payload
 
 
 _MESH = """N := 2
@@ -66,6 +69,66 @@ class StaticProbeTests(unittest.TestCase):
         self.assertEqual([stage.line for stage in state.stages], [8, 12, 16])
         for i, stage in enumerate(state.stages):
             self.assertEqual(stage.params_snapshot["m_initial"].args, tuple(int(i == j) for j in range(3)))
+
+        bridge = build_valid_bridge_payload(source)
+        self.assertEqual(bridge["fidelity_status"], "verified", bridge["fidelity_diagnostics"])
+        self.assertEqual(bridge["canonical_python_script"], result.script)
+        self.assertEqual(bridge["geometry_summary"]["stages_detected"], 3)
+        self.assertEqual(bridge["geometry_summary"]["static_probes_detected"], 3)
+        self.assertTrue(bridge["geometry_summary"]["runnable"])
+        expects = bridge["extracted_expects"]
+        self.assertEqual([item["observable_key"] for item in expects], list(expected))
+        self.assertEqual([item["component"] for item in expects], list("xyz" * 3))
+        self.assertTrue(all(item["kind"] == "scalar" and item["unit"] == "T"
+                            and "comparison_issue" not in item for item in expects))
+        self.assertEqual(bridge["static_demag_bindings"], [
+            {"key": key, "stage_id": f"probe_{i // 3 + 1}", "axis": i % 3,
+             "m": [int(j == i // 3) for j in range(3)]}
+            for i, key in enumerate(expected)
+        ])
+
+    def test_bridge_binds_aliases_by_measurement_and_keeps_native_names_reserved(self):
+        source = _MESH + _STATE + """old := B_demag.Average()
+m = uniform(0, 3, -4)
+expect("ovf_active_cells", B_demag.Average()[1], 0, tol)
+expect("old", old[2], 0, tol)
+"""
+        bridge = build_valid_bridge_payload(source)
+        self.assertEqual(bridge["static_demag_bindings"], [
+            {"key": "expect:ovf_active_cells", "stage_id": "probe_2", "axis": 1, "m": [0, 3, -4]},
+            {"key": "old", "stage_id": "probe_1", "axis": 2, "m": [1, 0, 0]},
+        ])
+        self.assertEqual(bridge["extracted_expects"][1]["actual_expr"], "old[2]")
+        self.assertEqual(bridge["extracted_expects"][1]["line"], 11)
+        self.assertEqual(_observables(bridge["canonical_python_script"], [
+            {"stage_id": "probe_1", "field_averages": {"B_demag": [7, 8, 9]}},
+            {"stage_id": "probe_2", "field_averages": {"B_demag": [1, 2, 3]}},
+        ]), {"expect:ovf_active_cells": 2, "old": 9})
+
+    def test_invalid_probe_mesh_returns_a_json_diagnostic_not_a_verified_study(self):
+        for mesh in (_MESH.replace("N := 2", "N := 2.5"), _MESH.replace("1e-9", "1e309"),
+                     _MESH.replace("1e-9", "1e308"), _MESH.replace("1e-9", "1e-306")):
+            with self.subTest(mesh=mesh):
+                bridge = build_valid_bridge_payload(mesh + _STATE + _READ)
+                json.dumps(bridge, allow_nan=False)
+                self.assertEqual(bridge["fidelity_status"], "blocked_by_fidelity")
+                self.assertTrue(bridge["fidelity_diagnostics"])
+                self.assertFalse(bridge["geometry_summary"]["runnable"])
+                self.assertFalse(bridge.get("static_demag_bindings"))
+
+    def test_bridge_rejects_unbound_static_readings_without_advertising_measurements(self):
+        for command in (_READ + _READ, _READ.replace("tol)", "-1)"), _READ + "Run(1e-9)\n",
+                        _READ.replace("[0]", "[3]"), _READ.replace("[0]", "[1.5]")):
+            with self.subTest(command=command):
+                bridge = build_valid_bridge_payload(_MESH + _STATE + command)
+                self.assertEqual(bridge["fidelity_status"], "blocked_by_fidelity")
+                self.assertTrue(bridge["fidelity_diagnostics"])
+                self.assertFalse(bridge["geometry_summary"]["runnable"])
+                self.assertFalse(bridge.get("static_demag_bindings"))
+                self.assertNotIn("add_static_probe", bridge["canonical_python_script"])
+                for item in bridge["extracted_expects"]:
+                    self.assertTrue(item.get("comparison_issue"))
+                    self.assertNotIn("observable_key", item)
 
     def test_aliased_average_keeps_its_original_state_and_repeated_assignment_is_a_reset(self):
         source = _MESH + "Aex = 2e-12\n" + _STATE + """old := B_demag.Average()

@@ -337,6 +337,7 @@ class StaticExpectation:
     component: int
     expected_value: float
     tolerance: float
+    direction: tuple[float, float, float]
 
 
 @dataclass

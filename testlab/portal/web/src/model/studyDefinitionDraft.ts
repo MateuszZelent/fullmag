@@ -95,7 +95,7 @@ export function toEditableRows(assertions: readonly ScenarioAssertion[]): Editab
     return {
       rowKey,
       assertion_id: a.assertion_id,
-      step_id: a.step_id,
+      step_id: a.step_id ?? "solve",
       kind: a.kind,
       artifact: "",
       field: "",
@@ -694,6 +694,15 @@ export function definitionAssertionCounts(
     if (row.kind === "parity.close") {
       counts.parity++;
       const source = "raw" in row ? editableParitySource(row) : row.baseline.source;
+      if (source === "oracle_mumax3") counts.oracle++;
+    }
+    if (row.kind === "series.close" || row.kind === "field3d.close") {
+      const source =
+        "raw" in row
+          ? row.raw.kind === "series.close" || row.raw.kind === "field3d.close"
+            ? row.raw.baseline_source
+            : ""
+          : row.baseline_source;
       if (source === "oracle_mumax3") counts.oracle++;
     }
   }

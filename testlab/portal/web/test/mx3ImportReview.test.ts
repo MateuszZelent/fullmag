@@ -74,6 +74,17 @@ test("detected expressions and probe stages are distinct from eligible criteria"
   assert.equal(mx3.mx3ImportSummary({ ...clean, extracted_expects: [{ ...reading, tolerance: null }] }).needsReview, true);
 });
 
+test("an interpreter failure cannot replace the user's script with a non-runnable stub", () => {
+  const invalid = {
+    study_py: '"""import"""\nraise SystemExit("not runnable")',
+    diagnostics: [{ line: 16, construct: "parse_or_interpret", severity: "unsupported" as const,
+      message: "line 16: Vector index out of range: 4" }],
+  };
+  assert.equal(mx3.mx3ImportFailure(invalid), "Linia 16 · Indeks 4 jest poza zakresem. Wybierz składową 0, 1 lub 2.");
+  assert.ok(mx3.mx3ImportFailure({ study_py: "", diagnostics: [] }));
+  assert.equal(mx3.mx3ImportFailure({ study_py: "study = fm.study()", diagnostics: [] }), null);
+});
+
 test("replacing a saved hook requires confirmation even if the script was never marked dirty", () => {
   const generated = "study = fm.study()\n";
   const custom = generated + "def compute_observables(results):\n    return {'kxx': 0}\n";

@@ -1,0 +1,25 @@
+// NIST muMAG Standard Problem #4 (Field 1: mu0 H1 = (-24.6, 4.3, 0.0) mT)
+// 500 x 125 x 3 nm Permalloy thin film (Ms = 800 kA/m, Aex = 13 pJ/m, alpha = 0.02).
+// Stage 1 relaxes from (1, 0.1, 0) to the equilibrium S-state; Stage 2 switches under H1 for 1 ns.
+
+SetGridsize(128, 32, 1)
+SetCellsize(500e-9/128, 125e-9/32, 3e-9)
+
+Msat = 800e3
+Aex = 13e-12
+MaxDt = 5e-13
+RelaxTorqueThreshold = 1e-6
+m = Uniform(1, 0.1, 0)
+
+TableAdd(E_total)
+TableAdd(E_demag)
+TableAdd(E_exch)
+
+// Stage 1: Relax into equilibrium S-state at zero external field
+Relax()
+
+// Stage 2: Apply NIST SP4 Field 1 (-24.6 mT, +4.3 mT, 0.0 mT) and evolve for 1 ns
+alpha = 0.02
+B_ext = vector(-24.6e-3, 4.3e-3, 0.0)
+TableAutoSave(1e-12)
+Run(1e-9)

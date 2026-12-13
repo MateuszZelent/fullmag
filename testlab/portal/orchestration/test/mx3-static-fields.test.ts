@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 
-import { analyzeMx3Source, generateVariantScript, renderVariantPlan } from "../dist/study-codegen.js";
+import {
+  analyzeMx3Source, bridgeOutputToTranslateResponse, buildAssertionsFromMx3BridgeOutput,
+  generateVariantScript, renderVariantPlan, translateMx3WithAstBridge,
+} from "../dist/study-codegen.js";
 
 const mesh = "N := 2\nc := 1e-9\nsetgridsize(N, N, N)\nsetcellsize(c, c, c)\nMsat = 1 / mu0\ntol := 5e-4\n";
 const directions = ["1, 0, 0", "0, 1, 0", "0, 0, 1"];
@@ -15,6 +18,28 @@ const cube = existsSync(original) ? readFileSync(original, "utf8") : mesh +
     ...axes.map((axis, j) => 'expect("k' + axes[i] + axis + '", B_demag.Average()[' + j + "], " +
       (i === j ? "-1./3." : "0") + ", tol)"),
   ].join("\n")).join("\n\n");
+
+test("the Hub AST bridge and the portal independently identify the same nine cube components", async () => {
+  const bridge = await translateMx3WithAstBridge(cube);
+  const translated = bridgeOutputToTranslateResponse(bridge);
+  const independent = analyzeMx3Source(cube);
+  assert.equal(translated.translator_source, "fullmag_importer");
+  assert.equal(translated.fidelity_status, "verified");
+  assert.equal(translated.static_probes_detected, 3);
+  assert.deepEqual(translated.static_demag_bindings, independent.static_demag_bindings);
+  assert.deepEqual(buildAssertionsFromMx3BridgeOutput(bridge).map(rule => rule.actual.field),
+    independent.extracted_expects.map(item => item.observable_key));
+  assert.equal(translated.study_py.match(/add_static_probe\(/g)?.length, 3);
+  assert.doesNotMatch(translated.study_py, /add_run\(|1e-17/);
+  const offline = bridgeOutputToTranslateResponse(await translateMx3WithAstBridge(cube, { pythonExecutable: null }));
+  assert.equal(offline.fidelity_status, "blocked_by_fidelity");
+  assert.equal(offline.static_probes_detected, 3);
+  assert.deepEqual(offline.static_demag_bindings, translated.static_demag_bindings);
+  const rejected = { ...bridge, extracted_expects: bridge.extracted_expects.map(
+    ex => ({ ...ex, comparison_issue: "unmapped" }),
+  ) };
+  assert.deepEqual(buildAssertionsFromMx3BridgeOutput(rejected, { mode: "oracle_mumax3" }), []);
+});
 
 test("demagcube evaluates nine T components at three static magnetizations without an LLG step", () => {
   const result = analyzeMx3Source(cube);

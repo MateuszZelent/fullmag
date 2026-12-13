@@ -895,7 +895,7 @@ with tempfile.TemporaryDirectory() as td:
     assert failed_silent_fallback, "Expected RuntimeError when metadata.json proves CPU fallback for GPU request"
 
     # A run ID and successful steps identify a run, not its execution configuration.
-    _Sim.missing_execution_stages = {"stage_1"}
+    _Sim.missing_execution_stages = {"stage_1", "stage_0000"}
     try:
         out_missing = Path(td) / "out_missing"
         run_script_under_supervisor(gpu_script, out_missing)

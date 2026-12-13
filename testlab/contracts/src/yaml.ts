@@ -48,7 +48,7 @@ function serializeInput(input: ScenarioInputRef): string[] {
 function serializeAssertion(assertion: ScenarioAssertion): string[] {
   const lines: string[] = [
     `  - assertion_id: ${quoteYamlScalar(assertion.assertion_id)}`,
-    `    step_id: ${quoteYamlScalar(assertion.step_id)}`,
+    `    step_id: ${quoteYamlScalar(assertion.step_id ?? "solve")}`,
     `    kind: ${assertion.kind}`,
   ];
 
@@ -102,10 +102,22 @@ function serializeAssertion(assertion: ScenarioAssertion): string[] {
         );
       }
       if (assertion.expected_value !== undefined && assertion.expected_value !== null) {
-        lines.push(`    expected_value: ${assertion.expected_value}`);
+        lines.push(
+          `    expected_value: ${
+            Array.isArray(assertion.expected_value)
+              ? `[${assertion.expected_value.join(", ")}]`
+              : assertion.expected_value
+          }`,
+        );
       }
       if (assertion.norm) {
         lines.push(`    norm: ${assertion.norm}`);
+      }
+      if (assertion.tolerance_profile) {
+        lines.push(`    tolerance_profile: ${assertion.tolerance_profile}`);
+      }
+      if (assertion.apply_on_sweep) {
+        lines.push(`    apply_on_sweep: ${assertion.apply_on_sweep}`);
       }
       if (assertion.source_line !== undefined && assertion.source_line !== null) {
         lines.push(`    source_line: ${assertion.source_line}`);
@@ -127,12 +139,224 @@ function serializeAssertion(assertion: ScenarioAssertion): string[] {
       if (assertion.norm) {
         lines.push(`    norm: ${assertion.norm}`);
       }
+      if (assertion.tolerance_profile) {
+        lines.push(`    tolerance_profile: ${assertion.tolerance_profile}`);
+      }
+      if (assertion.apply_on_sweep) {
+        lines.push(`    apply_on_sweep: ${assertion.apply_on_sweep}`);
+      }
       if (assertion.source_line !== undefined && assertion.source_line !== null) {
         lines.push(`    source_line: ${assertion.source_line}`);
       }
       lines.push(`    unit: ${quoteYamlScalar(assertion.unit)}`);
       lines.push(`    atol: ${assertion.atol}`);
       lines.push(`    rtol: ${assertion.rtol}`);
+      break;
+    case "series.close":
+      lines.push(`    metric: ${quoteYamlScalar(assertion.metric)}`);
+      lines.push(`    unit: ${quoteYamlScalar(assertion.unit)}`);
+      if (assertion.artifact) {
+        lines.push(`    artifact: ${quoteYamlScalar(assertion.artifact)}`);
+      }
+      lines.push(`    baseline_source: ${assertion.baseline_source}`);
+      if (assertion.baseline_variant_id) {
+        lines.push(`    baseline_variant_id: ${quoteYamlScalar(assertion.baseline_variant_id)}`);
+      }
+      lines.push(`    max_rel_l2: ${assertion.max_rel_l2}`);
+      lines.push(`    max_linf: ${assertion.max_linf}`);
+      if (assertion.max_lag_s !== undefined && assertion.max_lag_s !== null) {
+        lines.push(`    max_lag_s: ${assertion.max_lag_s}`);
+      }
+      if (assertion.max_switch_time_err_s !== undefined && assertion.max_switch_time_err_s !== null) {
+        lines.push(`    max_switch_time_err_s: ${assertion.max_switch_time_err_s}`);
+      }
+      if (assertion.min_domain_coverage !== undefined && assertion.min_domain_coverage !== null) {
+        lines.push(`    min_domain_coverage: ${assertion.min_domain_coverage}`);
+      }
+      if (assertion.tolerance_profile) {
+        lines.push(`    tolerance_profile: ${assertion.tolerance_profile}`);
+      }
+      if (assertion.apply_on_sweep) {
+        lines.push(`    apply_on_sweep: ${assertion.apply_on_sweep}`);
+      }
+      break;
+    case "field3d.close":
+      lines.push(`    quantity: ${quoteYamlScalar(assertion.quantity)}`);
+      lines.push(`    baseline_source: ${assertion.baseline_source}`);
+      if (assertion.baseline_variant_id) {
+        lines.push(`    baseline_variant_id: ${quoteYamlScalar(assertion.baseline_variant_id)}`);
+      }
+      if (assertion.artifact) {
+        lines.push(`    artifact: ${quoteYamlScalar(assertion.artifact)}`);
+      }
+      if (assertion.stage_id) {
+        lines.push(`    stage_id: ${quoteYamlScalar(assertion.stage_id)}`);
+      }
+      lines.push(`    invariance: ${assertion.invariance}`);
+      if (assertion.max_rel_l2_global !== undefined && assertion.max_rel_l2_global !== null) {
+        lines.push(`    max_rel_l2_global: ${assertion.max_rel_l2_global}`);
+      }
+      if (assertion.max_linf_global !== undefined && assertion.max_linf_global !== null) {
+        lines.push(`    max_linf_global: ${assertion.max_linf_global}`);
+      }
+      if (assertion.max_rel_l2_interior !== undefined && assertion.max_rel_l2_interior !== null) {
+        lines.push(`    max_rel_l2_interior: ${assertion.max_rel_l2_interior}`);
+      }
+      if (assertion.max_linf_interior !== undefined && assertion.max_linf_interior !== null) {
+        lines.push(`    max_linf_interior: ${assertion.max_linf_interior}`);
+      }
+      if (assertion.max_core_shift_nm !== undefined && assertion.max_core_shift_nm !== null) {
+        lines.push(`    max_core_shift_nm: ${assertion.max_core_shift_nm}`);
+      }
+      if (assertion.max_skyrmion_charge_err !== undefined && assertion.max_skyrmion_charge_err !== null) {
+        lines.push(`    max_skyrmion_charge_err: ${assertion.max_skyrmion_charge_err}`);
+      }
+      if (assertion.max_unit_norm_defect !== undefined && assertion.max_unit_norm_defect !== null) {
+        lines.push(`    max_unit_norm_defect: ${assertion.max_unit_norm_defect}`);
+      }
+      if (assertion.min_volume_overlap_ratio !== undefined && assertion.min_volume_overlap_ratio !== null) {
+        lines.push(`    min_volume_overlap_ratio: ${assertion.min_volume_overlap_ratio}`);
+      }
+      if (assertion.interior_margin_cells !== undefined && assertion.interior_margin_cells !== null) {
+        lines.push(`    interior_margin_cells: ${assertion.interior_margin_cells}`);
+      }
+      if (assertion.retain_raw_field_archive) {
+        lines.push(`    retain_raw_field_archive: ${assertion.retain_raw_field_archive}`);
+      }
+      if (assertion.tolerance_profile) {
+        lines.push(`    tolerance_profile: ${assertion.tolerance_profile}`);
+      }
+      if (assertion.apply_on_sweep) {
+        lines.push(`    apply_on_sweep: ${assertion.apply_on_sweep}`);
+      }
+      break;
+    case "convergence.order":
+      lines.push(`    metric: ${quoteYamlScalar(assertion.metric)}`);
+      if (assertion.artifact) {
+        lines.push(`    artifact: ${quoteYamlScalar(assertion.artifact)}`);
+      }
+      lines.push(`    min_order_p: ${assertion.min_order_p}`);
+      if (assertion.min_r2 !== undefined) {
+        lines.push(`    min_r2: ${assertion.min_r2}`);
+      }
+      if (assertion.require_monotonic_tail !== undefined) {
+        lines.push(`    require_monotonic_tail: ${assertion.require_monotonic_tail ? "true" : "false"}`);
+      }
+      if (assertion.noise_floor !== undefined && assertion.noise_floor !== null) {
+        lines.push(`    noise_floor: ${assertion.noise_floor}`);
+      }
+      if (assertion.max_finest_error !== undefined && assertion.max_finest_error !== null) {
+        lines.push(`    max_finest_error: ${assertion.max_finest_error}`);
+      }
+      if (assertion.max_gci_fine !== undefined && assertion.max_gci_fine !== null) {
+        lines.push(`    max_gci_fine: ${assertion.max_gci_fine}`);
+      }
+      break;
+    case "spectrum.peaks":
+      lines.push(`    artifact: ${quoteYamlScalar(assertion.artifact)}`);
+      if (assertion.expected_peaks_ghz && assertion.expected_peaks_ghz.length > 0) {
+        lines.push(`    expected_peaks_ghz: [${assertion.expected_peaks_ghz.join(", ")}]`);
+      }
+      if (assertion.baseline_source) {
+        lines.push(`    baseline_source: ${assertion.baseline_source}`);
+      }
+      if (assertion.baseline_variant_id) {
+        lines.push(`    baseline_variant_id: ${quoteYamlScalar(assertion.baseline_variant_id)}`);
+      }
+      if (assertion.dispersion_relation) {
+        lines.push(`    dispersion_relation: ${assertion.dispersion_relation}`);
+      }
+      lines.push(`    max_freq_err_ghz: ${assertion.max_freq_err_ghz}`);
+      if (assertion.max_fwhm_rel_err !== undefined && assertion.max_fwhm_rel_err !== null) {
+        lines.push(`    max_fwhm_rel_err: ${assertion.max_fwhm_rel_err}`);
+      }
+      if (assertion.max_damping_rel_err !== undefined && assertion.max_damping_rel_err !== null) {
+        lines.push(`    max_damping_rel_err: ${assertion.max_damping_rel_err}`);
+      }
+      if (assertion.apply_on_sweep) {
+        lines.push(`    apply_on_sweep: ${assertion.apply_on_sweep}`);
+      }
+      break;
+    case "hysteresis.metrics":
+      lines.push(`    artifact: ${quoteYamlScalar(assertion.artifact)}`);
+      if (assertion.baseline_source) {
+        lines.push(`    baseline_source: ${assertion.baseline_source}`);
+      }
+      if (assertion.hc_expected_t !== undefined && assertion.hc_expected_t !== null) {
+        lines.push(`    hc_expected_t: ${assertion.hc_expected_t}`);
+      }
+      if (assertion.hc_atol_t !== undefined && assertion.hc_atol_t !== null) {
+        lines.push(`    hc_atol_t: ${assertion.hc_atol_t}`);
+      }
+      if (assertion.mr_expected !== undefined && assertion.mr_expected !== null) {
+        lines.push(`    mr_expected: ${assertion.mr_expected}`);
+      }
+      if (assertion.mr_atol !== undefined && assertion.mr_atol !== null) {
+        lines.push(`    mr_atol: ${assertion.mr_atol}`);
+      }
+      if (assertion.ms_sat_expected !== undefined && assertion.ms_sat_expected !== null) {
+        lines.push(`    ms_sat_expected: ${assertion.ms_sat_expected}`);
+      }
+      if (assertion.ms_sat_atol !== undefined && assertion.ms_sat_atol !== null) {
+        lines.push(`    ms_sat_atol: ${assertion.ms_sat_atol}`);
+      }
+      if (assertion.loop_area_expected !== undefined && assertion.loop_area_expected !== null) {
+        lines.push(`    loop_area_expected: ${assertion.loop_area_expected}`);
+      }
+      if (assertion.loop_area_rtol !== undefined && assertion.loop_area_rtol !== null) {
+        lines.push(`    loop_area_rtol: ${assertion.loop_area_rtol}`);
+      }
+      if (assertion.heb_expected_t !== undefined && assertion.heb_expected_t !== null) {
+        lines.push(`    heb_expected_t: ${assertion.heb_expected_t}`);
+      }
+      if (assertion.heb_atol_t !== undefined && assertion.heb_atol_t !== null) {
+        lines.push(`    heb_atol_t: ${assertion.heb_atol_t}`);
+      }
+      if (assertion.max_branch_asymmetry !== undefined && assertion.max_branch_asymmetry !== null) {
+        lines.push(`    max_branch_asymmetry: ${assertion.max_branch_asymmetry}`);
+      }
+      if (assertion.apply_on_sweep) {
+        lines.push(`    apply_on_sweep: ${assertion.apply_on_sweep}`);
+      }
+      break;
+    case "stochastic.ensemble":
+      lines.push(`    artifact: ${quoteYamlScalar(assertion.artifact)}`);
+      lines.push(`    confidence_level: ${assertion.confidence_level}`);
+      if (assertion.max_ks_stat !== undefined && assertion.max_ks_stat !== null) {
+        lines.push(`    max_ks_stat: ${assertion.max_ks_stat}`);
+      }
+      if (assertion.mean_expected !== undefined && assertion.mean_expected !== null) {
+        lines.push(`    mean_expected: ${assertion.mean_expected}`);
+      }
+      if (assertion.mean_atol !== undefined && assertion.mean_atol !== null) {
+        lines.push(`    mean_atol: ${assertion.mean_atol}`);
+      }
+      if (assertion.variance_expected !== undefined && assertion.variance_expected !== null) {
+        lines.push(`    variance_expected: ${assertion.variance_expected}`);
+      }
+      if (assertion.variance_rtol !== undefined && assertion.variance_rtol !== null) {
+        lines.push(`    variance_rtol: ${assertion.variance_rtol}`);
+      }
+      if (assertion.min_samples !== undefined && assertion.min_samples !== null) {
+        lines.push(`    min_samples: ${assertion.min_samples}`);
+      }
+      break;
+    case "perf.regression":
+      if (assertion.ms_per_step_max_ratio !== undefined && assertion.ms_per_step_max_ratio !== null) {
+        lines.push(`    ms_per_step_max_ratio: ${assertion.ms_per_step_max_ratio}`);
+      }
+      if (assertion.vram_max_ratio !== undefined && assertion.vram_max_ratio !== null) {
+        lines.push(`    vram_max_ratio: ${assertion.vram_max_ratio}`);
+      }
+      if (assertion.max_ms_per_step !== undefined && assertion.max_ms_per_step !== null) {
+        lines.push(`    max_ms_per_step: ${assertion.max_ms_per_step}`);
+      }
+      if (assertion.max_vram_bytes !== undefined && assertion.max_vram_bytes !== null) {
+        lines.push(`    max_vram_bytes: ${assertion.max_vram_bytes}`);
+      }
+      if (assertion.require_same_gpu_uuid !== undefined) {
+        lines.push(`    require_same_gpu_uuid: ${assertion.require_same_gpu_uuid ? "true" : "false"}`);
+      }
       break;
   }
 

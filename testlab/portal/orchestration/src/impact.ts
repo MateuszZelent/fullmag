@@ -17,25 +17,35 @@ export const DEFAULT_WATCH_PATHS_BY_AREA: Record<ProductArea, readonly string[]>
     "crates/fullmag-plan/**",
     "crates/fullmag-ir/**",
     "crates/fullmag-runner/**",
-    "crates/fullmag-session/**",
-    "crates/fullmag-build-info/**",
+    "crates/fullmag-py-core/**",
     "backends/fdm/**",
-    "packages/fullmag-py/**",
-    "Cargo.toml",
-    "Cargo.lock",
+    "packages/fullmag-py/src/fullmag/world.py",
+    "packages/fullmag-py/src/fullmag/_core.py",
+    "packages/fullmag-py/src/fullmag/{shapes,select,antennas,fields,couplings,units}.py",
+    "packages/fullmag-py/src/fullmag/world/**",
+    "packages/fullmag-py/src/fullmag/model/**",
+    "packages/fullmag-py/src/fullmag/init/**",
+    "packages/fullmag-py/src/fullmag/runtime/**",
+    "packages/fullmag-py/src/fullmag/importers/**",
   ],
   fem: [
     "crates/fullmag-fem-*/**",
+    "crates/fullmag-mesh*/**",
     "crates/fullmag-engine/**",
     "crates/fullmag-plan/**",
     "crates/fullmag-ir/**",
     "crates/fullmag-runner/**",
-    "crates/fullmag-session/**",
-    "crates/fullmag-build-info/**",
+    "crates/fullmag-py-core/**",
     "backends/fem/**",
-    "packages/fullmag-py/**",
-    "Cargo.toml",
-    "Cargo.lock",
+    "packages/fullmag-py/src/fullmag/world.py",
+    "packages/fullmag-py/src/fullmag/_core.py",
+    "packages/fullmag-py/src/fullmag/{shapes,select,antennas,fields,couplings,units}.py",
+    "packages/fullmag-py/src/fullmag/world/**",
+    "packages/fullmag-py/src/fullmag/model/**",
+    "packages/fullmag-py/src/fullmag/init/**",
+    "packages/fullmag-py/src/fullmag/runtime/**",
+    "packages/fullmag-py/src/fullmag/meshing/**",
+    "packages/fullmag-py/src/fullmag/importers/**",
   ],
   mesh: [
     "crates/fullmag-mesh*/**",
@@ -108,7 +118,65 @@ function normalizeRepoPath(raw: string): string {
   return raw.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
 }
 
-function matchSingleSegment(segment: string, pattern: string): boolean {
+const MAX_BRACE_ALTERNATIVES = 32;
+
+function expandBoundedBracePatterns(
+  rawPattern: string,
+  maxAlternatives = MAX_BRACE_ALTERNATIVES,
+): readonly string[] | null {
+  if (!rawPattern.includes("{") || !rawPattern.includes("}")) {
+    return null;
+  }
+  let queue: string[] = [rawPattern];
+  let expandedAny = false;
+
+  while (true) {
+    let progressed = false;
+    const next: string[] = [];
+    for (let qIdx = 0; qIdx < queue.length; qIdx += 1) {
+      const item = queue[qIdx]!;
+      const remainingQueueCount = queue.length - qIdx - 1;
+      const openBrace = item.indexOf("{");
+      const closeBrace = openBrace !== -1 ? item.indexOf("}", openBrace + 1) : -1;
+      if (
+        openBrace !== -1 &&
+        closeBrace !== -1 &&
+        !item.slice(openBrace + 1, closeBrace).includes("{") &&
+        !item.slice(openBrace + 1, closeBrace).includes("/")
+      ) {
+        const alts = item
+          .slice(openBrace + 1, closeBrace)
+          .split(",")
+          .filter((alt) => alt.length > 0);
+        if (alts.length > 0) {
+          if (next.length + alts.length + remainingQueueCount > maxAlternatives) {
+            return null;
+          }
+          const pre = item.slice(0, openBrace);
+          const post = item.slice(closeBrace + 1);
+          for (const alt of alts) {
+            next.push(`${pre}${alt}${post}`);
+          }
+          progressed = true;
+          expandedAny = true;
+          continue;
+        }
+      }
+      if (next.length + 1 + remainingQueueCount > maxAlternatives) {
+        return null;
+      }
+      next.push(item);
+    }
+    queue = next;
+    if (!progressed) {
+      break;
+    }
+  }
+
+  return expandedAny ? queue : null;
+}
+
+function matchSingleSegmentWithoutBraces(segment: string, pattern: string): boolean {
   if (pattern === "*") return true;
   if (!pattern.includes("*") && !pattern.includes("?")) {
     return segment === pattern;
@@ -142,10 +210,91 @@ function matchSingleSegment(segment: string, pattern: string): boolean {
   return pi === pLen;
 }
 
+function matchSingleSegment(segment: string, pattern: string): boolean {
+  const expanded = expandBoundedBracePatterns(pattern);
+  if (expanded) {
+    for (let idx = 0; idx < expanded.length; idx += 1) {
+      if (matchSingleSegmentWithoutBraces(segment, expanded[idx]!)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return matchSingleSegmentWithoutBraces(segment, pattern);
+}
+
 type CompiledGlobMatcher = (normalizedPath: string) => boolean;
 
 const compiledGlobCache = new Map<string, CompiledGlobMatcher>();
 const MAX_COMPILED_GLOB_CACHE = 512;
+
+function compileGlobMatcherNoBraceExpand(patNorm: string): CompiledGlobMatcher {
+  const hasWildcard = patNorm.includes("*") || patNorm.includes("?");
+  if (!hasWildcard) {
+    return (p) => p === patNorm;
+  }
+  if (patNorm === "**") {
+    return (p) => p.length > 0;
+  }
+  if (
+    patNorm.endsWith("/**") &&
+    !patNorm.slice(0, -3).includes("*") &&
+    !patNorm.slice(0, -3).includes("?")
+  ) {
+    const prefix = patNorm.slice(0, -3);
+    const prefixSlash = `${prefix}/`;
+    return (p) => p === prefix || p.startsWith(prefixSlash);
+  }
+  const rawPatSegs = patNorm.split("/");
+  const patSegs: string[] = [];
+  for (const seg of rawPatSegs) {
+    if (seg === "**" && patSegs[patSegs.length - 1] === "**") continue;
+    patSegs.push(seg);
+  }
+  const m = patSegs.length;
+  // Fast path for `<literal-parent>/<wildcard-segment>/**` (e.g. `crates/fullmag-fdm-*/**`)
+  if (
+    m >= 2 &&
+    patSegs[m - 1] === "**" &&
+    patSegs.slice(0, m - 2).every((s) => !s.includes("*") && !s.includes("?"))
+  ) {
+    const parentPrefix = m === 2 ? "" : `${patSegs.slice(0, m - 2).join("/")}/`;
+    const wildcardSeg = patSegs[m - 2]!;
+    return (p) => {
+      if (parentPrefix && !p.startsWith(parentPrefix)) return false;
+      const rest = parentPrefix ? p.slice(parentPrefix.length) : p;
+      const slashIdx = rest.indexOf("/");
+      const firstSeg = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+      return firstSeg.length > 0 && matchSingleSegmentWithoutBraces(firstSeg, wildcardSeg);
+    };
+  }
+  return (pathNorm) => {
+    const pathSegs = pathNorm.split("/");
+    const n = pathSegs.length;
+    let prev = new Array<boolean>(m + 1).fill(false);
+    let curr = new Array<boolean>(m + 1).fill(false);
+    prev[0] = true;
+    for (let j = 1; j <= m; j += 1) {
+      if (patSegs[j - 1] === "**") prev[j] = prev[j - 1]!;
+    }
+    for (let i = 1; i <= n; i += 1) {
+      curr.fill(false);
+      const seg = pathSegs[i - 1]!;
+      for (let j = 1; j <= m; j += 1) {
+        const pSeg = patSegs[j - 1]!;
+        if (pSeg === "**") {
+          curr[j] = Boolean(curr[j - 1] || prev[j]);
+        } else if (prev[j - 1] && matchSingleSegmentWithoutBraces(seg, pSeg)) {
+          curr[j] = true;
+        }
+      }
+      const tmp = prev;
+      prev = curr;
+      curr = tmp;
+    }
+    return Boolean(prev[m]);
+  };
+}
 
 function compileGlobMatcher(pattern: string): CompiledGlobMatcher {
   const patNorm = normalizeRepoPath(pattern);
@@ -156,66 +305,17 @@ function compileGlobMatcher(pattern: string): CompiledGlobMatcher {
   if (cached) return cached;
 
   let matcher: CompiledGlobMatcher;
-  const hasWildcard = patNorm.includes("*") || patNorm.includes("?");
-  if (!hasWildcard) {
-    matcher = (p) => p === patNorm;
-  } else if (patNorm === "**") {
-    matcher = (p) => p.length > 0;
-  } else if (patNorm.endsWith("/**") && !patNorm.slice(0, -3).includes("*") && !patNorm.slice(0, -3).includes("?")) {
-    const prefix = patNorm.slice(0, -3);
-    const prefixSlash = `${prefix}/`;
-    matcher = (p) => p === prefix || p.startsWith(prefixSlash);
+  const expanded = expandBoundedBracePatterns(patNorm);
+  if (expanded) {
+    const subMatchers = expanded.map((item) => compileGlobMatcherNoBraceExpand(item));
+    matcher = (p) => {
+      for (let idx = 0; idx < subMatchers.length; idx += 1) {
+        if (subMatchers[idx]!(p)) return true;
+      }
+      return false;
+    };
   } else {
-    const rawPatSegs = patNorm.split("/");
-    const patSegs: string[] = [];
-    for (const seg of rawPatSegs) {
-      if (seg === "**" && patSegs[patSegs.length - 1] === "**") continue;
-      patSegs.push(seg);
-    }
-    const m = patSegs.length;
-    // Fast path for `<literal-parent>/<wildcard-segment>/**` (e.g. `crates/fullmag-fdm-*/**`)
-    if (
-      m >= 2 &&
-      patSegs[m - 1] === "**" &&
-      patSegs.slice(0, m - 2).every((s) => !s.includes("*") && !s.includes("?"))
-    ) {
-      const parentPrefix = m === 2 ? "" : `${patSegs.slice(0, m - 2).join("/")}/`;
-      const wildcardSeg = patSegs[m - 2]!;
-      matcher = (p) => {
-        if (parentPrefix && !p.startsWith(parentPrefix)) return false;
-        const rest = parentPrefix ? p.slice(parentPrefix.length) : p;
-        const slashIdx = rest.indexOf("/");
-        const firstSeg = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
-        return firstSeg.length > 0 && matchSingleSegment(firstSeg, wildcardSeg);
-      };
-    } else {
-      matcher = (pathNorm) => {
-        const pathSegs = pathNorm.split("/");
-        const n = pathSegs.length;
-        let prev = new Array<boolean>(m + 1).fill(false);
-        let curr = new Array<boolean>(m + 1).fill(false);
-        prev[0] = true;
-        for (let j = 1; j <= m; j += 1) {
-          if (patSegs[j - 1] === "**") prev[j] = prev[j - 1]!;
-        }
-        for (let i = 1; i <= n; i += 1) {
-          curr.fill(false);
-          const seg = pathSegs[i - 1]!;
-          for (let j = 1; j <= m; j += 1) {
-            const pSeg = patSegs[j - 1]!;
-            if (pSeg === "**") {
-              curr[j] = Boolean(curr[j - 1] || prev[j]);
-            } else if (prev[j - 1] && matchSingleSegment(seg, pSeg)) {
-              curr[j] = true;
-            }
-          }
-          const tmp = prev;
-          prev = curr;
-          curr = tmp;
-        }
-        return Boolean(prev[m]);
-      };
-    }
+    matcher = compileGlobMatcherNoBraceExpand(patNorm);
   }
 
   if (compiledGlobCache.size >= MAX_COMPILED_GLOB_CACHE) {

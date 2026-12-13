@@ -24,11 +24,17 @@ console.log(JSON.stringify(verifyEnergyRatio(evidence)));
 
 RENDER_CUBE = """
 import {readFileSync} from "node:fs";
-import {analyzeMx3Source, generateVariantScript} from "./portal/orchestration/src/study-codegen.ts";
-const translation = analyzeMx3Source(readFileSync(0, "utf8"));
+import {analyzeMx3Source, bridgeOutputToTranslateResponse, generateVariantScript, translateMx3WithAstBridge}
+  from "./portal/orchestration/src/study-codegen.ts";
+const source = readFileSync(0, "utf8");
+const translation = bridgeOutputToTranslateResponse(await translateMx3WithAstBridge(source));
+if (translation.translator_source !== "fullmag_importer" || translation.fidelity_status !== "verified") {
+  throw new Error(JSON.stringify(translation.diagnostics));
+}
 const spec = {engine:"fullmag", discretization:"fdm", device:"cpu", precision:"double", execution_mode:"strict"};
 const code = generateVariantScript(translation.study_py, spec);
-console.log(JSON.stringify({spec, script_filename:"cube.py", effective_script:code, bindings:translation.static_demag_bindings}));
+console.log(JSON.stringify({spec, script_filename:"cube.py", effective_script:code,
+  bindings:analyzeMx3Source(source).static_demag_bindings}));
 """
 CHECK_CUBE = """
 import {readFileSync} from "node:fs";

@@ -254,6 +254,52 @@ class PublicPythonApiDocumentationTests(unittest.TestCase):
                         self.assertEqual(sum(i["K_s"] for i in ir["interfacial_anisotropies"]), 1.2e-3)
                         self.assertEqual(sum(i["vcma_xi"] for i in ir["interfacial_anisotropies"]), 35e-15)
 
+    @unittest.skipIf(fm is None, "requires fullmag runtime dependencies")
+    def test_nonlinear_orbit_examples_lower_to_the_documented_studies(self) -> None:
+        # Parsing misses invalid combinations of saved phases and Hill orders.
+        # Compare the actual stage inputs with the standalone reference models.
+        def lower(path: Path) -> list[tuple[str, dict[str, object]]]:
+            loaded = fm.load_problem_from_script(path, lightweight_assets=True)
+            return [
+                (stage.stage_id, stage.problem.to_ir(include_geometry_assets=False))
+                for stage in loaded.stages
+            ]
+
+        references = {
+            "larmor_orbit": "examples/fem_floquet_larmor_stability.py",
+            "frc_foldover": "examples/fem_floquet_frc_stability.py",
+            "sot_anchor": "examples/validation/fem_autonomous_2c_sot.py",
+        }
+        checked = set()
+        for page in (
+            "python-api/studies/nonlinear-orbits.md",
+            "numerical-methods/eigensolvers/floquet-stability.md",
+        ):
+            text = (PUBLIC_DOCS_ROOT / page).read_text(encoding="utf-8")
+            blocks = re.findall(r"^```python\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
+            studies = []
+            for index, block in enumerate(blocks, 1):
+                with self.subTest(page=page, block=index), tempfile.TemporaryDirectory() as tmp:
+                    script = Path(tmp) / "orbit.py"
+                    script.write_text(block, encoding="utf-8")
+                    stages = lower(script)
+                    for _, problem in stages:
+                        study = problem["study"]
+                        self.assertIsInstance(study, dict)
+                        studies.append(study)
+                        if study["kind"] == "floquet_stability":
+                            source_id = study["orbit_stage_id"]
+                            if source_id in references:
+                                expected = lower(REPOSITORY_ROOT / references[source_id])
+                                self.assertEqual(stages, expected)
+                                checked.add(source_id)
+            with self.subTest(page=page):
+                fragments = re.findall(r"^```json\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
+                self.assertTrue(fragments)
+                for fragment in fragments:
+                    self.assertIn(json.loads(fragment), studies)
+        self.assertEqual(checked, set(references))
+
     def test_documentation_workflow_guards_python_api_contracts(self) -> None:
         publisher = WORKFLOW.read_text(encoding="utf-8")
         builder = WORKFLOW.with_name("documentation-build.yml").read_text(encoding="utf-8")

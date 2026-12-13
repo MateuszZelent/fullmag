@@ -33,9 +33,11 @@ def _setup(state: Mx3ModelState) -> tuple[Any, ...]:
 
 def _valid_setup(state: Mx3ModelState) -> bool:
     grid, cell, ms, aex, alpha, enabled = _setup(state)
+    volume = math.prod(cell) if cell else 0
     return bool(
-        grid and all(n > 0 for n in grid)
-        and cell and all(_finite(c) and c > 0 for c in cell)
+        grid and all(_finite(n) and n > 0 for n in grid)
+        and cell and all(c > 0 and _finite(c * n) for c, n in zip(cell, grid))
+        and _finite(volume) and volume > 0
         and _finite(ms) and ms > 0 and _finite(aex) and aex >= 0
         and _finite(alpha) and alpha >= 0 and enabled is True
     )
@@ -44,7 +46,7 @@ def _valid_setup(state: Mx3ModelState) -> bool:
 # Match the MuMax3 oracle's short aliases only when they cannot collide with
 # other labels or replace an existing FullMagValid result.
 _RESERVED = re.compile(
-    r"^(?:m[xyz]|m_norm|time_s|e_(?:total|anis?|ex(?:ch)?|demag|dmi|zeeman|ext)|"
+    r"^ovf_|^(?:m[xyz]|m_norm|time_s|e_(?:total|anis?|ex(?:ch)?|demag|dmi|zeeman|ext)|"
     r"energy_ratio_R|dE[01]|E[12]_[01]|stages_executed|prototype|constructor|"
     r"toString|toLocaleString|valueOf|hasOwnProperty|isPrototypeOf|propertyIsEnumerable)$|_final$", re.I,
 )
@@ -93,9 +95,9 @@ class StaticDemagProbes:
             for axis in range(3)
         ))
 
-    def expect(self, args: list[Any], line: int) -> None:
+    def expect(self, key: str, args: list[Any], line: int) -> None:
         self.expect_count += 1
-        if len(args) != 4 or not isinstance(args[1], _Component):
+        if key != "expect" or len(args) != 4 or not isinstance(args[1], _Component):
             return
         label, component, expected, tolerance = args
         if not (isinstance(label, str) and label.strip() and _finite(expected) and _finite(tolerance) and tolerance >= 0):
@@ -141,6 +143,7 @@ class StaticDemagProbes:
         for line, label, value, expected, tolerance in self.bindings:
             state.static_expects.append(StaticExpectation(
                 line, label, keys[label], ids[value.probe], value.comp_idx, expected, tolerance,
+                direction=self.samples[value.probe][1].args,
             ))
 
 

@@ -10,12 +10,18 @@ source_of_truth: packages/fullmag-py/src/fullmag/world.py, packages/fullmag-py/s
 (public-docs-python-api-studies-nonlinear-orbits)=
 # Nonlinear periodic-orbit studies
 
-Use `study.stages.add_nonlinear_dispersion(...)` to find a finite-amplitude conservative orbit. Use
-`study.stages.add_nonlinear_frequency_response(...)` for a driven periodic response, including
-frequency foldover. Add `study.stages.add_floquet_stability(...)` after either orbit stage to test
-its linear stability. These stages solve periodic nonlinear LLG; they are separate from the linear
-eigenmode and small-signal frequency-response stages in {doc}`eigenmodes` and
-{doc}`frequency-response`.
+Choose an orbit stage according to what fixes the motion.
+
+| Physical problem | Python stage | What the solver finds |
+| --- | --- | --- |
+| Free precession at fixed spin action (2A) | `study.stages.add_nonlinear_dispersion` | Periodic magnetization and frequency |
+| Forced response to a rotating or oscillating RF field (2B) | `study.stages.add_nonlinear_frequency_response` | Phase-locked orbits along a frequency-response curve |
+| Self-sustained oscillation with a DC spin torque (2C) | `study.stages.add_nonlinear_auto_oscillator` | Periodic magnetization and frequency at one signed current density or along a current branch |
+
+Each stage solves the full nonlinear equation of motion. Add
+`study.stages.add_floquet_stability` to test how small perturbations evolve
+around an accepted orbit. For small-signal problems near equilibrium see
+{doc}`eigenmodes` and {doc}`frequency-response`.
 
 (python-api-studies-nonlinear-orbits-problem-statement)=
 ## Physical models
@@ -73,10 +79,35 @@ field phase fixes the response phase, so the amplitude is not constrained by a s
 `frequency_stop_hz` with pseudo-arclength continuation. The endpoints may be given in either order;
 this lets the continuation follow a branch through a fold.
 
+### Self-sustained oscillation with a DC spin torque
+
+A constant current can balance Gilbert damping. With a time-independent
+applied field, the solver finds the angular frequency together with the
+periodic magnetization. A phase condition fixes the time origin. The seed
+angle and frequency initialize the iteration.
+
+```{math}
+:label: eq-nonlinear-dc-llgs
+\omega\,\partial_\tau\mathbf m =
+-\frac{\gamma_0}{1+\alpha^2}\left[
+\mathbf m\times\mathbf H_{\mathrm{eff}}[\mathbf m]
++\alpha\,\mathbf m\times(\mathbf m\times\mathbf H_{\mathrm{eff}}[\mathbf m])
+\right]
++\boldsymbol\tau_J(\mathbf m,J_{\mathrm{dc}}),
+\qquad \mathbf m(\tau+2\pi)=\mathbf m(\tau),\quad |\mathbf m|=1.
+```
+
+The spin torque $\boldsymbol\tau_J$ already includes the Gilbert conversion.
+The solver checks all three components of the
+Landau–Lifshitz–Gilbert–Slonczewski (LLGS) equation on a separate phase grid.
+The torque must be tangent to the unit sphere, the period must be fundamental,
+and the positive power supplied by the current must balance the Gilbert loss.
+
 ### Floquet stability
 
-A Floquet stage reads one converged orbit from an earlier conservative or driven orbit stage. It linearizes LLG around
-that time-periodic state and solves for its Floquet exponents and multipliers.
+A Floquet stage reads an accepted orbit at each selected point. It linearizes
+the dynamics along the orbit, including the magnetization dependence of any
+spin torque at the point's fixed current.
 
 ```{math}
 :label: eq-nonlinear-floquet
@@ -88,7 +119,7 @@ that time-periodic state and solves for its Floquet exponents and multipliers.
 \rho=e^{\mu T},\quad T=2\pi/\omega_p.
 ```
 
-A multiplier with $|\rho|>1$ indicates a linearly growing perturbation. `modulation_q_grid` selects
+A resolved multiplier with $|\rho|>1$ indicates a linearly growing perturbation. `modulation_q_grid` selects
 spatial Bloch sectors. For a travelling-wave orbit, the carrier wave number and modulation wave
 number are separate inputs.
 
@@ -106,6 +137,8 @@ number are separate inputs.
 | $\tau$, $\phi$ | Orbit phase and RF phase | $\mathrm{rad}$ |
 | $f$, $f_{\mathrm{start}}$, $f_{\mathrm{stop}}$ | Drive frequency and continuation endpoints | $\mathrm{Hz}$ |
 | $\omega$, $\omega_p$ | Orbit angular frequency | $\mathrm{rad\,s^{-1}}$ |
+| $J_{\mathrm{dc}}$ | Signed DC current density | $\mathrm{A\,m^{-2}}$ |
+| $\boldsymbol\tau_J$ | Contribution of the spin torque to the magnetization rate after Gilbert conversion | $\mathrm{s^{-1}}$ |
 | $\mathbf Q$ | Two tangent coordinates in the spherical chart | $1$ |
 | $s_j$ | Spin-action weight for node $j$ | $\mathrm{J\,s}$ |
 | $j$, $h$, $K$, $K_F$ | Spatial index, harmonic index, and Fourier truncations | $1$ |
@@ -135,11 +168,21 @@ The planner also checks the physical model before execution:
 - **Driven responses** require finite, nonnegative damping with at least one positive value. The RF vectors must
   each have three finite components, and at least one of the cosine or quadrature vectors must be
   nonzero. Current-driven, torque-driven, and other time-dependent field drives are not supported.
-- **Floquet** requires `orbit_stage_id` to name an earlier conservative or driven orbit stage. A nonzero modulation vector
-  is supported only for a travelling-wave conservative orbit or driven orbit. For a waveguide, every
-  modulation vector must be parallel to its axis and the carrier wave number must be nonzero.
-- All three stages require FEM P1 and FP64. An unsupported combination fails during planning with its
-  reason; `auto` may select FEM, but an explicit unsupported device is never substituted.
+- **DC oscillators** require a finite, nonperiodic sample with lumped mass and
+  positive damping at every active magnetic node. Register exactly one
+  {doc}`Slonczewski CPP torque <../interactions/spin-transfer-torque>` (v2, thin layer)
+  or one {doc}`prescribed spin-orbit torque <../interactions/spin-orbit-torque>`
+  (v1, signed scalar drive). For CPP the current vector must equal the first
+  signed current density times the normalized stack normal. For SOT the
+  signed scalar must equal that same first current density. The model
+  excludes RF and time-dependent drives, transport, thermal noise, Oersted
+  fields and magnetoelastic coupling.
+- **Floquet stability** accepts all three orbit stages. A finite conservative
+  orbit or DC oscillator accepts exactly one zero modulation vector. A
+  travelling wave requires a nonzero carrier and axial modulation. For an
+  RF-driven orbit, nonzero modulation requires a compatible periodic mesh.
+- All four stages use FEM P1 in double precision. `auto` can select FEM.
+  An explicit unsupported device request fails during planning.
 
 (python-api-studies-nonlinear-orbits-python-api)=
 ## Python API
@@ -184,62 +227,189 @@ initial cone and may differ from the converged orbit amplitude.
 
 ### Driven response and its stability
 
+This rotating-field example follows a frequency-response curve through two
+folds. The Floquet stage reads three accepted points in the order they were
+computed. Their indices are zero-based. The solver saves 24 phases per
+orbit, enough for five Hill harmonics.
+
 ```python
-# %% Damped, driven FEM orbit followed by a Floquet calculation
+# %% Define the magnetic cube and relax the initial magnetization.
 import math
 import fullmag as fm
 
-study = fm.study("driven_orbit")
+study = fm.study("fem_driven_frc_exact_rotating_macrospin")
 study.engine("fem")
 study.device("cpu", precision="double")
 study.mode("strict")
 study.universe(mode="manual", size=(20e-9, 20e-9, 20e-9), padding=(0.0, 0.0, 0.0))
 study.universe.mesh(maximum_element_size=20e-9)
 
-magnet = study.geometry(fm.Box(8e-9, 8e-9, 8e-9), name="magnet")
+magnet = study.geometry(
+    fm.Box(size=(8e-9, 8e-9, 8e-9), name="macrospin_cube"), name="macrospin_cube"
+)
 magnet.Ms = 800e3
 magnet.Aex = 13e-12
 magnet.Ku1 = 0.5 * (4.0e-7 * math.pi) * magnet.Ms * 4.0e4
 magnet.anisU = (0.0, 0.0, 1.0)
 magnet.alpha = 0.018
-magnet.m = fm.texture.uniform(0.0, 0.0, 1.0)
+magnet.m = fm.init.UniformMagnetization((0.0, 0.0, 1.0))
 magnet.mesh(maximum_element_size=8e-9, order=1)
-study.exchange()
 study.disable_demag()
+study.exchange()
 study.b_ext(0.0, 0.0, 4.0e-7 * math.pi * 6.0e4)
 study.build_domain_mesh()
-study.stages.add_relax(stage_id="static_seed", algorithm="projected_gradient_bb", max_steps=1000, tolT=1e-8)
+study.stages.add_relax(
+    stage_id="static_seed", algorithm="projected_gradient_bb", max_steps=1000, tolT=1e-8
+)
 
+# %% Follow the frequency-response curve with pseudo-arclength continuation.
+omega_ref = fm.LLG().gamma * 1.0e5  # Reference field in A/m.
 study.stages.add_nonlinear_frequency_response(
-    stage_id="frc",
-    frequency_start_hz=4.4e9,
-    frequency_stop_hz=3.6e9,
+    stage_id="frc_foldover",
+    frequency_start_hz=1.05 * omega_ref / (2.0 * math.pi),
+    frequency_stop_hz=0.90 * omega_ref / (2.0 * math.pi),
     excitation_field_a_per_m=(900.0, 0.0, 0.0),
     excitation_quadrature_field_a_per_m=(0.0, 900.0, 0.0),
-    excitation_phase_rad=0.0,
-    continuation=fm.PalcContinuationPolicy(max_steps=160),
+    continuation=fm.PalcContinuationPolicy(
+        initial_arc_step=0.003, max_arc_step=0.003, max_steps=650
+    ),
     harmonics=1,
-    output_phase_count=8,
+    phase_samples=9,
+    validation_samples=19,
+    output_phase_count=24,
 )
+
+# %% Test the outer branches and the segment between the folds.
 study.stages.add_floquet_stability(
-    stage_id="stability",
-    orbit_stage_id="frc",
-    arc_step_selector="last",
+    stage_id="frc_stability",
+    orbit_stage_id="frc_foldover",
+    arc_step_selector=[32, 320, 460],
     modulation_q_grid=[(0.0, 0.0, 0.0)],
     hill_harmonics=5,
     num_exponents=6,
 )
 ```
 
+For the [FEM CPU reference case](https://github.com/MateuszZelent/fullmag/blob/695383ba8ed6d9fa14241ac883ab62de183eb9c0/examples/fem_floquet_frc_stability.py)
+the largest multiplier magnitude exceeds one at point 320. See
+{doc}`the stability calculation </numerical-methods/eigensolvers/floquet-stability>`
+for the values at all three points.
+
+### DC oscillator and its stability
+
+This spin Hall oscillator has an easy plane and a static perpendicular
+field. The uniform solution at a cone angle of 40 degrees sets
+the test current. The initial guess is deliberately offset so the solver
+has to correct both the shape and the frequency. Use the same signed
+current density in the torque and the orbit stage.
+
+```python
+# %% Set up a thin film with easy-plane anisotropy.
+import math
+
+import fullmag as fm
+
+MU0 = 4.0e-7 * math.pi
+HBAR = 1.054571817e-34
+CHARGE = 1.602176634e-19
+GAMMA = 2.211e5
+MS = 8.0e5
+THICKNESS = 2.0e-9
+ALPHA = 0.018
+H_BIAS = 6.0e4
+H_K = -4.0e4
+
+study = fm.study("fem_autonomous_2c_sot")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.interactive(False)
+study.universe(
+    mode="manual",
+    size=(20e-9, 20e-9, 10e-9),
+    center=(0.0, 0.0, 0.0),
+    padding=(0.0, 0.0, 0.0),
+)
+study.universe.mesh(maximum_element_size=20e-9)
+film = study.geometry(
+    fm.Box(8e-9, 8e-9, THICKNESS), name="free layer", object_id="free"
+)
+film.mesh(maximum_element_size=8e-9, order=1)
+film.Ms = MS
+film.Aex = 1.3e-11
+film.Ku1 = MU0 * MS * H_K / 2.0
+film.anisU = (0.0, 0.0, 1.0)
+film.alpha = ALPHA
+film.m = fm.init.UniformMagnetization((0.0, 0.0, 1.0))
+study.solver(gamma=GAMMA)
+study.disable_demag()
+study.exchange()
+study.b_ext(0.0, 0.0, MU0 * H_BIAS)
+
+# %% Choose the signed current for a 40 degree cone in the uniform model.
+xi_dl, xi_fl = 0.18, 0.07
+h_z = H_BIAS + H_K * math.cos(math.radians(40.0))
+j0 = (-2.0 * ALPHA * CHARGE * MU0 * MS * THICKNESS * h_z
+      / (HBAR * (xi_dl - ALPHA * xi_fl)))
+study.spin_torque(
+    fm.PrescribedSpinOrbitTorque(
+        name="spin_hall",
+        target=fm.RegionRef("free"),
+        drive=fm.SignedScalarDrive(current_density_Apm2=j0, sigma=(0.0, 0.0, 1.0)),
+        xi_dl=xi_dl,
+        xi_fl=xi_fl,
+        free_layer_thickness_m=THICKNESS,
+    )
+)
+study.build_domain_mesh()
+
+# %% Start the full LLGS solve from a 43 degree cone.
+study.stages.add_nonlinear_auto_oscillator(
+    stage_id="sot_anchor",
+    current_density_a_per_m2=j0,
+    seed_angle_rad=math.radians(43.0),
+    frequency_seed_rad_s=0.97 * GAMMA * h_z,
+    harmonics=1,
+    phase_samples=9,
+    validation_samples=19,
+    output_phase_count=32,
+    llg_residual_rtol=1.0e-8,
+    power_balance_rtol=1.0e-10,
+)
+
+# %% Perturb the accepted LLGS orbit at the current of each point.
+study.stages.add_floquet_stability(
+    stage_id="dc_stability",
+    orbit_stage_id="sot_anchor",
+    arc_step_selector="all",
+    hill_harmonics=3,
+    num_exponents=8,
+)
+```
+
+For this example the current density is about $-1.80624\times10^{10}\,\mathrm{A\,m^{-2}}$. In the [FEM CPU reference run](https://github.com/MateuszZelent/fullmag/blob/695383ba8ed6d9fa14241ac883ab62de183eb9c0/examples/validation/fem_autonomous_2c_sot.py) the frequency
+converged to about $1.04037\,\mathrm{GHz}$. The phase multiplier was near
+one. The largest of the other seven returned multipliers had magnitude
+about 0.93875.
+
+**Continuing in current.** With only the first seed, the stage solves one
+orbit at fixed current. For a branch, supply all three `second_*` parameters
+and `continuation` together. A completed branch contains the two fixed-current orbits
+and exactly `continuation.max_steps` accepted pseudo-arclength corrections. Current can turn along the branch, so use the saved index order when
+selecting points. The
+[CPP example](https://github.com/MateuszZelent/fullmag/blob/4d5fa4d8ae6adf735edb1e669946637df69415d6/examples/validation/fem_autonomous_2c_cpp_fold.py)
+uses 16 corrections and produces 18 points.
+
 ### Stage parameters
 
-`stage_id` is optional; when omitted, Fullmag assigns a stage ID. Units are SI.
+Fullmag assigns `stage_id` when you omit it. Units are SI.
+
+#### Conservative and RF-driven orbits
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `add_nonlinear_dispersion.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied; otherwise Fullmag assigns a stage ID | Optional identifier for the conservative orbit stage | FEM CPU FP64; no GPU or FDM implementation | `pipeline.stages[*].stage_id` |
 | `add_nonlinear_frequency_response.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied; otherwise Fullmag assigns a stage ID | Optional identifier for the driven-response stage | FEM CPU FP64; no GPU or FDM implementation | `pipeline.stages[*].stage_id` |
-| `add_floquet_stability.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied; otherwise Fullmag assigns a stage ID | Optional identifier for the Floquet stage | FEM CPU FP64; no GPU or FDM implementation | `pipeline.stages[*].stage_id` |
 | `add_nonlinear_dispersion.seed_angle_rad` | `float` | required | $\mathrm{rad}$ | Finite and $0<\theta<\pi$ | Initial cone angle around the reference magnetization | FEM CPU FP64; no GPU or FDM implementation | `study.seed_angle_rad` |
 | `add_nonlinear_dispersion.frequency_seed_rad_s` | `float` | required | $\mathrm{rad\,s^{-1}}$ | Finite and positive | Initial angular-frequency guess for the conservative orbit | FEM CPU FP64; no GPU or FDM implementation | `study.frequency_seed_rad_s` |
 | `add_nonlinear_dispersion.action_target_j_s` | `float \| None` | `None` | $\mathrm{J\,s}$ | Finite and positive; use the per-length target in `waveguide` instead | Optional total spin-action target for the orbit | FEM CPU FP64; no GPU or FDM implementation | `study.action_target_j_s` |
@@ -261,27 +431,67 @@ study.stages.add_floquet_stability(
 | `add_nonlinear_frequency_response.validation_samples` | `int \| None` | `None` | $1$ | If set, at least twice the projection count plus one | Independent phase samples for residual validation | FEM CPU FP64; no GPU or FDM implementation | `study.validation_samples` |
 | `add_nonlinear_frequency_response.output_phase_count` | `int` | `64` | $1$ | Integer $\ge2K+1$ | Number of phase samples written to the result | FEM CPU FP64; no GPU or FDM implementation | `study.output_phase_count` |
 | `add_nonlinear_frequency_response.llg_residual_rtol` | `float` | `1\times10^{-8}` | $1$ | Finite and $0<r<1$ | Relative tolerance for the full LLG residual | FEM CPU FP64; no GPU or FDM implementation | `study.llg_residual_rtol` |
-| `add_floquet_stability.orbit_stage_id` | `str` | required | $1$ | Non-empty ID of an earlier conservative or driven orbit stage | Earlier conservative or driven orbit to analyze | FEM CPU FP64; no GPU or FDM implementation | `study.orbit_stage_id` |
-| `add_floquet_stability.arc_step_selector` | `"last" \| "all" \| Sequence[int]` | `"last"` | $1$ | Non-empty, distinct, ascending non-negative integer indices | Continuation point or points to analyze | FEM CPU FP64; no GPU or FDM implementation | `study.arc_step_selector` |
-| `add_floquet_stability.modulation_q_grid` | `Sequence[Sequence[float]]` | `[(0, 0, 0)]` | $\mathrm{rad\,m^{-1}}$ | Non-empty list of finite three-vectors, in rad/m | Bloch modulation vectors for stability analysis | FEM CPU FP64; no GPU or FDM implementation | `study.modulation_q_grid` |
-| `add_floquet_stability.hill_harmonics` | `int` | `5` | $1$ | Integer in $[1,31]$ | Fourier-Hill truncation order | FEM CPU FP64; no GPU or FDM implementation | `study.hill_harmonics` |
-| `add_floquet_stability.num_exponents` | `int` | `12` | $1$ | Integer in $[1,256]$ | Number of Floquet exponents requested | FEM CPU FP64; no GPU or FDM implementation | `study.num_exponents` |
-| `add_floquet_stability.goldstone_multiplier_tol` | `float` | `1\times10^{-6}` | $1$ | Finite and $0<r\le10^{-2}$ | Tolerance for identifying neutral multipliers | FEM CPU FP64; no GPU or FDM implementation | `study.goldstone_multiplier_tol` |
+
+#### Autonomous current-driven orbit
+
+| Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| `add_nonlinear_auto_oscillator.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied | Identifier for the DC orbit stage | FEM CPU FP64 | `pipeline.stages[*].stage_id` |
+| `add_nonlinear_auto_oscillator.current_density_a_per_m2` | `float` | required | $\mathrm{A\,m^{-2}}$ | Finite, nonzero and consistent with the DC torque | Signed current density of the first orbit | FEM CPU FP64 | `study.auto_oscillator.current_density_a_per_m2` |
+| `add_nonlinear_auto_oscillator.seed_angle_rad` | `float` | required | $\mathrm{rad}$ | Finite and strictly between zero and $\pi$ | Initial cone angle of the first orbit | FEM CPU FP64 | `study.seed_angle_rad` |
+| `add_nonlinear_auto_oscillator.frequency_seed_rad_s` | `float` | required | $\mathrm{rad\,s^{-1}}$ | Finite and positive | First angular-frequency guess | FEM CPU FP64 | `study.frequency_seed_rad_s` |
+| `add_nonlinear_auto_oscillator.second_current_density_a_per_m2` | `float \| None` | `None` | $\mathrm{A\,m^{-2}}$ | Finite, nonzero and distinct from the first value with the same sign | Current density at the second anchor | FEM CPU FP64 | `study.auto_oscillator.second_current_density_a_per_m2` |
+| `add_nonlinear_auto_oscillator.second_seed_angle_rad` | `float \| None` | `None` | $\mathrm{rad}$ | Finite and strictly between zero and $\pi$ | Initial cone angle for the second anchor | FEM CPU FP64 | `study.auto_oscillator.second_seed_angle_rad` |
+| `add_nonlinear_auto_oscillator.second_frequency_seed_rad_s` | `float \| None` | `None` | $\mathrm{rad\,s^{-1}}$ | Finite and positive | Second angular-frequency guess | FEM CPU FP64 | `study.auto_oscillator.second_frequency_seed_rad_s` |
+| `add_nonlinear_auto_oscillator.continuation` | `PalcContinuationPolicy \| Mapping \| None` | `None` | $1$ | Supply with all three second-anchor inputs or omit all four | Policy for continuation after the two anchors | FEM CPU FP64 | `study.auto_oscillator.continuation` |
+| `add_nonlinear_auto_oscillator.harmonics` | `int` | `8` | $1$ | Positive integer within the grid limits | Orbit Fourier order $K$ | FEM CPU FP64 | `study.harmonics` |
+| `add_nonlinear_auto_oscillator.phase_samples` | `int \| None` | `None` | $1$ | Integer at least $4K+1$ when supplied | Projection grid size | FEM CPU FP64 | `study.phase_samples` |
+| `add_nonlinear_auto_oscillator.validation_samples` | `int \| None` | `None` | $1$ | Integer at least twice the projection count plus one | Independent grid size for the LLGS and power checks | FEM CPU FP64 | `study.validation_samples` |
+| `add_nonlinear_auto_oscillator.output_phase_count` | `int` | `64` | $1$ | Integer at least $2K+1$ | Number of saved magnetization samples per period | FEM CPU FP64 | `study.output_phase_count` |
+| `add_nonlinear_auto_oscillator.llg_residual_rtol` | `float` | `1e-8` | $1$ | Finite and strictly between zero and one | Relative tolerance on the full LLGS residual | FEM CPU FP64 | `study.llg_residual_rtol` |
+| `add_nonlinear_auto_oscillator.power_balance_rtol` | `float` | `1e-6` | $1$ | Finite and strictly between zero and one | Relative tolerance on the period-averaged power imbalance | FEM CPU FP64 | `study.auto_oscillator.power_balance_rtol` |
+
+#### Floquet stability
+
+| Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| `add_floquet_stability.stage_id` | `str \| None` | `None` | $1$ | Non-empty when supplied; otherwise Fullmag assigns a stage ID | Optional identifier for the Floquet stage | FEM CPU FP64; no GPU or FDM implementation | `pipeline.stages[*].stage_id` |
+| `add_floquet_stability.orbit_stage_id` | `str` | required | $1$ | ID of an earlier conservative, RF-driven or autonomous current-driven orbit | Source of the accepted orbit samples | FEM CPU FP64 | `study.orbit_stage_id` |
+| `add_floquet_stability.arc_step_selector` | `"last" \| "all" \| Sequence[int]` | `"last"` | $1$ | Use a named selection or a non-empty, strictly increasing list of valid zero-based u64 indices | Accepted points to analyze in branch order | FEM CPU FP64 | `study.arc_step_selector` |
+| `add_floquet_stability.modulation_q_grid` | `Sequence[Sequence[float]]` | `((0.0, 0.0, 0.0),)` | $\mathrm{rad\,m^{-1}}$ | Distinct finite three-vectors, at least one. For a DC oscillator use only the zero vector | Spatial Bloch sectors | FEM CPU FP64 | `study.modulation_q_grid` |
+| `add_floquet_stability.hill_harmonics` | `int \| None` | `None` | $1$ | Resolved order in $[1,31]$ covering the source harmonics and supported by its saved phases | Fourier order of the perturbation | FEM CPU FP64 | `study.hill_harmonics` |
+| `add_floquet_stability.num_exponents` | `int` | `12` | $1$ | Integer in $[1,256]$, at most the active tangent dimension for the solve | Number of leading exponents to return | FEM CPU FP64 | `study.num_exponents` |
+| `add_floquet_stability.goldstone_multiplier_tol` | `float` | `1e-6` | $1$ | Finite and $0<r\le10^{-2}$ | Tolerance for the autonomous phase multiplier at zero modulation | FEM CPU FP64 | `study.goldstone_multiplier_tol` |
+
+**Choosing the phase grids.** All sampling counts must fit in unsigned 32-bit
+integers. With `phase_samples=None` the projection count is the larger of
+`8 * harmonics + 1` and 64. The minimum validation count is twice the
+resolved projection count plus one, even when both inputs are omitted.
+
+The saved grid has a separate role. For Floquet analysis, set
+`output_phase_count` between `2 * hill_harmonics + 1` and 128, inclusive.
+The Hill order must cover the source orbit harmonics. When omitted, it is
+`min(max(5, harmonics), (output_phase_count - 1) // 2)`. The native
+{doc}`Hill solver </numerical-methods/eigensolvers/floquet-stability>` also
+checks matrix size and field evaluation limits.
 
 All lengths and coordinates in `waveguide` are in metres; its carrier vector is in rad/m and its
 optional action target is in J s/m. The waveguide schema rejects unknown keys, invalid node indices,
 non-unit reference magnetization on magnetic nodes, and nonzero reference magnetization on air nodes.
 
-`PalcContinuationPolicy` controls the driven-response branch corrector:
+#### Continuation policy
 
-Continuation-policy fields:
+`PalcContinuationPolicy` controls both branch correctors. The table shows
+the RF path. For a DC branch the same six field names are stored under
+`study.auto_oscillator.continuation`. With DC drive `max_steps` counts
+accepted corrections beyond the two anchors.
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `PalcContinuationPolicy.initial_arc_step` | `float` | `0.01` | $1$ | $0<\text{min}\le\text{initial}\le\text{max}\le2$ | First pseudo-arclength step along the response branch | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.initial_arc_step` |
 | `PalcContinuationPolicy.min_arc_step` | `float` | `1\times10^{-5}` | $1$ | Same ordering constraint | Smallest allowed pseudo-arclength step | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.min_arc_step` |
 | `PalcContinuationPolicy.max_arc_step` | `float` | `0.05` | $1$ | Same ordering constraint | Largest allowed pseudo-arclength step | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.max_arc_step` |
-| `PalcContinuationPolicy.max_steps` | `int` | `160` | $1$ | Integer in `[1,10000]` | Maximum continuation steps | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.max_steps` |
+| `PalcContinuationPolicy.max_steps` | `int` | `160` | $1$ | Integer in `[1,10000]` | Maximum RF steps or required DC corrections | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.max_steps` |
 | `PalcContinuationPolicy.newton_rtol` | `float` | `1\times10^{-10}` | $1$ | Finite and in $(0,1)$ | Newton corrector relative tolerance | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.newton_rtol` |
 | `PalcContinuationPolicy.max_newton_iterations` | `int` | `20` | $1$ | Integer in `[1,200]` | Maximum Newton corrector iterations per step | FEM CPU FP64; no GPU or FDM implementation | `study.driven_response.continuation.max_newton_iterations` |
 
@@ -308,10 +518,38 @@ regime retained:
 }
 ```
 
-For the driven stage, the serializer sets `regime` to `driven_frc` and stores both RF vectors,
-phase, endpoints, and continuation policy under `driven_response`. It does not add the conservative seed angle
-or action target. Floquet IR stores the source stage ID, selected arc points, modulation vectors,
-truncation, and requested exponent count.
+For the driven stage, the serializer sets `regime` to `driven_frc` and stores both RF
+vectors, phase, endpoints and continuation policy under `driven_response`.
+The DC example produces the following `study` payload. The signed current
+also appears in `spin_torque_modules[0].drive.current_density_Apm2` for
+this SOT source. Reuse the same value in both places to preserve its sign
+and magnitude.
+
+```json
+{
+  "kind": "nonlinear_dispersion",
+  "dynamics": {"kind": "llg", "gyromagnetic_ratio": 221100.0, "integrator": "auto", "fixed_timestep": null},
+  "method": "hbm_s2",
+  "regime": "auto_oscillator",
+  "seed_angle_rad": 0.7504915783575618,
+  "frequency_seed_rad_s": 6296369856.704085,
+  "harmonics": 1,
+  "output_phase_count": 32,
+  "llg_residual_rtol": 1e-8,
+  "auto_oscillator": {
+    "current_density_a_per_m2": -18062363622.683605,
+    "power_balance_rtol": 1e-10
+  },
+  "sampling": {"outputs": []},
+  "phase_samples": 9,
+  "validation_samples": 19
+}
+```
+
+A single-point request omits the second anchor and continuation fields.
+A Floquet request references the earlier stage by ID and records the
+resolved Hill order, selected points, modulation vectors and number of
+exponents.
 
 (python-api-studies-nonlinear-orbits-round-trip-and-failure-semantics)=
 ## Round-trip and failure behavior
@@ -321,9 +559,11 @@ parameters, and orbit reference. Requested intent remains in the study payload; 
 records the selected FEM CPU FP64 plan separately. Validation errors identify invalid values, and
 unsupported combinations fail during planning. The solver never moves a request to another backend.
 
-An orbit that fails its full-vector LLG certificate does not produce a completed stage. Floquet
-analysis also stops if its source stage is missing, is not a periodic orbit, or lacks the requested
-continuation point.
+The builder rejects an incomplete second anchor, a change of current sign
+between anchors, and a DC request with nonzero modulation. The planner
+checks the target, torque and current. If the full vector residual or the
+DC power balance fails, the orbit stage cannot complete. A Floquet stage
+can analyze only accepted source points.
 
 (python-api-studies-nonlinear-orbits-discrete-realization)=
 ## FEM CPU realization
@@ -331,8 +571,11 @@ continuation point.
 The native solver uses a P1 magnetization field in FP64. The conservative HBM solver reconstructs
 magnetization on the unit sphere, enforces an action constraint, and independently checks the full
 LLG residual. The driven-response solver uses the same spherical chart with RF drive and pseudo-arclength
-continuation; its external drive fixes the orbit phase. Floquet analysis assembles a truncated
-Fourier–Hill problem around stored orbit samples and reports backward-error certificates.
+continuation. Its external drive fixes the orbit phase. The autonomous
+current-driven solver uses a phase condition, evaluates the torque at
+the current of each point, and tests the power balance away from the
+projection grid. Floquet analysis assembles a truncated Fourier–Hill
+problem around the stored orbit samples.
 
 The supported full-geometry conservative stage is $k=0$ without periodic-node constraints. The separate
 travelling-wave method works on a cross-section FEM mesh. For Floquet stability, nonzero-$q$ sectors
@@ -344,26 +587,43 @@ other operators.
 
 | Claim | Repository path + symbol | Evidence |
 | --- | --- | --- |
-| Public stage arguments and validation | `packages/fullmag-py/src/fullmag/world.py` + `StudyStagesBuilder.add_nonlinear_dispersion`, `add_nonlinear_frequency_response`, `add_floquet_stability` | Python stage contract tests |
-| Typed models and IR serialization | `packages/fullmag-py/src/fullmag/model/study.py` + `class NonlinearDispersion`, `NonlinearFrequencyResponse`, `FloquetStability`, `PalcContinuationPolicy` | Python lowering and round-trip tests |
+| Public stage arguments and validation | `packages/fullmag-py/src/fullmag/world.py` + `StudyStagesBuilder.add_nonlinear_dispersion`, `add_nonlinear_frequency_response`, `add_nonlinear_auto_oscillator`, `add_floquet_stability` | Python stage contract tests |
+| Typed models and IR serialization | `packages/fullmag-py/src/fullmag/model/study.py` + `class NonlinearDispersion`, `NonlinearFrequencyResponse`, `NonlinearAutoOscillator`, `FloquetStability`, `PalcContinuationPolicy` | Python lowering and round-trip tests |
 | FEM CPU-only lane and rejection rules | `crates/fullmag-plan/src/lib.rs` + `plan` | Planner contract checks |
 | Orbit artifact publication | `crates/fullmag-runner/src/nonlinear_orbit.rs` + `publish_orbit` | Native orbit output tests |
+| DC plan and torque checks | `crates/fullmag-plan/src/spin_torque.rs` + `validate_auto_oscillator_torque_source` | Signed-current and source validation |
+| DC stability | `crates/fullmag-plan/src/lib.rs` + `plan_floquet_stability_from_auto_oscillator_source` | Reuse of the accepted finite FEM plan |
 | Floquet manifest writer | `crates/fullmag-runner/src/autosave_zarr.rs` + `write_json_atomic` | Atomic JSON artifact tests |
 | Equations and operator realization | `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` + `solve_conservative_orbit`; `driven_orbit.cpp` + `correct_driven_orbit_palc`; `floquet_hill.cpp` + `solve_floquet_hill` | Native numerical tests |
 
 (python-api-studies-nonlinear-orbits-validation)=
 ## Validation and outputs
 
-The Python tests cover input validation, lowering, and script round trips in
+The public API test in `packages/fullmag-py/tests/test_public_python_api_documentation.py`
+loads the Larmor, rotating-field and spin Hall examples and compares the
+stage inputs with their standalone scripts. See the input validation and
+round-trip tests in
 `packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py` and
-`packages/fullmag-py/tests/test_floquet_dispersive_stages.py`. Native tests cover orbit, RF response,
-and Floquet operators under `backends/fem/tests/frequency_domain/`. These tests establish contracts;
-they do not qualify every mesh, material, or device configuration.
+`packages/fullmag-py/tests/test_floquet_dispersive_stages.py`. Native tests
+under `backends/fem/tests/frequency_domain/` cover periodic orbits, power
+balance and the Floquet operator. Refine the mesh and the harmonic order
+for your own system.
 
-The orbit writes phase samples of magnetization and descriptors beneath `Result.output_dir` in the
-`nonlinear_orbit` target. Floquet output is stored under `floquet_stability/manifest.json` and
-`spectra.jsonl`. These are files in the result directory, not extra `Result` attributes; see
-{doc}`../runtime/results` and {doc}`../outputs/modes-and-spectra`.
+Under `Result.output_dir`, open the source stage directory to inspect its orbit.
+The DC stage writes a `nonlinear_auto_oscillator.zarr` group.
+
+| File in the DC group | What to check |
+| --- | --- |
+| `auto_oscillator_manifest.json` | Completion, accepted point count, execution details and brackets of current extrema |
+| `points.jsonl` | One record per accepted point, including signed current, frequency, LLGS residual, power imbalance, field array path and sample hash |
+| `resolved_fem_orbit_plan.json` | The FEM plan used for the source orbit |
+
+The solved frequency is available as `frequency_hz` in `points.jsonl`.
+For the driven and DC examples, inspect `manifest.json` and `spectra.jsonl`
+under `artifacts/floquet_stability`. Match each spectrum to its
+`source_point_index`. In a DC calculation, check that the signed current
+and the phase-sample hash match that point. See {doc}`../runtime/results`
+and {doc}`../outputs/modes-and-spectra` for result access.
 
 (python-api-studies-nonlinear-orbits-limitations)=
 ## Limitations
@@ -384,6 +644,8 @@ Floquet data; they are not exposed as direct attributes on the `Result` object.
 
 - F. J. Muñoz-Almaraz et al., “Continuation of periodic orbits in conservative and Hamiltonian systems,” *Physica D* **181**, 1–38 (2003), [doi:10.1016/S0167-2789(03)00097-6](https://doi.org/10.1016/S0167-2789(03)00097-6).
 - B. Deconinck and J. N. Kutz, “Computing spectra of linear operators using the Floquet–Fourier–Hill method,” *Journal of Computational Physics* **219**, 296–321 (2006), [doi:10.1016/j.jcp.2006.03.020](https://doi.org/10.1016/j.jcp.2006.03.020).
+- J. C. Slonczewski, “Current-driven excitation of magnetic multilayers,” *Journal of Magnetism and Magnetic Materials* **159**, L1–L7 (1996), [doi:10.1016/0304-8853(96)00062-5](https://doi.org/10.1016/0304-8853(96)00062-5).
+- A. Slavin and V. Tiberkevich, “Nonlinear auto-oscillator theory of microwave generation by spin-polarized current,” *IEEE Transactions on Magnetics* **45**, 1875–1918 (2009), [doi:10.1109/TMAG.2008.2009935](https://doi.org/10.1109/TMAG.2008.2009935).
 - K. I. Dickson et al., “Condition estimates for pseudo-arclength continuation,” [arXiv:math/0603716](https://arxiv.org/abs/math/0603716).
 
 (python-api-studies-nonlinear-orbits-source-code-index)=
@@ -399,3 +661,15 @@ Floquet data; they are not exposed as direct attributes on the `Result` object.
 | Floquet authoring | `packages/fullmag-py/src/fullmag/world.py` + `StudyStagesBuilder.add_floquet_stability` | Validates the referenced earlier orbit and q sectors | Python stage tests |
 | Orbit output files | `crates/fullmag-runner/src/nonlinear_orbit.rs` + `publish_orbit` | Writes phase-resolved magnetization samples | Native output tests |
 | Floquet manifest | `crates/fullmag-runner/src/autosave_zarr.rs` + `write_json_atomic` | Publishes manifest metadata atomically | Output tests |
+| DC stage | `packages/fullmag-py/src/fullmag/world.py` + `add_nonlinear_auto_oscillator` | Authors a single current or a two-anchor branch | Python stage tests |
+| DC parameters | `packages/fullmag-py/src/fullmag/model/study.py` + `class NonlinearAutoOscillator` | Validates signed anchors and serializes the DC regime | Python lowering tests |
+| DC torque source | `crates/fullmag-plan/src/spin_torque.rs` + `validate_auto_oscillator_torque_source` | Binds the first signed current to one CPP or SOT module | Planner tests |
+| DC solver | `backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp` + `solve_autonomous_orbit_at_current` | Solves for the periodic orbit and frequency at fixed current | Native FEM CPU tests |
+| LLGS and power | `backends/fem/cpu/frequency_domain/nonlinear/autonomous_orbit.cpp` + `materialize_and_certify` | Checks the full LLGS residual, tangency, fundamental period and power balance | Native FEM CPU tests |
+| Current torque | `backends/fem/cpu/frequency_domain/nonlinear/fem_orbit_field.cpp` + `evaluate_current_torque_batch` | Evaluates the signed CPP or SOT contribution for each phase | Native FEM CPU tests |
+| DC orbit output | `crates/fullmag-runner/src/autonomous_orbit.rs` + `publish_point` | Writes accepted points and phase-sample hashes | Runner tests |
+| DC stability | `crates/fullmag-plan/src/lib.rs` + `plan_floquet_stability_from_auto_oscillator_source` | Reuses the source plan for one zero modulation vector | Planner tests |
+| Floquet source | `crates/fullmag-runner/src/floquet_orbit_source.rs` + `open_branch` | Loads each selected orbit with its signed current and sample hash | Runner tests |
+| SOT example | `examples/validation/fem_autonomous_2c_sot.py` + `study` | Sets the signed current and a detuned initial frequency | FEM CPU example |
+| Independent spectrum | `examples/validation/check_fem_autonomous_2c_floquet.py` + `check_2c_floquet` | Compares the multipliers against an independent period calculation | CPP and SOT examples |
+| DC stage selection | `packages/fullmag-py/tests/test_nonlinear_dispersion_stage.py` + `test_auto_oscillator_can_be_a_single_q_zero_floquet_source` | Checks the Floquet source method and zero modulation for a DC oscillator | Python API test |

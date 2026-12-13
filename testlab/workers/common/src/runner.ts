@@ -21,11 +21,14 @@ import type {
   AttemptTestCaseInput,
   BuildIdentitySnapshot,
   ExecutionLane,
+  FdmGpuExecutionReceiptV2,
+  FemGpuExecutionReceiptV1,
   FidelityCheckRecord,
   FidelityStatusKind,
   GpuDeviceDescriptor,
   ResolvedSolverSpec,
   ScenarioMode,
+  StageProvenanceRecord,
   Verdict,
   WorkerClaimAssignment,
   WorkerEventInput,
@@ -187,6 +190,12 @@ export interface AttemptExecutionResult {
   readonly evidence?: readonly Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[];
   readonly cases?: readonly AttemptTestCaseInput[];
   readonly telemetry?: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null;
+  readonly stagesProvenance?: readonly StageProvenanceRecord[] | null;
+  readonly femGpuReceipt?: FemGpuExecutionReceiptV1 | null;
+  readonly fdmGpuReceipt?: FdmGpuExecutionReceiptV2 | null;
+  readonly stages_provenance?: readonly StageProvenanceRecord[] | null;
+  readonly fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
+  readonly fdm_gpu_receipt?: FdmGpuExecutionReceiptV2 | null;
   readonly message?: string;
 }
 
@@ -558,7 +567,7 @@ export class WorkerRunnerLoop {
         });
       };
 
-      const LEGACY_BASE64_FALLBACK_MAX_BYTES = 96 * 1024 * 1024;
+      const LEGACY_BASE64_FALLBACK_MAX_BYTES = 4 * 1024 * 1024;
 
       const uploadFile = async (
         relativePath: string,
@@ -1030,6 +1039,15 @@ export class WorkerRunnerLoop {
         evidence: outcome.evidence,
         cases: outcome.cases,
         telemetry: outcome.telemetry,
+        ...(outcome.stagesProvenance !== undefined || outcome.stages_provenance !== undefined
+          ? { stages_provenance: outcome.stagesProvenance ?? outcome.stages_provenance }
+          : {}),
+        ...(outcome.femGpuReceipt !== undefined || outcome.fem_gpu_receipt !== undefined
+          ? { fem_gpu_receipt: outcome.femGpuReceipt ?? outcome.fem_gpu_receipt }
+          : {}),
+        ...(outcome.fdmGpuReceipt !== undefined || outcome.fdm_gpu_receipt !== undefined
+          ? { fdm_gpu_receipt: outcome.fdmGpuReceipt ?? outcome.fdm_gpu_receipt }
+          : {}),
         message: outcome.message,
       });
     } catch (error) {

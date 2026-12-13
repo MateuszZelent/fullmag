@@ -157,6 +157,25 @@ export interface SolverCompletedAssertion {
   readonly description?: string;
 }
 
+export type ScenarioSchemaVersion = "testlab/v1" | "testlab/scenario-v1";
+
+export type ToleranceProfileId =
+  | "same_disc_fp64_cpu_gpu"
+  | "fdm_fp64_vs_fp32"
+  | "fdm_vs_mumax3_fp32"
+  | "fdm_vs_fem_converged";
+
+export type SweepApplicationScope = "all" | "finest_only";
+
+export type PhysicsBaselineSource = "oracle_mumax3" | "baseline_variant" | "analytical";
+
+export type Field3dInvarianceKind =
+  | "none"
+  | "collective_shift"
+  | "discrete_group"
+  | "zero_mean_gauge"
+  | "u1_complex_phase";
+
 export interface NumericCloseAssertion {
   readonly assertion_id: string;
   readonly step_id: string;
@@ -173,8 +192,10 @@ export interface NumericCloseAssertion {
     readonly oracle_artifact_path?: string;
     readonly oracle_artifact_sha256?: string;
   };
-  readonly expected_value?: number | null;
+  readonly expected_value?: number | readonly number[] | null;
   readonly norm?: "abs" | "rel" | "l2" | "linf";
+  readonly tolerance_profile?: ToleranceProfileId;
+  readonly apply_on_sweep?: SweepApplicationScope;
   readonly source_line?: number | null;
   readonly unit: string;
   readonly atol: number;
@@ -191,15 +212,140 @@ export interface ParityCloseAssertion {
     readonly field: string;
   };
   readonly baseline: {
-    readonly source: "oracle_mumax3" | "baseline_variant" | "analytical";
+    readonly source: PhysicsBaselineSource;
     readonly variant_id?: string | null;
     readonly field: string;
   };
   readonly norm?: "abs" | "rel" | "l2" | "linf";
+  readonly tolerance_profile?: ToleranceProfileId;
+  readonly apply_on_sweep?: SweepApplicationScope;
   readonly source_line?: number | null;
   readonly unit: string;
   readonly atol: number;
   readonly rtol: number;
+  readonly description?: string;
+}
+
+export interface SeriesCloseAssertion {
+  readonly assertion_id: string;
+  readonly step_id?: string;
+  readonly kind: "series.close";
+  readonly metric: string;
+  readonly unit: string;
+  readonly artifact?: string;
+  readonly baseline_source: PhysicsBaselineSource;
+  readonly baseline_variant_id?: string | null;
+  readonly max_rel_l2: number;
+  readonly max_linf: number;
+  readonly max_lag_s?: number | null;
+  readonly max_switch_time_err_s?: number | null;
+  readonly min_domain_coverage?: number | null;
+  readonly tolerance_profile?: ToleranceProfileId;
+  readonly apply_on_sweep?: SweepApplicationScope;
+  readonly description?: string;
+}
+
+export interface Field3dCloseAssertion {
+  readonly assertion_id: string;
+  readonly step_id?: string;
+  readonly kind: "field3d.close";
+  readonly quantity: string;
+  readonly baseline_source: PhysicsBaselineSource;
+  readonly baseline_variant_id?: string | null;
+  readonly artifact?: string;
+  readonly stage_id?: string | null;
+  readonly invariance: Field3dInvarianceKind;
+  readonly max_rel_l2_global?: number | null;
+  readonly max_linf_global?: number | null;
+  readonly max_rel_l2_interior?: number | null;
+  readonly max_linf_interior?: number | null;
+  readonly max_core_shift_nm?: number | null;
+  readonly max_skyrmion_charge_err?: number | null;
+  readonly max_unit_norm_defect?: number | null;
+  readonly min_volume_overlap_ratio?: number | null;
+  readonly interior_margin_cells?: number | null;
+  readonly retain_raw_field_archive?: "on_failure" | "always" | "never";
+  readonly tolerance_profile?: ToleranceProfileId;
+  readonly apply_on_sweep?: SweepApplicationScope;
+  readonly description?: string;
+}
+
+export interface ConvergenceOrderAssertion {
+  readonly assertion_id: string;
+  readonly step_id?: string;
+  readonly kind: "convergence.order";
+  readonly metric: string;
+  readonly artifact?: string;
+  readonly min_order_p: number;
+  readonly min_r2?: number;
+  readonly require_monotonic_tail?: boolean;
+  readonly noise_floor?: number | null;
+  readonly max_finest_error?: number | null;
+  readonly max_gci_fine?: number | null;
+  readonly description?: string;
+}
+
+export interface SpectrumPeaksAssertion {
+  readonly assertion_id: string;
+  readonly step_id?: string;
+  readonly kind: "spectrum.peaks";
+  readonly artifact: string;
+  readonly expected_peaks_ghz?: readonly number[] | null;
+  readonly baseline_source?: PhysicsBaselineSource | null;
+  readonly baseline_variant_id?: string | null;
+  readonly dispersion_relation?: "kittel" | "kalinikos_slavin" | null;
+  readonly max_freq_err_ghz: number;
+  readonly max_fwhm_rel_err?: number | null;
+  readonly max_damping_rel_err?: number | null;
+  readonly apply_on_sweep?: SweepApplicationScope;
+  readonly description?: string;
+}
+
+export interface HysteresisMetricsAssertion {
+  readonly assertion_id: string;
+  readonly step_id?: string;
+  readonly kind: "hysteresis.metrics";
+  readonly artifact: string;
+  readonly baseline_source?: PhysicsBaselineSource | null;
+  readonly hc_expected_t?: number | null;
+  readonly hc_atol_t?: number | null;
+  readonly mr_expected?: number | null;
+  readonly mr_atol?: number | null;
+  readonly ms_sat_expected?: number | null;
+  readonly ms_sat_atol?: number | null;
+  readonly loop_area_expected?: number | null;
+  readonly loop_area_rtol?: number | null;
+  readonly heb_expected_t?: number | null;
+  readonly heb_atol_t?: number | null;
+  readonly max_branch_asymmetry?: number | null;
+  readonly apply_on_sweep?: SweepApplicationScope;
+  readonly description?: string;
+}
+
+export interface StochasticEnsembleAssertion {
+  readonly assertion_id: string;
+  readonly step_id?: string;
+  readonly kind: "stochastic.ensemble";
+  readonly artifact: string;
+  readonly confidence_level: number;
+  readonly max_ks_stat?: number | null;
+  readonly mean_expected?: number | null;
+  readonly mean_atol?: number | null;
+  readonly variance_expected?: number | null;
+  readonly variance_rtol?: number | null;
+  readonly min_samples?: number | null;
+  readonly description?: string;
+}
+
+export interface PerfRegressionAssertion {
+  readonly assertion_id: string;
+  readonly step_id?: string;
+  readonly kind: "perf.regression";
+  readonly ms_per_step_max_ratio?: number | null;
+  readonly vram_max_ratio?: number | null;
+  readonly max_ms_per_step?: number | null;
+  readonly max_vram_bytes?: number | null;
+  readonly require_same_gpu_uuid?: boolean;
   readonly description?: string;
 }
 
@@ -209,7 +355,14 @@ export type ScenarioAssertion =
   | UiValueAssertion
   | SolverCompletedAssertion
   | NumericCloseAssertion
-  | ParityCloseAssertion;
+  | ParityCloseAssertion
+  | SeriesCloseAssertion
+  | Field3dCloseAssertion
+  | ConvergenceOrderAssertion
+  | SpectrumPeaksAssertion
+  | HysteresisMetricsAssertion
+  | StochasticEnsembleAssertion
+  | PerfRegressionAssertion;
 
 export type AssertionKind = ScenarioAssertion["kind"];
 
@@ -245,9 +398,10 @@ export interface ValidationIssue {
 }
 
 export interface ScenarioDraftInput {
+  readonly schema_version?: ScenarioSchemaVersion;
   readonly scenario_id: string;
   readonly title: string;
-  readonly goal: string;
+  readonly goal?: string;
   readonly author?: string;
   readonly mode: unknown;
   readonly ui_scope?: unknown;
@@ -256,7 +410,7 @@ export interface ScenarioDraftInput {
   readonly profile?: string;
   readonly timeout_s?: number;
   readonly inputs?: readonly ScenarioInputRef[];
-  readonly steps: readonly ScenarioStep[];
+  readonly steps?: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
   readonly source_commit?: string | null;
   readonly authoring_session_id?: string | null;
@@ -693,8 +847,8 @@ export interface RunAttemptRecord {
   readonly functional_verdict?: string | null;
   readonly visual_hygiene?: VisualHygieneVerdict | null;
   readonly guardian_summary?: Record<string, unknown> | null;
-  readonly stages_provenance?: readonly Record<string, unknown>[] | null;
-  readonly fem_gpu_receipt?: Record<string, unknown> | null;
+  readonly stages_provenance?: readonly StageProvenanceRecord[] | null;
+  readonly fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
   readonly result: CertifiedAttemptResult | null;
 }
 
@@ -837,6 +991,8 @@ export interface WorkerClaimAssignment {
   readonly requested_solver_spec?: SolverExecutionSpec | null;
   readonly campaign_id?: string | null;
   readonly campaign_node_id?: string | null;
+  readonly campaign_baseline_run_id?: string | null;
+  readonly is_campaign_baseline?: boolean;
   readonly evidence_tier?: EvidenceTier;
   readonly execution_adapter?: ExecutionAdapter;
   readonly repo_suite_key?: string | null;
@@ -964,8 +1120,13 @@ export interface WorkerCompleteAttemptRequest {
   readonly evidence?: readonly Omit<AttemptEvidenceRecord, "evidence_id" | "attempt_id">[];
   readonly cases?: readonly AttemptTestCaseInput[];
   readonly telemetry?: Omit<AttemptTelemetrySummary, "attempt_id" | "recorded_at"> | null;
+  readonly stages_provenance?: readonly StageProvenanceRecord[] | null;
+  readonly fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
+  readonly fdm_gpu_receipt?: FdmGpuExecutionReceiptV2 | null;
   readonly message?: string;
 }
+
+export type WorkerCompleteRequest = WorkerCompleteAttemptRequest;
 
 export interface ReconcileAttemptInput {
   readonly confirmed_target_state: "stopped" | "completed" | "failed" | "not_started";
@@ -1739,12 +1900,14 @@ export type SolverDevice = "cpu" | "gpu";
 export type SolverPrecision = "single" | "double";
 export type SolverExecutionMode = "strict" | "extended" | "hybrid";
 export type FemDemagStrategy = "auto" | "poisson_robin" | "poisson_dirichlet" | "fredkin_koehler";
+export type FemDemagFormulation = FemDemagStrategy;
 export type LlgIntegratorChoice = "heun" | "rk4" | "rk23" | "rk45" | "abm3";
 export type RelaxationAlgorithmChoice =
   | "llg_overdamped"
   | "projected_gradient_bb"
   | "nonlinear_cg"
   | "tangent_plane_implicit";
+export type RelaxationAlgorithmKind = RelaxationAlgorithmChoice;
 
 export type ExecutionStatusKind =
   | "completed"
@@ -1758,6 +1921,7 @@ export type FidelityStatusKind =
   | "verified"
   | "warning"
   | "diverged"
+  | "blocked_by_fidelity"
   | "not_applicable";
 
 export type PhysicsVerdictKind =
@@ -1815,6 +1979,8 @@ export interface ResolvedSolverSpec {
   readonly integrator?: LlgIntegratorChoice | null;
   readonly relaxation?: RelaxationAlgorithmChoice | null;
   readonly oracle_version?: string | null;
+  readonly gpu_arch?: string | null;
+  readonly epilogue_version?: string | null;
   readonly gpu_name?: string | null;
   readonly gpu_model?: string | null;
   readonly gpu_uuid?: string | null;
@@ -1834,12 +2000,113 @@ export interface FidelityCheckRecord {
   readonly detail?: string | null;
 }
 
+export type ImporterDiagnosticSeverity =
+  | "partial"
+  | "approximated"
+  | "unsupported"
+  | "diverged";
+
 export interface ImporterDiagnosticItem {
-  readonly line: number;
-  readonly construct: string;
-  readonly symbol: string;
+  readonly code?: string;
+  readonly line?: number;
+  readonly construct?: string;
+  readonly symbol?: string;
   readonly message: string;
-  readonly severity: "partial" | "unsupported";
+  readonly severity: ImporterDiagnosticSeverity;
+}
+
+export type FemGpuExecutionClass =
+  | "device_resident"
+  | "gpu_operator_host_solver"
+  | "hybrid_cpu_poisson"
+  | "cpu";
+
+export interface FemGpuExecutionReceiptV1 {
+  readonly requested?: string;
+  readonly resolved?: string;
+  readonly executed?: string;
+  readonly execution_class: FemGpuExecutionClass;
+  readonly device_ordinal?: number;
+  readonly precision?: string;
+  readonly integrator?: string;
+  readonly required_operator_mask?: number;
+  readonly resolved_device_operator_mask?: number;
+  readonly resolved_host_operator_mask: number;
+  readonly resolved_unknown_operator_mask?: number;
+  readonly executed_device_operator_mask?: number;
+  readonly executed_host_operator_mask: number;
+  readonly executed_unknown_operator_mask?: number;
+  readonly fallback_count: number;
+  readonly accepted_step_count?: number;
+  readonly rejected_attempt_count?: number;
+  readonly failed_attempt_count?: number;
+  readonly hot_loop_compute_h2d_bytes: number;
+  readonly hot_loop_compute_d2h_bytes: number;
+  readonly hot_loop_compute_host_sync_count?: number;
+  readonly cuda_wait_mode?: Record<string, unknown> | null;
+  readonly minimizer_algorithm?: string | null;
+  readonly accounting_valid: boolean;
+}
+
+export type FdmGpuPrecisionContract =
+  | "full_double.v1"
+  | "single_storage_fp64_reduction.v1";
+
+export interface FdmGpuExecutionReceiptV2 {
+  readonly precision_contract: FdmGpuPrecisionContract;
+  readonly requested?: string;
+  readonly resolved?: string;
+  readonly executed?: string;
+  readonly fallback_count?: number;
+  readonly hot_loop_full_vector_d2h_bytes?: number;
+  readonly realization_id?: string | null;
+  readonly accounting_valid?: boolean;
+}
+
+export interface StageProvenanceRecord {
+  readonly stage_index: number;
+  readonly stage_id: string;
+  readonly study_kind: string;
+  readonly discretization: SolverDiscretization;
+  readonly device: SolverDevice;
+  readonly precision: SolverPrecision;
+  readonly execution_mode?: string | null;
+  readonly fem_demag?: FemDemagFormulation | null;
+  readonly integrator?: string | null;
+  readonly relaxation?: RelaxationAlgorithmKind | null;
+  readonly fallback_occurred: boolean;
+  readonly gpu_uuid?: string | null;
+  readonly fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
+  readonly fdm_gpu_receipt?: FdmGpuExecutionReceiptV2 | null;
+}
+
+export interface Mx3GeometrySummary {
+  readonly static_probes_detected?: number;
+  readonly grid_size?: readonly [number, number, number] | null;
+  readonly cell_size_m?: readonly [number, number, number] | null;
+  readonly pbc_repetitions?: readonly [number, number, number] | null;
+  readonly shape_kind?: string | null;
+  readonly region_count?: number;
+  readonly stages_detected?: number;
+  readonly [key: string]: unknown;
+}
+
+export interface Mx3CharacteristicLengthsNm {
+  readonly l_ex_nm: number | null;
+  readonly delta_w_nm: number | null;
+}
+
+export interface Mx3ValidBridgeOutput {
+  readonly static_demag_bindings?: Mx3TranslateResponse["static_demag_bindings"];
+  readonly canonical_python_script: string;
+  readonly fem_python_script?: string | null;
+  readonly extracted_expects: readonly Mx3ExpectExpression[];
+  readonly fidelity_diagnostics: readonly ImporterDiagnosticItem[];
+  readonly fidelity_status?: FidelityStatusKind;
+  readonly geometry_summary: Mx3GeometrySummary | Record<string, unknown>;
+  readonly characteristic_lengths_nm: Mx3CharacteristicLengthsNm;
+  readonly heterogeneous_ms: boolean;
+  readonly translator_source: "fullmag_importer" | "static_analyzer";
 }
 
 export interface Mx3ExpectExpression {

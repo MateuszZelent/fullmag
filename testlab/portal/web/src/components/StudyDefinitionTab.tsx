@@ -37,6 +37,7 @@ import {
   createMx3TranslationScope,
   DEFAULT_STUDY_AIRBOX,
   isPhysicalSolverStudy,
+  mx3ImportFailure,
   mx3ImportSummary,
   mx3ScriptConflict,
   formatScientific,
@@ -581,10 +582,6 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     const next = refreshDefinitionCriteria(assertionRows, stepId, imported);
     const priorPy = fileContents[version.entrypoint];
     if (priorPy === undefined) return;
-    if (updateScript && !result.study_py.trim()) {
-      setErrorMessage("Translator nie zwrócił kodu Fullmaga. Sprawdź skrypt .mx3.");
-      return;
-    }
     const replaceScript = updateScript && mx3ScriptConflict(priorPy, result.study_py);
     const scriptChanged = updateScript && priorPy !== result.study_py;
     const replaced = replacedMx3Criteria(assertionRows, next);
@@ -649,7 +646,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       const result = await testlabApi.translateMx3(mx3Source);
       if (!current()) return;
       setAnalysis(result);
-      if (mode !== "analysis") applyTranslation(result, mode === "translate");
+      if (mode !== "analysis" && !mx3ImportFailure(result)) applyTranslation(result, mode === "translate");
     } catch (err) {
       if (current()) setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -935,6 +932,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   };
 
   const review = analysis ?? liveTranslation;
+  const importFailure = review && mx3ImportFailure(review);
   const comparableCount = review ? mx3ImportSummary(review).eligible : 0;
   const isComparison = ({ kind }: { kind: string }) => kind === "numeric.close" || kind === "parity.close";
   const hasAnyUnsaved = assertionsDirty || Object.values(dirtyFiles).some(Boolean);
@@ -1159,7 +1157,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </div>}
         </div>
 
-        {!readOnly && isSolver && review && (
+        {!readOnly && isSolver && importFailure && (
+          <div className="tl-alert tl-alert--warn" role="alert" data-testid="mx3-import-error">
+            {importFailure} Skrypt i kryteria pozostały bez zmian.
+          </div>
+        )}
+        {!readOnly && isSolver && review && !importFailure && (
           <div style={{ marginBottom: 10 }} data-testid="def-translation-diagnostics">
             <Mx3ImportSummary translation={review} draftCount={assertionRows.filter(isComparison).length}
               savedCount={version.manifest.assertions.filter(isComparison).length}>

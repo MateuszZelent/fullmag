@@ -755,6 +755,8 @@ export function fidelityStatusLabel(status: FidelityStatusKind | null | undefine
       return { label: "Ostrzeżenie wierności", tone: "warn" };
     case "diverged":
       return { label: "Rozbieżność eksperymentu!", tone: "danger" };
+    case "blocked_by_fidelity":
+      return { label: "Zablokowane przez wierność", tone: "danger" };
     default:
       return { label: "Nie dotyczy", tone: "muted" };
   }
@@ -1104,6 +1106,19 @@ export function mx3ImportSummary(translation: Pick<Mx3TranslateResponse,
     otherStages: translation.stages_detected - staticProbes,
     needsReview: skipped > 0 || translation.diagnostics.length > 0 || translation.fidelity_status !== "verified",
   };
+}
+
+/** The AST bridge can return a Python error stub even when parsing failed. */
+export function mx3ImportFailure(translation: Pick<Mx3TranslateResponse, "diagnostics" | "study_py">): string | null {
+  const issue = translation.diagnostics.find(d => d.construct === "parse_or_interpret");
+  if (!issue && translation.study_py.trim() && !/^raise (?:SystemExit|ValueError)\(/m.test(translation.study_py)) {
+    return null;
+  }
+  const first = issue ?? translation.diagnostics[0];
+  const location = first?.line ? `Linia ${first.line} · ` : "";
+  const index = first?.message.match(/Vector index out of range:\s*(-?\d+)/i)?.[1];
+  if (index) return `${location}Indeks ${index} jest poza zakresem. Wybierz składową 0, 1 lub 2.`;
+  return location + (first?.message.replace(/^line \d+:\s*/i, "") || "Nie udało się przetłumaczyć pliku .mx3.");
 }
 
 export function mx3ScriptConflict(current: string, generated: string): boolean {

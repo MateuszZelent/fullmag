@@ -16,7 +16,7 @@ import { testlabApi } from "../api/client";
 import { buildTargetRevisionPayload, targetRevisionIssue, type TargetRevisionSelection } from "../model/v2Helpers";
 import {
   appendWizardOraclePreset, buildAssertionsFromWizardCriteria, createDefaultStudyVariants, createMx3TranslationScope,
-  getWizardSteps, mx3ExpectsToWizardCriteria, mx3ImportSummary, mx3ScriptConflict,
+  getWizardSteps, mx3ExpectsToWizardCriteria, mx3ImportFailure, mx3ImportSummary, mx3ScriptConflict,
   readWizardPreset, replaceWizardMx3Criteria, resolveWizardSourceSwitch,
   wizardCriterionIssue, type WizardCriterionDraft,
 } from "../model/v3Helpers";
@@ -225,7 +225,8 @@ export function StudyWizard(props: StudyWizardProps) {
       if (!draft.mx3.trim()) throw new Error("Wpisz skrypt MuMax3 w pliku reference.mx3.");
       const result = await testlabApi.translateMx3(draft.mx3);
       if (!current()) return;
-      if (!result.study_py.trim()) throw new Error("Translator nie zwrócił kodu Fullmaga. Sprawdź skrypt .mx3.");
+      const failure = mx3ImportFailure(result);
+      if (failure) throw new Error(failure);
       const previous = mx3ExpectsToWizardCriteria(translated?.result.extracted_expects ?? []);
       const rebased = reconcileWizardCriteria(draft.mx3Rows, previous, mx3ExpectsToWizardCriteria(result.extracted_expects));
       const conflict = draft.editedPython && mx3ScriptConflict(python, result.study_py);

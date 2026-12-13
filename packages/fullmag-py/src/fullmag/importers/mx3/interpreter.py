@@ -907,13 +907,16 @@ class _Interpreter(_InterpreterOpsMixin):
             )
 
         if key in _HARNESS_FUNCS:
-            args = [self.eval_expr(a, deferred=False) for a in expr.args]
-            if key in {"expect", "expectv", "expectb"}:
-                self._static_demag.expect(args, expr.line)
-            self.state.harness.append(f"L{expr.line}: {expr.callee}(...)")
+            self._capture_harness_call(expr, [self.eval_expr(a, deferred=False) for a in expr.args])
             return None
 
         return self._dispatch_engine_call(key, expr.callee, expr.args, expr.line, deferred=deferred)
+
+    def _capture_harness_call(self, expr: CallExpr, args: list[Any]) -> None:
+        key = expr.callee.lower()
+        if key in {"expect", "expectv", "expectb"}:
+            self._static_demag.expect(key, args, expr.line)
+        self.state.harness.append(f"L{expr.line}: {expr.callee}(...)")
 
 
 def interpret_mx3(
