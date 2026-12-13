@@ -949,20 +949,24 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
     problem.periodic_cell_modulation_q_xyz_rad_per_m = {1.0, 0.0, 0.0};
     problem.replica_convergence_rtol = 1.e-4;
     problem.replica_shift_rtol = 1.e-4;
+    std::size_t pumped_spins = 1u;
     problem.periodic_cell_bloch_field = {
-        nullptr, [](void *, const double *, std::size_t count, std::size_t spins,
+        &pumped_spins, [](void *user, const double *, std::size_t count, std::size_t spins,
                     const double *theta, const double *, const C *dm, C *dh,
                     char *, std::size_t) noexcept {
-            if (spins != 1u) {
+            const auto pumped = *static_cast<const std::size_t *>(user);
+            if (pumped > spins) {
                 return false;
             }
             for (std::size_t p = 0u; p < count; ++p) {
                 const double c = pump * std::cos(3.0 * theta[p]);
                 const double s = pump * std::sin(3.0 * theta[p]);
-                const auto i = 3u * p;
-                dh[i] = c * dm[i] - s * dm[i + 1u];
-                dh[i + 1u] = -s * dm[i] - c * dm[i + 1u];
-                dh[i + 2u] = 0.0;
+                for (std::size_t j = 0u; j < spins; ++j) {
+                    const auto i = 3u * (p * spins + j);
+                    dh[i] = j < pumped ? c * dm[i] - s * dm[i + 1u] : C{};
+                    dh[i + 1u] = j < pumped ? -s * dm[i] - c * dm[i + 1u] : C{};
+                    dh[i + 2u] = 0.0;
+                }
             }
             return true;
         }};
@@ -989,6 +993,41 @@ bool periodic_cell_refinement_preserves_polarization_under_time_rescaling()
                        "the rotating field must reproduce both opposite circular eigenvalues")) {
                 return false;
             }
+        }
+    }
+    // Request just one member of a doublet. The common subspace still
+    // contains both spins. Every polarization that changes sign removes
+    // one common direction; modes below the requested cutoff cannot help.
+    const std::array<double, 2> damping{};
+    std::vector<double> pair_orbit(6u * phases.size(), 0.0);
+    for (std::size_t i = 2u; i < pair_orbit.size(); i += 3u) {
+        pair_orbit[i] = 1.0;
+    }
+    problem.spin_count = 2u;
+    problem.orbit_m_aos = pair_orbit.data();
+    problem.alpha_by_spin = damping.data();
+    struct Case {
+        std::size_t pumped;
+        std::size_t requested;
+        double expected;
+    };
+    for (const Case sample : {Case{0u, 1u, 0.0}, Case{1u, 1u, 0.5},
+                              Case{2u, 1u, 1.0}, Case{2u, 4u, 2.0 * bias}}) {
+        pumped_spins = sample.pumped;
+        problem.num_exponents = sample.requested;
+        FloquetHillResult result{};
+        std::array<char, 512> error{};
+        const auto status = solve_floquet_hill(problem, &result, error.data(), error.size());
+        const bool valid = sample.expected <= problem.replica_convergence_rtol;
+        const auto expected_status = valid ? FloquetHillStatus::success
+                                           : FloquetHillStatus::convergence_rejected;
+        std::printf("Polarization doublet pumped=%zu requested=%zu refinement=%.12e\n",
+                    sample.pumped, sample.requested, result.spectrum_refinement_relative_error);
+        if (!check(status == expected_status && result.certified == valid &&
+                   std::abs(result.spectrum_refinement_relative_error - sample.expected) < 1.e-10,
+                   "the full doublet must be compared even across the leading-mode cutoff")) {
+            report_diagnostics("2B polarization doublet", status, result, error.data());
+            return false;
         }
     }
     return true;

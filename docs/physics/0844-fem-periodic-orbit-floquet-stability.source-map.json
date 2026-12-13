@@ -318,6 +318,38 @@
         "mode-matching",
         "mode-overlap"
       ]
+    },
+    {
+      "id": "floquet-cell-matching",
+      "symbols": [
+        "mode-cost",
+        "mode-error",
+        "omega",
+        "shift-index",
+        "mu",
+        "kf"
+      ],
+      "sources": [
+        "mode-matching",
+        "mode-overlap",
+        "mode-cluster",
+        "polarization-test"
+      ]
+    },
+    {
+      "id": "floquet-cell-cluster-cost",
+      "symbols": [
+        "mode-error",
+        "mode-rank",
+        "mode-coarse",
+        "mode-refined"
+      ],
+      "sources": [
+        "mode-matching",
+        "mode-cluster",
+        "mode-basis",
+        "mode-basis-test"
+      ]
     }
   ],
   "symbols": [
@@ -842,6 +874,36 @@
       "latex": "$\\mathsf L_{\\rm pol}$",
       "meaning": "Blok Hilla dla pary przeciwnych polaryzacji kołowych w teście dopasowania.",
       "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "mode-cost",
+      "latex": "$c_{ij}$",
+      "meaning": "Bezwymiarowy koszt przypisania dwóch modów między obcięciami.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mode-error",
+      "latex": "$d_{ij}$",
+      "meaning": "Niezgodność kierunków lub podprzestrzeni po wyrównaniu harmonicznych.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mode-rank",
+      "latex": "$r_{\\rm pol}$",
+      "meaning": "Liczba niezależnych kierunków w porównywanej podprzestrzeni.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mode-coarse",
+      "latex": "$U_{\\rm c}$",
+      "meaning": "Baza ortonormalna grupy modów z mniejszego obcięcia po ograniczeniu do wspólnego pasma.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "mode-refined",
+      "latex": "$U_{\\rm f}$",
+      "meaning": "Baza ortonormalna grupy modów z większego obcięcia po ograniczeniu do wspólnego pasma.",
+      "si_unit": "$1$"
     }
   ],
   "sources": [
@@ -1264,6 +1326,24 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "double fixed_q_vector_mismatch",
       "responsibility": "Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie."
+    },
+    {
+      "id": "mode-cluster",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "double fixed_q_degenerate_cluster_mismatch",
+      "responsibility": "Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów."
+    },
+    {
+      "id": "mode-basis",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "double basis_invariant_subspace_mismatch",
+      "responsibility": "Oblicza błąd między podprzestrzeniami na podstawie iloczynów skalarnych baz ortonormalnych."
+    },
+    {
+      "id": "mode-basis-test",
+      "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
+      "symbol": "bool degenerate_eigenspace_matching_is_basis_invariant",
+      "responsibility": "Sprawdza obrót bazy, utratę kierunku i różnicę między podprzestrzeniami."
     }
   ],
   "public_api": {

@@ -2903,6 +2903,24 @@ std::vector<std::size_t> fixed_q_spectral_cluster_indices(
     return indices;
 }
 
+// Only shifts that leave a common harmonic can contribute to the
+// overlap. Check the bound before converting an arbitrary frequency
+// difference to an integer, including for very small drive frequencies.
+bool common_harmonic_shift(
+    Complex reference,
+    Complex candidate,
+    double omega,
+    std::size_t maximum,
+    long long &shift)
+{
+    const double offset = std::round((candidate.imag() - reference.imag()) / omega);
+    if (!(std::abs(offset) <= static_cast<double>(maximum))) {
+        return false;
+    }
+    shift = static_cast<long long>(offset);
+    return true;
+}
+
 double fixed_q_degenerate_cluster_mismatch(
     const Spectrum &coarse,
     const std::vector<std::size_t> &coarse_indices,
@@ -2913,57 +2931,46 @@ double fixed_q_degenerate_cluster_mismatch(
     bool periodic_cell_bloch)
 {
     if (coarse_indices.empty() || coarse_indices.size() != refined_indices.size() ||
-        coarse_indices.front() >= coarse.unique_candidates.size()) {
+        coarse_indices.front() >= coarse.unique_candidates.size() ||
+        refined_indices.front() >= refined.unique_candidates.size()) {
         return 1.0;
     }
-    std::vector<const EigenCandidate *> coarse_cluster;
-    std::vector<const EigenCandidate *> refined_cluster;
-    coarse_cluster.reserve(coarse_indices.size());
-    refined_cluster.reserve(refined_indices.size());
-    for (const std::size_t index : coarse_indices) {
-        if (index >= coarse.unique_candidates.size()) {
+    const auto &first = coarse.unique_candidates[coarse_indices.front()];
+    if (coarse_indices.size() == 1u) {
+        const auto &second = refined.unique_candidates[refined_indices.front()];
+        long long shift = 0;
+        if (periodic_cell_bloch && !common_harmonic_shift(first.raw_mu, second.raw_mu,
+                omega, coarse.harmonics + refined.harmonics, shift)) {
             return 1.0;
         }
-        coarse_cluster.push_back(&coarse.unique_candidates[index]);
-    }
-    for (const std::size_t index : refined_indices) {
-        if (index >= refined.unique_candidates.size()) {
-            return 1.0;
-        }
-        refined_cluster.push_back(&refined.unique_candidates[index]);
-    }
-    if (coarse_cluster.size() == 1u) {
-        const long long shift = periodic_cell_bloch
-            ? std::llround((refined_cluster.front()->raw_mu.imag() -
-                            coarse_cluster.front()->raw_mu.imag()) / omega)
-            : 0;
         return fixed_q_vector_mismatch(
-            *coarse_cluster.front(), *refined_cluster.front(), dof,
-            coarse.harmonics, refined.harmonics, shift);
+            first, second, dof, coarse.harmonics, refined.harmonics, shift);
     }
 
     const std::size_t common_harmonics =
         std::min(coarse.harmonics, refined.harmonics);
     const std::size_t common_dimension = dof * (2u * common_harmonics + 1u);
-    const Complex alignment_exponent = coarse_cluster.front()->raw_mu;
     const auto aligned_basis = [&](
-        const std::vector<const EigenCandidate *> &cluster,
-        std::size_t harmonics) {
+        const Spectrum &spectrum,
+        const std::vector<std::size_t> &indices) {
+        const std::size_t harmonics = spectrum.harmonics;
         std::vector<std::vector<Complex>> basis;
-        basis.reserve(cluster.size());
-        for (const EigenCandidate *candidate : cluster) {
-            if (candidate == nullptr ||
-                candidate->vector.size() != dof * (2u * harmonics + 1u)) {
+        basis.reserve(indices.size());
+        for (const std::size_t index : indices) {
+            if (index >= spectrum.unique_candidates.size()) {
                 return std::vector<std::vector<Complex>>{};
             }
-            const long long shift = periodic_cell_bloch
-                ? std::llround((candidate->raw_mu.imag() -
-                                alignment_exponent.imag()) / omega)
-                : 0;
+            const auto &candidate = spectrum.unique_candidates[index];
+            long long shift = 0;
+            if (candidate.vector.size() != dof * (2u * harmonics + 1u) ||
+                (periodic_cell_bloch && !common_harmonic_shift(first.raw_mu, candidate.raw_mu,
+                    omega, common_harmonics + harmonics, shift))) {
+                return std::vector<std::vector<Complex>>{};
+            }
             std::vector<Complex> aligned(common_dimension, Complex{});
             long double full_norm_squared = 0.0L;
             long double common_norm_squared = 0.0L;
-            for (const Complex &value : candidate->vector) {
+            for (const Complex &value : candidate.vector) {
                 full_norm_squared += std::norm(value);
             }
             for (int harmonic = -static_cast<int>(common_harmonics);
@@ -2979,7 +2986,7 @@ double fixed_q_degenerate_cluster_mismatch(
                 const std::size_t source_mode = static_cast<std::size_t>(
                     candidate_harmonic + static_cast<long long>(harmonics));
                 for (std::size_t component = 0u; component < dof; ++component) {
-                    const Complex value = candidate->vector[source_mode * dof + component];
+                    const Complex value = candidate.vector[source_mode * dof + component];
                     aligned[target_mode * dof + component] = value;
                     common_norm_squared += std::norm(value);
                 }
@@ -2992,16 +2999,53 @@ double fixed_q_degenerate_cluster_mismatch(
         }
         return basis;
     };
-    const auto coarse_basis = aligned_basis(coarse_cluster, coarse.harmonics);
-    const auto refined_basis = aligned_basis(refined_cluster, refined.harmonics);
-    if (coarse_basis.size() != coarse_cluster.size() ||
-        refined_basis.size() != refined_cluster.size()) {
+    const auto coarse_basis = aligned_basis(coarse, coarse_indices);
+    const auto refined_basis = aligned_basis(refined, refined_indices);
+    if (coarse_basis.size() != coarse_indices.size() ||
+        refined_basis.size() != refined_indices.size()) {
         return 1.0;
     }
     return basis_invariant_subspace_mismatch(coarse_basis, refined_basis);
 }
 
-std::vector<std::size_t> minimum_cost_spectrum_matching(
+struct FixedQCluster {
+    // All neighbors enter the subspace comparison, including the rest of
+    // a multiplet cut by the leading-N boundary. Only leading modes can
+    // participate in the assignment.
+    std::vector<std::size_t> members;
+    std::vector<std::size_t> leading;
+};
+
+std::vector<FixedQCluster> leading_fixed_q_clusters(
+    const Spectrum &spectrum,
+    std::size_t count,
+    double omega,
+    bool periodic_cell_bloch)
+{
+    std::vector<FixedQCluster> clusters;
+    clusters.reserve(count);
+    for (std::size_t i = 0u; i < count; ++i) {
+        auto members = fixed_q_spectral_cluster_indices(spectrum,
+            spectrum.unique_candidates[i], omega, periodic_cell_bloch);
+        // Tolerance neighborhoods can overlap without being identical.
+        // Reuse a result only when both index sets agree exactly.
+        auto found = std::find_if(clusters.begin(), clusters.end(),
+            [&](const FixedQCluster &cluster) { return cluster.members == members; });
+        if (found == clusters.end()) {
+            clusters.push_back({std::move(members), {i}});
+        } else {
+            found->leading.push_back(i);
+        }
+    }
+    return clusters;
+}
+
+struct SpectrumMatch {
+    std::size_t refined_index;
+    double vector_mismatch;
+};
+
+std::vector<SpectrumMatch> minimum_cost_spectrum_matching(
     const Spectrum &coarse,
     const Spectrum &refined,
     std::size_t count,
@@ -3009,6 +3053,45 @@ std::vector<std::size_t> minimum_cost_spectrum_matching(
     bool fixed_q_bloch = false,
     bool periodic_cell_bloch = false)
 {
+    // Each augmenting path can revisit many pairs. Evaluate the physical
+    // costs once, then reuse the same subspace error in the certificate.
+    // The refined dense limit (2*K+3)*dof <= 512 bounds count by 102.
+    struct Cost {
+        double total = 0.0;
+        double vector_mismatch = 0.0;
+    };
+    std::vector<Cost> costs(count * count);
+    if (fixed_q_bloch) {
+        const auto left = leading_fixed_q_clusters(coarse, count, omega, periodic_cell_bloch);
+        const auto right = leading_fixed_q_clusters(refined, count, omega, periodic_cell_bloch);
+        const std::size_t dof = coarse.complex_dimension / (2u * coarse.harmonics + 1u);
+        for (const auto &a : left) {
+            for (const auto &b : right) {
+                const double mismatch = fixed_q_degenerate_cluster_mismatch(
+                    coarse, a.members, refined, b.members, dof, omega, periodic_cell_bloch);
+                for (std::size_t i : a.leading) {
+                    for (std::size_t j : b.leading) {
+                        costs[i * count + j].vector_mismatch = mismatch;
+                    }
+                }
+            }
+        }
+    }
+    for (std::size_t i = 0u; i < count; ++i) {
+        const auto &a = coarse.unique_candidates[i];
+        for (std::size_t j = 0u; j < count; ++j) {
+            const auto &b = refined.unique_candidates[j];
+            auto &cost = costs[i * count + j];
+            const double distance = fixed_q_bloch && !periodic_cell_bloch
+                ? std::abs(a.raw_mu - b.raw_mu)
+                : floquet_distance(a.principal_mu, b.principal_mu, omega);
+            // Never add a rate in s^-1 to a dimensionless direction error.
+            // Without a Bloch vector the cost is purely spectral.
+            cost.total = fixed_q_bloch
+                ? distance / omega + cost.vector_mismatch : distance;
+        }
+    }
+
     // Hungarian assignment over the same leading-N sets. This permits
     // numerical ordering changes inside a close cluster without allowing a
     // coarse mode to match a refined candidate below the requested boundary.
@@ -3031,32 +3114,8 @@ std::vector<std::size_t> minimum_cost_spectrum_matching(
                 if (column_used[column]) {
                     continue;
                 }
-                const EigenCandidate &coarse_candidate =
-                    coarse.unique_candidates[current_row - 1u];
-                const EigenCandidate &refined_candidate =
-                    refined.unique_candidates[column - 1u];
-                double distance = 0.0;
-                if (fixed_q_bloch && !periodic_cell_bloch) {
-                    distance = relative_complex_distance(
-                        coarse_candidate.raw_mu, refined_candidate.raw_mu, omega) +
-                        fixed_q_vector_mismatch(
-                            coarse_candidate, refined_candidate,
-                            coarse.complex_dimension / (2u * coarse.harmonics + 1u),
-                            coarse.harmonics, refined.harmonics);
-                } else {
-                    distance = floquet_distance(coarse_candidate.principal_mu,
-                        refined_candidate.principal_mu, omega);
-                    if (periodic_cell_bloch) {
-                        const long long shift = std::llround(
-                            (refined_candidate.raw_mu.imag() -
-                             coarse_candidate.raw_mu.imag()) / omega);
-                        distance = distance + fixed_q_vector_mismatch(
-                            coarse_candidate, refined_candidate,
-                            coarse.complex_dimension / (2u * coarse.harmonics + 1u),
-                            coarse.harmonics, refined.harmonics, shift);
-                    }
-                }
-                const double reduced_cost = distance - row_potential[current_row] -
+                const auto &cost = costs[(current_row - 1u) * count + column - 1u];
+                const double reduced_cost = cost.total - row_potential[current_row] -
                     column_potential[column];
                 if (reduced_cost < best_delta[column]) {
                     best_delta[column] = reduced_cost;
@@ -3088,15 +3147,14 @@ std::vector<std::size_t> minimum_cost_spectrum_matching(
         } while (current_column != 0u);
     }
 
-    std::vector<std::size_t> matching(count, count);
+    std::vector<SpectrumMatch> matching(count, {count, 0.0});
     for (std::size_t column = 1u; column <= count; ++column) {
-        if (row_at_column[column] == 0u) {
+        const std::size_t row = row_at_column[column];
+        if (row == 0u || row > count || matching[row - 1u].refined_index != count) {
             return {};
         }
-        matching[row_at_column[column] - 1u] = column - 1u;
-    }
-    if (std::find(matching.begin(), matching.end(), count) != matching.end()) {
-        return {};
+        const auto &cost = costs[(row - 1u) * count + column - 1u];
+        matching[row - 1u] = {column - 1u, cost.vector_mismatch};
     }
     return matching;
 }
@@ -3325,7 +3383,7 @@ FloquetHillStatus solve_floquet_hill(
         result.spectrum_refinement_relative_error = 0.0;
         const bool raw_q_bloch = problem.fixed_q_bloch && !problem.periodic_cell_bloch;
         result.replica_shift_relative_error = raw_q_bloch ? -1.0 : 0.0;
-        const std::vector<std::size_t> refined_matching = minimum_cost_spectrum_matching(
+        const auto refined_matching = minimum_cost_spectrum_matching(
             requested_spectrum, refined_spectrum, problem.num_exponents,
             problem.angular_frequency_rad_s, problem.fixed_q_bloch,
             problem.periodic_cell_bloch);
@@ -3335,15 +3393,9 @@ FloquetHillStatus solve_floquet_hill(
             return FloquetHillStatus::convergence_rejected;
         }
         std::vector<bool> refined_candidate_used(problem.num_exponents, false);
-        struct ClusterMismatchCacheEntry {
-            std::vector<std::size_t> coarse_indices;
-            std::vector<std::size_t> refined_indices;
-            double mismatch = 1.0;
-        };
-        std::vector<ClusterMismatchCacheEntry> cluster_mismatch_cache;
         for (std::size_t index = 0u; index < problem.num_exponents; ++index) {
             const EigenCandidate &coarse = requested_spectrum.unique_candidates[index];
-            const std::size_t refined_index = refined_matching[index];
+            const std::size_t refined_index = refined_matching[index].refined_index;
             if (refined_index >= problem.num_exponents ||
                 refined_candidate_used[refined_index]) {
                 write_error(error_message, error_capacity,
@@ -3357,30 +3409,7 @@ FloquetHillStatus solve_floquet_hill(
                 ? std::abs(refined.raw_mu - coarse.raw_mu) / spectral_scale
                 : floquet_distance(refined.principal_mu, coarse.principal_mu,
                     problem.angular_frequency_rad_s) / spectral_scale;
-            double vector_refinement = 0.0;
-            if (problem.fixed_q_bloch) {
-                const std::vector<std::size_t> coarse_cluster =
-                    fixed_q_spectral_cluster_indices(requested_spectrum, coarse,
-                        problem.angular_frequency_rad_s, problem.periodic_cell_bloch);
-                const std::vector<std::size_t> refined_cluster =
-                    fixed_q_spectral_cluster_indices(refined_spectrum, refined,
-                        problem.angular_frequency_rad_s, problem.periodic_cell_bloch);
-                const auto cached = std::find_if(cluster_mismatch_cache.begin(),
-                    cluster_mismatch_cache.end(), [&](const ClusterMismatchCacheEntry &entry) {
-                        return entry.coarse_indices == coarse_cluster &&
-                            entry.refined_indices == refined_cluster;
-                    });
-                if (cached != cluster_mismatch_cache.end()) {
-                    vector_refinement = cached->mismatch;
-                } else {
-                    vector_refinement = fixed_q_degenerate_cluster_mismatch(
-                        requested_spectrum, coarse_cluster, refined_spectrum,
-                        refined_cluster, dof, problem.angular_frequency_rad_s,
-                        problem.periodic_cell_bloch);
-                    cluster_mismatch_cache.push_back({
-                        coarse_cluster, refined_cluster, vector_refinement});
-                }
-            }
+            const double vector_refinement = refined_matching[index].vector_mismatch;
             result.spectrum_refinement_relative_error = std::max(
                 result.spectrum_refinement_relative_error,
                 std::max(eigenvalue_refinement, vector_refinement));

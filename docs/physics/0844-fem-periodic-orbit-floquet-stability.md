@@ -345,6 +345,11 @@ implementacja przyjmuje stałe odstrojenie.
 | $m_z$ | Składowa jednostkowego namagnesowania wzdłuż osi precesji. | $1$ |
 | $u_0$ | Stosunek częstości precesji w polu osiowym do częstości podstawowej w teście polaryzacji. | $1$ |
 | $u_3$ | Bezwymiarowa amplituda trzeciej harmonicznej pochodnej pola w teście polaryzacji. | $1$ |
+| $c_{ij}$ | Bezwymiarowy koszt przypisania dwóch modów między obcięciami. | $1$ |
+| $d_{ij}$ | Niezgodność kierunków lub podprzestrzeni po wyrównaniu harmonicznych. | $1$ |
+| $r_{\rm pol}$ | Liczba niezależnych kierunków w porównywanej podprzestrzeni. | $1$ |
+| $U_{\rm c}$ | Baza ortonormalna grupy modów z mniejszego obcięcia po ograniczeniu do wspólnego pasma. | $1$ |
+| $U_{\rm f}$ | Baza ortonormalna grupy modów z większego obcięcia po ograniczeniu do wspólnego pasma. | $1$ |
 | $\mathsf L_{\rm pol}$ | Blok Hilla dla pary przeciwnych polaryzacji kołowych w teście dopasowania. | $\mathrm{s^{-1}}$ |
 
 (assumptions-and-validity)=
@@ -512,7 +517,40 @@ Ortogonalizacja służy wyłącznie do pomiaru wymiaru podprzestrzeni.
 To kryterium sprawdza krotność geometryczną z dokładnością numeryczną.
 Wyznaczenie długości łańcuchów Jordana wymaga osobnej analizy.
 
-Przy porównaniu obcięć $K$ i $K+1$ solver śledzi podprzestrzeń bliskich wykładników. Zmiana bazy w obrębie wielokrotnej wartości własnej zachowuje tę podprzestrzeń. Utrata jej wymiaru lub zmiana podprzestrzeni podlega kontroli zbieżności.
+Przypisanie modów pomiędzy obcięciami $K_F$ i $K_F+1$ obejmuje po
+obu stronach tę samą liczbę wiodących wykładników. W okresowej komórce
+2B solver minimalizuje sumę bezwymiarowych kosztów przy przypisaniu
+jeden do jednego. Dla pary o indeksach $i,j$ koszt wynosi
+
+```{math}
+:label: floquet-cell-matching
+c_{ij}=\frac{1}{\omega_p}\min_{\ell\in\mathbb Z}
+\left|\mu_j^{(K_F+1)}-\mu_i^{(K_F)}-\mathrm i\ell\omega_p\right|+d_{ij}.
+```
+
+Podzielenie odległości wykładników przez $\omega_p$ zapewnia zgodność
+jednostek z miarą kierunku. W TW przy ustalonym $Q$ dopuszczamy jedynie
+$\ell=0$. Dla HBM w skończonym obszarze o przypisaniu decyduje sama
+odległość wykładników w strefie głównej.
+
+Po wyrównaniu indeksów harmonicznych i ograniczeniu do wspólnego pasma
+dla pojedynczego modu $d_{ij}$ jest równe jedności pomniejszonej o moduł
+iloczynu skalarnego unormowanych wektorów. Dla wielokrotnej wartości
+własnej solver porównuje całe podprzestrzenie, również gdy granica listy
+wiodących modów przecina grupę. Dla dwóch baz ortonormalnych o wspólnym
+wymiarze $r_{\rm pol}>1$ stosuje
+
+```{math}
+:label: floquet-cell-cluster-cost
+d_{ij}=1-\frac{\left\|U_{\rm c}^{\dagger} U_{\rm f}\right\|_F^2}{r_{\rm pol}}.
+```
+
+Niezgodność wymiarów, utrata rzędu po ograniczeniu pasma lub zachowanie
+mniej niż połowy kwadratu normy daje $d_{ij}=1$. W każdej parze grup
+solver liczy tę miarę raz i używa jej zarówno przy wyborze przypisania,
+jak i w późniejszym teście zbieżności. Zmiana bazy w podprzestrzeni nie
+zmienia kosztu. Ostateczny błąd zbieżności jest maksimum błędu
+wykładników i błędu kierunków. Suma służy wyłącznie do wyboru par.
 
 Przed interpolacją solver odejmuje pierwszą próbkę każdej składowej. Dzięki temu stałe namagnesowanie ma dokładnie zerową pochodną fazową. Rozwiązanie stacjonarne może opisywać wymuszenie podłużne w 2B. Autonomiczna orbita 2A musi mieć niezerową styczną fazową. Sam mnożnik równy jedności w punkcie równowagi nie dowodzi istnienia takiej orbity.
 
@@ -720,6 +758,17 @@ każdej zachowanej polaryzacji wynosi $2u_0=3\cdot10^{-6}$.
 Test wymaga tego wyniku dla $\omega_p=1$ i $10^9\,\mathrm{s^{-1}}$
 przy tym samym stosunku $\omega_p/\gamma_0=1\,\mathrm{A\,m^{-1}}$.
 
+Druga część testu powtarza układ dla dwóch niezależnych spinów.
+Każdy z dwóch wykładników ma wówczas krotność dwa. Przy żądaniu
+jednego modu w teście zbieżności nadal biorą udział oba kierunki
+pierwszego dubletu. Gdy trzecia harmoniczna działa kolejno na zero,
+jeden lub dwa spiny, w porównywanych podprzestrzeniach pozostają
+odpowiednio dwa, jeden lub zero wspólnych kierunków. Oczekiwane
+$d_{ij}$ wynosi wtedy $0$, $1/2$ i $1$. Tylko pierwszy przypadek
+spełnia tolerancję $10^{-4}$. Przy żądaniu wszystkich czterech modów
+i wymuszeniu obu spinów solver może zamienić kolejność dubletów,
+zachować obie polaryzacje i uzyskać błąd $3\cdot10^{-6}$.
+
 Kontrole obejmują autonomiczną precesję w polu jednorodnym oraz stabilne i niestabilne rozwiązania na zagiętej krzywej RF. Dla [periodycznej komórki 2B](../../examples/validation/fem_forced_2b_periodic_q.py) o okresie 40 nm badamy cztery punkty PALC (32, 140, 320, 460). W każdym z nich źródłem jest ta sama orbita przy $\Gamma$. Dla zaburzeń uwzględniamy sektor $\Gamma$ oraz oba znaki $Q$ dla długości fali 480 nm i 160 nm. Odpowiada to pierwszej i trzeciej harmonicznej przestrzennej pierścienia złożonego z 12 komórek. Znak w warunku na granicy komórki jest zgodny z fazą $\exp(-\mathrm i\mathbf Q\cdot\mathbf R_a)$.
 
 [Skrypt kontrolny](../../examples/validation/check_fem_forced_2b_oracle.py) odtwarza z zapisanego planu pełne widmo uogólnionego problemu wymiany P1. Jednorodne kołowe wymuszenie i anizotropia osiowa pozwalają rozdzielić równanie wariacyjne w bazie przestrzennych modów wymiany. W układzie obracającym się każdy z 25 modów daje dwa mnożniki pełnego LLG. Skrypt porównuje wszystkie sześć opublikowanych mnożników z 50 wartościami odniesienia, przyporządkowując każdą wartość co najwyżej raz. Sprawdza też, czy moduły odpowiadają sześciu największym wartościom, przy tolerancji względnej $10^{-7}$. Degeneracja zachowuje swoją krotność. Podstawienie słabszej pary lub kopii innej pary musi zostać wykryte.
@@ -895,6 +944,9 @@ wymagają własnego operatora wariacyjnego, solvera oraz kwalifikacji.
 | `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool periodic_cell_refinement_preserves_polarization_under_time_rescaling` | Sprawdza przypisanie obu polaryzacji między obcięciami 2 i 3 przy dwóch skalach czasu. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `minimum_cost_spectrum_matching` | Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double fixed_q_vector_mismatch` | Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double fixed_q_degenerate_cluster_mismatch` | Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów. |
+| `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `double basis_invariant_subspace_mismatch` | Oblicza błąd między podprzestrzeniami na podstawie iloczynów skalarnych baz ortonormalnych. |
+| `backends/fem/tests/frequency_domain/floquet_hill_contract.cpp` | `bool degenerate_eigenspace_matching_is_basis_invariant` | Sprawdza obrót bazy, utratę kierunku i różnicę między podprzestrzeniami. |
 | `backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp` | `void compute_uniaxial_anisotropy_field` | Oblicza pole anizotropii czwartego rzędu użyte w teście równikowym. |
 | `backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp` | `refine_autonomous_phase_jvp` | Sprawdza pochodną w kierunku fazy względem niezależnej różnicy centralnej z uwzględnieniem znoszenia składowych wymiany. |
 | `crates/fullmag-runner/src/native_fem/floquet_hill.rs` | `decode_floquet_spectrum` | Sprawdza rozmiar widma, siatkę, pracę operatora, residua, pary wykładników i mnożników oraz zgodność fazy w zapisanym podzbiorze widma. |
