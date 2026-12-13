@@ -1,19 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 
 import type { ProvisionSlotRecord, ProvisionSlotState } from "@testlab/contracts";
 import { createPortalServer, dispatchFastRpcToProvisioner } from "@testlab/api";
 import { TestLabStore } from "@testlab/orchestration";
 import { RefcountedNetworkRegistry } from "../../../adapters/fullmag-provisioner/network-attachments.mjs";
 import {
-  MODULE_REPO_ROOT,
   createProvisionerDispatcher,
-  resolveMainRepo,
   runConcurrentProvisionerLoops,
 } from "../../../adapters/fullmag-provisioner/server.mjs";
 import {
@@ -953,13 +952,35 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
     }
   });
 
-  it("hydrates actively-attached slots as leased across provisioner restart without hijacking or evicting in-flight runs and resolves MODULE_REPO_ROOT portably", async () => {
-    // Important #3: portable module-relative fallback resolution
-    assert.equal(existsSync(path.join(MODULE_REPO_ROOT, "scripts", "docker_dev.py")), true);
-    const resolvedDefaultRepo = resolveMainRepo(MODULE_REPO_ROOT);
-    assert.equal(existsSync(path.join(resolvedDefaultRepo, "scripts", "docker_dev.py")), true);
+  it("resolves the provisioner checkout from the module path even outside the current repository", async () => {
+    // The solver test image contains only testlab/. Exercise a full checkout layout
+    // using the actual provisioner files, independently of the test runner's cwd.
+    const repo = realpathSync(mkdtempSync(path.join(os.tmpdir(), "fmv checkout-")));
+    try {
+      const entry = "adapters/fullmag-provisioner/server.mjs";
+      for (const file of [
+        entry, "adapters/fullmag-provisioner/network-attachments.mjs",
+        "adapters/fullmag-provisioner/slot-pool.mjs", "workers/common/src/gpu-visibility.mjs",
+      ]) {
+        const destination = path.join(repo, "testlab", file);
+        mkdirSync(path.dirname(destination), { recursive: true });
+        copyFileSync(new URL("../../../" + file, import.meta.url), destination);
+      }
+      mkdirSync(path.join(repo, "scripts"));
+      writeFileSync(path.join(repo, "scripts", "docker_dev.py"), "# entry point marker\n");
+      const { MODULE_REPO_ROOT, resolveMainRepo } = await import(
+        pathToFileURL(path.join(repo, "testlab", entry)).href
+      );
+      assert.equal(MODULE_REPO_ROOT, repo);
+      const resolved = resolveMainRepo(MODULE_REPO_ROOT);
+      assert.equal(resolved, repo);
+      assert.ok(existsSync(path.join(resolved, "scripts", "docker_dev.py")));
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 
-    // Important #2: restart hydration with active network attachment -> state: "leased" + attemptToSlot populated
+  it("hydrates actively-attached slots as leased across provisioner restart without hijacking or evicting in-flight runs", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-restart-leased-"));
     const root = path.join(dir, "workspace");
     const mainRepo = path.join(root, "fullmag");
