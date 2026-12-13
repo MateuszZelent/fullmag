@@ -61,7 +61,9 @@
         "native-finite-operators",
         "native-finite-time",
         "native-finite-check",
-        "native-2c-floquet-check"
+        "native-2c-floquet-check",
+        "native-2c-certificate",
+        "native-2c-certificate-test"
       ]
     },
     {
@@ -1001,6 +1003,18 @@
       "path": "examples/validation/check_fem_autonomous_2c_floquet.py",
       "symbol": "check_2c_floquet",
       "responsibility": "Wiąże widma z zatwierdzonymi punktami LLGS, porównuje zespolone mnożniki i wykrywa zmianę znaku wzrostu poprzecznego."
+    },
+    {
+      "id": "native-2c-certificate",
+      "path": "examples/validation/check_fem_autonomous_2c_floquet.py",
+      "symbol": "check_2c_hill_certificate",
+      "responsibility": "Porównuje certyfikat Hilla z żądaniem i sprawdza znak wiodącego wykładnika przed porównaniem z niezależnym widmem."
+    },
+    {
+      "id": "native-2c-certificate-test",
+      "path": "packages/fullmag-py/tests/test_fem_autonomous_2c_floquet_checker.py",
+      "symbol": "test_rejects_inconsistent_2c_hill_certificate",
+      "responsibility": "Wykrywa zmianę znaku, rozdzielczości, residuów, siatki faz i parametrów żądania przy niezmienionym widmie."
     }
   ],
   "public_api": {

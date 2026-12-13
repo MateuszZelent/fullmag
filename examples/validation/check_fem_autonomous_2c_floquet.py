@@ -16,8 +16,10 @@ from scipy.integrate import solve_ivp
 from scipy.optimize import linear_sum_assignment
 
 if __package__:
+    from ._fem_spectral_certificates import bounded, check_hill_certificates
     from . import check_fem_autonomous_2c as llgs
 else:
+    from _fem_spectral_certificates import bounded, check_hill_certificates
     import check_fem_autonomous_2c as llgs
 
 require = llgs.require
@@ -171,6 +173,65 @@ def reference_spectrum(j, sot, hk, exchange, hx, mz, propagate):
     return w, exact, direct_error, leak
 
 
+def check_2c_hill_certificate(spec, manifest, info, active_nodes):
+    """Check the whole-cycle spectrum before removing the neutral phase mode."""
+    try:
+        analysis = spec["analysis"]
+        params = manifest["parameters"]
+        source = info["parameters"]
+        topology = manifest["source_mesh_topology_fingerprint_v6"]
+        phases = info["orbital_phase_rad"]["count"]
+        selector = params["arc_step_selector"]
+        count = manifest["sample_count"]
+        point = spec["source_point_index"]
+        require(
+            type(count) is int and type(point) is int and 0 <= point < count
+            and (
+                selector == "all"
+                or (selector == "last" and count == 1)
+                or (
+                    isinstance(selector, list) and len(selector) == count
+                    and type(selector[point]) is int and selector[point] == point
+                )
+            ),
+            "2C selection does not cover the recorded branch",
+        )
+        require(
+            params["orbit_stage_id"] == info["active_stage_id"]
+            and isinstance(topology, str) and topology
+            and spec["source_mesh_topology_fingerprint_v6"] == topology
+            and spec["source_relative_llg_residual"] == spec["source_relative_llgs_residual"]
+            and spec.get("spatial_bloch_demag") is None
+            and manifest["fixed_pump_phase_rad"] is None
+            and manifest["source_rf_cos_a_per_m"] == manifest["source_rf_sin_a_per_m"]
+            == [0.0, 0.0, 0.0],
+            "2C spectrum must describe the same unforced source and mesh",
+        )
+        require(
+            type(phases) is int and phases == source["output_phase_count"]
+            and type(source["harmonics"]) is int and source["harmonics"] > 0
+            and type(params["hill_harmonics"]) is int
+            and params["hill_harmonics"] >= source["harmonics"]
+            and params["hill_harmonics"] == analysis["hill_harmonics"]
+            and type(params["num_exponents"]) is int
+            and analysis["active_node_count"] == active_nodes,
+            "2C spectrum disagrees with the source or requested Hill problem",
+        )
+        check_hill_certificates(
+            analysis, temporal_replicas=True, goldstone=True,
+            omega=spec["source_angular_frequency_rad_s"],
+            num_exponents=params["num_exponents"],
+            saved_phases=phases,
+        )
+        tolerance = bounded(params["goldstone_multiplier_tol"], "phase tolerance", 1.0e-2)
+        require(
+            tolerance > 0.0 and analysis["goldstone_multiplier_distance"] <= tolerance,
+            "2C phase distance exceeds the requested tolerance",
+        )
+    except (AssertionError, KeyError, TypeError, OverflowError) as exc:
+        raise ValueError(f"invalid 2C Hill certificate: {exc}") from exc
+
+
 def compare_spectrum(record, exact, omega):
     analysis = record["analysis"]
     values = np.asarray([complex(*x) for x in analysis["multipliers"]])
@@ -266,20 +327,7 @@ def check_2c_floquet(folder, *, check_source=True):
             and spec["pump_rf_cos_a_per_m"] == spec["pump_rf_sin_a_per_m"] == [0.0, 0.0, 0.0],
             "2C spectrum belongs to another point, current, orbit or drive",
         )
-        a = spec["analysis"]
-        require(
-            a["orbit_relative_gilbert_residual"] <= 1.0e-8
-            and a["max_backward_error"] <= 1.0e-8
-            and a["spectrum_refinement_relative_error"] <= 1.0e-5
-            and a["replica_shift_relative_error"] <= 1.0e-5
-            and a["maximum_outer_harmonic_fraction"] <= 1.0e-3
-            and a["active_node_count"] == int(sum(mask))
-            and a["hill_harmonics"] + 1 == a["refinement_hill_harmonics"]
-            and a["complex_matrix_dimension"]
-            == 2 * sum(mask) * (2 * a["refinement_hill_harmonics"] + 1)
-            and a["field_evaluations"] == (1 + 4 * sum(mask)) * a["operator_phase_count"],
-            "incomplete 2C variational certificate",
-        )
+        check_2c_hill_certificate(spec, manifest, info, int(sum(mask)))
         frames = llgs.read_frames(store, info, i, rec, mask)
         mz = float(frames[..., 2].mean())
         w, exact, direct_error, leak = reference_spectrum(
