@@ -18,6 +18,11 @@ from docker_volume_reconcile import fingerprint
 PHASE = 'preowner-probe-stop'
 REASON = ('native Docker host profile initialization failed: native runtime service failed: '
           'parse GPU temperature from nvidia-smi: invalid digit found in string')
+GPU_REASONS = {
+    'empty-gpu-probe': REASON,
+    'empty-gpu-inventory': ('native Docker host profile initialization failed: native runtime service failed: '
+                            'GPU inventory must be sorted and unique by full UUID'),
+}
 WORKER_CGROUP_DEFERRED_REASON = (
     'native Docker host profile initialization failed: '
     'delegated worker cgroup CPU quota probe failed: '
@@ -55,9 +60,9 @@ def validate_origin(development, resume, document, scope):
             and sha(canonical(document)) == scope['config_sha256']
             and document.get('name') == scope['project'], 'predecessor/Compose digest differs')
     error_text = resume.get('error')
-    if error_text == 'Runtime startup failed; diagnostic API retained: ' + REASON:
-        mode = 'empty-gpu-probe'
-    elif error_text == 'Runtime startup failed; diagnostic API retained: ' + WORKER_CGROUP_DEFERRED_REASON:
+    mode = next((name for name, reason in GPU_REASONS.items()
+                 if error_text == 'Runtime startup failed; diagnostic API retained: ' + reason), None)
+    if error_text == 'Runtime startup failed; diagnostic API retained: ' + WORKER_CGROUP_DEFERRED_REASON:
         cgroup = resume.get('worker_cgroup')
         require(isinstance(cgroup, dict)
                 and cgroup.get('schema') == 'fullmag.worker-cgroup-ready.v1'
@@ -74,8 +79,7 @@ def validate_origin(development, resume, document, scope):
                 require(recorded_backend == cgroup['container_id'],
                         'worker-cgroup delegation container differs from pinned backend')
         mode = 'drained-worker-cgroup-deferred'
-    else:
-        require(False, 'not a supported pre-owner startup failure')
+    require(mode is not None, 'not a supported pre-owner startup failure')
     require(set(document.get('services', {})) == {'backend', 'frontend'}
             and document['services']['backend'].get('environment', {}).get('FULLMAG_STARTUP_ENABLED') != '1'
             and development['inputs'].get('script') is None
@@ -125,7 +129,7 @@ def preserved(fence):
  if runs.is_symlink() or not runs.is_dir() or any(runs.iterdir()): raise RuntimeError('accepted run exists or store unknown')
  raw=bounded(fence); value=json.loads(raw)
  if (value.get('schema')!='fullmag.api-runtime-failure-fence.v1' or value.get('stage')!='runtime_startup'
-     or str(value.get('reason','')).strip()!='native Docker host profile initialization failed: native runtime service failed: parse GPU temperature from nvidia-smi: invalid digit found in string'):
+     or str(value.get('reason','')).strip()!=EXPECTED_GPU_REASON):
   raise RuntimeError('failure fence differs')
  ledger=pathlib.Path('/host-ledger/ledger/HOST_RESOURCE_LEDGER.json'); ledger_sha=None
  if os.path.lexists(ledger):
@@ -137,7 +141,7 @@ def preserved(fence):
          'ledger_sha256':ledger_sha,'native_control_absent':True,'runs_empty':True}
 '''
 
-LIVE_PROBE = ADMISSION_PROBE + '\n' + PRESERVATION_PROBE + r'''
+GPU_PROCESS_PROBE = r'''
 if paths.config!=pathlib.Path('/opt/fullmag/runtime-control/runtime-service/docker-all.json'):
  raise RuntimeError('only the canonical empty native control is supported')
 def process_pin(pid):
@@ -146,6 +150,14 @@ def process_pin(pid):
 print(json.dumps({'preserved':preserved(fence_path),'api':process_pin(api[0]),
                   'supervisor':process_pin(supervisor[0])}))
 '''
+
+
+def gpu_probe(mode, *, live):
+    """Bind both observations to the exact GPU failure recorded by resume."""
+    require(mode in GPU_REASONS, 'unknown empty GPU diagnostic')
+    source = f'EXPECTED_GPU_REASON = {GPU_REASONS[mode]!r}\n' + PRESERVATION_PROBE
+    return ADMISSION_PROBE + '\n' + source + GPU_PROCESS_PROBE if live else source
+
 
 DRAINED_PRESERVATION_PROBE = r'''import hashlib,json,os,pathlib,re,stat,sys,uuid
 
@@ -416,7 +428,7 @@ def collect(control, args, selected, operation):
             'private native/build/control mounts differ')
     _validate_network(actual, ids, control.project)
     assert_consumers(control, operation, ids)
-    live_probe = DRAINED_LIVE_PROBE if mode == 'drained-worker-cgroup-deferred' else LIVE_PROBE
+    live_probe = DRAINED_LIVE_PROBE if mode == 'drained-worker-cgroup-deferred' else gpu_probe(mode, live=True)
     result = docker_capture('exec', ids['backend'], 'python3', '-I', '-B', '-c', live_probe, timeout=60)
     lines = result.stdout.decode('utf-8').splitlines()
     require(len(lines) == 2, 'diagnostic observation is incomplete')
@@ -447,7 +459,7 @@ def verify_preserved(control, backend, expected, *, mode='empty-gpu-probe'):
     if mode == 'drained-worker-cgroup-deferred':
         code = DRAINED_PRESERVATION_PROBE + '\nprint(json.dumps(preserved_drained(sys.argv[1]),sort_keys=True))'
     else:
-        code = PRESERVATION_PROBE + '\nprint(json.dumps(preserved(sys.argv[1])))'
+        code = gpu_probe(mode, live=False) + '\nprint(json.dumps(preserved(sys.argv[1])))'
     command = 'python3 -I -B -c ' + shlex.quote(code) + ' ' + shlex.quote(expected['fence_path'])
     helper = _python_helper_args(control, command, backend['Image'])
     offset = helper.index('--entrypoint')

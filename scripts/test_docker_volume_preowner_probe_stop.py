@@ -43,6 +43,52 @@ class PreownerProbeStopTests(unittest.TestCase):
     def test_accepts_failed_source_copy_then_failed_preowner_resume(self):
         self.assertEqual(self.validate(), 'empty-gpu-probe')
 
+    def test_inventory_failure_cannot_be_substituted_for_a_different_gpu_failure(self):
+        reason = ('native Docker host profile initialization failed: native runtime service failed: '
+                  'GPU inventory must be sorted and unique by full UUID')
+        self.resume['error'] = 'Runtime startup failed; diagnostic API retained: ' + reason
+        self.assertEqual(self.validate(), 'empty-gpu-inventory')
+        self.resume['error'] += ' (other failure)'
+        with self.assertRaises(BuildControlError):
+            self.validate()
+
+    def test_inventory_probe_requires_matching_fence_and_no_native_state(self):
+        from docker_volume_preowner_probe_stop import gpu_probe
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            control = root / 'runtime-control'
+            store = root / 'store'
+            (store / 'runs').mkdir(parents=True)
+            (control / 'runtime-service').mkdir(parents=True)
+            path = control / 'runtime-service' / ('api-failure-' + 'a' * 32 + '.json')
+            reason = ('native Docker host profile initialization failed: native runtime service failed: '
+                      'GPU inventory must be sorted and unique by full UUID')
+            path.write_text(json.dumps({'schema': 'fullmag.api-runtime-failure-fence.v1',
+                                       'stage': 'runtime_startup', 'reason': reason + '\n'}))
+
+            def observe(mode):
+                source = gpu_probe(mode, live=False)
+                self.assertIn(source, gpu_probe(mode, live=True))
+                source = source.replace('/opt/fullmag/runtime-control', str(control))
+                source = source.replace('/state/runs/docker-all/session-store', str(store))
+                source = source.replace('/host-ledger/ledger', str(root / 'ledger'))
+                names = {}
+                exec(compile(source, 'gpu_probe', 'exec'), names)
+                return names['preserved'](path)
+
+            mode = 'empty-gpu-inventory'
+            self.assertEqual(observe(mode)['fence_sha256'], sha(path.read_bytes()))
+            with self.assertRaisesRegex(RuntimeError, 'failure fence differs'):
+                observe('empty-gpu-probe')
+            with self.assertRaises(BuildControlError):
+                observe('anything')
+            for entry in [store / 'runs' / 'run', control / 'runtime-service' / 'process-tree.json',
+                          control / 'runtime-service' / 'docker-all.json']:
+                entry.touch()
+                with self.subTest(entry=entry), self.assertRaises(RuntimeError):
+                    observe(mode)
+                entry.unlink()
+
     def _configure_worker_cgroup_deferral(self):
         backend_id = '1' * 64
         self.development['backend_container'] = backend_id

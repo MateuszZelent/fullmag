@@ -246,6 +246,16 @@ dla każdego takiego czytnika. Kontroler weryfikuje grupę, obraz, komendę,
 uprawnienia i montowanie, kończy pierwotny odczyt i sprawdza automatyczne
 usunięcie kontenera przez Dockera. Opcja jest niedostępna przy `--apply`.
 
+Jeżeli `resume` zatrzyma się przy weryfikacji kolejności UUID kart GPU
+przed przejęciem sesji przez proces natywny, API działa wyłącznie w trybie
+diagnostycznym. Dla tej pustej grupy można użyć
+`just docker-dev-stop-preowner-probe "$attempt" "$resume_attempt" "$config_sha256" "$PWD" "$image_id" "$port"`.
+Podaj próbę `development`, próbę `resume`, skrót kanonicznej konfiguracji,
+obraz backendu i port tej grupy. Po potwierdzeniu podglądu dodaj na końcu
+`true "$plan_sha256"`. Przed zatrzymaniem i po nim kontroler wymaga tej samej
+przyczyny awarii, braku uruchomień, rezerwacji i właściciela natywnego.
+Po poprawieniu przyczyny ponów zwykłe `docker-dev-resume` z restartem backendu.
+
 ### Publikacja po nieudanej próbie
 
 Gotowy kandydat pakietu po nieudanej publikacji jest odrębny od działającego
