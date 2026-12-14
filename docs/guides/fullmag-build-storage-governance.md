@@ -516,6 +516,27 @@ sprawdza też tożsamość wolumenu i przestrzeni kontrolnej. Brak pliku lub
 niezgodność sum podczas pierwszego sprawdzenia zatrzymuje operację przed utworzeniem
 `group-intents`. Niepewny wynik po rozpoczęciu operacji pozostawia blokadę do wyjaśnienia.
 
+Starszy proces montował pliki z hosta. Gdy nie mógł ich odczytać, sprawdź
+`cache-retirement/attempts/<attempt>/receipt.json` w wolumenie tej grupy.
+Oblicz SHA-256 z oryginalnych bajtów pliku. Zapis musi wskazywać błąd uprawnień
+przy **pierwszym** obliczaniu sum w Pythonie 3.10, przed importem. Ten sam błąd
+podczas sprawdzania końcowego nie pozwala wznowić operacji. Po potwierdzeniu
+właściciela, planu i braku konsumentów uruchom w tym samym worktree kolejno
+dwa polecenia. Drugie wykonaj dopiero po powodzeniu pierwszego.
+
+```bash
+just worktree-finish "$task" "$owner" "$purpose" completed "$attempt@$receipt_sha256" false
+just worktree-close "$task" "$owner" "$purpose"
+```
+
+Pierwsze polecenie sprawdza zakończone czyszczenie prywatnego cache, brak procesu
+wycofującego pakiety oraz zgodność blokady i zapisów grupy. Pierwotny proces
+kontrolny sprawdza też brak `group-intents` i wyników późniejszych kroków.
+Po zapisaniu `failed-confirmed` sam zwalnia blokadę. Nowa próba porównuje
+bajty potwierdzenia czyszczenia prywatnego cache i przechodzi do pakietów bez
+powtarzania tego czyszczenia. Argument `false` pozostawia porządki w katalogach
+hosta drugiemu poleceniu. Przy odmowie zachowaj zapisy i blokadę.
+
 Zakończenie jednej grupy sprawdza innych konsumentów współdzielonych pakietów
 na podstawie zapisanej kanonicznej ścieżki, hashy identity, etykiet, environment
 i dokładnych mountów/subpathów. Nie wymaga dostępności checkoutu innej grupy

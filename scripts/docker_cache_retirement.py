@@ -663,18 +663,23 @@ def _clear_private_group_cache(control: Any, identity: Mapping[str, str],
         "unit_key": group["unit_key"], "registry_sha256": group["registry_sha256"],
         "owner_sha256": group["owner_sha256"], "plan_sha256": plan_sha256,
     }
-    previous = control.read(PRIVATE_GROUP_RESULT_PATH, optional=True)
+    if resumed_private_raw is None:
+        previous = control.read(PRIVATE_GROUP_RESULT_PATH, optional=True)
+    else:
+        raw = control.read_bytes(PRIVATE_GROUP_RESULT_PATH, optional=True)
+        if raw is None:
+            raise CacheRetirementError("Reconciled private cache receipt disappeared before retry")
+        if raw != resumed_private_raw:
+            raise CacheRetirementError("Prior private cache cleanup outcome is not proven; retaining group data")
+        previous = json.loads(raw)
     if previous is not None:
         if (not isinstance(previous, Mapping)
                 or any(previous.get(key) != value for key, value in expected_receipt.items())):
             raise CacheRetirementError("Private group cache cleanup receipt differs from the durable plan")
         if _valid_private_group_cleanup_receipt(previous, group, plan_sha256):
             return dict(previous)
-        if (resumed_private_raw is None
-                or control.read_bytes(PRIVATE_GROUP_RESULT_PATH) != resumed_private_raw):
+        if resumed_private_raw is None:
             raise CacheRetirementError("Prior private cache cleanup outcome is not proven; retaining group data")
-    elif resumed_private_raw is not None:
-        raise CacheRetirementError("Reconciled private cache receipt disappeared before retry")
     if getattr(control, "_active_operation", operation) is not operation:
         raise CacheRetirementError("Private cache cleanup requires the active BuildControl operation")
     import docker_group_storage as group_storage
@@ -1374,8 +1379,34 @@ def _publish_interrupted_terminal(control, helper_id, attempt, terminal_path, te
           "/bin/bash", "-euo", "pipefail", "-c", control._namespace_guard(script)), docker)
 
 
+def _legacy_group_preflight_helper(receipt: Mapping[str, Any]) -> str | None:
+    """Recognize only the old bind-mounted guest's *first* hash read.
+
+    The legacy script used the same hashes() after retire(). Neither a generic
+    PermissionError nor a successful private cleanup proves which call failed.
+    The original lease also checks for absence of group-intents at publication.
+    """
+    error = receipt.get("error")
+    if receipt["state"] != "outcome-unknown-resources-retained" or not isinstance(error, str):
+        return None
+    match = re.fullmatch(
+        r"Group retirement did not confirm completion; preserve plan and retry after inspecting helper "
+        r"(fullmag-group-retirement-[a-f0-9]{32}): Traceback \(most recent call last\):\n"
+        r'  File "<string>", line 5, in <module>\n'
+        r'  File "<string>", line 4, in hashes\n'
+        r'  File "<string>", line 4, in <dictcomp>\n'
+        r'  File "/usr/local/lib/python3\.10/pathlib\.py", line [0-9]+, in read_bytes\n'
+        r"    with self\.open\(mode='rb'\) as f:\n"
+        r'  File "/usr/local/lib/python3\.10/pathlib\.py", line [0-9]+, in open\n'
+        r"    return self\._accessor\.open\(self, mode, buffering, encoding, errors,\n"
+        r"PermissionError: \[Errno 13\] Permission denied: '/opt/fullmag/retirement-helpers/"
+        r"backend_(?:shared_store|group_retirement)\.py'\n", error,
+    )
+    return match[1] if match else None
+
+
 def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume, docker):
-    """Terminalize only an abandoned private cleanup under the original lease."""
+    """Reconcile private cleanup or a proven pre-intent read failure under the original lease."""
     if re.fullmatch(r"[0-9a-f]{32}@[0-9a-f]{64}", resume) is None:
         raise CacheRetirementError("Retirement resume pin must be an exact attempt@receipt_sha256")
     attempt, receipt_sha = resume.split("@")
@@ -1406,10 +1437,30 @@ def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume,
     }
     if "attempt" in private or receipt["state"] == "starting":
         private_expected["attempt"] = attempt
-    if (set(private) != {*private_expected, "state"}
-            or any(private.get(key) != value for key, value in private_expected.items())
-            or private.get("state") not in {"started", "outcome-unknown"}):
-        raise CacheRetirementError("Interrupted private cache receipt does not bind the exact attempt and plan")
+    failed_helper = _legacy_group_preflight_helper(receipt)
+    if failed_helper is not None:
+        if (not plan["shared_package_volume"] or group["unit_key"] not in plan["namespaces_pending"]
+                or not _valid_private_group_cleanup_receipt(private, group, inputs["plan_sha256"])):
+            raise CacheRetirementError("Group preflight recovery requires a completed private cleanup for this plan")
+        recovery_key = "group_preflight_recovery"
+        recovery_fields = {
+            "schema": "fullmag.interrupted-group-retirement-preflight.v1",
+            "failed_group_helper": failed_helper,
+            "completed_private_receipt_sha256": hashlib.sha256(private_raw).hexdigest(),
+        }
+    else:
+        if str(receipt.get("error", "")).startswith("Group retirement "):
+            raise CacheRetirementError("Unconfirmed package retirement cannot resume as a private cleanup")
+        if (set(private) != {*private_expected, "state"}
+                or any(private.get(key) != value for key, value in private_expected.items())
+                or private.get("state") not in {"started", "outcome-unknown"}):
+            raise CacheRetirementError("Interrupted private cache receipt does not bind the exact attempt and plan")
+        recovery_key = "private_cleanup_recovery"
+        recovery_fields = {
+            "schema": "fullmag.interrupted-private-cache-retirement.v1",
+            "interrupted_private_receipt_sha256": hashlib.sha256(private_raw).hexdigest(),
+            "interrupted_private_receipt": dict(private),
+        }
     if (control.read(NAMESPACE_RESULT_PATH, optional=True) is not None
             or control.read(RESULT_PATH, optional=True) is not None):
         raise CacheRetirementError("Interrupted retirement has already reached a later phase")
@@ -1439,24 +1490,26 @@ def _reconcile_private_cleanup(control, identity, plan, closing, inputs, resume,
             raise CacheRetirementError("Original lease has not finished logging; recovery refused")
     else:
         saved = _mapping(json.loads(terminal_raw), "Retirement recovery terminal")
-        recovery = _mapping(saved.get("private_cleanup_recovery"), "Private cleanup recovery proof")
+        recovery = _mapping(saved.get(recovery_key), "Retirement recovery proof")
         helper_id = recovery.get("helper_container_id")
     if not isinstance(helper_id, str) or _CONTAINER_ID.fullmatch(helper_id) is None:
         raise CacheRetirementError("Original retirement helper ID is malformed")
 
     terminal = {
         **receipt, "state": "failed-confirmed",
-        "private_cleanup_recovery": {
-            "schema": "fullmag.interrupted-private-cache-retirement.v1",
-            "helper_container_id": helper_id, "original_receipt_sha256": receipt_sha,
-            "interrupted_private_receipt_sha256": hashlib.sha256(private_raw).hexdigest(),
-            "interrupted_private_receipt": dict(private),
+        recovery_key: {
+            **recovery_fields, "helper_container_id": helper_id, "original_receipt_sha256": receipt_sha,
         },
     }
     if terminal_raw is not None and json.loads(terminal_raw) != terminal:
         raise CacheRetirementError("Existing retirement terminal does not match the interrupted attempt")
 
     documents = _container_inventory(docker)
+    if failed_helper is not None:
+        for doc in documents:
+            name = doc.get("Name")
+            if not isinstance(name, str) or not name.startswith("/") or name == "/" + failed_helper:
+                raise CacheRetirementError("Failed preflight helper is not proven absent")
     matching = [doc for doc in documents if doc["Id"] == helper_id]
     if matching:
         control._inspect_operation_helper({"receipt": dict(receipt)}, expected_id=helper_id)
@@ -1594,7 +1647,7 @@ def retire(control: Any, layout: Mapping[str, Any], task_id: str, owner: str, *,
     resumed_private_raw = None
     if resume is not None:
         if previous_plan is None or previous_closing is None or private_group is None or previous_namespace is not None:
-            raise CacheRetirementError("Resume requires a durable plan interrupted during private group cleanup")
+            raise CacheRetirementError("Resume requires a durable plan interrupted before package retirement")
         _recheck_inventory(control, layout, identity, current_plan, previous_plan, docker)
         resumed_private_raw = _reconcile_private_cleanup(
             control, identity, current_plan, closing, operation_inputs, resume, docker
