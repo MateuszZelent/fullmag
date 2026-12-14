@@ -18,8 +18,8 @@ import { Fragment, useCallback, useEffect, useId, useState } from "react";
 import type { ExecutionLane, ScenarioHistoryItem } from "@testlab/contracts";
 import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi } from "../api/client";
-import { formatCommitOrRunKey } from "../model/resultPresentation";
 import { useResultRequest } from "../model/useResultRequest";
+import { formatCheckoutGroupBadge } from "../model/v3Helpers";
 import {
   formatDurationMs,
   formatUtcDateTime,
@@ -141,7 +141,7 @@ function RegressionRun({ item, label, onOpenRun }: {
           aria-label={`Otwórz próbę ${item.lab_run_id}`}
           onClick={() => onOpenRun(item.lab_run_id)}
         >
-          <code>{formatCommitOrRunKey(sha ?? `run:${item.lab_run_id}`)}</code>
+          <code>{formatCheckoutGroupBadge(sha ?? `run:${item.lab_run_id}`)}</code>
         </button>
         {item.resolved_lane ? <span className="tl-pill">{laneLabel(item.resolved_lane)}</span> : null}
         <code>{item.version_id}</code>
@@ -478,7 +478,7 @@ function ScenarioHistory(props: ScenarioHistoryTabProps) {
                       <th
                         key={col.key}
                         scope="col"
-                        aria-sort={isSorted ? (sortDir === "asc" ? "ascending" : "descending") : undefined}
+                        aria-sort={isSorted ? (sortDir === "asc" ? "ascending" : "descending") : "none"}
                       >
                         <button
                           type="button"
@@ -554,7 +554,7 @@ function ScenarioHistory(props: ScenarioHistoryTabProps) {
                             {!item.executed_commit_sha && commitSha && (
                               <span className="tl-pill tl-pill--warn">Żądany SHA</span>
                             )}
-                            <code style={{ fontWeight: 600 }} title={commitSha ?? undefined}>{shortSha(commitSha)}</code>
+                            <code style={{ fontWeight: 600 }} title={commitSha ?? undefined}>{formatCheckoutGroupBadge(commitSha)}</code>
                             {item.requested_ref ? (
                               <span className="tl-pill tl-pill--mono">{item.requested_ref}</span>
                             ) : item.target_checkout ? (

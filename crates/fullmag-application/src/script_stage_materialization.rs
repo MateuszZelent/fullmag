@@ -23,6 +23,12 @@ pub fn resolve_script_until_seconds(
     ir: &ProblemIR,
     default_until_seconds: Option<f64>,
 ) -> Result<f64> {
+    if ir.static_field_probe().map_err(anyhow::Error::msg)?.is_some() {
+        if default_until_seconds.is_some_and(|duration| duration != 0.0) {
+            bail!("static_field_probe requires zero elapsed time");
+        }
+        return Ok(0.0);
+    }
     if let Some(until_seconds) = default_until_seconds {
         return Ok(until_seconds);
     }
@@ -771,10 +777,9 @@ fn materialize_script_stages_with_stage_limit(
         return Ok(materialized);
     }
 
-    let mut local_assignments = study_pipeline.as_ref()
+    let mut assignments_by_stage = study_pipeline.as_ref()
         .map(StudyPipelineDocument::magnetization_assignments_by_stage)
         .transpose()?.unwrap_or_default();
-    local_assignments.retain(|_, assignments| !assignments.local().is_empty());
     let mut materialized = Vec::with_capacity(stages.len());
     let mut device_override: Option<String> = None;
     for mut stage in stages {
@@ -784,11 +789,12 @@ fn materialize_script_stages_with_stage_limit(
         if let Some(device) = device_override.as_deref() {
             set_runtime_selection_device(&mut stage.ir, device);
         }
+        let mut static_probe_full_reset = None;
         if let Some(id) = stage.ir.problem_meta.runtime_metadata.get("active_stage_id")
             .and_then(Value::as_str).map(str::to_owned)
         {
-            if let Some(assignments) = local_assignments.remove(&id) {
-                if stage.action.is_some() {
+            if let Some(assignments) = assignments_by_stage.remove(&id) {
+                if stage.action.is_some() && !assignments.local().is_empty() {
                     bail!("authored stage '{id}' has no physical snapshot for its magnetization");
                 }
                 // Captured snapshots already include the independent DSL setters.
@@ -797,6 +803,7 @@ fn materialize_script_stages_with_stage_limit(
                         format!("invalid authored magnetization assignment for stage '{id}'")
                     })?;
                 }
+                static_probe_full_reset = assignments.static_probe_full_reset(&stage.ir)?;
             }
         }
         normalize_stage_sampling(&mut stage.ir);
@@ -816,12 +823,13 @@ fn materialize_script_stages_with_stage_limit(
                 resolve_script_until_seconds(&stage.ir, stage.default_until_seconds)?;
             let mut resolved =
                 ResolvedScriptStage::solver(stage.ir, until_seconds, stage.entrypoint_kind);
+            resolved.static_probe_full_reset = static_probe_full_reset;
             configure_stage_output_storage(&mut resolved, output_storage.as_ref(), output_policy)?;
             resolve_stage_auto_sampling(&mut resolved)?;
             materialized.push(resolved);
         }
     }
-    if let Some(id) = local_assignments.keys().next() {
+    if let Some((id, _)) = assignments_by_stage.iter().find(|(_, value)| !value.local().is_empty()) {
         bail!("authored stage '{id}' has no physical snapshot for its magnetization");
     }
     validate_antenna_equilibrium_dependencies(&materialized)?;
@@ -1788,6 +1796,7 @@ fn walk_study_pipeline_nodes(
                                 format!("invalid authored magnetization assignment for stage '{id}'")
                             })?;
                         }
+                        stage.static_probe_full_reset = assignments.static_probe_full_reset(&stage.ir)?;
                     }
                     stage.provenance = Some(ScriptStageProvenance {
                         authored_step_id: id.clone(),
@@ -2884,12 +2893,24 @@ fn materialize_pipeline_run(
         sampling,
         mechanics,
     };
+    // A probe is local to this captured state. Never inherit it from a
+    // preceding probe when replaying an ordinary run from a scene.
+    ir.problem_meta.runtime_metadata.remove(fullmag_ir::STATIC_FIELD_PROBE_KEY);
+    if let Some(request) = payload.get(fullmag_ir::STATIC_FIELD_PROBE_KEY) {
+        if payload_f64(payload, "until_seconds")? != Some(0.0) {
+            bail!("static_field_probe requires an explicit zero duration");
+        }
+        ir.problem_meta.runtime_metadata.insert(fullmag_ir::STATIC_FIELD_PROBE_KEY.into(), request.clone());
+        *ir.study.sampling_mut() = fullmag_ir::SamplingIR {
+            outputs: vec![], table_autosave: None, stage_autosave: None,
+        };
+    }
     attach_stage_autosave_from_payload(&mut ir, payload, "run")?;
     let until_seconds = resolve_script_until_seconds(
         &ir,
         payload_f64(payload, "until_seconds")?.or(default_until_seconds),
     )?;
-    if until_seconds <= 0.0 {
+    if until_seconds <= 0.0 && !payload.contains_key(fullmag_ir::STATIC_FIELD_PROBE_KEY) {
         bail!("run study pipeline stage requires a positive until_seconds value");
     }
     Ok(ResolvedScriptStage::solver(
@@ -2979,6 +3000,26 @@ fn script_imported_run_replays_its_captured_dynamics_and_sampling_after_duration
         Value::String("nonlinear_cg".into()),
     );
     assert!(materialize("script_imported", &unsupported).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn static_field_probe_is_local_to_one_zero_duration_stage() {
+    let base = ProblemIR::bootstrap_example();
+    let payload: BTreeMap<String, Value> = serde_json::from_value(serde_json::json!({
+        "kind":"run", "until_seconds":"0", "static_field_probe":{"quantity":"H_eff"}
+    })).unwrap();
+    let stage = materialize_pipeline_run(&base, &payload, None).unwrap();
+    assert_eq!(stage.until_seconds, 0.0);
+    assert_eq!(resolve_script_until_seconds(&stage.ir, None).unwrap(), 0.0);
+    assert!(resolve_script_until_seconds(&stage.ir, Some(1e-9)).is_err());
+    assert!(stage.ir.study.sampling().outputs.is_empty());
+    let mut regular = BTreeMap::from([("until_seconds".into(), serde_json::json!(0.0))]);
+    assert!(materialize_pipeline_run(&stage.ir, &regular, None).is_err());
+    regular.insert("until_seconds".into(), serde_json::json!(1e-12));
+    let next = materialize_pipeline_run(&stage.ir, &regular, None).unwrap();
+    assert_eq!(next.until_seconds, 1e-12);
+    assert_eq!(next.ir.static_field_probe().unwrap(), None);
 }
 
 #[cfg(test)]
@@ -3100,6 +3141,7 @@ fn validate_pipeline_run_primitive_payload(
                     | "kind"
                     | "stage_id"
                     | "until_seconds"
+                    | fullmag_ir::STATIC_FIELD_PROBE_KEY
                     | "output_every_seconds"
                     | "autosave"
                     | MAGNETIZATION_ASSIGNMENTS_KEY

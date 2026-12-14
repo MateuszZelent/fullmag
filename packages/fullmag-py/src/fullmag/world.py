@@ -45,6 +45,12 @@ from contextvars import ContextVar, Token
 from pathlib import Path
 from typing import Annotated, Any, Callable, Generic, Iterator, Literal, Mapping, Sequence, TypeVar, cast
 
+from fullmag.runtime.static_field_probe import (
+    B_FIELD_ALIASES as _B_ALIAS_TO_H,
+    MU_0 as _MU_0,
+    canonical_probe_quantity,
+    read_static_field_average,
+)
 from fullmag._material_versions import PublishedMaterialVersion
 from fullmag._progress import emit_progress
 from fullmag._schema_meta import ParamMeta, inherit_doc
@@ -3814,6 +3820,7 @@ class _WorldState:
     _explicit_energy_terms: list[RotatedInterfacialDMI] = field(default_factory=list)
     _excitation_analysis: SpinWaveExcitationAnalysis | None = None
     _last_result: Any | None = None
+    _last_static_probe: tuple[Problem, tuple[float, float, float]] | None = None
     _last_step: Any | None = None
 
     def _register_geometry_visualization_hint(self, name: str, hint: dict[str, object]) -> None:
@@ -3874,6 +3881,7 @@ class _CaptureState:
 
 
 def _record_magnetization_assignment(object_id: str, region_id: str | None, initializer: Any) -> None:
+    _state._last_static_probe = None
     capture = _capture_binding.current()
     if capture.enabled:
         if capture.has_physical_stage:
@@ -4301,7 +4309,6 @@ class SaveStateStageSpec:
     dataset: str | None = None
 
 
-_MU_0 = 4.0e-7 * math.pi
 _MU_B = 9.274_010_078_3e-24
 _HBAR = 1.054_571_817e-34
 
@@ -4349,12 +4356,6 @@ _VECTOR_QUANTITIES = {
     "B_eff",
 }
 _VECTOR_COMPONENTS = {"x": 0, "y": 1, "z": 2, "0": 0, "1": 1, "2": 2}
-_B_ALIAS_TO_H = {
-    "B_exch": "H_ex",
-    "B_demag": "H_demag",
-    "B_ext": "H_ext",
-    "B_eff": "H_eff",
-}
 
 
 def _normalize_quantity_name(quantity: str) -> str:
@@ -4448,8 +4449,16 @@ def _vector_average_from_last_step(quantity_name: str) -> tuple[float, float, fl
             _safe_step_value(step, "my"),
             _safe_step_value(step, "mz"),
         )
+    probe = _state._last_static_probe
+    if probe is not None and not _capture_binding.current().enabled:
+        problem, average = probe
+        if problem.runtime_metadata["static_field_probe"] == {"quantity": quantity_name}:
+            if problem == _static_probe_stage(quantity_name).problem:
+                return average
+            _state._last_static_probe = None
     raise RuntimeError(
-        f"{quantity_name}.average() is not available yet. Field-vector averages are not emitted by the runner."
+        f"No current magnetic-volume average for {quantity_name}. "
+        "Execute study.static_probe(quantity=...) first."
     )
 
 
@@ -4476,6 +4485,7 @@ def _vector_get_from_last_result(quantity_name: str) -> object:
 
 
 def _record_result(result: object) -> None:
+    _state._last_static_probe = None
     _state._last_result = result
     steps = getattr(result, "steps", None)
     if steps:
@@ -4995,6 +5005,18 @@ def _notify_provenance_stage_committed(
         return
     resolved = stage_id or recorder.allocate_fallback_stage_id(fallback_kind)
     recorder.commit_stage(resolved)
+
+
+def _static_probe_stage(quantity: str, stage_id: str | None = None) -> CapturedStage:
+    field_name = canonical_probe_quantity(quantity)
+    if not _state._magnets:
+        raise ValueError("static field probes require a magnetic object")
+    return CapturedStage(
+        problem=_build_problem(study_kind="time_evolution", static_probe_quantity=field_name),
+        entrypoint_kind="flat_run",
+        default_until_seconds=0.0,
+        stage_id=stage_id,
+    )
 
 
 def _capture_stage(
@@ -5973,6 +5995,15 @@ class StudyStagesBuilder:
         if _state._interactive:
             _state._wait_for_solve = True
         return RelaxStageBuilder(resolved_id)
+
+    def add_static_probe(self, *, quantity: str, stage_id: str | None = None) -> None:
+        """Declare a magnetic-volume field average at the stage origin without advancing time."""
+        resolved_id = self._allocate_stage_id("probe", stage_id)
+        self._commit_stage(
+            _static_probe_stage(quantity, resolved_id), list(_state._magnetization_constraints)
+        )
+        if _state._interactive:
+            _state._wait_for_solve = True
 
     def add_run(
         self,
@@ -9554,6 +9585,38 @@ class StudyBuilder:
             samples=samples,
         )
 
+    def static_probe(self, *, quantity: str) -> Any:
+        """Measure the current magnetic-volume field average without advancing time.
+
+        Use H_demag, H_ex, H_eff or H_ext for A/m, or the corresponding
+        B_demag, B_exch, B_eff or B_ext alias for tesla. During script capture
+        this only declares the measurement.
+        """
+        from fullmag.runtime import Simulation
+
+        _state._last_static_probe = None
+        stage = _static_probe_stage(quantity)
+        capture = _capture_binding.current()
+        if capture.enabled:
+            capture.stages.append(_capture_magnetization_assignments(stage))
+            _notify_provenance_stage_committed(None, fallback_kind="run")
+            return stage.problem
+        if _live_session_or_none() is not None:
+            from fullmag.live import LiveModeError
+
+            raise LiveModeError("static_probe requires a captured script or direct execution")
+        _guard_profile_direct_execution()
+        result = Simulation(stage.problem).run(until=0.0)
+        _record_result(result)
+        if result.status == "completed":
+            if not result.output_dir:
+                raise RuntimeError("static_probe completed without a result directory")
+            average = read_static_field_average(
+                result.output_dir, canonical_probe_quantity(quantity), expected_time_s=0.0
+            )
+            _state._last_static_probe = stage.problem, average
+        return result
+
     def run(self, until: float) -> Any:
         return run(until)
 
@@ -10672,6 +10735,8 @@ def adaptive_mesh(
 def runtime_metadata(key: str, value: object) -> None:
     """Attach script-owned runtime metadata to the exported problem."""
     normalized_key = require_non_empty(str(key), "runtime_metadata key")
+    if normalized_key == "static_field_probe":
+        raise ValueError("use study.stages.add_static_probe() to declare a static field probe")
     if normalized_key in {"execution_profile", "execution_layers"}:
         raise ValueError(
             "execution profile metadata must be authored with "
@@ -12765,6 +12830,7 @@ def _build_relax_llg_dynamics(
 def _build_problem(
     *,
     study_kind: str | None = None,
+    static_probe_quantity: str | None = None,
     relax_algorithm: str = "llg_overdamped",
     relax_torque_tolerance: float = DEFAULT_RELAXATION_TORQUE_TOLERANCE_APM,
     relax_torque_tolerance_unit: str = "T",
@@ -13064,6 +13130,8 @@ def _build_problem(
     if mesh_workflow is not None:
         runtime_metadata["mesh_workflow"] = mesh_workflow
     runtime_metadata.update(copy.deepcopy(s._extra_runtime_metadata))
+    if static_probe_quantity is not None:
+        runtime_metadata["static_field_probe"] = {"quantity": static_probe_quantity}
     published_assets = _collect_published_material_assets(
         s._magnets,
         runtime_metadata.get("material_assets"),
@@ -13314,8 +13382,8 @@ def _build_problem(
         )
         study = TimeEvolution(
             dynamics=dynamics,
-            outputs=td_outputs,
-            table_autosave=s._table_autosave,
+            outputs=td_outputs if static_probe_quantity is None else (),
+            table_autosave=s._table_autosave if static_probe_quantity is None else None,
             mechanics=resolved_run_mechanics,
             mechanical_scheme=run_mechanical_scheme,
             mechanical_solver=run_mechanical_solver,

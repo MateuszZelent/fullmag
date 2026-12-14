@@ -620,8 +620,21 @@ fn physical_step_contract(node:&crate::script_stage_contract::StudyPipelineNode,
                 Some(Value::String(value))=>value.trim().parse::<f64>().ok(),
                 _=>None,
             }.context("accepted Run requires an explicit authored duration")?;
-            if !authored.is_finite() || authored<=0.0 || authored!=until {bail!("accepted Run duration differs from its actual authored execution");}
-            (StudyPrimitiveStageKind::Run,Some(until))
+            let marker = fullmag_ir::STATIC_FIELD_PROBE_KEY;
+            if payload.get(marker) != problem.problem_meta.runtime_metadata.get(marker) {
+                bail!("static field request differs from the captured stage");
+            }
+            if problem.static_field_probe().map_err(anyhow::Error::msg)?.is_some() {
+                if authored != 0.0 || until != 0.0 {
+                    bail!("a static field observation cannot advance time");
+                }
+                // No integration horizon. The typed execution input carries
+                // the explicit field request, including its physical state.
+                (StudyPrimitiveStageKind::Run, None)
+            } else {
+                if !authored.is_finite() || authored<=0.0 || authored!=until {bail!("accepted Run duration differs from its actual authored execution");}
+                (StudyPrimitiveStageKind::Run,Some(until))
+            }
         },
         _=>bail!("accepted physical execution kind differs from its captured Relax/Run IR"),
     };

@@ -57,10 +57,11 @@ const candidateCatalogPaths = [
 for (const catalogFile of candidateCatalogPaths) {
   if (!existsSync(catalogFile)) continue;
   try {
-    catalogEntries = loadDeclarativeCatalogFromFile(catalogFile, {
+    const entries = loadDeclarativeCatalogFromFile(catalogFile, {
       scenariosDir: process.env.FULLMAGVALID_SCENARIOS_DIR ?? null,
     });
-    const syncStats = store.syncDeclarativeCatalog(catalogEntries);
+    const syncStats = store.syncDeclarativeCatalog(entries);
+    catalogEntries = entries;
     loadedCatalogFile = catalogFile;
     console.log(
       JSON.stringify({

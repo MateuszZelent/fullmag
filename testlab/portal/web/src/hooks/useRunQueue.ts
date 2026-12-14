@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { LabRunRecord, ScenarioMode } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
-import { createRunPageFeed, RUN_PAGE_SIZE, type RunCursor, type RunPage, type RunPageFilter } from "../model/runQueue";
+import { createRunPageFeed, patchRunPage, RUN_PAGE_SIZE, type RunCursor, type RunPage, type RunPageFilter } from "../model/runQueue";
 
 const EMPTY: RunPage = { runs: [], next_cursor: null };
 type Reply = { key: string; page: RunPage; nextCursor?: RunCursor; pending: boolean; error?: string };
@@ -127,7 +127,12 @@ export function useRunQueue({ enabled, active, docked, search, selectedId }: {
 }) {
   const [mode, setMode] = useState<ScenarioMode | undefined>();
   const query = search.trim();
-  const position = usePagePosition(JSON.stringify([query, mode]));
+  const scopeKey = JSON.stringify([query, mode]);
+  const position = usePagePosition(scopeKey);
+  const [olderPrefix, setOlderPrefix] = useState<{ scope: string; runs: readonly LabRunRecord[] }>({
+    scope: scopeKey,
+    runs: [],
+  });
   const [revision, setRevision] = useState(0);
   const listing = enabled && active && !selectedId;
   const browsing = listing && !!(position.cursor || query || mode);
@@ -161,22 +166,43 @@ export function useRunQueue({ enabled, active, docked, search, selectedId }: {
   const refreshRecent = recent.refresh;
   const refreshFiltered = filtered.refresh;
   const refresh = useCallback(() => {
+    setOlderPrefix({ scope: scopeKey, runs: [] });
     refreshRecent();
     refreshFiltered();
     setRevision(n => n + 1);
-  }, [refreshRecent, refreshFiltered]);
+  }, [refreshRecent, refreshFiltered, scopeKey]);
   const patchRecent = recent.patch;
   const patchFiltered = filtered.patch;
   const onRunUpdated = useCallback((run: LabRunRecord) => {
     patchRecent(run);
     patchFiltered(run);
+    setOlderPrefix(prev => {
+      if (!prev.runs.length) return prev;
+      const patched = patchRunPage({ runs: prev.runs, next_cursor: null }, run);
+      return patched.runs === prev.runs ? prev : { ...prev, runs: patched.runs };
+    });
     if (selection.current === run.lab_run_id) {
       setPinned(old => latestRun(old?.lab_run_id === run.lab_run_id ? old : null, run));
     }
   }, [patchRecent, patchFiltered]);
 
+  const prefixRuns = olderPrefix.scope === scopeKey ? olderPrefix.runs : [];
+  const allRuns = useMemo(() => {
+    if (!prefixRuns.length) return page.data.runs;
+    const seen = new Set<string>();
+    const merged: LabRunRecord[] = [];
+    for (const item of [...prefixRuns, ...page.data.runs]) {
+      if (seen.has(item.lab_run_id)) continue;
+      seen.add(item.lab_run_id);
+      merged.push(item);
+    }
+    return merged;
+  }, [prefixRuns, page.data.runs]);
+
   return {
     ...page,
+    allRuns,
+    appendingOlder: prefixRuns.length > 0,
     recent: recent.data.runs,
     recentError: recent.error,
     recentPending: recent.pending,
@@ -185,11 +211,29 @@ export function useRunQueue({ enabled, active, docked, search, selectedId }: {
     refresh,
     onRunUpdated,
     mode,
-    setMode(next?: ScenarioMode) { position.reset(); setMode(next); },
-    reset: position.reset,
+    setMode(next?: ScenarioMode) {
+      setOlderPrefix({ scope: JSON.stringify([query, next]), runs: [] });
+      position.reset();
+      setMode(next);
+    },
+    reset() {
+      setOlderPrefix({ scope: scopeKey, runs: [] });
+      position.reset();
+    },
     number: position.number,
-    previous: position.previous,
-    next() { position.advance(page.nextCursor); },
+    previous() {
+      setOlderPrefix({ scope: scopeKey, runs: [] });
+      position.previous();
+    },
+    next() {
+      setOlderPrefix({ scope: scopeKey, runs: [] });
+      position.advance(page.nextCursor);
+    },
+    loadOlder() {
+      if (!page.nextCursor) return;
+      setOlderPrefix({ scope: scopeKey, runs: allRuns });
+      position.advance(page.nextCursor);
+    },
   };
 }
 

@@ -47,7 +47,8 @@ bool cuda_launch_ok(const char *operation, std::string &reason)
 bool gpu_rk_snapshot_current_state(
     Context &ctx,
     fullmag_fem_step_stats &stats,
-    std::string &reason)
+    std::string &reason,
+    SnapshotPurpose purpose)
 {
     auto &gpu = ctx.gpu_state.device;
     if (!gpu.lifecycle.allocated || gpu.magnetization.m.x == nullptr || gpu.rk.k[0].x == nullptr) {
@@ -104,7 +105,14 @@ bool gpu_rk_snapshot_current_state(
     stats.dt_seconds = 0.0;
     gpu.residency.source_of_truth = FULLMAG_FEM_RESIDENCY_DEVICE_SOURCE_OF_TRUTH;
     gpu.residency.device_state = FemGpuSyncState::DeviceClean;
-    if (!gpu_rk_finalize_step_stats(ctx, stats, reason)) {
+    if (purpose == SnapshotPurpose::StaticFieldProbe) {
+        // Only the reduced control scalars may be read inside the device
+        // attempt. The selected vector field is exported after its receipt.
+        if (!gpu_rk_finalize_step_stats_control_readback(ctx, stats, reason)) {
+            return false;
+        }
+        gpu_rk_note_completed_final_reductions(ctx);
+    } else if (!gpu_rk_finalize_step_stats(ctx, stats, reason)) {
         return false;
     }
     gpu.fields.accepted_observables_valid = true;

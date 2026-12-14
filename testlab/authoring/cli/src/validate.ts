@@ -1,17 +1,17 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
-
-import YAML from "yaml";
 
 import {
   expectedEntrypointForMode,
-  validateScenarioDraftInput,
-  type ScenarioDraftInput,
+  validateScenarioManifest,
   type ScenarioManifestV1,
   type ValidationIssue,
 } from "@testlab/contracts";
+
+const MAX_FMS_BYTES = 64 * 1024 * 1024; // 64 MiB (Spec §3.2.A, Ruling P3-R5)
+const IGNORED_DIRECTORY_NAMES = new Set(["node_modules", "__pycache__", ".git"]);
 
 export interface DirectoryValidationResult {
   readonly ok: boolean;
@@ -22,11 +22,16 @@ export interface DirectoryValidationResult {
   readonly entrypoint_filename?: string;
   readonly entrypoint_source?: string;
   readonly fixtures?: Record<string, string>;
+  readonly package_files?: Record<string, string>;
   readonly package_sha256?: string;
 }
 
 function sha256Text(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function sha256Buffer(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
 }
 
 function computePackageHash(manifestYaml: string, extraFiles: Record<string, string>): string {
@@ -42,20 +47,143 @@ function computePackageHash(manifestYaml: string, extraFiles: Record<string, str
   return hash.digest("hex");
 }
 
-function walkFixtures(fixturesRoot: string, currentDir = fixturesRoot): Record<string, string> {
-  if (!existsSync(fixturesRoot)) return {};
-  const result: Record<string, string> = {};
+/**
+ * Normalizes a `.fms` file on disk (either raw binary bytes or `"base64:<payload>"` text)
+ * into the canonical `"base64:<payload>"` package string (`Ruling P3-R5`).
+ */
+export function encodeDiskFmsBufferForPackage(rawBuf: Buffer, relPath: string): string {
+  const prefix = rawBuf.subarray(0, 7).toString("utf8");
+  if (prefix === "base64:") {
+    const cleanB64 = rawBuf.subarray(7).toString("utf8").trim();
+    const decoded = Buffer.from(cleanB64, "base64");
+    if (decoded.byteLength > MAX_FMS_BYTES) {
+      throw new Error(
+        `AUTO_SEED_FMS_TOO_LARGE: '${relPath}' decoded size (${decoded.byteLength} B) exceeds 64 MiB.`,
+      );
+    }
+    return `base64:${cleanB64}`;
+  }
+  if (rawBuf.byteLength > MAX_FMS_BYTES) {
+    throw new Error(
+      `AUTO_SEED_FMS_TOO_LARGE: '${relPath}' (${rawBuf.byteLength} B) exceeds 64 MiB.`,
+    );
+  }
+  return `base64:${rawBuf.toString("base64")}`;
+}
+
+interface DiscoveredPackageFiles {
+  readonly packageFiles: Record<string, string>;
+  readonly fixtures: Record<string, string>;
+  readonly rawDiskShaByRelPath: Record<string, string>;
+}
+
+function walkPackageDirectory(
+  rootDir: string,
+  errors: ValidationIssue[],
+  currentDir = rootDir,
+  realRoot = realpathSync(rootDir),
+  acc: DiscoveredPackageFiles = {
+    packageFiles: {},
+    fixtures: {},
+    rawDiskShaByRelPath: {},
+  },
+): DiscoveredPackageFiles {
   for (const entry of readdirSync(currentDir)) {
+    if (entry.startsWith(".") || IGNORED_DIRECTORY_NAMES.has(entry)) {
+      continue;
+    }
     const full = path.join(currentDir, entry);
-    const st = statSync(full);
+    const st = lstatSync(full, { throwIfNoEntry: false });
+    if (!st) continue;
+    const rel = path.relative(rootDir, full).replace(/\\/g, "/");
+    if (st.isSymbolicLink()) {
+      errors.push({
+        field: rel,
+        code: "SYMLINK_FORBIDDEN",
+        message: `Dowiązanie symboliczne '${rel}' jest niedozwolone w pakiecie scenariusza.`,
+      });
+      continue;
+    }
+    const realFull = realpathSync(full);
+    if (!realFull.startsWith(`${realRoot}${path.sep}`)) {
+      errors.push({
+        field: rel,
+        code: "PACKAGE_FILE_OUTSIDE_ROOT",
+        message: `Plik '${rel}' wykracza poza katalog pakietu.`,
+      });
+      continue;
+    }
     if (st.isDirectory()) {
-      Object.assign(result, walkFixtures(fixturesRoot, full));
+      walkPackageDirectory(rootDir, errors, full, realRoot, acc);
     } else if (st.isFile()) {
-      const rel = `fixtures/${path.relative(fixturesRoot, full).replace(/\\/g, "/")}`;
-      result[rel] = readFileSync(full, "utf8");
+      if (rel === "scenario.yaml") continue;
+      const rawBuf = readFileSync(realFull);
+      acc.rawDiskShaByRelPath[rel] = sha256Buffer(rawBuf);
+      let normalizedContent: string;
+      if (rel.toLowerCase().endsWith(".fms")) {
+        try {
+          normalizedContent = encodeDiskFmsBufferForPackage(rawBuf, rel);
+        } catch (err) {
+          errors.push({
+            field: rel,
+            code: "AUTO_SEED_FMS_TOO_LARGE",
+            message: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
+      } else {
+        normalizedContent = rawBuf.toString("utf8");
+      }
+      acc.packageFiles[rel] = normalizedContent;
+      if (rel.startsWith("fixtures/")) {
+        acc.fixtures[rel] = normalizedContent;
+      }
     }
   }
-  return result;
+  return acc;
+}
+
+function matchesPlaywrightScenarioId(entrypointSource: string, scenarioId: string): boolean {
+  const escaped = scenarioId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // 1. Direct string or template literal: test("scenario_id", ...) or test("scenario_id: Title", ...)
+  const directPattern = new RegExp(`\\btest\\s*\\(\\s*["'\`]${escaped}(?:["'\`]|:\\s)`);
+  if (directPattern.test(entrypointSource)) {
+    return true;
+  }
+  // 2. Deterministic compiler pattern: const SCENARIO_ID = "scenario_id"; ... test(`${SCENARIO_ID}...`, ...)
+  const constPattern = new RegExp(`\\bconst\\s+SCENARIO_ID\\s*=\\s*["'\`]${escaped}["'\`]`);
+  const templateCallPattern = /\btest\s*\(\s*`\$\{SCENARIO_ID\}(?:`|:)/;
+  return constPattern.test(entrypointSource) && templateCallPattern.test(entrypointSource);
+}
+
+function checkPythonFileSyntax(
+  filePath: string,
+  relLabel: string,
+  errors: ValidationIssue[],
+): void {
+  try {
+    execFileSync(
+      process.env.TESTLAB_PYTHON_BIN ?? "python3",
+      [
+        "-c",
+        "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1])",
+        filePath,
+      ],
+      { stdio: "pipe", timeout: 5000 },
+    );
+  } catch (pyErr) {
+    const code = (pyErr as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      const stderr =
+        (pyErr as { stderr?: Buffer })?.stderr?.toString("utf8").trim() ||
+        (pyErr instanceof Error ? pyErr.message : String(pyErr));
+      errors.push({
+        field: relLabel === "scenario.py" ? "entrypoint" : relLabel,
+        code: "PYTHON_SYNTAX_ERROR",
+        message: `Błąd składni Pythona w ${relLabel}: ${stderr}`,
+      });
+    }
+  }
 }
 
 export function validateScenarioDirectory(
@@ -65,7 +193,8 @@ export function validateScenarioDirectory(
   const directory = path.resolve(rawDirPath);
   const errors: ValidationIssue[] = [];
 
-  if (!existsSync(directory) || !statSync(directory).isDirectory()) {
+  const dirStat = lstatSync(directory, { throwIfNoEntry: false });
+  if (!dirStat || !dirStat.isDirectory()) {
     return {
       ok: false,
       directory,
@@ -94,70 +223,11 @@ export function validateScenarioDirectory(
     };
   }
 
-  let parsedRaw: unknown;
-  try {
-    parsedRaw = YAML.parse(readFileSync(manifestPath, "utf8"));
-  } catch (err) {
-    return {
-      ok: false,
-      directory,
-      errors: [
-        {
-          field: "scenario.yaml",
-          code: "INVALID_YAML",
-          message: `Błąd parsowania YAML: ${err instanceof Error ? err.message : String(err)}`,
-        },
-      ],
-    };
-  }
+  const rawManifestText = readFileSync(manifestPath, "utf8");
+  const manifestValidation = validateScenarioManifest(rawManifestText);
+  errors.push(...manifestValidation.errors);
 
-  if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
-    return {
-      ok: false,
-      directory,
-      errors: [
-        {
-          field: "scenario.yaml",
-          code: "INVALID_MANIFEST_ROOT",
-          message: "Plik scenario.yaml musi zawierać obiekt mapujący pola testlab/v1.",
-        },
-      ],
-    };
-  }
-
-  const rawObj = parsedRaw as Record<string, unknown>;
-  if (rawObj.schema_version !== "testlab/v1") {
-    errors.push({
-      field: "schema_version",
-      code: "UNSUPPORTED_SCHEMA_VERSION",
-      message: "Manifest musi deklarować schema_version: testlab/v1.",
-    });
-  }
-
-  const draftInput: ScenarioDraftInput = {
-    scenario_id: String(rawObj.scenario_id ?? ""),
-    title: String(rawObj.title ?? ""),
-    goal:
-      typeof rawObj.goal === "string" && rawObj.goal.trim().length > 0
-        ? rawObj.goal
-        : String(rawObj.title ?? ""),
-    mode: rawObj.mode,
-    ui_scope: rawObj.ui_scope,
-    entrypoint: rawObj.entrypoint,
-    target: typeof rawObj.target === "string" ? rawObj.target : undefined,
-    profile: typeof rawObj.profile === "string" ? rawObj.profile : undefined,
-    timeout_s: typeof rawObj.timeout_s === "number" ? rawObj.timeout_s : undefined,
-    inputs: Array.isArray(rawObj.inputs) ? (rawObj.inputs as ScenarioDraftInput["inputs"]) : [],
-    steps: Array.isArray(rawObj.steps) ? (rawObj.steps as ScenarioDraftInput["steps"]) : [],
-    assertions: Array.isArray(rawObj.assertions)
-      ? (rawObj.assertions as ScenarioDraftInput["assertions"])
-      : [],
-  };
-
-  const draftValidation = validateScenarioDraftInput(draftInput);
-  errors.push(...draftValidation.errors);
-
-  const manifest = draftValidation.manifest;
+  const manifest = manifestValidation.manifest;
   const dirBaseName = path.basename(directory);
   if (manifest && !options.allowDirNameMismatch && dirBaseName !== manifest.scenario_id) {
     errors.push({
@@ -167,9 +237,11 @@ export function validateScenarioDirectory(
     });
   }
 
+  const discovered = walkPackageDirectory(directory, errors);
+  const { packageFiles, fixtures, rawDiskShaByRelPath } = discovered;
+
   let entrypointFilename: string | undefined;
   let entrypointSource: string | undefined;
-  const fixtures = walkFixtures(path.join(directory, "fixtures"));
 
   if (manifest) {
     entrypointFilename = expectedEntrypointForMode(manifest.mode);
@@ -196,7 +268,7 @@ export function validateScenarioDirectory(
         message: `Brak wymaganego pliku wykonawczego '${entrypointFilename}' dla trybu '${manifest.mode}'.`,
       });
     } else {
-      entrypointSource = readFileSync(expectedPath, "utf8");
+      entrypointSource = packageFiles[entrypointFilename] ?? readFileSync(expectedPath, "utf8");
       if (entrypointSource.trim().length === 0) {
         errors.push({
           field: "entrypoint",
@@ -204,11 +276,7 @@ export function validateScenarioDirectory(
           message: `Plik wykonawczy '${entrypointFilename}' nie może być pusty.`,
         });
       } else if (manifest.mode === "ui") {
-        // Verify Playwright test title matches scenario_id exactly (Section 4 contract).
-        const singleTestPattern = new RegExp(
-          `\\btest\\s*\\(\\s*["'\`]${manifest.scenario_id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["'\`]`,
-        );
-        if (!singleTestPattern.test(entrypointSource)) {
+        if (!matchesPlaywrightScenarioId(entrypointSource, manifest.scenario_id)) {
           errors.push({
             field: "entrypoint",
             code: "PLAYWRIGHT_TEST_NAME_MISMATCH",
@@ -216,25 +284,54 @@ export function validateScenarioDirectory(
           });
         }
       } else if (manifest.mode === "solver_headless" && options.checkPythonSyntax !== false) {
-        try {
-          execFileSync(
-            process.env.TESTLAB_PYTHON_BIN ?? "python3",
-            ["-c", "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1])", expectedPath],
-            { stdio: "pipe", timeout: 5000 },
-          );
-        } catch (pyErr) {
-          const code = (pyErr as NodeJS.ErrnoException)?.code;
-          if (code !== "ENOENT") {
-            const stderr =
-              (pyErr as { stderr?: Buffer })?.stderr?.toString("utf8").trim() ||
-              (pyErr instanceof Error ? pyErr.message : String(pyErr));
-            errors.push({
-              field: "entrypoint",
-              code: "PYTHON_SYNTAX_ERROR",
-              message: `Błąd składni Pythona w scenario.py: ${stderr}`,
-            });
-          }
+        checkPythonFileSyntax(expectedPath, entrypointFilename, errors);
+      }
+    }
+
+    // Validate optional v3/v4 solver files: reference.mx3, observables.py, variants/*.py
+    if (packageFiles["reference.mx3"] !== undefined && packageFiles["reference.mx3"].trim().length === 0) {
+      errors.push({
+        field: "reference.mx3",
+        code: "EMPTY_REFERENCE_MX3",
+        message: "Plik reference.mx3 nie może być pusty.",
+      });
+    }
+    if (manifest.mode === "solver_headless" && options.checkPythonSyntax !== false) {
+      for (const rel of Object.keys(packageFiles).sort()) {
+        if (rel === "observables.py" || (rel.startsWith("variants/") && rel.endsWith(".py"))) {
+          checkPythonFileSyntax(path.join(directory, rel), rel, errors);
         }
+      }
+    }
+
+    // Validate v4 ui_seed referenced package files exist on disk
+    if (manifest.ui_seed) {
+      if (manifest.ui_seed.kind === "python_script") {
+        if (packageFiles[manifest.ui_seed.script_path] === undefined) {
+          errors.push({
+            field: "ui_seed.script_path",
+            code: "MISSING_UI_SEED_FILE",
+            message: `Brak pliku ui_seed '${manifest.ui_seed.script_path}' w katalogu scenariusza.`,
+          });
+        }
+      } else if (manifest.ui_seed.kind === "fms_archive") {
+        if (packageFiles[manifest.ui_seed.archive_path] === undefined) {
+          errors.push({
+            field: "ui_seed.archive_path",
+            code: "MISSING_UI_SEED_FILE",
+            message: `Brak archiwum ui_seed '${manifest.ui_seed.archive_path}' w katalogu scenariusza.`,
+          });
+        }
+      }
+      if (
+        manifest.ui_seed.workspace_state_path &&
+        packageFiles[manifest.ui_seed.workspace_state_path] === undefined
+      ) {
+        errors.push({
+          field: "ui_seed.workspace_state_path",
+          code: "MISSING_UI_SEED_WORKSPACE_FILE",
+          message: `Brak pliku stanu workspace '${manifest.ui_seed.workspace_state_path}' w katalogu scenariusza.`,
+        });
       }
     }
 
@@ -244,7 +341,7 @@ export function validateScenarioDirectory(
       if (!isFixture) continue;
       const norm = inp.path.replace(/\\/g, "/");
       const key = norm.startsWith("fixtures/") ? norm : `fixtures/${norm}`;
-      const content = fixtures[key];
+      const content = packageFiles[key];
       if (content === undefined) {
         errors.push({
           field: `inputs[${idx}].path`,
@@ -252,37 +349,46 @@ export function validateScenarioDirectory(
           message: `Brak pliku wejściowego '${key}' w katalogu scenariusza.`,
         });
       } else {
-        const computed = sha256Text(content);
-        if (computed !== inp.sha256.toLowerCase()) {
+        const expectedSha = inp.sha256.toLowerCase();
+        const encodedSha = sha256Text(content);
+        const rawSha = rawDiskShaByRelPath[key];
+        if (encodedSha !== expectedSha && rawSha !== expectedSha) {
           errors.push({
             field: `inputs[${idx}].sha256`,
             code: "FIXTURE_SHA256_MISMATCH",
-            message: `Niezgodny skrót SHA-256 pliku '${key}' (manifest=${inp.sha256}, dysk=${computed}).`,
+            message: `Niezgodny skrót SHA-256 pliku '${key}' (manifest=${inp.sha256}, dysk=${rawSha ?? encodedSha}).`,
           });
         }
       }
     }
   }
 
-  if (errors.length > 0 || !manifest || !draftValidation.manifest_yaml || !entrypointFilename || !entrypointSource) {
+  if (
+    errors.length > 0 ||
+    !manifest ||
+    !manifestValidation.manifest_yaml ||
+    !entrypointFilename ||
+    !entrypointSource
+  ) {
     return { ok: false, directory, errors };
   }
 
   const extraFiles: Record<string, string> = {
+    ...packageFiles,
     [entrypointFilename]: entrypointSource,
-    ...fixtures,
   };
-  const package_sha256 = computePackageHash(draftValidation.manifest_yaml, extraFiles);
+  const package_sha256 = computePackageHash(manifestValidation.manifest_yaml, extraFiles);
 
   return {
     ok: true,
     directory,
     errors: [],
     manifest,
-    manifest_yaml: draftValidation.manifest_yaml,
+    manifest_yaml: manifestValidation.manifest_yaml,
     entrypoint_filename: entrypointFilename,
     entrypoint_source: entrypointSource,
     fixtures,
+    package_files: extraFiles,
     package_sha256,
   };
 }

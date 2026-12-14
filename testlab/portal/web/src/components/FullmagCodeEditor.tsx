@@ -22,6 +22,7 @@ import { createCellsFoldExtension } from "../editor/cmCellsFold";
 import { createFullmagDslExtension } from "../editor/cmFullmagDsl";
 import {
   createLanguageExtension,
+  shouldEnableFullmagPythonDsl,
   type FullmagEditorLanguage,
 } from "../editor/cmLanguages";
 import { createFullmagEditorTheme, createLineWrapController } from "../editor/cmTheme";
@@ -146,6 +147,13 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
           ...foldKeymap,
           ...completionKeymap,
           ...searchKeymap,
+          {
+            key: "Escape",
+            run: (view) => {
+              view.contentDOM.blur();
+              return true;
+            },
+          },
         ]),
         EditorView.updateListener.of((update) => {
           if (applyingExternalRef.current || !update.docChanged) return;
@@ -199,12 +207,14 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
     return () => { active = false; };
   }, [language, languageCompartment]);
 
+  const enablePythonDsl = useMemo(() => shouldEnableFullmagPythonDsl(language), [language]);
+
   useEffect(() => {
     viewRef.current?.dispatch({
-      effects: dslCompartment.reconfigure(language === "python"
+      effects: dslCompartment.reconfigure(enablePythonDsl
         ? [createCellsFoldExtension(), readOnly ? [] : createFullmagDslExtension()] : []),
     });
-  }, [language, readOnly, dslCompartment]);
+  }, [enablePythonDsl, readOnly, dslCompartment]);
 
   // Sync readOnly compartment
   useEffect(() => {

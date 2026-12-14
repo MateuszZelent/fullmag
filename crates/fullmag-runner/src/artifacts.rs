@@ -226,7 +226,21 @@ impl serde::Serialize for RunMetadata<'_> {
     {
         use serde::ser::SerializeMap;
 
-        let extra_entries =
+        let probe = crate::static_field_probe::measurement(self.executed)
+            .map_err(serde::ser::Error::custom)?;
+        let requested_probe = self.problem.static_field_probe().map_err(serde::ser::Error::custom)?;
+        if requested_probe.map(|p| p.quantity) != probe.as_ref().map(|p| p.quantity) {
+            return Err(serde::ser::Error::custom("static field observation differs from request"));
+        }
+        if let Some(sample) = &probe {
+            let [row] = self.executed.result.steps.as_slice() else {
+                return Err(serde::ser::Error::custom("static field probe requires one initial observation"));
+            };
+            if row.dt != 0.0 || sample.initial_row(row.clone()).is_err() {
+                return Err(serde::ser::Error::custom("unexpected solver advance during static field probe"));
+            }
+        }
+        let extra_entries = usize::from(probe.is_some()) +
             usize::from(self.sampling_resolution.is_some()) + usize::from(self.mtj_observables.is_some())
             + usize::from(self.solver_resume.is_some());
         let mut map = serializer.serialize_map(Some(25 + extra_entries))?;
@@ -263,7 +277,12 @@ impl serde::Serialize for RunMetadata<'_> {
         map.serialize_entry("status", &self.executed.result.status)?;
         map.serialize_entry("completion", &self.executed.result.completion)?;
         map.serialize_entry("scalar_rows", &self.executed.result.steps.len())?;
-        map.serialize_entry("accepted_solver_steps", &self.accepted_solver_steps)?;
+        if let Some(probe) = probe {
+            map.serialize_entry("static_field_probe", &probe)?;
+            map.serialize_entry("accepted_solver_steps", &0usize)?;
+        } else {
+            map.serialize_entry("accepted_solver_steps", &self.accepted_solver_steps)?;
+        }
         if let Some(resume) = self.solver_resume {
             map.serialize_entry("solver_resume", resume)?;
         }

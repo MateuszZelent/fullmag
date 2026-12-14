@@ -710,6 +710,8 @@ struct Context {
     // Execution
     fullmag_fdm_precision precision;
     fullmag_fdm_integrator integrator;
+    // Chosen before resolving the required operators, never inferred from dt.
+    bool static_field_probe = false;
     fullmag_fdm_stats_mode stats_mode = FULLMAG_FDM_STATS_FULL;
     uint32_t stats_stride = 1;
     uint64_t stats_quantity_mask = FULLMAG_FDM_STATS_QUANTITY_ALL;
@@ -2608,8 +2610,8 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
     const bool elastic_only_ctx =
         ctx.cell_count == 0u && !ctx.has_multilayer_plan_v2 && ctx.has_elastodynamics_v1;
     uint64_t required_operator_mask =
-        elastic_only_ctx ? 0ULL : FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR;
-    if (ctx.adaptive_enabled ||
+        (elastic_only_ctx || ctx.static_field_probe) ? 0ULL : FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR;
+    if (ctx.static_field_probe || ctx.adaptive_enabled ||
         ctx.stats_mode == FULLMAG_FDM_STATS_FULL ||
         ctx.stats_mode == FULLMAG_FDM_STATS_CONTROL) {
         required_operator_mask |= FULLMAG_FDM_OPERATOR_REDUCTION;

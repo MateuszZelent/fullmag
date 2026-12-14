@@ -58,6 +58,7 @@ from .interpreter_state import (
     _default_globals,
 )
 from .registry import API_REGISTRY, lookup_symbol
+from .static_probes import StaticDemagProbes
 from .stdlib import STDLIB_FUNCS, call_stdlib, safe_int
 from .values import (
     CallTimeExpr,
@@ -96,6 +97,7 @@ class _Interpreter(_InterpreterOpsMixin):
         self.max_statements = max_statements
         self.stmt_count = 0
         self._has_solver_stage = False
+        self._static_demag = StaticDemagProbes()
         self.scopes: list[dict[str, Any]] = [{}]
         self.rng_state: dict[str, Any] = {}
         self.start_wall = time.monotonic()
@@ -488,6 +490,7 @@ class _Interpreter(_InterpreterOpsMixin):
         for stmt in program.stmts:
             self.exec_stmt(stmt)
         self.state.final_env = dict(self.scopes[0])
+        self._static_demag.finish(self.state)
         return self.state
 
     def _tick_stmt(self, line: int) -> None:
@@ -662,14 +665,18 @@ class _Interpreter(_InterpreterOpsMixin):
         val = self.eval_deferred_and_fix(stmt.value) if key in _DEFERRED_CAPABLE_LVALUES else self.eval_expr(stmt.value)
         self._assign_engine_lvalue(key, stmt.target, val, stmt.line)
 
+    def _set_magnetization(self, val: Any, line: int, statement: str) -> None:
+        self._static_demag.reset(self.state)
+        self.state.m_explicit = True
+        self.state.m_initial = val
+        self.state.m_dirty_since_stage = True
+        self.state.m_evolved = not (isinstance(val, Mx3Config) and val.kind == "Uniform" and not val.overlays)
+        self.state.supported_statements.append(f"L{line}: {statement}")
+
     def _assign_engine_lvalue(self, key: str, raw_name: str, val: Any, line: int) -> None:
         self.state.assigned_vars.add(key)
         if key == "m":
-            self.state.m_explicit = True
-            self.state.m_initial = val
-            self.state.m_dirty_since_stage = True
-            self.state.m_evolved = not (isinstance(val, Mx3Config) and val.kind == "Uniform" and not val.overlays)
-            self.state.supported_statements.append(f"L{line}: m = ...")
+            self._set_magnetization(val, line, "m = ...")
             return
         if key == "t":
             self.state.current_time_s = float(val)
@@ -900,11 +907,16 @@ class _Interpreter(_InterpreterOpsMixin):
             )
 
         if key in _HARNESS_FUNCS:
-            _ = [self.eval_expr(a, deferred=False) for a in expr.args]
-            self.state.harness.append(f"L{expr.line}: {expr.callee}(...)")
+            self._capture_harness_call(expr, [self.eval_expr(a, deferred=False) for a in expr.args])
             return None
 
         return self._dispatch_engine_call(key, expr.callee, expr.args, expr.line, deferred=deferred)
+
+    def _capture_harness_call(self, expr: CallExpr, args: list[Any]) -> None:
+        key = expr.callee.lower()
+        if key in {"expect", "expectv", "expectb"}:
+            self._static_demag.expect(key, args, expr.line)
+        self.state.harness.append(f"L{expr.line}: {expr.callee}(...)")
 
 
 def interpret_mx3(

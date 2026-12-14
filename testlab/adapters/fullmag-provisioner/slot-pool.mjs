@@ -3,7 +3,7 @@
  *
  * Governance & Zero-Leak Contract (`AGENTS.md`, `Spec §2.2, §7.1`):
  * - Maintains a fixed bounded pool `valid-slot-1 .. valid-slot-K` (`K = clamp(maxSlots, 2, 6)`),
- *   Compose project `fullmag-worktree-valid-slot-<k>`, under `<projectRoot>/worktrees/valid-slot-<k>`.
+ *   under `<projectRoot>/worktrees/valid-slot-<k>`. The storage registry pins the Compose project.
  * - Registers every prepared worktree via `scripts/fullmag_storage.py register`.
  * - Launches services exclusively via `scripts/docker_dev.py up` (`--headless` when `!needsUi`,
  *   or full stack during UI runs and `WARM_IDLE -> PROMOTING_FRONTEND` promotion).
@@ -14,7 +14,7 @@
  *   (NEVER `git worktree remove --force`), quarantining blocked slots as `quarantined_blocked`.
  */
 import { execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 export const DEFAULT_MIN_FREE_BYTES = 20 * 1024 ** 3; // 20 GiB
@@ -33,6 +33,33 @@ export class SlotPoolError extends Error {
     super(`[${code}] ${message}`);
     this.name = "SlotPoolError";
     this.code = code;
+  }
+}
+
+// The logical slot name is stable. Only the registered worktree ID (including its
+// path digest) identifies the Compose backend created by docker_dev.py.
+function registeredProject(slot, result, restarting = false) {
+  try {
+    if (result.exitCode !== 0 || result.stdoutTruncated) throw new Error();
+    const layout = JSON.parse(result.stdout);
+    const id = layout.worktree_id;
+    if (layout.repo_root !== slot.worktreePath || typeof id !== "string" ||
+        !new RegExp("^" + slot.slotId + "-[0-9a-f]{16}$").test(id)) throw new Error();
+    let record = layout;
+    if (restarting) {
+      if (!path.isAbsolute(layout.storage_root)) throw new Error();
+      const index = path.join(layout.storage_root, "index");
+      const file = path.join(index, id + ".json");
+      if (!lstatSync(index).isDirectory() || !lstatSync(file).isFile()) throw new Error();
+      record = JSON.parse(readFileSync(file, "utf8"));
+    }
+    if (record.worktree_id !== id || record.repo_root !== slot.worktreePath ||
+        record.task_id !== slot.slotId || record.owner !== "fullmagvalid" || record.state !== "active") {
+      throw new Error();
+    }
+    return "fullmag-worktree-" + id;
+  } catch {
+    throw new SlotPoolError("INVALID_SLOT_IDENTITY", `Nie potwierdzono przypisania slotu ${slot.slotId} w rejestrze Fullmaga.`);
   }
 }
 
@@ -326,6 +353,29 @@ export class SlotPoolManager {
         if (slot.state !== "empty" || !existsSync(slot.worktreePath)) {
           continue;
         }
+        try {
+          const layout = await this.execCommand(
+            "python3", ["-B", "scripts/fullmag_storage.py", "resolve", "--repo-root", slot.worktreePath],
+            { cwd: this.mainRepo, timeoutMs: 30_000 },
+          );
+          slot.composeProject = registeredProject(slot, layout, true);
+        } catch (error) {
+          await this.#transitionSlot(slot, { state: "quarantined_blocked", blockReason: String(error) });
+          continue;
+        }
+        const rawActive = getActiveAttempts
+          ? await getActiveAttempts({
+              slotId: slot.slotId,
+              composeProject: slot.composeProject,
+              worktreePath: slot.worktreePath,
+            })
+          : [];
+        const activeAttempts = Array.isArray(rawActive)
+          ? rawActive
+              .filter((id) => typeof id === "string" && id.trim().length > 0)
+              .map((id) => id.trim())
+          : [];
+
         const headRes = await this.execCommand("git", ["-C", slot.worktreePath, "rev-parse", "HEAD"], {
           cwd: this.mainRepo,
           timeoutMs: 8000,
@@ -342,19 +392,6 @@ export class SlotPoolManager {
             typeof probe.backendCommitSha === "string" &&
             probe.backendCommitSha.trim().toLowerCase() === headSha
           ) {
-            const rawActive = getActiveAttempts
-              ? await getActiveAttempts({
-                  slotId: slot.slotId,
-                  composeProject: slot.composeProject,
-                  worktreePath: slot.worktreePath,
-                })
-              : [];
-            const activeAttempts = Array.isArray(rawActive)
-              ? rawActive
-                  .filter((id) => typeof id === "string" && id.trim().length > 0)
-                  .map((id) => id.trim())
-              : [];
-
             this.#touchSlot(slot);
             if (activeAttempts.length > 0) {
               slot.idleSinceMs = null;
@@ -379,6 +416,13 @@ export class SlotPoolManager {
             }
             continue;
           }
+        }
+        if (activeAttempts.length > 0) {
+          await this.#transitionSlot(slot, {
+            state: "quarantined_blocked", leasedAttemptId: activeAttempts[0],
+            blockReason: "Nie można potwierdzić gotowości środowiska zajętego przez aktywne obliczenie.",
+          });
+          continue;
         }
         await this.#evictSlotInternal(slot, "startup_orphan_reconcile");
       }
@@ -421,6 +465,7 @@ export class SlotPoolManager {
    *   recorderSessionId?: string | null;
    *   commitSha: string;
    *   needsUi: boolean;
+   *   gpuAccess?: "auto" | "required" | "disabled";
    *   forceRebuild?: boolean;
    * }} req
    * @returns {Promise<{
@@ -454,6 +499,10 @@ export class SlotPoolManager {
     }
     const needsUi = Boolean(req?.needsUi);
     const forceRebuild = Boolean(req?.forceRebuild);
+    const gpuAccess = req?.gpuAccess ?? "auto";
+    if (!["auto", "required", "disabled"].includes(gpuAccess)) {
+      throw new SlotPoolError("INVALID_GPU_ACCESS", "Nieprawidłowa polityka dostępu do GPU.");
+    }
 
     // Serialize slot selection & disk preflight so concurrent acquireSlot calls never race on the same slot,
     // while releasing the lock before running long `docker_dev.py up` builds.
@@ -587,6 +636,7 @@ export class SlotPoolManager {
       slot: reservation.slot,
       commitSha: rawSha,
       needsUi,
+      gpuAccess,
       attemptId,
       recorderSessionId,
     });
@@ -818,7 +868,7 @@ export class SlotPoolManager {
     };
   }
 
-  async #completeFreshPreparation({ slot, commitSha, needsUi, attemptId, recorderSessionId }) {
+  async #completeFreshPreparation({ slot, commitSha, needsUi, gpuAccess, attemptId, recorderSessionId }) {
     let worktreeCreated = false;
     let registeredInStorage = false;
 
@@ -878,6 +928,7 @@ export class SlotPoolManager {
           `Rejestracja slotu ${slot.slotId} w fullmag_storage.py zakończyła się kodem ${regRes.exitCode}: ${(regRes.stderr || regRes.stdout).trim()}`,
         );
       }
+      slot.composeProject = registeredProject(slot, regRes);
       registeredInStorage = true;
 
       const upArgs = [
@@ -888,6 +939,8 @@ export class SlotPoolManager {
         "up",
         "--source-root",
         slot.worktreePath,
+        "--gpu-access",
+        gpuAccess,
         ...(needsUi ? [] : ["--headless"]),
       ];
       const upRes = await this.execCommand("python3", upArgs, { cwd: this.mainRepo });
@@ -945,7 +998,9 @@ export class SlotPoolManager {
       };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      if (registeredInStorage) {
+      if (err?.code === "INVALID_SLOT_IDENTITY") {
+        await this.#transitionSlot(slot, { state: "quarantined_blocked", blockReason: reason });
+      } else if (registeredInStorage) {
         await this.#evictSlotInternal(slot, `prepare_rollback: ${reason}`);
       } else if (worktreeCreated || existsSync(slot.worktreePath)) {
         const removeRes = await this.gitLock(() =>

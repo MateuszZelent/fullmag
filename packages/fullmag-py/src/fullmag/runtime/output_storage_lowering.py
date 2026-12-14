@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from fullmag.model.output_storage import OutputStorage
+from fullmag.runtime.static_field_probe import stage_probe_quantity
 
 
 def configure_scene_stage_autosaves(
@@ -114,6 +115,8 @@ def _configure_stage_mapping(
     table_autosave: object = None,
 ) -> dict[str, object]:
     stage = copy.deepcopy(dict(raw_stage))
+    if stage_probe_quantity(stage) is not None:
+        return stage
     kind = str(stage.get("kind") or stage_kind or stage.get("stage_kind") or "").lower()
     sampling = stage.get("sampling")
     if isinstance(sampling, dict):

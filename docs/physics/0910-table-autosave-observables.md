@@ -2,7 +2,7 @@
 
 - Status: canonical
 - Owners: Fullmag core
-- Last updated: 2026-07-31
+- Last updated: 2026-12-13
 - Related ADRs: `docs/adr/0011-resource-first-api.md`, `docs/adr/0013-frontend-v2-module-kernel.md`
 - Related specs: `docs/specs/resource-first-control-room-api-v2.md`, `docs/specs/frontend-v2/16-charts-analysis-module.md`
 
@@ -46,6 +46,22 @@ observables produced by the active study at solver states:
 \frac{\int_{\Omega_F} M_s(\mathbf{x})m_i(\mathbf{x},t_k)\,\mathrm{d}V}
      {\int_{\Omega_F} M_s(\mathbf{x})\,\mathrm{d}V}
 ```
+
+An explicit static probe measures a signed vector component over the magnetic
+volume at the prescribed state. The MuMax3 convention for a field contribution
+in tesla includes only the conversion from the corresponding H field.
+
+```{math}
+:label: eq-static-field-average
+\langle H_i\rangle =
+\frac{\int_{\Omega_F} H_i(\mathbf{x})\,\mathrm{d}V}
+     {\int_{\Omega_F} \mathrm{d}V},
+\qquad \langle B_i\rangle = \mu_0\langle H_i\rangle .
+```
+
+In particular, `B_demag` excludes the magnetization term of the total induction.
+Each probe samples once before any integration, relaxation or state advance.
+Its scalar row has step and duration zero. It consumes no accepted solver step.
 
 ```{math}
 :label: eq-table-total-energy
@@ -118,6 +134,10 @@ state already on cadence is not duplicated.
 | $\Omega_F$ | active ferromagnetic domain | $\mathrm{m^3}$ |
 | $\mathbf{x}$ | spatial position | $\mathrm{m}$ |
 | $\mathrm{d}V$ | volume measure | $\mathrm{m^3}$ |
+| $H_i$ | Cartesian component of the selected solver field | $\mathrm{A\,m^{-1}}$ |
+| $\langle H_i\rangle$ | signed volume mean of that component | $\mathrm{A\,m^{-1}}$ |
+| $\langle B_i\rangle$ | mean of the corresponding field contribution in tesla | $\mathrm{T}$ |
+| $\mu_0$ | vacuum permeability in the solver convention | $\mathrm{T\,m\,A^{-1}}$ |
 | $E_{\mathrm{total}}$ | total magnetic energy | $\mathrm{J}$ |
 | $E_{\mathrm{ex}}$ | exchange energy | $\mathrm{J}$ |
 | $E_{\mathrm{demag}}$ | demagnetizing energy | $\mathrm{J}$ |
@@ -222,7 +242,19 @@ elements; object scope is never substituted for the global default. The table
 contract does not expose MFEM, hypre, libCEED, mesh-part, or device-residency
 details.
 
-### 3.3 Hybrid
+### 3.3 Static field reduction
+
+FDM reference CPU and native CUDA use the active cell volumes. FEM CPU and
+GPU use the solver field on magnetic degrees of freedom and their lumped
+magnetic volumes. Air-only nodes have weight zero. Use the same numbering
+as the evaluated field. A boundary node contributes only its magnetic share.
+The recovered airbox visualization field is unsuitable for this reduction.
+The mean gives each unit of volume equal weight even when saturation varies.
+Reject missing weights, empty support, incompatible layouts, nonfinite
+values on the magnetic domain and unsupported field/backend combinations.
+No requested device may be silently substituted for another.
+
+### 3.4 Hybrid
 
 Hybrid execution must publish one resolved table schema per output table. If a
 future hybrid run combines backend families, provenance records the resolved
@@ -305,9 +337,36 @@ stages or `every_steps` for accepted-step Relax stages. `StageAutosave`
 defaults to `target="main"`, `layout="continuous"`, and `format="zarr"`.
 At least one table or field policy is required.
 
+An explicit `study.stages.add_static_probe(quantity="B_demag", stage_id="probe_x")`
+captures the current state. The direct Python equivalent is `study.static_probe`.
+The matching quantity handle's `Average()` reads the three components of a
+completed measurement. It must not start an implicit simulation during authoring.
+
+| Python | Type | Default | Unit | Validation | Meaning | Backend support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| `add_static_probe.quantity` | str | required | 1 | canonical H name or B alias | field selection | FDM and FEM, CPU and GPU | `problem_meta.runtime_metadata.static_field_probe.quantity` |
+| `add_static_probe.stage_id` | str or None | None | 1 | unique nonblank identifier when supplied | stage identity | FDM and FEM, CPU and GPU | `problem_meta.runtime_metadata.active_stage_id` |
+| `static_probe.quantity` | str | required | 1 | canonical H name or B alias | direct field selection | FDM and FEM, CPU and GPU | `problem_meta.runtime_metadata.static_field_probe.quantity` |
+
+The selector is dimensionless. The solver publishes `H_demag`, `H_ex`, `H_ext`
+or `H_eff` in $\mathrm{A\,m^{-1}}$. The matching aliases `B_demag`, `B_exch`,
+`B_ext` and `B_eff` report the corresponding contribution in $\mathrm{T}$.
+A strict GPU probe requires native operator evidence for this state, zero
+accepted solver steps and no host fallback. The probe does not qualify a
+time integrator or count as a converged relaxation.
+
 (problem-ir)=
 
 ### 4.2 ProblemIR Representation
+
+The static probe reuses the time-evolution problem for its material, geometry
+and field operators. Its explicit probe request and zero execution horizon
+select the initial-state observation path. A normal run still needs a positive
+duration. Canonical export must preserve probe identity and magnetization
+assignments. The native result in `metadata.json` records the H quantity,
+unit, component means, magnetic volume, step and sample time under
+`static_field_probe`, alongside the existing execution provenance.
+No new Control Room endpoint or binary field format is required.
 
 `SamplingIR` exposes an optional stage autosave policy containing `target`,
 `layout = continuous | separate`, `format = zarr | hdf5 | txt`, an optional
@@ -484,6 +543,16 @@ kwalifikacji pełnego biegu na urządzeniu.
 
 ### 6.1 Analytical Checks
 
+- Prescribe uniform magnetization along each positive Cartesian axis in an
+  isolated cube of eight cubic cells, each $1\,\mathrm{nm}$ wide, at
+  $\mu_0 M_s=1\,\mathrm{T}$. Compare the three signed mean demagnetizing
+  contributions for each state. Cubic symmetry and the unit trace of the
+  magnetometric demagnetization tensor give $-1/3\,\mathrm{T}$ along the
+  imposed direction and zero in both transverse directions. Require absolute
+  error at most $5\times10^{-4}\,\mathrm{T}$ independently for all nine
+  components. FEM additionally needs mesh and boundary convergence before a
+  parity claim. Retain the same tolerance when reporting a failure.
+
 - Constant magnetization keeps `mx`, `my`, `mz` constant across table rows.
 - Fixed-step runs sample exactly at the requested cadence.
 - Adaptive-step overshoot emits coalesced samples without interpolation.
@@ -556,6 +625,9 @@ kwalifikacji pełnego biegu na urządzeniu.
 
 ## 9. References
 
+- [Aharoni, Demagnetizing factors for rectangular ferromagnetic prisms (1998)](https://doi.org/10.1063/1.367113)
+- [MuMax3 cube regression](https://github.com/mumax/3/blob/master/test/demagcube.mx3)
+
 - `external_solvers/amumax/src/engine/zarr_table.go`
 - `external_solvers/amumax/frontend/src/lib/table-plot/table-plot.ts`
 - Apache ECharts dynamic data guide
@@ -567,8 +639,19 @@ kwalifikacji pełnego biegu na urządzeniu.
 
 | Repository path | Symbol | Responsibility |
 |---|---|---|
+| `packages/fullmag-py/src/fullmag/world.py` | `add_static_probe` | Capture the requested static observation. |
+| `crates/fullmag-runner/src/static_field_probe.rs` | `volume_average` | Reduce solver components over the magnetic domain. |
+| `packages/fullmag-py/src/fullmag/world.py` | `static_probe` | Measure the current state from an imperative study. |
+| `crates/fullmag-ir/src/static_field_probe.rs` | `static_field_probe` | Validate the field source and deterministic observation contract. |
+| `crates/fullmag-engine/src/fem.rs` | `magnetic_lumped_node_volumes` | Integrate nodal shape functions on the magnetic part of the mesh. |
+| `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `execute_reference_fdm_with_terminal_context_and_vortex` | Observe the initial FDM state and return before stepping. |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `execute_cuda_fdm_impl` | Collect a CUDA measurement and its device execution evidence. |
+| `crates/fullmag-runner/src/native_fem.rs` | `static_field_probe_stats` | Read the native FEM observation on the selected device. |
+| `packages/fullmag-py/src/fullmag/runtime/static_field_probe.py` | `parse_static_field_averages` | Validate SI metadata and convert an H contribution into tesla. |
+| `testlab/workers/solver/python/fullmagvalid_harness.py` | `_static_probe_averages` | Bind stage identity and the signed components to the solver record. |
+| `testlab/workers/solver/test/verify_studies.py` | `test_static_demag_cube` | Exercise all nine signed components and zero-duration states on FDM CPU. |
 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | Configure and explicitly clear the table for subsequent declarations without an authored stage. |
-| `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `_render_scene_sampling_outputs` | Preserve per-Run table sampling and missing/null table state during canonical capture. |
+| `packages/fullmag-py/src/fullmag/runtime/script_builder/domains/outputs_monitors.py` | `_render_scene_sampling_outputs` | Preserve per-Run table sampling and missing/null table state during canonical capture. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class TableAutosave` | Validate public cadence and lower it into table-autosave IR. |
 | `packages/fullmag-py/tests/test_table_autosave.py` | `test_time_evolution_table_autosave_lowers_default_columns_to_sampling_ir` | Verify physical-time table cadence lowers to `SamplingIR`. |
 | `packages/fullmag-py/tests/test_table_autosave.py` | `test_relaxation_table_autosave_lowers_accepted_step_cadence` | Verify accepted-step cadence lowers to `SamplingIR`. |

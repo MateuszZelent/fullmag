@@ -262,6 +262,7 @@ mod regional_field_drive_artifacts;
 mod relaxation;
 pub mod runtime_registry;
 mod scalar_metrics;
+mod static_field_probe;
 mod schedules;
 mod solver_profile;
 pub mod solver_recovery;
@@ -6295,6 +6296,15 @@ pub fn run_with_accepted_step_recovery(
     recovery: solver_recovery::StepRecovery,
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
+    // A probe always observes the prescribed state, including on a fresh retry.
+    let recovery = if problem.static_field_probe().map_err(|message| RunError { message })?.is_some() {
+        if recovery.is_resuming() {
+            return Err(RunError { message: "static_field_probe cannot resume a solver checkpoint".into() });
+        }
+        None
+    } else {
+        Some(recovery)
+    };
     run_planned_problem_with_live_preview_artifact_context(
         problem,
         plan,
@@ -6309,7 +6319,7 @@ pub fn run_with_accepted_step_recovery(
         on_step,
         None,
         None,
-        Some(recovery),
+        recovery,
     )
 }
 
@@ -14247,6 +14257,57 @@ mod tests {
             standard.steps.last().unwrap().step
         );
         assert_eq!(state_only.final_magnetization, standard.final_magnetization);
+    }
+
+    #[test]
+    fn accepted_static_probe_publishes_the_initial_state_without_step_recovery() {
+        let mut problem = ProblemIR::bootstrap_example();
+        problem.study.sampling_mut().outputs.clear();
+        let metadata = &mut problem.problem_meta.runtime_metadata;
+        metadata.insert("runtime_selection".into(), serde_json::json!({"device":"cpu"}));
+        metadata.insert("stage_start_time_s".into(), serde_json::json!(4e-12));
+        metadata.insert(fullmag_ir::STATIC_FIELD_PROBE_KEY.into(), serde_json::json!({"quantity":"H_ex"}));
+        let plan = fullmag_plan::plan(&problem).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let run = |recovery| run_with_accepted_step_recovery(
+            &problem, &plan, None, 0.0, dir.path(), dir.path(),
+            LiveFieldCadence::every_n_steps(1), &DisplaySelectionState::default,
+            None, recovery, |_| StepAction::Continue,
+        );
+        let recovery = solver_recovery::StepRecovery::for_test(dir.path());
+        let result = run(recovery.clone()).unwrap();
+        assert_eq!(result.status, RunStatus::Completed);
+        assert_eq!(result.steps.len(), 1);
+        assert_eq!(result.steps[0].step, 0);
+        let pycore = serde_json::to_value(&result).unwrap();
+        assert_eq!(pycore["steps"][0]["step"], 0);
+        assert_eq!(pycore["steps"][0]["time"], 4e-12);
+        assert_eq!(pycore["steps"][0]["dt"], 0.0);
+        let trace = std::fs::read_to_string(dir.path().join("scalars.csv")).unwrap();
+        let mut rows = trace.lines().skip(1);
+        let mut row = rows.next().unwrap().split(',');
+        assert_eq!(row.next(), Some("0"));
+        assert_eq!(row.next().unwrap().parse::<f64>().unwrap(), 4e-12);
+        assert_eq!(row.next().unwrap().parse::<f64>().unwrap(), 0.0);
+        assert!(rows.next().is_none());
+        let snapshot: FdmCpuAcceptedStateSnapshotV1 = serde_json::from_slice(
+            &std::fs::read(dir.path().join(FDM_CPU_ACCEPTED_STATE_SNAPSHOT_FILE)).unwrap(),
+        ).unwrap();
+        snapshot.validate().unwrap();
+        assert_eq!(snapshot.clock, ObservationClock {
+            accepted_step: 0, time_seconds: 4e-12, dt_seconds: None,
+        });
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("metadata.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(metadata["static_field_probe"]["time_s"], 4e-12);
+        assert_eq!(metadata["accepted_solver_steps"], 0);
+        assert_eq!(metadata["scalar_rows"], 1);
+        assert!(metadata.get("solver_resume").is_none());
+
+        recovery.save(1, 5e-12, &true).unwrap();
+        let error = run(recovery.resume_for_test()).unwrap_err();
+        assert!(error.message.contains("static_field_probe cannot resume"));
     }
 
     #[test]

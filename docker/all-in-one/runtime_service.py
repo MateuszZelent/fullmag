@@ -2107,7 +2107,8 @@ def _validate_host_profile(
             or not re.fullmatch(r"[0-9a-f]{64}", generation)
             or host.get("runtime_generation_sha256") != generation):
         _fail("Docker host profile must pin the exact native runtime generation")
-    if host.get("compute_max_concurrency") != 1 or host.get("preparation_max_concurrency") != 1:
+    if any(type(host.get(key)) is not int or host[key] != 1
+           for key in ("compute_max_concurrency", "preparation_max_concurrency")):
         _fail("Docker host profile requires one compute and one preparation worker")
     policy = host.get("policy")
     expected_policy_schema = (
@@ -2120,13 +2121,12 @@ def _validate_host_profile(
         )
     compute = config.get("compute_resources")
     preparation = config.get("preparation_resources")
-    expected_compute_kinds = {"cpu", "gpu"} if device_access == "gpu" else {"cpu"}
-    expected_compute_count = 2 if device_access == "gpu" else 1
-    if (not isinstance(compute, list) or len(compute) != expected_compute_count
-            or not all(isinstance(offer, dict) for offer in compute)
-            or {offer.get("kind") for offer in compute} != expected_compute_kinds
+    if (not isinstance(compute, list)
+            or not all(isinstance(offer, dict) and offer.get("kind") in ("cpu", "gpu")
+                       for offer in compute)
+            or sum(offer["kind"] == "cpu" for offer in compute) != 1
             or not isinstance(preparation, list) or len(preparation) != 1
-            or not isinstance(preparation[0], dict)):
+            or not isinstance(preparation[0], dict) or preparation[0].get("kind") not in (None, "cpu")):
         _fail(
             "Docker host profile requires "
             + ("CPU, GPU and preparation offers" if device_access == "gpu"
@@ -2140,15 +2140,25 @@ def _validate_host_profile(
     if (not isinstance(placements, dict) or not isinstance(prep_placements, dict)
             or not isinstance(uuids, dict)):
         _fail("Docker host profile lacks exact physical resource placements")
-    gpu_uuid = vram = None
+    resource_ids = [offer.get("resource_id") for offer in [*compute, *preparation]]
+    if (any(not isinstance(key, str) or not key.strip() for key in resource_ids)
+            or len(set(resource_ids)) != len(resource_ids)
+            or set(placements) != set(resource_ids[:-1]) or set(prep_placements) != {resource_ids[-1]}):
+        _fail("Docker host offers require distinct resource IDs with exact placements")
+    if len(compute) != 1 + len(uuids):
+        _fail("Docker host profile requires one CPU offer and one offer per physical GPU")
     if device_access == "gpu":
-        if len(uuids) != 1:
-            _fail("Docker host profile requires one physical GPU capacity")
-        gpu_uuid, vram = next(iter(uuids.items()))
-        if (not isinstance(gpu_uuid, str)
-                or not re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", gpu_uuid)
-                or type(vram) is not int or vram <= 0):
-            _fail("Docker host profile requires one full physical NVIDIA UUID and measured VRAM")
+        if not uuids:
+            _fail("Docker GPU host profile requires at least one physical GPU")
+        for uuid, vram in uuids.items():
+            if (not isinstance(uuid, str)
+                    or not re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uuid)
+                    or type(vram) is not int or vram <= 0):
+                _fail("Docker host profile requires full physical NVIDIA UUIDs and measured VRAM")
+        identity = value.get("host_identity")
+        if (len({uuid.lower() for uuid in uuids}) != len(uuids)
+                or not isinstance(identity, dict) or identity.get("gpu_uuids") != sorted(uuids)):
+            _fail("Docker GPU host identity differs from the unique physical GPU inventory")
     elif uuids:
         _fail("Docker CPU host profile cannot contain GPU capacity")
     if device_access == "cpu":
@@ -2187,6 +2197,10 @@ def _validate_host_profile(
         if (not isinstance(value.get("readiness"), dict)
                 or value["readiness"].get("schema_version") != HOST_READINESS_GPU_SCHEMA):
             _fail("Docker GPU host profile requires native GPU readiness v1")
+        compatibility = value["readiness"].get("gpu_runtime_compatibility")
+        if not isinstance(compatibility, dict) or compatibility.keys() != uuids.keys():
+            _fail("Docker GPU readiness differs from physical GPU capacity")
+    unassigned = dict(uuids)
     cpu_budgets, memory_budgets = [], []
     for offer_index, offer in enumerate([*compute, *preparation]):
         is_preparation = offer_index == len(compute)
@@ -2199,23 +2213,22 @@ def _validate_host_profile(
         gpu_bytes = budget.get("gpu_memory_bytes")
         if type(gpu_bytes) is not int or gpu_bytes < 0:
             _fail("Docker host profile has an invalid GPU memory budget")
+        placement = placements.get(offer["resource_id"])
+        if not is_preparation and not isinstance(placement, dict):
+            _fail("Docker compute offer has no physical placement")
         if offer.get("kind") == "gpu":
-            placement = placements.get(offer.get("resource_id"))
-            if (not isinstance(placement, dict) or placement.get("gpu_uuid") != gpu_uuid
-                    or not 0 < gpu_bytes <= vram):
+            gpu_uuid = placement.get("gpu_uuid")
+            if (not isinstance(gpu_uuid, str) or not 0 < gpu_bytes <= unassigned.pop(gpu_uuid, 0)):
                 _fail("Docker GPU offer differs from its physical device allocation")
         elif gpu_bytes != 0:
             _fail("Docker CPU/preparation offer cannot reserve GPU memory")
+        elif not is_preparation and placement.get("gpu_uuid") is not None:
+            _fail("Docker CPU offer cannot have a GPU placement")
         if device_access == "cpu":
-            placement = placements.get(offer.get("resource_id"))
-            if offer.get("kind") != "cpu" and not is_preparation:
-                _fail("Docker CPU host profile contains an unexpected compute kind")
             if is_preparation:
                 cpu_ids = prep_placements.get(offer.get("resource_id"))
             else:
-                cpu_ids = placement.get("cpu_ids") if isinstance(placement, dict) else None
-                if isinstance(placement, dict) and placement.get("gpu_uuid") is not None:
-                    _fail("Docker CPU offer cannot have a GPU placement")
+                cpu_ids = placement.get("cpu_ids")
             if (not isinstance(cpu_ids, list) or not cpu_ids
                     or any(type(cpu_id) is not int or cpu_id < 0 for cpu_id in cpu_ids)
                     or any(cpu_id not in allowed_cpu_ids for cpu_id in cpu_ids)
@@ -2223,13 +2236,9 @@ def _validate_host_profile(
                 _fail("Docker CPU offer has no pinned allowed CPU placement")
         cpu_budgets.append(budget["cpu_millis"])
         memory_budgets.append(budget["memory_bytes"])
-    # Compute offers are mutually exclusive; preparation has its own slot.
-    if device_access == "gpu":
-        cpu_total = max(cpu_budgets[:2]) + cpu_budgets[2]
-        memory_total = max(memory_budgets[:2]) + memory_budgets[2]
-    else:
-        cpu_total = sum(cpu_budgets)
-        memory_total = sum(memory_budgets)
+    # All CPU/GPU compute offers share one slot. Preparation has its own slot.
+    cpu_total = max(cpu_budgets[:-1]) + cpu_budgets[-1]
+    memory_total = max(memory_budgets[:-1]) + memory_budgets[-1]
     if cpu_total > cpu_limit_millis:
         _fail("Docker host offers exceed the approved backend CPU budget")
     if memory_total > memory_limit_bytes:

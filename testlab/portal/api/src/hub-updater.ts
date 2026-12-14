@@ -42,6 +42,7 @@ interface PersistedUpdateStatusFile {
   failed_target_sha?: string | null;
   error?: string | null;
   backup_path?: string | null;
+  scheduler_retry_at?: string;
 }
 
 function rolledBackCommit(status: PersistedUpdateStatusFile): string | null {
@@ -101,20 +102,27 @@ function readLogTail(logPath: string, maxBytes = MAX_LOG_TAIL_BYTES): string {
   }
 }
 
-async function defaultWindowsTaskTrigger(taskName: string): Promise<void> {
+// schtasks accepts the root task as one argument without starting PowerShell or loading CIM.
+export async function triggerWindowsTask(
+  taskName: string,
+  run: (file: string, args: string[], options: { timeout: number; windowsHide: boolean }) => Promise<unknown> = execFileAsync,
+  systemRoot = process.env.SystemRoot ?? process.env.WINDIR,
+): Promise<void> {
   if (!SAFE_TASK_NAME_RE.test(taskName)) {
-    throw new ValidationError(`Nieprawidłowa nazwa zadania harmonogramu: '${taskName}'.`);
+    throw new ValidationError("Nieprawidłowa nazwa zadania harmonogramu.");
   }
-  await execFileAsync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `Start-ScheduledTask -TaskPath '\\' -TaskName '${taskName}' -ErrorAction Stop`,
-    ],
-    { timeout: 15_000, windowsHide: true },
-  );
+  if (!systemRoot || !path.win32.isAbsolute(systemRoot)) {
+    throw new ValidationError("Nie można ustalić katalogu systemowego Windows.");
+  }
+  await run(path.win32.join(systemRoot, "System32", "schtasks.exe"), ["/Run", "/TN", "\\" + taskName], {
+    timeout: 60_000,
+    windowsHide: true,
+  });
+}
+
+function isSchedulerTimeout(error: unknown): boolean {
+  return error instanceof Error &&
+    (("killed" in error && error.killed === true) || ("code" in error && error.code === "ETIMEDOUT"));
 }
 
 export class HubUpdaterController {
@@ -131,7 +139,7 @@ export class HubUpdaterController {
     this.repo = options.repo;
     this.config = options.config;
     this.serverStartedAt = options.serverStartedAt;
-    this.triggerTaskImpl = options.triggerTaskImpl ?? defaultWindowsTaskTrigger;
+    this.triggerTaskImpl = options.triggerTaskImpl ?? triggerWindowsTask;
     this.platform = options.platform ?? process.platform;
     this.nowMs = options.nowMs ?? (() => Date.now());
   }
@@ -140,7 +148,7 @@ export class HubUpdaterController {
     if (!this.config.enabled || !this.config.taskName) return false;
     if (!SAFE_TASK_NAME_RE.test(this.config.taskName)) return false;
     // On non-Windows hosts, allow only when a custom test trigger is explicitly injected.
-    if (this.platform !== "win32" && this.triggerTaskImpl === defaultWindowsTaskTrigger) {
+    if (this.platform !== "win32" && this.triggerTaskImpl === triggerWindowsTask) {
       return false;
     }
     return true;
@@ -228,22 +236,28 @@ export class HubUpdaterController {
     return readJsonFileSafe<PersistedUpdateStatusFile>(this.config.statusFilePath) ?? {};
   }
 
-  private isInstalling(): boolean {
-    if (this.platform !== "win32" || !this.config.dataRoot) return false;
+  private liveDeployment(): "install" | "update" | null {
+    if (this.platform !== "win32" || !this.config.dataRoot) return null;
     const lock = readJsonFileSafe<{ operation?: string; pid?: number }>(
       path.join(this.config.dataRoot, "data", "update.lock"),
     );
-    if (lock?.operation !== "install" || !Number.isSafeInteger(lock.pid) || !lock.pid || lock.pid < 1) return false;
+    if ((lock?.operation !== "install" && lock?.operation !== "update") ||
+        !Number.isSafeInteger(lock.pid) || !lock.pid || lock.pid < 1) return null;
     try {
       process.kill(lock.pid, 0); // Probe only. A stale PID file must not disable self-update.
-      return true;
+      return lock.operation;
     } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "EPERM";
+      return (error as NodeJS.ErrnoException).code === "EPERM" ? lock.operation : null;
     }
   }
 
+  private isSchedulerRetryDue(status: PersistedUpdateStatusFile): boolean {
+    return status.state === "queued" && status.triggered_by === "auto-updater" &&
+      typeof status.scheduler_retry_at === "string" && Date.parse(status.scheduler_retry_at) <= this.nowMs();
+  }
+
   private isPersistedActive(persisted: PersistedUpdateStatusFile): boolean {
-    if (!persisted.state || !ACTIVE_STATES.has(persisted.state)) return false;
+    if (!persisted.state || !ACTIVE_STATES.has(persisted.state) || this.isSchedulerRetryDue(persisted)) return false;
     // A phase transition does not restart the Windows task's overall execution limit.
     const stampRaw = persisted.started_at ?? persisted.updated_at;
     if (!stampRaw) return false;
@@ -253,7 +267,8 @@ export class HubUpdaterController {
   }
 
   private isPersistedStaleActive(persisted: PersistedUpdateStatusFile): boolean {
-    return Boolean(persisted.state && ACTIVE_STATES.has(persisted.state) && !this.isPersistedActive(persisted));
+    return Boolean(persisted.state && ACTIVE_STATES.has(persisted.state) &&
+      !this.isSchedulerRetryDue(persisted) && !this.isPersistedActive(persisted));
   }
 
   getStatus(): HubUpdateStatusSnapshot {
@@ -344,8 +359,9 @@ export class HubUpdaterController {
       }
     }
 
-    const installing = this.isInstalling();
-    const inProgress = this.isPersistedActive(persisted) || installing;
+    const deployment = this.liveDeployment();
+    const installing = deployment === "install";
+    const inProgress = this.isPersistedActive(persisted) || deployment !== null;
     if (installing) {
       autoUpdateEligible = false;
       updateReason = INSTALL_IN_PROGRESS;
@@ -355,7 +371,7 @@ export class HubUpdaterController {
       ? "verifying"
       : staleActive
         ? "failed"
-        : (persisted.state ?? "idle");
+        : this.isSchedulerRetryDue(persisted) && !deployment ? "idle" : (persisted.state ?? "idle");
     const effectiveFailedTargetSha = staleActive
       ? (persisted.target_sha?.toLowerCase() ?? persisted.failed_target_sha ?? null)
       : (persisted.failed_target_sha ?? null);
@@ -409,7 +425,11 @@ export class HubUpdaterController {
     }
 
     const current = this.readPersistedStatus();
-    if (this.isInstalling()) throw new TestLabError(409, "HUB_UPDATE_IN_PROGRESS", INSTALL_IN_PROGRESS);
+    const deployment = this.liveDeployment();
+    if (deployment) {
+      throw new TestLabError(409, "HUB_UPDATE_IN_PROGRESS",
+        deployment === "install" ? INSTALL_IN_PROGRESS : "Trwa aktualizacja Hubu w Windows.");
+    }
     if (this.isPersistedActive(current)) {
       throw new TestLabError(
         409,
@@ -434,7 +454,9 @@ export class HubUpdaterController {
     writeJsonAtomic(this.config.statusFilePath, queuedState);
     // The installer checks for queued requests after taking the lock. Check the
     // other side of that race before dispatching a task that could never start.
-    if (this.isInstalling()) {
+    const owner = this.liveDeployment();
+    if (owner === "update") return this.getStatus();
+    if (owner === "install") {
       writeJsonAtomic(this.config.statusFilePath, current.state ? current : {
         ...queuedState,
         state: "idle",
@@ -448,20 +470,37 @@ export class HubUpdaterController {
     try {
       await this.triggerTaskImpl(this.config.taskName);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      writeJsonAtomic(this.config.statusFilePath, {
+      // A late process error must never overwrite the updater's own progress or final verdict.
+      const observed = this.readPersistedStatus();
+      if (this.liveDeployment() === "update" || observed.state !== "queued" ||
+          observed.started_at !== nowIso || observed.target_sha !== remoteSha ||
+          observed.triggered_by !== actorLogin) {
+        return this.getStatus();
+      }
+      const ended = this.nowMs();
+      const endedIso = new Date(ended).toISOString();
+      const retryLater = actorLogin === "auto-updater" && remoteSha && isSchedulerTimeout(err) &&
+        !(this.isSchedulerRetryDue(current) && current.target_sha === remoteSha);
+      const message = isSchedulerTimeout(err)
+        ? "Harmonogram Windows nie potwierdził uruchomienia aktualizatora w ciągu 60 sekund."
+        : "Nie udało się uruchomić zadania '" + this.config.taskName + "'. " +
+          (err instanceof Error ? err.message : String(err));
+      // Leave the original queued request in place for a delayed Windows task. It still
+      // needs the target SHA and the idle-queue guard before switching directories.
+      writeJsonAtomic(this.config.statusFilePath, retryLater ? {
+        ...queuedState,
+        updated_at: endedIso,
+        scheduler_retry_at: new Date(ended + 120_000).toISOString(),
+        error: message + " Hub ponowi próbę raz, najwcześniej za 2 minuty.",
+      } : {
         ...queuedState,
         state: "failed",
-        updated_at: new Date(this.nowMs()).toISOString(),
-        finished_at: new Date(this.nowMs()).toISOString(),
+        updated_at: endedIso,
+        finished_at: endedIso,
         failed_target_sha: remoteSha,
-        error: `Nie udało się uruchomić zadania '${this.config.taskName}': ${message}`,
+        error: message,
       });
-      throw new TestLabError(
-        500,
-        "HUB_UPDATE_TRIGGER_FAILED",
-        `Nie udało się uruchomić zadania aktualizatora '${this.config.taskName}': ${message}`,
-      );
+      throw new TestLabError(500, "HUB_UPDATE_TRIGGER_FAILED", message);
     }
 
     return this.getStatus();
@@ -477,7 +516,7 @@ export class HubUpdaterController {
    */
   async maybeAutoUpdate(): Promise<{ triggered: boolean; reason: string }> {
     if (!this.isSupported) return { triggered: false, reason: "unsupported" };
-    if (this.isInstalling()) return { triggered: false, reason: "in_progress" };
+    if (this.liveDeployment()) return { triggered: false, reason: "in_progress" };
 
     const persisted = this.readPersistedStatus();
     if (this.isPersistedStaleActive(persisted)) {

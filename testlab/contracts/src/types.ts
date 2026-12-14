@@ -1,3 +1,15 @@
+import type {
+  FunctionalVerdict,
+  GuardianReport,
+  UiGuardianPolicy,
+  UiSeedSpec,
+  UiStageSpec,
+  VisualHygieneVerdict,
+  WebGlProfile,
+} from "./ui-stages.js";
+
+export * from "./ui-stages.js";
+
 export type ScenarioMode = "solver_headless" | "ui";
 export type UiScope = "interface_only" | "interface_and_solver";
 export type ScenarioEntrypoint = "scenario.py" | "scenario.spec.ts";
@@ -104,6 +116,8 @@ export type Verdict =
   | "infra_error"
   | "timed_out"
   | "cancelled";
+
+export type RunVerdict = Verdict;
 
 export type UiLocator =
   | { readonly test_id: string }
@@ -377,6 +391,12 @@ export interface ScenarioManifestV1 {
   readonly target: string;
   readonly profile: string;
   readonly timeout_s: number;
+  readonly webgl_profile?: WebGlProfile;
+  readonly ui_seed?: UiSeedSpec;
+  readonly ui_stages?: readonly UiStageSpec[];
+  readonly ui_guardian_policy?: UiGuardianPolicy;
+  readonly functional_verdict?: FunctionalVerdict;
+  readonly visual_hygiene?: VisualHygieneVerdict;
   readonly inputs: readonly ScenarioInputRef[];
   readonly steps: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
@@ -400,15 +420,24 @@ export interface ValidationIssue {
 export interface ScenarioDraftInput {
   readonly schema_version?: ScenarioSchemaVersion;
   readonly scenario_id: string;
+  readonly id?: string;
   readonly title: string;
+  readonly name?: string;
   readonly goal?: string;
   readonly author?: string;
+  readonly base_version_id?: string | null;
   readonly mode: unknown;
   readonly ui_scope?: unknown;
   readonly entrypoint?: unknown;
   readonly target?: string;
   readonly profile?: string;
   readonly timeout_s?: number;
+  readonly webgl_profile?: WebGlProfile | null;
+  readonly ui_seed?: UiSeedSpec | null;
+  readonly ui_stages?: readonly UiStageSpec[] | null;
+  readonly ui_guardian_policy?: UiGuardianPolicy | null;
+  readonly functional_verdict?: FunctionalVerdict | null;
+  readonly visual_hygiene?: VisualHygieneVerdict | null;
   readonly inputs?: readonly ScenarioInputRef[];
   readonly steps?: readonly ScenarioStep[];
   readonly assertions: readonly ScenarioAssertion[];
@@ -470,6 +499,10 @@ export interface ScenarioVersionRecord {
   readonly study_family?: string | null;
   readonly default_variants?: readonly StudyVariantConfigRecord[];
   readonly fidelity_diagnostics?: readonly ImporterDiagnosticItem[];
+  readonly webgl_profile?: WebGlProfile | null;
+  readonly ui_seed?: UiSeedSpec | null;
+  readonly ui_stages?: readonly UiStageSpec[] | null;
+  readonly ui_guardian_policy?: UiGuardianPolicy | null;
   readonly created_by: string;
   readonly created_at: string;
 }
@@ -1123,6 +1156,9 @@ export interface WorkerCompleteAttemptRequest {
   readonly stages_provenance?: readonly StageProvenanceRecord[] | null;
   readonly fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
   readonly fdm_gpu_receipt?: FdmGpuExecutionReceiptV2 | null;
+  readonly functional_verdict?: FunctionalVerdict | (string & {}) | null;
+  readonly visual_hygiene?: VisualHygieneVerdict | null;
+  readonly guardian_summary?: GuardianReport | Record<string, unknown> | null;
   readonly message?: string;
 }
 
@@ -1488,7 +1524,6 @@ export interface PortalStreamMessage {
 export type HubUserRole = "admin" | "member";
 export type RbacRole = "viewer" | "member" | "scientific_reviewer" | "admin";
 export type CatalogTier = "exploratory" | "pr_gate" | "release_gate";
-export type VisualHygieneVerdict = "clean" | "warning" | "failed" | "not_applicable";
 export type ProvisionJobLane = "build_up" | "cleanup" | "reconcile" | "fast_rpc";
 export type ProvisionJobStatus = "queued" | "claimed" | "completed" | "failed" | "cancelled";
 export type ProvisionSlotState =
@@ -1818,6 +1853,10 @@ export interface DeclarativeCatalogEntry {
   readonly package_files?: Record<string, string>;
   readonly default_variants?: readonly StudyVariantConfigRecord[];
   readonly inline_references?: readonly ReferenceArtifactInput[];
+  readonly webgl_profile?: WebGlProfile | null;
+  readonly ui_seed?: UiSeedSpec | null;
+  readonly ui_stages?: readonly UiStageSpec[];
+  readonly ui_guardian_policy?: UiGuardianPolicy | null;
 }
 
 export interface SuiteSelector {
@@ -1916,6 +1955,8 @@ export type ExecutionStatusKind =
   | "infra_error"
   | "unsupported_combination"
   | "cancelled";
+
+export type ExecutionStatus = ExecutionStatusKind | "crashed" | "canceled";
 
 export type FidelityStatusKind =
   | "verified"
@@ -2081,6 +2122,7 @@ export interface StageProvenanceRecord {
 }
 
 export interface Mx3GeometrySummary {
+  readonly static_probes_detected?: number;
   readonly grid_size?: readonly [number, number, number] | null;
   readonly cell_size_m?: readonly [number, number, number] | null;
   readonly pbc_repetitions?: readonly [number, number, number] | null;
@@ -2096,6 +2138,7 @@ export interface Mx3CharacteristicLengthsNm {
 }
 
 export interface Mx3ValidBridgeOutput {
+  readonly static_demag_bindings?: Mx3TranslateResponse["static_demag_bindings"];
   readonly canonical_python_script: string;
   readonly fem_python_script?: string | null;
   readonly extracted_expects: readonly Mx3ExpectExpression[];
@@ -2131,6 +2174,15 @@ export interface Mx3TranslateResponse {
   readonly detected_grid: readonly [number, number, number] | null;
   readonly detected_cell_m: readonly [number, number, number] | null;
   readonly stages_detected: number;
+  /** Subset of stages_detected that sample a prescribed state without time integration. */
+  readonly static_probes_detected?: number;
+  /** Source-derived bindings for checking worker observations independently of the Python hook. */
+  readonly static_demag_bindings?: readonly {
+    readonly key: string;
+    readonly stage_id: string;
+    readonly axis: number;
+    readonly m: readonly [number, number, number];
+  }[];
 }
 
 export interface PlannerCapabilityCell {
@@ -2674,4 +2726,77 @@ export interface ReleaseQualificationReceiptV1 {
   readonly signature_algorithm: "hmac-sha256" | "ed25519";
   readonly key_id?: string | null;
   readonly signature: string;
+}
+
+export type UiRecorderSessionMode = "local_headed" | "remote_stream";
+
+export type UiRecorderSealModifier = "ctrl" | "alt";
+
+export type UiRecorderBackgroundTracking = "track" | "ignore_explore";
+
+export type UiRecorderSessionStatus =
+  | "provisioning"
+  | "dirty_prep"
+  | "recording"
+  | "saving"
+  | "closed"
+  | "failed";
+
+export interface UiRecorderSessionRecord {
+  readonly recorder_session_id: string;
+  readonly scenario_id: string;
+  readonly base_version_id: string | null;
+  readonly mode: UiRecorderSessionMode;
+  readonly node_id: string;
+  readonly slot_id: string | null;
+  readonly environment_id?: string | null;
+  readonly allocated_gpu_uuid?: string | null;
+  readonly target_commit_sha: string;
+  readonly target_url?: string | null;
+  readonly backend_api_url?: string | null;
+  readonly webgl_profile: WebGlProfile;
+  readonly viewport_spec: string;
+  readonly seal_modifier: UiRecorderSealModifier;
+  readonly background_tracking: UiRecorderBackgroundTracking;
+  readonly status: UiRecorderSessionStatus;
+  readonly auto_seed_captured: boolean;
+  readonly draft_ui_seed: UiSeedSpec | null;
+  readonly draft_ui_stages: readonly UiStageSpec[];
+  readonly custom_blocks: Readonly<Record<string, string>>;
+  readonly draft_fixture_paths?: readonly string[];
+  readonly owner_user_id: string;
+  readonly lease_expires_at: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface CreateUiRecorderSessionInput {
+  readonly scenario_id: string;
+  readonly base_version_id?: string | null;
+  readonly mode?: UiRecorderSessionMode;
+  readonly node_id?: string | null;
+  readonly slot_id?: string | null;
+  readonly environment_id?: string | null;
+  readonly gpu_uuid?: string | null;
+  readonly target_commit_sha?: string | null;
+  readonly webgl_profile?: WebGlProfile;
+  readonly viewport_spec?: string;
+  readonly seal_modifier?: UiRecorderSealModifier;
+  readonly background_tracking?: UiRecorderBackgroundTracking;
+  readonly custom_blocks?: Readonly<Record<string, string>>;
+  readonly owner_user_id: string;
+  readonly idle_timeout_s?: number;
+}
+
+export interface UpdateUiRecorderSessionDraftInput {
+  readonly status?: UiRecorderSessionStatus;
+  readonly slot_id?: string | null;
+  readonly seal_modifier?: UiRecorderSealModifier;
+  readonly background_tracking?: UiRecorderBackgroundTracking;
+  readonly auto_seed_captured?: boolean;
+  readonly draft_ui_seed?: UiSeedSpec | null;
+  readonly draft_ui_stages?: readonly UiStageSpec[];
+  readonly custom_blocks?: Readonly<Record<string, string>>;
+  readonly draft_fixtures?: Readonly<Record<string, string>>;
+  readonly idle_timeout_s?: number;
 }

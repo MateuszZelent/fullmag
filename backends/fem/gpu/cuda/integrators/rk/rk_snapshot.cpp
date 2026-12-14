@@ -14,7 +14,8 @@ namespace fullmag::fem {
 bool gpu_rk_snapshot_current_state(
     Context &ctx,
     fullmag_fem_step_stats &stats,
-    std::string &reason)
+    std::string &reason,
+    SnapshotPurpose)
 {
     (void)ctx;
     stats = {};

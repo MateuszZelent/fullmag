@@ -1,7 +1,7 @@
 import { Activity, AlertTriangle, CheckCircle2, LineChart, RefreshCw, TrendingDown } from "lucide-react";
 import {
   useCallback, useEffect, useId, useMemo, useRef, useState,
-  type KeyboardEvent, type PointerEvent, type RefObject,
+  type PointerEvent, type RefObject,
 } from "react";
 
 import type {
@@ -9,6 +9,7 @@ import type {
   StudyResultsComparisonResponse,
 } from "@testlab/contracts";
 import { testlabApi } from "../api/client";
+import { useToolbarRovingFocus } from "../hooks/useToolbarRovingFocus";
 import {
   convergenceMetricLabel, describeDevice, distinguishSeriesLabels, formatCommitOrRunKey,
 } from "../model/resultPresentation";
@@ -23,6 +24,7 @@ import {
   isInverseSweepParam,
   matchesCampaignResult,
   physicsVerdictLabel,
+  resolveChannelDisplayDevice,
   sampleTrajectoryAtX,
 } from "../model/v3Helpers";
 
@@ -208,20 +210,19 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
   }, [comparisonRequest.data]);
   const convergence = convergenceRequest.data;
   const { error, loading, lastSuccess: menu } = isConvergence ? convergenceRequest : comparisonRequest;
+  const subtabsRef = useRef<HTMLDivElement>(null);
+  const onSubtabsKeyDown = useToolbarRovingFocus(subtabsRef, {
+    itemSelector: '[role="tab"]:not(:disabled)',
+    orientation: "horizontal",
+    activateOnFocus: true,
+    deps: [subView],
+  });
   const tabProps = (id: ResultsSubView) => ({
     id: `${tabId}-${id}`,
     tabIndex: subView === id ? 0 : -1,
     "aria-controls": `${tabId}-panel`,
     "aria-selected": subView === id,
     onClick: () => handleSelectSubView(id),
-    onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      event.preventDefault();
-      const next = event.key === "Home" ? "trajectories" : event.key === "End" ? "convergence" :
-        id === "convergence" ? "trajectories" : "convergence";
-      handleSelectSubView(next);
-      document.getElementById(`${tabId}-${next}`)?.focus();
-    },
   });
 
   const visibleChannels = useMemo(
@@ -507,7 +508,13 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
       {/* Sub-navigation & controls */}
       <div className="tl-surface-card">
         <div className="tl-results-toolbar">
-          <div className="tl-subtabs-bar tl-subtabs-bar--inline" role="tablist" aria-label="Widoki wyników i zbieżności">
+          <div
+            ref={subtabsRef}
+            className="tl-subtabs-bar tl-subtabs-bar--inline"
+            role="tablist"
+            aria-label="Widoki wyników i zbieżności"
+            onKeyDown={onSubtabsKeyDown}
+          >
             <button
               type="button"
               role="tab"
@@ -702,7 +709,12 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
                       {comparison.channels.map((ch, idx) => {
                         const fid = fidelityStatusLabel(ch.fidelity_status);
                         const phys = physicsVerdictLabel(ch.physics_verdict);
-                        const device = describeDevice(ch.device, ch.requested_device, ch.gpu_model);
+                        const resolvedRunDevice = resolveChannelDisplayDevice(ch);
+                        const device = describeDevice(
+                          resolvedRunDevice.device,
+                          ch.requested_device,
+                          resolvedRunDevice.gpuLabel,
+                        );
                         const noMetrics = ch.delta_values.length === 0;
                         const isScalar = ch.y_values.length === 1;
                         const precision = ch.precision === "single" ? "FP32" : ch.precision === "double" ? "FP64" : null;
@@ -743,7 +755,7 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
                                 {ch.host_node_id ?? "Nieznany węzeł"}{" "}
                                 <code title={ch.commit_sha ?? undefined}>{formatCommitOrRunKey(ch.commit_sha)}</code>
                               </div>
-                              {ch.gpu_uuid && ch.device !== "cpu" ? (
+                              {ch.gpu_uuid && resolvedRunDevice.device !== "cpu" ? (
                                 <code className="tl-result-detail">{ch.gpu_uuid}</code>
                               ) : null}
                             </td>

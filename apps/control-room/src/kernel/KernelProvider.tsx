@@ -12,6 +12,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 
 import {
   DIAGNOSTICS_SESSION_ERRORS_PATH,
+  MODEL_SCENE_PATH,
   SESSION_CURRENT_PATH,
   SESSIONS_PATH,
   VISUALIZATION_STATE_PATH,
@@ -151,6 +152,14 @@ import { RemoteAuthGate } from "./runtime/RemoteAuthGate";
 import { createServerFileBrowserBridge } from "./runtime/serverFileBrowserBridge";
 import { ServerFileBrowserHost } from "@/shared/files/ServerFileBrowserHost";
 import { RunOutcomeConnector } from "./persistence/RunOutcomeConnector";
+import {
+  extractSceneRevisionFromResources,
+  installFullmagTestHooksIfEnabled,
+  readTestHookCodeMirrorView,
+  readTestHookViewport3DCamera,
+  readTestHookWebGLHealth,
+  setTestHookViewport3DCamera,
+} from "./testing/installFullmagTestHooks";
 import { resolveControlRoomModules } from "@/modules";
 
 installPerformanceMeasureGuard();
@@ -1074,6 +1083,63 @@ function BrowserAuditConnector({ kernel }: { kernel: KernelApi }) {
   return null;
 }
 
+function FullmagTestHooksConnector({ kernel }: { kernel: KernelApi }) {
+  useEffect(() => {
+    const runtimeKey = (resourceKey: string) =>
+      resourceRuntimeKeyForClientScope(
+        resourceKey,
+        kernel.api.resourceCacheScope,
+      );
+    const resolveConfirmedIdentity = (): SessionResourceIdentity | null => {
+      const collection =
+        sharedResourceRuntimeStore.getSnapshot<SessionListResource>(
+          runtimeKey(SESSIONS_PATH),
+        ).data;
+      if (!collection || collection.sessions.length === 0) return null;
+      const status =
+        sharedResourceRuntimeStore.getSnapshot<LiveStatusResource>(
+          runtimeKey(SESSION_STATUS_RESOURCE_KEY),
+        ).data;
+      return confirmedSessionResourceIdentity(
+        sessionResourceIdentityFromStatus(status),
+        collection,
+        kernel.api.getActiveSessionId(),
+      );
+    };
+
+    return installFullmagTestHooksIfEnabled(window, {
+      isDev: process.env.NODE_ENV === "development",
+      getSessionScope: () => {
+        const identity = resolveConfirmedIdentity();
+        if (!identity) return null;
+        return {
+          session_id: identity.sessionId,
+          session_epoch: identity.sessionEpoch,
+          request_scope_epoch: identity.requestScopeEpoch,
+        };
+      },
+      getSceneRevision: () => {
+        const identity = resolveConfirmedIdentity();
+        if (!identity) return null;
+        const sceneData = sharedResourceRuntimeStore.getSnapshot(
+          runtimeKey(sessionScopedResourceKey(identity, MODEL_SCENE_PATH)),
+        ).data;
+        const statusData =
+          sharedResourceRuntimeStore.getSnapshot<LiveStatusResource>(
+            runtimeKey(SESSION_STATUS_RESOURCE_KEY),
+          ).data;
+        return extractSceneRevisionFromResources(sceneData, statusData);
+      },
+      getViewport3DCamera: readTestHookViewport3DCamera,
+      setViewport3DCamera: setTestHookViewport3DCamera,
+      getWebGLHealth: readTestHookWebGLHealth,
+      getCodeMirrorView: readTestHookCodeMirrorView,
+    });
+  }, [kernel]);
+
+  return null;
+}
+
 function PerformanceDiagnosticsConnector({ kernel }: { kernel: KernelApi }) {
   useEffect(
     () => {
@@ -1700,6 +1766,7 @@ export function KernelProvider({
       <KernelContext.Provider value={kernel}>
         <SessionRuntimeConnectors kernel={kernel} suspended={connectorsSuspended} />
         {connectorsSuspended ? null : <BrowserAuditConnector kernel={kernel} />}
+        <FullmagTestHooksConnector kernel={kernel} />
         {!localActivitySuspended && sessionRuntimeEnabled ? (
           <DiagnosticRecorderConnector kernel={kernel} />
         ) : null}

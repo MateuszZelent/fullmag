@@ -25,6 +25,24 @@ docker compose --env-file testlab/deploy/remote-runner/.env \
   --profile all up -d --build
 ```
 
+### Obraz workera z przypiętej rewizji
+
+W zarejestrowanym checkoutcie Fullmaga przygotuj obraz z czystego commita
+w grupie Compose tego checkoutu. Z katalogu głównego repozytorium wykonaj
+
+```bash
+python3 -B scripts/ci/build_testlab_solver.py --source-root "$PWD" --revision "$(git rev-parse HEAD)"
+```
+
+Wynik `passed` zawiera identyfikator obrazu, tag kandydata, SHA commita
+i skrót wejść. Ta operacja nie uruchamia workera. Przed podmianą porównaj
+identyfikator i etykiety z wynikiem kontroli, zachowaj poprzedni obraz
+i sprawdź kolejkę. Przy pustej kolejce wdróż zweryfikowany obraz pod
+dotychczasowym tagiem usługi przez `up -d --no-build --pull never --no-deps runner-solver`
+z jej dotychczasowymi plikami Compose, konfiguracją stacji i nakładką GPU.
+Po wdrożeniu sprawdź identyfikator uruchomionego obrazu i zgłoszenie stacji
+w Hubie. Provisioner z uruchomionego checkoutu pobiera nowy kod po restarcie.
+
 ### MuMax3 Oracle na stacji roboczej z GPU
 
 Nakładka `compose.mumax3-gpu.yaml` przekazuje GPU NVIDIA do `runner-solver`, montuje binarkę `mumax3` oraz biblioteki `libcufft`/`libcurand` w trybie **tylko do odczytu** (bez `/var/run/docker.sock`) i zapisuje skompilowane kernele PTX w nazwanym wolumenie `mumax3_kernel_cache`. Worker automatycznie wykrywa `FULLMAGVALID_MUMAX3_BIN` i dopisuje `mumax3` do swoich `capabilities`. Upewnij się, że token workera w Hubie ma włączone środowisko `env-mumax3-oracle`.

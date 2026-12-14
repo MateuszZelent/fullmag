@@ -4745,6 +4745,14 @@ FULLMAG_FEM_API int fullmag_fem_backend_snapshot_stats(
     fullmag_fem_step_stats *out_stats
 );
 
+/* Evaluate the prescribed initial magnetic state without integration. A
+ * device context must provide a complete static operator receipt. Read the
+ * requested field through fullmag_fem_backend_copy_linearization_field_f64. */
+FULLMAG_FEM_API int fullmag_fem_backend_static_field_probe_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_step_stats *out_stats
+);
+
 FULLMAG_FEM_API int fullmag_fem_backend_snapshot_endpoint_cache_telemetry_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_endpoint_cache_telemetry_v1 *out_telemetry

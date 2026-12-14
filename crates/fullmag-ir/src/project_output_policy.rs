@@ -14,6 +14,12 @@ pub fn configure_project_autosave_policy(
     data_format: OutputDataFormatIR,
     until_seconds: f64,
 ) -> Result<(), String> {
+    if problem.static_field_probe()?.is_some() {
+        if until_seconds != 0.0 {
+            return Err("static_field_probe requires a zero execution horizon".into());
+        }
+        return Ok(());
+    }
     let format = match data_format {
         OutputDataFormatIR::Zarr => AutosaveFormatIR::Zarr,
         OutputDataFormatIR::Hdf5 => AutosaveFormatIR::Hdf5,
@@ -111,6 +117,29 @@ pub fn configure_project_autosave_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_field_probe_requires_explicit_zero_horizon_and_no_periodic_writer() {
+        let mut problem = ProblemIR::bootstrap_example();
+        let sampling = problem.study.sampling_mut();
+        sampling.outputs.clear();
+        sampling.table_autosave = None;
+        sampling.stage_autosave = None;
+        let configure = |p: &mut ProblemIR, t| configure_project_autosave_policy(p, OutputDataFormatIR::Zarr, t);
+        assert!(configure(&mut problem, 0.0).is_err());
+        problem.problem_meta.runtime_metadata.insert(
+            "static_field_probe".into(), serde_json::json!({"quantity": "H_eff"}),
+        );
+        assert!(configure(&mut problem, 1e-12).is_err());
+        configure(&mut problem, 0.0).unwrap();
+        assert!(problem.study.sampling().stage_autosave.is_none());
+        for invalid in [serde_json::json!(null), serde_json::json!({"quantity": "B_demag"}),
+            serde_json::json!({"quantity": "H_eff", "average": [1, 0, 0]})] {
+            problem.problem_meta.runtime_metadata.insert("static_field_probe".into(), invalid);
+            assert!(configure(&mut problem, 0.0).is_err());
+            assert!(problem.validate().unwrap_err().iter().any(|e| e.contains("static_field_probe")));
+        }
+    }
 
     #[test]
     fn default_relaxation_field_uses_canonical_quantity_and_step_cadence() {

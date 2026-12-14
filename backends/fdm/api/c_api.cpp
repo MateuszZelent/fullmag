@@ -235,6 +235,13 @@ namespace {
 constexpr uint32_t ROTATED_DMI_REFRESH_FAILURE_TEST_INJECTION =
     std::numeric_limits<uint32_t>::max();
 
+bool reject_static_probe_mutation(Context &ctx, const char *operation)
+{
+    if (!ctx.static_field_probe) return false;
+    ctx.last_error = std::string("static field probe cannot ") + operation;
+    return true;
+}
+
 bool reject_step_transaction_mutation(Context &ctx, const char *operation)
 {
     if (!ctx.gpu_workspace_step_active) return false;
@@ -1446,7 +1453,8 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     const fullmag_fdm_plan_desc *plan,
     bool reserve_rotated_dmi,
     const ExchangeOperatorInput &exchange_operator,
-    bool enable_async_preview_pool)
+    bool enable_async_preview_pool,
+    bool static_field_probe = false)
 {
 #if FULLMAG_HAS_CUDA
     if (!plan) return nullptr;
@@ -1454,6 +1462,7 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     auto *ctx = new (std::nothrow) Context();
     if (!ctx) return nullptr;
     ctx->enable_async_preview_pool = enable_async_preview_pool;
+    ctx->static_field_probe = static_field_probe;
     const bool has_frozen_spins = (plan->frozen_mask != nullptr
         || plan->frozen_mask_len != 0
         || plan->frozen_reference_xyz != nullptr
@@ -2291,7 +2300,9 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     {
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
-    if (!context_refresh_observables(*ctx)) {
+    // The static observation itself must launch these operators inside the
+    // receipt attempt. A setup cache hit would provide no execution evidence.
+    if (!static_field_probe && !context_refresh_observables(*ctx)) {
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
     if (!context_build_workspace_dependency_identity_v1(*ctx, *plan)) {
@@ -2320,6 +2331,7 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     (void)plan;
     (void)reserve_rotated_dmi;
     (void)enable_async_preview_pool;
+    (void)static_field_probe;
     return nullptr;
 #endif
 }
@@ -2333,7 +2345,8 @@ fullmag_fdm_backend *fullmag_fdm_backend_create(
 static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
     const fullmag_fdm_plan_desc_v2 *plan,
     fullmag_fdm_backend **out_handle,
-    bool enable_async_preview_pool)
+    bool enable_async_preview_pool,
+    bool static_field_probe = false)
 {
     if (!out_handle) return FULLMAG_FDM_ERR_INVALID;
     *out_handle = nullptr;
@@ -2344,6 +2357,9 @@ static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
     std::unique_ptr<fullmag_fdm_plan_ingestion_v2> ingestion(raw_ingestion);
 #if FULLMAG_HAS_CUDA
     plan = &plan_ingestion_descriptor(*ingestion);
+    if (static_field_probe && plan->base.stats_mode != FULLMAG_FDM_STATS_FULL) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
     ExchangeOperatorInput exchange_operator;
     if (plan->exchange_operator_mode == FULLMAG_FDM_EXCHANGE_OPERATOR_FACES) {
         exchange_operator.faces = true;
@@ -2358,7 +2374,8 @@ static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
         &plan->base,
         plan->has_rotated_interfacial_dmi != 0,
         exchange_operator,
-        enable_async_preview_pool);
+        enable_async_preview_pool,
+        static_field_probe);
     if (!handle) return FULLMAG_FDM_ERR_CUDA;
     *out_handle = handle;
     auto *ctx = reinterpret_cast<Context *>(handle);
@@ -2374,7 +2391,7 @@ static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
         // from the base descriptor, which cannot carry rDMI. Invalidate that
         // snapshot before recomputing with the v2 extension enabled.
         context_invalidate_observables(*ctx);
-        if (!context_refresh_observables(*ctx)) {
+        if (!static_field_probe && !context_refresh_observables(*ctx)) {
             return FULLMAG_FDM_OK;
         }
         fullmag_fdm_commit_operator_residency(*ctx);
@@ -2387,7 +2404,7 @@ static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
     }
 
     const auto &policy = plan->time_policy;
-    ctx->adaptive_enabled = policy.adaptive_enabled != 0;
+    ctx->adaptive_enabled = !static_field_probe && policy.adaptive_enabled != 0;
     if (!ctx->adaptive_enabled) {
         ctx->fsal_valid = false;
         return FULLMAG_FDM_OK;
@@ -2454,6 +2471,7 @@ static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
 #else
     (void)plan;
     (void)enable_async_preview_pool;
+    (void)static_field_probe;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
 }
@@ -2470,6 +2488,14 @@ int fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked(
     fullmag_fdm_backend **out_handle)
 {
     return fullmag_fdm_backend_create_time_policy_v2_checked_impl(plan, out_handle, false);
+}
+
+int fullmag_fdm_backend_create_static_probe_v1_checked(
+    const fullmag_fdm_plan_desc_v2 *plan,
+    fullmag_fdm_backend **out_handle)
+{
+    return fullmag_fdm_backend_create_time_policy_v2_checked_impl(
+        plan, out_handle, /*enable_async_preview_pool=*/false, /*static_field_probe=*/true);
 }
 
 fullmag_fdm_backend *fullmag_fdm_backend_create_time_policy_v2(
@@ -3619,6 +3645,10 @@ int fullmag_fdm_backend_set_stats_policy_v1(
         ctx->last_error = "stats_policy_v1_abi_mismatch";
         return FULLMAG_FDM_ERR_INVALID;
     }
+    if (ctx->static_field_probe && policy->mode != FULLMAG_FDM_STATS_FULL) {
+        ctx->last_error = "static field probes require full statistics";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
     if (ctx->accepted_step_pending) {
         ctx->last_error = "stats_policy_change_during_step_transaction";
         return FULLMAG_FDM_ERR_INVALID;
@@ -3701,6 +3731,10 @@ int fullmag_fdm_backend_step(
 #if FULLMAG_HAS_CUDA
     if (!handle || !out_stats) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->static_field_probe) {
+        ctx->last_error = "static field probes cannot advance time";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
     const GpuStepTransportAccess step_access(*ctx);
     if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
     if (dt_seconds <= 0.0) {
@@ -3771,7 +3805,7 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
     auto *ctx = reinterpret_cast<Context *>(handle);
     const GpuStepTransportAccess step_access(*ctx);
     if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
-    if (ctx->has_multilayer_plan_v2 || !ctx->adaptive_enabled ||
+    if (ctx->static_field_probe || ctx->has_multilayer_plan_v2 || !ctx->adaptive_enabled ||
         ctx->stats_mode == FULLMAG_FDM_STATS_FULL ||
         (ctx->integrator != FULLMAG_FDM_INTEGRATOR_RK23 &&
          ctx->integrator != FULLMAG_FDM_INTEGRATOR_DP45) ||
@@ -3901,6 +3935,7 @@ int fullmag_fdm_context_bind_gpu_transport_v1(
 #if FULLMAG_HAS_CUDA
     if (handle == nullptr || binding == nullptr) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (reject_static_probe_mutation(*ctx, "bind GPU spin transport")) return FULLMAG_FDM_ERR_INVALID;
     const GpuStepTransportAccess step_access(*ctx);
     if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
     if (ctx->has_multilayer_plan_v2) {
@@ -4416,6 +4451,7 @@ int fullmag_fdm_backend_upload_magnetization_f64(
 #if FULLMAG_HAS_CUDA
     if (!handle || !m_xyz) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (reject_static_probe_mutation(*ctx, "replace magnetization")) return FULLMAG_FDM_ERR_INVALID;
     if (reject_step_transaction_mutation(*ctx, "magnetization_upload")) {
         return FULLMAG_FDM_ERR_INVALID;
     }
@@ -4444,6 +4480,7 @@ int fullmag_fdm_backend_upload_magnetization_f32(
 #if FULLMAG_HAS_CUDA
     if (!handle || !m_xyz) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (reject_static_probe_mutation(*ctx, "replace magnetization")) return FULLMAG_FDM_ERR_INVALID;
     if (reject_step_transaction_mutation(*ctx, "magnetization_upload")) {
         return FULLMAG_FDM_ERR_INVALID;
     }
@@ -4595,7 +4632,8 @@ int fullmag_fdm_backend_single_layer_bb_v1(
 #if FULLMAG_HAS_CUDA
     if (!handle) return FULLMAG_FDM_ERR_INVALID;
     auto &ctx = *reinterpret_cast<Context *>(handle);
-    if (ctx.has_multilayer_plan_v2 || op > FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE) {
+    if (ctx.static_field_probe || ctx.has_multilayer_plan_v2 ||
+        op > FULLMAG_FDM_SINGLE_LAYER_BB_OP_NCG_UPDATE) {
         ctx.last_error =
             "resident single-layer BB requires a single-grid context and valid operation";
         return FULLMAG_FDM_ERR_INVALID;
@@ -4820,7 +4858,21 @@ int fullmag_fdm_backend_snapshot_stats(
     }
 
     ReceiptSnapshotPhaseGuard receipt_snapshot_phase(*ctx);
+    if (ctx->static_field_probe) {
+        if (ctx->step_count != 0 || ctx->current_time != 0.0 || ctx->accepted_step_pending) {
+            ctx->last_error = "static field probe requires the initial state";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        // A prior read or an aborted observation may have left cached fields.
+        // Only launches in this completed attempt prove the requested operators.
+        context_invalidate_observables(*ctx);
+    }
     if (!context_fill_current_stats(*ctx, out_stats)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    if (ctx->static_field_probe &&
+        (!ctx->last_error.empty() ||
+         !context_complete_solver_receipt_attempt(*ctx, "static field probe"))) {
         return FULLMAG_FDM_ERR_CUDA;
     }
     receipt_snapshot_phase.commit();
@@ -5064,6 +5116,7 @@ int fullmag_fdm_backend_llg_checkpoint_import_v4(
 #if FULLMAG_HAS_CUDA
     if (!handle || !source || !expected_info) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (reject_static_probe_mutation(*ctx, "restore an LLG checkpoint")) return FULLMAG_FDM_ERR_INVALID;
     if (reject_step_transaction_mutation(*ctx, "checkpoint_import")) {
         return FULLMAG_FDM_ERR_INVALID;
     }
@@ -5430,6 +5483,10 @@ int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
 #if FULLMAG_HAS_CUDA
     if (!handle || !config) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->static_field_probe) {
+        ctx->last_error = "static field probes cannot enter a hysteresis stage";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
     if (config->abi_version != FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION ||
         config->struct_size != sizeof(fullmag_fdm_hysteresis_stage_config_v1)) {
         ctx->last_error = "hysteresis_stage_config_v1_abi_mismatch";
@@ -6003,6 +6060,7 @@ int fullmag_fdm_context_set_prescribed_mel_v2(fullmag_fdm_backend *handle,
     if (!handle || !coefficients) return FULLMAG_FDM_ERR_INVALID;
 #if FULLMAG_HAS_CUDA
     auto &ctx = *reinterpret_cast<Context *>(handle);
+    if (reject_static_probe_mutation(ctx, "set prescribed magnetoelastic deformation")) return FULLMAG_FDM_ERR_INVALID;
     if (!context_upload_prescribed_mel(ctx, layer, coefficients, count)) {
         ctx.last_error = "invalid fixed-deformation coefficient field or CUDA upload failure";
         return FULLMAG_FDM_ERR_INVALID;
@@ -6053,6 +6111,7 @@ int fullmag_fdm_context_bind_elastodynamics_ext_v1(
     }
 #if FULLMAG_HAS_CUDA
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (reject_static_probe_mutation(*ctx, "bind elastodynamics")) return FULLMAG_FDM_ERR_INVALID;
     if (native_stochastic_stress_required(*desc, ext)) {
         ctx->last_error = "fdm_native_kelvin_voigt_thermal_noise_unsupported: native FDM lacks stochastic material stress";
         return FULLMAG_FDM_ERR_UNSUPPORTED;
@@ -6166,6 +6225,7 @@ int fullmag_fdm_set_mech_checkpoint_v1(
     }
 #if FULLMAG_HAS_CUDA
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (reject_static_probe_mutation(*ctx, "restore a mechanical checkpoint")) return FULLMAG_FDM_ERR_INVALID;
     const int status = elastodynamics::elasto_set_mech_checkpoint_v1_struct(*ctx, ckpt);
     if (status == FULLMAG_FDM_OK) {
         context_invalidate_observables(*ctx);
@@ -6245,6 +6305,7 @@ int fullmag_fdm_backend_solve_mech_quasistatic_v1(
     }
 #if FULLMAG_HAS_CUDA
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (reject_static_probe_mutation(*ctx, "solve mechanical equilibrium")) return FULLMAG_FDM_ERR_INVALID;
     ReceiptSolverPhaseGuard receipt_solver_phase(*ctx);
     if (ctx->has_multilayer_plan_v2) {
         if (!context_begin_compute_stream_work(*ctx, "fullmag_fdm_backend_solve_mech_quasistatic_v1")) {
@@ -6341,6 +6402,7 @@ int fullmag_fdm_backend_step_mech_only_v1(
     }
 #if FULLMAG_HAS_CUDA
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (reject_static_probe_mutation(*ctx, "advance mechanical time")) return FULLMAG_FDM_ERR_INVALID;
     if (ctx->elasto_ws == nullptr) {
         ctx->last_error = "fullmag_fdm_backend_step_mech_only_v1 requires bound elastodynamics workspace";
         return FULLMAG_FDM_ERR_INVALID;

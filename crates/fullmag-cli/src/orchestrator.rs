@@ -3098,6 +3098,31 @@ fn resolve_floquet_orbit_source_directory(
     Ok(Some(source_directory.clone()))
 }
 
+fn initial_script_time(stages: &[ResolvedScriptStage]) -> Result<f64> {
+    // A worker can run just one captured observation from a longer study.
+    // In a multi-stage script the preceding solver result owns the clock.
+    let [stage] = stages else { return Ok(0.0) };
+    if stage.ir.static_field_probe().map_err(anyhow::Error::msg)?.is_none() {
+        return Ok(0.0);
+    }
+    let Some(origin) = stage.ir.problem_meta.runtime_metadata.get("stage_start_time_s") else {
+        return Ok(0.0);
+    };
+    origin.as_f64().filter(|time| time.is_finite() && *time >= 0.0)
+        .context("static_field_probe requires a finite nonnegative stage_start_time_s")
+}
+
+fn scripted_continuation<'a>(
+    stage: &ResolvedScriptStage,
+    previous: Option<&'a [[f64; 3]]>,
+) -> Result<Option<&'a [[f64; 3]]>> {
+    match (previous, stage.static_probe_full_reset) {
+        (Some(_), Some(false)) => bail!("a partial probe magnetization reset requires a scoped overlay"),
+        (_, Some(true)) => Ok(None),
+        _ => Ok(previous),
+    }
+}
+
 fn trusted_script_stage_id(stage: &ResolvedScriptStage) -> Result<Option<&str>> {
     let snapshot_id = stage
         .ir
@@ -10898,7 +10923,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     let stage_count = stages.len();
     let mut aggregated_steps = Vec::<fullmag_runner::StepStats>::new();
     let mut step_offset = 0u64;
-    let mut time_offset = 0.0f64;
+    let mut time_offset = initial_script_time(&stages)?;
     let mut published_antenna_outputs = std::collections::BTreeMap::new();
     let mut accepted_floquet_orbit_directories = std::collections::BTreeMap::<
         String,
@@ -12145,7 +12170,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             && !stage_uses_provided_dispersive_nep_equilibrium(&stage)
             && !matches!(&stage.ir.study, StudyIR::FloquetStability { .. })
         {
-            if let Some(previous_final_magnetization) = continuation_magnetization.as_deref() {
+            if let Some(previous_final_magnetization) =
+                scripted_continuation(&stage, continuation_magnetization.as_deref())?
+            {
                 ensure_frequency_response_relaxed_continuation_is_qualified(
                     &stage,
                     continuation_completion.as_ref(),
@@ -12286,6 +12313,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         }
         let stage_time_frame = if synthetic_action.is_some() {
             fullmag_runner::StageStepTimeFrame::StageLocal
+        } else if stage.ir.static_field_probe().map_err(anyhow::Error::msg)?.is_some() {
+            // The sole measured row already carries the absolute origin on every lane.
+            fullmag_runner::StageStepTimeFrame::Absolute
         } else {
             fullmag_runner::scripted_stage_step_time_frame(&stage.ir, &execution_plan)
                 .map_err(|error| anyhow!(error.message))?
@@ -21554,6 +21584,49 @@ mod tests {
             certificate_index < run_index,
             "Frozen Spins activation status must be published before the first solver step"
         );
+    }
+
+    #[test]
+    fn static_probe_preserves_worker_origin_and_explicit_stage_resets() {
+        use fullmag_application::script_stage_contract::{ScriptExecutionConfig, ScriptExecutionStage};
+        use fullmag_application::script_stage_materialization::materialize_script_stages_with_output_policy;
+        use serde_json::json;
+
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.problem_meta.runtime_metadata.insert("stage_start_time_s".into(), json!(4e-12));
+        let node = |id: &str| json!({
+            "node_kind": "primitive", "id": id, "label": id, "stage_kind": "run",
+            "payload": {"kind": "run", "until_seconds": "0", "static_field_probe": {"quantity":"H_ex"}}
+        });
+        let mut reset = node("probe_y");
+        reset["payload"]["magnetization_assignments"] = json!({
+            "schema_version": "fullmag.magnetization-assignments.v1",
+            "assignments": [{"object_id": "strip", "region_id": null,
+                "initializer": {"kind":"uniform", "value":[0., 1., 0.]}}]
+        });
+        let mut config = ScriptExecutionConfig {
+            ir: problem, default_until_seconds: Some(0.0), shared_geometry_assets: None,
+            antenna_inventory: Default::default(), stages: vec![],
+            study_pipeline: Some(serde_json::from_value(json!({
+                "version": "study_pipeline.v2", "nodes": [node("probe_x"), reset, node("probe_next")]
+            })).unwrap()),
+        };
+        let materialize = |config| materialize_script_stages_with_output_policy(config, |_, _, _| Ok(())).unwrap();
+        let pipeline = materialize(config.clone());
+        config.stages = pipeline.iter().map(|stage| ScriptExecutionStage {
+            ir: stage.ir.clone(), default_until_seconds: Some(0.0),
+            entrypoint_kind: "flat_run".into(), action: None,
+        }).collect();
+        let incoming = [[1.0, 0.0, 0.0]];
+        for stages in [pipeline, materialize(config)] {
+            let previous = Some(incoming.as_slice());
+            assert_eq!(super::initial_script_time(&stages[..1]).unwrap(), 4e-12);
+            assert_eq!(super::initial_script_time(&stages).unwrap(), 0.0);
+            assert!(super::scripted_continuation(&stages[1], previous).unwrap().is_none());
+            assert_eq!(super::scripted_continuation(&stages[2], previous).unwrap(), previous);
+            assert_eq!(stages[1].ir.magnets[0].initial_magnetization,
+                Some(fullmag_ir::InitialMagnetizationIR::Uniform { value: [0., 1., 0.] }));
+        }
     }
 
     #[test]

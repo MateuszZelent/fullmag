@@ -25,18 +25,24 @@ import type {
   FemGpuExecutionReceiptV1,
   FidelityCheckRecord,
   FidelityStatusKind,
+  FunctionalVerdict,
   GpuDeviceDescriptor,
+  GuardianReport,
   ResolvedSolverSpec,
   ScenarioMode,
   StageProvenanceRecord,
   Verdict,
+  VisualHygieneVerdict,
   WorkerClaimAssignment,
   WorkerEventInput,
   WorkerLogLineInput,
   WorkerType,
 } from "@testlab/contracts";
 
-import { WorkerProtocolClient } from "./index.js";
+import type { WorkerProtocolClient } from "./index.js";
+
+// A cold managed start has two bounded four-hour phases (source sync and Make).
+const MANAGED_CHECKOUT_TIMEOUT_MS = 8 * 60 * 60 * 1000;
 
 export interface ProvisionedTargetResult {
   readonly targetUrl: string;
@@ -196,6 +202,12 @@ export interface AttemptExecutionResult {
   readonly stages_provenance?: readonly StageProvenanceRecord[] | null;
   readonly fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
   readonly fdm_gpu_receipt?: FdmGpuExecutionReceiptV2 | null;
+  readonly functionalVerdict?: FunctionalVerdict | null;
+  readonly visualHygiene?: VisualHygieneVerdict | null;
+  readonly guardianSummary?: GuardianReport | Record<string, unknown> | null;
+  readonly functional_verdict?: FunctionalVerdict | null;
+  readonly visual_hygiene?: VisualHygieneVerdict | null;
+  readonly guardian_summary?: GuardianReport | Record<string, unknown> | null;
   readonly message?: string;
 }
 
@@ -215,6 +227,7 @@ export interface WorkerRunnerLoopOptions {
   readonly leaseTtlS?: number;
   readonly pollIntervalMs?: number;
   readonly heartbeatIntervalMs?: number;
+  readonly canClaim?: () => boolean;
   readonly executor: AttemptExecutor;
   readonly logger?: (entry: Record<string, unknown>) => void;
 }
@@ -234,6 +247,35 @@ function guessContentType(relativePath: string): string {
 
 function defaultLogger(entry: Record<string, unknown>): void {
   console.log(JSON.stringify(entry));
+}
+
+export function materializePackageFile(
+  packageDir: string,
+  relPath: string,
+  content: string,
+): string {
+  const clean = path.posix.normalize(relPath.replace(/\\/g, "/"));
+  if (!clean || clean === "." || clean.startsWith("..") || clean.startsWith("/")) {
+    throw new Error(`Invalid package path '${relPath}'`);
+  }
+  const resolvedRoot = path.resolve(packageDir);
+  const target = path.resolve(resolvedRoot, clean);
+  if (!target.startsWith(`${resolvedRoot}${path.sep}`)) {
+    throw new Error(`Package path escapes sandbox: '${relPath}'`);
+  }
+  mkdirSync(path.dirname(target), { recursive: true });
+  if (clean.toLowerCase().endsWith(".fms") && content.startsWith("base64:")) {
+    const rawBytes = Buffer.from(content.slice("base64:".length).trim(), "base64");
+    writeFileSync(target, rawBytes);
+  } else {
+    writeFileSync(target, content, "utf8");
+  }
+  try {
+    chmodSync(target, 0o444);
+  } catch {
+    // Best-effort read-only flag.
+  }
+  return target;
 }
 
 export class WorkerRunnerLoop {
@@ -311,6 +353,9 @@ export class WorkerRunnerLoop {
    * Returns `true` if an attempt was claimed and processed, `false` if queue had no matching work.
    */
   async runOnce(): Promise<boolean> {
+    if (this.options.canClaim && !this.options.canClaim()) {
+      return false;
+    }
     const gpuDevices = await this.resolveVisibleGpuDevices();
     const assignment = await this.options.client.claimNext({
       worker_id: this.options.workerId,
@@ -388,7 +433,11 @@ export class WorkerRunnerLoop {
 
         const maxConcurrency = this.getEffectiveMaxConcurrency(this.cachedGpuDevices);
         let claimedAny = false;
-        while (!this.stopRequested && this.activeAssignments.size < maxConcurrency) {
+        while (
+          !this.stopRequested &&
+          this.activeAssignments.size < maxConcurrency &&
+          (!this.options.canClaim || this.options.canClaim())
+        ) {
           const assignment = await this.options.client.claimNext({
             worker_id: this.options.workerId,
             worker_type: this.options.workerType,
@@ -496,18 +545,21 @@ export class WorkerRunnerLoop {
       }
     };
 
-    // Allow up to 20 minutes extra when provisioning/building a Fullmag checkout container,
-    // while keeping strict assignment.timeout_s for ordinary non-provisioning attempts.
+    // Keep the existing allowance until a pinned solver actually receives a build job.
     const needsProvisionBudget =
       Boolean(assignment.target_checkout) ||
       assignment.environment.capabilities.includes("fullmag-checkout-provision");
-    const effectiveTimeoutMs =
-      (assignment.timeout_s + (needsProvisionBudget ? 1200 : 0)) * 1000;
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      abortController.abort(new Error("ATTEMPT_TIMED_OUT"));
-    }, effectiveTimeoutMs);
-    timeoutTimer.unref();
+    const startTimeout = (ms: number, reason = "ATTEMPT_TIMED_OUT") => {
+      const timer = setTimeout(() => {
+        if (abortController.signal.aborted) return;
+        timedOut = true;
+        abortController.abort(new Error(reason));
+      }, ms);
+      timer.unref();
+      return timer;
+    };
+    let timeoutTimer = startTimeout((assignment.timeout_s + (needsProvisionBudget ? 1200 : 0)) * 1000);
+    let checkoutBudgetUsed = false;
 
     const hbTimer = setInterval(() => {
       void sendHeartbeat();
@@ -523,21 +575,7 @@ export class WorkerRunnerLoop {
         assignment.attempt_id,
       );
       for (const [relPath, content] of Object.entries(pkg.files)) {
-        const clean = path.posix.normalize(relPath.replace(/\\/g, "/"));
-        if (!clean || clean.startsWith("..") || clean.startsWith("/")) {
-          throw new Error(`Invalid package path '${relPath}'`);
-        }
-        const target = path.resolve(packageDir, clean);
-        if (!target.startsWith(`${path.resolve(packageDir)}${path.sep}`)) {
-          throw new Error(`Package path escapes sandbox: '${relPath}'`);
-        }
-        mkdirSync(path.dirname(target), { recursive: true });
-        writeFileSync(target, content, "utf8");
-        try {
-          chmodSync(target, 0o444);
-        } catch {
-          // Best-effort read-only flag.
-        }
+        materializePackageFile(packageDir, relPath, content);
       }
 
       const emitEvent = async (event: WorkerEventInput): Promise<void> => {
@@ -718,6 +756,7 @@ export class WorkerRunnerLoop {
       const provisionFullmagCheckout: AttemptExecutionContext["provisionFullmagCheckout"] = async (
         options,
       ) => {
+        abortController.signal.throwIfAborted();
         const stageKey = options.stageKey ?? "checkout_build";
         appendLog(
           stageKey,
@@ -726,21 +765,37 @@ export class WorkerRunnerLoop {
         );
         await flushLogs();
 
+        abortController.signal.throwIfAborted();
+        const targetCommit = options.targetCommit ?? assignment.requested_commit_sha ?? null;
         const job = await this.options.client.requestProvision(assignment.attempt_id, {
           worker_id: this.options.workerId,
           node_id: options.nodeId ?? assignment.requested_node_id ?? this.effectiveNodeId,
           checkout_id: options.checkoutId,
-          target_commit: options.targetCommit ?? assignment.requested_commit_sha ?? null,
+          target_commit: targetCommit,
           needs_frontend: options.needsFrontend !== false,
           mode: options.mode ?? "reuse_or_build",
           gpu_access: options.gpuAccess ?? "auto",
         });
 
+        abortController.signal.throwIfAborted();
+        const managedBuild = !checkoutBudgetUsed && needsProvisionBudget &&
+          assignment.mode === "solver_headless" && options.needsFrontend === false &&
+          targetCommit === assignment.requested_commit_sha && /^[a-f0-9]{40}$/.test(targetCommit ?? "");
+        if (managedBuild) {
+          checkoutBudgetUsed = true;
+          clearTimeout(timeoutTimer);
+          timeoutTimer = startTimeout(MANAGED_CHECKOUT_TIMEOUT_MS, "CHECKOUT_BUILD_TIMED_OUT");
+        }
+        let pollMs = 400;
         while (!abortController.signal.aborted) {
           const state = await this.options.client.getProvisionJob(
             assignment.attempt_id,
             job.job_id,
           );
+          abortController.signal.throwIfAborted();
+          if (state.job_id !== job.job_id) {
+            throw new Error("Odpowiedź provisionera dotyczy innego zadania.");
+          }
           if (state.status === "failed") {
             throw new Error(state.error || "Provisioner Fullmaga zgłosił niepowodzenie.");
           }
@@ -775,9 +830,14 @@ export class WorkerRunnerLoop {
             if (!ready.targetUrl && !ready.backendApiUrl) {
               throw new Error("Provisioner nie zwrócił docelowego adresu URL kontenera Fullmag.");
             }
+            if (managedBuild) {
+              clearTimeout(timeoutTimer);
+              timeoutTimer = startTimeout(assignment.timeout_s * 1000);
+            }
             return ready;
           }
-          await new Promise((r) => setTimeout(r, 400));
+          await new Promise((r) => setTimeout(r, pollMs));
+          if (managedBuild) pollMs = Math.min(5_000, pollMs * 2);
         }
         throw new Error("Anulowano lub przekroczono czas oczekiwania na provisioner Fullmaga.");
       };
@@ -1047,6 +1107,15 @@ export class WorkerRunnerLoop {
           : {}),
         ...(outcome.fdmGpuReceipt !== undefined || outcome.fdm_gpu_receipt !== undefined
           ? { fdm_gpu_receipt: outcome.fdmGpuReceipt ?? outcome.fdm_gpu_receipt }
+          : {}),
+        ...(outcome.functionalVerdict !== undefined || outcome.functional_verdict !== undefined
+          ? { functional_verdict: outcome.functionalVerdict ?? outcome.functional_verdict }
+          : {}),
+        ...(outcome.visualHygiene !== undefined || outcome.visual_hygiene !== undefined
+          ? { visual_hygiene: outcome.visualHygiene ?? outcome.visual_hygiene }
+          : {}),
+        ...(outcome.guardianSummary !== undefined || outcome.guardian_summary !== undefined
+          ? { guardian_summary: outcome.guardianSummary ?? outcome.guardian_summary }
           : {}),
         message: outcome.message,
       });

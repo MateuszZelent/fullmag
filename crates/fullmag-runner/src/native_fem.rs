@@ -1383,9 +1383,11 @@ fn pack_native_mixed_body_certificate(
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn resolve_native_fem_plan_dt_seconds(plan: &fullmag_ir::FemPlanIR) -> Result<f64, RunError> {
-    if plan.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion {
+    if plan.time_stage.static_field_probe.is_some()
+        || plan.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion
+    {
         // The shared field carrier requires a positive ABI value for dt.
-        // Orbital solves never advance this carrier with a timestep.
+        // Orbital solves and observations never advance it with a timestep.
         return Ok(crate::NON_LLG_RELAXATION_ABI_DT_PLACEHOLDER);
     }
     if plan.is_elastic_only() {
@@ -1455,7 +1457,9 @@ fn native_fem_relax_stop_from_plan(plan: &fullmag_ir::FemPlanIR) -> ffi::fullmag
 fn native_fem_adaptive_config_from_plan(
     plan: &fullmag_ir::FemPlanIR,
 ) -> Result<Option<ffi::fullmag_fem_adaptive_config_v2>, RunError> {
-    if plan.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion {
+    if plan.time_stage.static_field_probe.is_some()
+        || plan.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion
+    {
         return Ok(None);
     }
     plan.adaptive_timestep
@@ -9764,6 +9768,14 @@ impl NativeFemBackend {
     }
 
     pub fn snapshot_step_stats(&mut self, _node_count: usize) -> Result<StepStats, RunError> {
+        self.capture_magnetic_stats(false)
+    }
+
+    pub(crate) fn static_field_probe_stats(&mut self) -> Result<StepStats, RunError> {
+        self.capture_magnetic_stats(true)
+    }
+
+    fn capture_magnetic_stats(&mut self, static_probe: bool) -> Result<StepStats, RunError> {
         let mut stats = ffi::fullmag_fem_step_stats {
             step: 0,
             time_seconds: 0.0,
@@ -9849,7 +9861,13 @@ impl NativeFemBackend {
             demag_recovered_field_energy_joules: 0.0,
         };
 
-        let rc = unsafe { ffi::fullmag_fem_backend_snapshot_stats(self.handle, &mut stats) };
+        let rc = unsafe {
+            if static_probe {
+                ffi::fullmag_fem_backend_static_field_probe_v1(self.handle, &mut stats)
+            } else {
+                ffi::fullmag_fem_backend_snapshot_stats(self.handle, &mut stats)
+            }
+        };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("FEM GPU snapshot_step_stats failed"));
         }
@@ -13073,6 +13091,22 @@ mod tests {
     }
 
     #[test]
+    fn static_field_probe_does_not_require_a_fem_timestep_policy() {
+        let mut plan = make_test_plan();
+        plan.fixed_timestep = None;
+        plan.adaptive_timestep = None;
+        plan.relaxation = None;
+        plan.time_stage.static_field_probe = Some(fullmag_ir::StaticFieldProbeIR {
+            quantity: fullmag_ir::StaticFieldQuantityIR::Demag,
+        });
+        assert_eq!(
+            resolve_native_fem_plan_dt_seconds(&plan).unwrap(),
+            crate::NON_LLG_RELAXATION_ABI_DT_PLACEHOLDER
+        );
+        assert!(native_fem_adaptive_config_from_plan(&plan).unwrap().is_none());
+    }
+
+    #[test]
     fn native_fem_non_relaxation_without_solver_timestep_still_errors() {
         let mut plan = make_test_plan();
         plan.fixed_timestep = None;
@@ -15386,6 +15420,50 @@ mod tests {
                 1e-9,
             );
         }
+    }
+
+    #[test]
+    fn static_field_probe_native_fem_agrees_on_both_devices_without_certifying_equilibrium() {
+        use crate::dispatch::{execute_fem, FemEngine};
+        if !native_cpu_gpu_parity_available(true) {
+            assert_ne!(
+                std::env::var("FULLMAG_REQUIRE_CUDA_TESTS").as_deref(), Ok("1"),
+                "static FEM regression requires native MFEM with device Poisson",
+            );
+            return;
+        }
+
+        let mut plan = with_poisson_demag(make_exchange_only_plan());
+        plan.enable_exchange = false;
+        plan.fixed_timestep = None;
+        plan.time_stage.static_field_probe = Some(fullmag_ir::StaticFieldProbeIR {
+            quantity: fullmag_ir::StaticFieldQuantityIR::Demag,
+        });
+        let read = |engine, device| {
+            let plan = native_plan_for_device(&plan, device);
+            let run = execute_fem(engine, &plan, 0.0, &[], None, None).unwrap();
+            assert_eq!(run.result.steps.len(), 1);
+            let row = &run.result.steps[0];
+            assert_eq!((row.step, row.time, row.dt), (0, 0.0, 0.0));
+            assert_eq!(run.initial_magnetization, run.result.final_magnetization);
+            assert!(run.provenance.timestep_policy.is_none());
+            assert!(run.auxiliary_artifacts.iter().any(|artifact|
+                artifact.relative_path == "equilibrium/certification_unavailable.v1.json"));
+            if engine == FemEngine::NativeGpu {
+                let receipt = run.provenance.fem_gpu_execution_receipt.as_ref().unwrap();
+                assert_eq!(receipt.accepted_step_count, 0);
+                assert_eq!(receipt.executed, "cuda_fem_static_probe");
+            }
+            let sample = crate::static_field_probe::measurement(&run).unwrap().unwrap();
+            let result = serde_json::to_value(sample).unwrap();
+            assert_eq!(result["quantity"], "H_demag");
+            assert!((result["magnetic_volume_m3"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-14);
+            serde_json::from_value::<[f64; 3]>(result["average"].clone()).unwrap()
+        };
+        let cpu = read(FemEngine::CpuNative, "cpu");
+        let gpu = read(FemEngine::NativeGpu, "cuda");
+        assert!(cpu.iter().any(|value| value.abs() > 1e-8));
+        assert_vector_field_parity("probe.H_demag", &[cpu], &[gpu], 5e-6, 1e-6);
     }
 
     #[test]

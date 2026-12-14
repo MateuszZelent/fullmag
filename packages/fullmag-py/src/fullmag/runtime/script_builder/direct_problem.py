@@ -14,6 +14,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from fullmag.runtime.static_field_probe import stage_probe_quantity
+
 from .authoring_doc import (
     AuthoringDoc,
     PinnedFemMeshSourceOutsideRoot,
@@ -3167,6 +3169,10 @@ def _apply_stage(
         return
 
     if kind == "run":
+        probe = stage_probe_quantity(stage)
+        if probe is not None:
+            study.stages.add_static_probe(quantity=probe, **stage_id_kw)
+            return
         _reject_unrendered_scene_stage_fields(
             stage,
             kind=kind,

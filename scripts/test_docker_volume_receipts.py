@@ -290,6 +290,44 @@ class VolumeReceiptTests(IsolatedReceiptTests):
         self.assertTrue(operation['receipt']['backend_package_cache_hit'])
         self.assertEqual(provenance['build_receipt_sha256'], 'digest')
 
+    def test_cold_development_build_gets_one_bounded_make_window(self):
+        import json
+        import docker_volume_dev as dev
+        started = json.dumps([{'State': {'Running': True, 'StartedAt': 'initial'}}])
+        building = 'backend-dev: phase=make state=start target=install-cli-dev cargo_jobs=3'
+        published = 'backend-dev: phase=start state=handoff'
+        documents = {'receipt': {'value': {'state': 'succeeded'}, 'sha256': 'digest'},
+                     'provenance': {'value': {'state': 'succeeded', 'build_receipt_sha256': 'digest'}}}
+        # A long sync precedes Make. The same line stays in the Docker tail
+        # throughout compilation, and must not extend every subsequent poll.
+        for phase, timeout, log, handoff_at, succeeds in (
+            ('development', None, building, 17500, True),
+            ('development', None, 'backend-dev: phase=sync state=start', 17500, False),
+            ('development', None, 'some output: ' + building, 17500, False),
+            ('development', 14400, building, 17500, False),
+            ('resume', None, building, 17500, False),
+            ('development', None, building, 19500, False),
+        ):
+            with self.subTest(phase=phase, timeout=timeout, log=log, handoff=handoff_at):
+                clock = mock.Mock(now=0)
+                operation = {'receipt': {'phase': phase}, 'root': 'test'}
+                observations = iter([started, 'sync', started, log, started, log, started, published])
+                times = iter((5000, 14000, handoff_at))
+                result = subprocess.CompletedProcess([], 0, json.dumps(documents).encode(), b'')
+                with mock.patch.object(dev.time, 'monotonic', side_effect=lambda: clock.now), \
+                        mock.patch.object(dev.time, 'sleep', side_effect=lambda _: setattr(clock, 'now', next(times))), \
+                        mock.patch.object(dev, 'mirror_console'), \
+                        mock.patch.object(dev, 'docker_text', side_effect=observations), \
+                        mock.patch.object(dev, 'docker_capture', return_value=result) as capture:
+                    options = {} if timeout is None else {'timeout': timeout}
+                    if succeeds:
+                        dev._wait_for_publication(mock.Mock(), operation, 'backend', **options)
+                        capture.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(dev.DockerObservationBudgetExceeded, 'publication observation timed out'):
+                            dev._wait_for_publication(mock.Mock(), operation, 'backend', **options)
+                        capture.assert_not_called()
+
     def test_publication_refuses_a_changed_backend_incarnation(self):
         import json
         import docker_volume_dev as dev

@@ -551,3 +551,165 @@ export const test = base.extend<{ lab: LabFixture }>({
 });
 
 export { expect };
+
+export {
+  computePngCrc32,
+  cropPngRgba,
+  decodePngRgba,
+  encodePngRgba,
+  type DecodedPngImage,
+} from "./guardian/pngCodec.js";
+export {
+  classifyGlassTextContrast,
+  computeContrastRatio,
+  computeGlassWorstCaseContrast,
+  computeRelativeLuminance,
+  GUARDIAN_WCAG_AXE_RULES,
+  runContrastAndGlassEngine,
+  sampleGlassContrastFromDecodedImage,
+  sampleGlassContrastFromPng,
+  type ContrastEngineContext,
+  type GlassTextAuditTarget,
+  type SampledGlassContrastResult,
+} from "./guardian/contrastGlass.js";
+export {
+  detectCorruptedTextValue,
+  detectSiblingAabbCollisions,
+  evaluateOverflowElement,
+  evaluateTextCollisionSnapshot,
+  type CorruptedTextCandidate,
+  type OverflowElementCandidate,
+  type OverflowElementEvaluationInput,
+  type SiblingAabbCollision,
+  type SiblingControlBox,
+  type TextCollisionAuditSnapshot,
+  type TextCollisionEngineContext,
+} from "./guardian/textCollision.js";
+export {
+  evaluateLayoutOcclusionSnapshot,
+  type InteractiveControlLayoutEntry,
+  type LandmarkGeometryEntry,
+  type LayoutOcclusionAuditSnapshot,
+  type LayoutOcclusionEngineContext,
+} from "./guardian/layoutOcclusion.js";
+export {
+  computeCanvasLuminanceEntropyBits,
+  evaluateFrameTimeBudget,
+  evaluateViewportHealthSnapshot,
+  type FrameTimeBudgetEvaluation,
+  type ScientificChartHealthEntry,
+  type ViewportHealthAuditSnapshot,
+  type ViewportHealthEngineContext,
+  type WebGlHealthProbeSnapshot,
+} from "./guardian/viewportHealth.js";
+export {
+  filterUnexpectedHttpErrors,
+  RuntimeHygieneCollector,
+  type FilterUnexpectedHttpErrorsOptions,
+  type ObservedHttpErrorEvent,
+  type RuntimeHygieneAttachOptions,
+  type RuntimeHygieneEngineContext,
+} from "./guardian/runtimeHygiene.js";
+export { renderGuardianHeatmapPng } from "./guardian/heatmapOverlay.js";
+export {
+  DEFAULT_GUARDIAN_MATRIX_THEMES,
+  DEFAULT_GUARDIAN_MATRIX_VIEWPORTS,
+  GuardianSuite,
+  isFrameTarget,
+  parseViewportSpec,
+  resolveTargetScreenshotClip,
+  type GuardianSuiteRunOptions,
+} from "./guardian/GuardianSuite.js";
+export {
+  buildLocatorDescriptor,
+  escapeRegExp,
+  normalizeScopeSelector,
+  quoteCssAttributeValue,
+  resolveSemanticLocator,
+  type LocatorDescriptor,
+} from "./stages/locators.js";
+export {
+  attachStageMutationTracker,
+  captureStageBaseline,
+  checkSceneRevisionBarrier,
+  computeMeshSuccessFingerprint,
+  fetchStageApiV2Json,
+  formatStageSessionScopeHeader,
+  resolveOwnerPage,
+  resolveStageApiBaseUrl,
+  waitForAnimationFrames,
+  waitForApiV2Barrier,
+  type FetchStageApiV2Options,
+  type SceneRevisionBarrierCheckInput,
+  type StageBaselineSnapshot,
+  type StageExecutionContext,
+  type StageMutationActivityTracker,
+  type StageScopeTrackerLike,
+  type StageSessionScopePin,
+} from "./stages/barriers.js";
+export {
+  commitInspectorStagedEdit,
+  commitNumericDraftInput,
+  evaluateUiStageAssertion,
+  executeUiAction,
+  executeUiStage,
+  pickViewport3D,
+  replaceCodeMirrorRange,
+  setCodeMirrorContent,
+  verifyInspectorDomRootIdentity,
+  type CommitInspectorStagedEditOptions,
+  type PickViewport3DInput,
+} from "./stages/actions.js";
+export {
+  compileUiStagesToPlaywrightSpec,
+  extractCustomSpecBlocks,
+  type CompileUiStagesOptions,
+  type CompileUiStagesResult,
+  type UiStagesCompileManifestInput,
+} from "./stages/compiler.js";
+export type {
+  GuardianCheckpointKind,
+  GuardianFinding,
+  GuardianReport,
+  ScenarioManifestV1,
+  SemanticTargetLocator,
+  StageBarrierSpec,
+  UiActionSpec,
+  UiGuardianPolicy,
+  UiSeedSpec,
+  UiStageAssertionSpec,
+  UiStageSpec,
+} from "@testlab/contracts";
+export {
+  RECORDER_WIRE_PROTOCOL_VERSION,
+  type BackgroundTrackingMode,
+  type CapturedSealPointerDownPayload,
+  type CapturedViewportPickSnapshot,
+  type InjectedRecorderAgentConfig,
+  type ModelDriftAlertSnapshot,
+  type ObservedRecorderHttpActivity,
+  type RecorderLifecycleStatus,
+  type RecorderSessionSnapshot,
+  type RecorderWireCommand,
+  type RecorderWireEvent,
+  type RecorderWorkspaceStateBundle,
+  type SealActionKindHint,
+  type SealModifier,
+} from "./recorder/protocol.js";
+export {
+  buildInjectedRecorderAgentScript,
+  installRecorderAgentOnWindow,
+  type InstalledRecorderAgentHandle,
+} from "./recorder/injectedAgent.js";
+export {
+  coalesceSetupActions,
+  createOpenApiV2RecorderClient,
+  createPlaywrightTrustedClickBridge,
+  encodeFmsFixtureWithBase64Prefix,
+  FullmagRecorderSessionHost,
+  inferStageBarriers,
+  MAX_AUTO_SEED_FMS_BYTES,
+  type CreateOpenApiV2RecorderClientOptions,
+  type FullmagRecorderSessionHostOptions,
+  type RecorderOpenApiV2Client,
+} from "./recorder/sessionHost.js";

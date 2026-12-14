@@ -1308,6 +1308,8 @@ function injectPythonHeaderAfterFutureImports(baseStudyPy: string, headerBlock: 
   return `${parts.join("\n\n")}\n`;
 }
 
+const TIME_STEP_PARAMETER = /^(?:dt|fix_?dt)$/i;
+
 function injectMumax3SweepParam(mx3Input: string, spec: SolverExecutionSpec): string {
   if (!spec.sweep_param_name || !spec.sweep_param_value) {
     return mx3Input;
@@ -1319,7 +1321,7 @@ function injectMumax3SweepParam(mx3Input: string, spec: SolverExecutionSpec): st
     return `${mx3}\n`;
   }
 
-  if (/^(?:dt|FixDt)$/i.test(pname)) {
+  if (TIME_STEP_PARAMETER.test(pname)) {
     const secondsVal = resolveSweepNumericSi(spec);
     if (secondsVal !== null && secondsVal > 0) {
       const secondsExpr = formatScaledNumber(secondsVal);
@@ -1439,6 +1441,116 @@ function injectMumax3SweepParam(mx3Input: string, spec: SolverExecutionSpec): st
   return `${mx3}\n`;
 }
 
+type ProbeDirection = readonly [number, number, number];
+type StaticDemagCommand =
+  | "grid" | "cell" | "msat" | "constant"
+  | { kind: "state"; m: ProbeDirection }
+  | { kind: "expect"; expression: string; sampledAt: number; literalLabel: boolean };
+
+function invalidMx3Target(item: Mx3ExpectExpression): string | undefined {
+  if (!Number.isFinite(item.expected_value)) return "Nie określono liczbowej wartości oczekiwanej.";
+  if (item.tolerance === null || !Number.isFinite(item.tolerance) || item.tolerance < 0) {
+    return "Nie określono nieujemnej tolerancji liczbowej.";
+  }
+  return undefined;
+}
+
+// MuMax3 exports every expect:<label> and a normalized legacy alias. Only use
+// the short alias if it is unambiguous and cannot replace a native observable.
+function staticObservableKeys(expects: readonly Mx3ExpectExpression[]): Map<string, string> {
+  const normalized = (name: string) => name.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+  const counts = new Map<string, number>();
+  const names = new Map<string, number>();
+  for (const { label } of expects) {
+    const key = normalized(label);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    names.set(label, (names.get(label) ?? 0) + 1);
+  }
+  const keys = new Map<string, string>();
+  const nativeChannel = /^(?:m[xyz]|m_norm|time_s|e_(?:total|anis?|ex(?:ch)?|demag|dmi|zeeman|ext))$/i;
+  const reserved = /^(?:energy_ratio_R|dE[01]|E[12]_[01]|stages_executed|prototype|constructor)$|_final$|^ovf_/i;
+  for (const [label, count] of names) {
+    if (count !== 1) continue;
+    const simple = normalized(label) === label && counts.get(label) === 1 &&
+      !nativeChannel.test(label) && !reserved.test(label) && !Object.hasOwn(Object.prototype, label);
+    keys.set(label, simple ? label : "expect:" + label);
+  }
+  return keys;
+}
+
+function planStaticDemagProbes(
+  lines: readonly string[],
+  commands: ReadonlyMap<number, StaticDemagCommand>,
+  expects: readonly Mx3ExpectExpression[],
+  diagnostics: ImporterDiagnosticItem[],
+) {
+  // A state is a particular assignment, even when two directions are equal.
+  // A saved Average() belongs to its measurement, not to the subsequent expect().
+  const states: ProbeDirection[] = [];
+  const stateAt = new Map<number, ProbeDirection>();
+  const setup = new Set<string>();
+  const reject = (line: number, message: string) => diagnostics.push({
+    line, symbol: "B_demag", construct: "unsupported_static_probe", severity: "unsupported", message,
+  });
+  for (const [i, source] of lines.entries()) {
+    if (diagnostics.length) break;
+    if (!source.trim()) continue;
+    const line = i + 1;
+    const command = commands.get(line);
+    if (!command) {
+      reject(line, "Nie można potwierdzić stanu sondy B_demag po poleceniu z linii " + line + ".");
+      break;
+    }
+    if (typeof command === "string") {
+      if (command !== "constant") {
+        if (states.length !== 0) {
+          reject(line, "Zmiana siatki lub Msat po ustawieniu magnetyzacji nie jest obsługiwana dla sond B_demag.");
+          break;
+        }
+        setup.add(command);
+      }
+    } else if (command.kind === "state") {
+      if (!setup.has("grid") || !setup.has("cell") || !setup.has("msat")) {
+        reject(line, "Sonda B_demag wymaga jawnej siatki, rozmiaru komórki i dodatniego Msat.");
+        break;
+      }
+      states.push(command.m);
+    }
+    const current = states.at(-1);
+    if (current) stateAt.set(line, current);
+  }
+
+  const keys = staticObservableKeys(expects);
+  const bindings = new Map<string, { m: ProbeDirection; axis: number }>();
+  const sampled = new Set<ProbeDirection>();
+  const assessed = expects.map((item): Mx3ExpectExpression => {
+    const command = commands.get(item.line);
+    const unsupported = (issue: string) => ({ ...item, comparison_issue: issue });
+    if (diagnostics[0]) return unsupported(diagnostics[0].message);
+    if (!command || typeof command === "string" || command.kind !== "expect") {
+      return unsupported("Wymagany jest odczyt składowej B_demag.Average().");
+    }
+    const axisMatch = command.expression.match(/^B_demag\s*\.\s*Average\s*\(\s*\)\s*\[\s*([012])\s*\]$/i);
+    if (!axisMatch) return unsupported("Sonda obsługuje wyłącznie B_demag.Average()[0], [1] lub [2].");
+    const m = stateAt.get(command.sampledAt);
+    if (!m) return unsupported("Przed odczytem B_demag trzeba jawnie ustawić m = uniform(...).");
+    const key = keys.get(item.label);
+    if (!command.literalLabel || !key) return unsupported("Wymagana jest niepusta, unikalna etykieta tekstowa expect.");
+    const invalid = invalidMx3Target(item);
+    if (invalid) return unsupported(invalid);
+    const axis = Number(axisMatch[1]);
+    bindings.set(key, { m, axis });
+    sampled.add(m);
+    return {
+      line: item.line, label: item.label, actual_expr: item.actual_expr,
+      expected_value: item.expected_value, tolerance: item.tolerance,
+      kind: "scalar", component: (["x", "y", "z"] as const)[axis]!, observable_key: key, unit: "T",
+    };
+  });
+  const probes = new Map(states.filter(m => sampled.has(m)).map((m, i) => [m, "probe_" + (i + 1)] as const));
+  return { assessed, probes, bindings };
+}
+
 export interface AnalyzeMx3SourceOptions {
   readonly studyName?: string;
   readonly includeFallbackUnverifiedDiagnostic?: boolean;
@@ -1467,7 +1579,6 @@ function analyzeMx3SourceDetailed(
   let initialBExt: [number, number, number] | null = null;
   let pendingBExt: [number, number, number] | null = null;
   let enableDemag = true;
-  let initialAlpha = 0.0;
   let fixDtVal: number | null = null;
   const adaptiveRk4Issue = "FixDt=0 wymaga kroku adaptacyjnego. Wygenerowany RK4 Fullmaga obsługuje wyłącznie krok stały.";
   let stepIssue: string | null = null;
@@ -1497,19 +1608,23 @@ function analyzeMx3SourceDetailed(
   const commentState = { inBlock: false, inRaw: false };
   const executableLines = lines.map((line) => stripMx3LineComments(line, commentState));
 
-  interface StagePlan {
-    readonly kind: "run" | "relax" | "minimize";
-    readonly durationS: number | null;
+  type StagePlan = ({
+    readonly kind: "run";
+    readonly durationS: number;
+  } | {
+    readonly kind: "relax" | "minimize";
+    readonly durationS: null;
+  }) & {
     readonly alpha: number;
     readonly fixDt: number | null;
     readonly stepIssue: string | null;
     readonly resetM: [number, number, number] | null;
     readonly bExt: [number, number, number] | null;
     readonly line: number;
-  }
+  };
 
   const stages: StagePlan[] = [];
-  let currentAlpha = initialAlpha;
+  let currentAlpha = 0.0;
   let pendingMReset: [number, number, number] | null = null;
   let seenStage = false;
   let initialMVec: [number, number, number] = [1, 0, 0];
@@ -1558,7 +1673,9 @@ function analyzeMx3SourceDetailed(
     omittedPhysicsIssue ??= message;
   };
 
+  let probeCommands: Map<number, StaticDemagCommand> | undefined;
   for (const { line, statement } of mx3PhysicsStatements(executableLines)) {
+    if (/\bB_demag\b/i.test(statement)) probeCommands ??= new Map();
     if (/^SetPBC\s*\(/i.test(statement)) {
       const inner = extractCallInner(statement, /^SetPBC\s*\(/i);
       const parts = inner === null ? null : splitTopLevelArgs(inner.replace(/,\s*$/, ""));
@@ -1596,6 +1713,9 @@ function analyzeMx3SourceDetailed(
     const lineNo = i + 1;
     const stripped = executable.trim();
     if (!stripped) continue;
+    if (/^SetPBC\s*\(\s*0\s*,\s*0\s*,\s*0\s*\)\s*;?$/i.test(stripped)) {
+      probeCommands?.set(lineNo, "constant");
+    }
     if (hasUnresolvedDmi || dindVal !== 0 || dbulkVal !== 0) samplesWithDmi.add(lineNo);
     if (seenStage && /^Set(?:Grid|Cell)size\s*\(/i.test(stripped)) {
       recordOmittedPhysics(lineNo, stripped.split("(")[0]!.trim());
@@ -1611,6 +1731,7 @@ function analyzeMx3SourceDetailed(
         const nz = parseSimpleNumberExpr(parts[2]!, scalarVars);
         if (nx !== null && ny !== null && nz !== null && nx > 0 && ny > 0 && nz > 0) {
           grid = [Math.round(nx), Math.round(ny), Math.round(nz)];
+          if ([nx, ny, nz].every(Number.isSafeInteger)) probeCommands?.set(lineNo, "grid");
         } else {
           recordUnsupportedExpr(lineNo, "SetGridsize", "unsupported_numeric_expression", stripped, "32, 32, 1");
         }
@@ -1629,6 +1750,7 @@ function analyzeMx3SourceDetailed(
         const dz = parseSimpleNumberExpr(parts[2]!, scalarVars);
         if (dx !== null && dy !== null && dz !== null && dx > 0 && dy > 0 && dz > 0) {
           cell = [dx, dy, dz];
+          probeCommands?.set(lineNo, "cell");
         } else {
           recordUnsupportedExpr(lineNo, "SetCellsize", "unsupported_numeric_expression", stripped, "4e-9, 4e-9, 4e-9");
         }
@@ -1676,6 +1798,27 @@ function analyzeMx3SourceDetailed(
       const vecVal = parseMx3Vector3(rhs, scalarVars, vectorVars);
       const uniform = lhsLower === "m" ? parseMx3UniformInit(rhs, scalarVars) : null;
       const sample = resolveMx3Sample(rhs, exprAliases, exprAliasLines, lineNo);
+      if (probeCommands) {
+        // Opt commands into the static protocol only after parsing them. Unknown
+        // statements (including control flow) could change a later measurement.
+        if (op === "=" && lhsLower === "m" && uniform) {
+          probeCommands.set(lineNo, { kind: "state", m: uniform });
+        } else if (op === "=" && lhsLower === "msat" && numVal !== null && numVal > 0) {
+          probeCommands.set(lineNo, "msat");
+        } else if (op === "=" && (
+          (lhsLower === "enabledemag" && /^(?:true|1)$/i.test(rhs)) ||
+          (lhsLower === "aex" && numVal === 0) ||
+          (lhsLower === "alpha" && numVal !== null && numVal >= 0)
+        )) {
+          probeCommands.set(lineNo, "constant");
+        } else if (
+          !/^(?:m|msat|aex|enabledemag|alpha|pi|mu0|b_demag)$/.test(lhsLower) &&
+          (op === ":=" || scalarVars.has(lhsLower) || exprAliases.has(lhsLower)) &&
+          (numVal !== null || /^B_demag\s*\.\s*Average\s*\(\s*\)(?:\s*\[\s*[012]\s*\])?$/i.test(sample.expression))
+        ) {
+          probeCommands.set(lineNo, "constant");
+        }
+      }
       const energy = totalEnergyExpression(rhs, lineNo, energyValues);
       if (energy) energyValues.set(lhsLower, energy);
       else energyValues.delete(lhsLower);
@@ -1791,7 +1934,6 @@ function analyzeMx3SourceDetailed(
         } else {
           currentAlpha = parsed;
           scalarVars.set(lhsLower, parsed);
-          if (!seenStage) initialAlpha = parsed;
         }
       } else if (op === "=" && lhsLower === "m") {
         const parsedVec = uniform;
@@ -1818,15 +1960,17 @@ function analyzeMx3SourceDetailed(
     }
 
     if (/^Run\s*\(/i.test(stripped)) {
-      seenStage = true;
       const inner = extractCallInner(stripped.replace(/;$/, ""), /^Run\s*\(/i);
-      const parsedDur = inner !== null ? parseSimpleNumberExpr(inner, scalarVars) : null;
-      let durationS = 1e-9;
-      if (parsedDur !== null && parsedDur > 0) {
-        durationS = parsedDur;
-      } else {
-        recordUnsupportedExpr(lineNo, "Run", "unsupported_numeric_expression", stripped, "1e-9");
+      const durationS = inner !== null ? parseSimpleNumberExpr(inner, scalarVars) : null;
+      if (durationS === null || durationS <= 0) {
+        const message = "Nie ustalono dodatniego czasu Run w linii " + lineNo + ". Pominięto etap.";
+        diagnostics.push({
+          line: lineNo, construct: "unsupported_numeric_expression", symbol: "Run", severity: "unsupported", message,
+        });
+        omittedPhysicsIssue ??= message;
+        continue;
       }
+      seenStage = true;
       if (stepIssue) {
         trajectoryIssue ??= stepIssue;
         diagnostics.push({
@@ -1884,15 +2028,24 @@ function analyzeMx3SourceDetailed(
       continue;
     }
 
-    if (/^expectv\s*\(/i.test(stripped)) {
-      const inner = extractCallInner(stripped.replace(/;$/, ""), /^expectv\s*\(/i);
+    if (/^expectv?\s*\(/i.test(stripped)) {
+      const vector = /^expectv/i.test(stripped);
+      const inner = extractCallInner(stripped.replace(/;$/, ""), /^expectv?\s*\(/i);
       const parts = inner !== null ? splitTopLevelArgs(inner) : null;
-      if (parts && parts.length === 4) {
-        const rawLabel = unquoteMx3String(parts[0]!) ?? parts[0]!.trim();
-        const actualExpr = parts[1]!.trim();
-        const sample = resolveMx3Sample(actualExpr, exprAliases, exprAliasLines, lineNo);
+      if (parts?.length !== 4) {
+        diagnostics.push({
+          line: lineNo, construct: "unsupported_expectation", symbol: vector ? "expectv" : "expect",
+          severity: "unsupported", message: "Nie rozpoznano czterech argumentów porównania w linii " + lineNo + ".",
+        });
+        continue;
+      }
+      const rawLabel = unquoteMx3String(parts[0]!) ?? parts[0]!.trim();
+      const actualExpr = parts[1]!.trim();
+      const sample = resolveMx3Sample(actualExpr, exprAliases, exprAliasLines, lineNo);
+      const tol = parseSimpleNumberExpr(parts[3]!, scalarVars);
+      if (vector) {
         const wantVec = parseMx3Vector3(parts[2]!, scalarVars, vectorVars);
-        const tol = parseSimpleNumberExpr(parts[3]!, scalarVars);
+        probeCommands?.set(lineNo, "constant");
         const components: readonly ("x" | "y" | "z")[] = ["x", "y", "z"];
         for (let c = 0; c < 3; c += 1) {
           const comp = components[c]!;
@@ -1910,19 +2063,12 @@ function analyzeMx3SourceDetailed(
             ...mapped,
           }, sample.sampledAt);
         }
-      }
-      continue;
-    }
-
-    if (/^expect\s*\(/i.test(stripped)) {
-      const inner = extractCallInner(stripped.replace(/;$/, ""), /^expect\s*\(/i);
-      const parts = inner !== null ? splitTopLevelArgs(inner) : null;
-      if (parts && parts.length === 4) {
-        const rawLabel = unquoteMx3String(parts[0]!) ?? parts[0]!.trim();
-        const actualExpr = parts[1]!.trim();
-        const sample = resolveMx3Sample(actualExpr, exprAliases, exprAliasLines, lineNo);
+      } else {
         const expectedVal = parseSimpleNumberExpr(parts[2]!, scalarVars);
-        const tol = parseSimpleNumberExpr(parts[3]!, scalarVars);
+        probeCommands?.set(lineNo, {
+          kind: "expect", ...sample,
+          literalLabel: !!rawLabel && /^"(?:[^"\\\x00-\x1f]|\\["\\])*"$/.test(parts[0]!),
+        });
         const energy = totalEnergyExpression(actualExpr, lineNo, energyValues);
         const mapped = matchesAnisenergy(energy)
           ? { observable_key: "energy_ratio_R", unit: "1" }
@@ -1949,10 +2095,15 @@ function analyzeMx3SourceDetailed(
   const lx = g[0] * c[0];
   const ly = g[1] * c[1];
   const lz = g[2] * c[2];
-  const effectiveStages: readonly StagePlan[] =
-    stages.length > 0
-      ? stages
-      : [{ kind: "run", durationS: 1e-9, alpha: initialAlpha, fixDt: fixDtVal, stepIssue, resetM: null, bExt: null, line: 1 }];
+  if (!stages.length && probeCommands && ![lx, ly, lz].every(Number.isFinite)) {
+    diagnostics.push({
+      line: 1, construct: "unsupported_static_probe", symbol: "SetCellsize", severity: "unsupported",
+      message: "Wymiary domeny sondy statycznej muszą być skończone.",
+    });
+  }
+  const staticPlan = !stages.length && probeCommands
+    ? planStaticDemagProbes(executableLines, probeCommands, extractedExpects, diagnostics)
+    : null;
 
   if (pendingMReset) {
     diagnostics.push({
@@ -1966,8 +2117,10 @@ function analyzeMx3SourceDetailed(
     (diagnostic.line ?? 0) > lastStage.line &&
       (diagnostic.construct === "mid_stage_state_reset" || diagnostic.construct === "mid_stage_field_change"),
   );
-  const assessedExpects = extractedExpects.map((expectation): Mx3ExpectExpression => {
+  const assessedExpects = staticPlan?.assessed ?? extractedExpects.map((expectation): Mx3ExpectExpression => {
     if (expectation.comparison_issue) return expectation;
+    const invalid = invalidMx3Target(expectation);
+    if (invalid) return { ...expectation, comparison_issue: invalid };
     if (!lastStage) {
       return { ...expectation, comparison_issue: "Źródło nie wykonuje etapu odpowiadającego końcowemu wynikowi Fullmaga." };
     }
@@ -1980,6 +2133,72 @@ function analyzeMx3SourceDetailed(
     }
     return omittedPhysicsIssue ? { ...expectation, comparison_issue: omittedPhysicsIssue } : expectation;
   });
+
+  const translation = (script: readonly string[], integrator: LlgIntegratorChoice | null = null): AnalyzeMx3DetailedResult => {
+    if (opts.includeFallbackUnverifiedDiagnostic) {
+      diagnostics.push({
+        code: "STATIC_FALLBACK_UNVERIFIED",
+        construct: "static_analyzer_fallback",
+        message:
+          "Translacja wykonana w trybie podglądu offline (static_analyzer) bez natywnego mostka AST Pythona fullmag.importers.mx3 — zablokowana przed kwalifikacją.",
+        severity: "unsupported",
+      });
+    }
+    const mu0 = 4 * Math.PI * 1e-7;
+    const lExNm =
+      !staticPlan && enableDemag && msatVal > 0 && aexVal > 0 ? Math.sqrt((2 * aexVal) / (mu0 * msatVal * msatVal)) * 1e9 : null;
+    const deltaWNm = Math.abs(ku1Val) > 0 && aexVal > 0 ? Math.sqrt(aexVal / Math.abs(ku1Val)) * 1e9 : null;
+    const studyPy = script.join("\n") + "\n";
+    // Saved versions persist diagnostics, but not the live expectation preview.
+    // Keep individual omissions without repeating a single unsupported operation
+    // for every affected component of the same field.
+    const reported = new Set(diagnostics.map(d => d.message));
+    const skipped: ImporterDiagnosticItem[] = [];
+    for (const item of assessedExpects) {
+      if (!item.comparison_issue || reported.has(item.comparison_issue)) continue;
+      skipped.push({
+        line: item.line, construct: "unsupported_expectation", symbol: item.label || "expect",
+        message: item.comparison_issue, severity: "partial",
+      });
+    }
+    const issues = [...diagnostics, ...skipped].sort((a, b) => (a.line ?? 0) - (b.line ?? 0));
+    const response: Mx3TranslateResponse = {
+      translator_source: "static_analyzer",
+      study_py: studyPy,
+      fem_study_py: generateVariantScript(studyPy, {
+        engine: "fullmag",
+        discretization: "fem",
+        device: "gpu",
+        precision: "double",
+        execution_mode: "strict",
+        fem_demag: enableDemag ? "poisson_robin" : "auto",
+        fem_airbox: enableDemag ? { ...DEFAULT_AIRBOX, mode: "auto" } : null,
+        integrator,
+      }),
+      diagnostics: issues,
+      fidelity_status: opts.includeFallbackUnverifiedDiagnostic ? "blocked_by_fidelity" : issues.length ? "warning" : "verified",
+      extracted_expects: assessedExpects,
+      detected_grid: grid,
+      detected_cell_m: cell,
+      stages_detected: staticPlan?.probes.size ?? stages.length,
+      ...(staticPlan && {
+        static_probes_detected: staticPlan.probes.size,
+        static_demag_bindings: Array.from(staticPlan.bindings, ([key, { m, axis }]) => ({
+          key, stage_id: staticPlan.probes.get(m)!, axis, m,
+        })),
+      }),
+    };
+    return { response, characteristicLengthsNm: { l_ex_nm: lExNm, delta_w_nm: deltaWNm } };
+  };
+  if (!stages.length && !staticPlan?.probes.size) {
+    if (!diagnostics.length) {
+      diagnostics.push({
+        line: assessedExpects[0]?.line ?? 1, construct: "missing_stage", symbol: "stage", severity: "unsupported",
+        message: assessedExpects[0]?.comparison_issue ?? "Brak rozpoznanego etapu lub obsługiwanej sondy statycznej.",
+      });
+    }
+    return translation(['raise ValueError("No supported MuMax3 stage or static probe. Review the translation diagnostics.")']);
+  }
 
   const fmtVec3 = (v: readonly [number, number, number]): string =>
     `(${formatPythonFloat(v[0])}, ${formatPythonFloat(v[1])}, ${formatPythonFloat(v[2])})`;
@@ -2011,12 +2230,37 @@ function analyzeMx3SourceDetailed(
     `study.cell(${formatScaledNumber(c[0])}, ${formatScaledNumber(c[1])}, ${formatScaledNumber(c[2])})`,
     "",
     `film = study.geometry(fm.Box(${formatScaledNumber(lx)}, ${formatScaledNumber(ly)}, ${formatScaledNumber(lz)}), name="film")`,
-    `film.Ms = ${formatScaledNumber(msatVal)}`,
+    `film.Ms = ${staticPlan ? formatPythonFloat(msatVal) : formatScaledNumber(msatVal)}`,
     aexVal > 0
       ? `film.Aex = ${formatScaledNumber(aexVal)}`
       : "film.Aex = 1e-12  # placeholder required by Material; exchange disabled",
   ];
 
+  if (staticPlan) {
+    outLines.push(
+      "study.disable_exchange()",
+      "study.demag()",
+    );
+    for (const [m, id] of staticPlan.probes) {
+      outLines.push(
+        "",
+        `film.m = fm.texture.uniform${fmtVec3(m)}`,
+        `study.stages.add_static_probe(stage_id=${pyStringLiteral(id)}, quantity="B_demag")`,
+      );
+    }
+    outLines.push(
+      "", "",
+      "def compute_observables(results):",
+      '    by_id = {stage["stage_id"]: stage for stage in results}',
+      '    return {"observables": {',
+    );
+    for (const [key, { m, axis }] of staticPlan.bindings) {
+      const id = staticPlan.probes.get(m)!;
+      outLines.push(`        ${pyStringLiteral(key)}: by_id[${pyStringLiteral(id)}]["field_averages"]["B_demag"][${axis}],`);
+    }
+    outLines.push("    }}");
+    return translation(outLines);
+  }
   if (ku1Val !== 0.0) {
     outLines.push(`film.Ku1 = ${formatScaledNumber(ku1Val)}`);
     outLines.push(`film.anisU = ${fmtVec3(anisUVal)}`);
@@ -2027,7 +2271,7 @@ function analyzeMx3SourceDetailed(
   if (dbulkVal !== 0.0) {
     outLines.push(`film.Dbulk = ${formatScaledNumber(dbulkVal)}`);
   }
-  outLines.push(`film.alpha = ${formatPythonFloat(effectiveStages[0]!.alpha)}`);
+  outLines.push(`film.alpha = ${formatPythonFloat(stages[0]!.alpha)}`);
   // MuMax3 uniform() specifies a direction. The public texture preset normalizes
   // it before dispatch, including on devices that upload raw vectors unchanged.
   outLines.push(`film.m = fm.texture.uniform${fmtVec3(initialMVec)}`);
@@ -2050,7 +2294,7 @@ function analyzeMx3SourceDetailed(
   }
 
   // Use the reference study's RK4 step only when anisenergy leaves the step unspecified.
-  let configuredFixDt = effectiveStages[0]!.fixDt ?? (anisenergy ? 20e-15 : null);
+  let configuredFixDt = stages[0]!.fixDt ?? (anisenergy ? 20e-15 : null);
   const resolvedIntegrator: LlgIntegratorChoice =
     solverCode === 2
       ? configuredFixDt !== null
@@ -2062,7 +2306,7 @@ function analyzeMx3SourceDetailed(
           ? "rk4"
           : solverCode === 5
             ? "rk45"
-            : anisenergy && effectiveStages[0]!.fixDt === null
+            : anisenergy && stages[0]!.fixDt === null
               ? "rk4"
               : "rk45";
   const initialTimestep =
@@ -2090,7 +2334,7 @@ function analyzeMx3SourceDetailed(
   }
   if (
     expectKeys.has("e_ext_final") &&
-    (initialBExt !== null || effectiveStages.some((st) => st.bExt !== null))
+    (initialBExt !== null || stages.some((st) => st.bExt !== null))
   ) {
     outLines.push(`study.save("E_ext", every=${formatScaledNumber(saveEvery)})`);
   }
@@ -2100,9 +2344,9 @@ function analyzeMx3SourceDetailed(
     outLines.push(`study.tableautosave(${formatScaledNumber(saveEvery)}, quantities=["step", "t", "mx", "my", "mz", "e_total", "e_ani", "e_ex", "e_demag", "e_ext"])`);
   }
 
-  let prevAlpha = effectiveStages[0]!.alpha;
-  for (let idx = 0; idx < effectiveStages.length; idx += 1) {
-    const st = effectiveStages[idx]!;
+  let prevAlpha = stages[0]!.alpha;
+  for (let idx = 0; idx < stages.length; idx += 1) {
+    const st = stages[idx]!;
     const stageNum = idx + 1;
     outLines.push("");
     const hasReset = st.resetM !== null;
@@ -2136,7 +2380,7 @@ function analyzeMx3SourceDetailed(
         configuredFixDt = st.fixDt;
       }
       outLines.push(
-        `study.stages.add_run(${formatScaledNumber(st.durationS ?? 1e-9)}, stage_id="stage_${formatPythonInt(stageNum)}")`,
+        `study.stages.add_run(${formatScaledNumber(st.durationS)}, stage_id="stage_${formatPythonInt(stageNum)}")`,
       );
     } else if (st.kind === "relax") {
       outLines.push(
@@ -2149,56 +2393,7 @@ function analyzeMx3SourceDetailed(
     }
   }
 
-  if (opts.includeFallbackUnverifiedDiagnostic) {
-    diagnostics.push({
-      code: "STATIC_FALLBACK_UNVERIFIED",
-      construct: "static_analyzer_fallback",
-      message:
-        "Translacja wykonana w trybie podglądu offline (static_analyzer) bez natywnego mostka AST Pythona fullmag.importers.mx3 — zablokowana przed kwalifikacją.",
-      severity: "unsupported",
-    });
-  }
-
-  const studyPy = `${outLines.join("\n")}\n`;
-  const femStudyPy = generateVariantScript(studyPy, {
-    engine: "fullmag",
-    discretization: "fem",
-    device: "gpu",
-    precision: "double",
-    execution_mode: "strict",
-    fem_demag: enableDemag ? "poisson_robin" : "auto",
-    fem_airbox: enableDemag ? { ...DEFAULT_AIRBOX, mode: "auto" } : null,
-    integrator: resolvedIntegrator,
-  });
-
-  const fidelityStatus: FidelityStatusKind = opts.includeFallbackUnverifiedDiagnostic
-    ? "blocked_by_fidelity"
-    : diagnostics.length > 0
-      ? "warning"
-      : "verified";
-
-  const mu0 = 4 * Math.PI * 1e-7;
-  const lExNm =
-    msatVal > 0 && aexVal > 0 ? Math.sqrt((2 * aexVal) / (mu0 * msatVal * msatVal)) * 1e9 : null;
-  const deltaWNm = Math.abs(ku1Val) > 0 && aexVal > 0 ? Math.sqrt(aexVal / Math.abs(ku1Val)) * 1e9 : null;
-
-  return {
-    response: {
-      translator_source: "static_analyzer",
-      study_py: studyPy,
-      fem_study_py: femStudyPy,
-      diagnostics,
-      fidelity_status: fidelityStatus,
-      extracted_expects: assessedExpects,
-      detected_grid: grid,
-      detected_cell_m: cell,
-      stages_detected: effectiveStages.length,
-    },
-    characteristicLengthsNm: {
-      l_ex_nm: lExNm,
-      delta_w_nm: deltaWNm,
-    },
-  };
+  return translation(outLines, resolvedIntegrator);
 }
 
 export function analyzeMx3Source(
@@ -2493,7 +2688,9 @@ export async function translateMx3WithAstBridge(
       grid_size: detailed.response.detected_grid,
       cell_size_m: detailed.response.detected_cell_m,
       stages_detected: detailed.response.stages_detected,
+      ...(detailed.response.static_probes_detected != null && { static_probes_detected: detailed.response.static_probes_detected }),
     },
+    ...(detailed.response.static_demag_bindings && { static_demag_bindings: detailed.response.static_demag_bindings }),
     characteristic_lengths_nm: detailed.characteristicLengthsNm,
     heterogeneous_ms: false,
   };
@@ -2530,6 +2727,10 @@ export function bridgeOutputToTranslateResponse(
     detected_grid: asNumericTriple(geom.grid_size),
     detected_cell_m: asNumericTriple(geom.cell_size_m),
     stages_detected: stagesDetected,
+    ...(typeof geom.static_probes_detected === "number" && Number.isInteger(geom.static_probes_detected)
+      && geom.static_probes_detected >= 0 && geom.static_probes_detected <= stagesDetected
+      && { static_probes_detected: geom.static_probes_detected }),
+    ...(normalized.static_demag_bindings && { static_demag_bindings: normalized.static_demag_bindings }),
   };
 }
 
@@ -2575,7 +2776,7 @@ export function buildAssertionsFromMx3BridgeOutput(
     return true;
   });
 
-  if (validExpects.length === 0 && mode === "oracle_mumax3") {
+  if (!bridge.extracted_expects.length && mode === "oracle_mumax3") {
     const magFields = heterogeneousMs
       ? (["mx_volume_weighted", "my_volume_weighted", "mz_volume_weighted"] as const)
       : (["mx_final", "my_final", "mz_final"] as const);
@@ -3549,6 +3750,11 @@ function safePositiveNumber(val: unknown, fallback: number): number {
   return Number.isFinite(num) && num > 0 ? num : fallback;
 }
 
+export function hasOnlyStaticProbes(source: string): boolean {
+  return /^\s*[A-Za-z_]\w*\s*\.\s*(?:stages\s*\.\s*add_)?static_probe\s*\(/m.test(source) &&
+    !/^\s*[A-Za-z_]\w*\s*\.\s*(?:stages\s*\.\s*add_)?(?:run|relax|minimize)\s*\(/m.test(source);
+}
+
 const LLG_ONLY_RELAX_KWARG_RE =
   /^(?:solver|dt|max_error|dt_initial|max_err|dt_min|dt_max|adaptive_timestep|field_refresh|relax_alpha|max_relaxation_time_s|max_pseudotime_s|max_physical_time_s)\s*=/;
 
@@ -3955,6 +4161,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
   const studyMatch = baseStudyPy.match(/^\s*([A-Za-z_]\w*)\s*=\s*fm\.study\s*\(/m);
   const studyVar = studyMatch?.[1] ?? "study";
   const escStudy = escapeRegExpLiteral(studyVar);
+  const staticOnly = hasOnlyStaticProbes(baseStudyPy);
 
   const disc = spec.discretization ?? "fdm";
   const isFem = disc === "fem";
@@ -4058,7 +4265,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
   let spatialRefinementFactor: number | null = null;
 
   if (sweepName && sweepSi !== null) {
-    if (/^(?:dt|fix_dt|fixdt)$/i.test(sweepName)) {
+    if (TIME_STEP_PARAMETER.test(sweepName)) {
       sweepDtS = sweepSi;
       if (/^\s*DT\s*=\s*[^\n]+$/m.test(code)) {
         code = code.replace(/^(\s*DT\s*=\s*)[^\n]+$/m, `$1${formatScaledNumber(sweepSi)}`);
@@ -4662,15 +4869,16 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       }
     }
 
-    code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS, dtConstUpdated);
+    if (!staticOnly) code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS, dtConstUpdated);
     const explicitDomain = new RegExp(`^\\s*${escStudy}\\.domain_mesh\\s*\\(`, "m").test(code);
     if (!useAutoMesh && !explicitDomain) {
       code = replaceOrInsertCall(
         code,
         new RegExp(`^\\s*${escStudy}\\.build_domain_mesh\\s*\\(`),
         `${studyVar}.build_domain_mesh()`,
-        new RegExp(`^\\s*${escStudy}\\.solver\\s*\\(`),
-        "after",
+        staticOnly ? new RegExp(`^\\s*${escStudy}\\.stages\\.add_static_probe\\s*\\(`)
+          : new RegExp(`^\\s*${escStudy}\\.solver\\s*\\(`),
+        staticOnly ? "before" : "after",
       );
     }
   } else {
@@ -4741,7 +4949,7 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
         "after",
       );
     }
-    code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS, dtConstUpdated);
+    if (!staticOnly) code = updateStudySolverCall(code, studyVar, spec.integrator, sweepDtS, dtConstUpdated);
   }
 
   // 4. Rewrite study.relax / study.stages.add_relax / fm.relax / relax_stage according to spec.relaxation
@@ -4839,11 +5047,18 @@ export function renderVariantPlan(
       ? req.sweep_points
       : [{ label: "baseline", value: Number.NaN }];
   const hasSweep = Boolean(req.sweep_param_name && req.sweep_points && req.sweep_points.length > 0);
+  const timeSweep = hasSweep && TIME_STEP_PARAMETER.test(req.sweep_param_name!.trim());
+  const staticSweepIssue = "Sondy statyczne nie korzystają z kroku czasu. Usuń przemiatanie dt.";
 
   const jobs: RenderedVariantJobPreview[] = [];
   let jobIndex = 0;
 
   if (req.include_mumax3_oracle) {
+    const staticSweep = timeSweep && req.mumax3_include_sweep && (
+      req.reference_mx3
+        ? (analyzeMx3Source(req.reference_mx3).static_probes_detected ?? 0) > 0
+        : hasOnlyStaticProbes(req.study_py)
+    );
     const oraclePoints =
       hasSweep && req.mumax3_include_sweep ? sweepPoints : [sweepPoints[0]!];
     for (const pt of oraclePoints) {
@@ -4864,8 +5079,10 @@ export function renderVariantPlan(
           hasSweep && req.mumax3_include_sweep && Number.isFinite(pt.value) ? pt.value : null,
         sweep_param_unit: hasSweep && req.mumax3_include_sweep ? req.sweep_param_unit ?? null : null,
       };
-      const effectiveScript = generateVariantScript(req.study_py, spec, req.reference_mx3);
+      const effectiveScript = staticSweep ? req.reference_mx3 ?? ""
+        : generateVariantScript(req.study_py, spec, req.reference_mx3);
       const legality = checkSolverSpecLegality(spec);
+      const blockReason = !legality.supported ? legality.reason : staticSweep ? staticSweepIssue : null;
       jobs.push({
         job_index: jobIndex,
         node_id: `oracle-${jobIndex}`,
@@ -4877,8 +5094,8 @@ export function renderVariantPlan(
           : "reference.mx3",
         script_source: "reference_mx3",
         effective_script: effectiveScript,
-        blocked: !legality.supported,
-        block_reason: legality.supported ? null : legality.reason,
+        blocked: blockReason !== null,
+        block_reason: blockReason,
         target_environment_id: "env-mumax3-oracle",
         preferred_worker_hint: chooseWorkerHint(spec, availableNodes),
         cache_policy: req.mumax3_force_rerun
@@ -4890,6 +5107,7 @@ export function renderVariantPlan(
 
   for (const variant of req.variants) {
     if (!variant.enabled) continue;
+    const staticSweep = timeSweep && hasOnlyStaticProbes(variant.override_script || req.study_py);
     for (const pt of sweepPoints) {
       jobIndex += 1;
       const sweepActive = hasSweep && Number.isFinite(pt.value);
@@ -4906,6 +5124,7 @@ export function renderVariantPlan(
         effective_script_source: variant.override_script ? "user_override" : "auto_generated",
       };
       const legality = checkSolverSpecLegality(mergedSpec);
+      const blockReason = !legality.supported ? legality.reason : staticSweep ? staticSweepIssue : null;
       const effectiveScript = variant.override_script
         ? variant.override_script
         : generateVariantScript(req.study_py, mergedSpec, req.reference_mx3);
@@ -4920,8 +5139,8 @@ export function renderVariantPlan(
         script_filename: `variants/${safeVariantSlug}${safePtSlug}.py`,
         script_source: variant.override_script ? "user_override" : "auto_generated",
         effective_script: effectiveScript,
-        blocked: !legality.supported,
-        block_reason: legality.supported ? null : legality.reason,
+        blocked: blockReason !== null,
+        block_reason: blockReason,
         target_environment_id: solverSpecToEnvironmentId(mergedSpec),
         preferred_worker_hint: chooseWorkerHint(mergedSpec, availableNodes),
         cache_policy: `Klucz: commit + spec (${mergedSpec.discretization ?? "fdm"}/${mergedSpec.device}/${mergedSpec.precision}) + skrypt`,

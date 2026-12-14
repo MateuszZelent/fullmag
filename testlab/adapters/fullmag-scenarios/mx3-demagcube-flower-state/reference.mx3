@@ -1,4 +1,4 @@
-// Canonical MuMax3 3D Ferromagnetic Cube Flower-State Demagnetization Benchmark (mx3-demagcube)
+// Canonical MuMax3 3D Ferromagnetic Cube Flower-State Demagnetization Benchmark (mx3-demagcube-flower-state)
 // 100 x 100 x 100 nm Permalloy cube (Ms = 800 kA/m, Aex = 13 pJ/m) relaxing from +z into the symmetric flower state.
 
 SetGridsize(20, 20, 20)

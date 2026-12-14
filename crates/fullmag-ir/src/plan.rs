@@ -854,6 +854,9 @@ pub struct ResolvedSolvedAntennaDriveBasisIR {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TimeStageContextIR {
+    /// Only an explicit observation can consume a zero execution horizon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_field_probe: Option<crate::StaticFieldProbeIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_stage_id: Option<String>,
     #[serde(default)]

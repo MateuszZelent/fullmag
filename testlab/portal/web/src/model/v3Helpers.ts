@@ -14,6 +14,7 @@ import type {
   RenderedVariantJobPreview,
   RenderVariantsRequest,
   ScenarioRecord,
+  SolverDevice,
   SolverEngineKind,
   StudyCheckoutTrendsResponse,
   StudyResultsComparisonResponse,
@@ -1094,6 +1095,37 @@ export function mx3ComparisonIssue(ex: Mx3ExpectExpression): string | null {
   return null;
 }
 
+/** Importability describes the source, independently of saved or edited assertions and run verdicts. */
+export function mx3ImportSummary(translation: Pick<Mx3TranslateResponse,
+  "extracted_expects" | "stages_detected" | "static_probes_detected" | "diagnostics" | "fidelity_status"
+>) {
+  const total = translation.extracted_expects.length;
+  const skipped = translation.extracted_expects.filter(ex => mx3ComparisonIssue(ex) !== null).length;
+  const staticProbes = translation.static_probes_detected ?? 0;
+  return {
+    total, eligible: total - skipped, skipped, staticProbes,
+    otherStages: translation.stages_detected - staticProbes,
+    needsReview: skipped > 0 || translation.diagnostics.length > 0 || translation.fidelity_status !== "verified",
+  };
+}
+
+/** The AST bridge can return a Python error stub even when parsing failed. */
+export function mx3ImportFailure(translation: Pick<Mx3TranslateResponse, "diagnostics" | "study_py">): string | null {
+  const issue = translation.diagnostics.find(d => d.construct === "parse_or_interpret");
+  if (!issue && translation.study_py.trim() && !/^raise (?:SystemExit|ValueError)\(/m.test(translation.study_py)) {
+    return null;
+  }
+  const first = issue ?? translation.diagnostics[0];
+  const location = first?.line ? `Linia ${first.line} · ` : "";
+  const index = first?.message.match(/Vector index out of range:\s*(-?\d+)/i)?.[1];
+  if (index) return `${location}Indeks ${index} jest poza zakresem. Wybierz składową 0, 1 lub 2.`;
+  return location + (first?.message.replace(/^line \d+:\s*/i, "") || "Nie udało się przetłumaczyć pliku .mx3.");
+}
+
+export function mx3ScriptConflict(current: string, generated: string): boolean {
+  return current.trim().length > 0 && current !== generated;
+}
+
 export function mx3ExpectsToWizardCriteria(
   expects: readonly Mx3ExpectExpression[],
 ): WizardCriterionDraft[] {
@@ -1261,4 +1293,138 @@ export function createMx3TranslationScope() {
     },
     invalidate() { revision += 1; },
   };
+}
+
+export interface RunDeviceSnapshot {
+  readonly device?: SolverDevice | null;
+  readonly confirmed_gpu_model?: string | null;
+  readonly confirmed_gpu_uuid?: string | null;
+  readonly allocated_gpu_uuid?: string | null;
+  readonly gpu_model?: string | null;
+  readonly vram_peak_bytes?: number | null;
+  readonly requested_solver_spec?: { readonly device?: SolverDevice | null } | null;
+  readonly resolved_solver_spec?: {
+    readonly device?: SolverDevice | null;
+    readonly gpu_model?: string | null;
+    readonly gpu_name?: string | null;
+  } | null;
+}
+
+export interface AttemptDeviceSnapshot {
+  readonly device?: SolverDevice | null;
+  readonly confirmed_gpu_model?: string | null;
+  readonly confirmed_gpu_uuid?: string | null;
+  readonly allocated_gpu_uuid?: string | null;
+  readonly requested_solver_spec?: { readonly device?: SolverDevice | null } | null;
+  readonly resolved_solver_spec?: {
+    readonly device?: SolverDevice | null;
+    readonly gpu_model?: string | null;
+    readonly gpu_name?: string | null;
+  } | null;
+  readonly telemetry?: {
+    readonly vram_peak_bytes?: number | null;
+  } | null;
+}
+
+export function resolveEffectiveRunDevice(
+  run: RunDeviceSnapshot | null | undefined,
+  attempt?: AttemptDeviceSnapshot | null,
+): { device: "cpu" | "gpu"; gpuLabel: string | null } {
+  const resolvedSpec = attempt?.resolved_solver_spec ?? run?.resolved_solver_spec ?? null;
+  const requestedSpec = attempt?.requested_solver_spec ?? run?.requested_solver_spec ?? null;
+  const explicitDevice =
+    resolvedSpec?.device ??
+    attempt?.device ??
+    run?.device ??
+    requestedSpec?.device ??
+    null;
+  const vramPeakBytes = attempt?.telemetry?.vram_peak_bytes ?? run?.vram_peak_bytes ?? 0;
+  const hasGpuEvidence = Boolean(
+    attempt?.confirmed_gpu_model ||
+      run?.confirmed_gpu_model ||
+      attempt?.confirmed_gpu_uuid ||
+      attempt?.allocated_gpu_uuid ||
+      run?.confirmed_gpu_uuid ||
+      run?.allocated_gpu_uuid,
+  );
+  const device: "cpu" | "gpu" =
+    explicitDevice === "cpu" || explicitDevice === "gpu"
+      ? explicitDevice
+      : (vramPeakBytes ?? 0) > 0 || hasGpuEvidence
+        ? "gpu"
+        : "cpu";
+
+  if (device === "cpu") {
+    return { device: "cpu", gpuLabel: null };
+  }
+
+  for (const candidate of [
+    attempt?.confirmed_gpu_model,
+    run?.confirmed_gpu_model,
+    resolvedSpec?.gpu_model,
+    resolvedSpec?.gpu_name,
+    run?.gpu_model,
+  ]) {
+    const trimmed = typeof candidate === "string" ? candidate.trim() : "";
+    if (trimmed && !/^(?:GPU-|MIG-)/i.test(trimmed)) {
+      return { device: "gpu", gpuLabel: trimmed };
+    }
+  }
+  return { device: "gpu", gpuLabel: null };
+}
+
+export function resolveChannelDisplayDevice(ch: {
+  readonly device?: SolverDevice | null;
+  readonly requested_device?: SolverDevice | null;
+  readonly gpu_model?: string | null;
+  readonly gpu_uuid?: string | null;
+  readonly vram_peak_bytes?: number | null;
+}): { device: SolverDevice | null; gpuLabel: string | null } {
+  if (ch.device === "cpu") {
+    return { device: "cpu", gpuLabel: null };
+  }
+  if (ch.device === "gpu") {
+    const resolved = resolveEffectiveRunDevice(
+      {
+        device: "gpu",
+        confirmed_gpu_model: ch.gpu_model,
+        confirmed_gpu_uuid: ch.gpu_uuid,
+      },
+      {
+        telemetry: { vram_peak_bytes: ch.vram_peak_bytes },
+        confirmed_gpu_model: ch.gpu_model,
+        confirmed_gpu_uuid: ch.gpu_uuid,
+      },
+    );
+    return { device: "gpu", gpuLabel: resolved.gpuLabel };
+  }
+  const hasConfirmedGpuIdentity = Boolean(ch.gpu_model?.trim() || ch.gpu_uuid?.trim());
+  if (!hasConfirmedGpuIdentity) {
+    return { device: null, gpuLabel: null };
+  }
+  const resolved = resolveEffectiveRunDevice(
+    {
+      device: null,
+      resolved_solver_spec: ch.gpu_model ? { gpu_model: ch.gpu_model } : null,
+      confirmed_gpu_model: ch.gpu_model,
+      confirmed_gpu_uuid: ch.gpu_uuid,
+    },
+    {
+      telemetry: { vram_peak_bytes: ch.vram_peak_bytes },
+      confirmed_gpu_model: ch.gpu_model,
+      confirmed_gpu_uuid: ch.gpu_uuid,
+    },
+  );
+  return { device: resolved.device, gpuLabel: resolved.gpuLabel };
+}
+
+export function formatCheckoutGroupBadge(groupKey: string | null | undefined): string {
+  const clean = (groupKey ?? "").trim().replace(/\.+$/, "");
+  if (!clean) return "—";
+  if (/^run:/i.test(clean)) {
+    const runId = clean.replace(/^(?:run:)+/i, "").trim();
+    if (!runId) return "—";
+    return runId.length > 14 ? `${runId.slice(0, 14)}…` : runId;
+  }
+  return clean.slice(0, 8);
 }

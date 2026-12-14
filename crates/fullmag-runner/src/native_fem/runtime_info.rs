@@ -676,6 +676,19 @@ impl NativeFemGpuExecutionReceipt {
         })
     }
 
+    pub(crate) fn into_static_probe_provenance(
+        self,
+        requested: &str,
+        quantity: fullmag_ir::StaticFieldQuantityIR,
+    ) -> Result<FemGpuExecutionReceipt, RunError> {
+        let mut accounting = self.into_provenance(requested);
+        accounting.executed = "cuda_fem_static_probe".into();
+        accounting.integrator = "not_used".into();
+        crate::fem::execution_receipt::validate_static_probe_receipt(&accounting, quantity)
+            .map_err(|error| receipt_error(error.token()))?;
+        Ok(accounting)
+    }
+
     pub(crate) fn into_provenance(self, requested: &str) -> FemGpuExecutionReceipt {
         let resolved = execution_class_name(self.execution_class);
         let executed = if self.accepted_step_count == 0 {
@@ -1083,6 +1096,35 @@ mod tests {
         let mut unterminated = bem_provenance_fixture();
         unterminated.operator_mode = [b'x' as std::ffi::c_char; 64];
         assert!(NativeFemDemagFemBemProvenance::from_ffi(unterminated).is_err());
+    }
+
+    #[test]
+    fn static_field_probe_requires_device_operators_and_no_time_advance() {
+        use fullmag_ir::StaticFieldQuantityIR::Demag;
+        let mut raw = execution_receipt_fixture();
+        let fields = ffi::FULLMAG_FEM_GPU_OPERATOR_LLG_RHS
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_REDUCTIONS
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_RHS
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_SOLVE
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_RECOVERY
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_PRECONDITIONER;
+        raw.required_operator_mask = fields;
+        raw.resolved_device_operator_mask = fields;
+        raw.executed_device_operator_mask = fields;
+        raw.accepted_step_count = 0;
+        let probe = |raw| NativeFemGpuExecutionReceipt::from_ffi(raw).unwrap()
+            .into_static_probe_provenance("strict_device", Demag);
+        let receipt = probe(raw).unwrap();
+        assert_eq!(receipt.executed, "cuda_fem_static_probe");
+        assert!(receipt.validate_strict_device().is_err());
+        raw.accepted_step_count = 1;
+        assert!(probe(raw).is_err());
+        raw.accepted_step_count = 0;
+        raw.executed_device_operator_mask &= !ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_RECOVERY;
+        assert!(probe(raw).is_err());
+        raw.resolved_device_operator_mask = raw.executed_device_operator_mask;
+        raw.required_operator_mask = raw.executed_device_operator_mask;
+        assert!(probe(raw).is_err());
     }
 
     #[test]

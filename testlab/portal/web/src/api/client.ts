@@ -58,10 +58,18 @@ import type {
   TestPipelineRecord,
   TestSuiteInput,
   TestSuiteRecord,
+  UiGuardianPolicy,
+  UiRecorderBackgroundTracking,
+  UiRecorderSealModifier,
+  UiRecorderSessionMode,
+  UiRecorderSessionRecord,
+  UiSeedSpec,
+  UiStageSpec,
   ValidationCacheLookupResult,
   ValidationIssue,
   VersionActivationRecord,
   VersionQualificationRecord,
+  WebGlProfile,
   WorkerRegistrationRecord,
   WorkerType,
 } from "@testlab/contracts";
@@ -173,7 +181,19 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
         parsed = candidate as Record<string, unknown>;
       }
     } catch {
-      parsed = { error: text.slice(0, 300) };
+      if (/^\s*<(?:!doctype|html|head|body)\b/i.test(text)) {
+        const titleMatch = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        const cleanTitle = titleMatch?.[1]?.replace(/\s+/g, " ").trim() ?? "";
+        parsed = {
+          error: cleanTitle
+            ? cleanTitle.includes(String(response.status))
+              ? `HTTP ${cleanTitle}`
+              : `HTTP ${response.status} (${cleanTitle})`
+            : `HTTP ${response.status}`,
+        };
+      } else {
+        parsed = { error: text.slice(0, 300) };
+      }
     }
   }
 
@@ -182,10 +202,12 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
     if (response.status === 401 && code === "AUTH_REQUIRED" && unauthorizedHandler) {
       unauthorizedHandler();
     }
+    const rawMessage = typeof parsed.error === "string" ? parsed.error.trim() : "";
+    const formattedMessage = rawMessage || `HTTP ${response.status}`;
     throw new ApiClientError(
       response.status,
       code,
-      typeof parsed.error === "string" ? parsed.error : `HTTP ${response.status}`,
+      formattedMessage,
       Array.isArray(parsed.issues) ? (parsed.issues as ValidationIssue[]) : [],
     );
   }
@@ -1010,5 +1032,71 @@ export const testlabApi = {
       },
     );
     return res.evaluation;
+  },
+
+  // ── FullMagValid v4: Mode A / Mode B Interactive UI Stage Recorder ──
+
+  async createUiRecorderSession(input: {
+    scenario_id: string;
+    base_version_id?: string | null;
+    mode?: UiRecorderSessionMode;
+    node_id?: string | null;
+    environment_id?: string | null;
+    target_commit_sha?: string;
+    webgl_profile?: WebGlProfile;
+    viewport_spec?: string;
+    seal_modifier?: UiRecorderSealModifier;
+    background_tracking?: UiRecorderBackgroundTracking;
+  }): Promise<{ session: UiRecorderSessionRecord; ws_client_path: string }> {
+    return apiRequest("/api/ui-recorder/sessions", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  async getUiRecorderSession(recorderSessionId: string): Promise<UiRecorderSessionRecord> {
+    const res = await apiRequest<{ session: UiRecorderSessionRecord }>(
+      `/api/ui-recorder/sessions/${encodeURIComponent(recorderSessionId)}`,
+    );
+    return res.session;
+  },
+
+  async closeUiRecorderSession(recorderSessionId: string): Promise<UiRecorderSessionRecord> {
+    const res = await apiRequest<{ session: UiRecorderSessionRecord }>(
+      `/api/ui-recorder/sessions/${encodeURIComponent(recorderSessionId)}`,
+      { method: "DELETE" },
+    );
+    return res.session;
+  },
+
+  async saveUiRecorderSessionVersion(
+    recorderSessionId: string,
+    input: {
+      title?: string;
+      goal?: string;
+      ui_seed?: UiSeedSpec | null;
+      ui_stages?: readonly UiStageSpec[];
+      ui_guardian_policy?: UiGuardianPolicy | null;
+      webgl_profile?: WebGlProfile;
+      package_files?: Readonly<Record<string, string>>;
+      existing_spec_source?: string;
+      allow_drop_custom_blocks?: boolean;
+      publish_candidate?: boolean;
+      close_session?: boolean;
+    } = {},
+  ): Promise<{
+    scenario: ScenarioDetailRecord;
+    version: ScenarioVersionRecord;
+    compiled_spec: string;
+    preserved_block_ids: readonly string[];
+    session: UiRecorderSessionRecord;
+  }> {
+    return apiRequest(
+      `/api/ui-recorder/sessions/${encodeURIComponent(recorderSessionId)}/save-version`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
   },
 };

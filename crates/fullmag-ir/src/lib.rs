@@ -64,6 +64,8 @@ pub mod spin_transport;
 pub mod transport_identity;
 pub mod antenna_lead_preparation;
 pub mod study;
+mod static_field_probe;
+pub use static_field_probe::{StaticFieldProbeIR, StaticFieldQuantityIR, STATIC_FIELD_PROBE_KEY};
 pub mod study_v04;
 mod v04_material_wire;
 mod v04_spectral_wire;
@@ -1021,6 +1023,9 @@ impl ProblemIR {
         require_qualified_execution: bool,
     ) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        if let Err(error) = self.static_field_probe() {
+            errors.push(error);
+        }
 
         if self.ir_version.trim().is_empty() {
             errors.push("ir_version must not be empty".to_string());
