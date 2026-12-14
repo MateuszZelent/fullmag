@@ -149,6 +149,8 @@ pub(crate) enum LaunchedByArg {
 #[derive(Subcommand)]
 pub(crate) enum Command {
     Doctor,
+    /// Serve FullMag API (and optionally static WebUI + runtime service) for local or remote/PCSS deployments
+    Serve(ServeCli),
     /// Launch desktop UI shell
     Ui(UiCli),
     #[command(subcommand)]
@@ -402,6 +404,73 @@ impl From<SaveProfileArg> for fullmag_session::SaveProfile {
             SaveProfileArg::Archive => fullmag_session::SaveProfile::Archive,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ServeModeArg {
+    Local,
+    Remote,
+    #[value(name = "remote-controlled")]
+    RemoteControlled,
+}
+
+impl ServeModeArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::RemoteControlled => "remote-controlled",
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+pub(crate) struct ServeCli {
+    /// Server deployment mode (local, remote, or remote-controlled)
+    #[arg(long, value_enum, default_value_t = ServeModeArg::Remote)]
+    pub mode: ServeModeArg,
+    /// TCP bind IP address (defaults to 127.0.0.1 for local, 0.0.0.0 for remote/remote-controlled)
+    #[arg(long, value_name = "IP")]
+    pub bind: Option<String>,
+    /// TCP bind port (defaults to FULLMAG_API_PORT or 8081)
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+    /// Primary server data root directory for projects, scripts, results, and session files
+    #[arg(long, value_name = "PATH")]
+    pub data_root: Option<PathBuf>,
+    /// Additional allowed server data root directory (repeatable)
+    #[arg(long = "extra-data-root", value_name = "PATH")]
+    pub extra_data_roots: Vec<PathBuf>,
+    /// Node-local POSIX state root for SessionStore, CAS, locks, and temp staging
+    #[arg(long, value_name = "PATH")]
+    pub state_root: Option<PathBuf>,
+    /// Node-local POSIX directory for workspace.db (defaults to state-root)
+    #[arg(long, value_name = "PATH")]
+    pub workspace_state_dir: Option<PathBuf>,
+    /// Maximum streaming multipart upload size in bytes (1 MiB ..= 16 GiB, default 512 MiB)
+    #[arg(long, value_name = "BYTES")]
+    pub max_upload_bytes: Option<u64>,
+    /// Static Control Room WebUI bundle directory (rejected in remote-controlled mode)
+    #[arg(long, value_name = "PATH")]
+    pub static_web_dir: Option<PathBuf>,
+    /// Environment variable name supplying the Bearer auth token
+    #[arg(long, value_name = "VAR", default_value = "FULLMAG_API_AUTH_TOKEN")]
+    pub auth_token_env: String,
+    /// Generate a cryptographically random 256-bit Bearer token and print it once (or write to --auth-token-file)
+    #[arg(long, default_value_t = false)]
+    pub generate_auth_token: bool,
+    /// Write the generated auth token to a mode-0600 file instead of printing it on stderr
+    #[arg(long, value_name = "PATH", requires = "generate_auth_token")]
+    pub auth_token_file: Option<PathBuf>,
+    /// Comma-separated allowed CORS origins for cross-origin browser access
+    #[arg(long, value_name = "ORIGINS")]
+    pub cors_allow_origins: Option<String>,
+    /// Explicitly allow non-loopback startup without Bearer auth (only behind an authenticating OAuth proxy)
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_no_auth: bool,
+    /// Disable supervision of fullmag-runtime-service and run fullmag-api standalone
+    #[arg(long, default_value_t = false)]
+    pub no_runtime_service: bool,
 }
 
 #[derive(Parser, Debug)]

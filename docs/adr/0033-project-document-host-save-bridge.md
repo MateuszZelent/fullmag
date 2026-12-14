@@ -80,3 +80,27 @@ przywrócić drugiego writera ani cichego zapisu HTTP.
 - `pnpm --dir apps/control-room typecheck` oraz ESLint zmienionych plików:
   PASS;
 - fizyczny Tauri/browser smoke: `NOT VERIFIED`.
+
+## Amendment (2026-12-14): Server-Side Project I/O within DataRootPolicy
+
+**Status:** accepted for implementation (scoped amendment to ADR 0033)
+
+**Kontekst poprawki:**
+Pierwotna reguła ADR 0033 („HTTP nie przyjmuje ścieżki hosta i nie publikuje celu plikowego”) zakładała architekturę wyłącznie lokalną (desktop Tauri + loopback `fullmag-api` współdzielące ten sam dysk). Przy migracji backendu na zdalne serwery obliczeniowe PCSS / MicroLab — zarówno w trybie `remote` (same-origin WebUI + API na PCSS), jak i `remote-controlled` (headless `fullmag-api` sterowany przez Remote Tab z lokalnego desktopu Tauri lub przeglądarki) — projekty `.fms` rezydują w przestrzeni dyskowej serwera, a lokalny mostek Tauri nie ma do nich dostępu.
+
+**Zakresowana zmiana decyzji:**
+1. `fullmag-api` udostępnia jawne endpointy serwerowego odczytu, zapisu, zapisu jako, rejestracji wyniku i transferu `.fms` (`/v2/persistence/projects/open-path`, `/save`, `/record-outcome`, `/upload`, `/download`), **wyłącznie dla ścieżek zwalidowanych i uwięzionych w `DataRootPolicy`** (`data_root`, `extra_data_roots`, dedykowany `session_dir` aktywnej sesji). W trybach `remote` i `remote-controlled` blokada korzenia (`browse_root_locked = true`) jest niewyłączalna; każda próba ucieczki (`..`, symlinki poza dozwolone korzenie, ścieżki spoza `DataRootPolicy`) kończy się deterministycznym błędem `403 path_outside_data_root`.
+2. Rozszerzamy `crates/fullmag-application` (`RepositoryCommitRequest`, `FileProjectRepository::commit`, `ProjectApplication::save_as`) o jawny typ `CommitOverwritePolicy` (`CreateOnly`, `UpdateExistingSameProject`, `ReplaceExistingWritableProject`), umożliwiający kontrolowany serwerowy `Save As` z nadpisaniem bez omijania warstwy repozytorium.
+3. Po stronie klienta desktopowego (Tauri) wywołania natywnego mostka FS (`open_project_archive_dialog`, `save_project_archive`, `project_record_outcome`) są uruchamiane **wyłącznie**, gdy fail-closed predykat `canUseLocalDesktopFs(runtimeContext)` zwraca `true` (`hasTauriBridge && !isExplicitRemote && isLoopbackApiBase && serverMode === "local"`). W trybach zdalnych oraz przed rozwiązaniem `public-context` (`serverMode === "unknown"`) klient zawsze korzysta z serwerowego flow (`ServerFileBrowserDialog` + `storageLocation.kind === "server"`).
+
+**Zachowane niezmienniki ADR 0033 (bez żadnych wyjątków):**
+1. **Jedyny właściciel formatu i zapisu:** wszystkie serwerowe operacje Open, Save, Save As i Record Outcome przechodzą przez `ProjectApplication<FileProjectRepository>`; zakaz tworzenia drugiego serializera ZIP/JSON. Współdzielona logika zapisu `project/provenance.json` i miniaturki (`project/preview/thumb.png`) rezyduje w jednym module `fullmag-workspace-inspect::provenance`.
+2. **Open bez skutków ubocznych (ADR 0033, ADR 0039, ADR 0091 R1):** otwarcie `.fms` przez `open-path` lub `upload` wyłącznie parsuje i waliduje archiwum (oraz materializuje osadzone zasoby STL w prywatnym cache); nigdy nie uruchamia Pythona, solvera ani sesji runtime.
+3. **Separacja tożsamości:** `ProjectId` ≠ `SessionId` ≠ `server_path`.
+4. **Create-only, optimistic concurrency i bezpieczne nadpisanie Save As:**
+   - pierwszy zapis na nowej ścieżce jest create-only (`409 file_already_exists` bez jawnego `overwrite: true`);
+   - zapis in-place (`save_as: false`) egzekwuje zgodność `(expected_project_id, expected_revision)` pod lockiem `.fullmag-writer.lock` (`409 project_revision_conflict` / `409 project_identity_conflict`);
+   - `CommitOverwritePolicy::ReplaceExistingWritableProject` pod lockiem `.fullmag-writer.lock` **bezwarunkowo odmawia nadpisania** symlinków/reparse points, projektów tylko do odczytu o nowszym schemacie (`can_write == false` → `409 project_read_only`) oraz dowolnych plików niebędących poprawnym, zapisywalnym projektem FullMag `.fms` (`409 target_not_writable_project`); zamiana innego zapisywalnego projektu wymaga jawnego `force_replace_different_project: true`.
+5. **Atomowość, ochrona przed symlinkami i uczciwe `DurabilityGuarantee`:** `FileProjectRepository` zachowuje `.fullmag-writer.lock`, staging `.part`, `sync_all`, atomowy `rename`, odrzucanie symlinków na każdym komponencie ścieżki oraz uczciwe `power_loss_qualified: false` na współdzielonych systemach plików HPC (NFS/Lustre/GPFS) i Windows.
+6. **Dyskryminacja manifestu `.fms` (ADR 0038):** czyste archiwa sesji (`manifest/session.json` bez `manifest/project.json` i bez `manifest/workspace.json`) zwracają `422 session_archive_requires_import`, podczas gdy starsze projekty zawierające `manifest/workspace.json` zachowują ścieżkę migracji `parse_legacy_archive`.
+7. **Nieznany schemat pozostaje read-only:** dokumenty z `can_write == false` nie mogą zostać nadpisane ani przez Save, ani przez Save As (`force_replace_different_project: true`).
