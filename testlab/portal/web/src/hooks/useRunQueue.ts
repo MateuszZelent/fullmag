@@ -202,6 +202,7 @@ export function useRunQueue({ enabled, active, docked, search, selectedId }: {
   return {
     ...page,
     allRuns,
+    appendingOlder: prefixRuns.length > 0,
     recent: recent.data.runs,
     recentError: recent.error,
     recentPending: recent.pending,

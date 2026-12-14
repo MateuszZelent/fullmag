@@ -120,8 +120,10 @@ export function resolveStageApiBaseUrl(
   const candidates: Array<string | undefined> = [
     ctx?.apiBaseUrl,
     ctx?.scopeTracker?.getApiBaseUrl?.(),
-    process.env.TESTLAB_UI_TARGET_URL,
     process.env.CONTROL_ROOM_API_BASE,
+    process.env.CONTROL_ROOM_API_BASE_URL,
+    process.env.TESTLAB_TARGET_OBSERVER_URL,
+    process.env.TESTLAB_UI_TARGET_URL,
   ];
 
   for (const candidate of candidates) {

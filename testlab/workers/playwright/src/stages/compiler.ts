@@ -358,6 +358,7 @@ export function compileUiStagesToPlaywrightSpec(
   lines.push("    runtimeCollector.detach();");
   lines.push("  });");
   lines.push("  const stageCtx: StageExecutionContext = {");
+  lines.push("    apiBaseUrl: env?.CONTROL_ROOM_API_BASE ?? env?.TESTLAB_TARGET_OBSERVER_URL,");
   lines.push("    packageDir: env?.TESTLAB_PACKAGE_DIR ?? testInfo.project.testDir,");
   lines.push("    runtimeCollector,");
   lines.push("  };");

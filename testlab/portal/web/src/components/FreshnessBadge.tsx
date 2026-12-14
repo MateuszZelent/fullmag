@@ -12,6 +12,7 @@ import { useState } from "react";
 import type { ScenarioFreshnessRecord } from "@testlab/contracts";
 import {
   formatAgeHours,
+  formatPolishCount,
   getFreshnessVisualMeta,
   shortSha,
 } from "../model/v2Helpers";
@@ -90,7 +91,9 @@ export function FreshnessBadge({
             {freshness?.commits_behind !== null &&
             freshness?.commits_behind !== undefined &&
             freshness.commits_behind > 0 ? (
-              <span className="tl-pill tl-pill--mono">+{freshness.commits_behind} commitów</span>
+              <span className="tl-pill tl-pill--mono">
+                +{formatPolishCount(freshness.commits_behind, ["commit", "commity", "commitów"])}
+              </span>
             ) : null}
           </div>
         </div>

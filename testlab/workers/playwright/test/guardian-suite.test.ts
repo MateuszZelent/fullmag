@@ -1206,4 +1206,86 @@ test("Fix Round 1 (Minor #1 & #2): 1px glyph fringe dilation prevents anti-alias
   );
 });
 
+test("Final Fix Wave (Minor #3): WEBGL_CONTEXT_LOST_AFTER_MATRIX_RESTORE only fires when restore itself causes new WebGL context loss beyond preRestoreLostCount", async () => {
+  const artifactDir = mkdtempSync(path.join(tmpdir(), "fmv-guardian-prerestore-"));
+  try {
+    let lostCount = 1; // Prior stage had 1 recovered context loss before this matrix sweep started
+    let auditCallIndex = 0;
+    let incrementOnRestore = false;
+
+    const fakePage = {
+      url: () => "http://127.0.0.1:8080/workspace",
+      viewportSize: () => ({ width: 1440, height: 900 }),
+      setViewportSize: async () => {},
+      emulateMedia: async () => {},
+      screenshot: async () => createSolidOrTwoTonePng({ width: 16, height: 16, fillPixel: () => [30, 35, 50, 255] }),
+      on: () => {},
+      off: () => {},
+      evaluate: async (_fn: unknown, arg?: { guardianOp?: string }) => {
+        if (arg?.guardianOp === "collectDomAudit") {
+          auditCallIndex += 1;
+          const currentLost = incrementOnRestore && auditCallIndex >= 2 ? lostCount + 1 : lostCount;
+          return {
+            innerWidth: 1280,
+            innerHeight: 800,
+            scrollWidth: 1280,
+            isCoarsePointer: false,
+            theme: "dark",
+            reducedTransparency: false,
+            glassTextTargets: [],
+            corruptedTexts: [],
+            overflowCandidates: [],
+            siblingGroups: [],
+            landmarks: [],
+            controls: [],
+            hasNonEmptyScene: false,
+            webglContextLostCount: currentLost,
+            webglHealth: {
+              hasContext: true,
+              isContextLost: false,
+              renderer: "SwiftShader",
+              drawingBuffer: [1280, 800],
+            },
+            canvasRect: { x: 0, y: 0, width: 1280, height: 800 },
+            charts: [],
+            frameDeltasMs: [16],
+            stuckLoadingSelectors: [],
+          };
+        }
+        return { theme: "dark", reducedTransparency: false };
+      },
+    };
+
+    // Sweep 1: webglContextLostCount stays at 1 before and after restore -> NO WEBGL_CONTEXT_LOST_AFTER_MATRIX_RESTORE
+    const noNewLossReport = await GuardianSuite.run(fakePage as any, {
+      stageId: "stage_2",
+      mode: "full_matrix",
+      policy: { viewports: ["1280x800"], themes: ["dark"], check_reduced_transparency: false },
+      artifactDir,
+      skipAxeScan: true,
+    });
+    assert.equal(
+      noNewLossReport.findings.some((f) => f.code === "WEBGL_CONTEXT_LOST_AFTER_MATRIX_RESTORE"),
+      false,
+    );
+
+    // Sweep 2: restore increments webglContextLostCount from 1 -> 2 -> FIRES WEBGL_CONTEXT_LOST_AFTER_MATRIX_RESTORE
+    auditCallIndex = 0;
+    incrementOnRestore = true;
+    const newLossReport = await GuardianSuite.run(fakePage as any, {
+      stageId: "stage_3",
+      mode: "full_matrix",
+      policy: { viewports: ["1280x800"], themes: ["dark"], check_reduced_transparency: false },
+      artifactDir,
+      skipAxeScan: true,
+    });
+    assert.equal(
+      newLossReport.findings.some((f) => f.code === "WEBGL_CONTEXT_LOST_AFTER_MATRIX_RESTORE"),
+      true,
+    );
+  } finally {
+    rmSync(artifactDir, { recursive: true, force: true });
+  }
+});
+
 

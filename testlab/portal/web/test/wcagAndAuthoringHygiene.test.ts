@@ -212,5 +212,7 @@ test("workspace budget on 1440x900 keeps >= 580px stage height, 600px split-edit
     new URL("../src/components/RunPipelineView.tsx", import.meta.url),
     "utf8",
   );
-  assert.ok(runPipelineSrc.includes("← Wróć do badania"));
+  assert.ok(runPipelineSrc.includes("<ArrowLeft"));
+  assert.ok(runPipelineSrc.includes("<span>Wróć do badania</span>"));
+  assert.equal(runPipelineSrc.includes("← Wróć do badania"), false);
 });

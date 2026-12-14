@@ -84,6 +84,7 @@ import {
   type FidelityStatusKind,
   type Field3dCloseAssertion,
   type FrozenScenarioPin,
+  type FunctionalVerdict,
   type GitHubIssueLinkRecord,
   type GpuDeviceDescriptor,
   type GpuDeviceTelemetrySummary,
@@ -206,6 +207,7 @@ import {
 } from "@testlab/contracts";
 import {
   alignAndCompareSeries,
+  composeUiAttemptVerdict,
   computeObservedConvergenceOrder,
   evaluateAttemptVerdict,
   evaluateConvergenceOrder,
@@ -9614,6 +9616,7 @@ export class TestLabStore {
       }
 
       let finalVerdict: Verdict;
+      let portalUiAssertionVerdict: FunctionalVerdict | null = null;
       let evaluationReasons: string[] = [...portalIncompleteReasons, ...evidenceReasons];
       if (conflictingOracleId) evaluationReasons.push("TARGET_EXECUTION_ID_MISMATCH");
       if (hasGpuUuidMismatch) {
@@ -9668,6 +9671,19 @@ export class TestLabStore {
             ...evaluation.reasons,
           ]),
         );
+        if (attempt.mode === "ui") {
+          if (evaluation.verdict === "failed") {
+            portalUiAssertionVerdict = "failed";
+          } else if (
+            evaluation.verdict === "incomplete" ||
+            portalIncompleteReasons.length > 0 ||
+            evidenceReasons.length > 0
+          ) {
+            portalUiAssertionVerdict = "incomplete";
+          } else {
+            portalUiAssertionVerdict = "passed";
+          }
+        }
         if (req.status === "failed") {
           finalVerdict = req.verdict === "incomplete" ? "incomplete" : "failed";
         } else if (
@@ -9737,6 +9753,107 @@ export class TestLabStore {
           evaluationReasons.push("WAIVED_EXPLORATORY");
         }
       }
+
+      let persistedFunctionalVerdict: string | null = null;
+      let persistedVisualHygiene: VisualHygieneVerdict | null = null;
+      let persistedGuardianSummaryJson: string | null = null;
+
+      if (attempt.mode === "ui") {
+        const rawSummary =
+          req.guardian_summary &&
+          typeof req.guardian_summary === "object" &&
+          !Array.isArray(req.guardian_summary)
+            ? (req.guardian_summary as Record<string, unknown>)
+            : null;
+        persistedGuardianSummaryJson = rawSummary ? JSON.stringify(rawSummary) : null;
+
+        const summaryHygiene = rawSummary?.visual_hygiene ?? rawSummary?.status;
+        const candidateHygiene = req.visual_hygiene ?? summaryHygiene;
+        const effectiveVisualHygiene: VisualHygieneVerdict =
+          candidateHygiene === "clean" ||
+          candidateHygiene === "warning" ||
+          candidateHygiene === "failed" ||
+          candidateHygiene === "not_applicable"
+            ? candidateHygiene
+            : "not_applicable";
+
+        const uiExecutionStatus =
+          req.status === "cancelled"
+            ? ("cancelled" as const)
+            : finalVerdict === "timed_out"
+              ? ("timed_out" as const)
+              : finalVerdict === "infra_error"
+                ? ("infra_error" as const)
+                : ("completed" as const);
+
+        const reqFunc =
+          req.functional_verdict === "passed" ||
+          req.functional_verdict === "failed" ||
+          req.functional_verdict === "incomplete"
+            ? (req.functional_verdict as FunctionalVerdict)
+            : null;
+
+        let effectiveFunctionalVerdict: FunctionalVerdict;
+        if (uiExecutionStatus !== "completed") {
+          effectiveFunctionalVerdict = reqFunc === "failed" ? "failed" : "incomplete";
+        } else if (
+          laneMismatch ||
+          threePart.fidelityStatus === "diverged" ||
+          threePart.fidelityStatus === "blocked_by_fidelity" ||
+          portalUiAssertionVerdict === "failed" ||
+          reqFunc === "failed"
+        ) {
+          effectiveFunctionalVerdict = "failed";
+        } else if (portalUiAssertionVerdict === "incomplete" || reqFunc === "incomplete") {
+          effectiveFunctionalVerdict = "incomplete";
+        } else if (reqFunc === "passed") {
+          effectiveFunctionalVerdict = "passed";
+        } else {
+          effectiveFunctionalVerdict =
+            finalVerdict === "passed"
+              ? "passed"
+              : finalVerdict === "incomplete"
+                ? "incomplete"
+                : "failed";
+        }
+
+        const guardianPolicy =
+          version?.ui_guardian_policy ?? version?.manifest.ui_guardian_policy ?? null;
+        const failOnWarning = Boolean(guardianPolicy?.fail_on_warning);
+
+        const composedUi = composeUiAttemptVerdict({
+          executionStatus: uiExecutionStatus,
+          functionalVerdict: effectiveFunctionalVerdict,
+          visualHygiene: effectiveVisualHygiene,
+          failOnWarning,
+        });
+
+        const hasExplicitUiVerdictAxes =
+          req.visual_hygiene !== undefined ||
+          req.functional_verdict !== undefined ||
+          req.guardian_summary !== undefined;
+
+        if (hasExplicitUiVerdictAxes && uiExecutionStatus === "completed") {
+          if (
+            threePart.fidelityStatus === "diverged" ||
+            threePart.fidelityStatus === "blocked_by_fidelity" ||
+            laneMismatch
+          ) {
+            finalVerdict = "failed";
+          } else {
+            finalVerdict = composedUi.verdict;
+          }
+          for (const code of composedUi.reasonCodes) {
+            if (!evaluationReasons.includes(code)) {
+              evaluationReasons.push(code);
+            }
+          }
+        }
+
+        persistedFunctionalVerdict = effectiveFunctionalVerdict;
+        persistedVisualHygiene = effectiveVisualHygiene;
+      }
+
       const resolvedSolverSpecJson = req.resolved_solver_spec
         ? JSON.stringify(req.resolved_solver_spec)
         : null;
@@ -9870,6 +9987,9 @@ export class TestLabStore {
                   fidelity_status = ?,
                   fidelity_checks_json = ?,
                   physics_verdict = ?,
+                  functional_verdict = ?,
+                  visual_hygiene = ?,
+                  guardian_summary_json = COALESCE(?, guardian_summary_json),
                   stages_provenance_json = COALESCE(?, stages_provenance_json),
                   fem_gpu_receipt_json = COALESCE(?, fem_gpu_receipt_json),
                   progress_pct = 100,
@@ -9906,6 +10026,9 @@ export class TestLabStore {
           threePart.fidelityStatus,
           fidelityChecksJson,
           threePart.physicsVerdict,
+          persistedFunctionalVerdict,
+          persistedVisualHygiene,
+          persistedGuardianSummaryJson,
           stagesProvenanceJson,
           femGpuReceiptJson,
           provenanceCompleteness,
@@ -9968,6 +10091,9 @@ export class TestLabStore {
                   fidelity_status = ?,
                   fidelity_checks_json = ?,
                   physics_verdict = ?,
+                  functional_verdict = ?,
+                  visual_hygiene = ?,
+                  guardian_summary_json = COALESCE(?, guardian_summary_json),
                   progress_pct = 100,
                   provenance_completeness = ?,
                   missing_provenance_fields_json = ?,
@@ -9996,6 +10122,9 @@ export class TestLabStore {
           threePart.fidelityStatus,
           fidelityChecksJson,
           threePart.physicsVerdict,
+          persistedFunctionalVerdict,
+          persistedVisualHygiene,
+          persistedGuardianSummaryJson,
           provenanceCompleteness,
           JSON.stringify(missingProvenanceFields),
           hasCommitMismatch ? 1 : 0,
@@ -20802,6 +20931,58 @@ export class TestLabStore {
         )
         .run(input.status, resultJson, errorCode, errorDetail, now, now, jobId);
 
+      const recorderSessionId =
+        typeof current.payload?.recorder_session_id === "string"
+          ? current.payload.recorder_session_id.trim()
+          : "";
+      if (recorderSessionId && current.lane === "build_up") {
+        if (input.status === "completed") {
+          const resObj = input.result ?? {};
+          const resolvedSlotId =
+            typeof resObj.slot_id === "string" && resObj.slot_id.trim().length > 0
+              ? resObj.slot_id.trim()
+              : current.slot_id;
+          const resolvedCommitSha =
+            typeof resObj.commit_sha === "string" &&
+            /^[0-9a-f]{40}$/i.test(resObj.commit_sha.trim())
+              ? resObj.commit_sha.trim().toLowerCase()
+              : null;
+          this.db
+            .prepare(
+              `UPDATE ui_recorder_sessions
+                  SET slot_id = COALESCE(?, slot_id),
+                      target_commit_sha = CASE
+                        WHEN ? IS NOT NULL AND (target_commit_sha = '' OR UPPER(target_commit_sha) = 'HEAD')
+                        THEN ?
+                        ELSE target_commit_sha
+                      END,
+                      updated_at = ?
+                WHERE recorder_session_id = ?
+                  AND status NOT IN ('closed', 'failed')`,
+            )
+            .run(resolvedSlotId, resolvedCommitSha, resolvedCommitSha, now, recorderSessionId);
+        } else {
+          this.db
+            .prepare(
+              `UPDATE ui_recorder_sessions
+                  SET status = 'failed',
+                      updated_at = ?
+                WHERE recorder_session_id = ?
+                  AND status NOT IN ('closed', 'failed')`,
+            )
+            .run(now, recorderSessionId);
+          this.db
+            .prepare(
+              `UPDATE resource_reservations
+                  SET status = 'released',
+                      released_at = ?
+                WHERE recorder_session_id = ?
+                  AND status IN ('active', 'held_reconciling')`,
+            )
+            .run(now, recorderSessionId);
+        }
+      }
+
       const updated = this.db
         .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
         .get(jobId) as Record<string, unknown>;
@@ -20844,6 +21025,30 @@ export class TestLabStore {
             WHERE job_id = ?`,
         )
         .run(errorCode, errorDetail, now, now, trimmed);
+      const recorderSessionId =
+        typeof current.payload?.recorder_session_id === "string"
+          ? current.payload.recorder_session_id.trim()
+          : "";
+      if (recorderSessionId && current.lane === "build_up") {
+        this.db
+          .prepare(
+            `UPDATE ui_recorder_sessions
+                SET status = 'failed',
+                    updated_at = ?
+              WHERE recorder_session_id = ?
+                AND status NOT IN ('closed', 'failed')`,
+          )
+          .run(now, recorderSessionId);
+        this.db
+          .prepare(
+            `UPDATE resource_reservations
+                SET status = 'released',
+                    released_at = ?
+              WHERE recorder_session_id = ?
+                AND status IN ('active', 'held_reconciling')`,
+          )
+          .run(now, recorderSessionId);
+      }
       const updated = this.db
         .prepare("SELECT * FROM provision_jobs WHERE job_id = ?")
         .get(trimmed) as Record<string, unknown>;
@@ -22071,15 +22276,131 @@ export class TestLabStore {
     return out;
   }
 
+  private getLatestRecorderBuildUpProvisionJob(recorderSessionId: string): ProvisionJobRecord | null {
+    const trimmed = recorderSessionId.trim();
+    if (!trimmed) return null;
+    const row = this.db
+      .prepare(
+        `SELECT *
+           FROM provision_jobs
+          WHERE lane = 'build_up'
+            AND json_extract(payload_json, '$.recorder_session_id') = ?
+          ORDER BY rowid DESC
+          LIMIT 1`,
+      )
+      .get(trimmed) as Record<string, unknown> | undefined;
+    return row ? mapProvisionJobRow(row) : null;
+  }
+
+  private enqueueRecorderSessionCleanupIfNeeded(
+    recorderSessionId: string,
+    fallbackNodeId: string,
+    fallbackSlotId: string | null,
+  ): void {
+    const existingCleanup = this.db
+      .prepare(
+        `SELECT job_id
+           FROM provision_jobs
+          WHERE lane = 'cleanup'
+            AND json_extract(payload_json, '$.recorder_session_id') = ?
+          LIMIT 1`,
+      )
+      .get(recorderSessionId) as { job_id: string } | undefined;
+    if (existingCleanup) {
+      return;
+    }
+
+    const buildUpJob = this.getLatestRecorderBuildUpProvisionJob(recorderSessionId);
+    if (buildUpJob) {
+      if (buildUpJob.status === "queued") {
+        this.cancelProvisionJob(
+          buildUpJob.job_id,
+          "RECORDER_SESSION_CLOSED",
+          "Sesja rejestratora została zamknięta przed rozpoczęciem provisioningu.",
+        );
+        return;
+      }
+      if (buildUpJob.status !== "completed" && buildUpJob.status !== "claimed") {
+        return;
+      }
+      const resObj = buildUpJob.result ?? {};
+      const resolvedSlotId =
+        (typeof resObj.slot_id === "string" && resObj.slot_id.trim()) ||
+        buildUpJob.slot_id ||
+        fallbackSlotId ||
+        null;
+      const attachedNetwork =
+        typeof resObj.attached_network === "string" && resObj.attached_network.trim()
+          ? resObj.attached_network.trim()
+          : null;
+      const attachedContainer =
+        typeof resObj.attached_container === "string" && resObj.attached_container.trim()
+          ? resObj.attached_container.trim()
+          : null;
+      const backendContainer =
+        typeof resObj.backend_container === "string" && resObj.backend_container.trim()
+          ? resObj.backend_container.trim()
+          : null;
+      const ephemeralDir =
+        typeof resObj.ephemeral_dir === "string" && resObj.ephemeral_dir.trim()
+          ? resObj.ephemeral_dir.trim()
+          : null;
+
+      if (!resolvedSlotId && !attachedNetwork && !ephemeralDir && buildUpJob.status !== "claimed") {
+        return;
+      }
+
+      this.enqueueProvisionJob({
+        node_id: buildUpJob.node_id || fallbackNodeId,
+        lane: "cleanup",
+        slot_id: resolvedSlotId,
+        payload: {
+          kind: "ui_recorder_session",
+          mode: "cleanup",
+          recorder_session_id: recorderSessionId,
+          slot_id: resolvedSlotId,
+          ...(attachedNetwork ? { attached_network: attachedNetwork } : {}),
+          ...(attachedContainer ? { attached_container: attachedContainer } : {}),
+          ...(backendContainer ? { backend_container: backendContainer } : {}),
+          ...(ephemeralDir ? { ephemeral_dir: ephemeralDir } : {}),
+        },
+      });
+      return;
+    }
+
+    if (fallbackSlotId && fallbackNodeId) {
+      const nodeExists = this.db
+        .prepare("SELECT node_id FROM runner_nodes WHERE node_id = ?")
+        .get(fallbackNodeId) as { node_id: string } | undefined;
+      if (nodeExists) {
+        this.enqueueProvisionJob({
+          node_id: fallbackNodeId,
+          lane: "cleanup",
+          slot_id: fallbackSlotId,
+          payload: {
+            kind: "ui_recorder_session",
+            mode: "cleanup",
+            recorder_session_id: recorderSessionId,
+            slot_id: fallbackSlotId,
+          },
+        });
+      }
+    }
+  }
+
   private expireIdleUiRecorderSessionsInternal(now: string): number {
     const expired = this.db
       .prepare(
-        `SELECT recorder_session_id
+        `SELECT recorder_session_id, node_id, slot_id
            FROM ui_recorder_sessions
           WHERE status IN ('provisioning', 'dirty_prep', 'recording')
             AND lease_expires_at <= ?`,
       )
-      .all(now) as Array<{ recorder_session_id: string }>;
+      .all(now) as Array<{
+      recorder_session_id: string;
+      node_id: string;
+      slot_id: string | null;
+    }>;
     for (const row of expired) {
       this.db
         .prepare(
@@ -22095,6 +22416,11 @@ export class TestLabStore {
             WHERE recorder_session_id = ? AND status IN ('active', 'held_reconciling')`,
         )
         .run(now, row.recorder_session_id);
+      this.enqueueRecorderSessionCleanupIfNeeded(
+        row.recorder_session_id,
+        row.node_id,
+        row.slot_id,
+      );
     }
     return expired.length;
   }
@@ -22122,6 +22448,26 @@ export class TestLabStore {
     const gpuRes = activeReservations.find((r) => r.gpu_uuid !== null);
     const draftDir = path.resolve(this.recorderSessionDraftDir(recId));
     const draftFixturePaths = existsSync(draftDir) ? this.walkFilesRelative(draftDir) : [];
+    const buildUpJob = this.getLatestRecorderBuildUpProvisionJob(recId);
+    const buildUpResult =
+      buildUpJob?.status === "completed" && buildUpJob.result ? buildUpJob.result : null;
+    const provisionedSlotId =
+      typeof buildUpResult?.slot_id === "string" && buildUpResult.slot_id.trim().length > 0
+        ? buildUpResult.slot_id.trim()
+        : null;
+    const provisionedTargetUrl =
+      typeof buildUpResult?.target_url === "string" && buildUpResult.target_url.trim().length > 0
+        ? buildUpResult.target_url.trim()
+        : null;
+    const provisionedBackendApiUrl =
+      typeof buildUpResult?.backend_api_url === "string" &&
+      buildUpResult.backend_api_url.trim().length > 0
+        ? buildUpResult.backend_api_url.trim()
+        : null;
+    const rowSlotId =
+      row.slot_id === null || row.slot_id === undefined || String(row.slot_id).trim() === ""
+        ? null
+        : String(row.slot_id);
 
     return {
       recorder_session_id: recId,
@@ -22132,10 +22478,12 @@ export class TestLabStore {
           : String(row.base_version_id),
       mode: String(row.mode) as UiRecorderSessionMode,
       node_id: String(row.node_id),
-      slot_id: row.slot_id === null || row.slot_id === undefined ? null : String(row.slot_id),
+      slot_id: rowSlotId ?? provisionedSlotId,
       environment_id: browserRes?.environment_id ?? null,
       allocated_gpu_uuid: gpuRes?.gpu_uuid ?? null,
       target_commit_sha: String(row.target_commit_sha),
+      ...(provisionedTargetUrl ? { target_url: provisionedTargetUrl } : {}),
+      ...(provisionedBackendApiUrl ? { backend_api_url: provisionedBackendApiUrl } : {}),
       webgl_profile: (row.webgl_profile === "nvidia_egl" ? "nvidia_egl" : "swiftshader") as WebGlProfile,
       viewport_spec: String(row.viewport_spec),
       seal_modifier: (row.seal_modifier === "alt" ? "alt" : "ctrl") as UiRecorderSealModifier,
@@ -22196,10 +22544,8 @@ export class TestLabStore {
       throw new ValidationError("Pole owner_user_id jest wymagane przy uruchamianiu sesji rejestratora.");
     }
 
-    const targetCommitSha =
-      typeof input.target_commit_sha === "string" && input.target_commit_sha.trim().length > 0
-        ? input.target_commit_sha.trim()
-        : "HEAD";
+    const rawTargetCommit =
+      typeof input.target_commit_sha === "string" ? input.target_commit_sha.trim() : "";
     const mode: UiRecorderSessionMode =
       input.mode === "local_headed" ? "local_headed" : "remote_stream";
     const baseVersion = input.base_version_id
@@ -22222,12 +22568,10 @@ export class TestLabStore {
     const sealModifier: UiRecorderSealModifier = input.seal_modifier === "alt" ? "alt" : "ctrl";
     const backgroundTracking: UiRecorderBackgroundTracking =
       input.background_tracking === "ignore_explore" ? "ignore_explore" : "track";
-    const nodeId =
+    const requestedNodeId =
       typeof input.node_id === "string" && input.node_id.trim().length > 0
         ? input.node_id.trim()
-        : mode === "local_headed"
-          ? "local_workstation"
-          : "default";
+        : null;
     const slotId =
       typeof input.slot_id === "string" && input.slot_id.trim().length > 0
         ? input.slot_id.trim()
@@ -22247,6 +22591,110 @@ export class TestLabStore {
     if (mode === "remote_stream" && (!resolvedEnv || !resolvedEnv.supported_modes.includes("ui"))) {
       throw new ValidationError("Wybrane środowisko nie obsługuje sesji UI Mode B.");
     }
+
+    let matchedProvisionerNode:
+      | { readonly node_id: string; readonly checkouts_json: string | null }
+      | undefined;
+    if (
+      mode === "remote_stream" &&
+      resolvedEnv &&
+      resolvedEnv.capabilities.includes("fullmag-checkout-provision")
+    ) {
+      if (requestedNodeId && requestedNodeId !== "default") {
+        matchedProvisionerNode = this.db
+          .prepare("SELECT node_id, checkouts_json FROM runner_nodes WHERE node_id = ?")
+          .get(requestedNodeId) as
+          | { readonly node_id: string; readonly checkouts_json: string | null }
+          | undefined;
+      } else {
+        matchedProvisionerNode = this.db
+          .prepare(
+            "SELECT node_id, checkouts_json FROM runner_nodes ORDER BY last_heartbeat_at DESC, created_at DESC LIMIT 1",
+          )
+          .get() as
+          | { readonly node_id: string; readonly checkouts_json: string | null }
+          | undefined;
+      }
+    }
+
+    const nodeId =
+      matchedProvisionerNode?.node_id ??
+      requestedNodeId ??
+      (mode === "local_headed" ? "local_workstation" : "default");
+
+    const commitSha40Re = /^[0-9a-f]{40}$/i;
+    let resolvedCommitSha: string | null = null;
+    if (commitSha40Re.test(rawTargetCommit)) {
+      resolvedCommitSha = rawTargetCommit.toLowerCase();
+    } else {
+      const refCandidates: string[] = [];
+      if (
+        rawTargetCommit &&
+        rawTargetCommit.toUpperCase() !== "HEAD" &&
+        rawTargetCommit !== "master" &&
+        rawTargetCommit !== "origin/master"
+      ) {
+        refCandidates.push(rawTargetCommit);
+        if (!rawTargetCommit.startsWith("origin/")) {
+          refCandidates.push(`origin/${rawTargetCommit}`);
+        }
+      }
+      refCandidates.push("master", "origin/master");
+
+      for (const refName of refCandidates) {
+        const refRow = this.db
+          .prepare("SELECT commit_sha FROM remote_refs WHERE ref_name = ? LIMIT 1")
+          .get(refName) as { commit_sha?: string | null } | undefined;
+        if (refRow?.commit_sha && commitSha40Re.test(refRow.commit_sha.trim())) {
+          resolvedCommitSha = refRow.commit_sha.trim().toLowerCase();
+          break;
+        }
+      }
+
+      if (!resolvedCommitSha && matchedProvisionerNode?.checkouts_json) {
+        try {
+          const parsedCheckouts = JSON.parse(matchedProvisionerNode.checkouts_json) as Array<{
+            checkout_id?: unknown;
+            commit_sha?: unknown;
+            dirty?: unknown;
+          }>;
+          if (Array.isArray(parsedCheckouts)) {
+            const masterCheckout = parsedCheckouts.find(
+              (c) =>
+                c?.checkout_id === "master" &&
+                typeof c.commit_sha === "string" &&
+                commitSha40Re.test(c.commit_sha.trim()) &&
+                !c.dirty,
+            );
+            const fallbackCleanCheckout = parsedCheckouts.find(
+              (c) =>
+                typeof c?.commit_sha === "string" &&
+                commitSha40Re.test(c.commit_sha.trim()) &&
+                !c.dirty,
+            );
+            const chosen = masterCheckout ?? fallbackCleanCheckout;
+            if (chosen && typeof chosen.commit_sha === "string") {
+              resolvedCommitSha = chosen.commit_sha.trim().toLowerCase();
+            }
+          }
+        } catch {
+          // Ignore malformed checkouts_json snapshot
+        }
+      }
+
+      if (
+        !resolvedCommitSha &&
+        baseVersion?.source_commit &&
+        commitSha40Re.test(baseVersion.source_commit.trim())
+      ) {
+        resolvedCommitSha = baseVersion.source_commit.trim().toLowerCase();
+      }
+    }
+
+    const storedTargetCommitSha = resolvedCommitSha ?? "";
+    const shouldEnqueueProvisionBuildUp = Boolean(
+      mode === "remote_stream" && resolvedEnv && matchedProvisionerNode,
+    );
 
     const recId = `uirec_${Date.now().toString(36)}_${randomBytes(6).toString("hex")}`;
     const initialStatus: UiRecorderSessionStatus =
@@ -22365,7 +22813,7 @@ export class TestLabStore {
           mode,
           nodeId,
           slotId,
-          targetCommitSha,
+          storedTargetCommitSha,
           webglProfile,
           viewportSpec,
           sealModifier,
@@ -22422,22 +22870,25 @@ export class TestLabStore {
             );
         }
 
-        this.enqueueProvisionJob({
-          node_id: nodeId,
-          lane: "build_up",
-          slot_id: slotId,
-          requested_commit_sha: targetCommitSha,
-          payload: {
-            kind: "ui_recorder_session",
-            recorder_session_id: recId,
-            scenario_id: scenarioId,
-            target_commit: targetCommitSha,
-            needs_frontend: true,
-            mode: "ui",
-            webgl_profile: webglProfile,
-            gpu_access: webglProfile === "nvidia_egl",
-          },
-        });
+        if (shouldEnqueueProvisionBuildUp) {
+          this.enqueueProvisionJob({
+            node_id: nodeId,
+            lane: "build_up",
+            slot_id: slotId,
+            requested_commit_sha: resolvedCommitSha,
+            payload: {
+              kind: "ui_recorder_session",
+              recorder_session_id: recId,
+              scenario_id: scenarioId,
+              target_commit: resolvedCommitSha,
+              checkout_id: "master",
+              needs_frontend: true,
+              mode: "reuse_or_build",
+              webgl_profile: webglProfile,
+              gpu_access: webglProfile === "nvidia_egl" ? "required" : "auto",
+            },
+          });
+        }
       }
 
       this.appendSecurityAuditLog({
@@ -22453,7 +22904,7 @@ export class TestLabStore {
           node_id: nodeId,
           webgl_profile: webglProfile,
           allocated_gpu_uuid: allocatedGpu?.uuid ?? null,
-          target_commit_sha: targetCommitSha,
+          target_commit_sha: resolvedCommitSha,
         },
       });
 
@@ -22543,6 +22994,11 @@ export class TestLabStore {
               WHERE recorder_session_id = ? AND status IN ('active', 'held_reconciling')`,
           )
           .run(now, recorderSessionId);
+        this.enqueueRecorderSessionCleanupIfNeeded(
+          recorderSessionId,
+          existing.node_id,
+          nextSlotId ?? existing.slot_id,
+        );
       } else {
         this.db
           .prepare(
@@ -22596,7 +23052,11 @@ export class TestLabStore {
     readonly worker_id: string;
     readonly node_id?: string | null;
     readonly allowed_environment_ids?: readonly string[];
-  }): { readonly session: UiRecorderSessionRecord; readonly target_url: string | null } | null {
+  }): {
+    readonly session: UiRecorderSessionRecord;
+    readonly target_url: string | null;
+    readonly backend_api_url: string | null;
+  } | null {
     const workerId = typeof input.worker_id === "string" ? input.worker_id.trim() : "";
     if (!workerId) {
       throw new ValidationError("Pole worker_id jest wymagane przy pobieraniu sesji rejestratora UI.");
@@ -22630,6 +23090,30 @@ export class TestLabStore {
           continue;
         }
         const recId = String(candidate.recorder_session_id);
+        const buildUpJob = this.getLatestRecorderBuildUpProvisionJob(recId);
+        if (buildUpJob) {
+          if (buildUpJob.status === "queued" || buildUpJob.status === "claimed") {
+            continue;
+          }
+          if (buildUpJob.status === "failed" || buildUpJob.status === "cancelled") {
+            this.db
+              .prepare(
+                `UPDATE ui_recorder_sessions
+                    SET status = 'failed', updated_at = ?
+                  WHERE recorder_session_id = ? AND status = 'provisioning'`,
+              )
+              .run(now, recId);
+            this.db
+              .prepare(
+                `UPDATE resource_reservations
+                    SET status = 'released', released_at = ?
+                  WHERE recorder_session_id = ? AND status IN ('active', 'held_reconciling')`,
+              )
+              .run(now, recId);
+            continue;
+          }
+        }
+
         const browserRes = this.db
           .prepare(
             `SELECT environment_id FROM resource_reservations
@@ -22678,7 +23162,8 @@ export class TestLabStore {
         if (!session) continue;
         return {
           session,
-          target_url: envRow?.target_url ?? null,
+          target_url: session.target_url ?? envRow?.target_url ?? null,
+          backend_api_url: session.backend_api_url ?? null,
         };
       }
       return null;

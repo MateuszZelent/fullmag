@@ -38,6 +38,32 @@ export function RunStatusBadge({ run }: { run: LabRunRecord }) {
   return <span className="tl-run-state" data-tone={tone}><Icon size={15} aria-hidden="true" />{label}</span>;
 }
 
+export interface QueueScrollIdentity {
+  readonly search: string;
+  readonly mode?: ScenarioMode;
+  readonly number: number;
+  readonly selectedRunId: string | null;
+  readonly appendingOlder: boolean;
+}
+
+export function shouldResetQueueScroll(
+  prev: QueueScrollIdentity | null,
+  next: QueueScrollIdentity,
+): boolean {
+  if (!prev) return false;
+  if (
+    prev.search !== next.search ||
+    prev.mode !== next.mode ||
+    prev.selectedRunId !== next.selectedRunId
+  ) {
+    return true;
+  }
+  if (prev.number !== next.number && !next.appendingOlder) {
+    return true;
+  }
+  return false;
+}
+
 export function QueueView(props: QueueViewProps) {
   const readOnly = usePortalReadOnly();
   const { queue, selectedRunId, onSelectRun, onSearch } = props;
@@ -46,15 +72,27 @@ export function QueueView(props: QueueViewProps) {
   const virtualized = visibleRuns.length > QUEUE_MAX_DOM_ROWS;
   const filtered = Boolean(queue.mode || props.search);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const prevScrollIdentityRef = useRef<QueueScrollIdentity | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(680);
+  const appendingOlder = Boolean(queue.appendingOlder);
 
   useEffect(() => {
-    setScrollTop(0);
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = 0;
+    const currentIdentity: QueueScrollIdentity = {
+      search: props.search,
+      mode: queue.mode,
+      number,
+      selectedRunId,
+      appendingOlder,
+    };
+    if (shouldResetQueueScroll(prevScrollIdentityRef.current, currentIdentity)) {
+      setScrollTop(0);
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = 0;
+      }
     }
-  }, [props.search, queue.mode, number, selectedRunId]);
+    prevScrollIdentityRef.current = currentIdentity;
+  }, [props.search, queue.mode, number, selectedRunId, appendingOlder]);
 
   useEffect(() => {
     if (!virtualized) return;

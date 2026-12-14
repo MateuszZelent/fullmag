@@ -919,3 +919,161 @@ test("templates/ui/scenario.yaml validates cleanly and @testlab/cli top-level lo
   }
 });
 
+test("Final Fix Wave (Important #1 & #3): Mode A persists stages added AFTER manual saveNow() and always closes Hub session on exit/error; invalid --webgl-profile fails closed with exit code 2", async () => {
+  const { parseWebGlProfileFlag } = await import("../dist/index.js");
+  const { spawnSync } = await import("node:child_process");
+
+  // 1. Important #3: parseWebGlProfileFlag & CLI binary reject invalid --webgl-profile fail-closed with exit code 2
+  assert.equal(parseWebGlProfileFlag(undefined), "swiftshader");
+  assert.equal(parseWebGlProfileFlag("swiftshader"), "swiftshader");
+  assert.equal(parseWebGlProfileFlag("nvidia_egl"), "nvidia_egl");
+  assert.throws(() => parseWebGlProfileFlag("nvidia-egl"), /--webgl-profile/);
+
+  const badCliRun = spawnSync(
+    process.execPath,
+    [
+      path.resolve(__dirname, "../dist/cli.js"),
+      "ui",
+      "record",
+      "sc-invalid-gl",
+      "--webgl-profile",
+      "nvidia-egl",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(badCliRun.status, 2);
+  assert.match(badCliRun.stderr, /--webgl-profile/);
+
+  // 2. Important #1: saveNow() followed by recording Stage 2 + window close persists Stage 2 AND closes Hub session;
+  //    saveNow() with NO further edits + window close closes Hub session via DELETE without duplicate save-version;
+  //    error inside browserDriver closes Hub session via DELETE in finally!
+  const root = mkdtempSync(path.join(tmpdir(), "fmv-mode-a-save-digest-"));
+  const hubCalls: Array<{ method: string; url: string; body: any }> = [];
+  let nextRecNum = 0;
+
+  const upstream = http.createServer((req, res) => {
+    if (req.url === "/v2/sessions/current") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ session_id: "s1", current: true }));
+      return;
+    }
+    if (req.url === "/v2/sessions/current/mesh") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ revision: 0 }));
+      return;
+    }
+    if (req.url === "/v2/sessions/current/simulation/runs/current") {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.url === "/v2/sessions/current/model/script") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ source: "import fullmag as fm\n" }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+
+  const hub = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString("utf8");
+    const body = raw ? JSON.parse(raw) : null;
+    hubCalls.push({ method: req.method ?? "GET", url: req.url ?? "", body });
+
+    if (req.method === "POST" && req.url === "/api/ui-recorder/sessions") {
+      nextRecNum += 1;
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ session: { recorder_session_id: `rec_${nextRecNum}` } }));
+      return;
+    }
+    if (req.method === "POST" && req.url?.endsWith("/save-version")) {
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ version: { version_id: `sc@v${hubCalls.length}` } }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  await new Promise<void>((r) => hub.listen(0, "127.0.0.1", r));
+  const upstreamUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
+  const hubUrl = `http://127.0.0.1:${(hub.address() as { port: number }).port}`;
+
+  try {
+    // Subcase 2a: Manual saveNow() after Stage 1, then record Stage 2, then close browser without finishSession()
+    const dirA = path.join(root, "scen-a");
+    await runModeAUiRecorder({
+      scenarioId: "scen-a",
+      targetUrl: upstreamUrl,
+      offlineDir: dirA,
+      hubUrl,
+      token: "fmv_tok",
+      browserDriver: async ({ host, saveNow }) => {
+        await host.handleWireCommand({ type: "seal_pending_stage_now", title: "Etap 1" });
+        await saveNow();
+        await host.handleWireCommand({ type: "seal_pending_stage_now", title: "Etap 2 po zapisie" });
+      },
+    });
+    const savedManifestA = YAML.parse(readFileSync(path.join(dirA, "scenario.yaml"), "utf8")) as {
+      ui_stages: Array<{ title: string }>;
+    };
+    assert.equal(savedManifestA.ui_stages.length, 2);
+    assert.equal(savedManifestA.ui_stages[1]?.title, "Etap 2 po zapisie");
+    const rec1Saves = hubCalls.filter(
+      (c) => c.method === "POST" && c.url === "/api/ui-recorder/sessions/rec_1/save-version",
+    );
+    assert.equal(rec1Saves.length, 2);
+    assert.equal(rec1Saves[0]?.body.close_session, false);
+    assert.equal(rec1Saves[1]?.body.close_session, true);
+    assert.equal(rec1Saves[1]?.body.ui_stages.length, 2);
+
+    // Subcase 2b: Manual saveNow() after Stage 1, ZERO new edits, then close browser -> no duplicate save-version, DELETE sent!
+    const dirB = path.join(root, "scen-b");
+    await runModeAUiRecorder({
+      scenarioId: "scen-b",
+      targetUrl: upstreamUrl,
+      offlineDir: dirB,
+      hubUrl,
+      token: "fmv_tok",
+      browserDriver: async ({ host, saveNow }) => {
+        await host.handleWireCommand({ type: "seal_pending_stage_now", title: "Tylko Etap 1" });
+        await saveNow();
+      },
+    });
+    const rec2Saves = hubCalls.filter(
+      (c) => c.method === "POST" && c.url === "/api/ui-recorder/sessions/rec_2/save-version",
+    );
+    const rec2Deletes = hubCalls.filter(
+      (c) => c.method === "DELETE" && c.url === "/api/ui-recorder/sessions/rec_2",
+    );
+    assert.equal(rec2Saves.length, 1);
+    assert.equal(rec2Deletes.length, 1);
+
+    // Subcase 2c: Browser launch / driver error -> finally still closes Hub session via DELETE!
+    await assert.rejects(
+      () =>
+        runModeAUiRecorder({
+          scenarioId: "scen-c",
+          targetUrl: upstreamUrl,
+          hubUrl,
+          token: "fmv_tok",
+          browserDriver: async () => {
+            throw new Error("SIMULATED_BROWSER_CRASH");
+          },
+        }),
+      /SIMULATED_BROWSER_CRASH/,
+    );
+    const rec3Deletes = hubCalls.filter(
+      (c) => c.method === "DELETE" && c.url === "/api/ui-recorder/sessions/rec_3",
+    );
+    assert.equal(rec3Deletes.length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    upstream.close();
+    hub.close();
+  }
+});
+

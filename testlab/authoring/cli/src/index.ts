@@ -22,6 +22,7 @@ export {
 export {
   buildModeARecorderShellHtml,
   compileUiScenarioDirectory,
+  parseWebGlProfileFlag,
   persistRecordedScenarioToDirectory,
   runModeAUiRecorder,
   type CompileUiScenarioDirectoryOptions,

@@ -502,7 +502,7 @@ export function RunPipelineView(props: RunPipelineViewProps) {
                 data-testid="pipeline-back-to-study-btn"
               >
                 <ArrowLeft size={14} aria-hidden="true" />
-                <span>← Wróć do badania</span>
+                <span>Wróć do badania</span>
               </button>
             ) : null}
             <span

@@ -1754,3 +1754,93 @@ test("Fix Round 1 (Important #4 & Minor): extractAccessibleElementText walks mix
     name: "Unique Alpha",
   });
 });
+
+test("Final Fix Wave (Minor #4): stopActiveRunIfAny waits on 'preparing' and 'stopping' transitional solver states, and unresolvedExplorationDrift clears only AFTER driftBaselineSnapshot refresh", async () => {
+  const seenStopCommands: unknown[] = [];
+  let runStatusSeq = ["preparing", "stopping", "completed"];
+  let runPolls = 0;
+
+  const client = createOpenApiV2RecorderClient({
+    apiBaseUrl: "http://127.0.0.1:8081",
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/v2/sessions/current/status")) {
+        return new Response(
+          JSON.stringify({
+            session: { session_id: "s1", session_epoch: "1", request_scope_epoch: "1" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v2/sessions/current/simulation/runs/current")) {
+        const status = runStatusSeq[Math.min(runPolls, runStatusSeq.length - 1)]!;
+        runPolls += 1;
+        return new Response(JSON.stringify({ status }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v2/sessions/current/simulation/commands") && method === "GET") {
+        return new Response(JSON.stringify({ pending_count: 0, commands: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v2/sessions/current/simulation/commands") && method === "POST") {
+        seenStopCommands.push(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(JSON.stringify({ command_id: "cmd_stop_1" }), {
+          status: 202,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch,
+  });
+
+  await client.stopActiveRunIfAny!(5000);
+  assert.equal(seenStopCommands.length, 1, "Must issue stop when run status is 'preparing'");
+  assert.ok(runPolls >= 3, "Must wait until 'stopping' also settles to 'completed'");
+
+  // Verify unresolvedExplorationDrift stays true while getModelScene() is awaiting during adopt/revert
+  let currentRev = 1;
+  let driftFlagDuringBaselineRefresh: boolean | null = null;
+  let inspectFlagNow = false;
+  let hostRef: FullmagRecorderSessionHost | null = null;
+
+  const host = new FullmagRecorderSessionHost({
+    apiClient: {
+      getCurrentSession: async () => ({ session_id: "s1", current: true }),
+      getModelScene: async () => {
+        if (inspectFlagNow && hostRef) {
+          driftFlagDuringBaselineRefresh = hostRef.getSnapshot().unresolvedExplorationDrift;
+        }
+        return { revision: currentRev };
+      },
+      getModelScript: async () => "import fullmag as fm\n",
+      createDriftCheckpoint: async () => `cp_${currentRev}`,
+      restorePairedSceneAndScript: async () => {
+        currentRev += 1;
+      },
+      restoreDriftCheckpoint: async () => {},
+      stopActiveRunIfAny: async () => {},
+    },
+    armOneShotTrustedPointerPassthrough: async () => {},
+    dispatchTrustedClick: async () => {},
+  });
+  hostRef = host;
+
+  await host.handleWireCommand({ type: "set_background_tracking", mode: "ignore_explore" });
+  currentRev = 2;
+  await host.notifyObservedSceneRevision(2);
+  assert.equal(host.getSnapshot().unresolvedExplorationDrift, true);
+
+  inspectFlagNow = true;
+  await host.handleWireCommand({ type: "revert_exploration_drift" });
+  assert.equal(
+    driftFlagDuringBaselineRefresh,
+    true,
+    "unresolvedExplorationDrift must remain true until driftBaselineSnapshot is refreshed",
+  );
+  assert.equal(host.getSnapshot().unresolvedExplorationDrift, false);
+});

@@ -53,6 +53,7 @@ export function NumericDraftInput({
   const displayed = rawDraft !== undefined ? rawDraft : localDraft;
 
   const commitCurrent = () => {
+    if (disabled || readOnly) return;
     if (onFinish) {
       onFinish(false);
       return;
@@ -67,6 +68,7 @@ export function NumericDraftInput({
   };
 
   const revertCurrent = () => {
+    if (disabled || readOnly) return;
     if (onFinish) {
       onFinish(true);
       return;

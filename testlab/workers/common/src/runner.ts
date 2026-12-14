@@ -25,11 +25,14 @@ import type {
   FemGpuExecutionReceiptV1,
   FidelityCheckRecord,
   FidelityStatusKind,
+  FunctionalVerdict,
   GpuDeviceDescriptor,
+  GuardianReport,
   ResolvedSolverSpec,
   ScenarioMode,
   StageProvenanceRecord,
   Verdict,
+  VisualHygieneVerdict,
   WorkerClaimAssignment,
   WorkerEventInput,
   WorkerLogLineInput,
@@ -196,6 +199,12 @@ export interface AttemptExecutionResult {
   readonly stages_provenance?: readonly StageProvenanceRecord[] | null;
   readonly fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
   readonly fdm_gpu_receipt?: FdmGpuExecutionReceiptV2 | null;
+  readonly functionalVerdict?: FunctionalVerdict | null;
+  readonly visualHygiene?: VisualHygieneVerdict | null;
+  readonly guardianSummary?: GuardianReport | Record<string, unknown> | null;
+  readonly functional_verdict?: FunctionalVerdict | null;
+  readonly visual_hygiene?: VisualHygieneVerdict | null;
+  readonly guardian_summary?: GuardianReport | Record<string, unknown> | null;
   readonly message?: string;
 }
 
@@ -1070,6 +1079,15 @@ export class WorkerRunnerLoop {
           : {}),
         ...(outcome.fdmGpuReceipt !== undefined || outcome.fdm_gpu_receipt !== undefined
           ? { fdm_gpu_receipt: outcome.fdmGpuReceipt ?? outcome.fdm_gpu_receipt }
+          : {}),
+        ...(outcome.functionalVerdict !== undefined || outcome.functional_verdict !== undefined
+          ? { functional_verdict: outcome.functionalVerdict ?? outcome.functional_verdict }
+          : {}),
+        ...(outcome.visualHygiene !== undefined || outcome.visual_hygiene !== undefined
+          ? { visual_hygiene: outcome.visualHygiene ?? outcome.visual_hygiene }
+          : {}),
+        ...(outcome.guardianSummary !== undefined || outcome.guardian_summary !== undefined
+          ? { guardian_summary: outcome.guardianSummary ?? outcome.guardian_summary }
           : {}),
         message: outcome.message,
       });

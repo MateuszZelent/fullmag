@@ -111,6 +111,7 @@ import {
 } from "@testlab/playwright/compiler";
 import {
   acceptWebSocketUpgrade,
+  DEFAULT_MAX_WS_PAYLOAD_BYTES,
   DEFAULT_WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES,
   rejectWebSocketUpgrade,
   UiRecorderRelayHub,
@@ -3808,7 +3809,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               (typeof body.target_commit_sha === "string" && body.target_commit_sha.trim()) ||
               baseVersion?.source_commit ||
               masterCommit ||
-              "HEAD";
+              null;
 
             const session = store.createUiRecorderSession(
               {
@@ -4109,7 +4110,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 assertions: remappedAssertions,
                 entrypoint_source: compiled.specSource,
                 package_files: mergedPackageFiles,
-                source_commit: session.target_commit_sha !== "HEAD" ? session.target_commit_sha : baseVersion.source_commit,
+                source_commit: /^[0-9a-f]{40}$/i.test(session.target_commit_sha)
+                  ? session.target_commit_sha
+                  : baseVersion.source_commit,
                 publish_candidate: body.publish_candidate === true,
               },
               idemKey,
@@ -4168,7 +4171,13 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               allowed_environment_ids: binding.allowed_environment_ids,
             });
             if (!claimed) {
-              sendJson(res, 200, { claimed: false, session: null, tunnel_ws_path: null });
+              sendJson(res, 200, {
+                claimed: false,
+                session: null,
+                target_url: null,
+                backend_api_url: null,
+                tunnel_ws_path: null,
+              });
               return;
             }
             uiRecorderRelayHub.registerSession({
@@ -4179,6 +4188,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
               claimed: true,
               session: claimed.session,
               target_url: claimed.target_url,
+              backend_api_url: claimed.backend_api_url ?? claimed.session.backend_api_url ?? null,
               tunnel_ws_path: `/api/workers/ui-recorder/sessions/${encodeURIComponent(claimed.session.recorder_session_id)}/tunnel`,
             });
             return;
@@ -5048,7 +5058,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
         }
 
         const wsConn = acceptWebSocketUpgrade(req, socket, head, {
-          maxPayloadBytes: DEFAULT_WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES,
+          maxPayloadBytes: DEFAULT_MAX_WS_PAYLOAD_BYTES,
         });
         if (!wsConn) return;
 

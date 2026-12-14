@@ -17,6 +17,7 @@ import {
 import {
   captureStageBaseline,
   checkSceneRevisionBarrier,
+  resolveStageApiBaseUrl,
   waitForApiV2Barrier,
   type StageExecutionContext,
   type StageScopeTrackerLike,
@@ -2555,7 +2556,7 @@ test("Fix Round 1 (Important #3): scene_node locator avoids strict-mode prefix c
   assert.equal(await layerFallbackLoc.getAttribute("data-node-id"), "model:object:layer_target");
 });
 
-test("src/stages/ contains zero waitForTimeout calls anywhere", () => {
+test("src/stages/ and all testlab/workers/*/src/ files contain zero waitForTimeout calls anywhere, and resolveStageApiBaseUrl prioritizes backend/observer env vars over TESTLAB_UI_TARGET_URL", () => {
   const stagesDir = path.resolve(import.meta.dirname, "../src/stages");
   assert.equal(existsSync(stagesDir), true, "src/stages directory must exist");
   const files = readdirSync(stagesDir).filter((f) => f.endsWith(".ts"));
@@ -2567,5 +2568,60 @@ test("src/stages/ contains zero waitForTimeout calls anywhere", () => {
       false,
       `Forbidden waitForTimeout found in src/stages/${file}`,
     );
+  }
+
+  // Minor #6: Scan ALL worker packages under testlab/workers/*/src/**
+  const workersRoot = path.resolve(import.meta.dirname, "../..");
+  const walkWorkerSrc = (dir: string): string[] => {
+    const acc: string[] = [];
+    if (!existsSync(dir)) return acc;
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        acc.push(...walkWorkerSrc(full));
+      } else if (ent.isFile() && (ent.name.endsWith(".ts") || ent.name.endsWith(".mjs"))) {
+        acc.push(full);
+      }
+    }
+    return acc;
+  };
+  for (const pkg of ["playwright", "ui", "common", "solver"]) {
+    const srcFiles = walkWorkerSrc(path.join(workersRoot, pkg, "src"));
+    assert.ok(srcFiles.length > 0, `Expected source files in workers/${pkg}/src`);
+    for (const fullPath of srcFiles) {
+      const src = readFileSync(fullPath, "utf8");
+      assert.equal(
+        src.includes("waitForTimeout"),
+        false,
+        `Forbidden waitForTimeout found in ${path.relative(workersRoot, fullPath)}`,
+      );
+    }
+  }
+
+  // Important #2: resolveStageApiBaseUrl prioritizes CONTROL_ROOM_API_BASE, CONTROL_ROOM_API_BASE_URL, and TESTLAB_TARGET_OBSERVER_URL ahead of TESTLAB_UI_TARGET_URL
+  const savedEnv = {
+    CONTROL_ROOM_API_BASE: process.env.CONTROL_ROOM_API_BASE,
+    CONTROL_ROOM_API_BASE_URL: process.env.CONTROL_ROOM_API_BASE_URL,
+    TESTLAB_TARGET_OBSERVER_URL: process.env.TESTLAB_TARGET_OBSERVER_URL,
+    TESTLAB_UI_TARGET_URL: process.env.TESTLAB_UI_TARGET_URL,
+  };
+  const fakePage = { url: () => "http://frontend-fallback:3000/workspace" } as any;
+  try {
+    delete process.env.CONTROL_ROOM_API_BASE;
+    delete process.env.CONTROL_ROOM_API_BASE_URL;
+    process.env.TESTLAB_UI_TARGET_URL = "http://static-frontend:8080/";
+    process.env.TESTLAB_TARGET_OBSERVER_URL = "http://backend-observer:8081/";
+    assert.equal(resolveStageApiBaseUrl(fakePage), "http://backend-observer:8081");
+
+    process.env.CONTROL_ROOM_API_BASE_URL = "http://cr-api-base-url:8082/";
+    assert.equal(resolveStageApiBaseUrl(fakePage), "http://cr-api-base-url:8082");
+
+    process.env.CONTROL_ROOM_API_BASE = "http://cr-api-base:8083/";
+    assert.equal(resolveStageApiBaseUrl(fakePage), "http://cr-api-base:8083");
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });

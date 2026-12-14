@@ -5,7 +5,11 @@ import type { AuthoringClientId, WebGlProfile } from "@testlab/contracts";
 
 import { createAuthenticatedHubClient, pullScenarioPackage } from "./auth-client.js";
 import { publishScenarioDirectory } from "./publish.js";
-import { compileUiScenarioDirectory, runModeAUiRecorder } from "./ui-record.js";
+import {
+  compileUiScenarioDirectory,
+  parseWebGlProfileFlag,
+  runModeAUiRecorder,
+} from "./ui-record.js";
 import { validateScenarioDirectory } from "./validate.js";
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string> } {
@@ -171,8 +175,13 @@ async function main(): Promise<void> {
         );
         process.exit(2);
       }
-      const webglProfile: WebGlProfile =
-        flags["webgl-profile"] === "nvidia_egl" ? "nvidia_egl" : "swiftshader";
+      let webglProfile: WebGlProfile;
+      try {
+        webglProfile = parseWebGlProfileFlag(flags["webgl-profile"]);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(2);
+      }
       const useHubSync =
         Boolean(flags.hub || flags.portal) || !flags["offline-dir"];
       const res = await runModeAUiRecorder({

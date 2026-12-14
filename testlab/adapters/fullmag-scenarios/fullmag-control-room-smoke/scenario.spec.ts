@@ -125,6 +125,7 @@ test(`${SCENARIO_ID}: ${SCENARIO_TITLE}`, async ({ page }, testInfo) => {
     runtimeCollector.detach();
   });
   const stageCtx: StageExecutionContext = {
+    apiBaseUrl: env?.CONTROL_ROOM_API_BASE ?? env?.TESTLAB_TARGET_OBSERVER_URL,
     packageDir: env?.TESTLAB_PACKAGE_DIR ?? testInfo.project.testDir,
     runtimeCollector,
   };

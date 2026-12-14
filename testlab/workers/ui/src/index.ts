@@ -14,14 +14,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type {
+  AttemptArtifactRecord,
   AttemptEvidenceRecord,
   AttemptTelemetrySummary,
   BuildIdentitySnapshot,
   ExecutionLane,
   FdmGpuExecutionReceiptV2,
   FemGpuExecutionReceiptV1,
+  FunctionalVerdict,
+  GuardianFinding,
+  GuardianReport,
+  GuardianStageMatrixEntry,
   ResolvedSolverSpec,
   TelemetrySampleRow,
+  VisualHygieneVerdict,
   WebGlProfile,
   WorkerClaimAssignment,
 } from "@testlab/contracts";
@@ -528,6 +534,314 @@ export default {
 export interface PlaywrightUiExecutorOptions {
   readonly observer?: UiTargetObserverAdapter;
   readonly overrideTargetUrl?: string;
+}
+
+export interface CollectedPlaywrightGuardianOutcome {
+  readonly traceArtifactPath: string | null;
+  readonly traceArtifactSha: string | null;
+  readonly guardianReport: GuardianReport | null;
+  readonly guardianSummary: Record<string, unknown> | null;
+  readonly visualHygiene: VisualHygieneVerdict;
+  readonly functionalVerdict: FunctionalVerdict;
+  readonly onlyGuardianSoftCheckFailed: boolean;
+}
+
+function stripAnsiEscapeCodes(input: string): string {
+  return input.replace(/\u001b\[[0-9;]*m/g, "");
+}
+
+function isGuardianSoftAssertionErrorMessage(rawMessage: string): boolean {
+  const clean = stripAnsiEscapeCodes(rawMessage);
+  return /GuardianSuite (?:failed findings|escalated warnings) on /.test(clean);
+}
+
+export function didPlaywrightFailOnlyOnGuardianSoftChecks(pwReportPath: string): boolean {
+  if (!existsSync(pwReportPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(pwReportPath, "utf8")) as {
+      errors?: ReadonlyArray<{ message?: unknown }>;
+      suites?: ReadonlyArray<unknown>;
+    };
+    if (!parsed || typeof parsed !== "object") return false;
+    if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+      return false;
+    }
+
+    let executedResults = 0;
+    const errorMessages: string[] = [];
+    let sawTimeoutOrInterrupt = false;
+
+    const visitSuite = (suiteNode: unknown): void => {
+      if (!suiteNode || typeof suiteNode !== "object") return;
+      const rec = suiteNode as {
+        suites?: ReadonlyArray<unknown>;
+        specs?: ReadonlyArray<{
+          tests?: ReadonlyArray<{
+            results?: ReadonlyArray<{
+              status?: unknown;
+              errors?: ReadonlyArray<{ message?: unknown }>;
+              error?: { message?: unknown };
+            }>;
+          }>;
+        }>;
+      };
+      for (const spec of rec.specs ?? []) {
+        for (const t of spec.tests ?? []) {
+          for (const res of t.results ?? []) {
+            executedResults += 1;
+            if (res.status === "timedOut" || res.status === "interrupted") {
+              sawTimeoutOrInterrupt = true;
+            }
+            const errs = Array.isArray(res.errors)
+              ? res.errors
+              : res.error
+                ? [res.error]
+                : [];
+            for (const e of errs) {
+              const msg = typeof e?.message === "string" ? e.message : String(e ?? "");
+              errorMessages.push(msg);
+            }
+            if (res.status === "failed" && errs.length === 0) {
+              errorMessages.push("UNKNOWN_PLAYWRIGHT_TEST_FAILURE");
+            }
+          }
+        }
+      }
+      for (const child of rec.suites ?? []) {
+        visitSuite(child);
+      }
+    };
+
+    for (const rootSuite of parsed.suites ?? []) {
+      visitSuite(rootSuite);
+    }
+
+    if (sawTimeoutOrInterrupt || executedResults === 0 || errorMessages.length === 0) {
+      return false;
+    }
+    return errorMessages.every((msg) => isGuardianSoftAssertionErrorMessage(msg));
+  } catch {
+    return false;
+  }
+}
+
+export function mergeGuardianReports(reports: readonly GuardianReport[]): GuardianReport | null {
+  if (reports.length === 0) return null;
+  if (reports.length === 1) {
+    const single = reports[0]!;
+    const findings = Array.isArray(single.findings) ? single.findings : [];
+    const matrix = Array.isArray(single.matrix) ? single.matrix : [];
+    const failedCount =
+      typeof single.failed_count === "number"
+        ? single.failed_count
+        : findings.filter((f) => f.severity === "failed").length;
+    const warningCount =
+      typeof single.warning_count === "number"
+        ? single.warning_count
+        : findings.filter((f) => f.severity === "warning").length;
+    const status = failedCount > 0 ? "failed" : warningCount > 0 ? "warning" : "clean";
+    return {
+      schema_version: "fullmagvalid/guardian-report-v1",
+      stage_id: single.stage_id,
+      mode: single.mode,
+      status,
+      visual_hygiene: status,
+      failed_count: failedCount,
+      warning_count: warningCount,
+      findings,
+      matrix,
+      annotated_screenshots: Array.isArray(single.annotated_screenshots)
+        ? single.annotated_screenshots
+        : [],
+      generated_at: single.generated_at ?? new Date().toISOString(),
+    };
+  }
+
+  const combinedFindings: GuardianFinding[] = [];
+  const combinedMatrix: GuardianStageMatrixEntry[] = [];
+  const screenshotSet = new Set<string>();
+  let latestGeneratedAt: string | undefined;
+  let lastStageId: string | undefined;
+  let hasFullMatrix = false;
+
+  for (const rep of reports) {
+    if (Array.isArray(rep.findings)) {
+      combinedFindings.push(...rep.findings);
+    }
+    if (Array.isArray(rep.matrix)) {
+      combinedMatrix.push(...rep.matrix);
+    }
+    for (const shot of rep.annotated_screenshots ?? []) {
+      if (typeof shot === "string" && shot.trim()) {
+        screenshotSet.add(shot.trim());
+      }
+    }
+    if (rep.stage_id) lastStageId = rep.stage_id;
+    if (rep.mode === "full_matrix") hasFullMatrix = true;
+    if (rep.generated_at) latestGeneratedAt = rep.generated_at;
+  }
+
+  const failedCount = combinedFindings.filter((f) => f.severity === "failed").length;
+  const warningCount = combinedFindings.filter((f) => f.severity === "warning").length;
+  const status = failedCount > 0 ? "failed" : warningCount > 0 ? "warning" : "clean";
+
+  return {
+    schema_version: "fullmagvalid/guardian-report-v1",
+    stage_id: lastStageId,
+    mode: hasFullMatrix ? "full_matrix" : "quick",
+    status,
+    visual_hygiene: status,
+    failed_count: failedCount,
+    warning_count: warningCount,
+    findings: combinedFindings,
+    matrix: combinedMatrix,
+    annotated_screenshots: Array.from(screenshotSet),
+    generated_at: latestGeneratedAt ?? new Date().toISOString(),
+  };
+}
+
+export function buildCompactGuardianSummary(
+  report: GuardianReport,
+): Record<string, unknown> {
+  const stageIds = Array.from(
+    new Set(
+      [
+        ...report.matrix.map((m) => m.stage_id),
+        ...report.findings.map((f) => f.stage_id),
+        ...(report.stage_id ? [report.stage_id] : []),
+      ].filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+    ),
+  );
+  const findingCodes = Array.from(
+    new Set(
+      report.findings
+        .map((f) => f.code)
+        .filter((code): code is string => typeof code === "string" && code.trim().length > 0),
+    ),
+  );
+  return {
+    schema_version: report.schema_version ?? "fullmagvalid/guardian-report-v1",
+    status: report.status,
+    visual_hygiene: report.visual_hygiene ?? report.status,
+    failed_count: report.failed_count,
+    warning_count: report.warning_count,
+    findings_count: report.findings.length,
+    matrix_cells_count: report.matrix.length,
+    stage_ids: stageIds,
+    finding_codes: findingCodes,
+    annotated_screenshots: [...(report.annotated_screenshots ?? [])],
+    generated_at: report.generated_at ?? null,
+  };
+}
+
+export async function collectPlaywrightOutputArtifactsAndGuardianVerdict(options: {
+  readonly pwOutputDir: string;
+  readonly pwReportPath: string;
+  readonly exitCode: number | null;
+  readonly uploadFile: AttemptExecutionContext["uploadFile"];
+  readonly uploadArtifact: AttemptExecutionContext["uploadArtifact"];
+  readonly appendLog?: AttemptExecutionContext["appendLog"];
+}): Promise<CollectedPlaywrightGuardianOutcome> {
+  let traceArtifactPath: string | null = null;
+  let traceArtifactSha: string | null = null;
+  const pwFiles = [...walkFiles(options.pwOutputDir)].sort((a, b) => a.localeCompare(b));
+  const parsedGuardianReports: GuardianReport[] = [];
+  const uploadedGuardianPngNames = new Set<string>();
+  let screenshotIdx = 0;
+
+  for (const fullFile of pwFiles) {
+    const origBase = path.basename(fullFile);
+    const base = origBase.toLowerCase();
+    if (base === "trace.zip") {
+      try {
+        const uploaded = await options.uploadFile("trace.zip", fullFile, "application/zip", "observer");
+        traceArtifactPath = uploaded.relative_path;
+        traceArtifactSha = uploaded.sha256;
+      } catch (traceErr) {
+        const msg = traceErr instanceof Error ? traceErr.message : String(traceErr);
+        options.appendLog?.("execution", `Ostrzeżenie: pominięto upload trace.zip (${msg}).`, "stderr");
+      }
+    } else if (base === "guardian-report.json") {
+      try {
+        const parsed = JSON.parse(readFileSync(fullFile, "utf8")) as GuardianReport;
+        if (parsed && typeof parsed === "object" && Array.isArray(parsed.findings)) {
+          parsedGuardianReports.push(parsed);
+        }
+      } catch (reportErr) {
+        const msg = reportErr instanceof Error ? reportErr.message : String(reportErr);
+        options.appendLog?.(
+          "execution",
+          `Ostrzeżenie: nie udało się odczytać guardian-report.json (${msg}).`,
+          "stderr",
+        );
+      }
+    } else if (base.startsWith("guardian-") && base.endsWith(".png")) {
+      let targetRelPath = `guardian/${origBase}`;
+      if (uploadedGuardianPngNames.has(targetRelPath.toLowerCase())) {
+        let suffix = 2;
+        const stem = origBase.slice(0, -4);
+        while (uploadedGuardianPngNames.has(`guardian/${stem}-${suffix}.png`.toLowerCase())) {
+          suffix += 1;
+        }
+        targetRelPath = `guardian/${stem}-${suffix}.png`;
+      }
+      uploadedGuardianPngNames.add(targetRelPath.toLowerCase());
+      try {
+        await options.uploadFile(targetRelPath, fullFile, "image/png", "observer");
+      } catch {
+        // Best-effort Guardian heatmap PNG upload.
+      }
+    } else if (base.endsWith(".png")) {
+      screenshotIdx += 1;
+      try {
+        await options.uploadFile(
+          `screenshots/failure-${screenshotIdx}.png`,
+          fullFile,
+          "image/png",
+          "observer",
+        );
+      } catch {
+        // Best-effort failure screenshot upload.
+      }
+    }
+  }
+
+  const mergedReport = mergeGuardianReports(parsedGuardianReports);
+  let guardianSummary: Record<string, unknown> | null = null;
+  let visualHygiene: VisualHygieneVerdict = "not_applicable";
+
+  if (mergedReport) {
+    visualHygiene = mergedReport.visual_hygiene ?? mergedReport.status;
+    guardianSummary = buildCompactGuardianSummary(mergedReport);
+    try {
+      await options.uploadArtifact(
+        "guardian/guardian-report.json",
+        `${JSON.stringify(mergedReport, null, 2)}\n`,
+        "application/json; charset=utf-8",
+        "observer",
+      );
+    } catch {
+      // Best-effort cumulative Guardian JSON upload.
+    }
+  }
+
+  const onlyGuardianSoftCheckFailed =
+    options.exitCode !== 0 &&
+    mergedReport !== null &&
+    didPlaywrightFailOnlyOnGuardianSoftChecks(options.pwReportPath);
+
+  const functionalVerdict: FunctionalVerdict =
+    options.exitCode === 0 || onlyGuardianSoftCheckFailed ? "passed" : "failed";
+
+  return {
+    traceArtifactPath,
+    traceArtifactSha,
+    guardianReport: mergedReport,
+    guardianSummary,
+    visualHygiene,
+    functionalVerdict,
+    onlyGuardianSoftCheckFailed,
+  };
 }
 
 export class PlaywrightUiExecutor {
@@ -1115,36 +1429,23 @@ export default class TestLabLiveReporter {
       await ctx.uploadFile("playwright-report.json", pwReportPath, "application/json; charset=utf-8", "observer");
     }
 
-    // Collect trace.zip and screenshots produced by Playwright
-    let traceArtifactPath: string | null = null;
-    let traceArtifactSha: string | null = null;
-    const pwFiles = walkFiles(pwOutputDir);
-    let screenshotIdx = 0;
-    for (const fullFile of pwFiles) {
-      const base = path.basename(fullFile).toLowerCase();
-      if (base === "trace.zip") {
-        try {
-          const uploaded = await ctx.uploadFile("trace.zip", fullFile, "application/zip", "observer");
-          traceArtifactPath = uploaded.relative_path;
-          traceArtifactSha = uploaded.sha256;
-        } catch (traceErr) {
-          const msg = traceErr instanceof Error ? traceErr.message : String(traceErr);
-          ctx.appendLog("execution", `Ostrzeżenie: pominięto upload trace.zip (${msg}).`, "stderr");
-        }
-      } else if (base.endsWith(".png")) {
-        screenshotIdx += 1;
-        try {
-          await ctx.uploadFile(
-            `screenshots/failure-${screenshotIdx}.png`,
-            fullFile,
-            "image/png",
-            "observer",
-          );
-        } catch {
-          // Best-effort failure screenshot upload.
-        }
-      }
-    }
+    // Collect trace.zip, GuardianSuite reports/heatmaps, and failure screenshots produced by Playwright
+    const collectedGuardian = await collectPlaywrightOutputArtifactsAndGuardianVerdict({
+      pwOutputDir,
+      pwReportPath,
+      exitCode,
+      uploadFile: ctx.uploadFile,
+      uploadArtifact: ctx.uploadArtifact,
+      appendLog: ctx.appendLog,
+    });
+    const {
+      traceArtifactPath,
+      traceArtifactSha,
+      guardianSummary,
+      visualHygiene,
+      functionalVerdict,
+      onlyGuardianSoftCheckFailed,
+    } = collectedGuardian;
 
     // Parse trusted observer log produced by @testlab/playwright `lab.check(...)`
     const observerRaw = existsSync(observerLogPath) ? readFileSync(observerLogPath, "utf8") : "";
@@ -1236,15 +1537,18 @@ export default class TestLabLiveReporter {
     });
 
     const ok = exitCode === 0;
+    const executionSucceeded = ok || onlyGuardianSoftCheckFailed;
     await ctx.updateStage(
       "execution",
-      ctx.isCancelled() ? "cancelled" : ok ? "completed" : "failed",
+      ctx.isCancelled() ? "cancelled" : executionSucceeded ? "completed" : "failed",
       {
         summary: ctx.isCancelled()
           ? "Anulowano przez operatora"
           : ok
-            ? `Playwright zakończony sukcesem (${evidence.length} zaobserwowanych asercji)`
-            : `Playwright zakończony błędem (exit=${String(exitCode)})`,
+            ? `Playwright zakończony sukcesem (${evidence.length} zaobserwowanych asercji, visual_hygiene=${visualHygiene})`
+            : onlyGuardianSoftCheckFailed
+              ? `Kroki funkcjonalne UI ukończone; GuardianSuite zgłosił naruszenia wizualne (visual_hygiene=${visualHygiene})`
+              : `Playwright zakończony błędem (exit=${String(exitCode)})`,
       },
     );
 
@@ -1257,6 +1561,9 @@ export default class TestLabLiveReporter {
         targetExecutionId,
         evidence,
         telemetry: telemetrySummary,
+        functionalVerdict: "incomplete",
+        visualHygiene,
+        guardianSummary,
         message: "Wykonanie UI zostało anulowane przez operatora.",
       };
     }
@@ -1271,12 +1578,15 @@ export default class TestLabLiveReporter {
         targetExecutionId,
         evidence,
         telemetry: telemetrySummary,
+        functionalVerdict: "incomplete",
+        visualHygiene,
+        guardianSummary,
         message: `Przekroczono limit czasu ${assignment.timeout_s} s dla scenario.spec.ts.`,
       };
     }
 
     return {
-      status: ok ? "completed" : "failed",
+      status: executionSucceeded ? "completed" : "failed",
       verifyArtifacts: true,
       solverCompleted,
       resolvedProfile,
@@ -1295,9 +1605,14 @@ export default class TestLabLiveReporter {
       solverDurationMs,
       evidence,
       telemetry: telemetrySummary,
+      functionalVerdict,
+      visualHygiene,
+      guardianSummary,
       message: ok
-        ? `Zakończono test UI (${assignment.ui_scope}); ślad trace.zip i obserwacje przekazano do weryfikatora portalu.`
-        : `Test Playwright zakończył się błędem (kod wyjścia ${String(exitCode)}).`,
+        ? `Zakończono test UI (${assignment.ui_scope}, visual_hygiene=${visualHygiene}); ślad trace.zip i obserwacje przekazano do weryfikatora portalu.`
+        : onlyGuardianSoftCheckFailed
+          ? `Test funkcjonalny UI ukończony, lecz GuardianSuite zgłosił defekty wizualne (visual_hygiene=${visualHygiene}).`
+          : `Test Playwright zakończył się błędem (kod wyjścia ${String(exitCode)}).`,
     };
   }
 }

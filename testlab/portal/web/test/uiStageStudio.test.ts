@@ -59,9 +59,13 @@ const { StageRecorderRail } = await import("../src/components/StageRecorderRail.
 const {
   buildModeACliRecordCommand,
   extractGuardianHeatmapArtifacts,
+  findGuardianReportArtifact,
   nextScreencastFrameEnvelope,
   UiStageStudioTab,
 } = await import("../src/components/UiStageStudioTab.tsx");
+const { shouldResetQueueScroll } = await import("../src/components/QueueView.tsx");
+const { FreshnessBadge } = await import("../src/components/FreshnessBadge.tsx");
+const { NumericDraftInput } = await import("../src/components/NumericDraftInput.tsx");
 const {
   createLanguageExtension,
   detectEditorLanguageForPath,
@@ -521,4 +525,102 @@ test("Fix Round 1: nextScreencastFrameEnvelope assigns strictly monotonic seq on
   assert.equal(resolveVirtualKeyCode({ key: "z", code: "KeyZ" }), 90);
   assert.equal(resolveVirtualKeyCode({ key: "7", code: "Digit7" }), 55);
   assert.equal(resolveVirtualKeyCode({ key: "Unidentified", code: "", keyCode: 190 }), 190);
+});
+
+test("Final Fix Wave (Minor #1, #2, #5 & Guardian report matcher): QueueView loadOlder preserves scroll, FreshnessBadge inflects Polish commits, RunPipelineView omits duplicate arrow, and NumericDraftInput guards disabled/readOnly", () => {
+  // 1. Minor #1: shouldResetQueueScroll returns false when loadOlder advances page number with appendingOlder=true
+  const page1 = {
+    search: "",
+    mode: undefined,
+    number: 1,
+    selectedRunId: null,
+    appendingOlder: false,
+  };
+  assert.equal(shouldResetQueueScroll(null, page1), false);
+  assert.equal(
+    shouldResetQueueScroll(page1, { ...page1, number: 2, appendingOlder: true }),
+    false,
+    "loadOlder appending runs must not reset scrollTop = 0",
+  );
+  assert.equal(
+    shouldResetQueueScroll(page1, { ...page1, number: 2, appendingOlder: false }),
+    true,
+    "Pager page replacement must reset scrollTop = 0",
+  );
+  assert.equal(
+    shouldResetQueueScroll(
+      { ...page1, number: 2, appendingOlder: true },
+      { ...page1, search: "vortex", number: 1, appendingOlder: false },
+    ),
+    true,
+  );
+
+  // 2. Minor #2: FreshnessBadge Polish pluralization & RunPipelineView single back arrow
+  const makeFreshness = (behind: number) =>
+    ({
+      status: "stale_unrelated",
+      ref_name: "master",
+      remote_head_sha: "1".repeat(40),
+      last_verified_sha: "2".repeat(40),
+      commits_behind: behind,
+      age_hours: 2,
+      impacting_files: [],
+      scenario_version_changed: false,
+      reason: null,
+    }) as any;
+
+  assert.match(
+    renderToStaticMarkup(React.createElement(FreshnessBadge, { freshness: makeFreshness(1), variant: "banner" })),
+    /\+1 commit</,
+  );
+  assert.match(
+    renderToStaticMarkup(React.createElement(FreshnessBadge, { freshness: makeFreshness(3), variant: "banner" })),
+    /\+3 commity</,
+  );
+  assert.match(
+    renderToStaticMarkup(React.createElement(FreshnessBadge, { freshness: makeFreshness(5), variant: "banner" })),
+    /\+5 commitów</,
+  );
+
+  const pipelineSrc = readFileSync(
+    new URL("../src/components/RunPipelineView.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.equal(pipelineSrc.includes("← Wróć do badania"), false);
+  assert.equal(pipelineSrc.includes("<span>Wróć do badania</span>"), true);
+
+  // 3. Minor #5: NumericDraftInput renders disabled/readOnly and guards commitCurrent/revertCurrent
+  const numericSrc = readFileSync(
+    new URL("../src/components/NumericDraftInput.tsx", import.meta.url),
+    "utf8",
+  );
+  const guardMatches = numericSrc.match(/if \(disabled \|\| readOnly\) return;/g) ?? [];
+  assert.equal(
+    guardMatches.length,
+    2,
+    "Both commitCurrent and revertCurrent in NumericDraftInput must guard disabled || readOnly",
+  );
+  const roMarkup = renderToStaticMarkup(
+    React.createElement(NumericDraftInput, {
+      value: 42,
+      readOnly: true,
+      onCommit: () => {},
+    }),
+  );
+  assert.match(roMarkup, /readOnly=""/i);
+
+  // 4. findGuardianReportArtifact matches both root and guardian/guardian-report.json
+  const foundNested = findGuardianReportArtifact([
+    {
+      artifact_id: "a1",
+      attempt_id: "att1",
+      relative_path: "guardian/guardian-report.json",
+      content_type: "application/json",
+      size_bytes: 120,
+      sha256: "f".repeat(64),
+      producer: "observer",
+      created_at: "2026-12-13T20:00:00Z",
+    },
+  ]);
+  assert.equal(foundNested?.relative_path, "guardian/guardian-report.json");
 });

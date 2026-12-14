@@ -117,6 +117,7 @@ test("createUiRecorderWorkerLoop shares UiWorkerBrowserMutex with createUiRunner
               updated_at: new Date().toISOString(),
             },
             target_url: "http://control-room.internal:3000",
+            backend_api_url: "http://control-room-backend.internal:8081",
             tunnel_ws_path: "/api/workers/ui-recorder/sessions/uirec_loop_1/tunnel",
           }),
         );
@@ -187,7 +188,7 @@ test("createUiRecorderWorkerLoop shares UiWorkerBrowserMutex with createUiRunner
     logger: () => {},
     browserSessionFactory: async (session, targetUrl) => {
       factoryCalledWithProfile = session.webgl_profile;
-      factoryCalledWithTargetUrl = targetUrl;
+      factoryCalledWithTargetUrl = `${targetUrl}|${session.backend_api_url ?? ""}`;
       return {
         cdpSession: {
           async send() {
@@ -222,7 +223,10 @@ test("createUiRecorderWorkerLoop shares UiWorkerBrowserMutex with createUiRunner
     }
     assert.equal(tunnelUpgraded, true);
     assert.equal(factoryCalledWithProfile, "nvidia_egl");
-    assert.equal(factoryCalledWithTargetUrl, "http://control-room.internal:3000");
+    assert.equal(
+      factoryCalledWithTargetUrl,
+      "http://control-room.internal:3000|http://control-room-backend.internal:8081",
+    );
     assert.equal(browserMutex.isBusy, true);
     // Batch UI runner must NOT poll /api/workers/claim while Mode B recorder session holds browserMutex!
     const batchPollsDuringRecorder = batchClaimPolls;

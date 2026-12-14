@@ -60,9 +60,21 @@ export function extractGuardianHeatmapArtifacts(
   artifacts: readonly AttemptArtifactRecord[],
 ): AttemptArtifactRecord[] {
   return artifacts.filter((art) => {
-    const lower = art.relative_path.toLowerCase();
-    return lower.endsWith(".png") && lower.includes("guardian-");
+    const lower = art.relative_path.replace(/\\/g, "/").toLowerCase();
+    const base = lower.split("/").pop() ?? lower;
+    return base.startsWith("guardian-") && base.endsWith(".png");
   });
+}
+
+export function findGuardianReportArtifact(
+  artifacts: readonly AttemptArtifactRecord[],
+): AttemptArtifactRecord | null {
+  return (
+    artifacts.find((art) => {
+      const lower = art.relative_path.replace(/\\/g, "/").toLowerCase();
+      return lower === "guardian-report.json" || lower.endsWith("/guardian-report.json");
+    }) ?? null
+  );
 }
 
 function createInitialRailSnapshot(version: ScenarioVersionRecord): RailRecorderSessionSnapshot {
@@ -236,9 +248,7 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
         setHeatmapArtifacts(pngs);
         setSelectedHeatmapPath(pngs[0]?.relative_path ?? null);
 
-        const reportArt = arts.find((a) =>
-          a.relative_path.toLowerCase().endsWith("guardian-report.json"),
-        );
+        const reportArt = findGuardianReportArtifact(arts);
         if (reportArt) {
           const text = await testlabApi.readArtifactText(latestAttemptId, reportArt.relative_path);
           if (!cancelled) {

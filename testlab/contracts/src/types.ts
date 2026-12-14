@@ -2741,6 +2741,8 @@ export interface UiRecorderSessionRecord {
   readonly environment_id?: string | null;
   readonly allocated_gpu_uuid?: string | null;
   readonly target_commit_sha: string;
+  readonly target_url?: string | null;
+  readonly backend_api_url?: string | null;
   readonly webgl_profile: WebGlProfile;
   readonly viewport_spec: string;
   readonly seal_modifier: UiRecorderSealModifier;
@@ -2765,7 +2767,7 @@ export interface CreateUiRecorderSessionInput {
   readonly slot_id?: string | null;
   readonly environment_id?: string | null;
   readonly gpu_uuid?: string | null;
-  readonly target_commit_sha: string;
+  readonly target_commit_sha?: string | null;
   readonly webgl_profile?: WebGlProfile;
   readonly viewport_spec?: string;
   readonly seal_modifier?: UiRecorderSealModifier;

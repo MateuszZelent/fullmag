@@ -905,7 +905,9 @@ async function defaultOpenPlaywrightRecorderBrowserTarget(
       page,
       cdpSession,
       viewport,
-      recorderHostOptions: { apiBaseUrl: targetUrl },
+      recorderHostOptions: {
+        apiBaseUrl: (session.backend_api_url ?? targetUrl).replace(/\/+$/, ""),
+      },
       async close() {
         await cdpSession.detach?.().catch(() => {});
         await context.close().catch(() => {});
@@ -1004,7 +1006,15 @@ export class UiRecorderWorkerLoop {
           continue;
         }
 
-        claimedSession = claimed.session;
+        claimedSession = {
+          ...claimed.session,
+          ...(claimed.backend_api_url && !claimed.session.backend_api_url
+            ? { backend_api_url: claimed.backend_api_url }
+            : {}),
+          ...(claimed.target_url && !claimed.session.target_url
+            ? { target_url: claimed.target_url }
+            : {}),
+        };
         releaseMutex = this.options.browserMutex
           ? await this.options.browserMutex.acquire()
           : () => {};
@@ -1084,6 +1094,7 @@ export interface ClaimedRecorderWorkerAssignment {
   readonly claimed: boolean;
   readonly session: UiRecorderSessionRecord | null;
   readonly target_url: string | null;
+  readonly backend_api_url?: string | null;
   readonly tunnel_ws_path: string | null;
 }
 

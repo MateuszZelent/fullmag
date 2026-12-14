@@ -619,7 +619,9 @@ export function createOpenApiV2RecorderClient(
         const runIsActive =
           runStatus === "running" ||
           runStatus === "paused" ||
+          runStatus === "preparing" ||
           runStatus === "starting" ||
+          runStatus === "stopping" ||
           runStatus === "queued" ||
           runStatus === "accepted" ||
           runStatus === "dispatched";
@@ -645,7 +647,10 @@ export function createOpenApiV2RecorderClient(
               st === "pending" ||
               st === "accepted" ||
               st === "dispatched" ||
-              st === "running"
+              st === "preparing" ||
+              st === "starting" ||
+              st === "running" ||
+              st === "stopping"
             ) {
               activeQueueCount += 1;
             }
@@ -1239,10 +1244,6 @@ export class FullmagRecorderSessionHost {
       }
     }
 
-    this.ignoredExplorationActions = [];
-    this.unresolvedExplorationDrift = false;
-    this.driftAlert = null;
-
     if (this.backgroundTracking === "ignore_explore") {
       const nextScene = this.apiClient.getModelScene
         ? await this.apiClient.getModelScene()
@@ -1262,6 +1263,10 @@ export class FullmagRecorderSessionHost {
     } else {
       this.driftBaselineSnapshot = null;
     }
+
+    this.ignoredExplorationActions = [];
+    this.unresolvedExplorationDrift = false;
+    this.driftAlert = null;
 
     this.publishSnapshot();
   }
@@ -1286,10 +1291,6 @@ export class FullmagRecorderSessionHost {
       await this.apiClient.restoreDriftCheckpoint(snapshot.checkpointId);
     }
 
-    this.ignoredExplorationActions = [];
-    this.unresolvedExplorationDrift = false;
-    this.driftAlert = null;
-
     if (this.backgroundTracking === "ignore_explore") {
       const nextScene = this.apiClient.getModelScene
         ? await this.apiClient.getModelScene()
@@ -1312,6 +1313,10 @@ export class FullmagRecorderSessionHost {
     } else {
       this.driftBaselineSnapshot = null;
     }
+
+    this.ignoredExplorationActions = [];
+    this.unresolvedExplorationDrift = false;
+    this.driftAlert = null;
 
     this.publishSnapshot();
   }

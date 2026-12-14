@@ -1200,6 +1200,8 @@ export class GuardianSuite {
     const writtenHeatmapPaths = new Set<string>();
     let sawHealthyWebGlContext = false;
     let sweepCompletedWithoutThrow = false;
+    let preRestoreLostCount = 0;
+    let preRestoreIsContextLost = false;
 
     try {
       for (const cell of cells) {
@@ -1234,10 +1236,11 @@ export class GuardianSuite {
           { theme: cell.theme, reducedTransparency: cell.reducedTransparency },
         );
 
+        preRestoreLostCount = domAudit.webglContextLostCount;
+        preRestoreIsContextLost = domAudit.webglHealth?.isContextLost === true;
         if (
           domAudit.webglHealth?.hasContext === true &&
-          domAudit.webglHealth.isContextLost === false &&
-          domAudit.webglContextLostCount === 0
+          domAudit.webglHealth.isContextLost === false
         ) {
           sawHealthyWebGlContext = true;
         }
@@ -1532,8 +1535,8 @@ export class GuardianSuite {
               initialState,
             );
             if (
-              restoredAudit.webglContextLostCount > 0 ||
-              restoredAudit.webglHealth?.isContextLost === true
+              restoredAudit.webglContextLostCount > preRestoreLostCount ||
+              (!preRestoreIsContextLost && restoredAudit.webglHealth?.isContextLost === true)
             ) {
               allFindings.push({
                 engine: "viewport_health",

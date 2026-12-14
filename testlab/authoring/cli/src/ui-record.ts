@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type http from "node:http";
 import path from "node:path";
@@ -598,6 +599,41 @@ export function persistRecordedScenarioToDirectory(params: {
  *    only at runtime so `@testlab/cli` never triggers top-level `@playwright/test` loading in `Dockerfile.portal`.
  * 3) Synchronizes `ui_seed` + `ui_stages[]` + fixtures to `--offline-dir` and/or Hub (`Bearer fmv_...`).
  */
+export function parseWebGlProfileFlag(rawProfile: string | undefined): WebGlProfile {
+  if (rawProfile === undefined) {
+    return "swiftshader";
+  }
+  const trimmed = String(rawProfile).trim();
+  if (trimmed === "swiftshader" || trimmed === "nvidia_egl") {
+    return trimmed;
+  }
+  throw new Error(
+    `Nieprawidłowa wartość flagi --webgl-profile '${String(rawProfile)}'. Dozwolone wartości to wyłącznie 'swiftshader' lub 'nvidia_egl' (brak cichego fallbacku GPU → CPU).`,
+  );
+}
+
+function computeRecordingStateDigest(
+  uiSeed: UiSeedSpec | null,
+  stages: readonly UiStageSpec[],
+  generatedFixtures: Readonly<Record<string, string>>,
+): string {
+  const sortedFixtureKeys = Object.keys(generatedFixtures).sort((a, b) => a.localeCompare(b));
+  const canonicalFixtures: Record<string, string> = {};
+  for (const key of sortedFixtureKeys) {
+    canonicalFixtures[key] = generatedFixtures[key]!;
+  }
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        uiSeed: uiSeed ?? null,
+        stages,
+        generatedFixtures: canonicalFixtures,
+      }),
+      "utf8",
+    )
+    .digest("hex");
+}
+
 export async function runModeAUiRecorder(
   options: RunModeAUiRecorderOptions,
 ): Promise<RunModeAUiRecorderResult> {
@@ -611,7 +647,7 @@ export async function runModeAUiRecorder(
     process.env.TESTLAB_UI_TARGET_URL ??
     "http://127.0.0.1:8080"
   ).trim();
-  const webglProfile: WebGlProfile = options.webglProfile ?? "swiftshader";
+  const webglProfile: WebGlProfile = parseWebGlProfileFlag(options.webglProfile);
   const offlineDir = options.offlineDir ? path.resolve(options.offlineDir) : null;
 
   const hubClient: HubApiClient | null =
@@ -683,55 +719,79 @@ export async function runModeAUiRecorder(
       });
   }
 
-  let persistedOnce = false;
+  let lastSavedDigest: string | null = null;
+  let hubSessionClosed = false;
+
+  async function closeHubSessionIfOpen(): Promise<void> {
+    if (!hubClient || !recorderSessionId || hubSessionClosed) return;
+    await pendingSyncChain.catch(() => {});
+    if (hubSessionClosed) return;
+    hubSessionClosed = true;
+    await hubClient
+      .requestJson("DELETE", `/api/ui-recorder/sessions/${encodeURIComponent(recorderSessionId)}`)
+      .catch(() => {});
+  }
+
   async function saveCurrentRecording(closeSessionOnHub: boolean): Promise<void> {
-    if (!hostRef) return;
+    if (!hostRef) {
+      if (closeSessionOnHub) {
+        await closeHubSessionIfOpen();
+      }
+      return;
+    }
     await pendingSyncChain;
 
     const stages = hostRef.getStages();
     const uiSeed = hostRef.getAutoSeed();
     const generatedFixtures = hostRef.getGeneratedFixtures();
+    const currentDigest = computeRecordingStateDigest(uiSeed, stages, generatedFixtures);
+    const stateChanged = lastSavedDigest !== currentDigest;
 
-    if (offlineDir) {
-      persistRecordedScenarioToDirectory({
-        scenarioId,
-        directory: offlineDir,
-        uiSeed,
-        stages,
-        generatedFixtures,
-        webglProfile,
-        allowDropCustomBlocks: options.allowDropCustomBlocks,
-      });
-    }
-
-    if (hubClient && recorderSessionId && stages.length > 0) {
-      const saveRes = await hubClient.requestJson<{
-        readonly version?: { readonly version_id?: string };
-      }>(
-        "POST",
-        `/api/ui-recorder/sessions/${encodeURIComponent(recorderSessionId)}/save-version`,
-        {
-          ui_seed: uiSeed,
-          ui_stages: stages,
-          webgl_profile: webglProfile,
-          package_files: generatedFixtures,
-          allow_drop_custom_blocks: options.allowDropCustomBlocks === true,
-          close_session: closeSessionOnHub,
-        },
-      );
-      if (!saveRes.ok) {
-        throw new Error(
-          `MODE_A_HUB_SAVE_VERSION_FAILED (HTTP ${saveRes.status}): ${JSON.stringify(saveRes.data)}`,
-        );
+    if (stateChanged) {
+      if (offlineDir) {
+        persistRecordedScenarioToDirectory({
+          scenarioId,
+          directory: offlineDir,
+          uiSeed,
+          stages,
+          generatedFixtures,
+          webglProfile,
+          allowDropCustomBlocks: options.allowDropCustomBlocks,
+        });
       }
-      savedVersionId = saveRes.data.version?.version_id ?? savedVersionId;
-    } else if (hubClient && recorderSessionId && closeSessionOnHub) {
-      await hubClient
-        .requestJson("DELETE", `/api/ui-recorder/sessions/${encodeURIComponent(recorderSessionId)}`)
-        .catch(() => {});
+
+      if (hubClient && recorderSessionId && stages.length > 0 && !hubSessionClosed) {
+        const saveRes = await hubClient.requestJson<{
+          readonly version?: { readonly version_id?: string };
+        }>(
+          "POST",
+          `/api/ui-recorder/sessions/${encodeURIComponent(recorderSessionId)}/save-version`,
+          {
+            ui_seed: uiSeed,
+            ui_stages: stages,
+            webgl_profile: webglProfile,
+            package_files: generatedFixtures,
+            allow_drop_custom_blocks: options.allowDropCustomBlocks === true,
+            close_session: closeSessionOnHub,
+          },
+        );
+        if (!saveRes.ok) {
+          throw new Error(
+            `MODE_A_HUB_SAVE_VERSION_FAILED (HTTP ${saveRes.status}): ${JSON.stringify(saveRes.data)}`,
+          );
+        }
+        savedVersionId = saveRes.data.version?.version_id ?? savedVersionId;
+        if (closeSessionOnHub) {
+          hubSessionClosed = true;
+        }
+      }
+
+      lastSavedDigest = currentDigest;
     }
 
-    persistedOnce = true;
+    if (closeSessionOnHub && !hubSessionClosed) {
+      await closeHubSessionIfOpen();
+    }
   }
 
   const mux = await startModeALoopbackMultiplexer({
@@ -797,9 +857,7 @@ export async function runModeAUiRecorder(
         },
       });
 
-      if (!persistedOnce) {
-        await saveCurrentRecording(true);
-      }
+      await saveCurrentRecording(true);
     } else {
       const { chromium } = await import("@playwright/test");
       const browser = await chromium.launch({
@@ -856,9 +914,7 @@ export async function runModeAUiRecorder(
           attached.detach();
         }
 
-        if (!persistedOnce) {
-          await saveCurrentRecording(true);
-        }
+        await saveCurrentRecording(true);
       } finally {
         await browser.close().catch(() => {});
       }
@@ -875,6 +931,7 @@ export async function runModeAUiRecorder(
       saved_version_id: savedVersionId,
     };
   } finally {
+    await closeHubSessionIfOpen();
     await mux.close();
   }
 }
