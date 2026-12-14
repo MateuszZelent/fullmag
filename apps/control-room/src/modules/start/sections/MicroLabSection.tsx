@@ -1,6 +1,7 @@
 "use client";
 
 import { ListChecks, Monitor, RefreshCw, Settings } from "lucide-react";
+import { MicroLabQueuePanel } from "./MicroLabQueuePanel";
 import type { ReactNode } from "react";
 
 import type { MicroLabWorkspaceResource } from "@/kernel/api/apiTypes";
@@ -24,7 +25,7 @@ export function MicroLabSection(props: MicroLabProps) {
 }
 
 function Activity({ client, onSettings }: MicroLabProps) {
-  const { account, pending, workspace, error, refresh } = useMicroLabWorkspace(client);
+  const { account, pending, workspace, error, refresh, queue } = useMicroLabWorkspace(client);
   if (!account) {
     return (
       <>
@@ -41,12 +42,13 @@ function Activity({ client, onSettings }: MicroLabProps) {
   return (
     <>
       <MicroLabHeader message={`Signed in as ${account.username}`}>
-        <Button disabled={pending !== null} onClick={() => void refresh()} type="button">
+        <Button disabled={pending !== null} onClick={() => { void refresh(); void queue?.refresh(); }} type="button">
           <RefreshCw aria-hidden="true" data-icon="inline-start" size={15} />
           {pending ? "Refreshing…" : "Refresh"}
         </Button>
       </MicroLabHeader>
       {error && <p role="alert">{error}</p>}
+      {queue && <MicroLabQueuePanel queue={queue} refresh={refresh} />}
       {workspace ? (
         <ActivityLists data={workspace} />
       ) : pending ? (
@@ -75,7 +77,7 @@ function JobRow({ job }: { readonly job: Job }) {
   const project = ("project_name" in job && job.project_name) || (job.project_id ? `Project #${job.project_id}` : null);
   const scope = [project, job.slurm_job_id ? `Slurm ${job.slurm_job_id}` : `MicroLab #${job.id}`];
   const facts = "mode" in job
-    ? [job.mode === "headless" ? "Headless" : "With UI", job.progress === null ? null : `${job.progress}%`]
+    ? [job.mode === "headless" ? "Headless" : job.mode === "remote-controlled" ? "Remote" : "With UI", job.progress === null ? null : `${job.progress}%`]
     : [job.partition, `${job.num_cpus} CPU`, `${job.num_gpus} GPU`, `${job.memory_gb} GB`, `Limit ${job.time_limit}`];
   return (
     <li className="fm-start-microlab__row">
@@ -108,7 +110,7 @@ function ActivityLists({ data }: { readonly data: MicroLabWorkspaceResource }) {
           <h2 className="fm-start-section__title" id="fm-microlab-tasks">Tasks</h2>
           {data.tasks_available && <Badge>{data.tasks.length}</Badge>}
         </div>
-        <p className="fm-start-list-empty">Headless tasks and tasks with a UI end when the calculation finishes.</p>
+        <p className="fm-start-list-empty">Headless tasks end after the calculation. Remote workers remain available until stopped or timed out.</p>
         {!data.tasks_available ? (
           <p className="fm-start-list-empty">Fullmag task data is unavailable from MicroLab.</p>
         ) : data.tasks.length ? (

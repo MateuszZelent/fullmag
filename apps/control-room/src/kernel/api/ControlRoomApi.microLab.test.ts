@@ -95,3 +95,25 @@ describe("MicroLab through the Fullmag API", () => {
     },
   );
 });
+
+it("sends a queue command and a binary read through the local handle without exposing the worker grant", async () => {
+  microLabModule.setEnabled(true);
+  try {
+    const headers = {"x-api-contract-version":"1.0.0"};
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get("x-fullmag-microlab-session")).toBe(handle);
+      expect(init?.redirect).toBe("error");
+      expect(init?.cache).toBe("no-store");
+      return String(_url).endsWith("/chunk")
+        ? new Response(new Uint8Array([0,255]), {headers:{...headers,"content-type":"application/octet-stream"}})
+        : Response.json({operation:"catalog",enabled:true,projects:[],workers:[]},{headers});
+    });
+    const api = new ControlRoomApi({baseUrl:"http://localhost:3217",fetchImpl});
+    expect(await api.microLab.queue(handle, {operation:"catalog"})).toMatchObject({enabled:true});
+    const bytes=await api.microLab.chunk(handle,{task_id:1,version:"a".repeat(64),path:"results/c",offset:0});
+    expect(new Uint8Array(bytes)).toEqual(new Uint8Array([0,255]));
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    microLabModule.setEnabled(false);
+    await expect(api.microLab.queue(handle,{operation:"catalog"})).rejects.toMatchObject({status:403});
+  } finally { microLabModule.setEnabled(false); }
+});

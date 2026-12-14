@@ -326,6 +326,7 @@ import {
   PLATFORM_COMPUTE_NODES_PATH,
   PLATFORM_MICROLAB_SESSION_PATH,
   PLATFORM_MICROLAB_WORKSPACE_PATH,
+  PLATFORM_MICROLAB_QUEUE_PATH, PLATFORM_MICROLAB_CHUNK_PATH,
   PLATFORM_COMPUTE_NODE_POLICY_PATH,
   PLATFORM_HEALTH_PATH,
   PLATFORM_INSTANCES_PATH,
@@ -395,6 +396,7 @@ import type {
   ComputePreviewRequest, ComputePreviewResource,
   ComputeNodesResource,
   MicroLabLoginResource, MicroLabIdentityResource, MicroLabWorkspaceResource,
+  MicroLabCommand, MicroLabQueueReply, MicroLabChunkRequest,
   ComputeNodePolicyResource,
   ComputeNodePolicyUpdateRequest,
   PublishExecutionProfileRequest, PublishExecutionProfileResource,
@@ -2138,6 +2140,24 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       });
       this.requireApiInstanceCurrent();
       return readOpenApiResult<MicroLabWorkspaceResource>(result);
+    },
+    queue: async (handle: string, body: MicroLabCommand, signal?: AbortSignal) => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.POST(PLATFORM_MICROLAB_QUEUE_PATH, {
+        body, params: { header: { "x-fullmag-microlab-session": handle } },
+        cache: "no-store", redirect: "error", signal,
+      });
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<MicroLabQueueReply>(result);
+    },
+    chunk: async (handle: string, body: MicroLabChunkRequest, signal?: AbortSignal) => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.POST(PLATFORM_MICROLAB_CHUNK_PATH, {
+        body, params: { header: { "x-fullmag-microlab-session": handle } },
+        cache: "no-store", redirect: "error", signal, parseAs: "arrayBuffer",
+      });
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<ArrayBuffer>(result);
     },
     signOut: async (handle: string) => {
       this.requireMicroLabTarget(true);

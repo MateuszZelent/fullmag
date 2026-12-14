@@ -26,6 +26,7 @@ export interface RemoteBackendConnection {
   readonly label: string;
   readonly baseUrl: string;
   readonly authToken?: string;
+  readonly microLabWorker?: boolean;
   readonly useCredentials: boolean;
   readonly activeSessionId?: string | null;
   readonly viewMode?: RemoteBackendViewMode;
@@ -187,7 +188,11 @@ function readSessionStorage(): RemoteBackendConnection[] {
 function writeSessionStorage(connections: readonly RemoteBackendConnection[]): void {
   if (typeof window === "undefined") return;
   try {
-    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(connections));
+    // A worker grant belongs to one login and one allocation. Reattach through
+    // MicroLab on reload instead of persisting it in tab storage.
+    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(connections.filter(
+      (connection) => !connection.microLabWorker,
+    )));
   } catch {
     // sessionStorage persistence is best-effort
   }
@@ -302,6 +307,7 @@ export const remoteBackends = {
     readonly baseUrl: string;
     readonly label?: string;
     readonly authToken?: string;
+    readonly microLabWorker?: boolean;
     readonly useCredentials: boolean;
     readonly activeSessionId?: string | null;
   }): RemoteBackendConnection {
@@ -323,6 +329,7 @@ export const remoteBackends = {
     const connection: RemoteBackendConnection = {
       id: makeRemoteId(),
       kind: input.kind,
+      ...(input.microLabWorker ? { microLabWorker: true } : {}),
       label,
       baseUrl: normalizedBaseUrl,
       authToken,
