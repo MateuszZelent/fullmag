@@ -200,9 +200,10 @@ function FieldSourcePathInput({
         ) : null}
         {canUploadToSession ? (
           <>
-            <input
+            <Input
               ref={uploadInputRef}
               accept=".ovf,.omf,.h5,.hdf5,.zarr.zip,.field-state.json,.npz"
+              aria-label="Upload field file"
               className="sr-only"
               type="file"
               onChange={(event) => {

@@ -189,7 +189,7 @@ vi.mock("../resources/useSessionStatus", () => ({
   }),
 }));
 
-vi.mock("@/modules/start/model/useWorkspaceItems", () => ({
+vi.mock("@/modules/start/public", () => ({
   useWorkspaceItems: () => ({
     state: {
       kind: "ready",

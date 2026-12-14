@@ -178,9 +178,12 @@
 
 .fm-file-browser__filter-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--fm-space-2);
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  padding-inline-end: var(--fm-space-1);
 }
 
 .fm-file-browser__search {
@@ -196,7 +199,7 @@
 }
 
 .fm-file-browser__search-input {
-  inline-size: 132px;
+  inline-size: 112px;
   border: 0;
   background: transparent;
   color: var(--fm-text-primary);
@@ -208,9 +211,11 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  padding-inline-end: var(--fm-space-1);
   color: var(--fm-text-secondary);
   cursor: pointer;
   font-size: var(--fm-font-size-xs);
+  white-space: nowrap;
   user-select: none;
 }
 

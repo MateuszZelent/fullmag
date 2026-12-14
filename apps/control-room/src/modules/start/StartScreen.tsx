@@ -703,7 +703,11 @@ export function StartScreen({ kernel }: ModuleProps) {
 
   const selectedEntry =
     recent.state.kind === "ready"
-      ? (recent.state.index.entries.find((e) => e.projectId === selectedProjectId) ?? null)
+      ? (recent.state.index.entries.find(
+          (e) =>
+            e.workspaceId === selectedProjectId ||
+            e.projectId === selectedProjectId,
+        ) ?? null)
       : null;
 
   const selectedResult =
@@ -779,10 +783,12 @@ export function StartScreen({ kernel }: ModuleProps) {
       archiveUrl={workspaceApi.archiveUrl}
       onForget={(projectId) => {
         startScreenStore.setSelectedProject(null);
-        void recent.forget(projectId);
+        void recent.forget(selectedEntry?.workspaceId ?? projectId);
       }}
       onOpen={openRecent}
-      onTogglePin={(projectId, pinned) => void recent.pin(projectId, pinned)}
+      onTogglePin={(projectId, pinned) =>
+        void recent.pin(selectedEntry?.workspaceId ?? projectId, pinned)
+      }
       openDisabledReason={browseDisabledReason}
       result={selectedResult}
       resultActions={{

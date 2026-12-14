@@ -56,8 +56,8 @@ export function RemoteAuthGate({ controller, context }: RemoteAuthGateProps) {
       role="main"
       style={{
         alignItems: "center",
-        background: "var(--fm-surface-canvas, #0b0f17)",
-        color: "var(--fm-text-primary, #e5e7eb)",
+        background: "var(--fm-bg-app)",
+        color: "var(--fm-text-primary)",
         display: "flex",
         inset: 0,
         justifyContent: "center",
@@ -69,10 +69,10 @@ export function RemoteAuthGate({ controller, context }: RemoteAuthGateProps) {
       <div
         style={{
           backdropFilter: "blur(16px)",
-          background: "var(--fm-surface-elevated, rgba(17, 24, 39, 0.92))",
-          border: "1px solid var(--fm-border-subtle, rgba(255, 255, 255, 0.12))",
+          background: "var(--fm-bg-panel-raised)",
+          border: "1px solid var(--fm-border-subtle)",
           borderRadius: "14px",
-          boxShadow: "0 20px 60px rgba(0, 0, 0, 0.45)",
+          boxShadow: "var(--fm-shadow-overlay, var(--fm-shadow-lg))",
           maxWidth: "420px",
           padding: "28px",
           width: "100%",
@@ -90,9 +90,9 @@ export function RemoteAuthGate({ controller, context }: RemoteAuthGateProps) {
             aria-hidden="true"
             style={{
               alignItems: "center",
-              background: "var(--fm-accent-soft, rgba(59, 130, 246, 0.16))",
+              background: "var(--fm-accent-soft)",
               borderRadius: "10px",
-              color: "var(--fm-accent, #60a5fa)",
+              color: "var(--fm-accent)",
               display: "flex",
               height: "40px",
               justifyContent: "center",
@@ -115,7 +115,7 @@ export function RemoteAuthGate({ controller, context }: RemoteAuthGateProps) {
             <div
               style={{
                 alignItems: "center",
-                color: "var(--fm-text-secondary, #9ca3af)",
+                color: "var(--fm-text-secondary)",
                 display: "flex",
                 fontSize: "12px",
                 gap: "6px",
@@ -130,7 +130,7 @@ export function RemoteAuthGate({ controller, context }: RemoteAuthGateProps) {
 
         <p
           style={{
-            color: "var(--fm-text-secondary, #9ca3af)",
+            color: "var(--fm-text-secondary)",
             fontSize: "13px",
             lineHeight: 1.5,
             margin: "0 0 18px",
@@ -185,10 +185,10 @@ export function RemoteAuthGate({ controller, context }: RemoteAuthGateProps) {
               id={errorId}
               role="alert"
               style={{
-                background: "rgba(239, 68, 68, 0.12)",
-                border: "1px solid rgba(239, 68, 68, 0.35)",
+                background: "color-mix(in srgb, var(--fm-danger) 12%, transparent)",
+                border: "1px solid color-mix(in srgb, var(--fm-danger) 35%, transparent)",
                 borderRadius: "8px",
-                color: "var(--fm-danger, #f87171)",
+                color: "var(--fm-danger)",
                 fontSize: "12px",
                 lineHeight: 1.4,
                 marginTop: "12px",

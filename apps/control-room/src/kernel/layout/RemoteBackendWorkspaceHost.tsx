@@ -29,7 +29,7 @@ import { useRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
 import { usePlatformCapabilitiesResource } from "@/kernel/resources/runtimeExplorerResources";
 import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
 import { useSessionBootstrapStatus } from "@/kernel/resources/useSessionStatus";
-import { useWorkspaceItems } from "@/modules/start/model/useWorkspaceItems";
+import { useWorkspaceItems } from "@/modules/start/public";
 import { newSimulationStorage, simulationTimestamp, suggestedProjectFolder } from "./newProblemStorage";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";

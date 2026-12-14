@@ -38,13 +38,18 @@ export interface ResultRowData {
 
 export type RecentRow = ProjectRowData | ScriptRowData | ResultRowData;
 
-export const projectRowKey = (projectId: string): string => `project:${projectId}`;
+export const projectRowKey = (
+  projectId: string,
+  uniqueId?: string | null,
+): string => (uniqueId ? `project:${projectId}:${uniqueId}` : `project:${projectId}`);
 export const scriptRowKey = (id: WorkspaceItemId): string => `script:${id}`;
 export const resultRowKey = (id: string): string => `result:${id}`;
 
 export const projectRow = (entry: RecentEntry): ProjectRowData => ({
   kind: "project",
-  key: projectRowKey(entry.projectId),
+  key: entry.workspaceId
+    ? projectRowKey(entry.projectId, entry.workspaceId)
+    : projectRowKey(entry.projectId),
   entry,
 });
 
@@ -277,7 +282,20 @@ export function buildRows({
 }: BuildRowsInput): RecentRow[] {
   const rows: RecentRow[] = [];
   if (kind === "all" || kind === "project") {
-    for (const entry of filterEntries(entries, filter, query)) rows.push(projectRow(entry));
+    const seenKeys = new Map<string, number>();
+    for (const entry of filterEntries(entries, filter, query)) {
+      const row = projectRow(entry);
+      const count = seenKeys.get(row.key) ?? 0;
+      seenKeys.set(row.key, count + 1);
+      rows.push(
+        count === 0
+          ? row
+          : {
+              ...row,
+              key: `${row.key}:${entry.path || String(count)}`,
+            },
+      );
+    }
   }
   if (kind === "all" || kind === "script") {
     for (const item of filterScripts(scripts, filter, query)) rows.push(scriptRow(item));

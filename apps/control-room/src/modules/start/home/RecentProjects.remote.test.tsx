@@ -19,6 +19,7 @@ import { TooltipProvider } from "@/shared/ui/Tooltip";
 import { entry } from "../model/__fixtures__/workspaceApi";
 import { script } from "../model/__fixtures__/workspaceScripts";
 import { readProjectArchiveAtPath } from "../model/recentIndexHost";
+import { useWorkspaceScripts } from "../model/useWorkspaceScripts";
 import { startScreenStore } from "../model/startScreenState";
 import { startSettings } from "../model/startSettings";
 import type { RecentIndexController } from "../model/useRecentIndex";
@@ -330,5 +331,60 @@ describe("Start Screen remote file browser, authenticated thumbnails, and deskto
     expect(createBtn).not.toBeNull();
     expect(createBtn?.disabled).toBe(false);
     expect(onCreateProjectFromScript).not.toHaveBeenCalled();
+  });
+
+  it("blocks all useWorkspaceScripts Tauri actions fail-closed when connected to a remote backend inside Tauri", async () => {
+    const tauriInvoke = vi.fn();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      invoke: tauriInvoke,
+    };
+    const runtimeCtx: ResolvedRuntimeContext = {
+      ...makeRemoteRuntimeContext(true),
+      hasTauriBridge: true,
+    };
+    const fakeKernel = {
+      api: {
+        getBaseUrl: () => "https://pcss.example.org:8443",
+        getAuthToken: () => "tok-1",
+      },
+      runtimeContext: {
+        getSnapshot: () => runtimeCtx,
+        getServerSnapshot: () => runtimeCtx,
+        subscribe: () => () => undefined,
+        refresh: vi.fn(async () => runtimeCtx),
+      },
+    } as unknown as KernelApi;
+
+    let captured: ReturnType<typeof useWorkspaceScripts> | null = null;
+    function Probe() {
+      captured = useWorkspaceScripts();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <KernelContext.Provider value={fakeKernel}>
+          <Probe />
+        </KernelContext.Provider>,
+      );
+    });
+
+    expect(captured).not.toBeNull();
+    expect(captured!.state.kind).toBe("unavailable");
+    expect(await captured!.reveal(1)).toContain("disabled");
+    expect(await captured!.open(1)).toContain("disabled");
+    expect(await captured!.pin(1, true)).toContain("disabled");
+    expect(await captured!.forget(1)).toContain("disabled");
+    expect((await captured!.pickAndOpen()).failure).toContain("disabled");
+    expect(
+      await captured!.saveNew({ suggestedName: "a.py", text: "pass" }),
+    ).toEqual({
+      kind: "failed",
+      message: expect.stringContaining("disabled"),
+    });
+    expect(await captured!.readText(1)).toEqual({
+      failure: expect.stringContaining("disabled"),
+    });
+    expect(tauriInvoke).not.toHaveBeenCalled();
   });
 });

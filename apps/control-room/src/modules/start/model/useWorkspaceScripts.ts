@@ -140,9 +140,15 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
     };
   }, [desktopBlocked, refresh]);
 
+  const desktopBlockedMessage =
+    "Local desktop workspace scripts are disabled for remote/web backends.";
+
   /** Runs an action, re-reads the list, and turns a failure into a message. */
   const act = useCallback(
     async (run: () => Promise<unknown>, failure: string, done?: string): Promise<string | null> => {
+      if (desktopBlocked) {
+        return `${failure}: ${desktopBlockedMessage}`;
+      }
       try {
         await run();
       } catch (error) {
@@ -154,7 +160,7 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
       await refresh();
       return null;
     },
-    [refresh],
+    [desktopBlocked, refresh],
   );
 
   const pin = useCallback(
@@ -180,6 +186,9 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
 
   const reveal = useCallback(
     async (id: number) => {
+      if (desktopBlocked) {
+        return `Could not reveal the script: ${desktopBlockedMessage}`;
+      }
       try {
         await revealWorkspaceItem(id);
         return null;
@@ -187,10 +196,13 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
         return `Could not reveal the script: ${describe(error)}`;
       }
     },
-    [],
+    [desktopBlocked],
   );
 
   const pickAndOpen = useCallback(async () => {
+    if (desktopBlocked) {
+      return { item: null, failure: desktopBlockedMessage };
+    }
     try {
       const item = await openScriptDialog();
       if (item) {
@@ -203,10 +215,13 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
       if (alive.current) setAnnouncement(failure);
       return { item: null, failure };
     }
-  }, [refresh]);
+  }, [desktopBlocked, refresh]);
 
   const saveNew = useCallback(
     async (request: ScriptSaveRequest): Promise<ScriptSaveOutcome> => {
+      if (desktopBlocked) {
+        return { kind: "failed", message: desktopBlockedMessage };
+      }
       try {
         const item = await saveNewScript(request);
         if (!item) return { kind: "cancelled" };
@@ -219,16 +234,22 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
         return { kind: "failed", message };
       }
     },
-    [refresh],
+    [desktopBlocked, refresh],
   );
 
-  const readText = useCallback(async (id: number) => {
-    try {
-      return { text: (await readScriptText(id)).text };
-    } catch (error) {
-      return { failure: `Could not read the script: ${describe(error)}` };
-    }
-  }, []);
+  const readText = useCallback(
+    async (id: number) => {
+      if (desktopBlocked) {
+        return { failure: desktopBlockedMessage };
+      }
+      try {
+        return { text: (await readScriptText(id)).text };
+      } catch (error) {
+        return { failure: `Could not read the script: ${describe(error)}` };
+      }
+    },
+    [desktopBlocked],
+  );
 
   return {
     state,

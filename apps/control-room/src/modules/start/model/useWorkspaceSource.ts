@@ -84,7 +84,11 @@ export function useWorkspaceSource(
   const canUseDesktopFs =
     runtimeContext === null ? true : canUseLocalDesktopFs(runtimeContext);
   const api = kernel?.api ?? null;
-  const origin = originOf(workspace.state);
+  const rawOrigin = originOf(workspace.state);
+  // Fail-closed (RF-3): when local desktop FS is disabled (remote/web mode),
+  // transient workspace API errors must never fall back to local desktop SQLite/Tauri.
+  const origin: WorkspaceOrigin =
+    !canUseDesktopFs && rawOrigin === "desktop" ? "api" : rawOrigin;
   const apiList = workspace.state.kind === "ready" ? workspace.state.list : null;
   const desktopSession =
     canUseDesktopFs && desktopRecent.state.kind === "ready"
@@ -100,7 +104,11 @@ export function useWorkspaceSource(
   const projectWorkspaceIds = useMemo(() => {
     const ids = new Map<string, string>();
     for (const item of apiList ? itemsOfKind(apiList.items, "project") : []) {
-      ids.set(item.projectId ?? item.id, item.id);
+      ids.set(item.id, item.id);
+      const projectId = item.projectId ?? item.id;
+      if (!ids.has(projectId)) {
+        ids.set(projectId, item.id);
+      }
     }
     return ids;
   }, [apiList]);
@@ -114,9 +122,13 @@ export function useWorkspaceSource(
       return desktopRecent;
     }
     const state: RecentIndexState =
-      origin === "pending" || !apiList
-        ? { kind: "loading" }
-        : recentStateFromApi(apiList.items, thumbnailUrl, desktopSession, new Date(0).toISOString());
+      workspace.state.kind === "error"
+        ? { kind: "error", message: workspace.state.message }
+        : workspace.state.kind === "unavailable"
+          ? { kind: "unavailable" }
+          : origin === "pending" || !apiList
+            ? { kind: "loading" }
+            : recentStateFromApi(apiList.items, thumbnailUrl, desktopSession, new Date(0).toISOString());
     return {
       state,
       rebuilding: workspace.scanning,
@@ -153,9 +165,13 @@ export function useWorkspaceSource(
   const scripts = useMemo<WorkspaceScriptsView>(() => {
     if (origin === "desktop") return desktopScriptsView(desktopScripts);
     const state =
-      origin === "pending" || !apiList
-        ? ({ kind: "loading" } as const)
-        : scriptsStateFromApi(apiList.items, apiList.outcome, apiList.skipped);
+      workspace.state.kind === "error"
+        ? ({ kind: "error", message: workspace.state.message } as const)
+        : workspace.state.kind === "unavailable"
+          ? ({ kind: "unavailable", reason: workspace.state.reason } as const)
+          : origin === "pending" || !apiList
+            ? ({ kind: "loading" } as const)
+            : scriptsStateFromApi(apiList.items, apiList.outcome, apiList.skipped);
     const desktopId = (id: WorkspaceItemId): number | null => {
       if (!canUseDesktopFs) return null;
       if (typeof id === "number") return id;
@@ -321,7 +337,7 @@ export function useWorkspaceSource(
       },
       desktopIdOf: desktopId,
     };
-  }, [origin, apiList, desktopScripts, desktopScriptItems, apiRefresh, apiPin, apiForget, addByPath, api, canUseDesktopFs, kernel]);
+  }, [origin, workspace.state, apiList, desktopScripts, desktopScriptItems, apiRefresh, apiPin, apiForget, addByPath, api, canUseDesktopFs, kernel]);
 
   const results = useMemo<WorkspaceResultsView>(() => {
     const state =

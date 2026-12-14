@@ -200,9 +200,10 @@ function MeshAssetPathField({
         ) : null}
         {canUploadToSession ? (
           <>
-            <input
+            <Input
               ref={uploadInputRef}
               accept=".stl,.msh,.mesh.json"
+              aria-label="Upload mesh asset file"
               className="sr-only"
               type="file"
               onChange={(event) => {
