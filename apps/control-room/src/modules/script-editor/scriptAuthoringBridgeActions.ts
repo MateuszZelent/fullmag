@@ -301,6 +301,11 @@ export async function executeApplyScript(
   }
 }
 
+import type {
+  ServerFileBrowserRequest,
+  ServerFileBrowserSelection,
+} from "@/kernel/runtime/serverFileBrowserBridge";
+
 export interface ExecuteSaveScriptDeps {
   readonly api: ControlRoomApi;
   readonly resources: ResourceInvalidationController;
@@ -312,6 +317,11 @@ export interface ExecuteSaveScriptDeps {
   readonly consentedExactKeys: Set<string>;
   readonly consentedBindingKeys: Set<string>;
   readonly refetchScript: () => void;
+  readonly canUseLocalDesktopFs?: boolean;
+  readonly hasServerFileBrowserHost?: () => boolean;
+  readonly requestServerFileBrowser?: (
+    request: ServerFileBrowserRequest,
+  ) => Promise<ServerFileBrowserSelection | null>;
 }
 
 export async function executeSaveScript(
@@ -325,6 +335,84 @@ export async function executeSaveScript(
     snap.diskWritePolicy === "host_dialog_required" &&
     input.target === "session_script"
   ) {
+    const allowDesktopDialog = deps.canUseLocalDesktopFs ?? true;
+    const canUseServerSaveAs =
+      Boolean(deps.hasServerFileBrowserHost?.()) &&
+      typeof deps.requestServerFileBrowser === "function" &&
+      typeof deps.api.model?.saveScriptAs === "function";
+    if (!allowDesktopDialog || canUseServerSaveAs) {
+      if (!canUseServerSaveAs || !deps.requestServerFileBrowser) {
+        return {
+          status: "failed",
+          message:
+            "Saving and binding a script on a remote server requires the server file browser.",
+        };
+      }
+      try {
+        const selection = await deps.requestServerFileBrowser({
+          allowCreateFolder: true,
+          allowUpload: false,
+          confirmLabel: "Save & Bind",
+          defaultExtension: ".py",
+          extensions: [".py"],
+          initialFileName: defaultSuggestedFilename(snap.scriptPath),
+          mode: "save-file",
+          title: "Save Script As",
+        });
+        if (!selection) {
+          return {
+            status: "cancelled",
+            message: "Save & Bind dialog cancelled.",
+          };
+        }
+        const saved = await deps.api.model.saveScriptAs(
+          {
+            bind_session: true,
+            overwrite: Boolean(selection.overwrite),
+            source: input.source,
+            target_path: selection.path,
+          },
+          { sessionScopeKey: scope },
+        );
+        clearSessionExecutionConsent(
+          deps.consentedExactKeys,
+          deps.consentedBindingKeys,
+        );
+        if (typeof deps.api.model?.getScript === "function") {
+          const fresh = await deps.api.model.getScript({ sessionScopeKey: scope });
+          scriptEditorStore.hydrateFromServer(
+            buildHydrationPayloadFromResponse(fresh, {
+              sessionId: deps.sessionId ?? snap.sessionId,
+              liveSceneRevision:
+                sceneRevisionOf(deps.liveScene) ?? snap.liveSceneRevision,
+              preserveDirtyBufferAcrossRebind: true,
+            }),
+          );
+          if (
+            typeof fresh.script_revision === "number" &&
+            Number.isFinite(fresh.script_revision)
+          ) {
+            deps.authoringHistory?.syncScriptRevision(fresh.script_revision);
+            deps.resources.invalidate(MODEL_SCRIPT_PATH, fresh.script_revision);
+          } else {
+            deps.refetchScript();
+          }
+        } else {
+          deps.authoringHistory?.syncScriptRevision(saved.script_revision);
+          deps.resources.invalidate(MODEL_SCRIPT_PATH, saved.script_revision);
+          deps.refetchScript();
+        }
+        return {
+          status: "completed",
+          message: `Saved and bound ${saved.saved_path}.`,
+        };
+      } catch (error) {
+        return {
+          status: "failed",
+          message: errorMessageOf(error),
+        };
+      }
+    }
     try {
       const item = await saveAndBindScript({
         suggestedName: defaultSuggestedFilename(snap.scriptPath),

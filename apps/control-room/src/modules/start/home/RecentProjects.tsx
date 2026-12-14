@@ -14,6 +14,7 @@ import {
   type Ref,
 } from "react";
 
+import { useOptionalKernel } from "@/kernel/KernelContext";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { cn } from "@/shared/utils/className";
@@ -973,6 +974,15 @@ export function RecentProjects({
               value={addPath}
             />
           </label>
+          <AddPathServerBrowseButton
+            disabled={addBusy}
+            initialPath={addPath}
+            onError={setAddError}
+            onPicked={(selectedPath) => {
+              setAddPath(selectedPath);
+              setAddError(null);
+            }}
+          />
           <Button disabled={addBusy || addPath.trim() === ""} size="sm" type="submit" variant="primary">
             {addBusy ? "Adding…" : "Add"}
           </Button>
@@ -1095,6 +1105,53 @@ function jumpGroup(items: readonly RecentListItem[], from: number, direction: 1 
   if (boundaries.length === 0) return direction === 1 ? ordinal - 1 : 0;
   if (direction === 1) return boundaries.find((b) => b > from) ?? ordinal - 1;
   return [...boundaries].reverse().find((b) => b < from) ?? 0;
+}
+
+function AddPathServerBrowseButton({
+  disabled,
+  initialPath,
+  onError,
+  onPicked,
+}: {
+  readonly disabled: boolean;
+  readonly initialPath: string;
+  readonly onError: (message: string | null) => void;
+  readonly onPicked: (path: string) => void;
+}) {
+  const kernel = useOptionalKernel();
+  if (!kernel?.hasServerFileBrowserHost?.() || !kernel.requestServerFileBrowser) {
+    return null;
+  }
+  const requestBrowser = kernel.requestServerFileBrowser;
+  return (
+    <Button
+      disabled={disabled}
+      onClick={() => {
+        onError(null);
+        void requestBrowser({
+          allowCreateFolder: false,
+          allowUpload: true,
+          confirmLabel: "Select",
+          extensions: [".fms", ".py", ".zarr"],
+          initialPath: initialPath.trim() || null,
+          mode: "open-file",
+          title: "Select Project, Script, or Result on Server",
+        })
+          .then((selection) => {
+            if (selection) onPicked(selection.path);
+          })
+          .catch((error: unknown) => {
+            onError(error instanceof Error ? error.message : String(error));
+          });
+      }}
+      size="sm"
+      type="button"
+      variant="secondary"
+    >
+      <FolderOpen aria-hidden="true" size={14} />
+      Browse server…
+    </Button>
+  );
 }
 
 function SkeletonRows({ label }: { readonly label: string }) {

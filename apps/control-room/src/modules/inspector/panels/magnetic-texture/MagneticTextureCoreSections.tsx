@@ -14,7 +14,11 @@ import {
   Sparkles,
   Upload,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+
+import { resolveStlSessionRelativePath } from "@/kernel/authoring/importedStlImport";
+import { useOptionalKernel } from "@/kernel/KernelContext";
+import { Input } from "@/shared/ui/Input";
 
 import {
   formatQuantityDisplay,
@@ -79,6 +83,158 @@ export const WAVEVECTOR_UNITS: readonly [UnitOption, ...UnitOption[]] = [
   { unit: "rad/µm", toSiFactor: 1e6 },
   { unit: "1/m", toSiFactor: 1 },
 ];
+
+function FieldSourcePathInput({
+  value,
+  onChange,
+}: {
+  readonly value: string;
+  readonly onChange: (nextPath: string) => void;
+}) {
+  const kernel = useOptionalKernel();
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+
+  const canBrowseServer = Boolean(kernel?.hasServerFileBrowserHost?.());
+  const canUploadToSession = Boolean(kernel?.api?.sessionFiles?.upload);
+
+  const handleBrowse = useCallback(async () => {
+    if (!kernel?.hasServerFileBrowserHost?.() || !kernel.requestServerFileBrowser) return;
+    setStatusError(null);
+    try {
+      const picked = await kernel.requestServerFileBrowser({
+        mode: "open-file",
+        title: "Select magnetization field file",
+        confirmLabel: "Select Field File",
+        initialPath: value.trim() || undefined,
+        extensions: [
+          ".ovf",
+          ".omf",
+          ".h5",
+          ".hdf5",
+          ".zarr.zip",
+          ".field-state.json",
+          ".npz",
+        ],
+        allowUpload: true,
+      });
+      if (!picked?.path) return;
+      let nextPath = picked.path;
+      if (kernel.api?.sessionFiles?.list) {
+        try {
+          const listing = await kernel.api.sessionFiles.list();
+          const relative = resolveStlSessionRelativePath(
+            picked.path,
+            listing.session_dir,
+          );
+          if (relative) {
+            nextPath = relative;
+          }
+        } catch {
+          // Keep full server path if session dir metadata is unavailable.
+        }
+      }
+      onChange(nextPath);
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : "Could not browse server files.",
+      );
+    }
+  }, [kernel, onChange, value]);
+
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      if (!kernel?.api?.sessionFiles?.upload) return;
+      setBusy(true);
+      setStatusError(null);
+      try {
+        const result = await kernel.api.sessionFiles.upload(file, {
+          targetDir: "field-states",
+          conflictPolicy: "rename",
+        }).promise;
+        const entry = result.uploaded?.[0];
+        if (!entry) {
+          throw new Error("Upload completed without returning a session file path.");
+        }
+        onChange(entry.relative_path || entry.absolute_path);
+      } catch (err) {
+        setStatusError(
+          err instanceof Error ? err.message : "Could not upload field file.",
+        );
+      } finally {
+        setBusy(false);
+      }
+    },
+    [kernel, onChange],
+  );
+
+  return (
+    <div className="flex flex-col gap-1.5" data-slot="field-source-path-input">
+      <div className="flex items-center gap-1.5">
+        <Input
+          aria-label="Field file path"
+          className="flex-1 font-mono text-xs"
+          disabled={busy}
+          placeholder="checkpoints/relaxed_state.ovf"
+          spellCheck={false}
+          type="text"
+          value={value}
+          onChange={(event) => {
+            setStatusError(null);
+            onChange(event.target.value);
+          }}
+        />
+        {canBrowseServer ? (
+          <Button
+            disabled={busy}
+            size="sm"
+            title="Pick a field file from the server or session directory"
+            type="button"
+            variant="secondary"
+            onClick={() => void handleBrowse()}
+          >
+            <FolderOpen aria-hidden="true" size={12} />
+            <span>Browse…</span>
+          </Button>
+        ) : null}
+        {canUploadToSession ? (
+          <>
+            <input
+              ref={uploadInputRef}
+              accept=".ovf,.omf,.h5,.hdf5,.zarr.zip,.field-state.json,.npz"
+              className="sr-only"
+              type="file"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file) {
+                  void handleUploadFile(file);
+                }
+              }}
+            />
+            <Button
+              disabled={busy}
+              size="sm"
+              title="Upload a local field file into the session directory"
+              type="button"
+              variant="secondary"
+              onClick={() => uploadInputRef.current?.click()}
+            >
+              <Upload aria-hidden="true" size={12} />
+              <span>{busy ? "Uploading…" : "Upload…"}</span>
+            </Button>
+          </>
+        ) : null}
+      </div>
+      {statusError ? (
+        <span className="text-xs text-red-300" role="alert">
+          {statusError}
+        </span>
+      ) : null}
+    </div>
+  );
+}
 
 export interface FieldImportInspectionSummary {
   vectorCount: number;
@@ -1847,10 +2003,16 @@ export function buildMagneticTextureInspectorSections({
       {
         key: "fieldSourcePath",
         label: "Field file path",
-        type: "expression",
-        placeholder: "checkpoints/relaxed_state.ovf",
+        type: "custom",
+        wide: true,
         showWhen: (d) => d.fieldOrigin === "file",
         validate: fieldError("fieldSourcePath"),
+        render: (ctx) => (
+          <FieldSourcePathInput
+            value={ctx.draft.fieldSourcePath}
+            onChange={(nextPath) => ctx.setField("fieldSourcePath", nextPath)}
+          />
+        ),
       },
       {
         key: "fieldArtifactRef",

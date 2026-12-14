@@ -3,6 +3,8 @@
 import { FolderOpen, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
 import { useId, useState } from "react";
 
+import { useOptionalKernel } from "@/kernel/KernelContext";
+import { useOptionalRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
 import { Button } from "@/shared/ui/Button";
 import { Checkbox } from "@/shared/ui/Checkbox";
 import { Input } from "@/shared/ui/Input";
@@ -41,7 +43,12 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
   const [report, setReport] = useState<ApiScanReport | null>(null);
   const [scanFailure, setScanFailure] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const kernel = useOptionalKernel();
+  const runtimeCtx = useOptionalRuntimeContext();
   const picker = useDesktopInvoke();
+  const canBrowseServer =
+    Boolean(kernel?.hasServerFileBrowserHost?.() && kernel?.requestServerFileBrowser) ||
+    Boolean(runtimeCtx?.capabilities.server_file_browser && kernel?.requestServerFileBrowser);
 
   const served = roots.state.kind === "ready" ? roots.state.roots : null;
   const current = draft ?? served ?? [];
@@ -64,6 +71,18 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
 
   const browse = async () => {
     try {
+      if (kernel?.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser) {
+        const selection = await kernel.requestServerFileBrowser({
+          allowCreateFolder: true,
+          allowUpload: false,
+          confirmLabel: "Select Folder",
+          initialPath: path.trim() || null,
+          mode: "select-dir",
+          title: "Choose Folder to Index",
+        });
+        if (selection) add(selection.path);
+        return;
+      }
       const selected = await picker?.<string | null>("pick_output_directory");
       if (selected) add(selected);
     } catch (error) {
@@ -202,7 +221,7 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
             <Plus aria-hidden="true" size={14} />
             Add folder
           </Button>
-          {picker ? (
+          {canBrowseServer || picker ? (
             <Button onClick={() => void browse()} size="sm" type="button" variant="secondary">
               <FolderOpen aria-hidden="true" size={14} />
               Browse…

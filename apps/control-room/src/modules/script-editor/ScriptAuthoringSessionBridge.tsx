@@ -44,6 +44,7 @@ import {
   type NoDivergenceFenceChoice,
   type NoDivergenceFenceEditedLine,
 } from "./NoDivergenceFenceDialog";
+import { canUseLocalDesktopFs } from "@/kernel/runtime/runtimeContext";
 import {
   buildHydrationPayloadFromResponse,
   clearSessionExecutionConsent,
@@ -753,6 +754,10 @@ export function ScriptAuthoringSessionBridge() {
         typeof kernel.api?.isLocalAuthoringPinAllowed === "function"
           ? kernel.api.isLocalAuthoringPinAllowed()
           : true;
+      const runtimeSnapshot = kernel.runtimeContext?.getSnapshot();
+      const allowDesktopFs = runtimeSnapshot
+        ? canUseLocalDesktopFs(runtimeSnapshot)
+        : undefined;
       return executeSaveScript(input, {
         api: kernel.api,
         resources: kernel.resources,
@@ -764,9 +769,20 @@ export function ScriptAuthoringSessionBridge() {
         consentedExactKeys: consentedExactKeysRef.current,
         consentedBindingKeys: consentedBindingKeysRef.current,
         refetchScript,
+        canUseLocalDesktopFs: allowDesktopFs,
+        hasServerFileBrowserHost: kernel.hasServerFileBrowserHost,
+        requestServerFileBrowser: kernel.requestServerFileBrowser,
       });
     },
-    [kernel.api, kernel.authoringHistory, kernel.resources, refetchScript],
+    [
+      kernel.api,
+      kernel.authoringHistory,
+      kernel.hasServerFileBrowserHost,
+      kernel.requestServerFileBrowser,
+      kernel.resources,
+      kernel.runtimeContext,
+      refetchScript,
+    ],
   );
 
   const reloadFromDisk = useCallback(

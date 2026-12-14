@@ -140,6 +140,28 @@ export function buildFromScriptRequest(source: ScriptProjectSource): ProjectFrom
   };
 }
 
+/**
+ * Request body for creating a project directly from a server-resident script
+ * referenced by workspace item id or server path (remote/web mode).
+ */
+export function buildServerScriptProjectRequest(target: {
+  readonly workspaceItemId?: string | null;
+  readonly serverPath?: string | null;
+  readonly projectName?: string | null;
+  readonly origin?: string | null;
+}): ProjectFromScriptRequest {
+  return {
+    ...(target.workspaceItemId
+      ? { workspace_item_id: target.workspaceItemId }
+      : target.serverPath
+        ? { server_path: target.serverPath }
+        : {}),
+    project_name: target.projectName ?? undefined,
+    origin: target.origin ?? "script_file",
+    consent: { executed_by_user: true },
+  };
+}
+
 /** A person-readable reason for a failed create, using the API's own message. */
 export function projectCreateFailureMessage(error: unknown): string {
   if (error instanceof ControlRoomApiError) {

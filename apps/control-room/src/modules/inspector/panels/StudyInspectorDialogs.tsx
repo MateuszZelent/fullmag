@@ -1,5 +1,8 @@
 "use client";
 
+import { FolderOpen } from "lucide-react";
+import { useState } from "react";
+
 import type { CheckpointEntry, SessionImportInspectResponse } from "@/kernel/api/apiTypes";
 import { Button } from "@/shared/ui/Button";
 import {
@@ -170,47 +173,137 @@ export function RestoreCheckpointDialog({
 }
 
 export function ImportStateDialog({
+  canBrowseServer = false,
   error,
   fileName,
   inspection,
   inspecting,
+  onBrowseServerFile,
   onConfirm,
   onFileSelected,
   onOpenChange,
   onRestoreModeChange,
+  onServerPathSelected,
   open,
   restoreMode,
+  serverPath = null,
+  uploadProgress = null,
 }: {
+  canBrowseServer?: boolean;
   error: string | null;
   fileName: string | null;
   inspection: SessionImportInspectResponse["inspection"] | null;
   inspecting: boolean;
+  onBrowseServerFile?: () => void | Promise<void>;
   onConfirm: () => void;
   onFileSelected: (file: File | null) => void;
   onOpenChange: (open: boolean) => void;
   onRestoreModeChange: (mode: string) => void;
+  onServerPathSelected?: (path: string) => void;
   open: boolean;
   restoreMode: string;
+  serverPath?: string | null;
+  uploadProgress?: number | null;
 }) {
+  const [manualServerPath, setManualServerPath] = useState(serverPath ?? "");
+  const [prevServerPath, setPrevServerPath] = useState(serverPath);
+  if (serverPath !== prevServerPath) {
+    setPrevServerPath(serverPath);
+    if (serverPath) {
+      setManualServerPath(serverPath);
+    }
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="fm-study-command-dialog" aria-describedby="fm-import-state-description">
         <DialogHeader>
           <DialogTitle>Import state</DialogTitle>
           <DialogDescription id="fm-import-state-description">
-            {fileName ?? "Choose a .fms file before committing import."}
+            {fileName ?? "Choose a .fms file from the server or upload from your computer before committing import."}
           </DialogDescription>
         </DialogHeader>
         <div className="fm-dialog__body">
-          <Input
-            aria-label="FMS file"
-            accept=".fms,application/octet-stream"
-            className="fm-study-file-input"
-            type="file"
-            onChange={(event) => {
-              onFileSelected(event.currentTarget.files?.[0] ?? null);
-            }}
-          />
+          {onBrowseServerFile || onServerPathSelected ? (
+            <div className="flex flex-col gap-1.5" data-slot="import-state-server-picker">
+              <span className="text-xs font-medium text-fm-secondary">
+                From server / session (.fms)
+              </span>
+              <div className="flex items-center gap-1.5">
+                {onServerPathSelected ? (
+                  <Input
+                    aria-label="Server FMS path"
+                    className="flex-1 font-mono text-xs"
+                    disabled={inspecting}
+                    placeholder="/data/projects/run.fms"
+                    spellCheck={false}
+                    type="text"
+                    value={manualServerPath}
+                    onChange={(event) => setManualServerPath(event.target.value)}
+                  />
+                ) : null}
+                {onBrowseServerFile && canBrowseServer ? (
+                  <Button
+                    disabled={inspecting}
+                    size="sm"
+                    type="button"
+                    variant="secondary"
+                    onClick={() => void onBrowseServerFile()}
+                  >
+                    <FolderOpen aria-hidden="true" size={14} />
+                    <span>Browse server…</span>
+                  </Button>
+                ) : null}
+                {onServerPathSelected ? (
+                  <Button
+                    disabled={inspecting || manualServerPath.trim().length === 0}
+                    size="sm"
+                    type="button"
+                    variant="secondary"
+                    onClick={() => onServerPathSelected(manualServerPath.trim())}
+                  >
+                    Inspect
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+          <div className="flex flex-col gap-1">
+            {onBrowseServerFile || onServerPathSelected ? (
+              <span className="text-xs font-medium text-fm-secondary">
+                Or upload from computer (.fms)
+              </span>
+            ) : null}
+            <Input
+              aria-label="FMS file"
+              accept=".fms,application/octet-stream"
+              className="fm-study-file-input"
+              type="file"
+              onChange={(event) => {
+                onFileSelected(event.currentTarget.files?.[0] ?? null);
+              }}
+            />
+          </div>
+          {uploadProgress !== null ? (
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-xs text-fm-secondary">
+                <span>Uploading archive to server…</span>
+                <span className="font-mono">{uploadProgress}%</span>
+              </div>
+              <div
+                aria-valuemax={100}
+                aria-valuemin={0}
+                aria-valuenow={uploadProgress}
+                className="h-1.5 w-full overflow-hidden rounded bg-fm-surface-sunken"
+                role="progressbar"
+              >
+                <div
+                  className="h-full bg-fm-accent transition-all"
+                  style={{ width: `${uploadProgress}%` }}
+                />
+              </div>
+            </div>
+          ) : null}
           {inspecting ? (
             <p className="fm-dialog__description">Inspecting .fms file…</p>
           ) : null}

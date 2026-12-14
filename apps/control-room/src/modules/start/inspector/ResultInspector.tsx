@@ -1,18 +1,19 @@
 "use client";
 
 import { Copy, Download, FileCode2, FolderSearch, Trash2 } from "lucide-react";
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
+import { useOptionalKernel } from "@/kernel/KernelContext";
 import { Button } from "@/shared/ui/Button";
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "@/shared/ui/Tooltip";
-import { tauriInvoke } from "@/kernel/persistence/ProjectDocumentController";
 
 import { selectResultBanner } from "../model/bannerModel";
-import { startDownload } from "../model/downloadUrl";
+import { startAuthenticatedDownload } from "../model/downloadUrl";
+import { useDesktopInvoke } from "../model/useDesktopInvoke";
 import { formatSimTime } from "../model/continueModel";
 import { formatOpened } from "../model/recentIndex";
 import { resultChip, resultSourceName, stageLabel } from "../model/resultModel";
@@ -46,8 +47,11 @@ const TABS: readonly { readonly id: ResultTab; readonly label: string }[] = [
   { id: "history", label: "History" },
 ];
 
-const subscribeNever = () => () => undefined;
-const serverInvoke = () => null;
+function parentDirectory(rawPath: string): string {
+  const trimmed = rawPath.replace(/[\\/]+$/, "");
+  const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return index > 0 ? trimmed.slice(0, index) : trimmed;
+}
 
 export interface ResultInspectorProps {
   readonly item: ApiWorkspaceItem;
@@ -166,10 +170,14 @@ export function ResultInspector({
   openDisabledReason,
   initialTab = "overview",
 }: ResultInspectorProps) {
+  const kernel = useOptionalKernel();
   const baseId = useId();
   const [tab, setTab] = useState<ResultTab>(initialTab);
   const [notice, setNotice] = useState<string | null>(null);
-  const invoke = useSyncExternalStore(subscribeNever, tauriInvoke, serverInvoke);
+  const invoke = useDesktopInvoke();
+  const canBrowseServer = Boolean(
+    kernel?.hasServerFileBrowserHost?.() && kernel?.requestServerFileBrowser,
+  );
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [busy, setBusy] = useState(false);
   const answer = detail.kind === "ready" ? detail.answer : undefined;
@@ -216,8 +224,27 @@ export function ResultInspector({
   };
 
   const reveal = () => {
-    void invoke?.("reveal_in_file_manager", { path: item.path });
+    if (invoke) {
+      void invoke("reveal_in_file_manager", { path: item.path });
+      return;
+    }
+    if (canBrowseServer && kernel?.requestServerFileBrowser) {
+      void kernel.requestServerFileBrowser({
+        allowCreateFolder: false,
+        allowUpload: false,
+        confirmLabel: "Close",
+        initialPath: parentDirectory(item.path),
+        mode: "open-file",
+        title: "Browse Folder on Server",
+      });
+    }
   };
+  const revealLabel = invoke ? "Reveal in file manager" : canBrowseServer ? "Browse folder on server" : "Reveal in file manager";
+  const revealDisabledReason = missing
+    ? "The folder is missing."
+    : invoke || canBrowseServer
+      ? null
+      : "Needs the desktop app";
 
   const openViewer = async () => {
     const project = route.project;
@@ -249,16 +276,18 @@ export function ResultInspector({
       label: "Download as zip",
       icon: <Download aria-hidden="true" size={14} />,
       onSelect: () => {
-        if (archiveUrl) startDownload(archiveUrl(item.id));
+        if (archiveUrl) {
+          void startAuthenticatedDownload(kernel?.api, archiveUrl(item.id), `${item.name}.zip`);
+        }
       },
       disabledReason: downloadReason(item, archiveUrl),
     },
     {
       id: "reveal-result",
-      label: "Reveal in file manager",
+      label: revealLabel,
       icon: <FolderSearch aria-hidden="true" size={14} />,
       onSelect: reveal,
-      disabledReason: missing ? "The folder is missing." : invoke ? null : "Needs the desktop app",
+      disabledReason: revealDisabledReason,
     },
     {
       id: "forget-result",

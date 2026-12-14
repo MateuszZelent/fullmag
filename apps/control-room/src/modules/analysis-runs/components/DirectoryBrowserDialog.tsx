@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   ArrowUp,
   Clock,
@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
+import { useOptionalCanUseLocalDesktopFs } from "@/kernel/runtime/useRuntimeContext";
 import {
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
@@ -57,18 +58,11 @@ interface TauriWindowLike {
   };
 }
 
-const NOOP_SUBSCRIBE = () => () => {};
-const SERVER_FALSE = () => false;
-
 function getTauriInvoke():
   | (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>)
   | null {
   const invoke = (globalThis as unknown as TauriWindowLike).__TAURI__?.core?.invoke;
   return typeof invoke === "function" ? invoke : null;
-}
-
-function getClientHasTauriInvoke(): boolean {
-  return getTauriInvoke() !== null;
 }
 
 export interface DirectoryBrowserDialogProps {
@@ -122,6 +116,7 @@ export function DirectoryBrowserDialog({
   onOpenSource,
 }: DirectoryBrowserDialogProps) {
   const kernel = useContext(KernelContext);
+  const apiBaseUrl = kernel?.api?.getBaseUrl() ?? null;
   const [currentPath, setCurrentPath] = useState<string>(initialPath ?? "");
   const [parentPath, setParentPath] = useState<string | null>(null);
   const [pathInput, setPathInput] = useState<string>(initialPath ?? "");
@@ -131,14 +126,11 @@ export function DirectoryBrowserDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [storedRecents, setStoredRecents] = useState<RecentFolderEntry[]>(() =>
-    loadRecentFoldersFromStorage(),
+    loadRecentFoldersFromStorage(undefined, apiBaseUrl),
   );
 
-  const hasNativeTauriPicker = useSyncExternalStore(
-    NOOP_SUBSCRIBE,
-    getClientHasTauriInvoke,
-    SERVER_FALSE,
-  );
+  // Strictly gated by fail-closed canUseLocalDesktopFs — never shown or invoked in remote/web mode.
+  const hasNativeTauriPicker = useOptionalCanUseLocalDesktopFs();
 
   const mergedRecents = useMemo(() => {
     const byPath = new Map<string, RecentFolderEntry>();
@@ -238,17 +230,21 @@ export function DirectoryBrowserDialog({
           clientOptions: { api: kernel?.api, sessionless: true },
         });
         runsShelfRegistry.addSource(openInput.source);
-        const nextRecents = saveRecentFolderToStorage({
-          path: validation.normalized,
-          label: basenameFromPath(validation.normalized),
-          kind:
-            openInput.source.kind === "standalone-file"
-              ? "trajectory"
-              : openInput.source.kind === "saved-run"
-                ? "result"
-                : "folder",
-          lastUsedAt: new Date().toISOString(),
-        });
+        const nextRecents = saveRecentFolderToStorage(
+          {
+            path: validation.normalized,
+            label: basenameFromPath(validation.normalized),
+            kind:
+              openInput.source.kind === "standalone-file"
+                ? "trajectory"
+                : openInput.source.kind === "saved-run"
+                  ? "result"
+                  : "folder",
+            lastUsedAt: new Date().toISOString(),
+          },
+          undefined,
+          apiBaseUrl,
+        );
         setStoredRecents(nextRecents);
 
         if (onOpenSource) {
@@ -270,7 +266,7 @@ export function DirectoryBrowserDialog({
         setSubmitting(false);
       }
     },
-    [client, kernel, mode, onOpenChange, onOpenSource],
+    [apiBaseUrl, client, kernel, mode, onOpenChange, onOpenSource],
   );
 
   const handlePathSubmit = useCallback(
@@ -312,6 +308,7 @@ export function DirectoryBrowserDialog({
   );
 
   const handleNativeTauriPick = useCallback(async () => {
+    if (!hasNativeTauriPicker) return;
     const tauriInvoke = getTauriInvoke();
     if (!tauriInvoke) return;
     setError(null);
@@ -328,7 +325,7 @@ export function DirectoryBrowserDialog({
           : "Unable to open native directory dialog.",
       );
     }
-  }, [loadDirectory]);
+  }, [hasNativeTauriPicker, loadDirectory]);
 
   const primaryActionPath = selectedEntry?.path ?? currentPath;
   const canConfirm =

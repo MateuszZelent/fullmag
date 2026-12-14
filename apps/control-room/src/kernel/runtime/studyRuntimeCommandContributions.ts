@@ -97,11 +97,13 @@ import {
   applyControlRoomUiState,
   exportControlRoomUiState,
 } from "../persistence/controlRoomUiState";
+import { bytesToBase64 } from "../persistence/ProjectDocumentController";
 import {
   getLocalViewState,
   hasLocalViewChanged,
 } from "../layout/localViewState";
 import { markPendingTabSessionReplacement } from "../layout/tabRoutes";
+import { canUseLocalDesktopFs } from "./runtimeContext";
 import { remoteBackends } from "../remote/remoteBackends";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
 import {
@@ -1437,6 +1439,11 @@ function invalidateHysteresisBookmarkResources(
 interface ImportStateInput {
   fmsBase64?: string;
   fms_base64?: string;
+  serverPath?: string;
+  server_path?: string;
+  path?: string;
+  stagedImportToken?: string;
+  staged_import_token?: string;
   restoreMode?: "resume" | "visualization_only" | "replace_project";
   restore_mode?: "resume" | "visualization_only" | "replace_project";
 }
@@ -1446,6 +1453,14 @@ interface FieldStateInput {
   artifact_ref?: string;
   contentBase64?: string;
   content_base64?: string;
+  path?: string;
+  serverPath?: string;
+  server_path?: string;
+  relativePath?: string;
+  relative_path?: string;
+  targetPath?: string;
+  target_path?: string;
+  saveToServer?: boolean;
   fileName?: string;
   file_name?: string;
   format?: string;
@@ -1550,7 +1565,7 @@ function pickFieldStateFileBase64(): Promise<{
 
   return new Promise((resolve, reject) => {
     const input = document.createElement("input");
-    input.accept = ".h5,.hdf5,.zarr.zip,.field-state.json,application/json";
+    input.accept = ".ovf,.omf,.h5,.hdf5,.zarr.zip,.field-state.json,application/json";
     input.type = "file";
     input.onchange = () => {
       const file = input.files?.[0] ?? null;
@@ -1579,12 +1594,62 @@ function resolveImportStateInput(input: unknown): ImportStateInput | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
   const candidate = input as ImportStateInput;
   const fmsBase64 = candidate.fmsBase64 ?? candidate.fms_base64;
-  if (typeof fmsBase64 !== "string" || fmsBase64.length === 0) return null;
+  const serverPath = candidate.serverPath ?? candidate.server_path ?? candidate.path;
+  const stagedImportToken =
+    candidate.stagedImportToken ?? candidate.staged_import_token;
+  if (
+    (typeof fmsBase64 !== "string" || fmsBase64.length === 0) &&
+    (typeof serverPath !== "string" || serverPath.trim().length === 0) &&
+    (typeof stagedImportToken !== "string" || stagedImportToken.trim().length === 0)
+  ) {
+    return null;
+  }
 
   return {
-    fmsBase64,
+    fmsBase64: typeof fmsBase64 === "string" && fmsBase64.length > 0 ? fmsBase64 : undefined,
+    serverPath:
+      typeof serverPath === "string" && serverPath.trim().length > 0
+        ? serverPath.trim()
+        : undefined,
+    stagedImportToken:
+      typeof stagedImportToken === "string" && stagedImportToken.trim().length > 0
+        ? stagedImportToken.trim()
+        : undefined,
     restoreMode: candidate.restoreMode ?? candidate.restore_mode,
   };
+}
+
+function splitServerFileTarget(fullPath: string): {
+  readonly targetDir: string;
+  readonly fileName: string;
+} {
+  const normalized = fullPath.trim().replace(/\\/g, "/");
+  const lastSlash = normalized.lastIndexOf("/");
+  if (lastSlash <= 0) {
+    return {
+      targetDir: "/",
+      fileName: normalized.replace(/^\/+/, "") || "field-state.h5",
+    };
+  }
+  return {
+    targetDir: normalized.slice(0, lastSlash),
+    fileName: normalized.slice(lastSlash + 1) || "field-state.h5",
+  };
+}
+
+function pickLocalFmsFile(): Promise<File | null> {
+  if (typeof document === "undefined") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.accept = ".fms,application/octet-stream";
+    input.type = "file";
+    input.onchange = () => {
+      resolve(input.files?.[0] ?? null);
+    };
+    input.click();
+  });
 }
 
 function resolveSessionSaveTarget(input: unknown): string | undefined {
@@ -2996,6 +3061,28 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           status: "failed",
         };
       }
+      const targetServerPath =
+        input?.targetPath?.trim() || input?.target_path?.trim() || null;
+      if (targetServerPath && context.api.fs?.upload) {
+        const { targetDir, fileName: targetName } =
+          splitServerFileTarget(targetServerPath);
+        const bytesCopy = new Uint8Array(artifact.data);
+        const file = new File([bytesCopy], targetName, {
+          type: "application/octet-stream",
+        });
+        await context.api.fs.upload(file, {
+          targetDir,
+          conflictPolicy: "overwrite",
+        }).promise;
+        context.resources?.invalidate(
+          PERSISTENCE_FIELD_STATE_EXPORTS_PATH,
+          response.artifact_ref,
+        );
+        return {
+          message: `Field state saved to ${targetServerPath}.`,
+          status: "completed",
+        };
+      }
       maybeDownloadBinaryExport(
         artifactFileName(response.artifact_ref),
         artifact.data,
@@ -3035,16 +3122,86 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       const input = resolveFieldStateInput(context.input);
       let artifactRef = input?.artifactRef ?? input?.artifact_ref;
       if (!artifactRef) {
-        const uploaded =
-          input?.contentBase64 || input?.content_base64
-            ? {
-                contentBase64: input.contentBase64 ?? input.content_base64 ?? "",
-                fileName:
-                  input.fileName ??
-                  input.file_name ??
-                  `${target.id}-m.field-state.json`,
-              }
-            : await pickFieldStateFileBase64();
+        let serverPath =
+          input?.serverPath?.trim() ||
+          input?.server_path?.trim() ||
+          input?.path?.trim() ||
+          null;
+        const relativePath =
+          input?.relativePath?.trim() || input?.relative_path?.trim() || null;
+        if (!serverPath && relativePath && context.api.sessionFiles?.list) {
+          const listing = await context.api.sessionFiles.list(
+            undefined,
+            sessionRequestOptions(context),
+          );
+          const base = listing.session_dir?.replace(/\/+$/, "") ?? "";
+          serverPath = base
+            ? `${base}/${relativePath.replace(/^\/+/, "")}`
+            : relativePath;
+        }
+        if (
+          !serverPath &&
+          !input?.contentBase64 &&
+          !input?.content_base64 &&
+          context.hasServerFileBrowserHost?.() &&
+          context.requestServerFileBrowser &&
+          !(
+            context.runtimeContext &&
+            canUseLocalDesktopFs(context.runtimeContext.getSnapshot())
+          )
+        ) {
+          const picked = await context.requestServerFileBrowser({
+            mode: "open-file",
+            title: "Select field-state file",
+            confirmLabel: "Load Field State",
+            extensions: [
+              ".ovf",
+              ".omf",
+              ".h5",
+              ".hdf5",
+              ".zarr.zip",
+              ".field-state.json",
+              ".npz",
+            ],
+            allowUpload: true,
+          });
+          if (!picked?.path) {
+            return {
+              message: "No field-state file selected.",
+              status: "cancelled",
+            };
+          }
+          serverPath = picked.path;
+        }
+
+        let uploaded: { contentBase64: string; fileName: string } | null = null;
+        if (input?.contentBase64 || input?.content_base64) {
+          uploaded = {
+            contentBase64: input.contentBase64 ?? input.content_base64 ?? "",
+            fileName:
+              input.fileName ??
+              input.file_name ??
+              `${target.id}-m.field-state.json`,
+          };
+        } else if (serverPath && context.api.fs?.fetchBlob) {
+          assertCurrentSessionScope(context);
+          const downloaded = await context.api.fs.fetchBlob(
+            serverPath,
+            sessionRequestOptions(context),
+          );
+          const obsoleteAfterDownload = obsoleteSessionResult(context);
+          if (obsoleteAfterDownload) return obsoleteAfterDownload;
+          const bytes = new Uint8Array(await downloaded.blob.arrayBuffer());
+          uploaded = {
+            contentBase64: bytesToBase64(bytes),
+            fileName:
+              downloaded.fileName ||
+              serverPath.split(/[\\/]/).at(-1) ||
+              `${target.id}-m.field-state.json`,
+          };
+        } else {
+          uploaded = await pickFieldStateFileBase64();
+        }
         if (!uploaded) {
           return {
             message: "No field-state file selected.",
@@ -3162,6 +3319,24 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
       }
 
       assertCurrentSessionScope(context);
+      const targetPath = resolveSessionSaveTarget(context.input);
+      if (targetPath) {
+        const saved = await context.api.persistence.exports.create({
+          profile: "resume",
+          target_path: targetPath,
+          save_to_source: true,
+          ui_state: exportControlRoomUiState(context),
+        }, sessionRequestOptions(context));
+        const obsolete = obsoleteSessionResult(context);
+        if (obsolete) return obsolete;
+        context.resources?.invalidate(PERSISTENCE_EXPORTS_PATH, saved.session_id);
+        return {
+          message: saved.saved_path
+            ? `State exported to ${saved.saved_path}.`
+            : "State exported to server.",
+          status: "completed",
+        };
+      }
       const response = await context.api.persistence.exports.create({
         profile: "resume",
         ui_state: exportControlRoomUiState(context),
@@ -3206,8 +3381,43 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
           : null;
 
       const input = resolveImportStateInput(context.input);
-      const fmsBase64 = input?.fmsBase64 ?? (await pickFmsFileBase64());
-      if (!fmsBase64) {
+      let fmsBase64 = input?.fmsBase64 ?? null;
+      let serverPath = input?.serverPath ?? null;
+      let stagedImportToken = input?.stagedImportToken ?? null;
+
+      if (!fmsBase64 && !serverPath && !stagedImportToken) {
+        if (
+          context.hasServerFileBrowserHost?.() &&
+          context.requestServerFileBrowser
+        ) {
+          const picked = await context.requestServerFileBrowser({
+            mode: "open-file",
+            title: "Restore runtime state (.fms)",
+            confirmLabel: "Restore State",
+            extensions: [".fms"],
+            allowUpload: true,
+          });
+          if (!picked?.path) {
+            return { message: "No .fms file selected.", status: "cancelled" };
+          }
+          serverPath = picked.path;
+        } else if (
+          typeof context.api.persistence.imports.uploadArchive === "function" &&
+          typeof context.api.persistence.imports.commitFromPath === "function"
+        ) {
+          const localFile = await pickLocalFmsFile();
+          if (!localFile) {
+            return { message: "No .fms file selected.", status: "cancelled" };
+          }
+          const staged = await context.api.persistence.imports.uploadArchive(
+            localFile,
+          ).promise;
+          stagedImportToken = staged.staged_import_token;
+        } else {
+          fmsBase64 = await pickFmsFileBase64();
+        }
+      }
+      if (!fmsBase64 && !serverPath && !stagedImportToken) {
         return { message: "No .fms file selected.", status: "cancelled" };
       }
 
@@ -3231,10 +3441,26 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         typeof context.api.getActiveSessionGeneration === "function"
           ? context.api.getActiveSessionGeneration()
           : null;
-      const response = await context.api.persistence.imports.commit({
-        fms_base64: fmsBase64,
-        restore_mode: input?.restoreMode ?? "resume",
-      }, sessionRequestOptions(context));
+      const response =
+        (stagedImportToken || serverPath) &&
+        typeof context.api.persistence.imports.commitFromPath === "function"
+          ? await context.api.persistence.imports.commitFromPath(
+              {
+                ...(stagedImportToken
+                  ? { staged_import_token: stagedImportToken }
+                  : {}),
+                ...(serverPath ? { path: serverPath } : {}),
+                restore_mode: input?.restoreMode ?? "resume",
+              },
+              sessionRequestOptions(context),
+            )
+          : await context.api.persistence.imports.commit(
+              {
+                fms_base64: fmsBase64 ?? "",
+                restore_mode: input?.restoreMode ?? "resume",
+              },
+              sessionRequestOptions(context),
+            );
       const importedSessionId = response.session_id?.trim() || null;
       const currentApiSessionId =
         typeof context.api.getActiveSessionId === "function"

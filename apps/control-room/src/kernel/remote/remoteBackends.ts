@@ -18,6 +18,8 @@ export type RemoteBackendSessionSummary = SessionListResource["sessions"][number
 
 export type RemoteBackendKind = "direct" | "microlab";
 
+export type RemoteBackendViewMode = "lobby" | "project-workspace" | "live-session";
+
 export interface RemoteBackendConnection {
   readonly id: string;
   readonly kind: RemoteBackendKind;
@@ -26,6 +28,27 @@ export interface RemoteBackendConnection {
   readonly authToken?: string;
   readonly useCredentials: boolean;
   readonly activeSessionId?: string | null;
+  readonly viewMode?: RemoteBackendViewMode;
+  readonly activeProjectPath?: string | null;
+  readonly activeProjectWorkspaceItemId?: string | null;
+}
+
+export function resolveRemoteBackendViewMode(
+  connection: Pick<
+    RemoteBackendConnection,
+    "activeSessionId" | "viewMode" | "activeProjectPath"
+  >,
+): RemoteBackendViewMode {
+  if (connection.activeSessionId) {
+    return "live-session";
+  }
+  if (
+    connection.viewMode === "project-workspace" ||
+    Boolean(connection.activeProjectPath)
+  ) {
+    return "project-workspace";
+  }
+  return "lobby";
 }
 
 export interface RemoteBackendsSnapshot {
@@ -118,6 +141,30 @@ function readSessionStorage(): RemoteBackendConnection[] {
         continue;
       }
       const kind: RemoteBackendKind = rec.kind === "microlab" ? "microlab" : "direct";
+      const activeSessionId =
+        typeof rec.activeSessionId === "string" && rec.activeSessionId.trim()
+          ? rec.activeSessionId.trim()
+          : null;
+      const activeProjectPath =
+        typeof rec.activeProjectPath === "string" && rec.activeProjectPath.trim()
+          ? rec.activeProjectPath.trim()
+          : null;
+      const activeProjectWorkspaceItemId =
+        typeof rec.activeProjectWorkspaceItemId === "string" &&
+        rec.activeProjectWorkspaceItemId.trim()
+          ? rec.activeProjectWorkspaceItemId.trim()
+          : null;
+      const rawViewMode = rec.viewMode;
+      const viewMode: RemoteBackendViewMode =
+        rawViewMode === "live-session" ||
+        rawViewMode === "project-workspace" ||
+        rawViewMode === "lobby"
+          ? rawViewMode
+          : activeSessionId
+            ? "live-session"
+            : activeProjectPath
+              ? "project-workspace"
+              : "lobby";
       valid.push({
         id: rec.id.trim(),
         kind,
@@ -125,10 +172,10 @@ function readSessionStorage(): RemoteBackendConnection[] {
         baseUrl: validatedUrl.normalizedBaseUrl,
         authToken,
         useCredentials,
-        activeSessionId:
-          typeof rec.activeSessionId === "string" && rec.activeSessionId.trim()
-            ? rec.activeSessionId.trim()
-            : null,
+        activeSessionId,
+        viewMode,
+        activeProjectPath,
+        activeProjectWorkspaceItemId,
       });
     }
     return valid;
@@ -272,6 +319,7 @@ export const remoteBackends = {
     }
     const normalizedBaseUrl = parsedUrl.normalizedBaseUrl;
     const label = input.label?.trim() || deriveRemoteBackendLabel(normalizedBaseUrl, input.kind);
+    const activeSessionId = input.activeSessionId ?? null;
     const connection: RemoteBackendConnection = {
       id: makeRemoteId(),
       kind: input.kind,
@@ -279,7 +327,10 @@ export const remoteBackends = {
       baseUrl: normalizedBaseUrl,
       authToken,
       useCredentials: input.useCredentials,
-      activeSessionId: input.activeSessionId ?? null,
+      activeSessionId,
+      viewMode: activeSessionId ? "live-session" : "lobby",
+      activeProjectPath: null,
+      activeProjectWorkspaceItemId: null,
     };
     const nextConnections = [...snapshot.connections, connection];
     writeSessionStorage(nextConnections);
@@ -313,16 +364,77 @@ export const remoteBackends = {
     const target = snapshot.connections.find((connection) => connection.id === remoteId);
     if (!target || !isConnectionKindEnabled(target.kind)) return;
     let changed = false;
+    const nextViewMode: RemoteBackendViewMode = sessionId ? "live-session" : "lobby";
     const nextConnections = snapshot.connections.map((conn) => {
       if (conn.id !== remoteId) return conn;
-      if ((conn.activeSessionId ?? null) === sessionId) return conn;
+      if (
+        (conn.activeSessionId ?? null) === sessionId &&
+        (conn.viewMode ?? (conn.activeSessionId ? "live-session" : "lobby")) === nextViewMode &&
+        (sessionId !== null || (conn.activeProjectPath ?? null) === null)
+      ) {
+        return conn;
+      }
       changed = true;
-      return { ...conn, activeSessionId: sessionId };
+      return {
+        ...conn,
+        activeSessionId: sessionId,
+        viewMode: nextViewMode,
+        ...(sessionId === null
+          ? { activeProjectPath: null, activeProjectWorkspaceItemId: null }
+          : {}),
+      };
     });
     if (!changed) return;
     writeSessionStorage(nextConnections);
     snapshot = { ...snapshot, connections: nextConnections };
     emit();
+  },
+
+  /**
+   * Transitions a remote connection into sessionless `project-workspace` view
+   * (ADR 0033 / ADR 0039) without starting or selecting any runtime session.
+   */
+  openProjectWorkspace(
+    remoteId: string,
+    targetProject: {
+      readonly path: string;
+      readonly workspaceItemId?: string | null;
+    },
+  ): void {
+    ensureHydrated();
+    const target = snapshot.connections.find((connection) => connection.id === remoteId);
+    if (!target || !isConnectionKindEnabled(target.kind)) return;
+    const normalizedPath = targetProject.path.trim();
+    if (!normalizedPath) return;
+    const workspaceItemId = targetProject.workspaceItemId?.trim() || null;
+    let changed = false;
+    const nextConnections = snapshot.connections.map((conn) => {
+      if (conn.id !== remoteId) return conn;
+      if (
+        conn.viewMode === "project-workspace" &&
+        conn.activeSessionId === null &&
+        conn.activeProjectPath === normalizedPath &&
+        (conn.activeProjectWorkspaceItemId ?? null) === workspaceItemId
+      ) {
+        return conn;
+      }
+      changed = true;
+      return {
+        ...conn,
+        activeSessionId: null,
+        viewMode: "project-workspace" as const,
+        activeProjectPath: normalizedPath,
+        activeProjectWorkspaceItemId: workspaceItemId,
+      };
+    });
+    if (!changed) return;
+    writeSessionStorage(nextConnections);
+    snapshot = { ...snapshot, connections: nextConnections };
+    emit();
+  },
+
+  returnToLobby(remoteId: string): void {
+    this.setActiveSessionId(remoteId, null);
   },
 
   remove(id: string): void {

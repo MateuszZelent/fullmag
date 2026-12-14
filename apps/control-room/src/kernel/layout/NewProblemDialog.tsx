@@ -5,7 +5,6 @@ import {
   useEffect,
   useId,
   useState,
-  useSyncExternalStore,
 } from "react";
 import {
   AlertCircle,
@@ -48,6 +47,10 @@ import { useOutputStorageDefaults } from "../resources/useOutputStorageDefaults"
 import { tauriInvoke } from "../persistence/ProjectDocumentController";
 import { createProjectAuthoringSessionBinding } from "../persistence/ProjectAuthoringSessionBinding";
 import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
+import {
+  useOptionalCanUseLocalDesktopFs,
+  useOptionalRuntimeContext,
+} from "../runtime/useRuntimeContext";
 import {
   resolveNewProblemBlockingReasons,
   resolveNewProblemExecution,
@@ -100,10 +103,6 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/shared/ui/Tooltip";
-
-function subscribeDesktopAvailability() { return () => {}; }
-function desktopPickerAvailable() { return tauriInvoke() !== null; }
-function noDesktopPicker() { return false; }
 
 export type { NewProblemBackend, NewProblemPrecision };
 
@@ -232,11 +231,14 @@ export function NewProblemDialog({
   } | null>(null);
   const [pending, setPending] = useState(false);
   const [browsing, setBrowsing] = useState(false);
-  const canBrowse = useSyncExternalStore(
-    subscribeDesktopAvailability,
-    desktopPickerAvailable,
-    noDesktopPicker,
+  const runtimeContext = useOptionalRuntimeContext();
+  const canUseLocalDesktopFs = useOptionalCanUseLocalDesktopFs();
+  const canBrowseServer = Boolean(
+    kernel.hasServerFileBrowserHost?.() &&
+      kernel.requestServerFileBrowser &&
+      (runtimeContext?.capabilities.server_file_browser ?? true),
   );
+  const canBrowse = canBrowseServer || canUseLocalDesktopFs;
   const [creationAccepted, setCreationAccepted] = useState(false);
   const [domainSetupChoice, setDomainSetupChoice] = useState<"now" | "later">("later");
   const [error, setError] = useState<string | null>(null);
@@ -444,11 +446,34 @@ export function NewProblemDialog({
   };
 
   const browse = async (target: "output_parent" | "temp_parent") => {
-    const invoke = tauriInvoke();
-    if (!invoke) return;
     setBrowsing(true);
     setError(null);
     try {
+      if (kernel.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser) {
+        const selection = await kernel.requestServerFileBrowser({
+          allowCreateFolder: true,
+          allowUpload: false,
+          confirmLabel: "Select Folder",
+          initialPath:
+            target === "output_parent"
+              ? settings.output_parent.trim() || null
+              : tempParent.trim() || null,
+          mode: "select-dir",
+          title:
+            target === "output_parent"
+              ? "Choose Results Directory"
+              : "Choose Temporary Directory",
+        });
+        if (selection) {
+          if (target === "output_parent") setOutputTouched(true);
+          else setTempTouched(true);
+          update(target, selection.path);
+        }
+        return;
+      }
+      if (!canUseLocalDesktopFs) return;
+      const invoke = tauriInvoke();
+      if (!invoke) return;
       const selected = await invoke<string | null>("pick_output_directory");
       if (selected) {
         if (target === "output_parent") setOutputTouched(true);

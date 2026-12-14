@@ -85,10 +85,16 @@ import {
   recordAuthoringMutationHistory,
 } from "./authoringHistoryMutation";
 import {
+  importStlFromSessionAsset,
   importStlSourceGeometry,
+  resolveStlSessionRelativePath,
   STL_LENGTH_UNITS,
   type StlLengthUnit,
 } from "./importedStlImport";
+import {
+  importStlDialogPrompt,
+  type ImportStlDialogSubmission,
+} from "./importStlDialogStore";
 import { stlImportLimitPrompt } from "./stlImportLimitPrompt";
 import { deleteObjectDialogStore } from "./deleteObjectDialogStore";
 import { awaitMeshBuildConfirmation, type MeshBuildConfirmCommandId } from "./meshBuildConfirmation";
@@ -2463,19 +2469,62 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
       }
       const input = asRecord(context.input);
       const file = input?.file;
+      const sessionRelativePath =
+        asString(input?.sessionRelativePath) ?? asString(input?.relativePath);
+      const serverPath =
+        asString(input?.serverPath) ?? asString(input?.path);
       const units = input?.units;
       const scale = input?.scale;
+      const hasValidUnitsAndScale =
+        STL_LENGTH_UNITS.includes(units as StlLengthUnit) &&
+        typeof scale === "number" &&
+        Number.isFinite(scale) &&
+        scale > 0;
+
+      let submission: ImportStlDialogSubmission | null = null;
       if (
-        !file ||
-        typeof file !== "object" ||
-        typeof (file as { arrayBuffer?: unknown }).arrayBuffer !== "function" ||
-        typeof (file as { name?: unknown }).name !== "string" ||
-        typeof (file as { size?: unknown }).size !== "number" ||
-        !STL_LENGTH_UNITS.includes(units as StlLengthUnit) ||
-        typeof scale !== "number" ||
-        !Number.isFinite(scale) ||
-        scale <= 0
+        file &&
+        typeof file === "object" &&
+        typeof (file as { arrayBuffer?: unknown }).arrayBuffer === "function" &&
+        typeof (file as { name?: unknown }).name === "string" &&
+        typeof (file as { size?: unknown }).size === "number"
       ) {
+        if (!hasValidUnitsAndScale) {
+          return {
+            message: "Choose an STL file, its coordinate length unit, and a positive scale.",
+            status: "failed",
+          };
+        }
+        submission = {
+          kind: "file",
+          file: file as Parameters<typeof importStlSourceGeometry>[1],
+          units: units as StlLengthUnit,
+          scale,
+        };
+      } else if (sessionRelativePath && hasValidUnitsAndScale) {
+        submission = {
+          kind: "session-path",
+          relativePath: sessionRelativePath,
+          units: units as StlLengthUnit,
+          scale,
+        };
+      } else if (serverPath && hasValidUnitsAndScale) {
+        submission = {
+          kind: "server-path",
+          serverPath,
+          units: units as StlLengthUnit,
+          scale,
+        };
+      } else if (importStlDialogPrompt(context.api).hasHost()) {
+        const initialPath = serverPath ?? sessionRelativePath ?? null;
+        submission = await importStlDialogPrompt(context.api).request(
+          context.sessionScopeKey,
+          initialPath,
+        );
+        if (!submission) {
+          return { status: "cancelled" };
+        }
+      } else {
         return {
           message: "Choose an STL file, its coordinate length unit, and a positive scale.",
           status: "failed",
@@ -2499,25 +2548,94 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
 
       const api = context.api;
       const scopeKey = context.sessionScopeKey;
+      const requestOptions = sessionRequestOptions(context);
       let importCancelled = false;
+      const review = {
+        confirm: async (
+          challenge: Parameters<ReturnType<typeof stlImportLimitPrompt>["request"]>[0],
+        ) => {
+          const decision = await stlImportLimitPrompt(api).request(challenge, scopeKey);
+          importCancelled = decision === "cancel";
+          return decision;
+        },
+        updateLimits: (patch: Parameters<typeof api.workspace.updateLimits>[0]) =>
+          api.workspace.updateLimits(patch),
+        assertCurrent: () => assertCurrentSessionScope(context),
+      };
       let imported: Awaited<ReturnType<typeof importStlSourceGeometry>>;
       try {
-        imported = await importStlSourceGeometry(
-          api,
-          file as Parameters<typeof importStlSourceGeometry>[1],
-          units as StlLengthUnit,
-          scale,
-          sessionRequestOptions(context),
-          {
-            confirm: async (challenge) => {
-              const decision = await stlImportLimitPrompt(api).request(challenge, scopeKey);
-              importCancelled = decision === "cancel";
-              return decision;
-            },
-            updateLimits: (patch) => api.workspace.updateLimits(patch),
-            assertCurrent: () => assertCurrentSessionScope(context),
-          },
-        );
+        if (submission.kind === "file") {
+          imported = await importStlSourceGeometry(
+            api,
+            submission.file,
+            submission.units,
+            submission.scale,
+            requestOptions,
+            review,
+          );
+        } else if (submission.kind === "session-path") {
+          imported = await importStlFromSessionAsset(
+            api,
+            submission.relativePath,
+            submission.units,
+            submission.scale,
+            requestOptions,
+            review,
+          );
+        } else {
+          let sessionDir: string | null = null;
+          if (api.sessionFiles?.list) {
+            try {
+              const listing = await api.sessionFiles.list(undefined, requestOptions);
+              sessionDir = listing.session_dir ?? null;
+            } catch {
+              sessionDir = null;
+            }
+          }
+          const relative = resolveStlSessionRelativePath(
+            submission.serverPath,
+            sessionDir,
+          );
+          if (relative !== null) {
+            imported = await importStlFromSessionAsset(
+              api,
+              relative,
+              submission.units,
+              submission.scale,
+              requestOptions,
+              review,
+            );
+          } else {
+            const downloaded = await api.fs.fetchBlob(
+              submission.serverPath,
+              requestOptions,
+            );
+            const fallbackName =
+              submission.serverPath.split(/[\\/]/).at(-1) || "surface.stl";
+            const fileName = downloaded.fileName || fallbackName;
+            const stagedFile = new File([downloaded.blob], fileName, {
+              type: downloaded.contentType || "application/octet-stream",
+            });
+            const uploaded = await api.sessionFiles.upload(stagedFile, {
+              targetDir: "assets",
+              conflictPolicy: "rename",
+            }).promise;
+            const entry = uploaded.uploaded?.[0];
+            if (!entry?.relative_path) {
+              throw new Error(
+                "Could not stage the selected server STL file into the active session directory.",
+              );
+            }
+            imported = await importStlFromSessionAsset(
+              api,
+              entry.relative_path,
+              submission.units,
+              submission.scale,
+              requestOptions,
+              review,
+            );
+          }
+        }
       } catch (error) {
         const obsoleteAfterUpload = obsoleteSessionResult(context);
         if (obsoleteAfterUpload) return obsoleteAfterUpload;

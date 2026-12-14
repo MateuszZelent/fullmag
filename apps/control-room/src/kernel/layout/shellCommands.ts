@@ -870,6 +870,60 @@ export const SHELL_COMMANDS: CommandContribution[] = [
           status: "failed",
         };
       }
+      const exportInput =
+        ctx.input && typeof ctx.input === "object"
+          ? (ctx.input as {
+              saveToServer?: boolean;
+              targetPath?: string;
+              overwrite?: boolean;
+            })
+          : null;
+      let serverTargetPath =
+        typeof exportInput?.targetPath === "string" && exportInput.targetPath.trim().length > 0
+          ? exportInput.targetPath.trim()
+          : null;
+      let serverOverwrite = exportInput?.overwrite === true;
+      if (
+        !serverTargetPath &&
+        exportInput?.saveToServer === true &&
+        ctx.hasServerFileBrowserHost?.() &&
+        ctx.requestServerFileBrowser
+      ) {
+        const picked = await ctx.requestServerFileBrowser({
+          mode: "save-file",
+          title: "Save canonical Python copy to server",
+          confirmLabel: "Save to Server",
+          initialFileName: canonicalCopyFileName(sync.script_path),
+          defaultExtension: ".py",
+          extensions: [".py"],
+          allowCreateFolder: true,
+        });
+        if (!picked?.path) {
+          return { message: "Canonical copy export cancelled.", status: "cancelled" };
+        }
+        serverTargetPath = picked.path;
+        serverOverwrite = picked.overwrite === true;
+      }
+      if (serverTargetPath && typeof ctx.api.model.saveScriptAs === "function") {
+        const saved = await ctx.api.model.saveScriptAs(
+          {
+            target_path: serverTargetPath,
+            source: sync.source,
+            overwrite: serverOverwrite,
+            bind_session: false,
+          },
+          requestOptions,
+        );
+        const revisionNote =
+          typeof sync.scene_revision === "number"
+            ? ` Scene revision ${sync.scene_revision}.`
+            : "";
+        const fidelityNote = ` Round-trip fidelity: ${!sync.fidelity || sync.fidelity === "not_checked" ? "not checked" : sync.fidelity}.`;
+        return {
+          message: `Canonical Python saved on server to ${saved.saved_path}.${revisionNote}${fidelityNote}`,
+          status: "completed",
+        };
+      }
       if (typeof document !== "undefined") {
         const blob = new Blob([sync.source], { type: "text/x-python;charset=utf-8" });
         const href = URL.createObjectURL(blob);

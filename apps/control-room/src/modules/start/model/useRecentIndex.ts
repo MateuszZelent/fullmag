@@ -2,6 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { canUseLocalDesktopFs } from "@/kernel/runtime/runtimeContext";
+import { useOptionalRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
+
 import {
   forgetRecentProject,
   pinRecentProject,
@@ -29,27 +32,39 @@ export interface RecentIndexController {
  * that was already showing.
  */
 export function useRecentIndex(): RecentIndexController {
-  const [state, setState] = useState<RecentIndexState>({ kind: "loading" });
+  const runtimeContext = useOptionalRuntimeContext();
+  const desktopBlocked =
+    runtimeContext !== null && !canUseLocalDesktopFs(runtimeContext);
+  const [state, setState] = useState<RecentIndexState>(
+    desktopBlocked ? { kind: "unavailable" } : { kind: "loading" },
+  );
   const [rebuilding, setRebuilding] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const alive = useRef(true);
 
   useEffect(() => {
     alive.current = true;
+    if (desktopBlocked) {
+      return () => {
+        alive.current = false;
+      };
+    }
     void readRecentIndex().then((next) => {
       if (alive.current) setState(next);
     });
     return () => {
       alive.current = false;
     };
-  }, []);
+  }, [desktopBlocked]);
 
   const refresh = useCallback(async () => {
+    if (desktopBlocked) return;
     const next = await readRecentIndex();
     if (alive.current) setState(next);
-  }, []);
+  }, [desktopBlocked]);
 
   const rebuild = useCallback(async () => {
+    if (desktopBlocked) return;
     setRebuilding(true);
     setAnnouncement("Rebuilding the project index.");
     const next = await rebuildRecentIndex();
@@ -63,14 +78,15 @@ export function useRecentIndex(): RecentIndexController {
           ? `Index rebuild failed: ${next.message}`
           : "Index rebuilt.",
     );
-  }, []);
+  }, [desktopBlocked]);
 
   const mutate = useCallback(async (run: () => Promise<RecentIndexState>, failure: string) => {
+    if (desktopBlocked) return;
     const next = await run();
     if (!alive.current) return;
     if (next.kind === "ready" || next.kind === "empty") setState(next);
     else setAnnouncement(next.kind === "error" ? `${failure}: ${next.message}` : failure);
-  }, []);
+  }, [desktopBlocked]);
 
   const pin = useCallback(
     (projectId: string, pinned: boolean) =>

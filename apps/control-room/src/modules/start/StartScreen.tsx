@@ -11,7 +11,7 @@ import { workspaceViewGeneration } from "@/kernel/layout/localViewGeneration";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import { useInstanceDiscovery } from "@/kernel/resources/instanceDiscoveryResources";
 import { useProjectDocumentSnapshot } from "@/kernel/persistence/ProjectDocumentStatus";
-import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { ControlRoomApiError, isSessionArchiveRequiresImportError } from "@/kernel/api/ControlRoomApi";
 import type { ProjectFromScriptLimitGateResource } from "@/kernel/api/apiTypes";
 import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
 import type { ScriptImportLimitDecision } from "@/kernel/persistence/ImportLimitConsent";
@@ -20,6 +20,7 @@ import {
 } from "@/kernel/persistence/ImportLimitConsent";
 import { sessionPreviewSelection } from "@/kernel/layout/sessionPreviewSelection";
 import { createAndActivateScriptProject } from "@/kernel/persistence/ScriptProjectActivation";
+import { useCanUseLocalDesktopFs, useRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
 import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
 import { useSessionResourceIdentity, useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
 import type { ModuleProps } from "@/kernel/types";
@@ -41,6 +42,7 @@ import { readProjectArchiveAtPath } from "./model/recentIndexHost";
 import { scriptSaveAvailable, type ScriptSaver } from "./model/scriptOpen";
 import {
   buildFromScriptRequest,
+  buildServerScriptProjectRequest,
   projectCreateFailureMessage,
   type ProjectCreator,
 } from "./model/scriptProject";
@@ -52,11 +54,11 @@ import { useWorkspaceItemDetail, useWorkspaceItems } from "./model/useWorkspaceI
 import { useWorkspaceArchivedResults } from "./model/useWorkspaceArchivedResults";
 import { useWorkspaceScripts } from "./model/useWorkspaceScripts";
 import { useWorkspaceSource } from "./model/useWorkspaceSource";
-import { workspaceHostAvailable } from "./model/workspaceHost";
 import { registerMicroLabNavigation, startActionDisabledReason } from "./model/startCommands";
 import { startScreenStore, type StartScreenHost } from "./model/startScreenState";
 import { startSettings } from "./model/startSettings";
 import type { RecentEntry } from "./model/types";
+import type { WorkspaceItem } from "./model/workspaceItems";
 import { ComputeEnvironmentWidget } from "./rail/ComputeEnvironmentWidget";
 import { StartRail } from "./rail/StartRail";
 import { useStartPreferences } from "./model/useStartPreferences";
@@ -71,9 +73,7 @@ import { MicroLabSection } from "./sections/MicroLabSection";
 import { SettingsSection } from "./sections/SettingsSection";
 import { TemplatesSection } from "./sections/TemplatesSection";
 
-const OPEN_SCRIPT_NEEDS_DESKTOP = "Opening a script needs the desktop app.";
-
-const subscribeNever = () => () => undefined;
+const OPEN_SCRIPT_NEEDS_DESKTOP = "Opening a script needs the desktop app or a connected server file browser.";
 
 const SESSION_UNCONFIRMED =
   "Fullmag could not confirm that no session is running. Retry the session list first.";
@@ -138,9 +138,14 @@ export function StartScreen({ kernel }: ModuleProps) {
   const desktopScripts = useWorkspaceScripts();
   const source = useWorkspaceSource(workspaceApi, desktopRecent, desktopScripts);
   const { recent, scripts, results } = source;
-  // Server rendering and hydration agree on "no desktop"; the client snapshot
-  // then enables the picker.
-  const desktop = useSyncExternalStore(subscribeNever, workspaceHostAvailable, () => false);
+  const runtimeContext = useRuntimeContext();
+  const canUseDesktopFs = useCanUseLocalDesktopFs();
+  const canBrowseServerFiles = Boolean(
+    kernel.hasServerFileBrowserHost?.() &&
+      kernel.requestServerFileBrowser &&
+      runtimeContext.capabilities.server_file_browser,
+  );
+  const canOpenScript = canUseDesktopFs || canBrowseServerFiles;
   const [scriptFlowNotice, setScriptFlowNotice] = useState<string | null>(null);
   const [scriptImportLimitChallenge, setScriptImportLimitChallenge] =
     useState<ProjectFromScriptLimitGateResource | null>(null);
@@ -234,13 +239,13 @@ export function StartScreen({ kernel }: ModuleProps) {
   const host = useMemo<StartScreenHost>(
     () => ({
       createProblemDisabledReason: canCreateProblem ? null : SESSION_UNCONFIRMED,
-      openScriptDisabledReason: desktop ? null : OPEN_SCRIPT_NEEDS_DESKTOP,
+      openScriptDisabledReason: canOpenScript ? null : OPEN_SCRIPT_NEEDS_DESKTOP,
       disabledReason: (commandId, context) =>
         kernel.commands.get(commandId)?.disabledReason?.(context) ?? null,
       execute: (commandId, context) => kernel.commands.execute(commandId, context),
       isEnabled: (commandId, context) => kernel.commands.isEnabled(commandId, context),
     }),
-    [canCreateProblem, desktop, kernel.commands],
+    [canCreateProblem, canOpenScript, kernel.commands],
   );
 
   // One flow for the tile, the list buttons and the palette command: pick a
@@ -316,11 +321,122 @@ export function StartScreen({ kernel }: ModuleProps) {
     return result.status === "failed" ? (result.message ?? `${failure}.`) : null;
   };
 
-  const openFile = async (file: File): Promise<string | null> =>
-    openArchive(
+  const openFile = async (
+    file: File,
+  ): Promise<
+    | string
+    | null
+    | {
+        readonly message: string;
+        readonly stagedImportToken: string | null;
+        readonly serverPath: string | null;
+      }
+  > => {
+    if (
+      runtimeContext.capabilities.server_project_io &&
+      kernel.projectDocument &&
+      typeof kernel.api.persistence.projects.uploadArchive === "function"
+    ) {
+      try {
+        const uploaded = await kernel.api.persistence.projects.uploadArchive(file, {
+          open: true,
+        }).promise;
+        if (uploaded.server_path) {
+          const result = await kernel.commands.execute("workspace.open-project", {
+            ...context,
+            input: {
+              path: uploaded.server_path,
+              workspaceItemId: uploaded.workspace_item_id ?? undefined,
+            },
+          });
+          if (result.status === "completed") homeView.close();
+          return result.status === "failed"
+            ? (result.message ?? `Could not open ${file.name}.`)
+            : null;
+        }
+        if (uploaded.project) {
+          await kernel.projectDocument.adoptServerProjectDocument(uploaded.project);
+          homeView.close();
+          return null;
+        }
+      } catch (error) {
+        if (isSessionArchiveRequiresImportError(error)) {
+          return {
+            message:
+              error.message ||
+              `${file.name} is a runtime session archive rather than a project document.`,
+            serverPath: error.details.server_path,
+            stagedImportToken: error.details.staged_import_token,
+          };
+        }
+        return error instanceof Error
+          ? error.message
+          : `Could not upload ${file.name}.`;
+      }
+    }
+    return openArchive(
       { ok: true, source: { bytes: new Uint8Array(await file.arrayBuffer()), fileName: file.name } },
       `Could not open ${file.name}`,
     );
+  };
+
+  const openServerProjectPath = async (
+    path: string,
+  ): Promise<
+    | string
+    | null
+    | {
+        readonly message: string;
+        readonly stagedImportToken: string | null;
+        readonly serverPath: string | null;
+      }
+  > => {
+    try {
+      const result = await kernel.commands.execute("workspace.open-project", {
+        ...context,
+        input: { path },
+      });
+      if (result.status === "completed") {
+        homeView.close();
+        return null;
+      }
+      return result.status === "failed"
+        ? (result.message ?? `Could not open ${path}.`)
+        : null;
+    } catch (error) {
+      if (isSessionArchiveRequiresImportError(error)) {
+        return {
+          message:
+            error.message ||
+            "This .fms file is a runtime session archive rather than a project document.",
+          serverPath: error.details.server_path ?? path,
+          stagedImportToken: error.details.staged_import_token,
+        };
+      }
+      return error instanceof Error ? error.message : `Could not open ${path}.`;
+    }
+  };
+
+  const importStagedSession = async (target: {
+    readonly stagedImportToken?: string | null;
+    readonly serverPath?: string | null;
+  }): Promise<string | null> => {
+    try {
+      await kernel.api.persistence.imports.commitFromPath({
+        ...(target.stagedImportToken
+          ? { staged_import_token: target.stagedImportToken }
+          : {}),
+        ...(target.serverPath ? { server_path: target.serverPath } : {}),
+      });
+      kernel.resources.invalidate(SESSIONS_PATH, `imported:${Date.now()}`);
+      homeView.close();
+      return null;
+    } catch (error) {
+      return error instanceof Error
+        ? error.message
+        : "Could not import the session archive.";
+    }
+  };
 
   const importStl = async (
     file: File,
@@ -364,7 +480,22 @@ export function StartScreen({ kernel }: ModuleProps) {
     if (entry.status === "missing") {
       return `${entry.name} is no longer at ${entry.path}. Rebuild the index or remove it from the list.`;
     }
-    const archive = await readProjectArchiveAtPath(entry.path);
+    if (source.origin === "api" || !canUseDesktopFs) {
+      const result = await kernel.commands.execute("workspace.open-project", {
+        ...context,
+        input: {
+          path: entry.path,
+          workspaceItemId: entry.workspaceId ?? undefined,
+        },
+      });
+      if (result.status === "completed") homeView.close();
+      return result.status === "failed"
+        ? (result.message ?? `Could not open ${entry.name}.`)
+        : null;
+    }
+    const archive = await readProjectArchiveAtPath(entry.path, {
+      canUseLocalDesktopFs: canUseDesktopFs,
+    });
     return openArchive(archive, `Could not open ${entry.name}`);
   };
 
@@ -406,20 +537,21 @@ export function StartScreen({ kernel }: ModuleProps) {
   // its native Save dialog, then Home shows the new script selected so its
   // inspector (and Run in new window, which asks for consent itself) is next.
   const saveNew = scripts.saveNew;
-  const scriptSaver: ScriptSaver | null = desktop && scriptSaveAvailable()
-    ? async (request) => {
-        const outcome = await saveNew(request);
-        if (outcome.kind === "saved") {
-          if (startSettings.getSnapshot().recentKind === "project") {
-            startSettings.update({ recentKind: "all" });
+  const scriptSaver: ScriptSaver | null =
+    (canUseDesktopFs && scriptSaveAvailable()) || canBrowseServerFiles
+      ? async (request) => {
+          const outcome = await saveNew(request);
+          if (outcome.kind === "saved") {
+            if (startSettings.getSnapshot().recentKind === "project") {
+              startSettings.update({ recentKind: "all" });
+            }
+            setScriptFlowNotice(null);
+            startScreenStore.setSection("home");
+            startScreenStore.setSelectedScript(outcome.item.id);
           }
-          setScriptFlowNotice(null);
-          startScreenStore.setSection("home");
-          startScreenStore.setSelectedScript(outcome.item.id);
+          return outcome;
         }
-        return outcome;
-      }
-    : null;
+      : null;
 
   // Create project: the consent prompt already ran (CreateProjectAction), so
   // the controller may send `consent.executed_by_user`. The new document opens
@@ -445,6 +577,27 @@ export function StartScreen({ kernel }: ModuleProps) {
         }
       }
     : null;
+
+  const createProjectFromServerScript = projectDocument
+    ? async (item: WorkspaceItem) => {
+        try {
+          await createAndActivateScriptProject(
+            kernel,
+            buildServerScriptProjectRequest({
+              workspaceItemId: typeof item.id === "string" ? item.id : null,
+              serverPath: typeof item.id === "string" ? null : item.path,
+              projectName: item.name.replace(/\.py$/i, "").trim() || item.name,
+              origin: "script_file",
+            }),
+            confirmScriptImportLimits,
+          );
+          homeView.close();
+          return null;
+        } catch (error) {
+          return projectCreateFailureMessage(error);
+        }
+      }
+    : undefined;
 
   const previewCreator: ProjectCreator = async (script) => {
     try {
@@ -669,6 +822,7 @@ export function StartScreen({ kernel }: ModuleProps) {
           startScreenStore.setSelectedScript(null);
           void scripts.forget(id);
         },
+        onCreateProjectFromScript: createProjectFromServerScript,
         executionAvailability,
       }}
       projectCreator={projectCreator}
@@ -720,7 +874,7 @@ export function StartScreen({ kernel }: ModuleProps) {
               results={results}
               archivedResults={archivedResults}
               onAddPath={addByPath}
-              canOpenScript={desktop}
+              canOpenScript={canOpenScript}
               onOpenScript={() => runCommand("start.open-script")}
               scriptFlowNotice={scriptFlowNotice}
               compute={compute}
@@ -772,6 +926,8 @@ export function StartScreen({ kernel }: ModuleProps) {
           ) : section === "import" ? (
             <ImportSection
               onOpenFile={openFile}
+              onOpenServerProject={openServerProjectPath}
+              onImportStagedSession={importStagedSession}
               onCreateFemWorkspace={createFemWorkspace}
               onImportStl={importStl}
               projectCreator={projectCreator}

@@ -57,6 +57,9 @@ export function scriptMenus(input: {
   readonly busy: boolean;
   /** Why the desktop-only actions are unavailable (no desktop host); null when they work. */
   readonly desktopReason: string | null;
+  readonly revealLabel?: string;
+  readonly revealDisabledReason?: string | null;
+  readonly copyScriptDisabledReason?: string | null;
   readonly onCopyPath: () => void;
   readonly onReveal: () => void;
   readonly onCopyScript: () => void;
@@ -65,16 +68,23 @@ export function scriptMenus(input: {
 }): ScriptMenus {
   const missing = input.item.status === "missing";
   const fileGone = missing ? "The file is missing." : null;
+  const revealDisabled =
+    input.revealDisabledReason !== undefined
+      ? input.revealDisabledReason
+      : (fileGone ?? input.desktopReason ?? (input.busy ? "Another action is running" : null));
+  const copyScriptDisabled =
+    input.copyScriptDisabledReason !== undefined
+      ? input.copyScriptDisabledReason
+      : (fileGone ?? input.desktopReason ?? (input.busy ? "Another action is running" : null));
   return {
     more: [
       { id: "copy-path", label: "Copy path", icon: <Copy aria-hidden="true" size={14} />, onSelect: input.onCopyPath },
       {
         id: "reveal-script",
-        label: "Reveal in folder",
+        label: input.revealLabel ?? "Reveal in folder",
         icon: <FolderSearch aria-hidden="true" size={14} />,
         onSelect: input.onReveal,
-        disabledReason:
-          fileGone ?? input.desktopReason ?? (input.busy ? "Another action is running" : null),
+        disabledReason: revealDisabled,
       },
       {
         id: "forget-script",
@@ -91,8 +101,7 @@ export function scriptMenus(input: {
         label: "Copy script",
         icon: <Copy aria-hidden="true" size={14} />,
         onSelect: input.onCopyScript,
-        disabledReason:
-          fileGone ?? input.desktopReason ?? (input.busy ? "Another action is running" : null),
+        disabledReason: copyScriptDisabled,
       },
       {
         id: "copy-command",

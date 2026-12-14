@@ -25,6 +25,11 @@ export {
 } from "./InspectorTabState";
 export { DeleteObjectImpactDialogHost } from "./inspectors/objects/geometry/DeleteObjectImpactDialog";
 export {
+  ImportStlDialog,
+  ImportStlDialogHost,
+  type ImportStlDialogProps,
+} from "./dialogs/ImportStlDialog";
+export {
   InspectorOverviewFrame,
   type InspectorOverviewFrameProps,
   type InspectorOverviewSection,

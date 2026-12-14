@@ -1,6 +1,6 @@
 "use client";
 
-import { Upload } from "lucide-react";
+import { FolderOpen, Upload } from "lucide-react";
 import { useMemo, useReducer, useRef } from "react";
 
 import { IMPORT_DISPERSION_REFERENCE_COMMAND } from "@/kernel/analysis-modules/postprocessingCommandContributions";
@@ -145,6 +145,49 @@ export function ReferenceImportSection() {
     dispatch({ type: "readFile", table: result.table, defaultLabel: file.name.replace(/\.[^.]+$/, "") });
   }
 
+  async function pickServerReferenceFile() {
+    if (!kernel.hasServerFileBrowserHost?.() || !kernel.requestServerFileBrowser) return;
+    const generation = ++readGeneration.current;
+    try {
+      const picked = await kernel.requestServerFileBrowser({
+        mode: "open-file",
+        title: "Select reference table file",
+        confirmLabel: "Load Reference",
+        extensions: [".csv", ".tsv", ".txt", ".dat"],
+        allowUpload: true,
+      });
+      if (!picked?.path || generation !== readGeneration.current) return;
+      dispatch({ type: "selectFile", name: picked.name || picked.path.split(/[\\/]/).at(-1) || picked.path });
+      const textResource = await kernel.api.fs.readText({
+        path: picked.path,
+        max_bytes: MAX_REFERENCE_FILE_BYTES,
+      });
+      if (generation !== readGeneration.current) return;
+      if (textResource.size_bytes > MAX_REFERENCE_FILE_BYTES) {
+        dispatch({ type: "message", value: { kind: "error", text: "Reference files must be 4 MiB or smaller." } });
+        return;
+      }
+      const parsedTable = parseReferenceTable(textResource.content);
+      const displayName = picked.name || picked.path.split(/[\\/]/).at(-1) || "reference";
+      dispatch({
+        type: "readFile",
+        table: parsedTable,
+        defaultLabel: displayName.replace(/\.[^.]+$/, ""),
+      });
+    } catch (error) {
+      if (generation !== readGeneration.current) return;
+      dispatch({
+        type: "message",
+        value: {
+          kind: "error",
+          text: error instanceof Error && error.message.length > 0
+            ? error.message
+            : "The selected server reference file could not be read.",
+        },
+      });
+    }
+  }
+
   async function importReference() {
     if (!fileName || !points?.ok) return;
     try {
@@ -188,12 +231,25 @@ export function ReferenceImportSection() {
       variant="nav"
     >
       <InspectorPropertyRow label="File">
-        <Input
-          accept=".csv,.tsv,.txt,.dat"
-          aria-label="Reference file"
-          type="file"
-          onChange={(event) => void readFile(event.currentTarget.files?.[0])}
-        />
+        <div className="flex flex-col gap-1.5">
+          <Input
+            accept=".csv,.tsv,.txt,.dat"
+            aria-label="Reference file"
+            type="file"
+            onChange={(event) => void readFile(event.currentTarget.files?.[0])}
+          />
+          {kernel.hasServerFileBrowserHost?.() ? (
+            <Button
+              size="sm"
+              type="button"
+              variant="secondary"
+              onClick={() => void pickServerReferenceFile()}
+            >
+              <FolderOpen aria-hidden="true" size={14} />
+              <span>Pick from server / session…</span>
+            </Button>
+          ) : null}
+        </div>
       </InspectorPropertyRow>
       {table && columnOptions.length >= 2 ? (
         <>

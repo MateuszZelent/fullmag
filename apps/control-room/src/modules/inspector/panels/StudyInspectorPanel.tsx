@@ -484,6 +484,34 @@ export function useStudyInspectorPanelController(
     if (!file) return;
 
     try {
+      if (typeof kernel.api.persistence.imports.uploadArchive === "function") {
+        dispatch({ type: "setImportUploadProgress", progress: 0 });
+        const staged = await kernel.api.persistence.imports.uploadArchive(file, {
+          onProgress: (progress) => {
+            if (
+              generation !== importInspectionGeneration.current ||
+              scopeAtSelection !== importScopeRef.current
+            ) return;
+            if (typeof progress.fraction === "number") {
+              dispatch({
+                type: "setImportUploadProgress",
+                progress: Math.max(0, Math.min(100, Math.round(progress.fraction * 100))),
+              });
+            }
+          },
+        }).promise;
+        if (
+          generation !== importInspectionGeneration.current ||
+          scopeAtSelection !== importScopeRef.current
+        ) return;
+        dispatch({
+          type: "importInspectSuccess",
+          stagedImportToken: staged.staged_import_token,
+          inspection: staged.inspection,
+        });
+        return;
+      }
+
       const fmsBase64 = await readFileAsBase64(file);
       if (
         generation !== importInspectionGeneration.current ||
@@ -510,6 +538,61 @@ export function useStudyInspectorPanelController(
         type: "importInspectFailure",
         message:
           error instanceof Error ? error.message : "Failed to inspect .fms file.",
+      });
+    }
+  };
+  const inspectImportServerPath = async (serverPath: string) => {
+    const trimmed = serverPath.trim();
+    if (!trimmed) return;
+    const generation = ++importInspectionGeneration.current;
+    const scopeAtSelection = sessionScopeKey;
+    dispatch({
+      type: "prepareImportFile",
+      fileName: trimmed.split(/[\\/]/).at(-1) ?? trimmed,
+    });
+    try {
+      const inspection = await kernel.api.persistence.imports.inspectFromPath({
+        path: trimmed,
+      });
+      if (
+        generation !== importInspectionGeneration.current ||
+        scopeAtSelection !== importScopeRef.current
+      ) return;
+      dispatch({
+        type: "importInspectSuccess",
+        serverPath: trimmed,
+        inspection: inspection.inspection,
+      });
+    } catch (error) {
+      if (
+        generation !== importInspectionGeneration.current ||
+        scopeAtSelection !== importScopeRef.current
+      ) return;
+      dispatch({
+        type: "importInspectFailure",
+        message:
+          error instanceof Error ? error.message : "Failed to inspect .fms file on server.",
+      });
+    }
+  };
+  const browseImportServerFile = async () => {
+    if (!kernel.hasServerFileBrowserHost?.() || !kernel.requestServerFileBrowser) return;
+    try {
+      const picked = await kernel.requestServerFileBrowser({
+        mode: "open-file",
+        title: "Select Fullmag state archive (.fms)",
+        confirmLabel: "Inspect .fms",
+        extensions: [".fms"],
+        allowUpload: true,
+      });
+      if (picked?.path) {
+        await inspectImportServerPath(picked.path);
+      }
+    } catch (error) {
+      dispatch({
+        type: "importInspectFailure",
+        message:
+          error instanceof Error ? error.message : "Failed to browse server files.",
       });
     }
   };
@@ -1120,7 +1203,10 @@ export function useStudyInspectorPanelController(
     dispatch,
     energyCurrent,
     energyHistory,
+    browseImportServerFile,
+    canBrowseServer: Boolean(kernel.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser),
     inspectImportFile,
+    inspectImportServerPath,
     latestCheckpoint,
     k0ModalReadinessFor,
     model,
@@ -1169,7 +1255,10 @@ export function StudyInspectorPanel({
     dispatch,
     energyCurrent,
     energyHistory,
+    browseImportServerFile,
+    canBrowseServer,
     inspectImportFile,
+    inspectImportServerPath,
     latestCheckpoint,
     k0ModalReadinessFor,
     model,
@@ -1503,22 +1592,43 @@ export function StudyInspectorPanel({
         }
       />
       <ImportStateDialog
+        canBrowseServer={canBrowseServer}
         error={state.importError}
         fileName={state.importFileName}
         inspection={state.importInspection}
         inspecting={state.importInspecting}
         open={state.importDialogOpen}
         restoreMode={state.importRestoreMode}
+        serverPath={state.importServerPath ?? null}
+        uploadProgress={state.importUploadProgress ?? null}
+        onBrowseServerFile={() => void browseImportServerFile()}
         onConfirm={() => {
-          if (!state.importFmsBase64) return;
+          if (
+            !state.importStagedToken &&
+            !state.importServerPath &&
+            !state.importFmsBase64
+          ) {
+            return;
+          }
           dispatch({ type: "setImportDialogOpen", open: false });
           runCommand("study.import-state", {
-            fmsBase64: state.importFmsBase64,
+            ...(state.importStagedToken
+              ? { stagedImportToken: state.importStagedToken }
+              : {}),
+            ...(state.importServerPath
+              ? { serverPath: state.importServerPath }
+              : {}),
+            ...(state.importFmsBase64
+              ? { fmsBase64: state.importFmsBase64 }
+              : {}),
             restoreMode: state.importRestoreMode,
           });
         }}
         onFileSelected={(file) => {
           void inspectImportFile(file);
+        }}
+        onServerPathSelected={(path) => {
+          void inspectImportServerPath(path);
         }}
         onOpenChange={(open) =>
           dispatch({ type: "setImportDialogOpen", open })

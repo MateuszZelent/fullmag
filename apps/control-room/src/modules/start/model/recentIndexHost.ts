@@ -60,8 +60,9 @@ async function archiveCommand(
   command: string,
   args: Record<string, unknown>,
   withoutHost: string,
+  canUseLocalDesktopFs = true,
 ): Promise<ArchiveResult> {
-  const invoke = tauriInvoke();
+  const invoke = canUseLocalDesktopFs ? tauriInvoke() : null;
   if (!invoke) return { ok: false, reason: withoutHost };
   try {
     return { ok: true, source: toSource(await invoke<HostOpenArchive>(command, args)) };
@@ -74,5 +75,13 @@ async function archiveCommand(
  * Read an archive the index points at. Returns the reason on failure so the
  * row can say why it did not open instead of doing nothing.
  */
-export const readProjectArchiveAtPath = (path: string): Promise<ArchiveResult> =>
-  archiveCommand("open_project_archive_path", { path }, "Opening by path needs the desktop app.");
+export const readProjectArchiveAtPath = (
+  path: string,
+  options?: { readonly canUseLocalDesktopFs?: boolean },
+): Promise<ArchiveResult> =>
+  archiveCommand(
+    "open_project_archive_path",
+    { path },
+    "Opening by local host path needs the local desktop app.",
+    options?.canUseLocalDesktopFs ?? true,
+  );

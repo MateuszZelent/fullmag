@@ -1,14 +1,16 @@
 "use client";
 
-import { BarChart3, Copy, FolderSearch, Trash2 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { BarChart3, Copy, Download, FolderSearch, Trash2 } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
-import { tauriInvoke } from "@/kernel/persistence/ProjectDocumentController";
+import { useOptionalKernel } from "@/kernel/KernelContext";
+import { useOptionalCanUseLocalDesktopFs } from "@/kernel/runtime/useRuntimeContext";
 
 import { openLabel, selectBanner } from "../model/bannerModel";
 import { readProvenance, type ProvenanceState } from "../model/provenance";
 import { copyText } from "../model/scriptRowModel";
 import type { ContinueSession, InspectorTab, RecentEntry } from "../model/types";
+import { useDesktopInvoke } from "../model/useDesktopInvoke";
 import type { WorkspaceItemDetailState } from "../model/useWorkspaceItems";
 import {
   applyProjectDetail,
@@ -40,8 +42,11 @@ const TABS: readonly { readonly id: InspectorTab; readonly label: string }[] = [
   { id: "runs", label: "Runs" },
 ];
 
-const subscribeNever = () => () => undefined;
-const serverInvoke = () => null;
+function parentDirectory(rawPath: string): string {
+  const trimmed = rawPath.replace(/[\\/]+$/, "");
+  const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return index > 0 ? trimmed.slice(0, index) : trimmed;
+}
 
 function provenanceNote(state: ProvenanceState): string {
   switch (state.kind) {
@@ -113,9 +118,12 @@ export function ProjectDetails({
     readError: project?.readError,
   });
   const missing = entry.status === "missing";
-  // Hydration starts with the same disabled desktop action as server rendering.
-  // The fixed host bridge becomes available in React's client snapshot phase.
-  const invoke = useSyncExternalStore(subscribeNever, tauriInvoke, serverInvoke);
+  const kernel = useOptionalKernel();
+  const canUseDesktopFs = useOptionalCanUseLocalDesktopFs();
+  const invoke = useDesktopInvoke();
+  const canBrowseServer = Boolean(
+    kernel?.hasServerFileBrowserHost?.() && kernel?.requestServerFileBrowser,
+  );
 
   // The backend answers authors, history and runs with the detail; the desktop
   // reads them from the archive only when a tab that needs them opens.
@@ -132,18 +140,33 @@ export function ProjectDetails({
   // The archive is read only once a tab that needs it is open and the backend
   // has not (or cannot) answer; the read settles into state, never a throw.
   const desktopReadStarted = useRef(false);
-  const needDesktopRead = tab !== "overview" && !viaBackend;
+  const needDesktopRead = tab !== "overview" && !viaBackend && canUseDesktopFs;
   useEffect(() => {
     if (!needDesktopRead || desktopReadStarted.current) return;
     desktopReadStarted.current = true;
-    void readProvenance(entry.path).then(setDesktopProvenance);
-  }, [needDesktopRead, entry.path]);
+    void readProvenance(entry.path, { canUseLocalDesktopFs: canUseDesktopFs }).then(setDesktopProvenance);
+  }, [needDesktopRead, entry.path, canUseDesktopFs]);
 
   const linkedResults: readonly ApiWorkspaceItem[] =
     detail.kind === "ready" ? detail.answer.linkedResults : [];
   const summary = project ? (detailToModelSummary(project) ?? entry.summary) : entry.summary;
 
-  const reveal = () => void invoke?.("reveal_in_file_manager", { path: entry.path });
+  const reveal = () => {
+    if (invoke) {
+      void invoke("reveal_in_file_manager", { path: entry.path });
+      return;
+    }
+    if (canBrowseServer && kernel?.requestServerFileBrowser) {
+      void kernel.requestServerFileBrowser({
+        allowCreateFolder: false,
+        allowUpload: false,
+        confirmLabel: "Close",
+        initialPath: parentDirectory(entry.path),
+        mode: "open-file",
+        title: "Browse Folder on Server",
+      });
+    }
+  };
   const open = () => {
     setOpenError(null);
     void onOpen(entry).then(setOpenError);
@@ -154,7 +177,16 @@ export function ProjectDetails({
         void onOpenResults(entry).then(setOpenError);
       }
     : undefined;
-  const revealReason = missing ? "The file is missing." : invoke ? null : "Needs the desktop app";
+  const revealLabel = invoke
+    ? "Reveal in file manager"
+    : canBrowseServer
+      ? "Browse folder on server"
+      : "Reveal in file manager";
+  const revealReason = missing
+    ? "The file is missing."
+    : invoke || canBrowseServer
+      ? null
+      : "Needs the desktop app";
   const resultsReason = missing ? "The file is missing." : openDisabledReason;
 
   const moreActions: MenuAction[] = [
@@ -167,9 +199,31 @@ export function ProjectDetails({
           setNotice(ok ? "Path copied." : "Could not copy the path to the clipboard."),
         ),
     },
+    ...(kernel?.api
+      ? [
+          {
+            id: "download-project",
+            label: "Download project (.fms)",
+            icon: <Download aria-hidden="true" size={14} />,
+            onSelect: () => {
+              void kernel.api.persistence.projects
+                .downloadArchive(
+                  entry.workspaceId
+                    ? { workspace_item_id: entry.workspaceId }
+                    : { path: entry.path },
+                  { fallbackFileName: `${entry.name}.fms` },
+                )
+                .catch((error: unknown) =>
+                  setNotice(error instanceof Error ? error.message : String(error)),
+                );
+            },
+            disabledReason: missing ? "The file is missing." : null,
+          } satisfies MenuAction,
+        ]
+      : []),
     {
       id: "reveal-project",
-      label: "Reveal in file manager",
+      label: revealLabel,
       icon: <FolderSearch aria-hidden="true" size={14} />,
       onSelect: reveal,
       disabledReason: revealReason,
@@ -228,7 +282,7 @@ export function ProjectDetails({
       footer={
         <InspectorActionBar
           externalDisabledReason={revealReason}
-          externalLabel="Reveal in file manager"
+          externalLabel={revealLabel}
           onExternal={reveal}
           onPrimary={open}
           primaryAction="open-project"

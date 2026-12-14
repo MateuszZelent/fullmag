@@ -1,6 +1,10 @@
 "use client";
 
+import { FolderOpen } from "lucide-react";
 import { useId, useMemo, useState } from "react";
+
+import { useOptionalKernel } from "@/kernel/KernelContext";
+import { Button } from "@/shared/ui/Button";
 
 import { ChartLegend } from "@/shared/analysis-charts/ChartLegend";
 import { chartColorNameForIndex } from "@/shared/analysis-charts/ChartLegend.model";
@@ -24,6 +28,7 @@ interface AbsorptionSpectrumSurfaceProps {
 }
 
 export function AbsorptionSpectrumSurface({ onImport, spectrum }: AbsorptionSpectrumSurfaceProps) {
+  const kernel = useOptionalKernel();
   const inputId = useId();
   const helpId = useId();
   const [error, setError] = useState<string | null>(null);
@@ -39,6 +44,35 @@ export function AbsorptionSpectrumSurface({ onImport, spectrum }: AbsorptionSpec
       onImport(parseAbsorptionSpectrum(await file.text(), file.name));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not read the absorption spectrum.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function importFromServerFile() {
+    if (!kernel?.hasServerFileBrowserHost?.() || !kernel.requestServerFileBrowser) return;
+    setError(null);
+    try {
+      const picked = await kernel.requestServerFileBrowser({
+        mode: "open-file",
+        title: "Select absorption spectrum CSV",
+        confirmLabel: "Load CSV",
+        extensions: [".csv", ".txt"],
+        allowUpload: true,
+      });
+      if (!picked?.path) return;
+      setLoading(true);
+      const textResource = await kernel.api.fs.readText({
+        path: picked.path,
+        max_bytes: MAX_REFERENCE_FILE_BYTES,
+      });
+      if (textResource.size_bytes > MAX_REFERENCE_FILE_BYTES) {
+        throw new Error("Choose a CSV file no larger than 4 MiB.");
+      }
+      const fileName = picked.name || picked.path.split(/[\\/]/).at(-1) || "absorption.csv";
+      onImport(parseAbsorptionSpectrum(textResource.content, fileName));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not read the server absorption spectrum.");
     } finally {
       setLoading(false);
     }
@@ -61,6 +95,18 @@ export function AbsorptionSpectrumSurface({ onImport, spectrum }: AbsorptionSpec
           }}
           type="file"
         />
+        {kernel?.hasServerFileBrowserHost?.() ? (
+          <Button
+            disabled={loading}
+            size="sm"
+            type="button"
+            variant="secondary"
+            onClick={() => void importFromServerFile()}
+          >
+            <FolderOpen aria-hidden="true" size={14} />
+            <span>Pick from server / session…</span>
+          </Button>
+        ) : null}
         <p id={helpId}>
           Use frequency_Hz and one absorbed power column ending in _W per RF drive profile.
           Units come from the CSV headers. Fullmag keeps the file in this tab and cannot verify its calculation.
