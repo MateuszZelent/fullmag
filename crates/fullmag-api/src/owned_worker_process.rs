@@ -156,8 +156,11 @@ impl OwnedWorkerProcess {
             let _ = cpu_rate_limit;
             configure_cpu_affinity(command, cpu_ids)?;
             #[cfg(target_os = "linux")]
-            let slurm_group = linux_cgroup.is_none() && !cpu_ids.is_empty()
-                && std::env::var("FULLMAG_SERVE_SLURM_GPU").as_deref() == Ok("1");
+            let slurm_group = linux_cgroup.is_none()
+                && !cpu_ids.is_empty()
+                && fullmag_session::slurm_allocation::requested_device()
+                    .map_err(io::Error::other)?
+                    .is_some();
             #[cfg(target_os = "linux")]
             if let Some(cgroup) = &linux_cgroup {
                 cgroup.attach_to(command)?;

@@ -92,6 +92,14 @@
                   "request_id": {
                     "type": "string",
                     "format": "uuid"
+                  },
+                  "partition": {
+                    "type": "string",
+                    "enum": [
+                      "proxima",
+                      "proxima-cpu",
+                      "standard"
+                    ]
                   }
                 }
               },
@@ -219,6 +227,17 @@
                     },
                     "enabled": {
                       "type": "boolean"
+                    },
+                    "partitions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "proxima",
+                          "proxima-cpu",
+                          "standard"
+                        ]
+                      }
                     }
                   }
                 },

@@ -69148,6 +69148,14 @@
                         ],
                         "type": "string"
                       },
+                      "partition": {
+                        "enum": [
+                          "proxima",
+                          "proxima-cpu",
+                          "standard"
+                        ],
+                        "type": "string"
+                      },
                       "project_id": {
                         "minimum": 0,
                         "type": "integer"
@@ -69247,6 +69255,17 @@
                             "catalog"
                           ],
                           "type": "string"
+                        },
+                        "partitions": {
+                          "items": {
+                            "enum": [
+                              "proxima",
+                              "proxima-cpu",
+                              "standard"
+                            ],
+                            "type": "string"
+                          },
+                          "type": "array"
                         },
                         "projects": {
                           "items": {

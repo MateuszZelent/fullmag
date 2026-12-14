@@ -198,13 +198,13 @@ pub(crate) fn run(cli: ServeCli) -> Result<()> {
 
     // 3. Supervise fullmag-runtime-service by default (opt-out via --no-runtime-service).
     let mut effective_state_root = explicit_state_root.clone();
-    if env_flag_enabled("FULLMAG_SERVE_SLURM_GPU")
+    if fullmag_session::slurm_allocation::requested_device()?.is_some()
         && (cli.mode == ServeModeArg::Local
             || cli.no_runtime_service
             || explicit_state_root.is_none()
             || non_empty_env("FULLMAG_RUNTIME_SERVICE_CONFIG").is_some())
     {
-        bail!("Slurm GPU serving requires supervised remote mode, explicit --state-root and no external runtime configuration");
+        bail!("Slurm serving requires supervised remote mode, explicit --state-root and no external runtime configuration");
     }
     let supervised_runtime = if cli.no_runtime_service {
         None
@@ -782,8 +782,12 @@ fn ensure_supervised_runtime_service(
 
     let capacity = LocalCpuCapacity::observe(&store_root)
         .context("failed to observe local CPU/memory/storage capacity for runtime service")?;
-    let config = if mode != ServeModeArg::Local && env_flag_enabled("FULLMAG_SERVE_SLURM_GPU") {
-        slurm::configured_service(&store_root, capacity)?
+    let config = if let Some(device) = fullmag_session::slurm_allocation::requested_device()? {
+        anyhow::ensure!(
+            mode != ServeModeArg::Local,
+            "Slurm service requires a remote mode"
+        );
+        slurm::configured_service(&store_root, capacity, device)?
     } else {
         application_service_config(&store_root, capacity)
             .context("failed to build RuntimeServiceConfig for fullmag serve")?

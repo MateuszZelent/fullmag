@@ -178,3 +178,22 @@ it("offers both ways to queue work only after a supported catalog reply", async 
   expect(host.textContent).toContain("workspace/scratch/fullmag_scratch");
   expect(host.textContent).not.toContain("PCSS only");
 });
+
+it("keeps Proxima CPU in the WebUI link and the Remote submission", async () => {
+  await signIn();
+  api.queue.mockResolvedValue({
+    operation: "catalog", enabled: true, workers: [], partitions: ["proxima-cpu", "standard"],
+    projects: [{ id: 8, name: "Thin films" }],
+  });
+  await show();
+  expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toContain("partition=proxima-cpu");
+  expect(host.textContent).not.toContain("H100");
+  expect(host.querySelector('[aria-label="PCSS partition"]')).not.toBeNull();
+  api.queue.mockResolvedValueOnce({ operation: "enqueue", ids: [17] });
+  await act(async () => { host.querySelector("form.fm-queue-form")!.dispatchEvent(
+    new Event("submit", { bubbles: true, cancelable: true }),
+  ); });
+  expect(api.queue.mock.calls.flat()).toContainEqual(
+    expect.objectContaining({ operation: "enqueue", partition: "proxima-cpu", mode: "remote-controlled" }),
+  );
+});

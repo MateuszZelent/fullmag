@@ -9,7 +9,7 @@ use fullmag_ir::{OutputDataFormatIR, OutputStorageIR, ProblemIR};
 use serde_json::Value;
 
 pub(crate) fn configured() -> Result<Option<OutputRoot>> {
-    if env::var("FULLMAG_SERVE_SLURM_GPU").as_deref() != Ok("1")
+    if fullmag_session::slurm_allocation::requested_device()?.is_none()
         || env::var_os("MICROLAB_FULLMAG_MODE").is_none()
     {
         return Ok(None);

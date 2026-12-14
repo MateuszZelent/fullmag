@@ -11,6 +11,35 @@ use crate::host_resource_ledger::HostResourceLedgerPolicy;
 
 const PREFIX: &str = "slurm-job-";
 
+/// A Slurm caller selects exactly one resource profile. Unset means local.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Device {
+    Cpu,
+    Gpu,
+}
+
+fn parse_device(cpu: bool, gpu: bool) -> Result<Option<Device>> {
+    match (cpu, gpu) {
+        (false, false) => Ok(None),
+        (true, false) => Ok(Some(Device::Cpu)),
+        (false, true) => Ok(Some(Device::Gpu)),
+        (true, true) => anyhow::bail!("conflicting Slurm CPU and GPU profiles"),
+    }
+}
+
+pub fn requested_device() -> Result<Option<Device>> {
+    let flag = |name| match std::env::var(name) {
+        Ok(v) if v == "1" => Ok(true),
+        Ok(v) if v == "0" => Ok(false),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        _ => anyhow::bail!("{name} must be 0 or 1"),
+    };
+    parse_device(
+        flag("FULLMAG_SERVE_SLURM_CPU")?,
+        flag("FULLMAG_SERVE_SLURM_GPU")?,
+    )
+}
+
 struct Allocation {
     id: String,
     cpuset: BTreeSet<u32>,
@@ -78,7 +107,7 @@ fn parse_ids(input: &str) -> Result<BTreeSet<u32>> {
 fn observe(pid: Option<u32>) -> Result<Allocation> {
     use std::{env, fs, os::unix::fs::MetadataExt};
     ensure!(
-        env::var("FULLMAG_SERVE_SLURM_GPU").as_deref() == Ok("1"),
+        requested_device()?.is_some(),
         "Slurm service was not selected"
     );
     let job = env::var("SLURM_JOB_ID").context("missing SLURM_JOB_ID")?;
@@ -187,6 +216,14 @@ pub fn job_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slurm_cpu_and_gpu_never_fall_back_to_each_other() {
+        assert_eq!(parse_device(false, false).unwrap(), None);
+        assert_eq!(parse_device(true, false).unwrap(), Some(Device::Cpu));
+        assert_eq!(parse_device(false, true).unwrap(), Some(Device::Gpu));
+        assert!(parse_device(true, true).is_err());
+    }
 
     #[test]
     fn changed_step_and_overcommitted_placements_are_refused() {

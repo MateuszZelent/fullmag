@@ -11,6 +11,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 
 type Props = { queue: MicroLabQueue; refresh: () => Promise<void> };
 
+type Partition = NonNullable<Enqueue["partition"]>;
+const partitionLabels: Record<Partition, string> = {
+  "proxima": "Proxima · 1 × H100",
+  "proxima-cpu": "Proxima CPU",
+  "standard": "Standard CPU",
+};
+
 // The browser exposes this capability for the document's lifetime.
 const subscribeToFolderSupport = () => () => {};
 const noFolderAccess = () => false;
@@ -37,6 +44,9 @@ export function MicroLabQueuePanel({ queue, refresh }: Props) {
   const { canCopy, folder, setFolder, pickerError, pick } = useCopyFolder(queue);
   const [mode, setMode] = useState<Enqueue["mode"]>("remote-controlled");
   const [project, setProject] = useState("");
+  const [selection, setSelection] = useState<Partition | null>(null);
+  const partitions: Partition[] = catalog?.partitions ?? ["proxima"];
+  const partition = selection ?? partitions[0];
   const [scripts, setScripts] = useState("");
   const retry = useRef<{ fingerprint: string; id: string } | null>(null);
   useEffect(() => {
@@ -51,6 +61,7 @@ export function MicroLabQueuePanel({ queue, refresh }: Props) {
         .filter(Boolean);
   const projectId = project || (catalog?.projects.length === 1 ? String(catalog.projects[0]!.id) : "");
   const valid =
+    validPartition(partition, partitions) &&
     Boolean(catalog?.projects.some((p) => String(p.id) === projectId)) && (remote || validScripts(paths));
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -60,6 +71,7 @@ export function MicroLabQueuePanel({ queue, refresh }: Props) {
       operation: "enqueue" as const,
       mode,
       project_id: Number(projectId),
+      ...(catalog?.partitions ? { partition } : {}),
       scripts: paths,
       name: String(fields.get("name")),
       num_cpus: Number(fields.get("num_cpus")),
@@ -78,9 +90,27 @@ export function MicroLabQueuePanel({ queue, refresh }: Props) {
   const recent = catalog.workers;
   return (
     <section className="fm-start-section fm-start-microlab" aria-label="Fullmag queue">
-      {catalog.enabled ? (
+      {catalog.enabled && partitions.length > 0 ? (
         <form className="fm-queue-form" onSubmit={submit}>
-          <LaunchMode remote={remote} projectId={projectId} setMode={setMode} />
+          <LaunchMode remote={remote} projectId={projectId} setMode={setMode}
+            partition={catalog.partitions && validPartition(partition, partitions) ? partition : undefined} />
+          <label>
+            PCSS partition
+            <Select value={validPartition(partition, partitions) ? partition : ""}
+              onValueChange={(value) => {
+                const next = partitions.find((item) => item === value);
+                if (next) setSelection(next);
+              }}>
+              <SelectTrigger aria-label="PCSS partition">
+                <SelectValue placeholder="Choose an available partition" />
+              </SelectTrigger>
+              <SelectContent>
+                {partitions.map((item) => (
+                  <SelectItem key={item} value={item}>{partitionLabels[item]}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </label>
           <div className="fm-queue-fields">
             <label>
               Project
@@ -238,18 +268,25 @@ function CopyChoice({
   );
 }
 
+function validPartition(value: Partition | undefined, options: Partition[]): value is Partition {
+  return value !== undefined && options.includes(value);
+}
+
 function LaunchMode({
   remote,
   projectId,
+  partition,
   setMode,
 }: {
   remote: boolean;
   projectId: string;
+  partition: Partition | undefined;
   setMode: (mode: Enqueue["mode"]) => void;
 }) {
   const webUi = new URL("https://amucontainers.orion.zfns.eu.org/dashboard/jobs/create");
   webUi.searchParams.set("template", "fullmag.template");
   if (projectId) webUi.searchParams.set("project", projectId);
+  if (partition) webUi.searchParams.set("partition", partition);
   return (
     <>
       {" "}
@@ -273,11 +310,10 @@ function LaunchMode({
         <a className="fm-start-link" href={webUi.href} target="_blank" rel="noopener noreferrer">
           WebUI on PCSS <ExternalLink size={14} aria-hidden="true" />
         </a>
-        <span>proxima · 1 × H100</span>
       </div>
       <p>
         {remote
-          ? "A Remote tab will open here when PCSS assigns the GPU. Stop the worker in MicroLab to release it early."
+          ? "A Remote tab will open here when the session is ready. Stop the worker in MicroLab to release it early."
           : "One Python script per task. The allocation ends with the calculation, even when the script requests Wait for Compute."}
       </p>
     </>

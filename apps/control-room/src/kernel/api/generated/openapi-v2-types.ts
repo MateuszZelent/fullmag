@@ -32295,6 +32295,8 @@ export interface operations {
                     num_cpus: number;
                     /** @enum {string} */
                     operation: "enqueue";
+                    /** @enum {string} */
+                    partition?: "proxima" | "proxima-cpu" | "standard";
                     project_id: number;
                     /** Format: uuid */
                     request_id: string;
@@ -32323,6 +32325,7 @@ export interface operations {
                         enabled: boolean;
                         /** @enum {string} */
                         operation: "catalog";
+                        partitions?: ("proxima" | "proxima-cpu" | "standard")[];
                         projects: {
                             id: number;
                             name: string;

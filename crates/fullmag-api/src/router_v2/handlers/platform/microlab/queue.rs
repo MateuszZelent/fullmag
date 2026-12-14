@@ -38,6 +38,14 @@ fn failure(status: StatusCode) -> ApiError {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Partition {
+    Proxima,
+    ProximaCpu,
+    Standard,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Catalog {},
@@ -46,6 +54,8 @@ enum Command {
         name: String,
         mode: String,
         scripts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partition: Option<Partition>,
         num_cpus: u32,
         memory_gb: u32,
         time_limit: String,
@@ -85,6 +95,8 @@ enum Reply {
         projects: Vec<Project>,
         workers: Vec<Worker>,
         enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partitions: Option<Vec<Partition>>,
     },
     Enqueue {
         ids: Vec<u64>,
@@ -223,6 +235,23 @@ async fn chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_partition_survives_the_queue_bridge() {
+        let request = serde_json::json!({"operation":"enqueue","name":"sim","mode":"headless",
+            "scripts":["sim.py"],"project_id":1,"num_cpus":5,"memory_gb":24,
+            "time_limit":"01:00:00","request_id":"r"});
+        let mut settings = request.clone();
+        let old: Command = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(old).unwrap(), request);
+        for partition in ["proxima-cpu", "standard", "proxima"] {
+            settings["partition"] = partition.into();
+            let command: Command = serde_json::from_value(settings.clone()).unwrap();
+            assert_eq!(serde_json::to_value(command).unwrap(), settings);
+        }
+        settings["partition"] = "elsewhere".into();
+        assert!(serde_json::from_value::<Command>(settings).is_err());
+    }
     #[test]
     fn restricts_the_grant_to_its_host_owner_and_task() {
         let command = Command::Connect { task_id: 42 };

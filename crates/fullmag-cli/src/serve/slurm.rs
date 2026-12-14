@@ -1,4 +1,4 @@
-//! Bind the service to its one CUDA-visible GPU through the same inventory,
+//! Bind the service to the allocated CPUs and optional GPU using the inventory,
 //! generation, ledger and worker-launch checks used by managed deployments.
 
 use std::{env, path::Path, process::Command};
@@ -7,7 +7,11 @@ use anyhow::{ensure, Context, Result};
 use fullmag_runtime_control::{
     cuda_device_identity::discover_cuda_device_uuids, local_resources::LocalCpuCapacity,
 };
-use fullmag_session::{runtime_service::RuntimeServiceConfig, slurm_allocation, FmsResourceKind};
+use fullmag_session::{
+    runtime_service::RuntimeServiceConfig,
+    slurm_allocation::{self, Device},
+    FmsResourceKind,
+};
 
 fn limits(measured: LocalCpuCapacity, cpus: u64, memory_mib: u64) -> Result<(u64, u64)> {
     let cpu_millis = cpus.checked_mul(1000).context("invalid Slurm CPU count")?;
@@ -25,16 +29,7 @@ fn limits(measured: LocalCpuCapacity, cpus: u64, memory_mib: u64) -> Result<(u64
     Ok((cpu_millis, memory))
 }
 
-pub(super) fn configured_service(
-    store: &Path,
-    measured: LocalCpuCapacity,
-) -> Result<RuntimeServiceConfig> {
-    let host_id = slurm_allocation::host_id().context("verify current Slurm allocation")?;
-    let (cpu_millis, memory_bytes) = limits(
-        measured,
-        env::var("SLURM_CPUS_PER_TASK")?.parse()?,
-        env::var("SLURM_MEM_PER_NODE")?.parse()?,
-    )?;
+fn allocated_gpu() -> Result<(String, u64)> {
     let ids = discover_cuda_device_uuids().context("observe allocated CUDA devices")?;
     let [uuid] = ids.as_slice() else {
         anyhow::bail!("Slurm service requires exactly one CUDA-visible GPU");
@@ -47,7 +42,28 @@ pub(super) fn configured_service(
             && status.memory_free_bytes <= status.memory_total_bytes,
         "expected the sole allocated CUDA device at visible ordinal zero"
     );
+    Ok((uuid.clone(), status.memory_free_bytes))
+}
 
+pub(super) fn configured_service(
+    store: &Path,
+    measured: LocalCpuCapacity,
+    device: Device,
+) -> Result<RuntimeServiceConfig> {
+    let host_id = slurm_allocation::host_id().context("verify current Slurm allocation")?;
+    let (cpu_millis, memory_bytes) = limits(
+        measured,
+        env::var("SLURM_CPUS_PER_TASK")?.parse()?,
+        env::var("SLURM_MEM_PER_NODE")?.parse()?,
+    )?;
+    let gpu = match device {
+        Device::Cpu => None,
+        Device::Gpu => Some(allocated_gpu()?),
+    };
+    let (access, schema) = match device {
+        Device::Cpu => ("cpu", "fullmag.docker-host-profile.v2"),
+        Device::Gpu => ("gpu", "fullmag.docker-host-profile.v1"),
+    };
     let directory = store.parent().context("missing service directory")?;
     let state = std::fs::canonicalize(
         env::var_os("FULLMAG_STATE_ROOT").context("missing FULLMAG_STATE_ROOT")?,
@@ -66,7 +82,7 @@ pub(super) fn configured_service(
         .arg(store)
         .arg("--host-id")
         .arg(&host_id)
-        .args(["--device-access", "gpu"])
+        .args(["--device-access", access])
         .env_remove("FULLMAG_DOCKER_HOST_READINESS_FIXTURE")
         .env_remove("FULLMAG_NATIVE_FEM_READINESS")
         .env_remove("FULLMAG_NATIVE_FEM_GPU_READINESS")
@@ -91,8 +107,7 @@ pub(super) fn configured_service(
         serde_json::from_slice(&result.stdout).context("read native host profile")?;
     let mut config = initialized.configuration;
     ensure!(
-        initialized.schema_version == "fullmag.docker-host-profile.v1"
-            && config.store_root == store,
+        initialized.schema_version == schema && config.store_root == store,
         "unexpected host profile or store"
     );
     config.validate()?;
@@ -103,14 +118,18 @@ pub(super) fn configured_service(
     ensure!(
         host.ledger_root == ledger
             && host.policy.host_id == host_id
+            && host.policy.is_cpu_only_runtime_profile() == gpu.is_none()
             && host.runtime_generation_sha256.is_some()
             && slurm_allocation::matches_host(&host.policy, None)?,
         "Slurm ledger or runtime generation mismatch"
     );
     // NVML may enumerate host devices hidden by CUDA_VISIBLE_DEVICES. A GPU
     // outside this allocation must not become an offer, even for auto mode.
-    host.compute_placements
-        .retain(|_, slot| slot.gpu_uuid.as_ref().is_none_or(|gpu| gpu == uuid));
+    host.compute_placements.retain(|_, slot| {
+        slot.gpu_uuid
+            .as_ref()
+            .is_none_or(|id| gpu.as_ref().is_some_and(|(uuid, _)| id == uuid))
+    });
     config
         .compute_resources
         .retain(|offer| host.compute_placements.contains_key(&offer.resource_id));
@@ -119,17 +138,19 @@ pub(super) fn configured_service(
         let slot = &host.compute_placements[&offer.resource_id];
         slurm_allocation::job_placement(&host.policy, &slot.cpu_ids, offer.budget.cpu_millis)?;
         if offer.kind == FmsResourceKind::Gpu {
+            let (uuid, free) = gpu.as_ref().context("unexpected GPU in CPU allocation")?;
             ensure!(slot.gpu_uuid.as_ref() == Some(uuid), "GPU UUID mismatch");
             allocated += 1;
-            offer.budget.gpu_memory_bytes = offer
-                .budget
-                .gpu_memory_bytes
-                .min(status.memory_free_bytes - status.memory_free_bytes / 4);
+            offer.budget.gpu_memory_bytes = offer.budget.gpu_memory_bytes.min(free - free / 4);
         }
     }
     ensure!(
-        allocated == 1,
-        "allocated GPU was not found in the native host inventory"
+        allocated == usize::from(gpu.is_some())
+            && config
+                .compute_resources
+                .iter()
+                .any(|offer| offer.kind == FmsResourceKind::Cpu),
+        "native inventory does not match the selected CPU/GPU allocation"
     );
     for offer in &config.preparation_resources {
         slurm_allocation::job_placement(
