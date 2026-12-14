@@ -452,6 +452,10 @@ Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
    Sprawdź jego cel, wpis w `storage/index/<worktree_id>.links.json`
    i konsumentów przed odłączeniem samego dowiązania. Nie usuwaj jego
    celu przez dowiązanie.
+   Jeżeli do grupy nadal należy proces `build-control`, polecenie zatrzymuje
+   się przed wyłączeniem pierwszej usługi. Sprawdź operację w wolumenie
+   grupy. Aktywną blokadę zwalnia jej właściciel po potwierdzeniu wyniku.
+   Nie zatrzymuj tego kontenera przez Dockera.
    Dla worktree czysto źródłowych (bez żadnych kontenerów, wolumenów ani obrazów
    w Dockerze) `docker_worktree_finish.py` korzysta z szybkiej ścieżki
    `no-docker-state` bez zakładania nowego wolumenu `fullmag-build-control-*`.
@@ -502,6 +506,36 @@ control, ledger i receipty. Jeżeli istnieje prywatny namespace pakietów,
 dotychczasowe wymagania jego retencji, w tym zweryfikowany obraz backendowego
 helpera i źródła kodu retencji, nadal obowiązują. Pusty plan nie zastępuje
 niezależnego sprawdzenia historycznych tożsamości z punktu 7.
+
+Katalog pakietów danej grupy wycofuje proces o UID 65532 w zachowanym obrazie
+backendu. Uruchamia moduły `backend_shared_store.py` i `backend_group_retirement.py`
+z katalogu `/opt/fullmag` w obrazie. Pliki źródłowe w WSL mogą mieć prawa
+`0660`. Proces nie montuje katalogu hosta. Przed importem modułów i po wycofaniu
+pakietów porównuje ich SHA-256 z plikami wybranego checkoutu. Przed uruchomieniem
+sprawdza też tożsamość wolumenu i przestrzeni kontrolnej. Brak pliku lub
+niezgodność sum podczas pierwszego sprawdzenia zatrzymuje operację przed utworzeniem
+`group-intents`. Niepewny wynik po rozpoczęciu operacji pozostawia blokadę do wyjaśnienia.
+
+Starszy proces montował pliki z hosta. Gdy nie mógł ich odczytać, sprawdź
+`cache-retirement/attempts/<attempt>/receipt.json` w wolumenie tej grupy.
+Oblicz SHA-256 z oryginalnych bajtów pliku. Zapis musi wskazywać błąd uprawnień
+przy **pierwszym** obliczaniu sum w Pythonie 3.10, przed importem. Ten sam błąd
+podczas sprawdzania końcowego nie pozwala wznowić operacji. Po potwierdzeniu
+właściciela, planu i braku konsumentów uruchom w tym samym worktree kolejno
+dwa polecenia. Drugie wykonaj dopiero po powodzeniu pierwszego.
+
+```bash
+just worktree-finish "$task" "$owner" "$purpose" completed "$attempt@$receipt_sha256" false
+just worktree-close "$task" "$owner" "$purpose"
+```
+
+Pierwsze polecenie sprawdza zakończone czyszczenie prywatnego cache, brak procesu
+wycofującego pakiety oraz zgodność blokady i zapisów grupy. Pierwotny proces
+kontrolny sprawdza też brak `group-intents` i wyników późniejszych kroków.
+Po zapisaniu `failed-confirmed` sam zwalnia blokadę. Nowa próba porównuje
+bajty potwierdzenia czyszczenia prywatnego cache i przechodzi do pakietów bez
+powtarzania tego czyszczenia. Argument `false` pozostawia porządki w katalogach
+hosta drugiemu poleceniu. Przy odmowie zachowaj zapisy i blokadę.
 
 Zakończenie jednej grupy sprawdza innych konsumentów współdzielonych pakietów
 na podstawie zapisanej kanonicznej ścieżki, hashy identity, etykiet, environment

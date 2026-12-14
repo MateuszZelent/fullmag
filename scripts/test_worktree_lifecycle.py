@@ -214,8 +214,8 @@ class WorktreeLifecycleTests(unittest.TestCase):
             if args[:2] == ("ps", "-a"):
                 return subprocess.CompletedProcess(
                     ["docker", *args], 0,
-                    f"cid-run\trunning\t{compose_project}-backend-1\n"
-                    f"cid-exit\texited\t{compose_project}-frontend-1\n",
+                    f"cid-run\trunning\t{compose_project}-backend-1\tbackend\n"
+                    f"cid-exit\texited\t{compose_project}-frontend-1\tfrontend\n",
                     "",
                 )
             if args[:2] == ("network", "ls"):
@@ -242,6 +242,27 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertTrue(result["worktree_removed"])
         self.assertEqual(result["branch_deleted"], "codex/task-close")
         self.assertFalse(wt.exists())
+
+    def test_close_checks_every_service_before_stopping_any_container(self):
+        project = "fullmag-worktree-lease"
+        for state in ("running", "paused", "restarting"):
+            with self.subTest(state=state):
+                rows = (f"backend-id\trunning\t{project}-backend-1\tbackend\n"
+                        f"helper-id\t{state}\tretirement-helper\tbuild-control\n")
+                with patch.object(lifecycle, "_docker", return_value=subprocess.CompletedProcess(
+                        ["docker"], 0, rows, "")) as docker:
+                    with self.assertRaisesRegex(lifecycle.LifecycleError, "build-control"):
+                        lifecycle._stop_and_remove_group_containers(project)
+                self.assertEqual(docker.call_count, 1)
+                self.assertIn('com.docker.compose.service', docker.call_args.args[-1])
+
+    def test_close_refuses_truncated_container_listing(self):
+        rows = "backend-id\trunning\tbackend-1\tbackend\nhelper-id\trunning\n"
+        with patch.object(lifecycle, "_docker", return_value=subprocess.CompletedProcess(
+                ["docker"], 0, rows, "")) as docker:
+            with self.assertRaisesRegex(lifecycle.LifecycleError, "Incomplete"):
+                lifecycle._stop_and_remove_group_containers("fullmag-worktree-truncated")
+        self.assertEqual(docker.call_count, 1)
 
     def test_close_removes_only_the_exact_labelled_network_by_id(self):
         for project, expected in (
