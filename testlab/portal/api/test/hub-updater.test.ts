@@ -11,10 +11,10 @@ import { fileURLToPath } from "node:url";
 import { TestLabStore } from "@testlab/orchestration";
 
 import { GitHubRemoteSync } from "../dist/github-sync.js";
-import { HubUpdaterController } from "../dist/hub-updater.js";
+import { HubUpdaterController, triggerWindowsTask } from "../dist/hub-updater.js";
 import { createPortalServer } from "../dist/server.js";
 
-function createTestHubFixture(options?: { readonly nowMs?: () => number; readonly targetBranch?: string }) {
+function createTestHubFixture(options?: { readonly nowMs?: () => number; readonly targetBranch?: string; readonly onTrigger?: () => Promise<void> }) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "fullmagvalid-updater-test-"));
   const store = new TestLabStore({
     dbPath: path.join(dir, "hub.sqlite"),
@@ -34,6 +34,7 @@ function createTestHubFixture(options?: { readonly nowMs?: () => number; readonl
     nowMs: options?.nowMs,
     triggerTaskImpl: async (taskName) => {
       triggeredTasks.push(taskName);
+      await options?.onTrigger?.();
     },
     config: {
       enabled: true,
@@ -64,7 +65,112 @@ function createTestHubFixture(options?: { readonly nowMs?: () => number; readonl
   };
 }
 
+function prepareAutoLaunch(fx: ReturnType<typeof createTestHubFixture>) {
+  const installed = "a".repeat(40);
+  const head = "b".repeat(40);
+  writeFileSync(fx.buildFilePath, JSON.stringify({ commit_sha: installed, branch: "master" }));
+  fx.store.upsertRemoteRef({ ref_name: "master", ref_kind: "branch", commit_sha: head, source: "github_api" });
+  fx.store.upsertCommitDiff({
+    base_sha: installed, head_sha: head, status: "ahead", ahead_by: 1, behind_by: 0,
+    changed_files: ["testlab/portal/api/src/hub-updater.ts"], source: "github_api",
+  });
+  fx.controller.updateSettings({ auto_update_enabled: true, auto_update_only_when_idle: true });
+  return head;
+}
+
 describe("FullMagValid Hub Self-Update controller & strict admin API security", () => {
+  it("uses the native scheduler with a literal root task name and a bounded startup timeout", async () => {
+    const calls: unknown[] = [];
+    const run = async (...args: unknown[]) => { calls.push(args); };
+    await triggerWindowsTask("FullMagValid-Updater", run, "D:\\Windows");
+    assert.deepEqual(calls, [[
+      "D:\\Windows\\System32\\schtasks.exe", ["/Run", "/TN", "\\FullMagValid-Updater"],
+      { timeout: 60_000, windowsHide: true },
+    ]]);
+    for (const name of ["", "Folder\\name", "task /I", "x' | exit", "../other", "/?"]) {
+      await assert.rejects(triggerWindowsTask(name, run, "D:\\Windows"));
+    }
+    await assert.rejects(triggerWindowsTask("FullMagValid-Updater", run, "relative"));
+    assert.equal(calls.length, 1);
+  });
+
+  it("rechecks settings, live locks and queue before the single delayed retry of an unconfirmed auto launch", async () => {
+    let now = Date.parse("2026-12-14T10:00:00Z");
+    const fx = createTestHubFixture({
+      nowMs: () => now,
+      onTrigger: async () => { throw Object.assign(new Error("scheduler timeout"), { killed: true }); },
+    });
+    try {
+      const head = prepareAutoLaunch(fx);
+      const readStatus = () => JSON.parse(readFileSync(fx.statusFilePath, "utf8"));
+      await assert.rejects(fx.controller.maybeAutoUpdate(), { code: "HUB_UPDATE_TRIGGER_FAILED" });
+      assert.equal(readStatus().state, "queued");
+      assert.match(readStatus().error, /ponowi/i);
+      assert.equal(fx.controller.getStatus().last_failed_target_sha, null);
+      now += 119_999;
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      now++;
+      fx.controller.updateSettings({ auto_update_enabled: false });
+      assert.equal((await fx.controller.maybeAutoUpdate()).reason, "disabled");
+      fx.controller.updateSettings({ auto_update_enabled: true });
+      const lockFile = path.join(fx.dir, "data", "update.lock");
+      mkdirSync(path.dirname(lockFile), { recursive: true });
+      writeFileSync(lockFile, JSON.stringify({ operation: "update", pid: process.pid }));
+      assert.equal((await fx.controller.maybeAutoUpdate()).reason, "in_progress");
+      rmSync(lockFile);
+      const snapshot = fx.store.getStatusSnapshot.bind(fx.store);
+      fx.store.getStatusSnapshot = (started) => {
+        const status = snapshot(started);
+        return { ...status, counts: { ...status.counts, queue_reconciling: 1 } };
+      };
+      assert.equal((await fx.controller.maybeAutoUpdate()).reason, "queue_busy");
+      assert.equal(fx.triggeredTasks.length, 1);
+      fx.store.getStatusSnapshot = snapshot;
+      await assert.rejects(fx.controller.maybeAutoUpdate(), { code: "HUB_UPDATE_TRIGGER_FAILED" });
+      assert.equal(readStatus().failed_target_sha, head);
+      assert.equal(readStatus().state, "failed");
+      now += 3_600_000;
+      assert.equal((await fx.controller.maybeAutoUpdate()).reason, "previously_failed_sha");
+      assert.equal(fx.triggeredTasks.length, 2);
+    } finally { fx.cleanup(); }
+  });
+
+  it("leaves a real updater's progress or rollback intact when the launcher reports an error late", async () => {
+    for (const state of ["building", "rolled_back", "succeeded"]) {
+      const fx = createTestHubFixture({
+        onTrigger: async () => {
+          const queued = JSON.parse(readFileSync(fx.statusFilePath, "utf8"));
+          writeFileSync(fx.statusFilePath, JSON.stringify({
+            ...queued, state, failed_target_sha: state === "rolled_back" ? queued.target_sha : null,
+          }));
+          throw Object.assign(new Error("late scheduler exit"), { killed: true });
+        },
+      });
+      try {
+        prepareAutoLaunch(fx);
+        await fx.controller.maybeAutoUpdate();
+        assert.equal(JSON.parse(readFileSync(fx.statusFilePath, "utf8")).state, state);
+        assert.equal(fx.triggeredTasks.length, 1);
+      } finally { fx.cleanup(); }
+    }
+  });
+
+  it("never retries an access denial or a timed-out manual request as an automatic launch", async () => {
+    for (const manual of [true, false]) {
+      const fx = createTestHubFixture({
+        onTrigger: async () => { throw Object.assign(new Error("launch failed"), { killed: manual }); },
+      });
+      try {
+        const head = prepareAutoLaunch(fx);
+        await assert.rejects(manual ? fx.controller.triggerUpdate("admin") : fx.controller.maybeAutoUpdate(),
+          { code: "HUB_UPDATE_TRIGGER_FAILED" });
+        assert.equal(fx.controller.getStatus().last_failed_target_sha, head);
+        assert.equal((await fx.controller.maybeAutoUpdate()).reason, "previously_failed_sha");
+        assert.equal(fx.triggeredTasks.length, 1);
+      } finally { fx.cleanup(); }
+    }
+  });
+
   it("flags updates only when testlab/** changed on master, guards dev branches, waits for idle queue, and never retry-loops failed SHAs", async () => {
     const fx = createTestHubFixture();
     try {
