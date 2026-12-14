@@ -82,11 +82,19 @@ Invoke-RestMethod 'https://valid.fullmag.mzelent.pl:8443/api/health' | Select-Ob
 
 Po udanym wdrożeniu `state` ma wartość `succeeded`, a `hub_commit_sha` jest taki sam jak `target_sha`. Przy wycofaniu widoczny jest SHA przywróconej wersji. Podczas diagnostyki zachowaj `app-prev`, katalogi nieudanych prób w `staging` i kopie SQLite.
 
+### Wznowienie przerwanej podmiany
+
+Jeżeli zadanie zostało przerwane w stanie `swapping` lub `verifying`, zachowaj `data\update-status.json`, wskazaną w nim kopię SQLite oraz katalogi aplikacji. Sprawdź stan zadania i blokadę wdrożenia. Gdy poprzednie zadanie już nie działa, a blokada została zwolniona, jako administrator uruchom `Start-ScheduledTask -TaskName 'FullMagValid-Updater'`. Samo uruchomienie serwera może połączyć niewłaściwe wersje aplikacji i bazy.
+
+Aktualizator kończy przerwaną operację przed pobraniem kolejnego wydania. Podczas odzyskiwania zachowuje SHA i ścieżkę kopii. Jeżeli przywrócenie wymaga brakującej lub uszkodzonej kopii, zatrzymuje się przed uruchomieniem poprzedniej aplikacji. Szczegóły zapisuje w `logs\updater.log`. Po zakończeniu sprawdź stan i oba adresy API poleceniami powyżej. Stan `rolled_back` oznacza sprawdzoną poprzednią wersję. Stan `succeeded` potwierdza wersję docelową.
+
 ### Limit czasu aktualizacji w Windows
 
 Pełny instalator ustawia limit **60 minut** dla zadania `FullMagValid-Updater`. Zadania `FullMagValid-Backup` i `FullMagValid-WSL-Firewall` zachowują limit 30 minut. Aktualizacja z panelu odświeża skrypt, ale pozostawia ustawienia Harmonogramu zadań bez zmian.
 
-Przed zatrzymaniem serwera aktualizator sprawdza, czy do faktycznego limitu pozostało co najmniej **5 minut** na podmianę, weryfikację i ewentualne wycofanie zmian. Przy limicie 30 minut przygotowanie wersji może zająć najwyżej 25 minut, a przy 60 minutach do 55 minut. Jeśli zabraknie czasu, bieżący Hub działa dalej. W panelu i w `updater.log` znajdziesz limit oraz liczbę pozostałych sekund.
+Przed zatrzymaniem serwera aktualizator wymaga co najmniej **20 minut** do końca zadania. Na start nowej i ewentualnie przywracanej wersji, operacje na katalogach i kontrolę HTTPS przewiduje łącznie 10 minut. Przy każdym starcie czeka do 180 sekund na lokalne API, aby serwer mógł wykonać migracje. Każda z dwóch prób HTTPS ma osobny limit 30 sekund.
+
+Na przywrócenie SQLite aktualizator rezerwuje kolejne 10 minut lub trzykrotność zmierzonego czasu wykonania i sprawdzenia kopii, jeśli to więcej. Zaokrągla wynik w górę do pełnej minuty. Przy kopii trwającej 7 minut i 58 sekund łączna rezerwa wynosi 34 minuty. To oszacowanie uwzględnia trzy pełne kontrole spójności bazy podczas wycofywania zmian. Jeśli brakuje czasu lub nie można odczytać limitu zadania, obecny Hub pozostaje uruchomiony. W `updater.log` znajdziesz czas wykonania kopii, a przy odmowie podmiany także wymaganą rezerwę i pozostały czas.
 
 Na starszym hoście sprawdź limit poleceniem `(Get-ScheduledTask -TaskName 'FullMagValid-Updater' -TaskPath '\').Settings.ExecutionTimeLimit`. Jeśli wynosi 30 minut (`PT30M`), administrator Windows może po zakończeniu bieżącej próby ustawić 1 godzinę w ustawieniach tego zadania i ponowić aktualizację ręcznie przy pustej kolejce.
 

@@ -151,24 +151,49 @@ try {
             if ($_.Exception.Message -notmatch "did not publish") { throw }
         }
     }
-    # The same 25m18s staging run must stop under the old cap and pass under the new one.
+    # The old five-minute reserve allowed a swap after 53 minutes that Task Scheduler
+    # interrupted during the second of three SQLite integrity checks.
+    $script:updaterLimit = "PT1H"
+    try {
+        Confirm-SwapDeadline ([TimeSpan]::Parse("00:53:22"))
+        throw "Accepted an update with only 398 seconds left for startup and rollback"
+    } catch {
+        if ($_.Exception.Message -notmatch "398 s.*20 min") { throw }
+    }
     $stagingElapsed = [TimeSpan]::Parse("00:25:18")
     $script:updaterLimit = "PT30M"
-    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(25))
+    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(10))
     try {
         Confirm-SwapDeadline $stagingElapsed
         throw "Ignored the old task deadline"
     } catch {
-        if ($_.Exception.Message -notmatch "FullMagValid-Updater.*00:30:00.*282 s.*5 min.*60 min") { throw }
+        if ($_.Exception.Message -notmatch "FullMagValid-Updater.*00:30:00.*282 s.*20 min.*60 min") { throw }
     }
     $script:updaterLimit = "PT1H"
     Confirm-SwapDeadline $stagingElapsed
-    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(55))
+    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(40))
     try {
-        Confirm-SwapDeadline ([TimeSpan]::Parse("00:55:01"))
+        Confirm-SwapDeadline ([TimeSpan]::Parse("00:40:01"))
         throw "Started a swap too close to the new task deadline"
     } catch {
-        if ($_.Exception.Message -notmatch "FullMagValid-Updater.*01:00:00.*299 s.*5 min") { throw }
+        if ($_.Exception.Message -notmatch "FullMagValid-Updater.*01:00:00.*1199 s.*20 min") { throw }
+    }
+    $slowBackup = [TimeSpan]::Parse("00:07:58")
+    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(26)) -BackupElapsed $slowBackup
+    try {
+        Confirm-SwapDeadline ([TimeSpan]::FromMinutes(27)) -BackupElapsed $slowBackup
+        throw "Ignored a slow backup"
+    } catch {
+        if ($_.Exception.Message -notmatch "34 min") { throw }
+    }
+    & {
+        function Get-ScheduledTask { return $null }
+        try {
+            Confirm-SwapDeadline ([TimeSpan]::Zero)
+            throw "Assumed a missing task had unlimited time"
+        } catch {
+            if ($_.Exception.Message -notmatch "ExecutionTimeLimit") { throw }
+        }
     }
 
     $script:wrapper = Join-Path $DataRoot "bin\run-server.ps1"
@@ -403,6 +428,20 @@ Start-Sleep -Seconds 60
         Assert-True (-not (Test-Path -LiteralPath "$snapshot-wal")) "Snapshot needs an external WAL file"
     }
 
+    # A slow online backup must block the switch before even retiring app-prev.
+    & {
+        $currentPid = $script:child.Id
+        $updateClock = @{ Elapsed = [TimeSpan]::FromMinutes(30) }
+        try {
+            Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new -BackupElapsed $slowBackup
+            throw "Swapped with insufficient time after an eight-minute backup"
+        } catch {
+            if ($_.Exception.Message -notmatch "34 min") { throw }
+        }
+        Assert-True ($script:child.Id -eq $currentPid -and -not $script:child.HasExited) "Stopped the live Hub"
+        Assert-True ((Read-JsonSafe (Join-Path $appPrevDir ".hub-build.json")).commit_sha -eq $old) "Lost app-prev"
+    }
+
     # Simulate the legacy installation's absolute workspace junction into what is now the live app.
     [void](New-Item -ItemType Junction -Path (Join-Path $appPrevDir "old-link") -Target (Join-Path $appDir "portal"))
     New-TestRelease $appNextDir $other
@@ -460,22 +499,86 @@ Start-Sleep -Seconds 60
     New-TestRelease $appDir $other
     $failedPath = Join-Path $stagingDir ("app-failed-" + $other.Substring(0, 10))
     [IO.File]::WriteAllText((Join-Path $failedPath "keep.txt"), "previous failure")
+    $backupsDir = Join-Path $dataDir "backups"
+    [void][IO.Directory]::CreateDirectory($backupsDir)
+    $snapshot = Join-Path $backupsDir "pre-update-20261214-164333-cccccccccc.sqlite"
+    $restoreDb = Join-Path $dataDir "restore.sqlite"
+    $statusPath = Join-Path $dataDir "update-status.json"
+    $interrupted = @{ state="verifying"; target_sha=$other; backup_path=$snapshot } | ConvertTo-Json
+    Write-Utf8NoBom $statusPath $interrupted
+
+    & {
+        $script:normalCheck = $false
+        function Save-UpdateStatus([string]$State) { $script:normalCheck = $State -eq "checking" }
+        Assert-True (-not (Initialize-HubUpdateStatus $queued) -and $script:normalCheck) "New request lost its checking state"
+        $script:normalCheck = $false
+        $mismatch = Read-JsonSafe $statusPath
+        $mismatch.target_sha = $new
+        try {
+            Initialize-HubUpdateStatus $mismatch
+            throw "Accepted an unrelated snapshot"
+        } catch {
+            if ($_.Exception.Message -notmatch "matching backup") { throw }
+        }
+        Assert-True (-not $script:normalCheck) "Discarded an incomplete recovery"
+    }
+    # A missing snapshot must not silently pair the old app with a migrated database.
     try {
-        Restore-InterruptedHub -RootPath $DataRoot -Port $port -InterruptedTarget $other
+        Restore-InterruptedHub -RootPath $DataRoot -Port $port -InterruptedTarget $other -BackupFile $snapshot -DbPath $restoreDb
+        throw "Accepted an interrupted deployment without its SQLite snapshot"
+    } catch {
+        if ($_.Exception.Message -notmatch "missing or empty") { throw }
+    }
+    Assert-True ((Read-JsonSafe (Join-Path $appDir ".hub-build.json")).commit_sha -eq $other) "Moved the unverified app"
+    Assert-True ((Read-JsonSafe (Join-Path $appPrevDir ".hub-build.json")).commit_sha -eq $new) "Lost the previous release"
+
+    New-HubBackup -Source $queueDb -Destination $snapshot -Staging $stagingDir
+    Write-Utf8NoBom $restoreDb "partial migration"
+    foreach ($suffix in @("-wal", "-shm", ".server.lock")) { Write-Utf8NoBom "$restoreDb$suffix" "stale" }
+    & {
+        function Save-UpdateStatus { throw "Overwrote recovery information before verifying the restored Hub" }
+        foreach ($attempt in 1, 2) {
+            $script:TargetSha = $null
+            $script:BackupPath = $null
+            $recovering = Initialize-HubUpdateStatus (Read-JsonSafe $statusPath)
+            Assert-True ($recovering -and $script:TargetSha -eq $other -and $script:BackupPath -eq $snapshot) "Lost recovery information"
+            Assert-True ([IO.File]::ReadAllText($statusPath) -ceq $interrupted) "Modified the recovery marker"
+        }
+    }
+    try {
+        Restore-InterruptedHub -RootPath $DataRoot -Port $port -InterruptedTarget $script:TargetSha -BackupFile $script:BackupPath -DbPath $restoreDb
         throw "Did not flag an interrupted deployment"
     } catch {
         if ($_.Exception.Message -notmatch "interrupted swap") { throw }
+    }
+    Assert-True $script:RollbackVerified "Unverified restoration"
+    Assert-True ((Get-FileHash $restoreDb).Hash -eq (Get-FileHash $snapshot).Hash) "Restored a different SQLite snapshot"
+    foreach ($suffix in @("-wal", "-shm", ".server.lock")) {
+        Assert-True (-not (Test-Path -LiteralPath "$restoreDb$suffix")) "Stale SQLite file after restore"
     }
     Assert-True (Test-Path -LiteralPath (Join-Path $failedPath "keep.txt")) "Removed diagnostics from a previous failure"
     Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Stopped candidate was marked up to date"
 
     # A running but incorrect candidate must take the same recovery path as a failed start.
     New-TestRelease $appNextDir $old
-    try {
-        Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new
-        throw "Accepted an incorrect Hub version"
-    } catch {
-        if ($_.Exception.Message -notmatch "healthcheck") { throw }
+    & {
+        $realWait = ${function:Wait-HubHealth}
+        function Wait-HubHealth([uri]$Uri, [int]$MaxSeconds, [string]$ExpectedSha, $NotBefore, $MatchStartedAt) {
+            if ($null -ne $NotBefore) {
+                Assert-True ($MaxSeconds -eq 180) "Cold API startup lost its migration budget"
+                if ($ExpectedSha -eq $other) { $MaxSeconds = 2 }
+            }
+            if ($Uri.Scheme -eq "https") {
+                Assert-True ($MaxSeconds -eq 30 -and $null -ne $MatchStartedAt) "Unexpected HTTPS budget or identity"
+            }
+            return & $realWait -Uri $Uri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore $NotBefore -MatchStartedAt $MatchStartedAt
+        }
+        try {
+            Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new
+            throw "Accepted an incorrect Hub version"
+        } catch {
+            if ($_.Exception.Message -notmatch "healthcheck") { throw }
+        }
     }
     Assert-True $script:RollbackVerified "Incorrect release did not roll back"
     Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Incorrect release survived rollback"
