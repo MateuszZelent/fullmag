@@ -30,6 +30,11 @@
   ],
   "equations": [
     {
+      "id": "eq-mel-piola-pair",
+      "symbols": ["F_gl", "E_gl", "I_gl", "W_gl", "S_gl", "P_gl", "a_gl", "u", "B1_B2"],
+      "sources": ["source-plan-fem-mech", "source-plan-fdm-mech", "source-fem-gl", "source-fdm-gl"]
+    },
+    {
       "id": "eq-mel-domain-decomposition",
       "symbols": ["Omega_domains"],
       "sources": ["source-ir-elasticity", "source-plan-fem-mech"]
@@ -81,6 +86,13 @@
     }
   ],
   "symbols": [
+    {"id": "F_gl", "latex": "$\\mathbf F$", "meaning": "deformation gradient", "si_unit": "$1$"},
+    {"id": "E_gl", "latex": "$\\mathbf E$", "meaning": "Green–Lagrange strain", "si_unit": "$1$"},
+    {"id": "W_gl", "latex": "$W$", "meaning": "stored energy per reference volume", "si_unit": "$\\mathrm{J\\,m^{-3}}$"},
+    {"id": "S_gl", "latex": "$\\mathbf S$", "meaning": "second Piola–Kirchhoff stress", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "P_gl", "latex": "$\\mathbf P$", "meaning": "first Piola–Kirchhoff stress", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "I_gl", "latex": "$\\mathbf I$", "meaning": "identity tensor", "si_unit": "$1$"},
+    {"id": "a_gl", "latex": "$a$", "meaning": "uniaxial engineering extension", "si_unit": "$1$"},
     {"id": "m", "latex": "$\\mathbf{m}$", "meaning": "reduced magnetization $\\mathbf{M}/M_s$", "si_unit": "$1$"},
     {"id": "Ms", "latex": "$M_s$", "meaning": "saturation magnetization", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
     {"id": "mu0", "latex": "$\\mu_0$", "meaning": "vacuum permeability", "si_unit": "$\\mathrm{T\\,m\\,A^{-1}}$"},
@@ -121,6 +133,18 @@
     {"id": "sigma_shape", "latex": "$\\boldsymbol{\\sigma}^{\\text{shape}}$", "meaning": "asymmetric Nanson shape-rotation first-Piola stress tensor", "si_unit": "$\\mathrm{Pa}$"}
   ],
   "sources": [
+    {
+      "id": "source-fem-gl",
+      "path": "backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu",
+      "symbol": "quadrature_response_kernel",
+      "responsibility": "Elastic Piola stress snapshots and magnetic response in FEM."
+    },
+    {
+      "id": "source-fdm-gl",
+      "path": "backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp",
+      "symbol": "evaluate_v22_forces_and_residuals_cpu",
+      "responsibility": "Total-Lagrangian force assembly in FDM."
+    },
     {
       "id": "source-ir-law-v1",
       "path": "crates/fullmag-ir/src/mechanics.rs",

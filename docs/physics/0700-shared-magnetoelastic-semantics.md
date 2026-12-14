@@ -2,7 +2,7 @@
 
 - Status: validated reference contract (v2.1 bidirectional phonon–magnetoelastic, Barnett/EdH, Nanson shape rotation, and near-incompressible continuum foundation)
 - Owners: fullmag-core
-- Last updated: 2026-12-04
+- Last updated: 2026-12-15
 - Related specs: `docs/specs/problem-ir-magnetoelastic-v1.md`, `docs/specs/mechanical-bc-policy-v0.md`, `docs/specs/output-naming-policy-magnetoelastic-v1.md`
 - Related physics notes: `docs/physics/0710-fdm-magnetoelastic-small-strain.md`, `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`, `docs/physics/0725-coupled-magnon-polaron-frequency-domain.md`
 
@@ -161,6 +161,37 @@ K_{c1}^{\text{clamped}} &= K_{c1}^{\text{free}} + \Delta K_{c1}^{\text{ms}}, \qq
   hydrostatic strain $\varepsilon_{ii}=a$ legacy Mode 1 reports $B_1 a$ while canonical traceless v2
   reports $0$ (mandatory in bidirectional mechanics to prevent an unphysical hydrostatic stress
   $+\frac{1}{3}B_1\mathbf{I}_3$ in demagnetized states).
+
+#### Finite-strain boundary of the small-strain model
+
+For a reference-volume energy depending on Green–Lagrange strain the chain rule gives
+
+```{math}
+:label: eq-mel-piola-pair
+\mathbf F=\mathbf I+\nabla\mathbf u,\qquad
+\mathbf E=\tfrac12(\mathbf F^{\mathsf T}\mathbf F-\mathbf I),\qquad
+\mathbf S=\partial_{\mathbf E} W,\qquad
+\mathbf P=\partial_{\mathbf F} W=\mathbf F\mathbf S .
+```
+
+Here the gradient is taken in the reference body, $\mathbf I$ is the identity and
+$\mathbf S$ is symmetric. This follows by contracting $\mathbf S$ with the symmetric
+part of $\mathbf F^{\mathsf T}\delta\mathbf F$. It applies separately to each energy
+contribution. The finite-strain snapshots `pk1_stress` and `pk2_stress` refer to the
+same **elastic** stored energy. They exclude viscous, imposed, magnetic and rotational
+stresses. The balance of momentum uses the full force. In particular a separate
+rotation term depending directly on the displacement gradient must be differentiated
+separately. For linear stretch $F_{11}=1+a$ along a saturated cubic magnet,
+$\partial_a e_{\mathrm{mel}}=2 B_1(1+a)/3$ for the symmetric coupling to $\mathbf E$.
+
+The v2.2 FDM CPU and CUDA implementations assemble the symmetric magnetic stress
+before the Piola transformation. FEM CPU and GPU must reject active magnetostriction
+with Green–Lagrange mechanics until their magnetic load, energy, field and Newton
+tangent use this same strain measure. The pure hyperelastic tests in G13.3 and
+the small-strain coupling tests in G1 do not qualify their intersection.
+This restriction concerns the combined model only. The material and stage
+kinematics are both relevant to admission. No automatic change of device, model
+or strain measure is allowed.
 
 ### 2.4 Melcher–Bonsall rotational coupling to consistent order $\mathcal{O}(\omega^2)$
 
@@ -388,6 +419,13 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\et
 | $\boldsymbol{\varepsilon}$ | symmetric small-strain tensor | $1$ |
 | $\boldsymbol{\varepsilon}_V$ | engineering Voigt strain vector | $1$ |
 | $\boldsymbol{\varepsilon}_{\text{ten}}$ | tensor-shear Voigt strain vector | $1$ |
+| $\mathbf F$ | deformation gradient in the reference configuration | $1$ |
+| $\mathbf E$ | Green–Lagrange strain tensor | $1$ |
+| $W$ | stored energy per reference volume for the selected contribution | $\mathrm{J\,m^{-3}}$ |
+| $\mathbf S$ | second Piola–Kirchhoff stress conjugate to Green–Lagrange strain | $\mathrm{Pa}$ |
+| $\mathbf P$ | first Piola–Kirchhoff stress conjugate to the deformation gradient | $\mathrm{Pa}$ |
+| $\mathbf I$ | identity tensor | $1$ |
+| $a$ | uniaxial engineering extension | $1$ |
 | $\boldsymbol{\varepsilon}^{\text{mag}}$ | magnetostrictive eigenstrain tensor | $1$ |
 | $\boldsymbol{\omega}$ | antisymmetric lattice rotation tensor | $1$ |
 | $\boldsymbol{\sigma}$ | total first-order stress tensor | $\mathrm{Pa}$ |
@@ -711,6 +749,8 @@ Every execution lane must pass the eight v2.0 physics gates `G1`–`G8` and the 
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp` | `evaluate_v22_forces_and_residuals_cpu` | Total-Lagrangian force assembly and elastic Piola stress output in FDM. | `implemented` |
+| `backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu` | `quadrature_response_kernel` | Elastic Piola stresses in FEM. The finite-strain magnetostrictive force is outside the admitted domain. | `implemented` |
 | `crates/fullmag-ir/src/mechanics.rs` | `MagnetostrictionLawIR` | Cubic, isotropic, and hexagonal magnetostriction IR enum. | `validated` |
 | `crates/fullmag-ir/src/mechanics.rs` | `ObjectElasticityModuleIR` | Multi-domain elasticity IR with 7-class stiffness, $SO(3)$ rotation, damping, and absorbing layer. | `validated` |
 | `crates/fullmag-ir/src/mechanics.rs` | `ObjectMagnetoelasticModuleIR` | Magnetoelastic coupling IR with Melcher $\mathcal{O}(\omega^2)$ rotation and `anisotropy_reference`. | `validated` |

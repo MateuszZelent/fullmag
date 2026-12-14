@@ -1024,6 +1024,14 @@ scientific domain partition is defined in physics note 0100 section 8.3.
 
 ### Multi-domain magnetoelasticity & coupled magnon-phonon (`G1`–`G8` Qualification)
 
+The finite-strain elasticity gate G13.3 does not qualify magnetostriction
+with Green–Lagrange kinematics. Both FEM devices reject this combination
+until the energy, force and consistent tangent use the same deformation
+measure. Small-strain magnetostriction and purely elastic finite-strain
+models retain their existing gates. For finite-strain field output,
+`pk1_stress` and `pk2_stress` describe the elastic contribution in both
+discretizations (see [physics note 0700](../physics/0700-shared-magnetoelastic-semantics.md)).
+
 The coupled frequency-response rows below apply to the native study runner.
 The accepted FEM worker publishes magnetic matrix-free FMR bundles. An attempt
 to submit a mechanical spectrum to that worker returns
