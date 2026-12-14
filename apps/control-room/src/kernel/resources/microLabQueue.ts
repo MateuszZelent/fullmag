@@ -15,6 +15,7 @@ type Transfer = {
   folder: FileSystemDirectoryHandle;
   copied: Map<string, string>;
   controller: AbortController;
+  busy?: boolean;
 };
 const unavailable = "MicroLab queue unavailable. Refresh to try again.";
 const initial: Snapshot = { catalog: null, pending: false, status: null, copying: null };
@@ -147,6 +148,24 @@ export class MicroLabQueue {
       copying: `Remote #${id} · ${copied.size} files verified in ${folder.name}. PCSS copy retained.`,
     });
   }
+  // Poll readiness independently from a long-running transfer.
+  async #syncResults(id: number, transfer: Transfer, terminal: boolean) {
+    if (transfer.busy) return;
+    transfer.busy = true;
+    try {
+      await this.#copy(id, transfer);
+      if (terminal && this.#transfers.get(id) === transfer) this.#transfers.delete(id);
+    } catch {
+      if (!transfer.controller.signal.aborted)
+        this.#patch({
+          copying:
+            "Copy paused. Retrying in the background. Select the same folder after signing in again, or an empty folder if a file changed.",
+        });
+    } finally {
+      transfer.busy = false;
+    }
+  }
+
   refresh = async () => {
     if (this.#closed || this.#running) return;
     clearTimeout(this.#timer);
@@ -154,7 +173,11 @@ export class MicroLabQueue {
     try {
       const result = await this.#command({ operation: "catalog" });
       if (result.operation !== "catalog") return;
-      this.#patch({ catalog: result, status: this.#state.status === unavailable ? null : this.#state.status });
+      this.#patch({
+        catalog: result,
+        status: this.#state.status === unavailable ? null : this.#state.status,
+      });
+      const connecting: Promise<void>[] = [];
       for (const worker of result.workers) {
         const terminal = [
           "COMPLETED",
@@ -166,7 +189,7 @@ export class MicroLabQueue {
           "NODE_FAIL",
         ].includes(worker.status);
         if (this.#waiting.has(worker.id)) {
-          if (worker.status === "RUNNING") await this.#connect(worker);
+          if (worker.status === "RUNNING") connecting.push(this.#connect(worker));
           if (terminal) {
             this.#waiting.delete(worker.id);
             this.#patch({ status: `Remote #${worker.id} finished with status ${worker.status}.` });
@@ -179,17 +202,11 @@ export class MicroLabQueue {
         }
         const transfer = this.#transfers.get(worker.id);
         if (!transfer || !(terminal || worker.status === "RUNNING")) continue;
-        try {
-          await this.#copy(worker.id, transfer);
-          if (terminal) this.#transfers.delete(worker.id);
-        } catch {
-          if (!transfer.controller.signal.aborted)
-            this.#patch({
-              copying:
-                "Copy paused. Retrying in the background. Select the same folder after signing in again, or an empty folder if a file changed.",
-            });
-        }
+        void this.#syncResults(worker.id, transfer, terminal);
       }
+      const connections = await Promise.allSettled(connecting);
+      if (connections.some((c) => c.status === "rejected"))
+        this.#patch({ status: "Could not connect to a worker. Retrying…" });
     } catch {
       this.#patch({ status: unavailable });
     } finally {

@@ -72,17 +72,22 @@ export async function copyFile(
     throw new Error("Invalid PCSS result metadata");
   const basename = parts.pop()!;
   const job = await folder.getDirectoryHandle("Fullmag-PCSS-" + taskId, { create: true });
-  const records = await job.getDirectoryHandle(".fullmag-resume", { create: true });
-  let parent = await job.getDirectoryHandle("results", { create: true });
+  const [records, results, key] = await Promise.all([
+    job.getDirectoryHandle(".fullmag-resume", { create: true }),
+    job.getDirectoryHandle("results", { create: true }),
+    sha256(new TextEncoder().encode(file.path).buffer),
+  ]);
+  let parent = results;
   for (const part of parts) parent = await parent.getDirectoryHandle(part, { create: true });
-  const key = await sha256(new TextEncoder().encode(file.path).buffer);
-  const existing = await findFile(parent, basename);
-  const record = await records.getFileHandle(key + ".json", { create: true });
+  const [existing, record] = await Promise.all([
+    findFile(parent, basename),
+    records.getFileHandle(key + ".json", { create: true }),
+  ]);
   const hashes: string[] = [];
   let offset = 0;
   if (existing) {
-    const saved = JSON.parse(await (await record.getFile()).text());
-    const local = await existing.getFile();
+    const [journal, local] = await Promise.all([record.getFile(), existing.getFile()]);
+    const saved = JSON.parse(await journal.text());
     if (
       saved.path !== file.path ||
       saved.version !== file.version ||
@@ -120,14 +125,25 @@ export async function copyFile(
       offset += bytes.byteLength;
     }
   } finally {
-    await writeRecord(record, file, hashes);
-    await writer.close();
+    try {
+      await writeRecord(record, file, hashes);
+      await writer.close();
+    } catch (error) {
+      await writer.abort().catch(() => undefined);
+      throw error;
+    }
   }
   const copied = await target.getFile();
   if (copied.size !== file.size) throw new Error("Local result length mismatch");
-  for (let i = 0; i < hashes.length; i++) {
+  // Bound memory to two read-back blocks even for multi-gigabyte output.
+  for (let i = 0; i < hashes.length; i += 2) {
     signal.throwIfAborted();
-    if ((await sha256(await copied.slice(i * BLOCK, (i + 1) * BLOCK).arrayBuffer())) !== hashes[i])
-      throw new Error("Local result checksum mismatch");
+    await Promise.all(
+      hashes.slice(i, i + 2).map(async (hash, index) => {
+        const start = (i + index) * BLOCK;
+        const bytes = await copied.slice(start, start + BLOCK).arrayBuffer();
+        if ((await sha256(bytes)) !== hash) throw new Error("Local result checksum mismatch");
+      }),
+    );
   }
 }

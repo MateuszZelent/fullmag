@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { microLabModule } from "../remote/microLabModule";
 import { remoteBackends } from "../remote/remoteBackends";
 import { MicroLabQueue, type Enqueue } from "./microLabQueue";
+import { copyFile } from "./microLabCopy";
 import type { MicroLabClient } from "./useMicroLabSession";
 
 const command: Enqueue = {
@@ -95,4 +96,40 @@ it("submits a batch once without ever waiting for a worker or opening a tab", as
   await vi.advanceTimersByTimeAsync(60000);
   expect(request).toHaveBeenCalledTimes(1);
   expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+});
+
+vi.mock("./microLabCopy", () => ({ copyFile: vi.fn() }));
+
+it("mirrors each completed run once and keeps polling while a previous copy is busy", async () => {
+  const folder = { name: "Local results" } as FileSystemDirectoryHandle;
+  const first = { path: "601/first/results.zarr/c/0", size: 5, version: "a".repeat(64) };
+  const second = { ...first, path: "601/second/results.zarr/c/0" };
+  let resume!: () => void;
+  vi.mocked(copyFile)
+    .mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        resume = resolve;
+      }),
+    )
+    .mockResolvedValue(undefined);
+  let pages = 0;
+  request.mockImplementation(async (_handle, body) => {
+    if (body.operation === "enqueue") return { operation: "enqueue", ids: [42] };
+    if (body.operation === "catalog") return catalog("RUNNING");
+    if (body.operation === "connect") return access;
+    pages++;
+    return { operation: "results", files: pages === 1 ? [first] : [first, second], next_cursor: null };
+  });
+  expect(await queue.enqueue(command, folder)).toBe(true);
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(copyFile).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls.filter(([, body]) => body.operation === "catalog").length).toBeGreaterThan(1);
+  expect(pages).toBe(1);
+  resume();
+  await vi.advanceTimersByTimeAsync(60000);
+  expect(vi.mocked(copyFile).mock.calls.map(([dir, id, file]) => [dir, id, file])).toEqual([
+    [folder, 42, first],
+    [folder, 42, second],
+  ]);
+  expect(queue.snapshot().copying).toContain("2 files verified");
 });
