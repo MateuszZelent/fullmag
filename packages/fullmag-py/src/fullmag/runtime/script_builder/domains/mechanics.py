@@ -49,6 +49,15 @@ def _normalize_mapping(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
+def _strict_bool(payload: Mapping[str, object], key: str, default: bool) -> bool:
+    if key not in payload:
+        return default
+    value = payload[key]
+    if type(value) is not bool:
+        raise ValueError(f"{key} must be a boolean in canonical export")
+    return value
+
+
 def _safe_identifier(value: str) -> str:
     candidate = re.sub(r"[^a-zA-Z0-9_]+", "_", value).strip("_").lower()
     if not candidate:
@@ -262,7 +271,7 @@ def _render_elasticity_expr(payload: Mapping[str, object]) -> str:
     )
     if damping_expr is not None:
         parts.append(f"damping={damping_expr}")
-    if payload.get("thermal_bath_enabled") is True:
+    if _strict_bool(payload, "thermal_bath_enabled", False):
         parts.append("thermal_bath=True")
     kinematics = str(payload.get("kinematics") or "small_strain").strip().lower()
     if kinematics != "small_strain":
@@ -293,16 +302,19 @@ def _render_magnetoelastic_expr(payload: Mapping[str, object]) -> str:
         parts.append(f"B4={_py_float_roundtrip(float(law['b4_pa']))}")
     else:
         raise ValueError(f"unsupported magnetoelastic law kind {kind!r} in canonical export")
-    if payload.get("include_lattice_rotation", True) is False:
+    include_rotation = _strict_bool(payload, "include_lattice_rotation", True)
+    include_shape_rotation = _strict_bool(payload, "include_shape_rotation", False)
+    include_barnett = _strict_bool(payload, "include_barnett_gyromagnetic", False)
+    if not include_rotation:
         parts.append("include_rotation=False")
-    if payload.get("include_shape_rotation") is True:
+    if include_shape_rotation:
         parts.append("include_shape_rotation=True")
     shape_normal = payload.get("shape_normal")
     if isinstance(shape_normal, Sequence) and len(shape_normal) == 3:
         sn = (float(shape_normal[0]), float(shape_normal[1]), float(shape_normal[2]))
         if abs(sn[0]) > 1.0e-15 or abs(sn[1]) > 1.0e-15 or abs(sn[2] - 1.0) > 1.0e-15:
             parts.append(f"shape_normal={_render_vec3_exact(sn)}")
-    if payload.get("include_barnett_gyromagnetic") is True:
+    if include_barnett:
         parts.append("include_barnett_field=True")
     ref = str(payload.get("anisotropy_reference") or "stress_free")
     if ref != "stress_free":

@@ -96,6 +96,15 @@ def _require_non_negative_scalar(value: object, name: str) -> float:
     return require_non_negative(value, name)
 
 
+def _ir_bool(raw: Mapping[str, object], key: str, default: bool, context: str) -> bool:
+    if key not in raw:
+        return default
+    value = raw[key]
+    if type(value) is not bool:
+        raise ValueError(f"{context}.{key} must be a boolean")
+    return value
+
+
 def _upper21_from_matrix6(matrix: Sequence[Sequence[float]]) -> tuple[float, ...]:
     values: list[float] = []
     for row in range(6):
@@ -1255,7 +1264,7 @@ class Elasticity:
         if raw.get("crystal_rotation_so3") is not None:
             kwargs["crystal_axes"] = CrystalOrientation.from_ir(raw["crystal_rotation_so3"])  # type: ignore[arg-type]
         kwargs["damping"] = mechanical_damping_from_ir(raw.get("damping"))  # type: ignore[arg-type]
-        kwargs["thermal_bath"] = bool(raw.get("thermal_bath_enabled", False))
+        kwargs["thermal_bath"] = _ir_bool(raw, "thermal_bath_enabled", False, "elasticity_module")
         if raw.get("absorbing_boundary") is not None:
             kwargs["absorbing_boundary"] = SpatialAbsorbingLayer.from_ir(raw["absorbing_boundary"])  # type: ignore[arg-type]
         if raw.get("kinematics") is not None:
@@ -1705,12 +1714,12 @@ class MagnetoelasticCoupling:
         common: dict[str, object] = {
             "kind": kind,
             "name": law_name,
-            "include_rotation": bool(raw.get("include_lattice_rotation", True)),
-            "include_shape_rotation": bool(raw.get("include_shape_rotation", False)),
+            "include_rotation": _ir_bool(raw, "include_lattice_rotation", True, "magnetoelastic_module"),
+            "include_shape_rotation": _ir_bool(raw, "include_shape_rotation", False, "magnetoelastic_module"),
             "shape_normal": (
                 (0.0, 0.0, 1.0) if raw_shape_normal is None else raw_shape_normal
             ),
-            "include_barnett_field": bool(raw.get("include_barnett_gyromagnetic", False)),
+            "include_barnett_field": _ir_bool(raw, "include_barnett_gyromagnetic", False, "magnetoelastic_module"),
             "anisotropy_reference": str(raw.get("anisotropy_reference", "stress_free")),
         }
         if kind == "cubic":

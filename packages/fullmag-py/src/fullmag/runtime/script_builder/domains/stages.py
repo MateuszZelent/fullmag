@@ -34,6 +34,7 @@ from fullmag.runtime.script_builder.domains.geometry_materials import (
     _scene_float_sequence,
     _unique_identifier,
 )
+from fullmag.runtime.script_builder.authoring_doc import normalize_stage_mechanics_fields
 from fullmag.runtime.script_builder.domains.mechanics import (
     _render_equilibrium_mechanics_expr,
 )
@@ -501,6 +502,38 @@ def _render_relax_adaptive_policy_args(policy: AdaptiveTimestep) -> list[str]:
     ]
 
 
+def _spectral_mechanics_args(
+    study: Eigenmodes | FrequencyResponse, override: Mapping[str, object], prefix: str,
+) -> list[str]:
+    def key(name: str) -> str:
+        return f"{prefix}_{name}" if f"{prefix}_{name}" in override else name
+
+    enabled_key = key("include_mechanics")
+    enabled = override.get(enabled_key, study.include_mechanics)
+    args = [f"include_mechanics={enabled!r}"] if enabled_key in override or enabled else []
+    if not enabled:
+        return args
+    state_key = key("equilibrium_mechanics")
+    state = override.get(state_key)
+    if state_key not in override and study.equilibrium_mechanics is not None:
+        state = study.equilibrium_mechanics.to_ir()
+    if state is not None:
+        if not isinstance(state, Mapping):
+            raise ValueError(f"{state_key} must be an object or None")
+        args.append(f"equilibrium_mechanics={_render_equilibrium_mechanics_expr(state)}")
+    elif state_key in override:
+        args.append("equilibrium_mechanics=None")
+    damping_key = key("mechanical_damping_policy")
+    damping = override.get(damping_key, study.mechanical_damping_policy)
+    if damping is not None:
+        if not isinstance(damping, str) or damping not in ("ignore", "include"):
+            raise ValueError(f"{damping_key} must be 'ignore', 'include' or None")
+        args.append(f"mechanical_damping_policy={_py_repr(damping)}")
+    elif damping_key in override:
+        args.append("mechanical_damping_policy=None")
+    return args
+
+
 def _render_stages(
     stages: Sequence[LoadedStage],
     *,
@@ -566,7 +599,9 @@ def _render_stages(
         lines.append(target_call)
         active_solver_call = target_call
     for index, stage in enumerate(stages):
-        stage_override = _stage_override_for(stage_overrides, index=index, stage=stage)
+        stage_override = normalize_stage_mechanics_fields(
+            _stage_override_for(stage_overrides, index=index, stage=stage)
+        )
         lines.extend(_render_execution_intent(stage.problem.runtime_metadata, overrides=stage_override, surface=surface))
         for assignment in stage.magnetization_assignments:
             initializer = assignment.initializer
@@ -1491,7 +1526,17 @@ def _render_stages(
             include_demag = bool(include_demag_ov) if isinstance(include_demag_ov, bool) else study.include_demag
             equilibrium_source = _override_string(stage_override, "eigen_equilibrium_source", study.equilibrium_source) or study.equilibrium_source
             normalization = _override_string(stage_override, "eigen_normalization", study.normalization) or study.normalization
-            damping_policy = _override_string(stage_override, "eigen_damping_policy", study.damping_policy) or study.damping_policy
+            eigen_damping_key = next(
+                (key for key in ("eigen_damping_policy", "damping_policy") if key in stage_override),
+                None,
+            )
+            damping_policy = (
+                _text_value(stage_override[eigen_damping_key])
+                if eigen_damping_key is not None and stage_override[eigen_damping_key] is not None
+                else study.damping_policy
+            )
+            if not damping_policy:
+                raise ValueError("eigen_damping_policy must be a non-empty string")
             call_parts = [
                 f"count={count}",
                 f"target={_py_repr(target)}",
@@ -1604,35 +1649,7 @@ def _render_stages(
                     f"equilibrium_policy={_py_repr(sweep.equilibrium_policy)}, "
                     f"continuation_seed={_py_repr(sweep.continuation_seed)})"
                 )
-            eigen_include_mech_ov = stage_override.get("eigen_include_mechanics")
-            eigen_include_mech = (
-                bool(eigen_include_mech_ov)
-                if isinstance(eigen_include_mech_ov, bool)
-                else study.include_mechanics
-            )
-            if eigen_include_mech:
-                call_parts.append("include_mechanics=True")
-            eigen_eq_mech_ov = stage_override.get("eigen_equilibrium_mechanics")
-            eigen_eq_mech = (
-                eigen_eq_mech_ov
-                if isinstance(eigen_eq_mech_ov, Mapping)
-                else (
-                    study.equilibrium_mechanics.to_ir()
-                    if study.equilibrium_mechanics is not None
-                    else None
-                )
-            )
-            if isinstance(eigen_eq_mech, Mapping):
-                call_parts.append(
-                    f"equilibrium_mechanics={_render_equilibrium_mechanics_expr(eigen_eq_mech)}"
-                )
-            eigen_mech_damp = _override_string(
-                stage_override,
-                "eigen_mechanical_damping_policy",
-                study.mechanical_damping_policy,
-            )
-            if eigen_mech_damp is not None:
-                call_parts.append(f"mechanical_damping_policy={_py_repr(eigen_mech_damp)}")
+            call_parts.extend(_spectral_mechanics_args(study, stage_override, "eigen"))
             if is_study_surface:
                 lines.append(f"study.stages.add_eigenmodes({', '.join(call_parts)})")
             else:
@@ -1672,8 +1689,19 @@ def _render_stages(
                 call_parts.append(f"equilibrium_artifact={_py_repr(equilibrium_artifact)}")
             if study.normalization != "unit_l2":
                 call_parts.append(f"normalization={_py_repr(study.normalization)}")
-            if study.damping_policy != "ignore":
-                call_parts.append(f"damping_policy={_py_repr(study.damping_policy)}")
+            frequency_damping_key = next(
+                (key for key in ("frequency_damping_policy", "damping_policy") if key in stage_override),
+                None,
+            )
+            frequency_damping = (
+                _text_value(stage_override[frequency_damping_key])
+                if frequency_damping_key is not None and stage_override[frequency_damping_key] is not None
+                else study.damping_policy
+            )
+            if not frequency_damping:
+                raise ValueError("frequency_damping_policy must be a non-empty string")
+            if frequency_damping_key is not None or frequency_damping != "ignore":
+                call_parts.append(f"damping_policy={_py_repr(frequency_damping)}")
             if study.spin_wave_bc != "free":
                 call_parts.append(f"bc={_render_spin_wave_bc_expr(study.spin_wave_bc)}")
             if study.magnetostatic_bc != "open":
@@ -1699,35 +1727,7 @@ def _render_stages(
                     call_parts.append(f"solver_rtol={_py_number(study.solver_policy.rtol)}")
             if study.k_vector is not None:
                 call_parts.append(f"k_vector={study.k_vector!r}")
-            freq_include_mech_ov = stage_override.get("frequency_include_mechanics")
-            freq_include_mech = (
-                bool(freq_include_mech_ov)
-                if isinstance(freq_include_mech_ov, bool)
-                else study.include_mechanics
-            )
-            if freq_include_mech:
-                call_parts.append("include_mechanics=True")
-            freq_eq_mech_ov = stage_override.get("frequency_equilibrium_mechanics")
-            freq_eq_mech = (
-                freq_eq_mech_ov
-                if isinstance(freq_eq_mech_ov, Mapping)
-                else (
-                    study.equilibrium_mechanics.to_ir()
-                    if study.equilibrium_mechanics is not None
-                    else None
-                )
-            )
-            if isinstance(freq_eq_mech, Mapping):
-                call_parts.append(
-                    f"equilibrium_mechanics={_render_equilibrium_mechanics_expr(freq_eq_mech)}"
-                )
-            freq_mech_damp = _override_string(
-                stage_override,
-                "frequency_mechanical_damping_policy",
-                study.mechanical_damping_policy,
-            )
-            if freq_mech_damp is not None:
-                call_parts.append(f"mechanical_damping_policy={_py_repr(freq_mech_damp)}")
+            call_parts.extend(_spectral_mechanics_args(study, stage_override, "frequency"))
             if is_study_surface:
                 lines.append(f"study.stages.add_frequency_response({', '.join(call_parts)})")
             else:
@@ -1886,7 +1886,7 @@ def _render_stages(
                             study.dynamics.adaptive_timestep
                         )
                     )
-            relax_mechanics = _override_string(stage_override, "mechanics", study.mechanics) or study.mechanics
+            relax_mechanics = stage_override.get("mechanics", study.mechanics)
             relax_elastic_rtol = _override_number(stage_override, "elastic_rtol", study.elastic_rtol)
             relax_mech_solver = _override_string(
                 stage_override, "mechanical_solver", study.mechanical_solver
@@ -1897,12 +1897,10 @@ def _render_stages(
                     call_parts.append(f"elastic_rtol={_py_float_roundtrip(relax_elastic_rtol)}")
             if relax_mech_solver != "auto":
                 call_parts.append(f"mechanical_solver={_py_repr(relax_mech_solver)}")
-            relax_kin = _override_string(stage_override, "kinematics", study.kinematics) or study.kinematics
+            relax_kin = stage_override.get("kinematics", study.kinematics)
             if relax_kin is not None:
                 call_parts.append(f"kinematics={_py_repr(relax_kin)}")
-            relax_nmax = stage_override.get("newton_max_iterations")
-            if relax_nmax is None:
-                relax_nmax = study.newton_max_iterations
+            relax_nmax = stage_override.get("newton_max_iterations", study.newton_max_iterations)
             if relax_nmax is not None:
                 call_parts.append(f"newton_max_iterations={int(relax_nmax)}")
             relax_nrtol = _override_number(stage_override, "newton_rtol", study.newton_rtol)
@@ -1911,9 +1909,7 @@ def _render_stages(
             relax_natol = _override_number(stage_override, "newton_atol", study.newton_atol)
             if relax_natol is not None:
                 call_parts.append(f"newton_atol={_py_float_roundtrip(relax_natol)}")
-            relax_lsteps = stage_override.get("load_steps")
-            if relax_lsteps is None:
-                relax_lsteps = study.load_steps
+            relax_lsteps = stage_override.get("load_steps", study.load_steps)
             if relax_lsteps is not None:
                 call_parts.append(f"load_steps={int(relax_lsteps)}")
             if is_study_surface:
@@ -1995,7 +1991,7 @@ def _render_stages(
             if stage.stage_id is not None:
                 run_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
             run_parts.append(f"until={_py_number(until_seconds)}")
-            run_mechanics = _override_string(stage_override, "mechanics", study.mechanics) or study.mechanics
+            run_mechanics = stage_override.get("mechanics", study.mechanics)
             run_mech_scheme = (
                 _override_string(stage_override, "mechanical_scheme", study.mechanical_scheme)
                 or study.mechanical_scheme
@@ -2016,12 +2012,10 @@ def _render_stages(
                 run_parts.append(f"mechanical_solver={_py_repr(run_mech_solver)}")
             if run_mech_dt is not None:
                 run_parts.append(f"mechanical_dt={_py_float_roundtrip(run_mech_dt)}")
-            run_kin = _override_string(stage_override, "kinematics", study.kinematics) or study.kinematics
+            run_kin = stage_override.get("kinematics", study.kinematics)
             if run_kin is not None:
                 run_parts.append(f"kinematics={_py_repr(run_kin)}")
-            run_nmax = stage_override.get("newton_max_iterations")
-            if run_nmax is None:
-                run_nmax = study.newton_max_iterations
+            run_nmax = stage_override.get("newton_max_iterations", study.newton_max_iterations)
             if run_nmax is not None:
                 run_parts.append(f"newton_max_iterations={int(run_nmax)}")
             run_nrtol = _override_number(stage_override, "newton_rtol", study.newton_rtol)
@@ -2030,9 +2024,7 @@ def _render_stages(
             run_natol = _override_number(stage_override, "newton_atol", study.newton_atol)
             if run_natol is not None:
                 run_parts.append(f"newton_atol={_py_float_roundtrip(run_natol)}")
-            run_lsteps = stage_override.get("load_steps")
-            if run_lsteps is None:
-                run_lsteps = study.load_steps
+            run_lsteps = stage_override.get("load_steps", study.load_steps)
             if run_lsteps is not None:
                 run_parts.append(f"load_steps={int(run_lsteps)}")
             if stage_level_constraints or isinstance(stage_override.get("constraints"), list):

@@ -21,6 +21,7 @@ from .authoring_doc import (
     PinnedFemMeshSourceOutsideRoot,
     canonical_material_constitutive_hint,
     normalize_adaptive_timestep_fields,
+    normalize_stage_mechanics_fields,
     scene_pbc_from_ir,
     validate_fem_domain_mesh_reference,
 )
@@ -436,6 +437,10 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "mechanical_interfaces": copy.deepcopy(
             list(mechanics.get("mechanical_interfaces") or [])
         ),
+        "piezoelectric_modules": copy.deepcopy(
+            list(mechanics.get("piezoelectric_modules") or [])
+        ),
+        "electric_bcs": copy.deepcopy(list(mechanics.get("electric_bcs") or [])),
         "tunnel_barriers": copy.deepcopy(list(mtj.get("tunnel_barriers") or [])),
         "exchange_bias_interfaces": copy.deepcopy(list(mtj.get("exchange_bias_interfaces") or [])),
         "interfacial_anisotropies": copy.deepcopy(list(mtj.get("interfacial_anisotropies") or [])),
@@ -3080,6 +3085,7 @@ def _apply_stage(
         _without_default_hysteresis_sampling,
     )
 
+    stage = normalize_stage_mechanics_fields(stage)
     kind = str(stage.get("kind") or "relax").strip().lower()
     stage_id_value = stage.get("stage_id")
     stage_id = (
@@ -4320,6 +4326,8 @@ def materialize_loaded_problem(
         MagnetoelasticCoupling,
         MechanicalBoundaryCondition,
         SchoenbergInterface,
+        ObjectPiezoelectricModule,
+        ElectricBoundary,
         acoustic_drive_from_ir,
     )
     from fullmag.model.output_storage import OutputStorage
@@ -4954,6 +4962,17 @@ def materialize_loaded_problem(
         for iface in builder.get("mechanical_interfaces") or []:
             if isinstance(iface, Mapping):
                 study.add_mechanical_interface(SchoenbergInterface.from_ir(iface))
+        for mod in builder.get("piezoelectric_modules") or []:
+            if not isinstance(mod, Mapping):
+                continue
+            oid = str(mod.get("object_id") or "")
+            target_h = mechanics_handles_by_id.get(oid)
+            if target_h is None:
+                raise ValueError(f"piezoelectric module references unknown object_id {oid!r}")
+            target_h.piezoelectricity = ObjectPiezoelectricModule.from_ir(mod).piezoelectricity
+        for bc in builder.get("electric_bcs") or []:
+            if isinstance(bc, Mapping):
+                study.add_electric_bc(ElectricBoundary.from_ir(bc))
         _apply_mtj_builder_collections(study, builder)
 
         # 7. Current modules, antenna port modes, spin transports, field drives, Oersted, spin torques, couplings, monitors
