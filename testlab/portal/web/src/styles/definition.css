@@ -48,6 +48,19 @@
   white-space: normal;
 }
 
+.tl-definition-workspace .tl-pill {
+  max-inline-size: 100%;
+  height: auto;
+  min-height: 20px;
+  padding-block: 2px;
+  white-space: normal;
+}
+
+.tl-definition-workspace .tl-select {
+  max-inline-size: 100%;
+  min-inline-size: 0;
+}
+
 .tl-mx3-expects {
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
@@ -299,7 +312,7 @@
   }
 }
 
-@container criteria-table (inline-size < 920px) {
+@container criteria-table (inline-size < 680px) {
   .tl-definition-workspace .tl-criteria-table tbody td {
     padding: 0;
   }
@@ -317,7 +330,7 @@
   }
 }
 
-@container criteria-table (540px <= inline-size < 920px) {
+@container criteria-table (540px <= inline-size < 680px) {
   .tl-definition-workspace .tl-criteria-table tbody tr {
     grid-template-columns: repeat(6, minmax(0, 1fr));
   }

@@ -1,5 +1,5 @@
 import { AlertTriangle } from "lucide-react";
-import { useEffect, useId, useRef } from "react";
+import { useId, useLayoutEffect, useRef } from "react";
 import { wrapDialogTab } from "./PortalDialog";
 
 export interface ConfirmDialogProps {
@@ -15,9 +15,9 @@ export interface ConfirmDialogProps {
 
 /**
  * Native top-layer modal confirmation dialog built on `<dialog>` + `showModal()`.
- * Relies on browser-managed Escape handling, focus trapping, and inert backdrop,
- * and programmatically places initial focus on Cancel for destructive confirmations
- * (or Confirm for non-destructive confirmations) right after `showModal()`.
+ * Synchronizes modal state via `useLayoutEffect`, intercepts `Escape` (`onCancel`)
+ * synchronously, and programmatically places initial focus on Cancel for destructive
+ * confirmations (or Confirm for non-destructive confirmations) right after `showModal()`.
  */
 export function ConfirmDialog(props: ConfirmDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -27,13 +27,13 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
   const titleId = useId();
   const descId = useId();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
 
     if (props.open) {
-      dialog.returnValue = "";
       if (!dialog.open) {
+        dialog.returnValue = "";
         dialog.showModal();
         const targetBtn = props.destructive ? cancelBtnRef.current : confirmBtnRef.current;
         targetBtn?.focus();
@@ -42,14 +42,24 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
       programmaticCloseRef.current = true;
       dialog.close("cancel");
     }
-  }, [props.destructive, props.open]);
+  });
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    return () => {
+      if (dialog?.open) {
+        programmaticCloseRef.current = true;
+        dialog.close("cancel");
+      }
+    };
+  }, []);
 
   const handleClose = () => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     const outcome = dialog.returnValue;
     dialog.returnValue = "";
-    if (programmaticCloseRef.current) {
+    if (programmaticCloseRef.current || dialog.open) {
       programmaticCloseRef.current = false;
       return;
     }
@@ -73,6 +83,12 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
       aria-labelledby={titleId}
       aria-describedby={descId}
       onKeyDown={wrapDialogTab}
+      onCancel={(event) => {
+        if (event.target !== event.currentTarget) return;
+        event.preventDefault();
+        event.stopPropagation();
+        props.onCancel();
+      }}
       onClose={handleClose}
       onClick={handleBackdropClick}
       data-testid="confirm-dialog"

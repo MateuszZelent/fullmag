@@ -5,7 +5,7 @@
   flex-direction: column;
   gap: 12px;
   min-width: 0;
-  color: var(--fm-text, var(--fm-text-primary));
+  color: var(--fm-text-primary);
   font-size: 13px;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
@@ -136,14 +136,14 @@
   font-size: 12px;
   overflow-wrap: anywhere;
 }
-.tl-chart-caption strong { color: var(--fm-text, var(--fm-text-primary)); font-size: 13px; }
+.tl-chart-caption strong { color: var(--fm-text-primary); font-size: 13px; }
 .tl-chart-plot { position: relative; }
 .tl-chart-sampled { cursor: crosshair; }
 .tl-chart-guide { position: absolute; pointer-events: none; }
 .tl-chart-guide span {
   position: absolute;
   height: 100%;
-  border-inline-start: 1px dashed var(--fm-text, var(--fm-text-primary));
+  border-inline-start: 1px dashed var(--fm-text-primary);
 }
 .tl-chart-range { position: relative; display: flex; align-items: center; }
 .tl-chart-range input {
@@ -231,7 +231,7 @@
 .tl-dag-node[data-selected="true"] .tl-dag-focus { stroke: var(--fm-accent-text); }
 .tl-dag-node:focus-visible { outline: none; }
 .tl-dag-node:focus-visible .tl-dag-focus {
-  stroke: var(--fm-text, var(--fm-text-primary));
+  stroke: var(--fm-text-primary);
   stroke-dasharray: 6 3;
   stroke-width: 2.5;
 }
@@ -244,7 +244,7 @@
   align-items: center;
   line-height: 1.35;
   font-size: 13px;
-  color: var(--fm-text, var(--fm-text-primary));
+  color: var(--fm-text-primary);
 }
 .tl-dag-node-copy :is(strong, .tl-dag-node-detail) {
   white-space: nowrap;
@@ -280,7 +280,7 @@
   font: inherit;
   text-align: start;
   overflow-wrap: anywhere;
-  color: var(--fm-text, var(--fm-text-primary));
+  color: var(--fm-text-primary);
   background: var(--fm-bg-elevated);
   border: 1px solid var(--fm-border-subtle);
   border-radius: var(--fm-radius-field);
@@ -321,7 +321,7 @@
   margin: 6px 0 0;
   border-radius: var(--fm-radius-field);
   background: var(--fm-bg-muted);
-  color: var(--fm-text, var(--fm-text-primary));
+  color: var(--fm-text-primary);
   font: 12px/1.6 var(--fm-font-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;

@@ -32,7 +32,7 @@ export async function verifyReadOnlyStudio(page, origin) {
   await tab("yaml");
   await expect(page.getByTestId("yaml-tab-editor").locator(".cm-content")).toHaveAttribute("contenteditable", "false");
   await page.goto(origin + "/?scenario=portal-browser-ui&tab=definition");
-  await expect(code.first()).toHaveAttribute("aria-readonly", "true");
+  await expect(page.getByTestId("ui-stage-studio-tab").locator(".cm-content").first()).toHaveAttribute("aria-readonly", "true");
   await page.getByRole("button", { name: "Działania na wersji" }).click();
   await expect(page.getByTestId("card-toggle-diff-btn")).toBeVisible();
   await absent("card-new-version-btn", "card-enqueue-run-btn", "definition-save-new-version-btn",

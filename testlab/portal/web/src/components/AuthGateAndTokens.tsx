@@ -408,6 +408,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
             type="button"
             className="tl-icon-btn"
             aria-label="Zamknij okno tokenów"
+            data-initial-focus={readOnly ? "" : undefined}
             onClick={dismiss}
             disabled={submitting || revokePending}
           >
@@ -479,6 +480,7 @@ export function ApiTokensModal(props: ApiTokensModalProps) {
                   <span className="tl-label">Typ klienta / rola</span>
                   <select
                     className="tl-select"
+                    data-initial-focus=""
                     value={presetId}
                     onChange={(e) => handleSelectPreset(e.target.value as TokenPresetId)}
                   >

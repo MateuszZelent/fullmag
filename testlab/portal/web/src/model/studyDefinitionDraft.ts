@@ -8,6 +8,11 @@ import type {
 
 let nextRowId = 0;
 
+function allocateEditableRowKey(): string {
+  nextRowId += 1;
+  return `arow_${String(nextRowId).padStart(6, "0")}`;
+}
+
 export interface EditableAssertionRow {
   /** React identity is independent of every editable cell, including the assertion ID. */
   readonly rowKey: string;
@@ -24,13 +29,15 @@ export interface EditableAssertionRow {
   readonly oracleArtifactPath?: string;
   readonly oracleArtifactSha256?: string;
   readonly expectedValue: string;
-  readonly atol: string;
+  readonly atol: string | number;
   /** Existing manifests can contain overrides without the original source tolerance. */
-  readonly sourceAtol?: string;
-  readonly rtol: string;
+  readonly sourceAtol?: string | number;
+  readonly rtol: string | number;
   readonly unit: string;
   readonly sourceLine: string;
   readonly description: string;
+  readonly sourceOrigin?: "mx3_expect" | "manual";
+  readonly staleFromMx3?: boolean;
   readonly raw: ScenarioAssertion;
 }
 
@@ -43,70 +50,162 @@ export function isMx3DmiActive(mx3Source?: string | null): boolean {
   return /\b(?:(?:ext_(?:Inter|Scale))?D(?:ind|bulk)|Include|TableAddAs|TableAddVar)\b/i.test(cleaned);
 }
 
-export function toEditableRows(assertions: readonly ScenarioAssertion[]): EditableAssertionRow[] {
-  return assertions.map((a) => {
-    const rowKey = String(++nextRowId);
-    if (a.kind === "numeric.close") {
-      return {
-        rowKey,
-        assertion_id: a.assertion_id,
-        step_id: a.step_id,
-        kind: a.kind,
-        artifact: a.actual.artifact,
-        field: a.actual.field,
-        referenceField: a.reference.field,
-        referenceSha256: a.reference.sha256 ?? "",
-        referenceSource: a.reference.source ?? "",
-        oracleRunId: a.reference.oracle_run_id ?? "",
-        oracleArtifactPath: a.reference.oracle_artifact_path ?? "",
-        oracleArtifactSha256: a.reference.oracle_artifact_sha256 ?? "",
-        expectedValue:
-          a.expected_value !== null && a.expected_value !== undefined
-            ? String(a.expected_value)
-            : "",
-        atol: String(a.atol),
-        rtol: String(a.rtol),
-        unit: a.unit,
-        sourceLine: a.source_line ? String(a.source_line) : "",
-        description: a.description ?? "",
-        raw: a,
-      };
-    }
-    if (a.kind === "parity.close") {
-      return {
-        rowKey,
-        assertion_id: a.assertion_id,
-        step_id: a.step_id,
-        kind: a.kind,
-        artifact: a.actual.artifact,
-        field: a.actual.field,
-        referenceField: a.baseline.field,
-        referenceSha256: "",
-        baselineSource: a.baseline.source,
-        expectedValue: "",
-        atol: String(a.atol),
-        rtol: String(a.rtol),
-        unit: a.unit,
-        sourceLine: a.source_line ? String(a.source_line) : "",
-        description: a.description ?? "",
-        raw: a,
-      };
-    }
+export function createEditableAssertionRow(
+  assertion: Partial<ScenarioAssertion> & {
+    readonly assertion_id?: string;
+    readonly step_id?: string;
+    readonly kind?: ScenarioAssertion["kind"];
+    readonly atol?: string | number;
+    readonly rtol?: string | number;
+    readonly unit?: string;
+    readonly description?: string;
+    readonly sourceOrigin?: "mx3_expect" | "manual";
+    readonly staleFromMx3?: boolean;
+  },
+): EditableAssertionRow {
+  const rowKey = allocateEditableRowKey();
+  const kind: ScenarioAssertion["kind"] =
+    assertion.kind ?? ("atol" in assertion || "rtol" in assertion ? "numeric.close" : "solver.completed");
+  const assertion_id = assertion.assertion_id ?? `metric_${nextRowId}`;
+  const step_id = assertion.step_id ?? "solve";
+  const desc = assertion.description ?? "";
+
+  if (kind === "numeric.close") {
+    const num = assertion as Partial<NumericCloseAssertion> & {
+      atol?: string | number;
+      rtol?: string | number;
+      sourceOrigin?: "mx3_expect" | "manual";
+      staleFromMx3?: boolean;
+    };
+    const actual = num.actual ?? { artifact: "observables.json", field: assertion_id };
+    const reference = num.reference ?? { field: actual.field };
+    const atol = num.atol !== undefined ? num.atol : "0";
+    const rtol = num.rtol !== undefined ? num.rtol : "0";
+    const unit = num.unit ?? "1";
+    const sourceLine = num.source_line ? String(num.source_line) : "";
+    const inferredOrigin: "mx3_expect" | "manual" =
+      num.sourceOrigin ??
+      (sourceLine && desc.startsWith(`Wykryto z reference.mx3:${sourceLine} `) ? "mx3_expect" : "manual");
+    const raw: NumericCloseAssertion = {
+      assertion_id,
+      step_id,
+      kind: "numeric.close",
+      actual,
+      reference,
+      ...(num.expected_value !== undefined && num.expected_value !== null
+        ? { expected_value: num.expected_value }
+        : {}),
+      ...(num.norm ? { norm: num.norm } : {}),
+      ...(num.source_line !== undefined ? { source_line: num.source_line } : {}),
+      atol: Number(atol) || 0,
+      rtol: Number(rtol) || 0,
+      unit,
+      ...(desc ? { description: desc } : {}),
+    };
     return {
       rowKey,
-      assertion_id: a.assertion_id,
-      step_id: a.step_id ?? "solve",
-      kind: a.kind,
-      artifact: "",
-      field: "",
-      referenceField: "",
+      assertion_id,
+      step_id,
+      kind: "numeric.close",
+      artifact: actual.artifact,
+      field: actual.field,
+      referenceField: reference.field,
+      referenceSha256: reference.sha256 ?? "",
+      referenceSource: reference.source ?? "",
+      oracleRunId: reference.oracle_run_id ?? "",
+      oracleArtifactPath: reference.oracle_artifact_path ?? "",
+      oracleArtifactSha256: reference.oracle_artifact_sha256 ?? "",
+      expectedValue:
+        num.expected_value !== null && num.expected_value !== undefined
+          ? String(num.expected_value)
+          : "",
+      atol,
+      rtol,
+      unit,
+      sourceLine,
+      description: desc,
+      sourceOrigin: inferredOrigin,
+      staleFromMx3: Boolean(num.staleFromMx3),
+      raw,
+    };
+  }
+
+  if (kind === "parity.close") {
+    const par = assertion as Partial<ParityCloseAssertion> & {
+      atol?: string | number;
+      rtol?: string | number;
+      sourceOrigin?: "mx3_expect" | "manual";
+      staleFromMx3?: boolean;
+    };
+    const actual = par.actual ?? { artifact: "observables.json", field: assertion_id };
+    const baseline = par.baseline ?? { source: "oracle_mumax3" as const, field: actual.field };
+    const atol = par.atol !== undefined ? par.atol : "0";
+    const rtol = par.rtol !== undefined ? par.rtol : "0";
+    const unit = par.unit ?? "1";
+    const raw: ParityCloseAssertion = {
+      assertion_id,
+      step_id,
+      kind: "parity.close",
+      actual,
+      baseline,
+      ...(par.norm ? { norm: par.norm } : {}),
+      ...(par.source_line !== undefined ? { source_line: par.source_line } : {}),
+      atol: Number(atol) || 0,
+      rtol: Number(rtol) || 0,
+      unit,
+      ...(desc ? { description: desc } : {}),
+    };
+    return {
+      rowKey,
+      assertion_id,
+      step_id,
+      kind: "parity.close",
+      artifact: actual.artifact,
+      field: actual.field,
+      referenceField: baseline.field,
       referenceSha256: "",
+      baselineSource: baseline.source,
       expectedValue: "",
-      atol: "0",
-      rtol: "0",
-      unit: "1",
-      sourceLine: "",
-      description: a.description ?? "",
+      atol,
+      rtol,
+      unit,
+      sourceLine: par.source_line ? String(par.source_line) : "",
+      description: desc,
+      sourceOrigin: par.sourceOrigin ?? "manual",
+      staleFromMx3: Boolean(par.staleFromMx3),
+      raw,
+    };
+  }
+
+  const raw = (assertion.kind ? assertion : { assertion_id, step_id, kind }) as ScenarioAssertion;
+  return {
+    rowKey,
+    assertion_id,
+    step_id,
+    kind,
+    artifact: "",
+    field: "",
+    referenceField: "",
+    referenceSha256: "",
+    expectedValue: "",
+    atol: assertion.atol !== undefined ? assertion.atol : "0",
+    rtol: assertion.rtol !== undefined ? assertion.rtol : "0",
+    unit: assertion.unit ?? "1",
+    sourceLine: "",
+    description: desc,
+    sourceOrigin: assertion.sourceOrigin ?? "manual",
+    staleFromMx3: Boolean(assertion.staleFromMx3),
+    raw,
+  };
+}
+
+export function toEditableRows(assertions: readonly ScenarioAssertion[]): EditableAssertionRow[] {
+  return assertions.map((a) => {
+    const row = createEditableAssertionRow(a);
+    return {
+      ...row,
+      atol: String(row.atol),
+      rtol: String(row.rtol),
       raw: a,
     };
   });
@@ -201,16 +300,40 @@ export function updateEditableAssertion(
   return updated;
 }
 
-export function retainedDefinitionRows(rows: readonly EditableAssertionRow[], stepId: string) {
-  return rows.filter(
-    (row) =>
-      !(
-        row.kind === "numeric.close" &&
-        row.step_id === stepId &&
-        row.sourceLine &&
-        row.description.startsWith(`Wykryto z reference.mx3:${row.sourceLine} `)
-      ),
+function isMx3ExtractedRow(row: EditableAssertionRow, stepId?: string): boolean {
+  if (row.sourceOrigin === "mx3_expect") {
+    return stepId === undefined || !row.step_id || row.step_id === stepId;
+  }
+  if (row.sourceOrigin === "manual") return false;
+  return Boolean(
+    row.kind === "numeric.close" &&
+      (stepId === undefined || row.step_id === stepId) &&
+      row.sourceLine &&
+      row.description.startsWith(`Wykryto z reference.mx3:${row.sourceLine} `),
   );
+}
+
+export function applyMx3SourceEditToCriteria(
+  existing: readonly EditableAssertionRow[],
+  nextMx3Source: string,
+  baselineMx3Source?: string | null,
+): EditableAssertionRow[] {
+  const isStale =
+    baselineMx3Source !== undefined && baselineMx3Source !== null
+      ? nextMx3Source !== baselineMx3Source
+      : true;
+  let changed = false;
+  const next = existing.map((row) => {
+    if (!isMx3ExtractedRow(row)) return row;
+    if (Boolean(row.staleFromMx3) === isStale) return row;
+    changed = true;
+    return { ...row, staleFromMx3: isStale };
+  });
+  return changed ? next : [...existing];
+}
+
+export function retainedDefinitionRows(rows: readonly EditableAssertionRow[], stepId: string) {
+  return rows.filter((row) => !isMx3ExtractedRow(row, stepId));
 }
 
 /** Only reattach edits to unambiguous expressions. Line numbers can shift after any source edit. */
@@ -255,8 +378,10 @@ export function refreshDefinitionCriteria(
       field: old.field,
       artifact: old.artifact,
       unit: old.unit !== old.raw.unit ? old.unit : row.unit,
-      atol: old.atol === old.sourceAtol ? row.atol : old.atol,
+      atol: String(old.atol) === String(old.sourceAtol) ? row.atol : old.atol,
       rtol: old.rtol,
+      sourceOrigin: "mx3_expect" as const,
+      staleFromMx3: false,
     };
   });
   // User IDs take precedence over a newly generated ID with the same spelling.
@@ -301,7 +426,7 @@ export function createOracleParityRow(params: {
     description: desc,
   };
   return {
-    rowKey: String(++nextRowId),
+    rowKey: allocateEditableRowKey(),
     assertion_id: assertionId,
     step_id: params.stepId,
     kind: "parity.close",
@@ -561,9 +686,10 @@ export function buildAssertionsFromEditable(rows: readonly EditableAssertionRow[
     const fail = (message: string): never => {
       throw new Error(`Kryterium ${i + 1} (${row.assertion_id}): ${message}`);
     };
-    const number = (text: string, label: string, nonnegative: boolean) => {
-      const n = Number(text);
-      if (!text.trim() || !Number.isFinite(n) || (nonnegative && n < 0)) {
+    const number = (text: string | number, label: string, nonnegative: boolean) => {
+      const str = String(text);
+      const n = Number(str);
+      if (!str.trim() || !Number.isFinite(n) || (nonnegative && n < 0)) {
         return fail(`Podaj ${nonnegative ? "nieujemną " : ""}skończoną liczbę w polu ${label}.`);
       }
       return n;

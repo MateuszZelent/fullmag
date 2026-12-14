@@ -49,18 +49,19 @@ RUN npm run typecheck && npm test
 # Keep the real API and dependencies cached across web-only iterations.
 FROM dependencies AS browser-server
 COPY workers/common ./workers/common
+COPY workers/playwright ./workers/playwright
 COPY workers/solver/python/mx3 ./workers/solver/python/mx3
 COPY portal/orchestration ./portal/orchestration
 COPY portal/verification ./portal/verification
 COPY portal/api ./portal/api
-RUN npm run build -w @testlab/contracts -w @testlab/verification -w @testlab/orchestration -w @testlab/worker-common -w @testlab/api
+RUN npm run build -w @testlab/contracts -w @testlab/verification -w @testlab/orchestration -w @testlab/worker-common -w @testlab/playwright -w @testlab/api
 
 FROM browser-server AS browser-web
 COPY portal/web ./portal/web
 RUN npm run build -w @testlab/web
 
 # Test the production bundle against a fresh local API. Nothing is published or mounted.
-FROM mcr.microsoft.com/playwright:v1.52.0-noble AS browser
+FROM mcr.microsoft.com/playwright:v1.65.2-noble AS browser
 WORKDIR /app
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 COPY --from=browser-server /usr/local/bin/node /usr/local/bin/node
@@ -102,6 +103,8 @@ COPY --from=builder /app/portal/orchestration/package.json ./portal/orchestratio
 COPY --from=builder /app/portal/orchestration/dist ./portal/orchestration/dist
 COPY --from=builder /app/workers/common/package.json ./workers/common/package.json
 COPY --from=builder /app/workers/common/dist ./workers/common/dist
+COPY --from=builder /app/workers/playwright/package.json ./workers/playwright/package.json
+COPY --from=builder /app/workers/playwright/dist ./workers/playwright/dist
 COPY --from=builder /app/workers/solver/python/mx3 ./workers/solver/python/mx3
 COPY --from=builder /app/portal/api/package.json ./portal/api/package.json
 COPY --from=builder /app/portal/api/dist ./portal/api/dist

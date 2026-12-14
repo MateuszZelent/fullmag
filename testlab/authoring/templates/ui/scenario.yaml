@@ -1,20 +1,38 @@
 schema_version: testlab/v1
 scenario_id: ui-template
-title: Szablon formatu UI
-goal: Neutralny szablon weryfikacji interfejsu uzytkownika przez Playwright.
+title: Szablon scenariusza UI v4 (Stage Recorder & GuardianSuite)
+goal: Szablon weryfikacji etapów interfejsu Fullmag Control Room z użyciem ui_seed, ui_stages[] oraz GuardianSuite.
 mode: ui
 ui_scope: interface_only
 entrypoint: scenario.spec.ts
-target: application-ui
-profile: chromium-headless
-timeout_s: 60
+target: fullmag-control-room
+profile: fullmag-chromium
+timeout_s: 120
+webgl_profile: swiftshader
+ui_seed:
+  kind: empty_workspace
+ui_guardian_policy:
+  quick_on_every_stage: true
+  check_reduced_transparency: true
+  fail_on_warning: false
 inputs: []
-steps:
-  - step_id: s1
-    action: Wykonaj akcje w otwartym widoku i potwierdz obserwowany skutek.
-assertions:
-  - assertion_id: a1
-    step_id: s1
-    kind: ui.visible
-    locator: { test_id: observed-result }
-    expected: true
+steps: []
+assertions: []
+ui_stages:
+  - stage_id: stage_1
+    title: Otwórz paletę poleceń Control Room
+    setup_actions: []
+    seal_action:
+      kind: click
+      target:
+        strategy: aria_role
+        role: button
+        name: Command search
+    barriers: []
+    assertions:
+      - kind: dom_visible
+        target:
+          strategy: aria_role
+          role: main
+        expected: true
+    guardian_checkpoint: quick

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM mcr.microsoft.com/playwright:v1.52.0-noble AS builder
+FROM mcr.microsoft.com/playwright:v1.65.2-noble AS builder
 WORKDIR /app
 
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
@@ -28,7 +28,7 @@ RUN npm run build -w @testlab/contracts \
     && npm run build -w @testlab/playwright \
     && npm run build -w @testlab/worker-ui
 
-FROM mcr.microsoft.com/playwright:v1.52.0-noble AS runtime
+FROM mcr.microsoft.com/playwright:v1.65.2-noble AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \

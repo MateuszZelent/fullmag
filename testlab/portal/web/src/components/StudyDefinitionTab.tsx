@@ -28,6 +28,7 @@ import type {
 } from "@testlab/contracts";
 import { StudyRunPages, type StudyRuns } from "./StudyRunPages";
 import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
+import { useToolbarRovingFocus } from "../hooks/useToolbarRovingFocus";
 import { createSubmissionKey } from "../model/draftFormModel";
 import { testlabApi } from "../api/client";
 import { FEM_AUTOMESH_PREVIEW_KEY, inferEditorLanguageFromFilename, resolveFileFocus } from "../editor/fileSelection";
@@ -48,6 +49,7 @@ import { FullmagCodeEditor } from "./FullmagCodeEditor";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
   appendOraclePresetRows,
+  applyMx3SourceEditToCriteria,
   applyOracleCalibrationSelection,
   buildAssertionsFromEditable,
   CALIBRATION_OBSERVABLE_CATALOG,
@@ -109,6 +111,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   const { scenario, version } = props;
   const isSolver = version.mode === "solver_headless";
   const fileTabsId = useId();
+  const fileTablistRef = useRef<HTMLDivElement>(null);
   const activeFileTab = useRef<HTMLButtonElement>(null);
   const [confirmation, setConfirmation] = useState<{
     title: string; message: string; confirmLabel: string; apply: () => void;
@@ -248,6 +251,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
     rightCompareFile || defaultRightFile,
     preferredLeftFile,
   );
+  const onFileTabsKeyDown = useToolbarRovingFocus(fileTablistRef, {
+    itemSelector: '[role="tab"]:not(:disabled)',
+    orientation: "horizontal",
+    activateOnFocus: true,
+    deps: [effectiveFiles.join("|"), activeFile, editorLayout],
+  });
 
   const selectRightComparison = (key: string) => {
     if (key === comparePair.leftKey) setLeftCompareFile(comparePair.rightKey);
@@ -520,7 +529,12 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       return;
     }
     if (relPath === "reference.mx3" || relPath === version.entrypoint) invalidateTranslation();
-    if (isSolver && relPath === "reference.mx3") setLiveTranslation(null);
+    if (isSolver && relPath === "reference.mx3") {
+      setLiveTranslation(null);
+      const baselineMx3 =
+        criteriaSource ?? savedMx3?.content ?? originalFilesRef.current.get("reference.mx3") ?? null;
+      setAssertionRows((prev) => applyMx3SourceEditToCriteria(prev, nextText, baselineMx3));
+    }
     setStatusMessage(null);
     setFileContents((prev) => ({ ...prev, [relPath]: nextText }));
     setDirtyFiles((prev) => ({ ...prev, [relPath]: originalFilesRef.current.get(relPath) !== nextText }));
@@ -929,7 +943,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
   }, [filesReady, hasAnyUnsaved, onDirtyChange]);
 
   const fileWarning = fileError && (
-    <div className="tl-alert tl-definition-notice" role="alert">
+    <div className="tl-alert tl-alert--danger tl-definition-notice" role="alert">
       <span>Nie udało się odczytać plików. {fileError}</span>
       <button type="button" className="fm-button fm-button--secondary"
         onClick={() => filesReady ? setRetryRead(n => n + 1) : setReloadTick(n => n + 1)}>
@@ -998,7 +1012,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       />
       {fileWarning}
       {!readOnly && entrypointMissing && (
-        <div className="tl-alert tl-definition-notice" role="alert">
+        <div className="tl-alert tl-alert--danger tl-definition-notice" role="alert">
           <span>Uzupełnij kod w pliku <code>{version.entrypoint}</code>, aby zapisać tę wersję.</span>
           <button type="button" className="fm-button fm-button--secondary" onClick={() => {
             setActiveFile(version.entrypoint);
@@ -1399,7 +1413,13 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
           </div>
         ) : (
           <>
-            <div className="tl-variant-script-tabs" role="tablist" aria-label="Pliki scenariusza">
+            <div
+              ref={fileTablistRef}
+              className="tl-variant-script-tabs"
+              role="tablist"
+              aria-label="Pliki scenariusza"
+              onKeyDown={onFileTabsKeyDown}
+            >
               {effectiveFiles.map((relPath, index) => (
                 <button
                   key={relPath}
@@ -1414,17 +1434,6 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                   onClick={() => {
                     setActiveFile(relPath);
                     props.onSelectStudyFocus?.({ kind: "file", path: relPath });
-                  }}
-                  onKeyDown={event => {
-                    const tabs = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-                    if (!tabs?.length) return;
-                    const next = event.key === "ArrowRight" ? (index + 1) % tabs.length
-                      : event.key === "ArrowLeft" ? (index - 1 + tabs.length) % tabs.length
-                      : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
-                    if (next === null) return;
-                    event.preventDefault();
-                    tabs[next]?.focus();
-                    tabs[next]?.click();
                   }}
                   data-testid={`def-file-tab-${relPath}`}
                 >
@@ -1474,7 +1483,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
               className="tl-quick-link-card"
               onClick={() => props.onSelectStudyFocus?.({ kind: "oracle" })}
             >
-              <FlaskConical size={15} style={{ color: "var(--fm-warning, #f9e2af)" }} aria-hidden="true" />
+              <FlaskConical size={15} style={{ color: "var(--fm-warning-text)" }} aria-hidden="true" />
               <div>
                 <strong>Wzorzec z MuMax3 Oracle</strong>
                 <span>
@@ -1491,7 +1500,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
             className="tl-quick-link-card"
             onClick={() => props.onSelectStudyFocus?.({ kind: "criteria" })}
           >
-            <CheckCircle2 size={15} style={{ color: "var(--fm-success, #a6e3a1)" }} aria-hidden="true" />
+            <CheckCircle2 size={15} style={{ color: "var(--fm-success-text)" }} aria-hidden="true" />
             <div>
               <strong>Kryteria i tolerancje ({assertionRows.length})</strong>
               <span>{readOnly ? "Zobacz oczekiwane wartości" : "Oceń wyniki zapisanej próby bez ponownego uruchamiania obliczeń"}</span>
@@ -1540,7 +1549,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                 )}
               </p>
               {oracleRef?.ovf_summary?.ovf_masked_geometry ? (
-                <p style={{ margin: "4px 0 0", fontSize: 11.5, color: "var(--fm-warning, #f59e0b)" }}>
+                <p style={{ margin: "4px 0 0", fontSize: 11.5, color: "var(--fm-warning-text)" }}>
                   Wykryto geometrię z maską (aktywne komórki:{" "}
                   {(oracleRef.ovf_summary.active_fraction * 100).toFixed(1)}%). Kanoniczne{" "}
                   <code>mx_final/my_final/mz_final</code> odpowiadają średniej po aktywnych komórkach
@@ -1738,6 +1747,15 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                       disabled={row.kind !== "numeric.close" && row.kind !== "parity.close"}
                       onChange={(e) => handleUpdateAssertion(idx, { assertion_id: e.target.value })}
                     />
+                    {row.staleFromMx3 ? (
+                      <span
+                        className="tl-crit-stale-pill"
+                        data-testid={`def-crit-stale-${idx}`}
+                        title="Zmieniono reference.mx3 — odśwież kryteria, aby przeliczyć wartości oczekiwane z zachowaniem ręcznych tolerancji."
+                      >
+                        Nieaktualne (.mx3)
+                      </span>
+                    ) : null}
                   </td>
                   <td data-label="Źródło" className="tl-crit-col-source">
                     {hasMx3File && (row.kind === "numeric.close" || row.kind === "parity.close") ? (
@@ -1838,7 +1856,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                         className="tl-input tl-input--mono tl-input--numeric"
                         style={{ height: 30, fontSize: 12 }}
                         aria-label={`Tolerancja bezwzględna (atol) dla kryterium ${idx + 1}`}
-                        value={row.atol}
+                        value={String(row.atol)}
                         onChange={(e) => handleUpdateAssertion(idx, { atol: e.target.value })}
                         data-testid={`def-atol-${idx}`}
                       />
@@ -1853,7 +1871,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
                         className="tl-input tl-input--mono tl-input--numeric"
                         style={{ height: 30, fontSize: 12 }}
                         aria-label={`Tolerancja względna (rtol) dla kryterium ${idx + 1}`}
-                        value={row.rtol}
+                        value={String(row.rtol)}
                         onChange={(e) => handleUpdateAssertion(idx, { rtol: e.target.value })}
                       />
                     ) : (
@@ -1973,7 +1991,7 @@ export function StudyDefinitionTab(props: StudyDefinitionTabProps) {
       version.fidelity_diagnostics.length > 0 ? (
         <div className="tl-surface-card">
           <h4 style={{ margin: "0 0 8px", fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
-            <AlertTriangle size={14} style={{ color: "var(--fm-warning, #f9e2af)" }} aria-hidden="true" />
+            <AlertTriangle size={14} style={{ color: "var(--fm-warning-text)" }} aria-hidden="true" />
             Zapisana diagnostyka wierności translacji (.mx3)
           </h4>
           <ul className="tl-fidelity-list">

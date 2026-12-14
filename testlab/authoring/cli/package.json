@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@testlab/contracts": "0.1.0",
+    "@testlab/playwright": "0.1.0",
     "yaml": "^2.7.0"
   },
   "scripts": {

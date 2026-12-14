@@ -65,13 +65,32 @@ export interface DraftFormState {
   inputs: ScenarioInputRef[];
   steps: ScenarioStep[];
   assertions: DraftAssertionFormRow[];
+  /** Base version from which this draft was branched (for package inheritance & diff provenance). */
+  baseVersionId?: string | null;
   /** Undefined opts a new UI scenario into the live Playwright template. */
   entrypointSource?: string;
   packageFiles?: Readonly<Record<string, string>>;
-  versionMetadata?: Pick<ScenarioVersionRecord,
-    "test_level" | "purposes" | "product_area" | "evidence_tier" | "execution_adapter" |
-    "requested_lane" | "repo_suite_key" | "watch_paths" | "source_kind" | "study_family" |
-    "default_variants" | "fidelity_diagnostics">;
+  versionMetadata?: Partial<
+    Pick<
+      ScenarioVersionRecord,
+      | "test_level"
+      | "purposes"
+      | "product_area"
+      | "evidence_tier"
+      | "execution_adapter"
+      | "requested_lane"
+      | "repo_suite_key"
+      | "watch_paths"
+      | "source_kind"
+      | "study_family"
+      | "default_variants"
+      | "fidelity_diagnostics"
+      | "webgl_profile"
+      | "ui_seed"
+      | "ui_stages"
+      | "ui_guardian_policy"
+    >
+  >;
 }
 
 export function createDefaultAssertionRow(
@@ -181,8 +200,12 @@ export async function loadDraftFromVersion(
   version: ScenarioVersionRecord,
   author: string,
   readVersionFile: (versionId: string, path: string) => Promise<{ readonly content: string }>,
+  listVersionFiles?: (versionId: string) => Promise<readonly string[]>,
 ): Promise<DraftFormState> {
-  const paths = version.package_files.filter(path => path !== "scenario.yaml");
+  const listedPaths = listVersionFiles
+    ? await listVersionFiles(version.version_id)
+    : version.package_files;
+  const paths = listedPaths.filter((path) => path !== "scenario.yaml");
   const entries: [string, string][] = [];
   // Keep the entire version atomic, but limit concurrent fixture downloads.
   for (let i = 0; i < paths.length; i += 4) {
@@ -197,9 +220,37 @@ export async function loadDraftFromVersion(
   return { ...formStateFromVersion(version, author), entrypointSource, packageFiles };
 }
 
-export function formStateFromVersion(version: ScenarioVersionRecord, author: string): DraftFormState {
-  const assertions: DraftAssertionFormRow[] = version.manifest.assertions.map((a, idx) => {
-    const base = createDefaultAssertionRow(a.kind, idx + 1, a.step_id ?? "solve");
+export function formStateFromVersion(
+  version: ScenarioVersionRecord,
+  author?: string,
+  packageFiles?: Readonly<Record<string, string>>,
+): DraftFormState;
+export function formStateFromVersion(
+  scenario: Partial<ScenarioRecord> & Pick<ScenarioRecord, "scenario_id">,
+  version: ScenarioVersionRecord,
+  packageFiles?: Readonly<Record<string, string>>,
+): DraftFormState;
+export function formStateFromVersion(
+  versionOrScenario: ScenarioVersionRecord | (Partial<ScenarioRecord> & Pick<ScenarioRecord, "scenario_id">),
+  authorOrVersion?: string | ScenarioVersionRecord,
+  maybePackageFiles?: Readonly<Record<string, string>>,
+): DraftFormState {
+  const hasScenarioFirst =
+    typeof authorOrVersion === "object" && authorOrVersion !== null && "manifest" in authorOrVersion;
+  const scenarioFallback = hasScenarioFirst
+    ? (versionOrScenario as Partial<ScenarioRecord>)
+    : undefined;
+  const version = hasScenarioFirst
+    ? (authorOrVersion as ScenarioVersionRecord)
+    : (versionOrScenario as ScenarioVersionRecord);
+  const author =
+    typeof authorOrVersion === "string"
+      ? authorOrVersion
+      : (scenarioFallback?.author ?? version.created_by ?? "operator");
+
+  const manifestAssertions = version.manifest?.assertions ?? [];
+  const assertions: DraftAssertionFormRow[] = manifestAssertions.map((a, idx) => {
+    const base = createDefaultAssertionRow(a.kind, idx + 1, a.step_id ?? "");
     base.assertion_id = a.assertion_id;
     base.description = a.description ?? "";
     base.originalAssertion = a;
@@ -261,35 +312,89 @@ export function formStateFromVersion(version: ScenarioVersionRecord, author: str
     return base;
   });
 
+  const resolvedScenarioId =
+    version.scenario_id ?? version.manifest?.scenario_id ?? scenarioFallback?.scenario_id ?? "";
+  const resolvedMode: ScenarioMode =
+    version.mode ?? version.manifest?.mode ?? scenarioFallback?.mode ?? "solver_headless";
+  const resolvedUiScope: UiScope =
+    version.ui_scope ?? version.manifest?.ui_scope ?? scenarioFallback?.ui_scope ?? "interface_only";
+  const resolvedTitle =
+    version.manifest?.title ?? scenarioFallback?.title ?? resolvedScenarioId;
+  const resolvedGoal =
+    version.goal ?? version.manifest?.goal ?? scenarioFallback?.goal ?? resolvedTitle;
+  const resolvedTarget =
+    version.target ??
+    version.manifest?.target ??
+    (resolvedMode === "ui" ? "application-ui" : "solver-runtime-cpu");
+  const resolvedProfile =
+    version.profile ??
+    version.manifest?.profile ??
+    (resolvedMode === "ui" ? "chromium-headless" : "solver-cpu-default");
+  const resolvedTimeout = String(
+    version.timeout_s ?? version.manifest?.timeout_s ?? (resolvedMode === "ui" ? 60 : 120),
+  );
+  const entrypointName =
+    version.entrypoint ??
+    version.manifest?.entrypoint ??
+    (resolvedMode === "ui" ? "scenario.spec.ts" : "scenario.py");
+
+  let preservedPackageFiles: Record<string, string> | undefined;
+  let entrypointSource = "";
+  if (maybePackageFiles && typeof maybePackageFiles === "object") {
+    preservedPackageFiles = {};
+    for (const [relPath, content] of Object.entries(maybePackageFiles)) {
+      if (relPath === "scenario.yaml" || typeof content !== "string") continue;
+      preservedPackageFiles[relPath] = content;
+    }
+    if (Object.hasOwn(maybePackageFiles, entrypointName)) {
+      entrypointSource = maybePackageFiles[entrypointName] ?? "";
+    }
+  }
+
+  const webglProfile = version.webgl_profile ?? version.manifest?.webgl_profile;
+  const uiSeed = version.ui_seed ?? version.manifest?.ui_seed;
+  const uiStages = version.ui_stages ?? version.manifest?.ui_stages;
+  const uiGuardianPolicy = version.ui_guardian_policy ?? version.manifest?.ui_guardian_policy;
+
+  const versionMetadata: DraftFormState["versionMetadata"] = {
+    ...(version.test_level !== undefined ? { test_level: version.test_level } : {}),
+    ...(version.purposes !== undefined ? { purposes: version.purposes } : {}),
+    ...(version.product_area !== undefined ? { product_area: version.product_area } : {}),
+    ...(version.evidence_tier !== undefined ? { evidence_tier: version.evidence_tier } : {}),
+    ...(version.execution_adapter !== undefined ? { execution_adapter: version.execution_adapter } : {}),
+    ...(version.requested_lane !== undefined ? { requested_lane: version.requested_lane } : {}),
+    ...(version.repo_suite_key !== undefined ? { repo_suite_key: version.repo_suite_key } : {}),
+    ...(version.watch_paths !== undefined ? { watch_paths: version.watch_paths } : {}),
+    ...(version.source_kind !== undefined ? { source_kind: version.source_kind } : {}),
+    ...(version.study_family !== undefined ? { study_family: version.study_family } : {}),
+    ...(version.default_variants !== undefined ? { default_variants: version.default_variants } : {}),
+    ...(version.fidelity_diagnostics !== undefined
+      ? { fidelity_diagnostics: version.fidelity_diagnostics }
+      : {}),
+    ...(webglProfile != null ? { webgl_profile: webglProfile } : {}),
+    ...(uiSeed != null ? { ui_seed: uiSeed } : {}),
+    ...(uiStages != null ? { ui_stages: uiStages } : {}),
+    ...(uiGuardianPolicy != null ? { ui_guardian_policy: uiGuardianPolicy } : {}),
+  };
+
   return {
-    scenario_id: version.scenario_id,
-    title: version.manifest.title,
-    goal: version.goal,
+    scenario_id: resolvedScenarioId,
+    title: resolvedTitle,
+    goal: resolvedGoal,
     author,
-    mode: version.mode,
-    ui_scope: version.ui_scope ?? "interface_only",
-    target: version.target,
-    profile: version.profile,
-    timeout_s: String(version.timeout_s),
-    inputs: version.manifest.inputs.map((inp) => ({ ...inp })),
-    steps: version.manifest.steps.map((s) => ({ ...s })),
+    mode: resolvedMode,
+    ui_scope: resolvedUiScope,
+    target: resolvedTarget,
+    profile: resolvedProfile,
+    timeout_s: resolvedTimeout,
+    inputs: (version.manifest?.inputs ?? []).map((inp) => ({ ...inp })),
+    steps: (version.manifest?.steps ?? []).map((s) => ({ ...s })),
     assertions,
+    baseVersionId: version.version_id ?? null,
     // A missing file in a legacy version is not a request for the demo script.
-    entrypointSource: "",
-    versionMetadata: {
-      test_level: version.test_level,
-      purposes: version.purposes,
-      product_area: version.product_area,
-      evidence_tier: version.evidence_tier,
-      execution_adapter: version.execution_adapter,
-      requested_lane: version.requested_lane,
-      repo_suite_key: version.repo_suite_key,
-      watch_paths: version.watch_paths,
-      source_kind: version.source_kind,
-      study_family: version.study_family,
-      default_variants: version.default_variants,
-      fidelity_diagnostics: version.fidelity_diagnostics,
-    },
+    entrypointSource,
+    ...(preservedPackageFiles ? { packageFiles: preservedPackageFiles } : {}),
+    versionMetadata,
   };
 }
 
@@ -347,6 +452,8 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
     const original = row.originalComparison?.kind === row.kind ? row.originalComparison : undefined;
     const comparisonMetadata = {
       ...(original?.norm ? { norm: original.norm } : {}),
+      ...(original?.tolerance_profile ? { tolerance_profile: original.tolerance_profile } : {}),
+      ...(original?.apply_on_sweep ? { apply_on_sweep: original.apply_on_sweep } : {}),
       ...(original?.source_line != null ? { source_line: original.source_line } : {}),
     };
     switch (row.kind) {
@@ -401,7 +508,13 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
           ? numeric.reference : undefined;
         return {
           ...comparisonMetadata,
-          ...(numeric?.expected_value !== undefined ? { expected_value: numeric.expected_value } : {}),
+          ...(numeric?.expected_value !== undefined
+            ? {
+                expected_value: Array.isArray(numeric.expected_value)
+                  ? [...numeric.expected_value]
+                  : numeric.expected_value,
+              }
+            : {}),
           assertion_id: row.assertion_id.trim(),
           step_id: row.step_id.trim(),
           kind: "numeric.close",
@@ -453,12 +566,15 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
       }
       default: {
         if (row.originalAssertion && row.originalAssertion.kind === row.kind) {
+          const trimmedStep = row.step_id.trim();
+          const { step_id: _origStep, description: _origDesc, ...restOriginal } =
+            row.originalAssertion;
           return {
-            ...row.originalAssertion,
+            ...restOriginal,
             assertion_id: row.assertion_id.trim(),
-            step_id: row.step_id.trim(),
+            ...(trimmedStep ? { step_id: trimmedStep } : {}),
             ...desc,
-          };
+          } as ScenarioAssertion;
         }
         return {
           assertion_id: row.assertion_id.trim(),
@@ -471,10 +587,21 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
   });
 
   const entrypoint = draftEntrypointSource(state);
+  const entrypointFilename = state.mode === "ui" ? "scenario.spec.ts" : "scenario.py";
+  const packageFiles = state.packageFiles
+    ? {
+        ...state.packageFiles,
+        ...(entrypoint && Object.hasOwn(state.packageFiles, entrypointFilename)
+          ? { [entrypointFilename]: entrypoint }
+          : {}),
+      }
+    : undefined;
+
   return {
     ...state.versionMetadata,
+    ...(state.baseVersionId ? { base_version_id: state.baseVersionId } : {}),
     ...(entrypoint ? { entrypoint_source: entrypoint } : {}),
-    ...(state.packageFiles ? { package_files: { ...state.packageFiles } } : {}),
+    ...(packageFiles ? { package_files: packageFiles } : {}),
     scenario_id: state.scenario_id.trim(),
     title: state.title.trim(),
     goal: state.goal.trim(),
@@ -554,6 +681,9 @@ export function removeDraftStep(
 
   const nextAssertions = state.assertions.map((row) => {
     const trimmed = row.step_id.trim();
+    if (trimmed === "" && row.originalAssertion && row.originalAssertion.step_id === undefined) {
+      return row;
+    }
     const stillValid =
       remainingExact.has(row.step_id) ||
       (trimmed !== "" && remainingTrimmed.has(trimmed));

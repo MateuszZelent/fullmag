@@ -692,6 +692,7 @@ export function extractNumericPayloadField(
 
 export * from "./convergence.js";
 export * from "./anisenergy.js";
+export * from "./ui-verdict.js";
 export {
   evaluateConvergenceOrder,
   evaluateField3dClose,

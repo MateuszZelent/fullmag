@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowLeft,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -42,6 +43,7 @@ export interface RunPipelineViewProps {
   readonly onRerun?: (run: LabRunRecord) => void;
   readonly rerunBusy?: boolean;
   readonly onRunUpdated: (run: LabRunRecord) => void;
+  readonly onBackToStudy?: () => void;
 }
 
 function formatDurationMs(ms: number | null | undefined): string {
@@ -492,6 +494,17 @@ export function RunPipelineView(props: RunPipelineViewProps) {
       <div className="tl-surface-card tl-pipeline-header">
         <div className="tl-pipeline-header__top">
           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flexWrap: "wrap" }}>
+            {props.onBackToStudy ? (
+              <button
+                type="button"
+                className="fm-button fm-button--secondary"
+                onClick={props.onBackToStudy}
+                data-testid="pipeline-back-to-study-btn"
+              >
+                <ArrowLeft size={14} aria-hidden="true" />
+                <span>Wróć do badania</span>
+              </button>
+            ) : null}
             <span
               className={`tl-run-state-badge tl-run-state-badge--${
                 runState.tone === "danger" ? "fail" : runState.tone === "active" ? "running" : runState.tone

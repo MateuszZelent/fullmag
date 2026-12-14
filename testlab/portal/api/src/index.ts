@@ -19,6 +19,7 @@ export {
 } from "./reconcile-supervisor.js";
 export * from "./security.js";
 export * from "./server.js";
+export * from "./ui-recorder-relay.js";
 export {
   createPortalServer,
   dispatchFastRpcToProvisioner,

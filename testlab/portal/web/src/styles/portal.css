@@ -14,6 +14,7 @@
   --tl-dim: #10101ad4;
   --tl-dialog-shadow: 0 16px 70px #08091750, 0 4px 14px #0809171f;
   --tl-page-width: 1440px;
+  --fm-surface-1: var(--fm-bg-surface);
 }
 :root[data-theme="dark"] {
   --fm-bg-app: #10101b;
@@ -132,12 +133,18 @@ button:disabled, select:disabled { cursor: not-allowed; }
   color: var(--fm-text-on-accent);
   box-shadow: 0 2px 3px rgb(18 35 65 / 8%);
 }
-.fm-button--danger { background: var(--fm-danger-text); }
-.fm-button--primary:not(:disabled):hover, .fm-button--danger:not(:disabled):hover {
+.fm-button--danger {
+  background: var(--fm-danger);
+  color: var(--fm-text-inverse);
+}
+.fm-button--primary:not(:disabled):hover {
   background: color-mix(in srgb, var(--fm-accent) 87%, var(--fm-text-primary));
   color: var(--fm-text-on-accent);
 }
-.fm-button--danger:not(:disabled):hover { background: color-mix(in srgb, var(--fm-danger-text) 88%, var(--fm-text-primary)); }
+.fm-button--danger:not(:disabled):hover {
+  background: color-mix(in srgb, var(--fm-danger) 88%, var(--fm-text-primary));
+  color: var(--fm-text-inverse);
+}
 .fm-button:not(:disabled):active, .tl-icon-btn:not(:disabled):active { box-shadow: inset 0 2px 3px #090f2614; }
 .fm-button:disabled, .tl-icon-btn:disabled {
   opacity: .63;
@@ -245,7 +252,7 @@ button:disabled, select:disabled { cursor: not-allowed; }
   padding: clamp(18px, 2.6vw, 36px);
   container: workspace / inline-size;
 }
-.tl-workspace-center[data-view="studio"] { max-width: 1880px; padding: 20px 24px; }
+.tl-workspace-center[data-view="studio"] { max-width: 1880px; padding: 10px 20px; }
 .tl-workspace-center[data-view="wizard"] { max-width: 1580px; }
 .tl-workspace-center[data-view="matrix"] { max-width: 2000px; }
 .tl-divider {
@@ -277,9 +284,16 @@ button:disabled, select:disabled { cursor: not-allowed; }
   border-bottom: 1px solid var(--fm-border-subtle);
 }
 
-@media (max-width: 959px) {
-  .tl-workspace-center, .tl-workspace-center[data-view="studio"] { padding: 18px; }
-  .tl-center-scroll { scrollbar-gutter: auto; }
+@media (max-width: 960px) {
+  .tl-workspace-center, .tl-workspace-center[data-view="studio"] { padding: 12px 16px; min-width: 0; }
+  .tl-center-scroll { scrollbar-gutter: auto; min-width: 0; }
+  .tl-panel {
+    position: fixed;
+    inset-block: 0;
+    z-index: 30;
+    max-width: min(390px, calc(100vw - 28px));
+    box-shadow: var(--tl-dialog-shadow);
+  }
 }
 @media (max-width: 600px) {
   .tl-workspace-center, .tl-workspace-center[data-view="studio"] { padding: 16px 12px 22px; }

@@ -1,6 +1,70 @@
 import type { LabRunRecord, ScenarioMode } from "@testlab/contracts";
 
 export const RUN_PAGE_SIZE = 50;
+export const QUEUE_ROW_HEIGHT_PX = 68;
+export const QUEUE_OVERSCAN_ROWS = 8;
+export const QUEUE_MAX_DOM_ROWS = 40;
+
+export interface QueueVirtualWindow {
+  readonly startIndex: number;
+  readonly endIndex: number;
+  readonly topSpacerPx: number;
+  readonly bottomSpacerPx: number;
+  readonly visibleCount: number;
+}
+
+export function computeQueueVirtualWindow(params: {
+  readonly totalCount: number;
+  readonly scrollTop: number;
+  readonly viewportHeight: number;
+  readonly rowHeight?: number;
+  readonly overscan?: number;
+  readonly maxDomRows?: number;
+}): QueueVirtualWindow {
+  const total = Math.max(0, Math.floor(params.totalCount));
+  const rowHeight = Math.max(24, Math.floor(params.rowHeight ?? QUEUE_ROW_HEIGHT_PX));
+  if (total === 0) {
+    return {
+      startIndex: 0,
+      endIndex: 0,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+      visibleCount: 0,
+    };
+  }
+  const overscan = Math.max(2, Math.floor(params.overscan ?? QUEUE_OVERSCAN_ROWS));
+  const maxDomRows = Math.max(12, Math.floor(params.maxDomRows ?? QUEUE_MAX_DOM_ROWS));
+  if (total <= maxDomRows) {
+    return {
+      startIndex: 0,
+      endIndex: total,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+      visibleCount: total,
+    };
+  }
+  const viewportHeight = Math.max(rowHeight, Math.floor(params.viewportHeight || 680));
+  const desiredWindow = Math.min(
+    total,
+    maxDomRows,
+    Math.ceil(viewportHeight / rowHeight) + overscan * 2,
+  );
+  const clampedScrollTop = Math.max(0, params.scrollTop || 0);
+  const firstVisible = Math.floor(clampedScrollTop / rowHeight);
+  let startIndex = Math.max(0, firstVisible - Math.floor(overscan));
+  let endIndex = Math.min(total, startIndex + desiredWindow);
+  if (endIndex - startIndex < desiredWindow) {
+    startIndex = Math.max(0, endIndex - desiredWindow);
+  }
+  const visibleCount = endIndex - startIndex;
+  return {
+    startIndex,
+    endIndex,
+    topSpacerPx: startIndex * rowHeight,
+    bottomSpacerPx: Math.max(0, (total - endIndex) * rowHeight),
+    visibleCount,
+  };
+}
 
 export interface RunPage {
   readonly runs: readonly LabRunRecord[];

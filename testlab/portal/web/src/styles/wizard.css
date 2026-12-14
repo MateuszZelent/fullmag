@@ -511,7 +511,7 @@
   }
 }
 
-@container study-planner (inline-size >= 660px) {
+@container study-planner (inline-size >= 600px) {
   :is(.tl-wizard, .tl-variants-workspace) .tl-split-editor {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -527,7 +527,7 @@
   }
 }
 
-@container study-planner (inline-size < 660px) {
+@container study-planner (inline-size < 600px) {
   :is(.tl-wizard, .tl-variants-workspace) .tl-split-editor {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -627,7 +627,7 @@
   }
 }
 
-@container criteria-table (inline-size < 920px) {
+@container criteria-table (inline-size < 680px) {
   .tl-wizard-criteria .tl-criteria-table tbody td {
     padding: 0;
   }
@@ -641,7 +641,7 @@
   }
 }
 
-@container criteria-table (540px <= inline-size < 920px) {
+@container criteria-table (540px <= inline-size < 680px) {
   .tl-wizard-criteria .tl-criteria-table tbody tr {
     grid-template-columns: repeat(6, minmax(0, 1fr));
   }

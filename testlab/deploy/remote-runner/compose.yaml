@@ -24,11 +24,12 @@ services:
     restart: unless-stopped
 
   runner-ui:
+    init: true
+    shm_size: "2gb"
     profiles: ["ui", "all"]
     build:
       context: ../..
       dockerfile: deploy/Dockerfile.runner-ui
-    ipc: host
     environment:
       FULLMAGVALID_HUB_URL: ${FULLMAGVALID_HUB_URL:-https://valid.fullmag.mzelent.pl:8443}
       FULLMAGVALID_NODE_ID: ${FMV_NODE_ID:-}

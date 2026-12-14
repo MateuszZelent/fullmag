@@ -35,6 +35,7 @@ import type {
   ScenarioVersionRecord,
 } from "@testlab/contracts";
 import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
+import { useToolbarRovingFocus } from "../hooks/useToolbarRovingFocus";
 import { testlabApi, type RemoteStatusResponse } from "../api/client";
 import type { StudyLiveScriptDraft } from "../model/studyDefinitionDraft";
 import {
@@ -63,6 +64,7 @@ const CheckoutHistoryTab = lazy(() => import("./CheckoutHistoryTab").then(m => (
 const ScenarioHistoryTab = lazy(() => import("./ScenarioHistoryTab").then(m => ({ default: m.ScenarioHistoryTab })));
 const ConvergenceChartsView = lazy(() => import("./ConvergenceChartsView").then(m => ({ default: m.ConvergenceChartsView })));
 const StudyDefinitionTab = lazy(() => import("./StudyDefinitionTab").then(m => ({ default: m.StudyDefinitionTab })));
+const UiStageStudioTab = lazy(() => import("./UiStageStudioTab").then(m => ({ default: m.UiStageStudioTab })));
 const StudyVariantsCampaignTab = lazy(() => import("./StudyVariantsCampaignTab").then(m => ({ default: m.StudyVariantsCampaignTab })));
 const SweepDagGraph = lazy(() => import("./SweepDagGraph").then(m => ({ default: m.SweepDagGraph })));
 const FullmagCodeEditor = lazy(() => import("./FullmagCodeEditor").then(m => ({ default: m.FullmagCodeEditor })));
@@ -290,7 +292,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
     { key: "yaml", label: "YAML", icon: FileCode2 },
   ] : [
     { key: "overview", label: "Przegląd", icon: FolderGit2 },
-    { key: "definition", label: scenario.mode === "ui" ? "Skrypt testu" : "Skrypty", icon: FileCode2 },
+    { key: "definition", label: scenario.mode === "ui" ? "Studio etapów UI" : "Skrypty", icon: FileCode2 },
     { key: "assertions", label: "Kroki i asercje", icon: ListChecks },
     { key: "history", label: "Historia", icon: History },
     { key: "yaml", label: "YAML", icon: FileCode2 },
@@ -314,6 +316,11 @@ export function ScenarioCard(props: ScenarioCardProps) {
     if (item.left < bounds.left) strip.scrollLeft -= bounds.left - item.left + 6;
     if (item.right > bounds.right) strip.scrollLeft += item.right - bounds.right + 6;
   }, [activeKey]);
+  const onTabsKeyDown = useToolbarRovingFocus(tabsRef, {
+    itemSelector: '[role="tab"]:not(:disabled)',
+    orientation: "horizontal",
+    deps: [tabs.length, activeKey],
+  });
 
   return (
     <div className="tl-study-stage" data-testid="scenario-card" data-scenario-id={scenario.scenario_id}>
@@ -414,25 +421,29 @@ export function ScenarioCard(props: ScenarioCardProps) {
           {changed && <p className="tl-study-explanation">Zapisz lub odrzuć zmiany, aby zarządzać zapisanymi wersjami.</p>}
         </div>
         {scenario.freshness?.status === "needs_rerun" && (
-          <details className="tl-study-freshness">
-            <summary>Co zmieniło się od ostatniego uruchomienia?</summary>
-            <FreshnessBadge freshness={scenario.freshness} variant="banner" busy={props.queueing}
-              onRerunCurrentHead={readOnly ? undefined : () => isPhysical ? handleSelectFocus({ kind: "variants" }) : props.onRunCurrentBranch(version.version_id)} />
-          </details>
+          <div className="tl-study-freshness">
+            <FreshnessBadge
+              freshness={scenario.freshness}
+              variant="banner"
+              busy={props.queueing}
+              onRerunCurrentHead={
+                readOnly
+                  ? undefined
+                  : () =>
+                      isPhysical
+                        ? handleSelectFocus({ kind: "variants" })
+                        : props.onRunCurrentBranch(version.version_id)
+              }
+            />
+          </div>
         )}
-        <div className="tl-study-tabs" role="tablist" aria-label="Sekcje scenariusza" ref={tabsRef}
-          onKeyDown={event => {
-            const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-            const at = buttons.indexOf(event.target as HTMLButtonElement);
-            if (at < 0) return;
-            const key = event.key;
-            const next = key === "ArrowRight" ? (at + 1) % buttons.length :
-              key === "ArrowLeft" ? (at + buttons.length - 1) % buttons.length :
-              key === "Home" ? 0 : key === "End" ? buttons.length - 1 : null;
-            if (next === null) return;
-            event.preventDefault();
-            buttons[next]?.focus();
-          }}>
+        <div
+          className="tl-study-tabs"
+          role="tablist"
+          aria-label="Sekcje scenariusza"
+          ref={tabsRef}
+          onKeyDown={onTabsKeyDown}
+        >
           {tabs.map(({ key, label, icon: Icon, focus }) => (
             <button key={key} type="button" role="tab" id={tabId + "-" + key}
               data-testid={"scenario-subtab-" + key} aria-controls={tabId + "-content"}
@@ -477,7 +488,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
                 marginBottom: 10,
                 padding: "8px 10px",
                 borderRadius: 8,
-                background: "var(--fm-bg-subtle)",
+                background: "var(--fm-surface-1)",
               }}
             >
               <input
@@ -513,6 +524,7 @@ export function ScenarioCard(props: ScenarioCardProps) {
                 liveDraft={liveScriptDraft}
                 targetRevision={props.targetRevision}
                 checkouts={props.checkouts ?? []}
+                environments={props.environments}
                 onCampaignLaunched={(campaign) => {
                   props.onSelectCampaignId?.(campaign.campaign_id);
                   props.onCampaignCreated?.(campaign);
@@ -530,30 +542,52 @@ export function ScenarioCard(props: ScenarioCardProps) {
           )}
           {(contentTab === "definition" || props.definitionBusy) && (
             <div hidden={contentTab !== "definition"}>
-              <StudyDefinitionTab
-                key={version.version_id}
-                onDirtyChange={props.onDirtyChange}
-                onBusyChange={props.onBusyChange}
-                planDirty={props.planDirty}
-                oracleRefresh={oracleRefresh?.versionId === version.version_id ? oracleRefresh.sequence : 0}
-                onOracleCalibrationStarted={versionId =>
-                  setOracleRefresh(previous => ({ versionId, sequence: (previous?.sequence ?? 0) + 1 }))
-                }
-                scenario={scenario}
-                version={version}
-                studyRuns={props.studyRuns}
-                liveDraft={liveScriptDraft}
-                studyFocus={activeFocus}
-                sectionMode={definitionSectionMode}
-                onSelectStudyFocus={handleSelectFocus}
-                onOracleStatusChange={props.onOracleStatusChange}
-                onDraftScriptsChange={handleDraftChange}
-                onProceedToVariants={isPhysical ? () => handleSelectFocus({ kind: "variants" }) : undefined}
-                onVersionCreated={(updated, newVersionId) => {
-                  handleDraftChange(null);
-                  props.onScenarioUpdated?.(updated, newVersionId);
-                }}
-              />
+              {scenario.mode === "ui" ? (
+                <UiStageStudioTab
+                  key={version.version_id}
+                  scenario={scenario}
+                  version={version}
+                  studyRuns={props.studyRuns}
+                  targetCommitSha={
+                    props.targetRevision.commitSha.trim() ||
+                    props.remoteStatus?.master?.commit_sha ||
+                    null
+                  }
+                  selectedNodeId={props.targetRevision.nodeId ?? props.nodes[0]?.node_id ?? null}
+                  selectedEnvironmentId={props.selectedEnvironmentId ?? null}
+                  onDirtyChange={props.onDirtyChange}
+                  onBusyChange={props.onBusyChange}
+                  onVersionCreated={(updated, newVersionId) => {
+                    handleDraftChange(null);
+                    props.onScenarioUpdated?.(updated, newVersionId);
+                  }}
+                />
+              ) : (
+                <StudyDefinitionTab
+                  key={version.version_id}
+                  onDirtyChange={props.onDirtyChange}
+                  onBusyChange={props.onBusyChange}
+                  planDirty={props.planDirty}
+                  oracleRefresh={oracleRefresh?.versionId === version.version_id ? oracleRefresh.sequence : 0}
+                  onOracleCalibrationStarted={versionId =>
+                    setOracleRefresh(previous => ({ versionId, sequence: (previous?.sequence ?? 0) + 1 }))
+                  }
+                  scenario={scenario}
+                  version={version}
+                  studyRuns={props.studyRuns}
+                  liveDraft={liveScriptDraft}
+                  studyFocus={activeFocus}
+                  sectionMode={definitionSectionMode}
+                  onSelectStudyFocus={handleSelectFocus}
+                  onOracleStatusChange={props.onOracleStatusChange}
+                  onDraftScriptsChange={handleDraftChange}
+                  onProceedToVariants={isPhysical ? () => handleSelectFocus({ kind: "variants" }) : undefined}
+                  onVersionCreated={(updated, newVersionId) => {
+                    handleDraftChange(null);
+                    props.onScenarioUpdated?.(updated, newVersionId);
+                  }}
+                />
+              )}
             </div>
           )}
           {contentTab === "definition" || effectiveSubTab === "variants" ? null

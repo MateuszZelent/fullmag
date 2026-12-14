@@ -34,7 +34,8 @@ import { PortalReadOnly } from "./hooks/usePortalReadOnly";
 import { canDeleteScenario, portalReadOnly } from "./model/portalAccess";
 import { useRunQueue, useStudyRuns } from "./hooks/useRunQueue";
 import { ConfirmDialog } from "./components/ConfirmDialog";
-import { PortalNotice, usePortalNotice } from "./components/PortalNotice";
+import { PortalNotice, usePortalNotice, type BannerNotice } from "./components/PortalNotice";
+export type { BannerNotice };
 import { AppHeader } from "./components/AppHeader";
 import { ApiTokensModal, GitHubAuthGate } from "./components/AuthGateAndTokens";
 import { BottomDock, type BottomDockTabId } from "./components/BottomDock";
@@ -284,7 +285,7 @@ export function App() {
   const detailRequestSeqRef = useRef(0);
   const draftIdemKeyRef = useRef<string | null>(null);
   const runIdemRef = useRef<{ signature: string; key: string } | null>(null);
-  const compact = useMediaQuery("(max-width: 959px)");
+  const compact = useMediaQuery("(max-width: 960px)");
   const floatingInspector = useMediaQuery("(max-width: 1329px)");
   const [sheet, setSheet] = useState<"left" | "right" | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
@@ -536,7 +537,12 @@ export function App() {
       const seq = ++detailRequestSeqRef.current;
       setDetailPending(true);
       try {
-        const draft = await loadDraftFromVersion(selectedVersionObj, selectedScenario.author, testlabApi.readVersionFile);
+        const draft = await loadDraftFromVersion(
+          selectedVersionObj,
+          selectedScenario.author,
+          testlabApi.readVersionFile,
+          testlabApi.listVersionFiles,
+        );
         if (seq !== detailRequestSeqRef.current) return;
         resetEditor();
         setEditingScenarioId(selectedScenario.scenario_id);
@@ -1585,6 +1591,7 @@ export function App() {
         }
         targetRevision={targetRevision}
         checkouts={checkouts}
+        environments={environments}
         onCancel={cancelDraft}
         onDirtyChange={setPlanDirty}
         onBusyChange={setPlanBusy}
@@ -1606,7 +1613,9 @@ export function App() {
       />
     ) : centerTab === "matrix" ? (
       <RegressionMatrixView
+        freshnessSummary={initialPortalLoaded ? freshnessSummary : null}
         catalogCounts={initialPortalLoaded ? freshnessSummary : null}
+        scenarios={initialPortalLoaded ? scenarios : undefined}
         remoteStatus={remoteStatus}
         syncingRemote={syncingRemote}
         rerunningImpacted={rerunningImpacted}
@@ -1642,10 +1651,25 @@ export function App() {
         onCancelRun={setCancelRequest}
         onRerunRun={setRetryId}
         rerunBusy={queueingRun}
-        onReturn={studioOpen && selectedScenario && selectedCampaignId ? () => navigate({
-          view: "scenario", scenario: selectedScenario.scenario_id, version: selectedVersionId,
-          campaign: selectedCampaignId, tab: "dag",
-        }) : undefined}
+        onReturn={
+          studioOpen && selectedScenario
+            ? () =>
+                navigate({
+                  view: "scenario",
+                  scenario: selectedScenario.scenario_id,
+                  version: selectedVersionId,
+                  campaign: selectedCampaignId,
+                  tab: selectedCampaignId ? "dag" : scenarioCardSubTab,
+                })
+            : selectedRun?.scenario_id
+              ? () =>
+                  navigate({
+                    view: "scenario",
+                    scenario: selectedRun.scenario_id,
+                    version: selectedRun.version_id,
+                  })
+              : undefined
+        }
       />
     ) : centerTab === "suites" ? (
       <SuitesPipelinesView

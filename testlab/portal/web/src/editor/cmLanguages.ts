@@ -1,9 +1,44 @@
 import { StreamLanguage, type StreamParser } from "@codemirror/language";
 import type { Extension } from "@codemirror/state";
 
-import type { FullmagEditorLanguage } from "./fileSelection";
+import {
+  inferEditorLanguageFromFilename,
+  type FullmagEditorLanguage,
+} from "./fileSelection";
 
 export { inferEditorLanguageFromFilename, type FullmagEditorLanguage } from "./fileSelection";
+
+const KNOWN_NON_PYTHON_EDITOR_LANGUAGES = new Set<string>([
+  "typescript",
+  "tsx",
+  "javascript",
+  "jsx",
+  "yaml",
+  "mx3",
+  "text",
+]);
+
+/**
+ * Resolves the CodeMirror 6 language mode for a package file path (`B-03`, `Ruling P3-R2`):
+ * `.spec.ts` / `.ts` -> `"typescript"`, `.tsx` -> `"tsx"`, `.py` -> `"python"`,
+ * `.mx3` -> `"mx3"`, `.yaml` / `.yml` -> `"yaml"`.
+ */
+export function detectEditorLanguageForPath(filePath: string): FullmagEditorLanguage {
+  return inferEditorLanguageFromFilename(filePath);
+}
+
+/**
+ * Gates Fullmag Python DSL (`fm.*` / `study.*`) completions and physics hover tooltips
+ * strictly to Python (`.py` / `"python"`), keeping `.spec.ts` / TypeScript / YAML / `.mx3`
+ * free of Python completions (`B-03`).
+ */
+export function shouldEnableFullmagPythonDsl(filePathOrLang: string): boolean {
+  const normalized = filePathOrLang.trim().toLowerCase();
+  if (!normalized) return false;
+  if (normalized === "python") return true;
+  if (KNOWN_NON_PYTHON_EDITOR_LANGUAGES.has(normalized)) return false;
+  return detectEditorLanguageForPath(normalized) === "python";
+}
 
 const MX3_KEYWORDS = new Set([
   "for",

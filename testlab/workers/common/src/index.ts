@@ -36,6 +36,7 @@ export {
   type TelemetryCollectorOptions,
 } from "./telemetry.js";
 export {
+  materializePackageFile,
   WorkerRunnerLoop,
   type AttemptExecutionContext,
   type AttemptExecutionResult,
