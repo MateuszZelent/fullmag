@@ -148,7 +148,7 @@ export class MicroLabQueue {
       copying: `Remote #${id} · ${copied.size} files verified in ${folder.name}. PCSS copy retained.`,
     });
   }
-  // Poll readiness independently from a long-running transfer.
+  // A large download must not delay connections to other workers.
   async #syncResults(id: number, transfer: Transfer, terminal: boolean) {
     if (transfer.busy) return;
     transfer.busy = true;
