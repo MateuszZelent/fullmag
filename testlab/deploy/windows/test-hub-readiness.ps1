@@ -20,6 +20,8 @@ $script:LocalHealthy = $true
 $script:ProxyHealthy = $false
 $script:RestartFails = $true
 $script:RestartCalls = 0
+$script:SlowProxy = $false
+$script:SlowProxyAttempts = 0
 $script:Requests = @()
 $script:Sha = "a" * 40
 $script:StartedAt = "2026-12-12T07:25:00.123Z"
@@ -41,7 +43,11 @@ function Start-ScheduledTask {
 }
 function Invoke-HubHealthRequest {
     param([uri]$Uri, [int]$TimeoutMs)
-    if ($TimeoutMs -lt 1 -or $TimeoutMs -gt 2500) { throw 'Unexpected probe timeout' }
+    if ($TimeoutMs -lt 1 -or $TimeoutMs -gt 10000) { throw 'Unexpected probe timeout' }
+    if ($Uri.Scheme -eq 'https' -and $script:SlowProxy) {
+        $script:SlowProxyAttempts++
+        if ($script:SlowProxyAttempts -eq 1 -or $TimeoutMs -lt 6000) { throw 'injected slow TLS response' }
+    }
     $script:Requests += $Uri.AbsoluteUri
     if ($Uri.Scheme -eq 'https' -and -not $script:ProxyHealthy) { throw 'injected HTTPS connection failure' }
     if ($Uri.Scheme -eq 'http' -and -not $script:LocalHealthy) { throw 'injected loopback failure' }
@@ -86,6 +92,18 @@ https://hub.example.org:8443 {
     }
     if ($script:RestartCalls -ne 2) { throw 'Do not restart a working proxy' }
 
+    # The release is still serving requests. Probing before retiring app-prev
+    # must leave even an unresponsive proxy alone and must never weaken identity checks.
+    $probe = @{ RootPath = $tmpRoot; InternalPort = 4180; HttpsUri = $uri; ExpectedSha = $script:Sha; ProbeOnly = $true }
+    $script:ProxyHealthy = $false
+    if (Confirm-HubReadiness @probe -MaxSeconds 0) { throw 'An unavailable proxy passed the pre-swap probe' }
+    if ($script:RestartCalls -ne 2) { throw 'Pre-swap probe restarted the live proxy' }
+    $script:ProxyHealthy = $true
+    $script:SlowProxy = $true
+    if (-not (Confirm-HubReadiness @probe -MaxSeconds 10)) { throw 'Transient HTTPS delay should recover without restart' }
+    if ($script:SlowProxyAttempts -ne 2 -or $script:RestartCalls -ne 2) { throw 'Expected two passive HTTPS attempts' }
+    $script:SlowProxy = $false
+
     $script:LocalHealthy = $false
     if (Confirm-HubReadiness -RootPath $tmpRoot -InternalPort 4180 -HttpsUri $uri -MaxSeconds 1 -ExpectedSha $script:Sha) {
         throw 'HTTPS alone must not qualify a failed local API'
@@ -103,6 +121,9 @@ https://hub.example.org:8443 {
         (@{ service = 'fullmagvalid-portal'; status = 'ok'; hub_commit_sha = $script:Sha; started_at = '2026-12-12T07:24:59.999Z' } | ConvertTo-Json -Compress)
     )) {
         $script:ProxyBodyOverride = $wrongBody
+        $before = $script:RestartCalls
+        if (Confirm-HubReadiness @probe -MaxSeconds 0) { throw 'Invalid pre-swap identity accepted' }
+        if ($script:RestartCalls -ne $before) { throw 'Invalid identity caused a pre-swap proxy restart' }
         if (Confirm-HubReadiness @control) { throw 'Unrelated HTTP 200 must not satisfy the routed probe' }
     }
     $script:ProxyBodyOverride = $null
