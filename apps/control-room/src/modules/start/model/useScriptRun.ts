@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 
+import { useOptionalCanUseLocalDesktopFs } from "@/kernel/runtime/useRuntimeContext";
+
 import {
   DEFAULT_RUN_OPTIONS,
   RUN_NEEDS_DESKTOP,
@@ -175,6 +177,7 @@ export function usePreparedScriptRunOptions(ticket: string) {
 
 /** The run controller of one script. `onFinished` fires when any run ends. */
 export function useScriptRun(itemId: number, onFinished?: () => void): ScriptRunController {
+  const canUseDesktopFs = useOptionalCanUseLocalDesktopFs();
   const phase = useSyncExternalStore(
     subscribe,
     () => phases.get(itemId) ?? IDLE,
@@ -191,26 +194,45 @@ export function useScriptRun(itemId: number, onFinished?: () => void): ScriptRun
 
   const active = phase.kind === "active";
   useEffect(() => {
-    if (!active) return undefined;
+    if (!active || !canUseDesktopFs) return undefined;
     const onFocus = () => void resyncRun(itemId);
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [active, itemId]);
+  }, [active, canUseDesktopFs, itemId]);
 
-  const prepare = useCallback(() => prepareRun(itemId), [itemId]);
-  const run = useCallback((options: ScriptRunOptions) => startRun(itemId, options), [itemId]);
-  const stop = useCallback(() => stopRun(itemId), [itemId]);
+  const prepare = useCallback(
+    () => (canUseDesktopFs ? prepareRun(itemId) : Promise.resolve()),
+    [canUseDesktopFs, itemId],
+  );
+  const run = useCallback(
+    (options: ScriptRunOptions) =>
+      canUseDesktopFs ? startRun(itemId, options) : Promise.resolve(),
+    [canUseDesktopFs, itemId],
+  );
+  const stop = useCallback(
+    () => (canUseDesktopFs ? stopRun(itemId) : Promise.resolve()),
+    [canUseDesktopFs, itemId],
+  );
   const dismiss = useCallback(() => dismissRun(itemId), [itemId]);
   const forgetTrust = useCallback(async () => {
+    if (!canUseDesktopFs) return RUN_NEEDS_DESKTOP;
     try {
       await scriptTrustForget(itemId);
       return null;
     } catch (error) {
       return describe(error);
     }
-  }, [itemId]);
+  }, [canUseDesktopFs, itemId]);
 
-  return { phase, hostAvailable: workspaceHostAvailable(), prepare, run, stop, dismiss, forgetTrust };
+  return {
+    phase,
+    hostAvailable: canUseDesktopFs && workspaceHostAvailable(),
+    prepare,
+    run,
+    stop,
+    dismiss,
+    forgetTrust,
+  };
 }
 
 /** Test seam: forget every stored phase. */

@@ -3,9 +3,10 @@
 import { Activity, Copy, Download } from "lucide-react";
 import { useState } from "react";
 
+import { useOptionalKernel } from "@/kernel/KernelContext";
 import { Button } from "@/shared/ui/Button";
 
-import { startDownload } from "../model/downloadUrl";
+import { startAuthenticatedDownload } from "../model/downloadUrl";
 import { formatBytes, formatOpened } from "../model/recentIndex";
 import { resultChip } from "../model/resultModel";
 import { metaNumber, metaString, type ApiWorkspaceItem } from "../model/workspaceApiTypes";
@@ -160,6 +161,7 @@ export function RunsPanel({
   readonly onSelectResult?: (id: string) => void;
   readonly viewer?: RunsViewer;
 }) {
+  const kernel = useOptionalKernel();
   const runRows: RunRow[] = provenance.runs.map((run: RunRecord) => {
     const pill = RUN_PILL[run.status];
     return {
@@ -218,7 +220,9 @@ export function RunsPanel({
             data-action="download-results"
             disabled={viewer.download.href === null}
             onClick={() => {
-              if (viewer.download.href) startDownload(viewer.download.href);
+              if (viewer.download.href) {
+                void startAuthenticatedDownload(kernel?.api, viewer.download.href);
+              }
             }}
             size="icon"
             title={viewer.download.reason ?? "Download the newest result folder as a zip"}

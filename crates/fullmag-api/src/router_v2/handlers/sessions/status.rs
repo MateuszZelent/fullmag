@@ -236,6 +236,7 @@ pub(crate) fn build_live_status(
         snapshot.runtime_status.can_accept_commands && !snapshot.runtime_status.is_busy,
         connectivity,
     );
+    let explicit_session_dir = crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
     let session = SessionSummary {
         session_id: snapshot.session.session_id.clone(),
         session_epoch: current_live_session_epoch(snapshot),
@@ -243,8 +244,11 @@ pub(crate) fn build_live_status(
         name: snapshot.session.problem_name.clone(),
         created_at: snapshot.session.started_at_unix_ms.to_string(),
         workspace_root: workspace_root.display().to_string(),
-        script: crate::script::session_script_summary(
+        session_dir: (!snapshot.session.session_dir.trim().is_empty())
+            .then(|| snapshot.session.session_dir.clone()),
+        script: crate::script::session_script_summary_for_session(
             workspace_root,
+            explicit_session_dir.as_deref(),
             &snapshot.session.session_id,
             &snapshot.session.script_path,
             false,
@@ -382,6 +386,7 @@ pub(crate) fn build_live_status(
             .unwrap_or(0),
         scene_revision: snapshot.scene_document.as_ref().map(|scene| scene.revision),
         script_revision: snapshot.script_revision,
+        session_files_revision: snapshot.session_files_revision,
         region_topology_revision: snapshot.region_realization_revisions.topology,
         region_membership_revision: snapshot.region_realization_revisions.membership,
         region_coefficients_revision: snapshot.region_realization_revisions.coefficients,

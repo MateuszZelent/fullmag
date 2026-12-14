@@ -8,7 +8,7 @@ import { analyzeSessionTabs } from "./layout/analyzeSessionTabs";
 import { homeView } from "./layout/homeView";
 import { sessionPreviewSelection } from "./layout/sessionPreviewSelection";
 
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import {
   DIAGNOSTICS_SESSION_ERRORS_PATH,
@@ -142,6 +142,15 @@ import { ObjectEditSessionController } from "./authoring/object-edit/ObjectEditS
 import type { GeometryObjectDraft } from "./authoring/object-edit/objectEditTypes";
 import { PendingFormRegistry } from "./authoring/PendingFormRegistry";
 import { ProjectDocumentController } from "./persistence/ProjectDocumentController";
+import {
+  DEFAULT_SERVER_RUNTIME_CONTEXT,
+  RuntimeContextController,
+  canUseLocalDesktopFs,
+  needsSameOriginAuthGate,
+} from "./runtime/runtimeContext";
+import { RemoteAuthGate } from "./runtime/RemoteAuthGate";
+import { createServerFileBrowserBridge } from "./runtime/serverFileBrowserBridge";
+import { ServerFileBrowserHost } from "@/shared/files/ServerFileBrowserHost";
 import { RunOutcomeConnector } from "./persistence/RunOutcomeConnector";
 import {
   extractSceneRevisionFromResources,
@@ -210,9 +219,17 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
       commands.subscribeSessionScope(() => listener(commands.getSessionScopeKey() ?? null)),
     sessionId: connection?.sessionId ?? null,
   });
+  const runtimeContext = new RuntimeContextController({
+    api,
+    isExplicitRemote,
+  });
+  const serverFileBrowser = createServerFileBrowserBridge();
   const savedResultsPlayback = new SavedResultsPlaybackController();
   const savedRun = new SavedRunController();
-  const projectDocument = new ProjectDocumentController(api);
+  const projectDocument = new ProjectDocumentController(api, {
+    canUseLocalDesktopFs: () =>
+      canUseLocalDesktopFs(runtimeContext.getSnapshot()),
+  });
   commands.attachSessionScopeSource(
     createCommandSessionScopeSource(
       sharedResourceRuntimeStore,
@@ -428,6 +445,10 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
     objectMoveTool,
     pendingForms,
     projectDocument,
+    runtimeContext,
+    hasServerFileBrowserHost: serverFileBrowser.hasHost,
+    registerServerFileBrowserHost: serverFileBrowser.registerHost,
+    requestServerFileBrowser: serverFileBrowser.request,
     realtime,
     realtimeConnection,
     resources,
@@ -1194,6 +1215,7 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
     };
   }, []);
 
+  // react-doctor-disable-next-line react-doctor/effect-needs-cleanup -- appendTimer, abortController, bus subscriptions, and DOM listeners are all torn down in the cleanup return.
   useEffect(() => {
     const sessionId = sessionIdentity?.sessionId;
     if (!sessionId || !sessionScopeKey || !errorScopeKey) return;
@@ -1207,7 +1229,7 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
     let running = false;
     let rerun = false;
     let refreshRequested = true;
-    let appendTimer: number | null = null;
+    let appendTimer: ReturnType<typeof setTimeout> | undefined;
     let consecutiveFailures = 0;
     let nextAllowedSyncAt = 0;
     const BASE_SYNC_BACKOFF_MS = 2_000;
@@ -1320,18 +1342,18 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
         consecutiveFailures = 0;
         nextAllowedSyncAt = 0;
       }
-      if (refresh && appendTimer !== null) {
-        window.clearTimeout(appendTimer);
-        appendTimer = null;
+      if (refresh && appendTimer !== undefined) {
+        clearTimeout(appendTimer);
+        appendTimer = undefined;
       }
       refreshRequested = refreshRequested || refresh;
       void synchronize();
     };
     const scheduleAppend = () => {
-      if (appendTimer !== null) return;
+      if (appendTimer !== undefined) return;
       const delayMs = Math.max(200, nextAllowedSyncAt - Date.now());
-      appendTimer = window.setTimeout(() => {
-        appendTimer = null;
+      appendTimer = setTimeout(() => {
+        appendTimer = undefined;
         schedule(false);
       }, delayMs);
     };
@@ -1358,7 +1380,7 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
     return () => {
       active = false;
       abortController.abort();
-      if (appendTimer !== null) window.clearTimeout(appendTimer);
+      clearTimeout(appendTimer);
       unsubscribeOutbox();
       unsubscribeConnection();
       window.removeEventListener("online", onOnline);
@@ -1498,6 +1520,9 @@ export function useSetLocalActivitySuspended(): ((suspended: boolean) => void) |
   return useContext(KernelActivityControlContext);
 }
 
+const NOOP_RUNTIME_CONTEXT_SUBSCRIBE = () => () => undefined;
+const DEFAULT_RUNTIME_CONTEXT_READER = () => DEFAULT_SERVER_RUNTIME_CONTEXT;
+
 export function KernelProvider({
   children,
   connection,
@@ -1505,6 +1530,26 @@ export function KernelProvider({
 }: KernelProviderProps) {
   const [kernel] = useState(() => createKernel(connection));
   const [localActivitySuspended, setLocalActivitySuspended] = useState(false);
+  const runtimeContextController = kernel.runtimeContext;
+  const runtimeContextSnapshot = useSyncExternalStore(
+    runtimeContextController?.subscribe ?? NOOP_RUNTIME_CONTEXT_SUBSCRIBE,
+    runtimeContextController?.getSnapshot ?? DEFAULT_RUNTIME_CONTEXT_READER,
+    runtimeContextController?.getServerSnapshot ?? DEFAULT_RUNTIME_CONTEXT_READER,
+  );
+  const authGateBlocking = Boolean(
+    runtimeContextController && needsSameOriginAuthGate(runtimeContextSnapshot),
+  );
+
+  useEffect(() => {
+    if (!sessionRuntimeEnabled || !runtimeContextController) {
+      return;
+    }
+    const controller = new AbortController();
+    void runtimeContextController.refresh(controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [runtimeContextController, sessionRuntimeEnabled]);
 
   useEffect(() => {
     let previousSessionId: string | null = kernel.api.getActiveSessionId();
@@ -1698,7 +1743,8 @@ export function KernelProvider({
     }
   }, [connection?.sessionId, kernel]);
 
-  const connectorsSuspended = localActivitySuspended || !sessionRuntimeEnabled;
+  const connectorsSuspended =
+    localActivitySuspended || !sessionRuntimeEnabled || authGateBlocking;
 
   useEffect(() => {
     if (connectorsSuspended) {
@@ -1727,7 +1773,17 @@ export function KernelProvider({
         <PerformanceDiagnosticsConnector kernel={kernel} />
         <Viewport3DResourceLifecycleConnector kernel={kernel} />
         <InstanceTabVisibilityConnector />
-        {children}
+        {authGateBlocking && runtimeContextController ? (
+          <RemoteAuthGate
+            context={runtimeContextSnapshot}
+            controller={runtimeContextController}
+          />
+        ) : (
+          <>
+            {children}
+            <ServerFileBrowserHost kernel={kernel} />
+          </>
+        )}
       </KernelContext.Provider>
     </KernelActivityControlContext.Provider>
   );

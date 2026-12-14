@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import os
 from collections.abc import Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -477,7 +478,16 @@ def load_problem_from_script(
             stack.enter_context(_bind_unavailable_catalog())
         elif material_catalog is not None:
             stack.enter_context(_bind_catalog(material_catalog))
-        world.begin_script_capture(source_path.parent)
+        capture_root = source_path.parent
+        env_session_dir = os.environ.get("FULLMAG_SESSION_DIR")
+        if capture_root.name == ".fullmag" and env_session_dir:
+            try:
+                resolved_session_dir = Path(env_session_dir).resolve()
+                if capture_root.parent == resolved_session_dir:
+                    capture_root = resolved_session_dir
+            except OSError:
+                pass
+        world.begin_script_capture(capture_root)
         stack.callback(world.finish_script_capture)
         world.set_script_capture_lightweight_assets(lightweight_assets)
         if source_bytes is None:

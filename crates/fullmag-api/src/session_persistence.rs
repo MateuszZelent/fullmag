@@ -405,6 +405,7 @@ impl From<PersistedCurrentLiveSnapshot> for SessionStateResponse {
             scene_history: std::collections::VecDeque::new(),
             script_restore_history: std::collections::VecDeque::new(),
             script_revision: 0,
+            session_files_revision: 0,
             script_binding_id: String::new(),
             binding_revision: 0,
         }
@@ -1124,6 +1125,20 @@ pub(crate) struct SessionImportInspectRequest {
     pub fms_base64: String,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub(crate) struct SessionImportFromPathInspectRequest {
+    /// Absolute `.fms` archive path inside `DataRootPolicy` / active `session_dir`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Alias for `path`.
+    #[serde(default)]
+    pub server_path: Option<String>,
+    /// Opaque staging token returned by `POST /v2/persistence/imports/upload`
+    /// or `422 session_archive_requires_import` from `POST /v2/persistence/projects/upload`.
+    #[serde(default)]
+    pub staged_import_token: Option<String>,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct SessionImportInspectResponse {
     pub inspection: SessionInspection,
@@ -1133,6 +1148,23 @@ pub(crate) struct SessionImportInspectResponse {
 pub(crate) struct SessionImportCommitRequest {
     /// Base64-encoded `.fms` file content.
     pub fms_base64: String,
+    /// Requested import behavior. Defaults to a visualization-only restore.
+    #[serde(default)]
+    pub restore_mode: SessionRestoreMode,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub(crate) struct SessionImportFromPathCommitRequest {
+    /// Absolute `.fms` archive path inside `DataRootPolicy` / active `session_dir`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Alias for `path`.
+    #[serde(default)]
+    pub server_path: Option<String>,
+    /// Opaque staging token returned by `POST /v2/persistence/imports/upload`
+    /// or `422 session_archive_requires_import` from `POST /v2/persistence/projects/upload`.
+    #[serde(default)]
+    pub staged_import_token: Option<String>,
     /// Requested import behavior. Defaults to a visualization-only restore.
     #[serde(default)]
     pub restore_mode: SessionRestoreMode,
@@ -2912,15 +2944,17 @@ async fn collect_project_documents(
         persisted.artifacts.clear();
         if let Some(scene) = persisted.scene_document.as_mut() {
             let workspace = &state.current_workspace_root;
+            let session_dir = crate::router_v2::handlers::fs::snapshot_session_dir(snapshot);
+            let fallback_root = session_dir.as_deref().unwrap_or(workspace.as_path());
             let base = crate::imported_geometry_sources::script_asset_root(
                 &snapshot.session.script_path,
-                workspace,
+                fallback_root,
             );
-            let roots = [
-                state.repo_root.clone(),
-                workspace.clone(),
-                PathBuf::from("/user-data"),
-            ];
+            let mut extra_roots = vec![base.clone()];
+            if let Some(ref sd) = session_dir {
+                extra_roots.push(sd.clone());
+            }
+            let roots = crate::imported_geometry_sources::allowed_stl_roots(state, &extra_roots);
             for asset in crate::imported_geometry_sources::capture_and_bundle_stl_sources(
                 scene, &base, &roots,
             )? {
@@ -3028,7 +3062,7 @@ fn accepted_captured_script(store: &SessionStore, accepted: &fullmag_runtime_con
 }
 
 async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExportCapture>) -> Result<Vec<u8>, ApiError> {
-    let (session_id, script_path, scene_document, applied_script, last_synced) = {
+    let (session_id, explicit_session_dir, script_path, scene_document, applied_script, last_synced) = {
         let guard = state.current_live_state.read().await;
         let snapshot = guard
             .as_ref()
@@ -3041,6 +3075,7 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
         let synced = state.last_synced_canonical_script.read().await.clone();
         (
             snapshot.session.session_id.clone(),
+            crate::router_v2::handlers::fs::explicit_session_dir(snapshot),
             PathBuf::from(&snapshot.session.script_path),
             snapshot.scene_document.clone(),
             snapshot.applied_script.clone(),
@@ -3048,8 +3083,9 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
         )
     };
     let (resolved_script_path, origin, _, canonical) =
-        crate::script::resolve_canonical_script_path_with_verified_sync(
+        crate::script::resolve_canonical_script_path_for_session_with_verified_sync(
             &state.current_workspace_root,
+            explicit_session_dir.as_deref(),
             &session_id,
             &script_path,
             last_synced.as_ref(),
@@ -3414,10 +3450,19 @@ pub(crate) async fn export_session_with_context(
     let name = req.name.unwrap_or_else(|| snapshot.session.problem_name.clone());
     let export_profile = FmsExportProfile::for_profile(req.profile);
     let save_target = if save_to_source {
-        Some(resolve_session_output_target(
+        let resolved_target = resolve_session_output_target(
             Path::new(&snapshot.session.script_path),
             requested_target,
-        )?)
+        )?;
+        if state.data_root_policy.is_locked() {
+            let active_session_dir = (!snapshot.session.session_dir.trim().is_empty())
+                .then(|| PathBuf::from(&snapshot.session.session_dir));
+            state.data_root_policy.resolve_new_target(
+                &resolved_target.to_string_lossy(),
+                active_session_dir.as_deref(),
+            )?;
+        }
+        Some(resolved_target)
     } else {
         None
     };
@@ -3554,23 +3599,20 @@ pub(crate) async fn export_session_with_context(
             .commit_run(run_manifest)
             .map_err(|e| ApiError::internal(e.to_string()))?;
     }
-    // Pack to in-memory buffer.
-    let mut buf = Cursor::new(Vec::new());
-    if let Some(capture) = accepted_capture.as_ref() {
-        pack_fms_with_accepted_provenance(
-            &mut buf,
-            &store,
-            &session_manifest,
-            &workspace_manifest,
-            &export_profile,
-            &docs,
-            &opts,
-            &capture.provenance,
-        )
-        .map_err(|e| ApiError::internal(format!("packing accepted .fms: {e}")))?;
-    } else {
-        pack_fms(
-            &mut buf,
+    // When saving directly to `target` without accepted provenance, use HPC-safe local staging
+    // (`pack_fms_via_local_staging_to_target`) so shared HPC filesystems (Lustre/NFS/GPFS) work
+    // in O(1) memory without buffering the entire archive in RAM.
+    let (saved_path, filename, fms_base64, size_bytes) = if let (Some(target), None) =
+        (save_target.as_ref(), accepted_capture.as_ref())
+    {
+        let local_temp_dir = session_store_root(&state).join("temp");
+        std::fs::create_dir_all(&local_temp_dir).map_err(|error| {
+            ApiError::internal(format!("creating local staging export directory: {error}"))
+        })?;
+        let candidate = pick_non_colliding_session_export_target(target)?;
+        let _durability = fullmag_session::pack_fms_via_local_staging_to_target(
+            &local_temp_dir,
+            &candidate,
             &store,
             &session_manifest,
             &workspace_manifest,
@@ -3578,30 +3620,93 @@ pub(crate) async fn export_session_with_context(
             &docs,
             &opts,
         )
-        .map_err(|e| ApiError::internal(format!("packing .fms: {e}")))?;
-    }
-
-    store
-        .commit_session(&session_manifest)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    let fms_bytes = buf.into_inner();
-    let (saved_path, filename) = if let Some(target) = save_target {
-        let (saved_path, filename) = publish_session_archive(&target, &fms_bytes)?;
-        (Some(saved_path.display().to_string()), Some(filename))
+        .map_err(|e| ApiError::internal(format!("packing staged .fms export: {e}")))?;
+        store
+            .commit_session(&session_manifest)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let size_bytes = std::fs::metadata(&candidate)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        let filename = candidate
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("session.fms")
+            .to_string();
+        (
+            Some(candidate.display().to_string()),
+            Some(filename),
+            String::new(),
+            size_bytes,
+        )
     } else {
-        (None, None)
+        let mut buf = Cursor::new(Vec::new());
+        if let Some(capture) = accepted_capture.as_ref() {
+            pack_fms_with_accepted_provenance(
+                &mut buf,
+                &store,
+                &session_manifest,
+                &workspace_manifest,
+                &export_profile,
+                &docs,
+                &opts,
+                &capture.provenance,
+            )
+            .map_err(|e| ApiError::internal(format!("packing accepted .fms: {e}")))?;
+        } else {
+            pack_fms(
+                &mut buf,
+                &store,
+                &session_manifest,
+                &workspace_manifest,
+                &export_profile,
+                &docs,
+                &opts,
+            )
+            .map_err(|e| ApiError::internal(format!("packing .fms: {e}")))?;
+        }
+
+        store
+            .commit_session(&session_manifest)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+        let fms_bytes = buf.into_inner();
+        let (saved_path, filename) = if let Some(target) = save_target {
+            let (saved_path, filename) = publish_session_archive(&target, &fms_bytes)?;
+            (Some(saved_path.display().to_string()), Some(filename))
+        } else {
+            (None, None)
+        };
+        let fms_base64 = session_export_base64(&fms_bytes, saved_path.as_deref());
+        (saved_path, filename, fms_base64, fms_bytes.len())
     };
-    let fms_base64 = session_export_base64(&fms_bytes, saved_path.as_deref());
 
     Ok(Json(SessionExportResponse {
         session_id,
         profile: req.profile,
         fms_base64,
-        size_bytes: fms_bytes.len(),
+        size_bytes,
         saved_path,
         filename,
     }))
+}
+
+fn pick_non_colliding_session_export_target(base: &Path) -> Result<PathBuf, ApiError> {
+    let parent = base
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| ApiError::bad_request("session target path has no parent directory"))?;
+    canonical_directory(parent, "session target parent")?;
+    for suffix in 0..=MAX_SESSION_OUTPUT_COLLISION_ATTEMPTS {
+        let candidate = next_session_output_candidate(base, suffix);
+        validate_path_components(&candidate, "session target path")?;
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(ApiError::conflict(format!(
+        "too many existing session exports beside {}",
+        base.display()
+    )))
 }
 
 fn archive_preflight_error(error: anyhow::Error, operation: &str) -> ApiError {
@@ -3620,11 +3725,40 @@ pub(crate) async fn import_session_inspect(
 ) -> Result<Json<SessionImportInspectResponse>, ApiError> {
     let fms_bytes = base64_decode(&req.fms_base64)
         .map_err(|e| ApiError::bad_request(format!("invalid base64: {e}")))?;
+    inspect_session_archive_from_reader(&state, Cursor::new(&fms_bytes))
+}
 
-    let decoding_root = session_store_root(&state).join("imports");
+/// `POST /v2/persistence/imports/inspections/from-path`
+pub(crate) async fn import_session_inspect_from_path(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SessionImportFromPathInspectRequest>,
+) -> Result<Json<SessionImportInspectResponse>, ApiError> {
+    let session_dir =
+        crate::router_v2::handlers::fs::active_session_dir_for_state(&state, None).await;
+    let (archive_path, _is_staged) = resolve_import_archive_file_path(
+        &state,
+        req.path.as_deref(),
+        req.server_path.as_deref(),
+        req.staged_import_token.as_deref(),
+        session_dir.as_deref(),
+    )?;
+    let state_clone = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let file = open_import_archive_nofollow(&archive_path)?;
+        inspect_session_archive_from_reader(&state_clone, file)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("import inspection task failed: {error}")))?
+}
+
+fn inspect_session_archive_from_reader<R: std::io::Read + std::io::Seek>(
+    state: &AppState,
+    reader: R,
+) -> Result<Json<SessionImportInspectResponse>, ApiError> {
+    let decoding_root = session_store_root(state).join("imports");
     std::fs::create_dir_all(&decoding_root)
         .map_err(|error| ApiError::internal(format!("creating archive decode root: {error}")))?;
-    let staged = preflight_fms_staged(Cursor::new(&fms_bytes), &[], &decoding_root)
+    let staged = preflight_fms_staged(reader, &[], &decoding_root)
         .map_err(|error| archive_preflight_error(error, "invalid_fms_preflight"))?;
     let mut inspection = staged.inspection.clone();
     if staged.session.accepted_provenance_ref.is_some() {
@@ -3648,6 +3782,64 @@ pub(crate) async fn import_session_inspect(
     }
 
     Ok(Json(SessionImportInspectResponse { inspection }))
+}
+
+pub(crate) fn resolve_staged_import_token_path(
+    policy: &crate::data_root::DataRootPolicy,
+    token: &str,
+) -> Result<PathBuf, ApiError> {
+    crate::router_v2::handlers::persistence::server_projects::resolve_staged_import_path(
+        policy, token,
+    )
+}
+
+fn resolve_import_archive_file_path(
+    state: &AppState,
+    path: Option<&str>,
+    server_path: Option<&str>,
+    staged_import_token: Option<&str>,
+    session_dir: Option<&Path>,
+) -> Result<(PathBuf, bool), ApiError> {
+    if let Some(token) = staged_import_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let staged = resolve_staged_import_token_path(&state.data_root_policy, token)?;
+        return Ok((staged, true));
+    }
+    let raw = path
+        .or(server_path)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_session_import_request: provide either path/server_path or staged_import_token",
+            )
+        })?;
+    let resolved = state
+        .data_root_policy
+        .resolve_existing_entry(raw, session_dir)?;
+    Ok((resolved.canonical, false))
+}
+
+fn open_import_archive_nofollow(path: &Path) -> Result<fs::File, ApiError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    opts.open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ApiError::not_found_with_code(
+                "file_not_found",
+                format!("archive '{}' not found", path.display()),
+            )
+        } else {
+            ApiError::internal(format!("failed opening archive '{}': {error}", path.display()))
+        }
+    })
 }
 
 fn json_field_subset(value: &serde_json::Value, fields: &[&str]) -> serde_json::Value {
@@ -4030,9 +4222,97 @@ pub(crate) async fn import_session_commit(
     import_session_commit_with_context(State(state), Json(req), None).await
 }
 
+async fn validate_import_commit_context_before_io(
+    state: &Arc<AppState>,
+    request_context: Option<&crate::types::CurrentLiveRequestContext>,
+) -> Result<(), ApiError> {
+    if let Some(
+        crate::router_v2::middleware::session_target::RequestedSessionTarget::Explicit(target_id),
+    ) = crate::router_v2::middleware::session_target::current_requested_session_target()
+    {
+        let expected_context_id = state.bound_session.context_id;
+        let target_still_bound = state
+            .get_live_session(&target_id)
+            .is_some_and(|ctx| ctx.context_id == expected_context_id);
+        if !target_still_bound {
+            return Err(ApiError::not_found_with_code(
+                "session_not_found",
+                format!("live session '{target_id}' was not found"),
+            ));
+        }
+    }
+    if let Some(context) = request_context {
+        crate::validate_current_live_request_context(state, context).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn import_session_commit_with_context(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SessionImportCommitRequest>,
+    request_context: Option<&crate::types::CurrentLiveRequestContext>,
+) -> Result<Json<SessionImportCommitResponse>, ApiError> {
+    validate_import_commit_context_before_io(&state, request_context).await?;
+    let fms_bytes = base64_decode(&req.fms_base64)
+        .map_err(|e| ApiError::bad_request(format!("invalid base64: {e}")))?;
+    let decoding_root = session_store_root(&state).join("imports");
+    std::fs::create_dir_all(&decoding_root)
+        .map_err(|error| ApiError::internal(format!("creating archive decode root: {error}")))?;
+    let preflight = preflight_fms_staged(
+        Cursor::new(&fms_bytes),
+        &["project/current_live_snapshot.json"],
+        &decoding_root,
+    )
+    .map_err(|error| archive_preflight_error(error, "invalid_fms_preflight"))?;
+    import_session_commit_preflighted(state, preflight, req.restore_mode, request_context).await
+}
+
+/// `POST /v2/sessions/current/persistence/imports/from-path`
+pub(crate) async fn import_session_commit_from_path_with_context(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SessionImportFromPathCommitRequest>,
+    request_context: Option<&crate::types::CurrentLiveRequestContext>,
+) -> Result<Json<SessionImportCommitResponse>, ApiError> {
+    validate_import_commit_context_before_io(&state, request_context).await?;
+    let session_dir =
+        crate::router_v2::handlers::fs::active_session_dir_for_state(&state, None).await;
+    let (archive_path, is_staged) = resolve_import_archive_file_path(
+        &state,
+        req.path.as_deref(),
+        req.server_path.as_deref(),
+        req.staged_import_token.as_deref(),
+        session_dir.as_deref(),
+    )?;
+    let decoding_root = session_store_root(&state).join("imports");
+    let archive_for_preflight = archive_path.clone();
+    let preflight = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&decoding_root).map_err(|error| {
+            ApiError::internal(format!("creating archive decode root: {error}"))
+        })?;
+        let file = open_import_archive_nofollow(&archive_for_preflight)?;
+        preflight_fms_staged(
+            file,
+            &["project/current_live_snapshot.json"],
+            &decoding_root,
+        )
+        .map_err(|error| archive_preflight_error(error, "invalid_fms_preflight"))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("import preflight task failed: {error}")))??;
+
+    let result =
+        import_session_commit_preflighted(state, preflight, req.restore_mode, request_context)
+            .await;
+    if result.is_ok() && is_staged {
+        let _ = fs::remove_file(&archive_path);
+    }
+    result
+}
+
+async fn import_session_commit_preflighted(
+    state: Arc<AppState>,
+    preflight: fullmag_session::FmsStagedPreflight,
+    restore_mode: SessionRestoreMode,
     request_context: Option<&crate::types::CurrentLiveRequestContext>,
 ) -> Result<Json<SessionImportCommitResponse>, ApiError> {
     let explicit_target = match crate::router_v2::middleware::session_target::current_requested_session_target() {
@@ -4057,21 +4337,6 @@ pub(crate) async fn import_session_commit_with_context(
     if let Some(context) = request_context {
         crate::validate_current_live_request_context(&state, context).await?;
     }
-    let fms_bytes = base64_decode(&req.fms_base64)
-        .map_err(|e| ApiError::bad_request(format!("invalid base64: {e}")))?;
-
-    // The archive, persisted snapshot, presentation migration, and semantic
-    // report must all be valid before opening a SessionStore or mutating live
-    // application state.
-    let decoding_root = session_store_root(&state).join("imports");
-    std::fs::create_dir_all(&decoding_root)
-        .map_err(|error| ApiError::internal(format!("creating archive decode root: {error}")))?;
-    let preflight = preflight_fms_staged(
-        Cursor::new(&fms_bytes),
-        &["project/current_live_snapshot.json"],
-        &decoding_root,
-    )
-    .map_err(|error| archive_preflight_error(error, "invalid_fms_preflight"))?;
     let snapshot_bytes = preflight.read_document("project/current_live_snapshot.json")
         .map_err(|error| ApiError::bad_request(format!("invalid_fms_snapshot: {error}")))?;
     let mut persisted: PersistedCurrentLiveSnapshot = serde_json::from_slice(&snapshot_bytes)
@@ -4091,7 +4356,7 @@ pub(crate) async fn import_session_commit_with_context(
     let mut warnings = preflight.inspection.warnings.clone();
     warnings.extend(compatibility.warnings());
 
-    if matches!(req.restore_mode, SessionRestoreMode::Resume) {
+    if matches!(restore_mode, SessionRestoreMode::Resume) {
         return Err(ApiError::conflict(
             "checkpoint_restore_unsupported: this runtime cannot restore an FMS checkpoint",
         ));
@@ -4194,6 +4459,7 @@ pub(crate) async fn import_session_commit_with_context(
         }
     }
     let published_root = publish_imported_session(&state, &preflight, &persisted, &import_id)?;
+    crate::session_files::ensure_snapshot_has_session_dir(&state.data_root_policy, &mut restored)?;
     let imported_script_path = published_root.join("project/main.py");
     let imported_synced_script = if let Some(ref doc) = restored.scene_document {
         match std::fs::read(&imported_script_path) {
@@ -4409,7 +4675,7 @@ pub(crate) async fn import_session_commit_with_context(
 
     Ok(Json(SessionImportCommitResponse {
         session_id: preflight.session.session_id.clone(),
-        restore_mode: req.restore_mode,
+        restore_mode,
         restore_class: preflight.inspection.restore_class,
         warnings,
         compatibility,
@@ -7889,7 +8155,33 @@ fn resolve_session_artifact_ref(
             "artifact_ref must not contain parent-directory components",
         ));
     }
-    Ok(std::path::PathBuf::from(&snapshot.session.artifact_dir).join(relative))
+    let artifact_dir = snapshot.session.artifact_dir.trim();
+    let session_dir = snapshot.session.session_dir.trim();
+    if artifact_dir.is_empty() && session_dir.is_empty() {
+        return Err(ApiError::not_found(
+            "active session has no artifact_dir or session_dir",
+        ));
+    }
+    if !artifact_dir.is_empty() {
+        let candidate = std::path::PathBuf::from(artifact_dir).join(relative);
+        if candidate.exists() || session_dir.is_empty() {
+            return Ok(candidate);
+        }
+    }
+    if !session_dir.is_empty() {
+        let candidate = crate::data_root::DataRootPolicy::resolve_relative_in_dir(
+            std::path::Path::new(session_dir),
+            &relative.to_string_lossy().replace('\\', "/"),
+        )?;
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    if !artifact_dir.is_empty() {
+        Ok(std::path::PathBuf::from(artifact_dir).join(relative))
+    } else {
+        Ok(std::path::PathBuf::from(session_dir).join(relative))
+    }
 }
 
 fn bump_live_field_revisions(snapshot: &mut SessionStateResponse, quantity_id: &str) {

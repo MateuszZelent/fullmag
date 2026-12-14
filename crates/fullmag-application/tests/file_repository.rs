@@ -1,6 +1,6 @@
 use fullmag_application::{
-    FileProjectRepository, OpaqueDocument, ProjectEnvelope, ProjectId, ProjectRepository,
-    ProjectSource, ProjectTarget, RawJsonEnvelope, RepositoryCommitRequest,
+    CommitOverwritePolicy, FileProjectRepository, OpaqueDocument, ProjectEnvelope, ProjectId,
+    ProjectRepository, ProjectSource, ProjectTarget, RawJsonEnvelope, RepositoryCommitRequest,
 };
 use serde_json::json;
 use std::fs;
@@ -44,6 +44,7 @@ fn commit_create(
             expected_revision: None,
             client_intent_id: Some("test-create".into()),
             save_as: false,
+            overwrite_policy: CommitOverwritePolicy::CreateOnly,
         })
         .unwrap();
 }
@@ -160,6 +161,7 @@ fn stale_revision_and_create_only_conflicts_do_not_replace_target() {
         expected_revision: Some(99),
         client_intent_id: None,
         save_as: false,
+        overwrite_policy: CommitOverwritePolicy::UpdateExistingSameProject,
     });
     assert!(stale.is_err());
     assert_eq!(fs::read(&path).unwrap(), original);
@@ -171,6 +173,7 @@ fn stale_revision_and_create_only_conflicts_do_not_replace_target() {
         expected_revision: None,
         client_intent_id: None,
         save_as: true,
+        overwrite_policy: CommitOverwritePolicy::CreateOnly,
     });
     assert!(create_only.is_err());
     assert_eq!(fs::read(&path).unwrap(), original);
@@ -198,6 +201,7 @@ fn second_writer_is_rejected_before_publication() {
             expected_revision: Some(0),
             client_intent_id: Some("second-writer".into()),
             save_as: false,
+            overwrite_policy: CommitOverwritePolicy::UpdateExistingSameProject,
         })
         .expect_err("a second writer must be rejected before publication");
 
@@ -264,6 +268,7 @@ fn legacy_session_is_migrated_to_new_target_without_mutating_original() {
             expected_revision: None,
             client_intent_id: None,
             save_as: true,
+            overwrite_policy: CommitOverwritePolicy::CreateOnly,
         })
         .unwrap();
     assert!(result.source_hash.is_some());

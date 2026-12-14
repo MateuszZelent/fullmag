@@ -1134,10 +1134,20 @@ function resolveBrowserStorage(explicit?: StorageLike): StorageLike | null {
   return null;
 }
 
-export function loadRecentFoldersFromStorage(explicit?: StorageLike): RecentFolderEntry[] {
+function recentFoldersStorageKey(apiBaseUrl?: string | null): string {
+  const normalized = apiBaseUrl?.trim().replace(/\/+$/, "");
+  return normalized
+    ? `${RECENT_FOLDERS_STORAGE_KEY}::${normalized}`
+    : RECENT_FOLDERS_STORAGE_KEY;
+}
+
+export function loadRecentFoldersFromStorage(
+  explicit?: StorageLike,
+  apiBaseUrl?: string | null,
+): RecentFolderEntry[] {
   const storage = resolveBrowserStorage(explicit);
   if (!storage) return [];
-  const raw = storage.getItem(RECENT_FOLDERS_STORAGE_KEY);
+  const raw = storage.getItem(recentFoldersStorageKey(apiBaseUrl));
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -1157,15 +1167,16 @@ export function loadRecentFoldersFromStorage(explicit?: StorageLike): RecentFold
 export function saveRecentFolderToStorage(
   entry: RecentFolderEntry,
   explicit?: StorageLike,
+  apiBaseUrl?: string | null,
 ): RecentFolderEntry[] {
-  const existing = loadRecentFoldersFromStorage(explicit).filter(
+  const existing = loadRecentFoldersFromStorage(explicit, apiBaseUrl).filter(
     (item) => item.path !== entry.path,
   );
   const next = [entry, ...existing].slice(0, MAX_RECENT_FOLDERS);
   const storage = resolveBrowserStorage(explicit);
   if (storage) {
     try {
-      storage.setItem(RECENT_FOLDERS_STORAGE_KEY, JSON.stringify(next));
+      storage.setItem(recentFoldersStorageKey(apiBaseUrl), JSON.stringify(next));
     } catch {
       // Quota errors never block opening a folder.
     }

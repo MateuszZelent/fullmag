@@ -695,8 +695,13 @@ pub(crate) fn test_app_state() -> Arc<AppState> {
         now_ms,
         shared_realtime_hook.clone(),
     ));
+    let test_policy_workspace = std::env::temp_dir().join("fullmag-api-test-workspace");
     Arc::new(AppState {
         api_started_at: std::time::Instant::now(),
+        server_config: crate::server_mode::ServerRuntimeConfig::local_default(),
+        data_root_policy: Arc::new(crate::data_root::DataRootPolicy::local_for_workspace(
+            &test_policy_workspace,
+        )),
         development_admission: Default::default(),
         development_restored_authoring: Default::default(),
         development_backend: crate::router_v2::handlers::platform::development_backend::DevelopmentBackendConfig::Disabled,
@@ -775,6 +780,7 @@ pub(crate) async fn test_app_state_with_live_session() -> Arc<AppState> {
         resolved_cpu_threads: None,
         resolved_fallback: None,
         fem_crossover_decision: None,
+        session_dir: String::new(),
         artifact_dir: ".".into(),
         started_at_unix_ms: 1_700_000_000_000,
         finished_at_unix_ms: 0,
@@ -837,6 +843,7 @@ pub(crate) async fn test_app_state_with_live_session() -> Arc<AppState> {
         script_revision: 0,
         script_binding_id: String::new(),
         binding_revision: 0,
+        session_files_revision: 0,
     };
 
     *state.current_live_state.write().await = Some(snapshot);
@@ -3429,6 +3436,7 @@ async fn test_router_with_session_state_and_artifact_dir() -> (axum::Router, Arc
         resolved_cpu_threads: None,
         resolved_fallback: None,
         fem_crossover_decision: None,
+        session_dir: String::new(),
         artifact_dir: artifact_dir.display().to_string(),
         started_at_unix_ms: 1_700_000_000_000,
         finished_at_unix_ms: 0,
@@ -3491,6 +3499,7 @@ async fn test_router_with_session_state_and_artifact_dir() -> (axum::Router, Arc
         script_revision: 0,
         script_binding_id: String::new(),
         binding_revision: 0,
+        session_files_revision: 0,
     };
 
     *state.current_live_state.write().await = Some(snapshot);
@@ -3537,6 +3546,10 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
     ));
     let state = Arc::new(AppState {
         api_started_at: std::time::Instant::now(),
+        server_config: crate::server_mode::ServerRuntimeConfig::local_default(),
+        data_root_policy: Arc::new(crate::data_root::DataRootPolicy::local_for_workspace(
+            &repo_root,
+        )),
         development_admission: Default::default(),
         development_restored_authoring: Default::default(),
         development_backend: crate::router_v2::handlers::platform::development_backend::DevelopmentBackendConfig::Disabled,
@@ -3609,6 +3622,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         resolved_cpu_threads: None,
         resolved_fallback: None,
         fem_crossover_decision: None,
+        session_dir: String::new(),
         artifact_dir: repo_root.join("artifacts").display().to_string(),
         started_at_unix_ms: 1_700_000_000_000,
         finished_at_unix_ms: 0,
@@ -3708,6 +3722,7 @@ async fn test_router_with_session_store_state() -> (axum::Router, Arc<AppState>,
         script_revision: 0,
         script_binding_id: String::new(),
         binding_revision: 0,
+        session_files_revision: 0,
     };
 
     *state.current_live_state.write().await = Some(snapshot);
@@ -38520,6 +38535,7 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         simulation_preparation_revision: 1,
         scene_revision: Some(1),
         script_revision: 1,
+        session_files_revision: 1,
         visualization_state_revision: 1,
     })
     .expect("revision map should serialize")
@@ -38561,6 +38577,7 @@ async fn asyncapi_document_matches_realtime_rust_schema_names() {
         RealtimeResourceName::PlanarFields,
         RealtimeResourceName::Events,
         RealtimeResourceName::Script,
+        RealtimeResourceName::SessionFiles,
         RealtimeResourceName::VisualizationState,
         RealtimeResourceName::VisualizationClientAcks,
     ]
@@ -49671,6 +49688,7 @@ fn openapi_v2_exposes_professional_session_tree() {
         tag_names,
         vec![
             "platform",
+            "server_fs",
             "sessions",
             "model",
             "meshing",
@@ -58646,6 +58664,11 @@ async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
     // Include characters like '=', '+', '/', and spaces to prove b64url subprotocol handles arbitrary secrets.
     let raw_token = "hpc-secret/token+with=chars 42";
     let token: Option<Arc<str>> = Some(Arc::from(raw_token));
+    let auth_state = crate::router_v2::middleware::auth::BearerAuthState {
+        expected_token: token,
+        server_mode: crate::server_mode::ServerDeploymentMode::Local,
+        static_ui_enabled: true,
+    };
     let app = crate::router_v2::build_v2_app(state)
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .route(
@@ -58653,7 +58676,7 @@ async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
             axum::routing::post(|| async { "ok" }),
         )
         .layer(axum::middleware::from_fn_with_state(
-            token,
+            auth_state,
             crate::router_v2::middleware::auth::bearer_auth_middleware,
         ));
 
@@ -58760,7 +58783,11 @@ async fn bearer_auth_middleware_enforces_token_on_v2_http_and_ws() {
     // Legacy raw WS subprotocol fallback still works for ASCII-safe tokens
     let ascii_app = crate::router_v2::build_v2_app(test_app_state()).layer(
         axum::middleware::from_fn_with_state(
-            Some(Arc::<str>::from("hpc-secret-token")),
+            crate::router_v2::middleware::auth::BearerAuthState {
+                expected_token: Some(Arc::<str>::from("hpc-secret-token")),
+                server_mode: crate::server_mode::ServerDeploymentMode::Local,
+                static_ui_enabled: true,
+            },
             crate::router_v2::middleware::auth::bearer_auth_middleware,
         ),
     );
@@ -60525,6 +60552,7 @@ async fn multi_session_closed_tx_send_replace_survives_zero_receiver_delete_and_
     let del_status = crate::router_v2::handlers::sessions::delete_session(
         axum::extract::State(state.clone()),
         axum::extract::Path(id_a.clone()),
+        axum::extract::Query(crate::schemas::session_files::DeleteSessionQuery::default()),
     )
     .await
     .expect("DELETE session A should succeed");
@@ -64588,6 +64616,7 @@ async fn concurrent_sessions_sample_dot_1_and_sample_underscore_1_never_collide_
                     resolved_cpu_threads: None,
                     resolved_fallback: None,
                     fem_crossover_decision: None,
+                    session_dir: String::new(),
                     artifact_dir: ".".into(),
                     started_at_unix_ms: 1_700_000_000_000,
                     finished_at_unix_ms: 0,
@@ -64644,6 +64673,7 @@ async fn concurrent_sessions_sample_dot_1_and_sample_underscore_1_never_collide_
                 script_revision: 0,
                 script_binding_id: String::new(),
                 binding_revision: 0,
+                session_files_revision: 0,
             };
             snap.ensure_script_binding_identity(&state.current_workspace_root);
             *ctx.current_live_state.write().await = Some(snap);
@@ -65395,6 +65425,7 @@ async fn stale_session_scope_returns_consistent_409_request_context_stale_when_r
         resolved_cpu_threads: None,
         resolved_fallback: None,
         fem_crossover_decision: None,
+        session_dir: String::new(),
         artifact_dir: ".".into(),
         started_at_unix_ms: 1_700_000_000_000,
         finished_at_unix_ms: 0,
@@ -65717,6 +65748,7 @@ async fn gpu_reservation_delete_session_and_restart_reconciliation_never_leak_gp
                 resolved_cpu_threads: None,
                 resolved_fallback: None,
                 fem_crossover_decision: None,
+                session_dir: String::new(),
                 artifact_dir: ".".into(),
                 started_at_unix_ms: 1_700_000_000_000,
                 finished_at_unix_ms: 0,
@@ -65773,6 +65805,7 @@ async fn gpu_reservation_delete_session_and_restart_reconciliation_never_leak_gp
             script_revision: 0,
             script_binding_id: String::new(),
             binding_revision: 0,
+            session_files_revision: 0,
         };
         *restarted_ctx.current_live_state.write().await = Some(snap);
     }

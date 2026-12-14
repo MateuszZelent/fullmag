@@ -37,6 +37,11 @@ pub use playback::{
     SavedPlaybackStage,
 };
 pub use project_detail::inspect_project;
+pub use provenance::{
+    carry_thumbnail, record_preview, record_run, record_save, set_document, stamp_envelope,
+    validate_preview, MAX_INLINE_THUMBNAIL_BYTES, PNG_SIGNATURE, PREVIEW_COLOURINGS,
+    PROVENANCE_PATH, RUN_STATUSES, THUMBNAIL_PATH,
+};
 pub use result_detail::{display_path, inspect_result, is_result_dir, read_layout, Layout};
 pub use script_detail::{apply_python_inspection, inspect_script};
 

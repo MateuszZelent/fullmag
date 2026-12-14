@@ -30,6 +30,9 @@ interface StudyInspectorPanelState {
   importError: string | null;
   importFileName: string | null;
   importFmsBase64: string | null;
+  importServerPath?: string | null;
+  importStagedToken?: string | null;
+  importUploadProgress?: number | null;
   importInspection: SessionImportInspectResponse["inspection"] | null;
   importInspecting: boolean;
   importRestoreMode: string;
@@ -82,9 +85,12 @@ type StudyInspectorPanelAction =
   | { type: "setSelectedCommandId"; commandId: string | null }
   | { type: "setSelectedRestoreCheckpointId"; checkpointId: string | null }
   | { type: "prepareImportFile"; fileName: string | null }
+  | { type: "setImportUploadProgress"; progress: number | null }
   | {
       type: "importInspectSuccess";
-      fmsBase64: string;
+      fmsBase64?: string | null;
+      serverPath?: string | null;
+      stagedImportToken?: string | null;
       inspection: SessionImportInspectResponse["inspection"];
     }
   | { type: "importInspectFailure"; message: string };
@@ -103,6 +109,9 @@ export const STUDY_INSPECTOR_INITIAL_STATE: StudyInspectorPanelState = {
   importError: null,
   importFileName: null,
   importFmsBase64: null,
+  importServerPath: null,
+  importStagedToken: null,
+  importUploadProgress: null,
   importInspection: null,
   importInspecting: false,
   importRestoreMode: "resume",
@@ -315,14 +324,25 @@ export function studyInspectorPanelReducer(
         importError: null,
         importFileName: action.fileName,
         importFmsBase64: null,
+        importServerPath: null,
+        importStagedToken: null,
+        importUploadProgress: null,
         importInspection: null,
         importInspecting: action.fileName !== null,
+      };
+    case "setImportUploadProgress":
+      return {
+        ...state,
+        importUploadProgress: action.progress,
       };
     case "importInspectSuccess":
       return {
         ...state,
         importError: null,
-        importFmsBase64: action.fmsBase64,
+        importFmsBase64: action.fmsBase64 ?? null,
+        importServerPath: action.serverPath ?? null,
+        importStagedToken: action.stagedImportToken ?? null,
+        importUploadProgress: null,
         importInspection: action.inspection,
         importInspecting: false,
         importRestoreMode: action.inspection.restore_class ?? "resume",
@@ -331,6 +351,7 @@ export function studyInspectorPanelReducer(
       return {
         ...state,
         importError: action.message,
+        importUploadProgress: null,
         importInspecting: false,
       };
   }

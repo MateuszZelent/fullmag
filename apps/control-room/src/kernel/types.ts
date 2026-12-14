@@ -33,6 +33,12 @@ import type { ModeCompositionController } from "./visualization/ModeCompositionC
 import type { VisualizationDebugController } from "./visualization/VisualizationDebugController";
 import type { VisualizationRegistrySyncController } from "./visualization/VisualizationRegistrySyncController";
 import type { ProjectDocumentController } from "./persistence/ProjectDocumentController";
+import type { RuntimeContextController } from "./runtime/runtimeContext";
+import type {
+  ServerFileBrowserHost,
+  ServerFileBrowserRequest,
+  ServerFileBrowserSelection,
+} from "./runtime/serverFileBrowserBridge";
 
 export type SlotId =
   | "app-menu"
@@ -97,6 +103,12 @@ export interface KernelApi {
   readonly modules: ModuleRegistry;
   readonly objectMoveTool: ObjectMoveToolController;
   readonly projectDocument?: ProjectDocumentController;
+  readonly runtimeContext?: RuntimeContextController;
+  readonly hasServerFileBrowserHost?: () => boolean;
+  readonly registerServerFileBrowserHost?: (host: ServerFileBrowserHost) => () => void;
+  readonly requestServerFileBrowser?: (
+    request: ServerFileBrowserRequest,
+  ) => Promise<ServerFileBrowserSelection | null>;
   readonly realtime: RealtimeInvalidationBridge;
   readonly realtimeConnection: RealtimeConnectionController;
   readonly resources: ResourceInvalidationController;

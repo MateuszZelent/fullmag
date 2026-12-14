@@ -195,7 +195,11 @@ export function generateBibtex(input: BibtexInput): string {
 }
 
 /** Ask the desktop host. `unavailable` is a host without the command, not a failure. */
-export async function readProvenance(path: string): Promise<ProvenanceState> {
+export async function readProvenance(
+  path: string,
+  options?: { readonly canUseLocalDesktopFs?: boolean },
+): Promise<ProvenanceState> {
+  if (options?.canUseLocalDesktopFs === false) return { kind: "unavailable" };
   const invoke = tauriInvoke();
   if (!invoke) return { kind: "unavailable" };
   try {

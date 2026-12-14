@@ -17,7 +17,9 @@ use axum::{
     Json,
 };
 
+use crate::data_root::DataRootPolicy;
 use crate::error::ApiError;
+use crate::router_v2::handlers::fs::active_session_dir_for_state;
 use crate::router_v2::handlers::analysis::hysteresis::{
     read_hysteresis_branches_in_dir, read_hysteresis_metrics_in_dir,
     read_hysteresis_minor_loops_in_dir, read_hysteresis_point_by_id_in_dir,
@@ -227,6 +229,61 @@ pub(crate) fn canonicalize_validated_host_entry(raw: &str) -> Result<PathBuf, Ap
     }
 }
 
+/// Variant of `canonicalize_validated_host_path` enforcing `DataRootPolicy`
+/// (+ optional active `session_dir` and `submit_store_root`) when locked.
+pub(crate) fn canonicalize_host_path_with_policy(
+    raw: &str,
+    expect_dir: bool,
+    policy: &DataRootPolicy,
+    session_dir: Option<&Path>,
+    submit_store_root: Option<&Path>,
+) -> Result<PathBuf, ApiError> {
+    let canonical = canonicalize_validated_host_path(raw, expect_dir)?;
+    ensure_canonical_allowed_for_analysis(&canonical, policy, session_dir, submit_store_root)?;
+    Ok(canonical)
+}
+
+/// Variant of `canonicalize_validated_host_entry` enforcing `DataRootPolicy`
+/// (+ optional active `session_dir` and `submit_store_root`) when locked.
+pub(crate) fn canonicalize_host_entry_with_policy(
+    raw: &str,
+    policy: &DataRootPolicy,
+    session_dir: Option<&Path>,
+    submit_store_root: Option<&Path>,
+) -> Result<PathBuf, ApiError> {
+    let canonical = canonicalize_validated_host_entry(raw)?;
+    ensure_canonical_allowed_for_analysis(&canonical, policy, session_dir, submit_store_root)?;
+    Ok(canonical)
+}
+
+fn ensure_canonical_allowed_for_analysis(
+    canonical: &Path,
+    policy: &DataRootPolicy,
+    session_dir: Option<&Path>,
+    submit_store_root: Option<&Path>,
+) -> Result<(), ApiError> {
+    if !policy.is_locked() {
+        return Ok(());
+    }
+    if policy.is_path_within_policy(canonical, session_dir) {
+        return Ok(());
+    }
+    if let Some(store_root) = submit_store_root {
+        let canonical_store = fs::canonicalize(store_root).unwrap_or_else(|_| store_root.to_path_buf());
+        if canonical.starts_with(&canonical_store) {
+            return Ok(());
+        }
+    }
+    Err(ApiError::with_status_and_code(
+        StatusCode::FORBIDDEN,
+        "path_outside_data_root",
+        format!(
+            "path '{}' lies outside the server data_root policy",
+            canonical.display()
+        ),
+    ))
+}
+
 // ============================================================================
 // Run / Folder Resolution Helper (Sessionless-First)
 // ============================================================================
@@ -305,7 +362,14 @@ pub(crate) async fn resolve_run_or_folder_artifact_dir(
     project_id: Option<&str>,
 ) -> Result<PathBuf, ApiError> {
     if let Some(raw_folder) = folder_path.map(str::trim).filter(|p| !p.is_empty()) {
-        let canonical = canonicalize_validated_host_path(raw_folder, true)?;
+        let session_dir = active_session_dir_for_state(state, None).await;
+        let canonical = canonicalize_host_path_with_policy(
+            raw_folder,
+            true,
+            &state.data_root_policy,
+            session_dir.as_deref(),
+            state.submit_store_root.as_deref(),
+        )?;
         if let Some(resolved) = resolve_saved_run_candidate(&canonical) {
             return Ok(resolved);
         }
@@ -1391,7 +1455,13 @@ async fn resolve_table_source_path(
     project_id: Option<&str>,
 ) -> Result<Option<PathBuf>, ApiError> {
     if let Some(raw_path) = folder_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let canonical = canonicalize_validated_host_entry(raw_path)?;
+        let session_dir = active_session_dir_for_state(state, None).await;
+        let canonical = canonicalize_host_entry_with_policy(
+            raw_path,
+            &state.data_root_policy,
+            session_dir.as_deref(),
+            state.submit_store_root.as_deref(),
+        )?;
         return Ok(Some(canonical));
     }
     match resolve_run_or_folder_artifact_dir(state, run_id, None, project_id).await {
@@ -1716,9 +1786,17 @@ pub async fn get_sessionless_run_table_rows(
     tag = "analysis"
 )]
 pub async fn get_analysis_sidecar(
+    State(state): State<Arc<AppState>>,
     Query(query): Query<AnalysisSidecarQuery>,
 ) -> Result<Json<AnalysisSidecarDocument>, ApiError> {
-    let folder = canonicalize_validated_host_path(&query.folder_path, true)?;
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    let folder = canonicalize_host_path_with_policy(
+        &query.folder_path,
+        true,
+        &state.data_root_policy,
+        session_dir.as_deref(),
+        state.submit_store_root.as_deref(),
+    )?;
     let doc = tokio::task::spawn_blocking(move || read_sidecar_document(&folder))
         .await
         .map_err(|error| ApiError::internal(format!("sidecar read task failed: {error}")))??;
@@ -1733,15 +1811,23 @@ pub async fn get_analysis_sidecar(
     responses(
         (status = 200, description = "Saved folder analysis sidecar document", body = AnalysisSidecarDocument),
         (status = 400, description = "Invalid folder path or sidecar payload"),
-        (status = 403, description = "Folder is read-only or not writable"),
+        (status = 403, description = "Folder is read-only, outside data_root, or not writable"),
     ),
     tag = "analysis"
 )]
 pub async fn put_analysis_sidecar(
+    State(state): State<Arc<AppState>>,
     Query(query): Query<AnalysisSidecarQuery>,
     Json(mut document): Json<AnalysisSidecarDocument>,
 ) -> Result<Json<AnalysisSidecarDocument>, ApiError> {
-    let folder = canonicalize_validated_host_path(&query.folder_path, true)?;
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    let folder = canonicalize_host_path_with_policy(
+        &query.folder_path,
+        true,
+        &state.data_root_policy,
+        session_dir.as_deref(),
+        state.submit_store_root.as_deref(),
+    )?;
     if document.schema_version.trim().is_empty() {
         document.schema_version = "1".to_string();
     }

@@ -33,6 +33,7 @@ function defaultExpandedIds(): ExpandedIdsByTab {
     "helper",
     "errors",
     "script-outline",
+    "session-files",
   ];
   const result = {} as ExpandedIdsByTab;
   for (const tab of tabs) {

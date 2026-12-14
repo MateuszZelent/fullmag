@@ -12,7 +12,10 @@ import {
   ANALYZE_VIEWPORT_MODULE_ID,
   useAnalysisContextSelector,
 } from "@/kernel/analysis";
-import { DeleteObjectImpactDialogHost } from "@/modules/inspector/public";
+import {
+  DeleteObjectImpactDialogHost,
+  ImportStlDialogHost,
+} from "@/modules/inspector/public";
 import { Button } from "@/shared/ui/Button";
 import { ToastHost } from "@/shared/ui/Toast";
 
@@ -436,6 +439,7 @@ function UnifiedWorkspaceShell({
             onStageRecoveryChange={onStageRecoveryChange}
           >
             <DeleteObjectImpactDialogHost />
+            <ImportStlDialogHost />
             <StlImportLimitDialogHost />
             <ScriptAuthoringSessionBridge />
           </LiveSimulationStartupOverlayHost>
@@ -581,7 +585,11 @@ function StartScreenLoadingFallback({
   );
 }
 
-export function ActiveWorkspaceShell() {
+export function ActiveWorkspaceShell({
+  mode = "live-session",
+}: {
+  readonly mode?: WorkspaceSessionMode;
+} = {}) {
   const kernel = useKernel();
   const [stageRecovery, setStageRecovery] =
     useState<StageRecoveryResourceState | null>(null);
@@ -596,7 +604,7 @@ export function ActiveWorkspaceShell() {
   return (
     <StageRecoveryResourceContext.Provider value={stageRecovery}>
       <UnifiedWorkspaceShell
-        mode="live-session"
+        mode={mode}
         onStageRecoveryChange={handleStageRecoveryChange}
       />
       <KernelNotificationBridge bus={kernel.bus} />
@@ -626,10 +634,17 @@ function RuntimeDegradedBanner({
       if (document.visibilityState === "visible") refetchHealth();
     };
     document.addEventListener("visibilitychange", refreshVisible);
-    const timer = degraded ? window.setInterval(refreshVisible, 5_000) : undefined;
     return () => {
       document.removeEventListener("visibilitychange", refreshVisible);
-      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [refetchHealth]);
+  useEffect(() => {
+    if (!degraded) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") refetchHealth();
+    }, 5_000);
+    return () => {
+      clearInterval(timer);
     };
   }, [degraded, refetchHealth]);
   const runtimeService = usePlatformRuntimeServiceResource({

@@ -43,6 +43,7 @@ mod export_antenna_source_preparation;
 mod scratch_runtime;
 mod script_inspect;
 mod script_launch;
+mod serve;
 mod simulation_preparation;
 mod solver_profile_persistence;
 mod stage_heartbeat;
@@ -343,6 +344,7 @@ fn main() -> Result<()> {
             println!("- reference LLG + exchange engine: CPU/FDM slice");
             println!("- CUDA FDM backend: native source present, calibration still in progress");
         }
+        Command::Serve(serve_cli) => serve::run(serve_cli)?,
         Command::Ui(ui) => launch_ui(ui)?,
         Command::Runtime(RuntimeCommand::Doctor) => {
             let runtimes_dir = crate::control_room::repo_root().join("runtimes");
@@ -1300,6 +1302,7 @@ fn direct_run_summary(
 fn is_script_mode(raw_args: &[OsString]) -> bool {
     const SUBCOMMANDS: &[&str] = &[
         "doctor",
+        "serve",
         "ui",
         "runtime",
         "example-ir",

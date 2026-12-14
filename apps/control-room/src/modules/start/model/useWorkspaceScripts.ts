@@ -2,6 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { canUseLocalDesktopFs } from "@/kernel/runtime/runtimeContext";
+import { useOptionalRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
+
 import {
   forgetWorkspaceItem,
   listWorkspace,
@@ -79,7 +82,14 @@ function toState(error: unknown): WorkspaceScriptsState {
 }
 
 export function useWorkspaceScripts(): WorkspaceScriptsController {
-  const [state, setState] = useState<WorkspaceScriptsState>({ kind: "loading" });
+  const runtimeContext = useOptionalRuntimeContext();
+  const desktopBlocked =
+    runtimeContext !== null && !canUseLocalDesktopFs(runtimeContext);
+  const [state, setState] = useState<WorkspaceScriptsState>(
+    desktopBlocked
+      ? { kind: "unavailable", reason: "Local desktop workspace scripts are disabled for remote/web backends." }
+      : { kind: "loading" },
+  );
   const [announcement, setAnnouncement] = useState("");
   const alive = useRef(true);
   // Only the newest read may write the state: a slow older answer is dropped.
@@ -87,6 +97,7 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
   const lastRead = useRef(0);
 
   const refresh = useCallback(async () => {
+    if (desktopBlocked) return;
     const mine = ++generation.current;
     lastRead.current = Date.now();
     let next: WorkspaceScriptsState;
@@ -104,10 +115,15 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
     if (!alive.current || mine !== generation.current) return;
     // A failed re-read keeps a list that is already on screen.
     setState((previous) => (next.kind === "error" && previous.kind === "ready" ? previous : next));
-  }, []);
+  }, [desktopBlocked]);
 
   useEffect(() => {
     alive.current = true;
+    if (desktopBlocked) {
+      return () => {
+        alive.current = false;
+      };
+    }
     void refresh();
     const onFocus = () => {
       if (Date.now() - lastRead.current >= FOCUS_REFRESH_MIN_MS) void refresh();
@@ -122,11 +138,17 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [refresh]);
+  }, [desktopBlocked, refresh]);
+
+  const desktopBlockedMessage =
+    "Local desktop workspace scripts are disabled for remote/web backends.";
 
   /** Runs an action, re-reads the list, and turns a failure into a message. */
   const act = useCallback(
     async (run: () => Promise<unknown>, failure: string, done?: string): Promise<string | null> => {
+      if (desktopBlocked) {
+        return `${failure}: ${desktopBlockedMessage}`;
+      }
       try {
         await run();
       } catch (error) {
@@ -138,7 +160,7 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
       await refresh();
       return null;
     },
-    [refresh],
+    [desktopBlocked, refresh],
   );
 
   const pin = useCallback(
@@ -164,6 +186,9 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
 
   const reveal = useCallback(
     async (id: number) => {
+      if (desktopBlocked) {
+        return `Could not reveal the script: ${desktopBlockedMessage}`;
+      }
       try {
         await revealWorkspaceItem(id);
         return null;
@@ -171,10 +196,13 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
         return `Could not reveal the script: ${describe(error)}`;
       }
     },
-    [],
+    [desktopBlocked],
   );
 
   const pickAndOpen = useCallback(async () => {
+    if (desktopBlocked) {
+      return { item: null, failure: desktopBlockedMessage };
+    }
     try {
       const item = await openScriptDialog();
       if (item) {
@@ -187,10 +215,13 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
       if (alive.current) setAnnouncement(failure);
       return { item: null, failure };
     }
-  }, [refresh]);
+  }, [desktopBlocked, refresh]);
 
   const saveNew = useCallback(
     async (request: ScriptSaveRequest): Promise<ScriptSaveOutcome> => {
+      if (desktopBlocked) {
+        return { kind: "failed", message: desktopBlockedMessage };
+      }
       try {
         const item = await saveNewScript(request);
         if (!item) return { kind: "cancelled" };
@@ -203,16 +234,22 @@ export function useWorkspaceScripts(): WorkspaceScriptsController {
         return { kind: "failed", message };
       }
     },
-    [refresh],
+    [desktopBlocked, refresh],
   );
 
-  const readText = useCallback(async (id: number) => {
-    try {
-      return { text: (await readScriptText(id)).text };
-    } catch (error) {
-      return { failure: `Could not read the script: ${describe(error)}` };
-    }
-  }, []);
+  const readText = useCallback(
+    async (id: number) => {
+      if (desktopBlocked) {
+        return { failure: desktopBlockedMessage };
+      }
+      try {
+        return { text: (await readScriptText(id)).text };
+      } catch (error) {
+        return { failure: `Could not read the script: ${describe(error)}` };
+      }
+    },
+    [desktopBlocked],
+  );
 
   return {
     state,
@@ -244,15 +281,19 @@ export const HISTORY_LIMIT = 8;
  * history follows the list without a timer of its own.
  */
 export function useScriptHistory(id: number | null, refreshKey: string): ScriptHistoryState {
+  const runtimeContext = useOptionalRuntimeContext();
+  const desktopBlocked =
+    runtimeContext !== null && !canUseLocalDesktopFs(runtimeContext);
+  const effectiveId = desktopBlocked ? null : id;
   const [state, setState] = useState<ScriptHistoryState>(
-    id === null ? { kind: "unavailable" } : { kind: "loading" },
+    effectiveId === null ? { kind: "unavailable" } : { kind: "loading" },
   );
 
   useEffect(() => {
     // A script the desktop host has no record of has no desktop history.
-    if (id === null) return undefined;
+    if (effectiveId === null) return undefined;
     let current = true;
-    void workspaceHistory(id, HISTORY_LIMIT).then(
+    void workspaceHistory(effectiveId, HISTORY_LIMIT).then(
       (events) => {
         if (current) setState({ kind: "ready", events });
       },
@@ -271,7 +312,7 @@ export function useScriptHistory(id: number | null, refreshKey: string): ScriptH
     return () => {
       current = false;
     };
-  }, [id, refreshKey]);
+  }, [effectiveId, refreshKey]);
 
-  return state;
+  return effectiveId === null ? { kind: "unavailable" } : state;
 }

@@ -90,7 +90,7 @@ async fn load_current_surface(
     object_id: &str,
 ) -> Result<(CurrentLiveRequestContext, LoadedSurface), ApiError> {
     let context = crate::capture_current_live_read_context(state).await?;
-    let (scene, script_path, imported_read_only) = {
+    let (scene, script_path, session_dir, imported_read_only) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
             .as_ref()
@@ -102,6 +102,7 @@ async fn load_current_surface(
                 .clone()
                 .ok_or_else(|| ApiError::not_found("no materialized authoring scene"))?,
             snapshot.session.script_path.clone(),
+            crate::router_v2::handlers::fs::snapshot_session_dir(snapshot),
             snapshot.runtime_status.code == "imported_read_only",
         )
     };
@@ -125,20 +126,32 @@ async fn load_current_surface(
         None => None,
     };
     let source = PathBuf::from(&parameters.source);
-    let base = crate::imported_geometry_sources::script_asset_root(
-        &script_path,
-        &state.current_workspace_root,
-    );
+    let fallback_root = session_dir
+        .as_deref()
+        .unwrap_or(state.current_workspace_root.as_path());
+    let base = crate::imported_geometry_sources::script_asset_root(&script_path, fallback_root);
     let source = if source.is_absolute() {
         source
     } else {
-        base.join(source)
+        let primary = base.join(&source);
+        if primary.exists() {
+            primary
+        } else if let Some(ref sd) = session_dir {
+            let fallback = sd.join(&source);
+            if fallback.exists() {
+                fallback
+            } else {
+                primary
+            }
+        } else {
+            primary
+        }
     };
-    let mut roots = vec![
-        state.repo_root.clone(),
-        state.current_workspace_root.clone(),
-        PathBuf::from("/user-data"),
-    ];
+    let mut extra_roots = Vec::new();
+    if let Some(ref sd) = session_dir {
+        extra_roots.push(sd.clone());
+    }
+    let mut roots = crate::imported_geometry_sources::allowed_stl_roots(state, &extra_roots);
     // Imported workspaces are rooted at a private, preflighted archive. Scope
     // this extra root to that archive's project directory and a pinned source.
     let imports = crate::session_persistence::session_store_root(state).join("imports");

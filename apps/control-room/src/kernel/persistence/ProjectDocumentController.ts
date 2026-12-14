@@ -7,7 +7,15 @@ import type {
   ProjectDocumentResource,
   ProjectFromScriptRequest,
   ProjectFromScriptResource,
+  ProjectServerRecordOutcomeRequest,
+  ProjectServerSaveRequest,
+  ProjectServerSaveResource,
   ScriptFidelityResource,
+  ServerProjectDocumentResource,
+  ServerProjectOpenPathRequest,
+  ServerProjectUploadOptions,
+  ServerProjectUploadResponse,
+  StreamingUploadHandle,
   WorkspaceLimitsPatch,
   WorkspaceLimitsResource,
 } from "../api/apiTypes";
@@ -15,6 +23,8 @@ import type { ControlRoomApi } from "../api/ControlRoomApi";
 import {
   cloneBoundedProjectJsonObject,
   validateProjectDocumentResource,
+  validateServerProjectDocumentResource,
+  type ManagedProjectDocumentResource,
 } from "./ProjectDocumentValidation";
 import type { RunOutcomePreview, RunOutcomeRecord } from "./runOutcome";
 import {
@@ -25,10 +35,47 @@ import {
 const DEFAULT_PROJECT_NAME = "Untitled project";
 const DEFAULT_PROJECT_FILE_NAME = "fullmag-project.fms";
 
+export type { ManagedProjectDocumentResource } from "./ProjectDocumentValidation";
+
+export type ProjectStorageLocation =
+  | {
+      readonly kind: "server";
+      readonly path: string;
+      readonly workspaceItemId?: string | null;
+    }
+  | {
+      readonly kind: "local_host";
+      readonly path: string;
+    }
+  | null;
+
 export interface ProjectArchiveSource {
   readonly bytes: Uint8Array;
   readonly fileName: string;
   readonly hostPath?: string;
+}
+
+export interface ProjectServerOpenSource {
+  readonly path?: string | null;
+  readonly workspaceItemId?: string | null;
+  readonly includeArchiveBase64?: boolean;
+}
+
+export interface ProjectSaveToServerOptions {
+  readonly targetPath?: string;
+  readonly name?: string;
+  readonly saveAs?: boolean;
+  readonly overwrite?: boolean;
+  readonly forceReplaceDifferentProject?: boolean;
+}
+
+export interface ProjectDocumentControllerOptions {
+  /**
+   * Fail-closed desktop filesystem gate supplied by `KernelProvider` from
+   * `canUseLocalDesktopFs(runtimeContext.getSnapshot())`. When omitted (e.g.
+   * isolated unit tests), falls back to checking `tauriInvoke()`.
+   */
+  readonly canUseLocalDesktopFs?: () => boolean;
 }
 
 export type TauriInvoke = <T = unknown>(
@@ -81,27 +128,31 @@ export type ProjectDocumentSnapshot =
       readonly state: "empty";
       readonly fileName: null;
       readonly hostPath: null;
+      readonly storageLocation: null;
     }
   | {
       readonly error: null;
-      readonly resource: ProjectDocumentResource | null;
+      readonly resource: ManagedProjectDocumentResource | null;
       readonly state: "loading";
       readonly fileName: string | null;
       readonly hostPath: string | null;
+      readonly storageLocation: ProjectStorageLocation;
     }
   | {
       readonly error: string;
-      readonly resource: ProjectDocumentResource | null;
+      readonly resource: ManagedProjectDocumentResource | null;
       readonly state: "error";
       readonly fileName: string | null;
       readonly hostPath: string | null;
+      readonly storageLocation: ProjectStorageLocation;
     }
   | {
       readonly error: null;
-      readonly resource: ProjectDocumentResource;
+      readonly resource: ManagedProjectDocumentResource;
       readonly state: "ready";
       readonly fileName: string;
       readonly hostPath: string | null;
+      readonly storageLocation: ProjectStorageLocation;
     };
 
 /**
@@ -131,6 +182,19 @@ export interface ProjectDocumentApi {
       authoringUpdate(
         request: ProjectAuthoringUpdateRequest,
       ): Promise<ProjectDocumentResource>;
+      openPath?(
+        request: ServerProjectOpenPathRequest,
+      ): Promise<ServerProjectDocumentResource>;
+      saveToServer?(
+        request: ProjectServerSaveRequest,
+      ): Promise<ProjectServerSaveResource>;
+      recordOutcomeOnServer?(
+        request: ProjectServerRecordOutcomeRequest,
+      ): Promise<ProjectServerSaveResource>;
+      uploadArchive?(
+        file: File,
+        options?: ServerProjectUploadOptions,
+      ): StreamingUploadHandle<ServerProjectUploadResponse>;
     };
   };
   readonly workspace?: {
@@ -144,6 +208,7 @@ export const EMPTY_PROJECT_DOCUMENT_SNAPSHOT: ProjectDocumentSnapshot = {
   resource: null,
   state: "empty",
   hostPath: null,
+  storageLocation: null,
 };
 
 export interface ProjectAuthoringSessionBinding {
@@ -174,8 +239,17 @@ export class ProjectDocumentController {
   private scriptImportNotice: ScriptImportNotice | null = null;
   private activationGeneration = 0;
   private unknownSessionCreateGeneration: number | null = null;
+  private pendingServerSceneDocument: Record<string, unknown> | null = null;
+  private pendingServerAppliedSource: string | null | undefined = undefined;
+  private readonly canUseLocalDesktopFsGate: () => boolean;
 
-  constructor(private readonly api: ProjectDocumentApi | ControlRoomApi) {}
+  constructor(
+    private readonly api: ProjectDocumentApi | ControlRoomApi,
+    options?: ProjectDocumentControllerOptions,
+  ) {
+    this.canUseLocalDesktopFsGate =
+      options?.canUseLocalDesktopFs ?? (() => Boolean(tauriInvoke()));
+  }
 
   getSnapshot = (): ProjectDocumentSnapshot => this.snapshot;
 
@@ -202,11 +276,13 @@ export class ProjectDocumentController {
 
   canSave(): boolean {
     const document = this.documentView();
-    return (
-      document !== null &&
-      document.resource.mode.kind === "read_write" &&
-      document.resource.archive_base64.length > 0
-    );
+    if (!document || document.resource.mode.kind !== "read_write") {
+      return false;
+    }
+    const hasArchiveBytes =
+      typeof document.resource.archive_base64 === "string" &&
+      document.resource.archive_base64.length > 0;
+    return hasArchiveBytes || document.storageLocation?.kind === "server";
   }
 
   /** Explicit association from a confirmed session create/restore operation. */
@@ -226,7 +302,7 @@ export class ProjectDocumentController {
   /**
    * Detach the current project from the workspace without touching runtime
    * state. Dirty documents require an explicit discard decision from the
-   * caller; the host-owned file remains unchanged.
+   * caller; the host-owned or server-owned file remains unchanged.
    */
   close(discardChanges = false): boolean {
     const snapshot = this.snapshot;
@@ -245,6 +321,7 @@ export class ProjectDocumentController {
     this.pendingOutcomes = [];
     this.authoringSessionBinding = null;
     this.scriptImportNotice = null;
+    this.clearPendingServerAuthoring();
     if (snapshot.state === "empty") return true;
     this.snapshot = EMPTY_PROJECT_DOCUMENT_SNAPSHOT;
     this.notify();
@@ -266,7 +343,8 @@ export class ProjectDocumentController {
       this.pendingOutcomes = [];
       this.authoringSessionBinding = null;
       this.scriptImportNotice = null;
-      this.setReady(resource, projectFileName(resource.name));
+      this.clearPendingServerAuthoring();
+      this.setReady(resource, projectFileName(resource.name), null);
       return resource;
     } catch (error) {
       this.setError(error);
@@ -317,6 +395,7 @@ export class ProjectDocumentController {
       const { script_import: scriptImport, scene_document: _sceneDocument, ...project } = response;
       this.pendingOutcomes = [];
       this.authoringSessionBinding = null;
+      this.clearPendingServerAuthoring();
       this.scriptImportNotice = {
         projectId: project.project_id,
         projectName: project.name,
@@ -325,7 +404,7 @@ export class ProjectDocumentController {
         origin: scriptImport.origin,
         fidelity: scriptImport.fidelity,
       };
-      this.setReady(project, projectFileName(project.name));
+      this.setReady(project, projectFileName(project.name), null);
       if (activate) {
         activationGuard?.assertCurrent();
         const binding = await activate(response,
@@ -350,7 +429,7 @@ export class ProjectDocumentController {
 
   async open(
     source: ProjectArchiveSource,
-    activate?: (response: ProjectDocumentResource, beforeSessionCreate: () => void, sessionCreateKnown: () => void) => Promise<ProjectAuthoringSessionBinding>,
+    activate?: (response: ManagedProjectDocumentResource, beforeSessionCreate: () => void, sessionCreateKnown: () => void) => Promise<ProjectAuthoringSessionBinding>,
     activationGuard?: { assertCurrent(): void; finalize(): void },
   ): Promise<ProjectDocumentResource> {
     this.assertOperationAvailable();
@@ -362,8 +441,11 @@ export class ProjectDocumentController {
     const assertOwner = () => {
       if (this.activeOperation !== "open" || this.activationGeneration !== generation) throw new Error("The open operation changed.");
     };
+    const localLocation: ProjectStorageLocation = source.hostPath
+      ? { kind: "local_host", path: source.hostPath }
+      : null;
     try {
-      this.setLoading(source.fileName, source.hostPath ?? null);
+      this.setLoading(source.fileName, localLocation);
       const request: ProjectArchiveRequest = {
         archive_base64: bytesToBase64(source.bytes),
         display_name: source.fileName,
@@ -372,10 +454,11 @@ export class ProjectDocumentController {
       this.pendingOutcomes = [];
       this.authoringSessionBinding = null;
       this.scriptImportNotice = null;
+      this.clearPendingServerAuthoring();
       this.setReady(
         resource,
         projectFileName(source.fileName || resource.name),
-        source.hostPath ?? null,
+        localLocation,
       );
       if (activate && resource.authoring_scene_document) {
         if (this.unknownSessionCreateGeneration !== null) {
@@ -401,6 +484,198 @@ export class ProjectDocumentController {
     }
   }
 
+  /**
+   * Opens a `.fms` project stored on the server (`DataRootPolicy`) without
+   * transferring base64 archive bytes into the browser.
+   */
+  async openFromServerPath(
+    source: ProjectServerOpenSource,
+    activate?: (
+      response: ManagedProjectDocumentResource,
+      beforeSessionCreate: () => void,
+      sessionCreateKnown: () => void,
+    ) => Promise<ProjectAuthoringSessionBinding>,
+    activationGuard?: { assertCurrent(): void; finalize(): void },
+  ): Promise<ManagedProjectDocumentResource> {
+    this.assertOperationAvailable();
+    const openPathFn = this.api.persistence.projects.openPath;
+    if (typeof openPathFn !== "function") {
+      throw new Error("Server-side project opening is unavailable on this API client.");
+    }
+    const trimmedPath = source.path?.trim() || null;
+    const trimmedItemId = source.workspaceItemId?.trim() || null;
+    if (!trimmedPath && !trimmedItemId) {
+      throw new Error("Choose a server path or workspace item to open.");
+    }
+    const requestedFileName = trimmedPath ? fileNameFromPath(trimmedPath) : null;
+    const loadingLocation: ProjectStorageLocation = trimmedPath
+      ? {
+          kind: "server",
+          path: trimmedPath,
+          workspaceItemId: trimmedItemId,
+        }
+      : null;
+
+    this.beginOperation("open");
+    const generation = this.activationGeneration;
+    const assertOwner = () => {
+      if (this.activeOperation !== "open" || this.activationGeneration !== generation) {
+        throw new Error("The open operation changed.");
+      }
+    };
+    try {
+      this.setLoading(requestedFileName, loadingLocation);
+      const rawResource = await openPathFn({
+        ...(trimmedPath ? { path: trimmedPath } : {}),
+        ...(trimmedItemId ? { workspace_item_id: trimmedItemId } : {}),
+        include_archive_base64: source.includeArchiveBase64 ?? false,
+      });
+      return await this.finalizeServerOpen(
+        rawResource,
+        requestedFileName,
+        generation,
+        assertOwner,
+        activate,
+        activationGuard,
+      );
+    } catch (error) {
+      this.setError(error, requestedFileName);
+      throw error;
+    } finally {
+      this.finishOperation("open");
+    }
+  }
+
+  /**
+   * Adopts a `ServerProjectDocumentResource` already returned by
+   * `POST /v2/persistence/projects/upload` (`open: true`) and optionally
+   * activates its authoring scene.
+   */
+  async adoptServerProjectDocument(
+    rawResource: ServerProjectDocumentResource,
+    activate?: (
+      response: ManagedProjectDocumentResource,
+      beforeSessionCreate: () => void,
+      sessionCreateKnown: () => void,
+    ) => Promise<ProjectAuthoringSessionBinding>,
+    activationGuard?: { assertCurrent(): void; finalize(): void },
+  ): Promise<ManagedProjectDocumentResource> {
+    this.assertOperationAvailable();
+    const fileName = rawResource.server_path
+      ? fileNameFromPath(rawResource.server_path)
+      : projectFileName(rawResource.name);
+    this.beginOperation("open");
+    const generation = this.activationGeneration;
+    const assertOwner = () => {
+      if (this.activeOperation !== "open" || this.activationGeneration !== generation) {
+        throw new Error("The open operation changed.");
+      }
+    };
+    try {
+      return await this.finalizeServerOpen(
+        rawResource,
+        fileName,
+        generation,
+        assertOwner,
+        activate,
+        activationGuard,
+      );
+    } catch (error) {
+      this.setError(error, fileName);
+      throw error;
+    } finally {
+      this.finishOperation("open");
+    }
+  }
+
+  /**
+   * Streams a local `.fms` archive to the server using multipart upload with
+   * progress and abort support.
+   */
+  uploadArchiveToServer(
+    file: File,
+    options?: ServerProjectUploadOptions,
+  ): StreamingUploadHandle<ServerProjectUploadResponse> {
+    const uploadFn = this.api.persistence.projects.uploadArchive;
+    if (typeof uploadFn !== "function") {
+      return {
+        abort: () => undefined,
+        promise: Promise.reject(
+          new Error("Server-side project archive upload is unavailable on this API client."),
+        ),
+      };
+    }
+    return uploadFn(file, options);
+  }
+
+  private async finalizeServerOpen(
+    rawResource: ServerProjectDocumentResource,
+    fallbackFileName: string | null,
+    generation: number,
+    assertOwner: () => void,
+    activate?: (
+      response: ManagedProjectDocumentResource,
+      beforeSessionCreate: () => void,
+      sessionCreateKnown: () => void,
+    ) => Promise<ProjectAuthoringSessionBinding>,
+    activationGuard?: { assertCurrent(): void; finalize(): void },
+  ): Promise<ManagedProjectDocumentResource> {
+    const resource = validateServerProjectDocumentResource(rawResource);
+    const serverPath = resource.server_path ?? null;
+    const location: ProjectStorageLocation = serverPath
+      ? {
+          kind: "server",
+          path: serverPath,
+          workspaceItemId: resource.workspace_item_id ?? null,
+        }
+      : null;
+    const resolvedFileName = projectFileName(
+      (serverPath ? fileNameFromPath(serverPath) : null) ||
+        fallbackFileName ||
+        resource.name,
+    );
+
+    this.pendingOutcomes = [];
+    this.authoringSessionBinding = null;
+    this.scriptImportNotice = null;
+    this.clearPendingServerAuthoring();
+    this.setReady(resource, resolvedFileName, location);
+
+    if (activate && resource.authoring_scene_document) {
+      if (this.unknownSessionCreateGeneration !== null) {
+        throw new Error(
+          "A workspace creation outcome is unknown. Reconcile that attempt before another activation; it will not be retried.",
+        );
+      }
+      activationGuard?.assertCurrent();
+      const binding = await activate(
+        resource,
+        () => {
+          assertOwner();
+          activationGuard?.assertCurrent();
+          this.unknownSessionCreateGeneration = generation;
+        },
+        () => {
+          assertOwner();
+          if (this.unknownSessionCreateGeneration === generation) {
+            this.unknownSessionCreateGeneration = null;
+          }
+        },
+      );
+      assertOwner();
+      activationGuard?.assertCurrent();
+      await binding.verifyCurrent();
+      assertOwner();
+      activationGuard?.assertCurrent();
+      if (binding.projectId !== resource.project_id) {
+        throw new Error("The activated workspace belongs to another project.");
+      }
+      activationGuard?.finalize();
+      this.authoringSessionBinding = Object.freeze(binding);
+    }
+    return resource;
+  }
+
   /** Reserve this outcome before asynchronous preview work can outlive capture. */
   tryReserveRunOutcome(): (() => void) | null {
     this.scheduledRunOutcomeCount += 1;
@@ -417,18 +692,78 @@ export class ProjectDocumentController {
 
   /**
    * Synchronize an explicit scene document into the current portable archive.
-   * This updates only the in-memory project snapshot; durable Save remains a
-   * separate user action.
+   * For server-backed projects opened without `archive_base64`, retains the
+   * bounded scene document and optional applied source in memory until
+   * `saveToServer()` commits them atomically on the server.
    */
   async synchronizeAuthoring(
     sceneDocument: Record<string, unknown>,
     verifyCurrent?: () => Promise<void>,
     options?: SynchronizeProjectAuthoringOptions,
-  ): Promise<ProjectDocumentResource> {
+  ): Promise<ManagedProjectDocumentResource> {
     this.assertOperationAvailable();
     const currentSnapshot = this.documentView();
     if (!currentSnapshot) {
       throw new Error("No project document is open.");
+    }
+
+    const isServerWithoutArchiveBytes =
+      currentSnapshot.storageLocation?.kind === "server" &&
+      !currentSnapshot.resource.archive_base64;
+
+    if (isServerWithoutArchiveBytes) {
+      const currentResource = currentSnapshot.resource;
+      if (
+        currentResource.mode.kind !== "read_write" ||
+        !currentResource.migration.can_write
+      ) {
+        throw new Error(
+          currentResource.mode.kind === "read_only"
+            ? currentResource.mode.reason || "This project is read-only."
+            : "This project cannot be authored under its migration policy.",
+        );
+      }
+      if (!Number.isSafeInteger(currentResource.revision)) {
+        throw new Error("The current project revision is invalid.");
+      }
+
+      this.beginOperation("authoring");
+      try {
+        const detachedSceneDocument =
+          cloneBoundedProjectJsonObject(sceneDocument);
+        const resolvedAppliedSource =
+          options?.appliedSource !== undefined
+            ? options.appliedSource
+            : this.appliedSourceProvider
+              ? this.appliedSourceProvider(detachedSceneDocument)
+              : resolveSyncedAppliedScriptSource(detachedSceneDocument);
+        if (verifyCurrent) await verifyCurrent();
+
+        this.pendingServerSceneDocument = detachedSceneDocument;
+        this.pendingServerAppliedSource =
+          typeof resolvedAppliedSource === "string" &&
+          resolvedAppliedSource.length > 0
+            ? resolvedAppliedSource
+            : undefined;
+
+        const updatedResource: ManagedProjectDocumentResource = {
+          ...currentResource,
+          authoring_scene_document: detachedSceneDocument,
+          dirty: true,
+        };
+        this.snapshot = {
+          error: null,
+          fileName: currentSnapshot.fileName,
+          hostPath: currentSnapshot.hostPath,
+          resource: updatedResource,
+          state: "ready",
+          storageLocation: currentSnapshot.storageLocation,
+        };
+        this.notify();
+        return updatedResource;
+      } finally {
+        this.finishOperation("authoring");
+      }
     }
 
     const currentResource = validateProjectDocumentResource(
@@ -529,6 +864,7 @@ export class ProjectDocumentController {
         hostPath: currentSnapshot.hostPath,
         resource: updatedResource,
         state: "ready",
+        storageLocation: currentSnapshot.storageLocation,
       };
       this.notify();
       return updatedResource;
@@ -537,24 +873,149 @@ export class ProjectDocumentController {
     }
   }
 
+  /**
+   * Saves the current project atomically on the server (`POST /v2/persistence/projects/save`),
+   * supporting both in-place Save and Save As (including conflict flags).
+   */
+  async saveToServer(
+    options?: ProjectSaveToServerOptions,
+  ): Promise<ProjectServerSaveResource> {
+    this.assertOperationAvailable();
+    const saveToServerFn = this.api.persistence.projects.saveToServer;
+    if (typeof saveToServerFn !== "function") {
+      throw new Error("Server-side project saving is unavailable on this API client.");
+    }
+
+    await this.syncBoundAuthoringSceneBeforeSave();
+
+    const document = this.documentView();
+    if (!document) {
+      throw new Error("No project document is open.");
+    }
+    if (document.resource.mode.kind !== "read_write") {
+      throw new Error(
+        document.resource.mode.reason ||
+          "This project is read-only and cannot be saved.",
+      );
+    }
+
+    const currentServerPath =
+      document.storageLocation?.kind === "server"
+        ? document.storageLocation.path
+        : null;
+    const targetPath = options?.targetPath?.trim() || currentServerPath;
+    if (!targetPath) {
+      throw new Error("Choose a server path to save this project.");
+    }
+
+    const saveAs =
+      options?.saveAs ??
+      (currentServerPath === null || currentServerPath !== targetPath);
+    const hasArchiveBytes =
+      typeof document.resource.archive_base64 === "string" &&
+      document.resource.archive_base64.length > 0;
+    const includeOptimisticChecks = currentServerPath !== null || !saveAs;
+    const expectedRevision =
+      document.resource.persisted_revision ?? document.resource.revision;
+
+    const sceneDocumentPayload =
+      this.pendingServerSceneDocument ??
+      (!hasArchiveBytes ? (document.resource.authoring_scene_document ?? null) : null);
+    const appliedSourcePayload = this.pendingServerAppliedSource;
+
+    const request: ProjectServerSaveRequest = {
+      target_path: targetPath,
+      ...(currentServerPath ? { source_path: currentServerPath } : {}),
+      ...(!currentServerPath && hasArchiveBytes
+        ? { archive_base64: document.resource.archive_base64 }
+        : {}),
+      ...(options?.name !== undefined
+        ? { name: options.name }
+        : { name: document.resource.name }),
+      ...(includeOptimisticChecks
+        ? {
+            expected_project_id: document.resource.project_id,
+            expected_revision: expectedRevision,
+          }
+        : {}),
+      ...(sceneDocumentPayload
+        ? { scene_document: sceneDocumentPayload }
+        : {}),
+      ...(typeof appliedSourcePayload === "string" &&
+      appliedSourcePayload.length > 0
+        ? { applied_source: appliedSourcePayload }
+        : {}),
+      save_as: saveAs,
+      overwrite: options?.overwrite ?? false,
+      force_replace_different_project:
+        options?.forceReplaceDifferentProject ?? false,
+      client_intent_id: `control-room-${Date.now()}`,
+    };
+
+    this.beginOperation("save");
+    let savedToServer = false;
+    try {
+      const result = await saveToServerFn(request);
+      this.clearPendingServerAuthoring();
+      const nextLocation: ProjectStorageLocation = {
+        kind: "server",
+        path: result.server_path,
+        workspaceItemId: result.workspace_item_id,
+      };
+      const nextFileName = projectFileName(
+        fileNameFromPath(result.server_path) || document.fileName,
+      );
+      if (
+        this.authoringSessionBinding &&
+        result.project_id !== this.authoringSessionBinding.projectId
+      ) {
+        const previousBinding = this.authoringSessionBinding;
+        this.authoringSessionBinding = Object.freeze({
+          projectId: result.project_id,
+          readSceneDocument: previousBinding.readSceneDocument,
+          verifyCurrent: previousBinding.verifyCurrent,
+        });
+      }
+      this.snapshot = {
+        error: null,
+        fileName: nextFileName,
+        hostPath: null,
+        resource: {
+          ...document.resource,
+          // Server is now authoritative; drop stale in-memory archive bytes.
+          archive_base64: null,
+          dirty: false,
+          name: options?.name?.trim() || document.resource.name,
+          persisted_revision: result.revision,
+          project_id: result.project_id,
+          revision: result.revision,
+          server_path: result.server_path,
+          size_bytes: result.size_bytes,
+          source_hash: result.source_hash,
+          workspace_item_id: result.workspace_item_id,
+        },
+        state: "ready",
+        storageLocation: nextLocation,
+      };
+      this.notify();
+      savedToServer = true;
+      return result;
+    } finally {
+      this.finishOperation("save");
+      if (savedToServer) await this.flushPendingOutcomes();
+    }
+  }
+
   async save(): Promise<void> {
     this.assertOperationAvailable();
-    const binding = this.authoringSessionBinding;
-    if (binding) {
-      const captured = this.documentView();
-      if (!captured || captured.resource.project_id !== binding.projectId) {
-        throw new Error("The bound project document is no longer current.");
-      }
-      const sceneDocument = await binding.readSceneDocument();
-      if (this.authoringSessionBinding !== binding || this.documentView()?.resource !== captured.resource) {
-        throw new Error("The project changed while reading its workspace. Save was stopped.");
-      }
-      await this.synchronizeAuthoring(sceneDocument, () => binding.verifyCurrent());
-      await binding.verifyCurrent();
-      if (this.authoringSessionBinding !== binding || this.documentView()?.resource.project_id !== binding.projectId) {
-        throw new Error("The project changed while preparing Save.");
-      }
+    const initialDocument = this.documentView();
+    if (initialDocument?.storageLocation?.kind === "server") {
+      await this.saveToServer();
+      return;
     }
+
+    await this.syncBoundAuthoringSceneBeforeSave();
+
     const document = this.documentView();
     if (!document) {
       throw new Error("No project document is open.");
@@ -572,8 +1033,13 @@ export class ProjectDocumentController {
       if (!snapshot) {
         throw new Error("No project document is open.");
       }
+      if (!snapshot.resource.archive_base64) {
+        throw new Error(
+          "Choose a server destination using Save Project As to save this project.",
+        );
+      }
       const bytes = base64ToBytes(snapshot.resource.archive_base64);
-      const invoke = tauriInvoke();
+      const invoke = this.canUseLocalDesktopFsGate() ? tauriInvoke() : null;
       if (invoke) {
         const result = await invoke<TauriProjectSaveSummary>("save_project_archive", {
           request: {
@@ -598,6 +1064,7 @@ export class ProjectDocumentController {
           error: null,
           state: "ready",
           hostPath: result.path,
+          storageLocation: { kind: "local_host", path: result.path },
           resource: {
             ...snapshot.resource,
             dirty: false,
@@ -621,14 +1088,39 @@ export class ProjectDocumentController {
     }
   }
 
+  private async syncBoundAuthoringSceneBeforeSave(): Promise<void> {
+    const binding = this.authoringSessionBinding;
+    if (!binding) return;
+    const captured = this.documentView();
+    if (!captured || captured.resource.project_id !== binding.projectId) {
+      throw new Error("The bound project document is no longer current.");
+    }
+    const sceneDocument = await binding.readSceneDocument();
+    if (
+      this.authoringSessionBinding !== binding ||
+      this.documentView()?.resource !== captured.resource
+    ) {
+      throw new Error(
+        "The project changed while reading its workspace. Save was stopped.",
+      );
+    }
+    await this.synchronizeAuthoring(sceneDocument, () => binding.verifyCurrent());
+    await binding.verifyCurrent();
+    if (
+      this.authoringSessionBinding !== binding ||
+      this.documentView()?.resource.project_id !== binding.projectId
+    ) {
+      throw new Error("The project changed while preparing Save.");
+    }
+  }
+
   /**
-   * Record a finished run (and an optional thumbnail) in the open project file
-   * through the desktop host, then adopt the archive the host rewrote. Edits
-   * not yet saved cannot be merged into the host's rewrite, so while the
-   * document is dirty or another operation is running the outcome is queued
-   * and flushed after the next successful save. Never throws: without a host
-   * path or outside the desktop app it does nothing, and a host failure is
-   * published through the snapshot error while the outcome stays queued.
+   * Record a finished run (and an optional thumbnail) in the open project file.
+   * For server-backed projects, records via `POST /v2/persistence/projects/record-outcome`.
+   * For local desktop projects (strictly when `canUseLocalDesktopFs` holds),
+   * records through the Tauri desktop host. Edits not yet saved cannot be
+   * merged into a rewrite, so while the document is dirty or another operation
+   * is running the outcome is queued and flushed after the next successful save.
    */
   async recordRunOutcome(
     run: RunOutcomeRecord,
@@ -636,11 +1128,10 @@ export class ProjectDocumentController {
   ): Promise<RecordRunOutcomeResult> {
     const snapshot = this.documentView();
     if (
-      !tauriInvoke() ||
       !snapshot ||
-      !snapshot.hostPath ||
       snapshot.resource.mode.kind !== "read_write" ||
-      !snapshot.resource.migration.can_write
+      !snapshot.resource.migration.can_write ||
+      !this.canRecordRunOutcomeForSnapshot(snapshot)
     ) {
       return "skipped";
     }
@@ -665,6 +1156,19 @@ export class ProjectDocumentController {
     return this.snapshot === this.outcomeErrorSnapshot ? "failed" : "queued";
   }
 
+  private canRecordRunOutcomeForSnapshot(
+    snapshot: Extract<ProjectDocumentSnapshot, { state: "ready" }>,
+  ): boolean {
+    if (snapshot.storageLocation?.kind === "server") {
+      return typeof this.api.persistence.projects.recordOutcomeOnServer === "function";
+    }
+    return (
+      this.canUseLocalDesktopFsGate() &&
+      Boolean(tauriInvoke()) &&
+      Boolean(snapshot.hostPath)
+    );
+  }
+
   private async flushPendingOutcomes(): Promise<void> {
     if (this.flushingOutcomes) return;
     this.flushingOutcomes = true;
@@ -675,7 +1179,7 @@ export class ProjectDocumentController {
           this.activeOperation !== null ||
           !snapshot ||
           snapshot.resource.dirty ||
-          !snapshot.hostPath
+          !this.canRecordRunOutcomeForSnapshot(snapshot)
         ) {
           return;
         }
@@ -693,9 +1197,65 @@ export class ProjectDocumentController {
   }
 
   private async applyRunOutcome(outcome: PendingRunOutcome): Promise<boolean> {
-    const invoke = tauriInvoke();
     const snapshot = this.documentView();
-    if (!invoke || !snapshot || !snapshot.hostPath) return false;
+    if (!snapshot) return false;
+
+    if (snapshot.storageLocation?.kind === "server") {
+      const recordOutcomeFn = this.api.persistence.projects.recordOutcomeOnServer;
+      if (typeof recordOutcomeFn !== "function") return false;
+      this.beginOperation("outcome");
+      try {
+        const saved = await recordOutcomeFn({
+          expected_project_id: snapshot.resource.project_id,
+          expected_revision:
+            snapshot.resource.persisted_revision ?? snapshot.resource.revision,
+          path: snapshot.storageLocation.path,
+          preview: outcome.preview ?? null,
+          run_entry: outcome.run,
+        });
+        if (
+          saved.project_id !== snapshot.resource.project_id ||
+          saved.revision < snapshot.resource.revision
+        ) {
+          throw new Error(
+            "Recording the run outcome returned a different project or an unexpected revision.",
+          );
+        }
+        const nextLocation: ProjectStorageLocation = {
+          kind: "server",
+          path: saved.server_path,
+          workspaceItemId: saved.workspace_item_id,
+        };
+        this.setReady(
+          {
+            ...snapshot.resource,
+            archive_base64: null,
+            dirty: false,
+            persisted_revision: saved.revision,
+            project_id: saved.project_id,
+            revision: saved.revision,
+            server_path: saved.server_path,
+            size_bytes: saved.size_bytes,
+            source_hash: saved.source_hash,
+            workspace_item_id: saved.workspace_item_id,
+          },
+          projectFileName(
+            fileNameFromPath(saved.server_path) || snapshot.fileName,
+          ),
+          nextLocation,
+        );
+        return true;
+      } catch (error) {
+        this.setError(error, snapshot.fileName);
+        this.outcomeErrorSnapshot = this.snapshot;
+        return false;
+      } finally {
+        this.finishOperation("outcome");
+      }
+    }
+
+    const invoke = this.canUseLocalDesktopFsGate() ? tauriInvoke() : null;
+    if (!invoke || !snapshot.hostPath) return false;
     this.beginOperation("outcome");
     try {
       const archive = await invoke<TauriProjectOpenArchive>("project_record_outcome", {
@@ -722,7 +1282,7 @@ export class ProjectDocumentController {
       this.setReady(
         reopened,
         projectFileName(archive.file_name || reopened.name),
-        archive.path,
+        { kind: "local_host", path: archive.path },
       );
       return true;
     } catch (error) {
@@ -754,9 +1314,15 @@ export class ProjectDocumentController {
         hostPath: snapshot.hostPath,
         resource: snapshot.resource,
         state: "ready",
+        storageLocation: snapshot.storageLocation,
       };
     }
     return null;
+  }
+
+  private clearPendingServerAuthoring(): void {
+    this.pendingServerSceneDocument = null;
+    this.pendingServerAppliedSource = undefined;
   }
 
   private assertOperationAvailable(): void {
@@ -777,30 +1343,33 @@ export class ProjectDocumentController {
 
   private setLoading(
     fileName: string | null = null,
-    hostPath: string | null = null,
+    storageLocation: ProjectStorageLocation = null,
   ): void {
     const previous = this.snapshot;
+    const nextLocation = storageLocation ?? previous.storageLocation;
     this.snapshot = {
       error: null,
       fileName: fileName ?? previous.fileName,
-      hostPath: hostPath ?? previous.hostPath,
+      hostPath: localHostPathFromLocation(nextLocation),
       resource: previous.resource,
       state: "loading",
+      storageLocation: nextLocation,
     };
     this.notify();
   }
 
   private setReady(
-    resource: ProjectDocumentResource,
+    resource: ManagedProjectDocumentResource,
     fileName: string,
-    hostPath: string | null = null,
+    storageLocation: ProjectStorageLocation = null,
   ): void {
     this.snapshot = {
       error: null,
       fileName,
-      hostPath,
+      hostPath: localHostPathFromLocation(storageLocation),
       resource,
       state: "ready",
+      storageLocation,
     };
     this.notify();
   }
@@ -812,6 +1381,7 @@ export class ProjectDocumentController {
       hostPath: this.snapshot.hostPath,
       resource: this.snapshot.resource,
       state: "error",
+      storageLocation: this.snapshot.storageLocation,
     };
     this.notify();
   }
@@ -821,10 +1391,21 @@ export class ProjectDocumentController {
   }
 }
 
-export async function pickProjectArchive(): Promise<ProjectArchiveSource | null> {
+export interface PickProjectArchiveOptions {
+  /**
+   * When `false`, local Tauri host file dialogs are bypassed and an HTML
+   * `<input type="file">` picker is used instead.
+   */
+  readonly canUseLocalDesktopFs?: boolean;
+}
+
+export async function pickProjectArchive(
+  options?: PickProjectArchiveOptions,
+): Promise<ProjectArchiveSource | null> {
   if (typeof document === "undefined") return null;
 
-  const invoke = tauriInvoke();
+  const allowTauri = options?.canUseLocalDesktopFs ?? true;
+  const invoke = allowTauri ? tauriInvoke() : null;
   if (invoke) {
     const selected = await invoke<TauriProjectOpenArchive | null>(
       "open_project_archive_dialog",
@@ -885,6 +1466,15 @@ export function projectFileName(name: string): string {
   return normalized.endsWith(".fms")
     ? normalized
     : `${normalized}.fms`;
+}
+
+function fileNameFromPath(path: string): string | null {
+  const segment = path.split(/[\\/]/).pop()?.trim();
+  return segment && segment.length > 0 ? segment : null;
+}
+
+function localHostPathFromLocation(location: ProjectStorageLocation): string | null {
+  return location?.kind === "local_host" ? location.path : null;
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {

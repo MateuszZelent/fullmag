@@ -450,7 +450,15 @@ def _resolve_state_path(path: str | Path) -> Path:
         source_root = None
 
     if source_root is not None:
-        return (Path(source_root) / candidate).resolve()
+        primary = (Path(source_root) / candidate).resolve()
+        if primary.exists():
+            return primary
+        env_session_dir = os.environ.get("FULLMAG_SESSION_DIR")
+        if env_session_dir:
+            session_candidate = (Path(env_session_dir) / candidate).resolve()
+            if session_candidate.exists():
+                return session_candidate
+        return primary
     return candidate.resolve()
 
 

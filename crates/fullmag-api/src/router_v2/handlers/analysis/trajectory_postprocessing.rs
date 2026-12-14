@@ -25,8 +25,9 @@ use zip::ZipArchive;
 use crate::error::ApiError;
 use crate::router_v2::handlers::analysis::results::dir_has_saved_result_artifacts;
 use crate::router_v2::handlers::analysis::sessionless_data::{
-    canonicalize_validated_host_entry, canonicalize_validated_host_path,
+    canonicalize_host_entry_with_policy, canonicalize_host_path_with_policy,
 };
+use crate::router_v2::handlers::fs::active_session_dir_for_state;
 use crate::router_v2::handlers::analysis::trajectory_postprocessing_native::{
     baseline_to_ffi, component_channel_names, component_mask_to_ffi, detrend_to_ffi,
     cached_postprocess_device_info, device_policy_label, execute_als_baseline,
@@ -174,9 +175,28 @@ fn resolve_owning_persistence_artifact_dir(
 )]
 pub async fn run_postprocessing_trajectory(
     State(state): State<Arc<AppState>>,
-    Json(spec): Json<TrajectoryPipelineSpec>,
+    Json(mut spec): Json<TrajectoryPipelineSpec>,
 ) -> Result<Json<TrajectoryPostprocessResult>, ApiError> {
     let resolved = resolve_trajectory_path(&state, &spec.path).await?;
+    if let Some(ref_raw) = spec
+        .reference_m0_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw_p = PathBuf::from(ref_raw);
+        let validated_ref = if raw_p.is_absolute() {
+            resolve_trajectory_path(&state, ref_raw).await?
+        } else {
+            let next_to_traj = resolved.parent().map(|parent| parent.join(&raw_p));
+            if let Some(candidate) = next_to_traj.filter(|path| path.exists()) {
+                resolve_trajectory_path(&state, &candidate.to_string_lossy()).await?
+            } else {
+                resolve_trajectory_path(&state, ref_raw).await?
+            }
+        };
+        spec.reference_m0_path = Some(validated_ref.to_string_lossy().into_owned());
+    }
     let session_artifact_dir = current_session_artifact_dir(&state).await;
     let artifact_dir =
         resolve_owning_persistence_artifact_dir(&resolved, session_artifact_dir.as_deref());
@@ -205,9 +225,17 @@ pub async fn run_postprocessing_trajectory(
     tag = "analysis"
 )]
 pub async fn scan_postprocessing_folder(
+    State(state): State<Arc<AppState>>,
     Json(request): Json<TrajectoryFolderScanRequest>,
 ) -> Result<Json<TrajectoryFolderScanResponse>, ApiError> {
-    let root = canonicalize_validated_host_path(&request.folder_path, true)?;
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    let root = canonicalize_host_path_with_policy(
+        &request.folder_path,
+        true,
+        &state.data_root_policy,
+        session_dir.as_deref(),
+        state.submit_store_root.as_deref(),
+    )?;
     let recursive = request.recursive.unwrap_or(true);
     let glob = request
         .glob
@@ -1042,6 +1070,8 @@ async fn current_session_artifact_dir(state: &Arc<AppState>) -> Option<PathBuf> 
 }
 
 async fn collect_scan_roots(state: &Arc<AppState>) -> Vec<(String, PathBuf)> {
+    let policy = &state.data_root_policy;
+    let session_dir = active_session_dir_for_state(state, None).await;
     let mut roots: Vec<(String, PathBuf)> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut push_root = |label: &str, path: PathBuf| {
@@ -1049,10 +1079,23 @@ async fn collect_scan_roots(state: &Arc<AppState>) -> Vec<(String, PathBuf)> {
             return;
         }
         let canonical = path.canonicalize().unwrap_or(path);
+        if policy.is_locked()
+            && !policy.is_path_within_policy(&canonical, session_dir.as_deref())
+            && !state.submit_store_root.as_ref().is_some_and(|sr| {
+                let cs = sr.canonicalize().unwrap_or_else(|_| sr.clone());
+                canonical.starts_with(&cs)
+            })
+        {
+            return;
+        }
         if seen.insert(canonical.clone()) {
             roots.push((label.to_string(), canonical));
         }
     };
+
+    if let Some(sdir) = session_dir.clone() {
+        push_root("current_session", sdir);
+    }
 
     if let Some(artifact_dir) = current_session_artifact_dir(state).await {
         push_root("current_session", artifact_dir.clone());
@@ -1061,6 +1104,12 @@ async fn collect_scan_roots(state: &Arc<AppState>) -> Vec<(String, PathBuf)> {
                 push_root("project_output", parent.to_path_buf());
             }
         }
+    }
+
+    push_root("data_root", policy.primary_data_root().to_path_buf());
+    push_root("project_output", policy.default_output_parent());
+    for extra in policy.extra_data_roots() {
+        push_root("extra_data_root", extra.clone());
     }
 
     let workspace_root = state.current_workspace_root.clone();
@@ -1248,10 +1297,16 @@ async fn resolve_trajectory_path(state: &Arc<AppState>, raw: &str) -> Result<Pat
     if trimmed.is_empty() {
         return Err(ApiError::bad_request("trajectory path must not be empty"));
     }
+    let session_dir = active_session_dir_for_state(state, None).await;
     let candidate = Path::new(trimmed);
     if candidate.is_absolute() {
-        // Call C path security policy: reject `..`, broken symlinks, and unreadable targets.
-        return canonicalize_validated_host_entry(trimmed);
+        // Enforce Call C path security + DataRootPolicy jail when locked.
+        return canonicalize_host_entry_with_policy(
+            trimmed,
+            &state.data_root_policy,
+            session_dir.as_deref(),
+            state.submit_store_root.as_deref(),
+        );
     }
 
     // Relative path: reject parent-directory traversal.
@@ -1264,10 +1319,16 @@ async fn resolve_trajectory_path(state: &Arc<AppState>, raw: &str) -> Result<Pat
     }
 
     let mut search_roots = Vec::new();
+    if let Some(sdir) = session_dir.clone() {
+        search_roots.push(sdir);
+    }
     if let Some(artifact_dir) = current_session_artifact_dir(state).await {
         search_roots.push(artifact_dir);
     }
-    search_roots.push(state.current_workspace_root.clone());
+    search_roots.push(state.data_root_policy.primary_data_root().to_path_buf());
+    if !state.data_root_policy.is_locked() {
+        search_roots.push(state.current_workspace_root.clone());
+    }
     if let Some(store_root) = state.submit_store_root.as_ref() {
         search_roots.push(store_root.clone());
     }
@@ -1275,7 +1336,12 @@ async fn resolve_trajectory_path(state: &Arc<AppState>, raw: &str) -> Result<Pat
     for root in search_roots {
         let joined = root.join(candidate);
         if joined.exists() {
-            return canonicalize_validated_host_entry(&joined.to_string_lossy());
+            return canonicalize_host_entry_with_policy(
+                &joined.to_string_lossy(),
+                &state.data_root_policy,
+                session_dir.as_deref(),
+                state.submit_store_root.as_deref(),
+            );
         }
     }
 
@@ -4853,7 +4919,9 @@ fn load_reference_m0_roi_zyxc(
     } else {
         raw_p
     };
-    let resolved = canonicalize_validated_host_entry(&candidate.to_string_lossy())?;
+    let resolved = crate::router_v2::handlers::analysis::canonicalize_validated_host_entry(
+        &candidate.to_string_lossy(),
+    )?;
     let fmt = detect_trajectory_format(&resolved)?;
     match fmt {
         TrajectoryFormat::Hdf5 => {

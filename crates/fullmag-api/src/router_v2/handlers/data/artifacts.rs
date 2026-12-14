@@ -1,18 +1,28 @@
-//! Artifact endpoints — list and get.
+//! Artifact endpoints — list and streamed get (wildcard `*artifact_id` and `?path=` query route).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::CONTENT_TYPE;
-use axum::http::HeaderMap;
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, HeaderValue};
+use serde::Deserialize;
+use utoipa::IntoParams;
 
 use crate::artifacts::{
     read_stage_autosave_metadata, sanitize_artifact_relative_path, try_resolve_artifact_path,
 };
+use crate::data_root::DataRootPolicy;
 use crate::error::ApiError;
+use crate::router_v2::handlers::fs::{snapshot_session_dir, stream_existing_file_response};
 use crate::session::{current_artifact_dir, read_artifacts_from_dir};
 use crate::types::{AppState, ArtifactResource};
+
+#[derive(Clone, Debug, Deserialize, IntoParams)]
+pub struct ArtifactContentQuery {
+    /// Relative artifact path (e.g. `imports/disk.stl` or `field-states/m.ovf`).
+    pub path: String,
+}
 
 #[utoipa::path(
     get,
@@ -111,12 +121,32 @@ pub async fn list_artifacts(
 
 #[utoipa::path(
     get,
+    path = "/v2/sessions/current/data/artifacts/content",
+    params(ArtifactContentQuery),
+    responses(
+        (status = 200, description = "Streamed artifact content (reverse-proxy safe query path)"),
+        (status = 400, description = "Invalid artifact path"),
+        (status = 403, description = "Symlink or forbidden path"),
+        (status = 404, description = "Artifact not found"),
+    ),
+    tag = "data"
+)]
+pub async fn get_artifact_content(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ArtifactContentQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    serve_artifact_by_relative_path(state, &query.path).await
+}
+
+#[utoipa::path(
+    get,
     path = "/v2/sessions/current/data/artifacts/{artifact_id}",
     params(
-        ("artifact_id" = String, Path, description = "Artifact relative path"),
+        ("artifact_id" = String, Path, description = "Artifact relative path (supports nested segments)"),
     ),
     responses(
-        (status = 200, description = "Artifact content"),
+        (status = 200, description = "Streamed artifact content"),
+        (status = 403, description = "Symlink or forbidden path"),
         (status = 404, description = "Artifact not found"),
     ),
     tag = "data"
@@ -125,25 +155,56 @@ pub async fn get_artifact(
     State(state): State<Arc<AppState>>,
     AxumPath(artifact_id): AxumPath<String>,
 ) -> Result<axum::response::Response, ApiError> {
-    let request_context = crate::capture_current_live_request_context(&state).await?;
-    let guard = state.current_live_state.read().await;
-    let snapshot = guard
-        .as_ref()
-        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-    crate::ensure_current_live_request_context(
-        snapshot,
-        &request_context,
-        state
-            .current_live_session_epoch
-            .load(std::sync::atomic::Ordering::Acquire),
-    )?;
-    let artifact_dir = current_artifact_dir(snapshot)
-        .ok_or_else(|| ApiError::not_found("no artifact directory for the active workspace"))?;
-    drop(guard);
+    serve_artifact_by_relative_path(state, &artifact_id).await
+}
 
-    let relative = sanitize_artifact_relative_path(&artifact_id)?;
-    let resolved = try_resolve_artifact_path(&artifact_dir, &relative.display().to_string())?
-        .ok_or_else(|| ApiError::not_found(format!("artifact '{}' not found", artifact_id)))?;
+async fn serve_artifact_by_relative_path(
+    state: Arc<AppState>,
+    raw_artifact_path: &str,
+) -> Result<axum::response::Response, ApiError> {
+    let request_context = crate::capture_current_live_request_context(&state).await?;
+    let (artifact_dir, session_dir) = {
+        let guard = state.current_live_state.read().await;
+        let snapshot = guard
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        crate::ensure_current_live_request_context(
+            snapshot,
+            &request_context,
+            state
+                .current_live_session_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+        )?;
+        (current_artifact_dir(snapshot), snapshot_session_dir(snapshot))
+    };
+
+    let trimmed = raw_artifact_path.trim().trim_start_matches('/');
+    let relative = sanitize_artifact_relative_path(trimmed)?;
+    let relative_str = relative.to_string_lossy().replace('\\', "/");
+
+    let resolved: Option<PathBuf> = if let Some(ref art_dir) = artifact_dir {
+        if art_dir.is_dir() {
+            if let Some(found) = try_resolve_artifact_path(art_dir, &relative_str)? {
+                Some(found)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        session_dir.as_ref().and_then(|sdir| {
+            DataRootPolicy::resolve_relative_in_dir(sdir, &relative_str)
+                .ok()
+                .filter(|p| p.is_file())
+        })
+    });
+
+    let resolved = resolved
+        .ok_or_else(|| ApiError::not_found(format!("artifact '{}' not found", trimmed)))?;
 
     let content_type = match resolved.extension().and_then(|ext| ext.to_str()) {
         Some("json") => "application/json; charset=utf-8",
@@ -151,8 +212,16 @@ pub async fn get_artifact(
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     };
-    let bytes = std::fs::read(&resolved)
-        .map_err(|e| ApiError::internal(format!("failed to read artifact: {e}")))?;
+    let file_name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact.bin")
+        .to_string();
+
     crate::validate_current_live_request_context(&state, &request_context).await?;
-    Ok(([(CONTENT_TYPE, content_type)], bytes).into_response())
+    let mut response = stream_existing_file_response(resolved, &file_name)?;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    Ok(response)
 }

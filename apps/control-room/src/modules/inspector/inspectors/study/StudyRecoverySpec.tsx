@@ -15,6 +15,7 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -209,7 +210,10 @@ function StudyRecoveryInspectorPanelView({
   const [selectedRestoreId, setSelectedRestoreId] = useState<string | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [importFileName, setImportFileName] = useState<string | null>(null);
-  const [importBase64, setImportBase64] = useState<string | null>(null);
+  const importBase64Ref = useRef<string | null>(null);
+  const [importServerPath, setImportServerPath] = useState<string | null>(null);
+  const importStagedTokenRef = useRef<string | null>(null);
+  const [importUploadProgress, setImportUploadProgress] = useState<number | null>(null);
   const [importInspecting, setImportInspecting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [importInspection, setImportInspection] =
@@ -221,19 +225,66 @@ function StudyRecoveryInspectorPanelView({
       setImportFileName(file?.name ?? null);
       setImportError(null);
       setImportInspection(null);
-      setImportBase64(null);
+      importBase64Ref.current = null;
+      setImportServerPath(null);
+      importStagedTokenRef.current = null;
+      setImportUploadProgress(null);
       if (!file || !kernel) return;
       setImportInspecting(true);
       try {
+        if (typeof kernel.api.persistence.imports.uploadArchive === "function") {
+          setImportUploadProgress(0);
+          const staged = await kernel.api.persistence.imports.uploadArchive(file, {
+            onProgress: (progress) => {
+              if (typeof progress.fraction === "number") {
+                setImportUploadProgress(
+                  Math.max(0, Math.min(100, Math.round(progress.fraction * 100))),
+                );
+              }
+            },
+          }).promise;
+          importStagedTokenRef.current = staged.staged_import_token;
+          setImportInspection(staged.inspection);
+          return;
+        }
         const b64 = await readFileAsBase64(file);
         const res = await kernel.api.persistence.imports.inspect({
           fms_base64: b64,
         });
-        setImportBase64(b64);
+        importBase64Ref.current = b64;
         setImportInspection(res.inspection);
       } catch (err) {
         setImportError(
           err instanceof Error ? err.message : "Failed to inspect .fms archive.",
+        );
+      } finally {
+        setImportUploadProgress(null);
+        setImportInspecting(false);
+      }
+    },
+    [kernel],
+  );
+
+  const handleInspectServerPath = useCallback(
+    async (path: string) => {
+      const trimmed = path.trim();
+      if (!trimmed || !kernel) return;
+      setImportFileName(trimmed.split(/[\\/]/).at(-1) ?? trimmed);
+      setImportError(null);
+      setImportInspection(null);
+      importBase64Ref.current = null;
+      importStagedTokenRef.current = null;
+      setImportUploadProgress(null);
+      setImportServerPath(trimmed);
+      setImportInspecting(true);
+      try {
+        const res = await kernel.api.persistence.imports.inspectFromPath({
+          path: trimmed,
+        });
+        setImportInspection(res.inspection);
+      } catch (err) {
+        setImportError(
+          err instanceof Error ? err.message : "Failed to inspect .fms archive on server.",
         );
       } finally {
         setImportInspecting(false);
@@ -241,6 +292,27 @@ function StudyRecoveryInspectorPanelView({
     },
     [kernel],
   );
+
+  const handleBrowseServerFile = useCallback(async () => {
+    if (!kernel?.hasServerFileBrowserHost?.() || !kernel.requestServerFileBrowser) return;
+    setImportError(null);
+    try {
+      const picked = await kernel.requestServerFileBrowser({
+        mode: "open-file",
+        title: "Select Fullmag state archive (.fms)",
+        confirmLabel: "Inspect .fms",
+        extensions: [".fms"],
+        allowUpload: true,
+      });
+      if (picked?.path) {
+        await handleInspectServerPath(picked.path);
+      }
+    } catch (err) {
+      setImportError(
+        err instanceof Error ? err.message : "Could not browse server files.",
+      );
+    }
+  }, [handleInspectServerPath, kernel]);
 
   const fallbackBaseline = useMemo<StudyRecoveryDraft>(
     () => ({
@@ -481,15 +553,49 @@ function StudyRecoveryInspectorPanelView({
                   type="button"
                   variant="secondary"
                   onClick={() => {
-                    if (kernel) {
-                      setImportDialogOpen(true);
-                    } else {
+                    if (!kernel) {
                       ctx.notify("Field state import inspection ready");
+                      return;
+                    }
+                    if (ctx.draft.importFormat === "fms") {
+                      setImportDialogOpen(true);
+                      return;
+                    }
+                    const extensions =
+                      ctx.draft.importFormat === "ovf"
+                        ? [".ovf", ".omf"]
+                        : [".npz", ".h5", ".hdf5", ".zarr.zip", ".field-state.json"];
+                    if (kernel.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser) {
+                      void kernel
+                        .requestServerFileBrowser({
+                          mode: "open-file",
+                          title: `Select .${ctx.draft.importFormat} field state`,
+                          confirmLabel: "Load field state",
+                          extensions,
+                          allowUpload: true,
+                        })
+                        .then((picked) => {
+                          if (picked?.path) {
+                            return runRecoveryCommand("study.load-field-state", {
+                              serverPath: picked.path,
+                              format: ctx.draft.importFormat,
+                            });
+                          }
+                          return undefined;
+                        });
+                    } else {
+                      void runRecoveryCommand("study.load-field-state", {
+                        format: ctx.draft.importFormat,
+                      });
                     }
                   }}
                 >
                   <Upload aria-hidden="true" size={13} />
-                  <span>Import .{ctx.draft.importFormat} state…</span>
+                  <span>
+                    {ctx.draft.importFormat === "fms"
+                      ? "Import .fms state…"
+                      : `Load .${ctx.draft.importFormat} field state…`}
+                  </span>
                 </Button>
               ),
             },
@@ -507,23 +613,57 @@ function StudyRecoveryInspectorPanelView({
               label: "Export current state",
               type: "custom",
               render: (ctx) => (
-                <Button
-                  size="sm"
-                  type="button"
-                  variant="secondary"
-                  onClick={() => {
-                    if (kernel) {
-                      void runRecoveryCommand("study.export-state", {
-                        format: ctx.draft.exportFormat,
-                      });
-                    } else {
-                      ctx.notify(`Exporting .${ctx.draft.exportFormat} snapshot`);
-                    }
-                  }}
-                >
-                  <Download aria-hidden="true" size={13} />
-                  <span>Export snapshot…</span>
-                </Button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    type="button"
+                    variant="secondary"
+                    onClick={() => {
+                      if (kernel) {
+                        void runRecoveryCommand("study.export-state", {
+                          format: ctx.draft.exportFormat,
+                        });
+                      } else {
+                        ctx.notify(`Exporting .${ctx.draft.exportFormat} snapshot`);
+                      }
+                    }}
+                  >
+                    <Download aria-hidden="true" size={13} />
+                    <span>Export snapshot…</span>
+                  </Button>
+                  {kernel?.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser ? (
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant="secondary"
+                      onClick={() => {
+                        if (!kernel.requestServerFileBrowser) return;
+                        void kernel
+                          .requestServerFileBrowser({
+                            mode: "save-file",
+                            title: "Save runtime state to server",
+                            confirmLabel: "Save to Server",
+                            initialFileName: `session-state.${ctx.draft.exportFormat === "zarr" ? "zarr.zip" : ctx.draft.exportFormat}`,
+                            defaultExtension:
+                              ctx.draft.exportFormat === "fms" ? ".fms" : undefined,
+                          })
+                          .then((picked) => {
+                            if (picked?.path) {
+                              return runRecoveryCommand("study.export-state", {
+                                format: ctx.draft.exportFormat,
+                                targetPath: picked.path,
+                                saveToServer: true,
+                              });
+                            }
+                            return undefined;
+                          });
+                      }}
+                    >
+                      <Database aria-hidden="true" size={13} />
+                      <span>Save to server…</span>
+                    </Button>
+                  ) : null}
+                </div>
               ),
             },
           ],
@@ -603,17 +743,25 @@ function StudyRecoveryInspectorPanelView({
         onSelectCheckpoint={setSelectedRestoreId}
       />
       <ImportStateDialog
+        canBrowseServer={Boolean(kernel?.hasServerFileBrowserHost?.())}
         error={importError}
         fileName={importFileName}
         inspecting={importInspecting}
         inspection={importInspection}
         open={importDialogOpen}
         restoreMode={restoreMode}
+        serverPath={importServerPath}
+        uploadProgress={importUploadProgress}
+        onBrowseServerFile={() => void handleBrowseServerFile()}
         onConfirm={() => {
           setImportDialogOpen(false);
-          if (kernel && importBase64) {
+          const stagedToken = importStagedTokenRef.current;
+          const base64 = importBase64Ref.current;
+          if (kernel && (stagedToken || importServerPath || base64)) {
             void runRecoveryCommand("study.import-state", {
-              fms_base64: importBase64,
+              ...(stagedToken ? { staged_import_token: stagedToken } : {}),
+              ...(importServerPath ? { server_path: importServerPath } : {}),
+              ...(base64 ? { fms_base64: base64 } : {}),
               restore_mode: restoreMode,
             });
           }
@@ -621,6 +769,7 @@ function StudyRecoveryInspectorPanelView({
         onFileSelected={(file) => void handleInspectFile(file)}
         onOpenChange={setImportDialogOpen}
         onRestoreModeChange={setRestoreMode}
+        onServerPathSelected={(path) => void handleInspectServerPath(path)}
       />
     </>
   );

@@ -54,6 +54,14 @@ pub async fn create(
     };
 
     let mut scene_document = create_empty_scene_document(&request)?;
+    if let Some(ref storage) = scene_document.study.output_storage {
+        crate::router_v2::handlers::platform::output_storage::validate_output_storage_paths_policy(
+            storage.output_dir.as_deref(),
+            storage.temp_dir.as_deref(),
+            &state.data_root_policy,
+            None,
+        )?;
+    }
     if let Some(ref gpu_ir) = validated_gpu_ir {
         let mut resources = scene_document
             .study
@@ -456,7 +464,8 @@ async fn create_session_detached(
     *new_ctx.active_gpu_reservation_target.write().await = acquired_reservation
         .as_ref()
         .map(fullmag_runner::gpu_reservations::PendingReservationTarget::from_record);
-    let snapshot = scratch_snapshot(&session_id, name, &execution, scene_document);
+    let mut snapshot = scratch_snapshot(&session_id, name, &execution, scene_document);
+    crate::session_files::ensure_snapshot_has_session_dir(&state.data_root_policy, &mut snapshot)?;
 
     {
         let mut current = new_ctx.current_live_state.write().await;
@@ -526,7 +535,10 @@ async fn create_session_detached(
 #[utoipa::path(
     delete,
     path = "/v2/sessions/{session_id}",
-    params(("session_id" = String, Path, description = "Live session identifier")),
+    params(
+        ("session_id" = String, Path, description = "Live session identifier"),
+        crate::schemas::session_files::DeleteSessionQuery,
+    ),
     responses(
         (status = 204, description = "Live session closed"),
         (status = 404, description = "Live session not found"),
@@ -537,7 +549,11 @@ async fn create_session_detached(
 pub async fn delete_session(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(session_id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<
+        crate::schemas::session_files::DeleteSessionQuery,
+    >,
 ) -> Result<StatusCode, ApiError> {
+    let purge_files = query.purge_files.unwrap_or(false);
     // Acquire `session_registry_transition` BEFORE spawning so cancellation
     // before lock acquisition spawns nothing, and cancellation after spawning
     // keeps both registry and session locks held until GPU release + session
@@ -583,7 +599,7 @@ pub async fn delete_session(
     };
 
     let session_transition = ctx.current_live_session_transition.clone().lock_owned().await;
-    let request_scope_epoch = {
+    let (request_scope_epoch, recorded_session_dir) = {
         let live_guard = ctx.current_live_state.read().await;
         let Some(snapshot) = live_guard
             .as_ref()
@@ -599,7 +615,9 @@ pub async fn delete_session(
         let actual_epoch = ctx.current_live_session_epoch.load(Ordering::Acquire);
         let scope_epoch = format!("{}:{actual_epoch}", state.request_scope_instance_id);
         crate::ensure_current_live_request_scope(snapshot, &scope_epoch)?;
-        scope_epoch
+        let recorded_dir = (!snapshot.session.session_dir.trim().is_empty())
+            .then(|| snapshot.session.session_dir.clone());
+        (scope_epoch, recorded_dir)
     };
 
     let adopted_target = ctx.active_gpu_reservation_target.read().await.clone();
@@ -610,6 +628,8 @@ pub async fn delete_session(
             session_id,
             request_scope_epoch,
             adopted_target,
+            purge_files,
+            recorded_session_dir,
             registry_transition,
             session_transition,
         )
@@ -625,6 +645,8 @@ async fn delete_session_detached(
     session_id: String,
     request_scope_epoch: String,
     adopted_target: Option<fullmag_runner::gpu_reservations::PendingReservationTarget>,
+    purge_files: bool,
+    recorded_session_dir: Option<String>,
     _registry_transition: tokio::sync::OwnedMutexGuard<()>,
     _session_transition: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<StatusCode, ApiError> {
@@ -661,6 +683,20 @@ async fn delete_session_detached(
     ctx.cancel_all_active_geometry_mesh_builds();
     ctx.closed_tx.send_replace(true);
     state.remove_live_session(&session_id);
+    if purge_files {
+        let policy = state.data_root_policy.clone();
+        let sid = session_id.clone();
+        let recorded = recorded_session_dir;
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            crate::session_files::purge_session_dir_safely(&policy, &sid, recorded.as_deref())
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("session purge task failed: {e}")))
+        .and_then(|res| res)
+        {
+            tracing::warn!(session_id = %session_id, "failed to purge session_dir: {error}");
+        }
+    }
     // Propagate any GPU reservation release failure even when the durable
     // pending marker was persisted so the caller knows reconciliation is
     // pending (retrying DELETE or running GPU inventory/reserve finishes it).
@@ -1058,6 +1094,7 @@ fn scratch_snapshot(
         resolved_cpu_threads: None,
         resolved_fallback: None,
         fem_crossover_decision: None,
+        session_dir: String::new(),
         artifact_dir: String::new(),
         started_at_unix_ms: now,
         finished_at_unix_ms: 0,

@@ -1,5 +1,6 @@
 pub mod clients;
 pub mod create;
+pub mod files;
 pub mod gpu_reservation;
 pub mod preview;
 pub mod status;

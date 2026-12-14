@@ -38411,7 +38411,7 @@
         "type": "object"
       },
       "ProjectFromScriptRequest": {
-        "description": "Turns a Python script into a project. The operation EXECUTES the script in\nthe Python helper (same trust model as a script run), so the request must\ncarry explicit consent.",
+        "description": "Turns a Python script into a project. The operation EXECUTES the script in\nthe Python helper (same trust model as a script run), so the request must\ncarry explicit consent.\n\nProvide exactly one of `source` (inline UTF-8 text up to 1 MiB),\n`script_item_id` (or alias `workspace_item_id`, referencing a registered\nscript in `workspace.db` within `DataRootPolicy`, up to 8 MiB), or\n`server_path` (a server-side `.py` file inside `DataRootPolicy` or the\nactive `session_dir`, up to 8 MiB).",
         "properties": {
           "consent": {
             "oneOf": [
@@ -38449,7 +38449,14 @@
             ]
           },
           "script_item_id": {
-            "description": "Workspace script item. Not supported by the API; the host reads the\nfile and sends its text as `source`. A request that sets it is refused.",
+            "description": "Registered workspace script item id (decimal string; alias `workspace_item_id`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_path": {
+            "description": "Server-side `.py` script path inside `DataRootPolicy` or the active `session_dir`.",
             "type": [
               "string",
               "null"
@@ -38462,7 +38469,7 @@
               },
               {
                 "$ref": "#/components/schemas/ProjectFromScriptSource",
-                "description": "The script text. Required: the API cannot resolve workspace items."
+                "description": "Inline UTF-8 script text (at most 1 MiB)."
               }
             ]
           }
@@ -38550,6 +38557,24 @@
           "can_write",
           "warnings",
           "preserved_paths"
+        ],
+        "type": "object"
+      },
+      "ProjectOutcomePreviewInput": {
+        "description": "Optional PNG preview thumbnail recorded alongside a finished run outcome.",
+        "properties": {
+          "colouring": {
+            "description": "Colouring convention declared in `fullmag_workspace_inspect::provenance::PREVIEW_COLOURINGS`.",
+            "type": "string"
+          },
+          "png_base64": {
+            "description": "Base64-encoded PNG bytes (must carry PNG signature and fit within 256 KiB).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "png_base64",
+          "colouring"
         ],
         "type": "object"
       },
@@ -39468,6 +39493,216 @@
         ],
         "type": "object"
       },
+      "ProjectServerRecordOutcomeRequest": {
+        "description": "Request body for `POST /v2/persistence/projects/record-outcome`.",
+        "properties": {
+          "expected_project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "Server-side path to the `.fms` project file inside `DataRootPolicy`.",
+            "type": "string"
+          },
+          "preview": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectOutcomePreviewInput",
+                "description": "Optional PNG preview thumbnail and colour mapping."
+              }
+            ]
+          },
+          "run_entry": {
+            "description": "Run record payload (`run_id`, `started_at`, `status`, ...)."
+          }
+        },
+        "required": [
+          "path",
+          "run_entry"
+        ],
+        "type": "object"
+      },
+      "ProjectServerSaveDurabilityResource": {
+        "description": "Filesystem durability receipt for server-side `.fms` commits.",
+        "properties": {
+          "data_file_synced": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "parent_directory_synced": {
+            "type": "boolean"
+          },
+          "power_loss_qualified": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "data_file_synced",
+          "parent_directory_synced",
+          "power_loss_qualified"
+        ],
+        "type": "object"
+      },
+      "ProjectServerSaveRequest": {
+        "description": "Request body for `POST /v2/persistence/projects/save` (in-place Save and Save As).",
+        "properties": {
+          "applied_source": {
+            "description": "Optional applied working Python script (`project/source.py`) while leaving\narchival `project/source/script.py` immutable (ADR 0091 R3).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "archive_base64": {
+            "description": "Optional full base64-encoded `.fms` archive payload for legacy/detached clients.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_intent_id": {
+            "description": "Optional client idempotency / intent identifier.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_project_id": {
+            "description": "Expected project identity for optimistic concurrency checks.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "description": "Expected persisted definition revision for optimistic concurrency checks.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "force_replace_different_project": {
+            "description": "Explicit confirmation to replace an existing writable project with a different\n`project_id` on Save As. Never bypasses symlink, read-only, or non-project guards.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "Optional updated project display name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overwrite": {
+            "description": "Explicit consent to overwrite an existing target file on Save As.",
+            "type": "boolean"
+          },
+          "save_as": {
+            "description": "`false` for in-place Save, `true` for Save As.",
+            "type": "boolean"
+          },
+          "scene_document": {
+            "additionalProperties": {},
+            "description": "Optional updated `scene.v2` document to apply before committing.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "source_path": {
+            "description": "Optional existing `.fms` source path inside `DataRootPolicy` whose embedded\nassets, opaque documents, provenance, thumbnail, and immutable `script.py`\nare merged into the saved archive when `archive_base64` is omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_path": {
+            "description": "Destination `.fms` path inside `DataRootPolicy`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_path"
+        ],
+        "type": "object"
+      },
+      "ProjectServerSaveResource": {
+        "description": "Response resource for `POST /v2/persistence/projects/save` and\n`POST /v2/persistence/projects/record-outcome`.",
+        "properties": {
+          "durability": {
+            "$ref": "#/components/schemas/ProjectServerSaveDurabilityResource"
+          },
+          "previous_project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "save_as": {
+            "type": "boolean"
+          },
+          "server_path": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "previous_project_id",
+          "revision",
+          "server_path",
+          "workspace_item_id",
+          "source_hash",
+          "size_bytes",
+          "save_as",
+          "durability"
+        ],
+        "type": "object"
+      },
       "ProjectSummary": {
         "properties": {
           "execution": {
@@ -39506,6 +39741,30 @@
         "required": [
           "field_path",
           "value"
+        ],
+        "type": "object"
+      },
+      "PublicRuntimeContextResource": {
+        "description": "Minimal unauthenticated bootstrap metadata (`GET /v2/platform/public-context`).\nIntentionally omits hostnames, filesystem paths, and internal topology details.",
+        "properties": {
+          "auth_required": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "server_mode": {
+            "$ref": "#/components/schemas/ServerDeploymentMode"
+          },
+          "static_ui_enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "schema_version",
+          "server_mode",
+          "auth_required",
+          "static_ui_enabled"
         ],
         "type": "object"
       },
@@ -41340,6 +41599,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "session_files_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "simulation_preparation_revision": {
             "format": "int64",
             "minimum": 0,
@@ -42409,6 +42673,100 @@
             "type": "object"
           }
         ]
+      },
+      "RuntimeContextCapabilities": {
+        "properties": {
+          "multipart_upload": {
+            "type": "boolean"
+          },
+          "server_file_browser": {
+            "type": "boolean"
+          },
+          "server_project_io": {
+            "type": "boolean"
+          },
+          "session_files": {
+            "type": "boolean"
+          },
+          "streaming_download": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "server_file_browser",
+          "server_project_io",
+          "session_files",
+          "multipart_upload",
+          "streaming_download"
+        ],
+        "type": "object"
+      },
+      "RuntimeContextResource": {
+        "description": "Authenticated full runtime environment discovery (`GET /v2/platform/runtime-context`).",
+        "properties": {
+          "auth_required": {
+            "type": "boolean"
+          },
+          "browse_root_locked": {
+            "type": "boolean"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/RuntimeContextCapabilities"
+          },
+          "data_root": {
+            "type": "string"
+          },
+          "extra_data_roots": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "max_text_read_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_upload_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path_separator": {
+            "type": "string"
+          },
+          "platform_os": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "server_mode": {
+            "$ref": "#/components/schemas/ServerDeploymentMode"
+          },
+          "static_ui_enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "schema_version",
+          "server_mode",
+          "hostname",
+          "platform_os",
+          "path_separator",
+          "data_root",
+          "extra_data_roots",
+          "browse_root_locked",
+          "max_upload_bytes",
+          "max_text_read_bytes",
+          "static_ui_enabled",
+          "auth_required",
+          "capabilities"
+        ],
+        "type": "object"
       },
       "RuntimeInitialStateRequest": {
         "oneOf": [
@@ -48140,14 +48498,21 @@
       },
       "ScriptBindRequest": {
         "properties": {
+          "server_path": {
+            "description": "Optional server-side `.py` script path validated against `DataRootPolicy`\n(alternative to `workspace_item_id` for Web/Remote file browser flows).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "workspace_item_id": {
             "description": "Opaque workspace script item identifier registered in `workspace.db` (R2).",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "workspace_item_id"
-        ],
         "type": "object"
       },
       "ScriptBindResponse": {
@@ -48702,6 +49067,81 @@
           "not_checked"
         ],
         "type": "string"
+      },
+      "ScriptSaveAsRequest": {
+        "properties": {
+          "bind_session": {
+            "description": "Rebind the active session to the newly saved script path (defaults to `true`).",
+            "type": "boolean"
+          },
+          "overwrite": {
+            "description": "Allow overwriting an existing regular `.py` file at `target_path` (defaults to `false`).",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "Full Python script buffer to write atomically (UTF-8 without BOM).",
+            "type": "string"
+          },
+          "target_path": {
+            "description": "Target `.py` file path inside `DataRootPolicy` (or active session directory).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_path",
+          "source"
+        ],
+        "type": "object"
+      },
+      "ScriptSaveAsResponse": {
+        "properties": {
+          "binding_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bound": {
+            "type": "boolean"
+          },
+          "bytes_written": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "disk_sha256": {
+            "type": "string"
+          },
+          "disk_write_policy": {
+            "$ref": "#/components/schemas/DiskWritePolicy"
+          },
+          "saved_path": {
+            "type": "string"
+          },
+          "script_binding_id": {
+            "type": "string"
+          },
+          "script_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "workspace_item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "saved_path",
+          "bytes_written",
+          "disk_sha256",
+          "bound",
+          "script_binding_id",
+          "binding_revision",
+          "script_revision",
+          "disk_write_policy"
+        ],
+        "type": "object"
       },
       "ScriptSaveRequest": {
         "additionalProperties": false,
@@ -49919,6 +50359,625 @@
           }
         ]
       },
+      "ServerDeploymentMode": {
+        "enum": [
+          "local",
+          "remote",
+          "remote-controlled"
+        ],
+        "type": "string"
+      },
+      "ServerFsBrowseResponse": {
+        "properties": {
+          "browse_root_locked": {
+            "type": "boolean"
+          },
+          "current_path": {
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ServerFsEntryResource"
+            },
+            "type": "array"
+          },
+          "parent_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "root_id": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "current_path",
+          "root_id",
+          "browse_root_locked",
+          "truncated",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "ServerFsDeleteResponse": {
+        "properties": {
+          "deleted_path": {
+            "type": "string"
+          },
+          "was_dir": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "deleted_path",
+          "was_dir"
+        ],
+        "type": "object"
+      },
+      "ServerFsEntryKind": {
+        "enum": [
+          "dir",
+          "run_dir",
+          "zarr",
+          "project",
+          "script",
+          "mesh",
+          "field_state",
+          "hdf5",
+          "csv",
+          "file"
+        ],
+        "type": "string"
+      },
+      "ServerFsEntryResource": {
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ServerFsEntryKind"
+          },
+          "modified_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "readable": {
+            "type": "boolean"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "writable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "kind",
+          "readable",
+          "writable"
+        ],
+        "type": "object"
+      },
+      "ServerFsMkdirRequest": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "parent_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "parent_path",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ServerFsReadResponse": {
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "name",
+          "size_bytes",
+          "sha256",
+          "content",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "ServerFsRenameRequest": {
+        "properties": {
+          "new_name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "new_name"
+        ],
+        "type": "object"
+      },
+      "ServerFsRootKind": {
+        "enum": [
+          "current_session",
+          "data_root",
+          "extra_data_root",
+          "workspace_root"
+        ],
+        "type": "string"
+      },
+      "ServerFsRootResource": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ServerFsRootKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "writable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "path",
+          "kind",
+          "writable"
+        ],
+        "type": "object"
+      },
+      "ServerFsRootsResponse": {
+        "properties": {
+          "browse_root_locked": {
+            "type": "boolean"
+          },
+          "default_path": {
+            "type": "string"
+          },
+          "roots": {
+            "items": {
+              "$ref": "#/components/schemas/ServerFsRootResource"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roots",
+          "browse_root_locked",
+          "default_path"
+        ],
+        "type": "object"
+      },
+      "ServerFsUploadResponse": {
+        "properties": {
+          "target_dir": {
+            "type": "string"
+          },
+          "uploaded": {
+            "items": {
+              "$ref": "#/components/schemas/ServerFsUploadedFileResource"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "target_dir",
+          "uploaded"
+        ],
+        "type": "object"
+      },
+      "ServerFsUploadedFileResource": {
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ServerFsEntryKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "renamed_from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "name",
+          "size_bytes",
+          "sha256",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ServerProjectDocumentMode": {
+        "description": "Access mode reported on an opened server-side project document.",
+        "enum": [
+          "read_write",
+          "read_only"
+        ],
+        "type": "string"
+      },
+      "ServerProjectDocumentResource": {
+        "description": "Response resource for `POST /v2/persistence/projects/open-path` and\n`POST /v2/persistence/projects/upload` (when `open = true`).",
+        "properties": {
+          "archive_base64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authoring_scene_document": {
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "embedded_script_source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "migration": {
+            "$ref": "#/components/schemas/ProjectMigrationResource"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ServerProjectDocumentMode"
+          },
+          "name": {
+            "type": "string"
+          },
+          "persisted_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "read_only_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "server_path": {
+            "description": "Canonical server path inside `DataRootPolicy`, or `null` when detached\n(for example, a temporary upload opened without `target_dir`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "name",
+          "schema_version",
+          "revision",
+          "persisted_revision",
+          "dirty",
+          "mode",
+          "read_only_reason",
+          "source_hash",
+          "size_bytes",
+          "server_path",
+          "workspace_item_id",
+          "migration",
+          "authoring_scene_document",
+          "embedded_script_source",
+          "archive_base64"
+        ],
+        "type": "object"
+      },
+      "ServerProjectDownloadQuery": {
+        "description": "Query parameters for `GET /v2/persistence/projects/download`.\n\nExactly one of `path` or `workspace_item_id` must be supplied.",
+        "properties": {
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ServerProjectOpenPathRequest": {
+        "description": "Request body for `POST /v2/persistence/projects/open-path`.\n\nExactly one of `path` or `workspace_item_id` must be supplied.",
+        "properties": {
+          "include_archive_base64": {
+            "description": "When `true`, include base64-encoded archive bytes (capped at `PROJECT_ARCHIVE_MAX_BYTES`).\nDefaults to `false` so thin remote clients never pull large archives into browser RAM.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Server-side path to a `.fms` project file within `DataRootPolicy`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_item_id": {
+            "description": "Workspace database item id (decimal string) referring to a registered project.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ServerProjectUploadResponse": {
+        "description": "Response resource for `POST /v2/persistence/projects/upload`.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "project": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServerProjectDocumentResource"
+              }
+            ]
+          },
+          "renamed_from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_path": {
+            "description": "Canonical path inside `DataRootPolicy` when `target_dir` was provided, or\n`null` for a temporary detached upload.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "workspace_item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "server_path",
+          "name",
+          "size_bytes",
+          "sha256",
+          "renamed_from",
+          "workspace_item_id",
+          "project"
+        ],
+        "type": "object"
+      },
+      "SessionArchiveRequiresImportErrorResource": {
+        "description": "Structured HTTP `422` payload returned when a pure session archive\n(`manifest/session.json` without `manifest/project.json` or `manifest/workspace.json`)\nis submitted to a project-open or project-upload endpoint.",
+        "properties": {
+          "archive_kind": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "server_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "staged_import_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "error",
+          "message",
+          "archive_kind",
+          "staged_import_token",
+          "server_path"
+        ],
+        "type": "object"
+      },
+      "SessionAssetImportFromSessionRequest": {
+        "properties": {
+          "limit_consent": {},
+          "relative_path": {
+            "type": "string"
+          },
+          "target_realization": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "relative_path"
+        ],
+        "type": "object"
+      },
+      "SessionAssetImportFromSessionResponse": {
+        "properties": {
+          "absolute_path": {
+            "type": "string"
+          },
+          "bounds_max": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "bounds_min": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "format": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "triangle_count": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "relative_path",
+          "absolute_path",
+          "name",
+          "size_bytes",
+          "sha256",
+          "format"
+        ],
+        "type": "object"
+      },
       "SessionAssetImportResponse": {
         "properties": {
           "artifact_ref": {
@@ -50404,6 +51463,216 @@
         ],
         "type": "object"
       },
+      "SessionFileDeleteResponse": {
+        "properties": {
+          "deleted_rel_path": {
+            "type": "string"
+          },
+          "session_files_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "was_dir": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "deleted_rel_path",
+          "was_dir",
+          "session_files_revision"
+        ],
+        "type": "object"
+      },
+      "SessionFileEntryResource": {
+        "properties": {
+          "absolute_path": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ServerFsEntryKind"
+          },
+          "modified_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "readable": {
+            "type": "boolean"
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "writable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "relative_path",
+          "absolute_path",
+          "kind",
+          "readable",
+          "writable"
+        ],
+        "type": "object"
+      },
+      "SessionFileListResource": {
+        "properties": {
+          "current_rel_path": {
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/SessionFileEntryResource"
+            },
+            "type": "array"
+          },
+          "max_upload_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parent_rel_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_dir": {
+            "type": "string"
+          },
+          "session_files_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "total_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_id",
+          "session_dir",
+          "current_rel_path",
+          "entries",
+          "total_bytes",
+          "max_upload_bytes",
+          "session_files_revision"
+        ],
+        "type": "object"
+      },
+      "SessionFileMkdirRequest": {
+        "properties": {
+          "path": {
+            "description": "Relative path inside `<session_dir>` (supports nested segments such as `inputs/meshes`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "SessionFileReadResponse": {
+        "properties": {
+          "absolute_path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "relative_path",
+          "absolute_path",
+          "name",
+          "size_bytes",
+          "sha256",
+          "content",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "SessionFileRenameRequest": {
+        "properties": {
+          "from_path": {
+            "type": "string"
+          },
+          "to_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from_path",
+          "to_path"
+        ],
+        "type": "object"
+      },
+      "SessionFileUploadResponse": {
+        "properties": {
+          "session_dir": {
+            "type": "string"
+          },
+          "session_files_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "uploaded": {
+            "items": {
+              "$ref": "#/components/schemas/SessionUploadedFileResource"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "session_id",
+          "session_dir",
+          "uploaded",
+          "session_files_revision"
+        ],
+        "type": "object"
+      },
       "SessionGpuReservationRequest": {
         "properties": {
           "device_uuids": {
@@ -50580,6 +51849,62 @@
           "warnings",
           "compatibility"
         ],
+        "type": "object"
+      },
+      "SessionImportFromPathCommitRequest": {
+        "properties": {
+          "path": {
+            "description": "Absolute `.fms` archive path inside `DataRootPolicy` / active `session_dir`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restore_mode": {
+            "$ref": "#/components/schemas/SessionRestoreMode",
+            "description": "Requested import behavior. Defaults to a visualization-only restore."
+          },
+          "server_path": {
+            "description": "Alias for `path`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "staged_import_token": {
+            "description": "Opaque staging token returned by `POST /v2/persistence/imports/upload`\nor `422 session_archive_requires_import` from `POST /v2/persistence/projects/upload`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SessionImportFromPathInspectRequest": {
+        "properties": {
+          "path": {
+            "description": "Absolute `.fms` archive path inside `DataRootPolicy` / active `session_dir`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_path": {
+            "description": "Alias for `path`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "staged_import_token": {
+            "description": "Opaque staging token returned by `POST /v2/persistence/imports/upload`\nor `422 session_archive_requires_import` from `POST /v2/persistence/projects/upload`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "SessionImportInspectRequest": {
@@ -50849,6 +52174,13 @@
               }
             ]
           },
+          "session_dir": {
+            "description": "Dedicated per-session working directory on the server (distinct from user script folders).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "session_epoch": {
             "description": "Scientific session identity shared with observation frames.",
             "type": "string"
@@ -50904,6 +52236,49 @@
           "name",
           "status",
           "current"
+        ],
+        "type": "object"
+      },
+      "SessionUploadedFileResource": {
+        "properties": {
+          "absolute_path": {
+            "type": "string"
+          },
+          "invalidated_bound_script": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ServerFsEntryKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "relative_path": {
+            "type": "string"
+          },
+          "renamed_from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "relative_path",
+          "absolute_path",
+          "name",
+          "size_bytes",
+          "sha256",
+          "kind",
+          "invalidated_bound_script"
         ],
         "type": "object"
       },
@@ -55156,6 +56531,37 @@
         ],
         "type": "object"
       },
+      "StagedSessionImportUploadResponse": {
+        "description": "Response resource for `POST /v2/persistence/imports/upload`.",
+        "properties": {
+          "inspection": {
+            "$ref": "#/components/schemas/SessionInspection"
+          },
+          "name": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "staged_import_token": {
+            "description": "Opaque one-time token referencing `<state_root>/tmp/staged-imports/<token>.fms`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "staged_import_token",
+          "name",
+          "size_bytes",
+          "sha256",
+          "inspection"
+        ],
+        "type": "object"
+      },
       "StructuredCommandRequest": {
         "oneOf": [
           {
@@ -58346,6 +59752,14 @@
         "additionalProperties": {},
         "type": "object"
       },
+      "UploadConflictPolicy": {
+        "enum": [
+          "fail",
+          "overwrite",
+          "auto_rename"
+        ],
+        "type": "string"
+      },
       "VectorColorMode": {
         "enum": [
           "orientation",
@@ -60074,6 +61488,44 @@
         ],
         "type": "object"
       },
+      "WorkspaceItemContentResource": {
+        "description": "Bounded UTF-8 text content of a registered workspace script item (`GET /v2/workspace/items/{id}/content`).",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "item_id",
+          "path",
+          "name",
+          "size_bytes",
+          "sha256",
+          "content",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "WorkspaceItemDetail": {
         "properties": {
           "detail": {
@@ -61203,6 +62655,524 @@
         ]
       }
     },
+    "/v2/fs/browse": {
+      "get": {
+        "operationId": "server_fs_get_fs_browse",
+        "parameters": [
+          {
+            "description": "Absolute server directory path (defaults to `data_root` when omitted).",
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Include dot-prefixed hidden files and folders (default: false).",
+            "in": "query",
+            "name": "include_hidden",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Optional comma-separated list of file extensions to retain (e.g. `.fms,.py`). Directories are always retained.",
+            "in": "query",
+            "name": "filter_ext",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Optional explicit session ID so its `session_dir` is included in path authorization.",
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerFsBrowseResponse"
+                }
+              }
+            },
+            "description": "Jailed server directory listing"
+          },
+          "400": {
+            "description": "Invalid path or non-directory target"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Path outside data_root or unreadable"
+          },
+          "404": {
+            "description": "Directory not found"
+          }
+        },
+        "tags": [
+          "server_fs"
+        ]
+      }
+    },
+    "/v2/fs/download": {
+      "get": {
+        "operationId": "server_fs_get_fs_download",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "Streamed binary download of a file within DataRootPolicy"
+          },
+          "400": {
+            "description": "Invalid path or non-file target"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Path outside data_root or unreadable"
+          },
+          "404": {
+            "description": "File not found"
+          }
+        },
+        "tags": [
+          "server_fs"
+        ]
+      }
+    },
+    "/v2/fs/entry": {
+      "delete": {
+        "operationId": "server_fs_delete_fs_entry",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "recursive",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerFsDeleteResponse"
+                }
+              }
+            },
+            "description": "Deleted file or directory"
+          },
+          "400": {
+            "description": "Invalid path or non-empty directory without recursive=true"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Path outside data_root or protected root"
+          },
+          "404": {
+            "description": "Entry not found"
+          }
+        },
+        "tags": [
+          "server_fs"
+        ]
+      }
+    },
+    "/v2/fs/mkdir": {
+      "post": {
+        "operationId": "server_fs_post_fs_mkdir",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerFsMkdirRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerFsEntryResource"
+                }
+              }
+            },
+            "description": "Created subdirectory"
+          },
+          "400": {
+            "description": "Invalid folder name or parent"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Path outside data_root or read-only"
+          },
+          "409": {
+            "description": "Entry already exists"
+          }
+        },
+        "tags": [
+          "server_fs"
+        ]
+      }
+    },
+    "/v2/fs/read": {
+      "get": {
+        "operationId": "server_fs_get_fs_read",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "max_bytes",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerFsReadResponse"
+                }
+              }
+            },
+            "description": "Bounded UTF-8 text file content"
+          },
+          "400": {
+            "description": "Invalid path or non-file target"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Path outside data_root or unreadable"
+          },
+          "404": {
+            "description": "File not found"
+          },
+          "415": {
+            "description": "File is binary or not valid UTF-8"
+          }
+        },
+        "tags": [
+          "server_fs"
+        ]
+      }
+    },
+    "/v2/fs/rename": {
+      "post": {
+        "operationId": "server_fs_post_fs_rename",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerFsRenameRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerFsEntryResource"
+                }
+              }
+            },
+            "description": "Renamed entry"
+          },
+          "400": {
+            "description": "Invalid path or new name"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Path outside data_root or protected root"
+          },
+          "404": {
+            "description": "Source entry not found"
+          },
+          "409": {
+            "description": "Target name already exists"
+          }
+        },
+        "tags": [
+          "server_fs"
+        ]
+      }
+    },
+    "/v2/fs/roots": {
+      "get": {
+        "operationId": "server_fs_get_fs_roots",
+        "parameters": [
+          {
+            "description": "Optional explicit session ID to expose its `session_dir` as the `Current Session` shortcut.",
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerFsRootsResponse"
+                }
+              }
+            },
+            "description": "Sidebar shortcut roots for the server file browser"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "server_fs"
+        ]
+      }
+    },
+    "/v2/fs/upload": {
+      "post": {
+        "operationId": "server_fs_post_fs_upload",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerFsUploadResponse"
+                }
+              }
+            },
+            "description": "Uploaded one or more files into the target server directory"
+          },
+          "400": {
+            "description": "Invalid multipart payload or target directory"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Target directory outside data_root or read-only"
+          },
+          "409": {
+            "description": "File already exists (conflict_policy=fail)"
+          },
+          "413": {
+            "description": "Upload exceeds max_upload_bytes"
+          }
+        },
+        "tags": [
+          "server_fs"
+        ]
+      }
+    },
     "/v2/persistence/imports/inspections": {
       "post": {
         "operationId": "persistence_post_persistence_imports_inspections",
@@ -61250,6 +63220,111 @@
             }
           }
         },
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
+    "/v2/persistence/imports/inspections/from-path": {
+      "post": {
+        "operationId": "persistence_post_persistence_imports_inspections_from_path",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionImportFromPathInspectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionImportInspectResponse"
+                }
+              }
+            },
+            "description": "Server-path or staged-token session archive import inspection"
+          },
+          "400": {
+            "description": "Invalid .fms payload or request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Archive path lies outside server DataRootPolicy"
+          },
+          "404": {
+            "description": "Archive file or staged import token not found"
+          }
+        },
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
+    "/v2/persistence/imports/upload": {
+      "post": {
+        "description": "Dedicated streaming `multipart/form-data` upload for large (`>96 MiB`) session `.fms`\narchives (O(1) RAM). Stages the validated archive in `<state_root>/tmp/staged-imports/<token>.fms`,\nruns ADR 0038 `preflight_fms_staged`, and returns `{ staged_import_token, inspection }`.",
+        "operationId": "persistence_post_persistence_imports_upload",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StagedSessionImportUploadResponse"
+                }
+              }
+            },
+            "description": "Session .fms archive staged and preflight-inspected"
+          },
+          "400": {
+            "description": "Invalid multipart payload or failed ADR 0038 .fms preflight"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Uploaded archive exceeds max_upload_bytes"
+          }
+        },
+        "summary": "`POST /v2/persistence/imports/upload`",
         "tags": [
           "persistence"
         ]
@@ -61365,6 +63440,75 @@
         ]
       }
     },
+    "/v2/persistence/projects/download": {
+      "get": {
+        "operationId": "persistence_get_persistence_projects_download",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "workspace_item_id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "Streaming .fms project archive download"
+          },
+          "400": {
+            "description": "Invalid selector or non-.fms file"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requested project path lies outside DataRootPolicy"
+          },
+          "404": {
+            "description": "Project file or workspace item not found"
+          }
+        },
+        "summary": "`GET /v2/persistence/projects/download?path=<abs>` (or `?workspace_item_id=<id>`)",
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
     "/v2/persistence/projects/from-script": {
       "post": {
         "operationId": "persistence_post_persistence_projects_from_script",
@@ -61390,7 +63534,7 @@
             "description": "Project created from the script, with the original script embedded and a fidelity verdict"
           },
           "400": {
-            "description": "Missing consent, missing source, invalid name or unsupported script_item_id"
+            "description": "Missing consent, missing/ambiguous source, invalid name, or invalid script selector"
           },
           "401": {
             "content": {
@@ -61411,6 +63555,12 @@
               }
             }
           },
+          "403": {
+            "description": "Requested server script or workspace item lies outside DataRootPolicy"
+          },
+          "404": {
+            "description": "Requested server script file or workspace item was not found"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -61422,7 +63572,10 @@
             "description": "Import limit requires a one-time decision, or a hard import budget blocks this request"
           },
           "413": {
-            "description": "Script text exceeds 1 MiB"
+            "description": "Inline script exceeds 1 MiB or server script exceeds 8 MiB"
+          },
+          "415": {
+            "description": "Server script file is binary or not valid UTF-8"
           },
           "422": {
             "description": "The helper could not export a scene document from the script; nothing is kept"
@@ -61480,6 +63633,272 @@
             }
           }
         },
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
+    "/v2/persistence/projects/open-path": {
+      "post": {
+        "operationId": "persistence_post_persistence_projects_open_path",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerProjectOpenPathRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerProjectDocumentResource"
+                }
+              }
+            },
+            "description": "Opened and validated server-side .fms project document"
+          },
+          "400": {
+            "description": "Invalid project selector or invalid project document"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requested path lies outside DataRootPolicy"
+          },
+          "404": {
+            "description": "Project file or workspace item not found"
+          },
+          "413": {
+            "description": "Project archive exceeds size limit"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionArchiveRequiresImportErrorResource"
+                }
+              }
+            },
+            "description": "Archive is a pure session archive and must be imported as a session"
+          }
+        },
+        "summary": "`POST /v2/persistence/projects/open-path`",
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
+    "/v2/persistence/projects/record-outcome": {
+      "post": {
+        "operationId": "persistence_post_persistence_projects_record_outcome",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectServerRecordOutcomeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectServerSaveResource"
+                }
+              }
+            },
+            "description": "Recorded run outcome and optional preview thumbnail into server .fms file"
+          },
+          "400": {
+            "description": "Invalid run entry or invalid preview PNG / colouring"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Project path lies outside DataRootPolicy"
+          },
+          "404": {
+            "description": "Project file not found"
+          },
+          "409": {
+            "description": "Project revision, identity, read-only, or writer lock conflict"
+          }
+        },
+        "summary": "`POST /v2/persistence/projects/record-outcome`",
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
+    "/v2/persistence/projects/save": {
+      "post": {
+        "operationId": "persistence_post_persistence_projects_save",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectServerSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectServerSaveResource"
+                }
+              }
+            },
+            "description": "Updated existing server-side .fms project file"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectServerSaveResource"
+                }
+              }
+            },
+            "description": "Created new server-side .fms project file"
+          },
+          "400": {
+            "description": "Invalid scene document, target path, or archive"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Target or source path lies outside DataRootPolicy or is read-only"
+          },
+          "409": {
+            "description": "File already exists, revision/identity conflict, target read-only/non-project, or writer lock busy"
+          }
+        },
+        "summary": "`POST /v2/persistence/projects/save`",
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
+    "/v2/persistence/projects/upload": {
+      "post": {
+        "description": "Streaming `multipart/form-data` upload of a `.fms` project archive (O(1) RAM).\nFields: `file` (required), optional `target_dir`, `open` (default `true`),\n`include_archive_base64` (default `false`), `conflict_policy` (`fail` | `overwrite` | `auto_rename`).",
+        "operationId": "persistence_post_persistence_projects_upload",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerProjectUploadResponse"
+                }
+              }
+            },
+            "description": "Uploaded .fms project archive (and optionally opened it)"
+          },
+          "400": {
+            "description": "Invalid multipart payload or invalid .fms project"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "target_dir lies outside DataRootPolicy or is read-only"
+          },
+          "409": {
+            "description": "Target file already exists under conflict_policy=fail"
+          },
+          "413": {
+            "description": "Uploaded archive exceeds max_upload_bytes"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionArchiveRequiresImportErrorResource"
+                }
+              }
+            },
+            "description": "Uploaded file is a pure session archive; staged_import_token returned for 1-click session import"
+          }
+        },
+        "summary": "`POST /v2/persistence/projects/upload`",
         "tags": [
           "persistence"
         ]
@@ -67105,8 +69524,73 @@
               }
             }
           },
+          "403": {
+            "description": "Output or temporary directory outside server DataRootPolicy"
+          },
           "500": {
             "description": "Output storage defaults could not be saved"
+          }
+        },
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/public-context": {
+      "get": {
+        "operationId": "platform_get_platform_public_context",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicRuntimeContextResource"
+                }
+              }
+            },
+            "description": "Minimal unauthenticated bootstrap context (server mode and auth requirement only; never exposes host paths)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/runtime-context": {
+      "get": {
+        "operationId": "platform_get_platform_runtime_context",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeContextResource"
+                }
+              }
+            },
+            "description": "Authenticated server runtime environment, data roots, and transfer capabilities"
+          },
+          "401": {
+            "description": "Missing or invalid Bearer token"
           }
         },
         "tags": [
@@ -73623,14 +76107,14 @@
         ]
       }
     },
-    "/v2/sessions/current/data/artifacts/{artifact_id}": {
+    "/v2/sessions/current/data/artifacts/content": {
       "get": {
-        "operationId": "data_get_sessions_current_data_artifacts_artifact_id",
+        "operationId": "data_get_sessions_current_data_artifacts_content",
         "parameters": [
           {
-            "description": "Artifact relative path",
-            "in": "path",
-            "name": "artifact_id",
+            "description": "Relative artifact path (e.g. `imports/disk.stl` or `field-states/m.ovf`).",
+            "in": "query",
+            "name": "path",
             "required": true,
             "schema": {
               "type": "string"
@@ -73642,7 +76126,10 @@
         ],
         "responses": {
           "200": {
-            "description": "Artifact content"
+            "description": "Streamed artifact content (reverse-proxy safe query path)"
+          },
+          "400": {
+            "description": "Invalid artifact path"
           },
           "401": {
             "content": {
@@ -73662,6 +76149,61 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Symlink or forbidden path"
+          },
+          "404": {
+            "description": "Artifact not found"
+          }
+        },
+        "tags": [
+          "data"
+        ]
+      }
+    },
+    "/v2/sessions/current/data/artifacts/{artifact_id}": {
+      "get": {
+        "operationId": "data_get_sessions_current_data_artifacts_artifact_id",
+        "parameters": [
+          {
+            "description": "Artifact relative path (supports nested segments)",
+            "in": "path",
+            "name": "artifact_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Streamed artifact content"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Symlink or forbidden path"
           },
           "404": {
             "description": "Artifact not found"
@@ -84251,6 +86793,453 @@
         ]
       }
     },
+    "/v2/sessions/current/files": {
+      "delete": {
+        "operationId": "sessions_delete_sessions_current_files",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "recursive",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileDeleteResponse"
+                }
+              }
+            },
+            "description": "Deleted file or directory from active session"
+          },
+          "400": {
+            "description": "Invalid relative path or non-empty directory without recursive=true"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Cannot delete session root or internal .fullmag directory"
+          },
+          "404": {
+            "description": "No active session or entry not found"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      },
+      "get": {
+        "operationId": "sessions_get_sessions_current_files",
+        "parameters": [
+          {
+            "description": "Relative subdirectory inside `<session_dir>` (omit or `.` for session root).",
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileListResource"
+                }
+              }
+            },
+            "description": "Contents of the active session working directory"
+          },
+          "400": {
+            "description": "Invalid relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden path or symlink escape"
+          },
+          "404": {
+            "description": "No active session or subdirectory not found"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/current/files/download": {
+      "get": {
+        "operationId": "sessions_get_sessions_current_files_download",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "Streamed binary download of a file from active session"
+          },
+          "400": {
+            "description": "Invalid relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden path or symlink"
+          },
+          "404": {
+            "description": "No active session or file not found"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/current/files/mkdir": {
+      "post": {
+        "operationId": "sessions_post_sessions_current_files_mkdir",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionFileMkdirRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileEntryResource"
+                }
+              }
+            },
+            "description": "Created subdirectory in active session"
+          },
+          "400": {
+            "description": "Invalid relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden internal path or symlink escape"
+          },
+          "404": {
+            "description": "No active session"
+          },
+          "409": {
+            "description": "Subdirectory already exists"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/current/files/read": {
+      "get": {
+        "operationId": "sessions_get_sessions_current_files_read",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileReadResponse"
+                }
+              }
+            },
+            "description": "Bounded UTF-8 text preview of a file in active session"
+          },
+          "400": {
+            "description": "Invalid relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden path or symlink"
+          },
+          "404": {
+            "description": "No active session or file not found"
+          },
+          "415": {
+            "description": "File is binary or not valid UTF-8"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/current/files/rename": {
+      "post": {
+        "operationId": "sessions_post_sessions_current_files_rename",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionFileRenameRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileEntryResource"
+                }
+              }
+            },
+            "description": "Renamed or moved entry within active session directory"
+          },
+          "400": {
+            "description": "Invalid relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden internal path or symlink escape"
+          },
+          "404": {
+            "description": "No active session or source not found"
+          },
+          "409": {
+            "description": "Destination already exists"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/current/files/upload": {
+      "post": {
+        "operationId": "sessions_post_sessions_current_files_upload",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileUploadResponse"
+                }
+              }
+            },
+            "description": "Uploaded one or more files into the active session directory"
+          },
+          "400": {
+            "description": "Invalid multipart payload or relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden path or symlink escape"
+          },
+          "404": {
+            "description": "No active session"
+          },
+          "409": {
+            "description": "File already exists (conflict_policy=fail/reject)"
+          },
+          "413": {
+            "description": "Upload exceeds max_upload_bytes"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v2/sessions/current/gpu-reservation": {
       "delete": {
         "operationId": "sessions_delete_sessions_current_gpu_reservation",
@@ -92513,6 +95502,82 @@
         ]
       }
     },
+    "/v2/sessions/current/model/script/save-as": {
+      "post": {
+        "operationId": "model_post_sessions_current_model_script_save_as",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScriptSaveAsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptSaveAsResponse"
+                }
+              }
+            },
+            "description": "Overwrote existing script on server within DataRootPolicy"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptSaveAsResponse"
+                }
+              }
+            },
+            "description": "Created new script on server within DataRootPolicy"
+          },
+          "400": {
+            "description": "Missing x-fullmag-session-scope, oversized source, or non-.py target path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authoring pin/CSRF check failed or target outside DataRootPolicy / read-only mount"
+          },
+          "404": {
+            "description": "No active workspace"
+          },
+          "409": {
+            "description": "Target already exists with overwrite=false, active run locked, or session context stale"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
     "/v2/sessions/current/model/spin-interfaces": {
       "get": {
         "operationId": "model_get_sessions_current_model_spin_interfaces",
@@ -93929,6 +96994,69 @@
         ]
       }
     },
+    "/v2/sessions/current/persistence/assets/import-from-session": {
+      "post": {
+        "operationId": "persistence_post_sessions_current_persistence_assets_import_from_session",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionAssetImportFromSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionAssetImportFromSessionResponse"
+                }
+              }
+            },
+            "description": "Validated existing session file for scene/asset import without re-uploading bytes"
+          },
+          "400": {
+            "description": "Invalid relative path or unsupported/malformed geometry"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden path or symlink"
+          },
+          "404": {
+            "description": "No active session or file not found"
+          }
+        },
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
     "/v2/sessions/current/persistence/checkpoints": {
       "get": {
         "operationId": "persistence_get_sessions_current_persistence_checkpoints",
@@ -94496,6 +97624,72 @@
                 }
               }
             }
+          }
+        },
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
+    "/v2/sessions/current/persistence/imports/from-path": {
+      "post": {
+        "operationId": "persistence_post_sessions_current_persistence_imports_from_path",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionImportFromPathCommitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionImportCommitResponse"
+                }
+              }
+            },
+            "description": "Session import committed directly from server path or staged import token"
+          },
+          "400": {
+            "description": "Invalid .fms payload or request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Archive path lies outside server DataRootPolicy"
+          },
+          "404": {
+            "description": "Archive file or staged import token not found"
+          },
+          "409": {
+            "description": "Session ID conflict"
           }
         },
         "tags": [
@@ -97488,6 +100682,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "When true, also removes this session's dedicated <session_dir> under session_files_root.",
+            "in": "query",
+            "name": "purge_files",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -104678,9 +107881,9 @@
         ]
       }
     },
-    "/v2/sessions/{session_id}/data/artifacts/{artifact_id}": {
+    "/v2/sessions/{session_id}/data/artifacts/content": {
       "get": {
-        "operationId": "data_get_sessions_session_id_data_artifacts_artifact_id",
+        "operationId": "data_get_sessions_session_id_data_artifacts_content",
         "parameters": [
           {
             "description": "Live session identifier",
@@ -104692,9 +107895,9 @@
             }
           },
           {
-            "description": "Artifact relative path",
-            "in": "path",
-            "name": "artifact_id",
+            "description": "Relative artifact path (e.g. `imports/disk.stl` or `field-states/m.ovf`).",
+            "in": "query",
+            "name": "path",
             "required": true,
             "schema": {
               "type": "string"
@@ -104706,7 +107909,10 @@
         ],
         "responses": {
           "200": {
-            "description": "Artifact content"
+            "description": "Streamed artifact content (reverse-proxy safe query path)"
+          },
+          "400": {
+            "description": "Invalid artifact path"
           },
           "401": {
             "content": {
@@ -104726,6 +107932,70 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Symlink or forbidden path"
+          },
+          "404": {
+            "description": "Artifact not found"
+          }
+        },
+        "tags": [
+          "data"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/data/artifacts/{artifact_id}": {
+      "get": {
+        "operationId": "data_get_sessions_session_id_data_artifacts_artifact_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Artifact relative path (supports nested segments)",
+            "in": "path",
+            "name": "artifact_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Streamed artifact content"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Symlink or forbidden path"
           },
           "404": {
             "description": "Artifact not found"
@@ -115922,6 +119192,516 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/files": {
+      "delete": {
+        "operationId": "sessions_delete_sessions_session_id_files",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "recursive",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileDeleteResponse"
+                }
+              }
+            },
+            "description": "Deleted file or directory from active session"
+          },
+          "400": {
+            "description": "Invalid relative path or non-empty directory without recursive=true"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Cannot delete session root or internal .fullmag directory"
+          },
+          "404": {
+            "description": "No active session or entry not found"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      },
+      "get": {
+        "operationId": "sessions_get_sessions_session_id_files",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Relative subdirectory inside `<session_dir>` (omit or `.` for session root).",
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileListResource"
+                }
+              }
+            },
+            "description": "Contents of the active session working directory"
+          },
+          "400": {
+            "description": "Invalid relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden path or symlink escape"
+          },
+          "404": {
+            "description": "No active session or subdirectory not found"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/files/download": {
+      "get": {
+        "operationId": "sessions_get_sessions_session_id_files_download",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "Streamed binary download of a file from active session"
+          },
+          "400": {
+            "description": "Invalid relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden path or symlink"
+          },
+          "404": {
+            "description": "No active session or file not found"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/files/mkdir": {
+      "post": {
+        "operationId": "sessions_post_sessions_session_id_files_mkdir",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionFileMkdirRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileEntryResource"
+                }
+              }
+            },
+            "description": "Created subdirectory in active session"
+          },
+          "400": {
+            "description": "Invalid relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden internal path or symlink escape"
+          },
+          "404": {
+            "description": "No active session"
+          },
+          "409": {
+            "description": "Subdirectory already exists"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/files/read": {
+      "get": {
+        "operationId": "sessions_get_sessions_session_id_files_read",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileReadResponse"
+                }
+              }
+            },
+            "description": "Bounded UTF-8 text preview of a file in active session"
+          },
+          "400": {
+            "description": "Invalid relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden path or symlink"
+          },
+          "404": {
+            "description": "No active session or file not found"
+          },
+          "415": {
+            "description": "File is binary or not valid UTF-8"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/files/rename": {
+      "post": {
+        "operationId": "sessions_post_sessions_session_id_files_rename",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionFileRenameRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileEntryResource"
+                }
+              }
+            },
+            "description": "Renamed or moved entry within active session directory"
+          },
+          "400": {
+            "description": "Invalid relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden internal path or symlink escape"
+          },
+          "404": {
+            "description": "No active session or source not found"
+          },
+          "409": {
+            "description": "Destination already exists"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/files/upload": {
+      "post": {
+        "operationId": "sessions_post_sessions_session_id_files_upload",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionFileUploadResponse"
+                }
+              }
+            },
+            "description": "Uploaded one or more files into the active session directory"
+          },
+          "400": {
+            "description": "Invalid multipart payload or relative path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden path or symlink escape"
+          },
+          "404": {
+            "description": "No active session"
+          },
+          "409": {
+            "description": "File already exists (conflict_policy=fail/reject)"
+          },
+          "413": {
+            "description": "Upload exceeds max_upload_bytes"
+          }
+        },
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/gpu-reservation": {
       "delete": {
         "operationId": "sessions_delete_sessions_session_id_gpu_reservation",
@@ -125408,6 +129188,91 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/model/script/save-as": {
+      "post": {
+        "operationId": "model_post_sessions_session_id_model_script_save_as",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScriptSaveAsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptSaveAsResponse"
+                }
+              }
+            },
+            "description": "Overwrote existing script on server within DataRootPolicy"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScriptSaveAsResponse"
+                }
+              }
+            },
+            "description": "Created new script on server within DataRootPolicy"
+          },
+          "400": {
+            "description": "Missing x-fullmag-session-scope, oversized source, or non-.py target path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authoring pin/CSRF check failed or target outside DataRootPolicy / read-only mount"
+          },
+          "404": {
+            "description": "No active workspace"
+          },
+          "409": {
+            "description": "Target already exists with overwrite=false, active run locked, or session context stale"
+          }
+        },
+        "tags": [
+          "model"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/model/spin-interfaces": {
       "get": {
         "operationId": "model_get_sessions_session_id_model_spin_interfaces",
@@ -127049,6 +130914,78 @@
         ]
       }
     },
+    "/v2/sessions/{session_id}/persistence/assets/import-from-session": {
+      "post": {
+        "operationId": "persistence_post_sessions_session_id_persistence_assets_import_from_session",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionAssetImportFromSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionAssetImportFromSessionResponse"
+                }
+              }
+            },
+            "description": "Validated existing session file for scene/asset import without re-uploading bytes"
+          },
+          "400": {
+            "description": "Invalid relative path or unsupported/malformed geometry"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden path or symlink"
+          },
+          "404": {
+            "description": "No active session or file not found"
+          }
+        },
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
     "/v2/sessions/{session_id}/persistence/checkpoints": {
       "get": {
         "operationId": "persistence_get_sessions_session_id_persistence_checkpoints",
@@ -127706,6 +131643,81 @@
                 }
               }
             }
+          }
+        },
+        "tags": [
+          "persistence"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/persistence/imports/from-path": {
+      "post": {
+        "operationId": "persistence_post_sessions_session_id_persistence_imports_from_path",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionImportFromPathCommitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionImportCommitResponse"
+                }
+              }
+            },
+            "description": "Session import committed directly from server path or staged import token"
+          },
+          "400": {
+            "description": "Invalid .fms payload or request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Archive path lies outside server DataRootPolicy"
+          },
+          "404": {
+            "description": "Archive file or staged import token not found"
+          },
+          "409": {
+            "description": "Session ID conflict"
           }
         },
         "tags": [
@@ -131143,6 +135155,9 @@
               }
             }
           },
+          "403": {
+            "description": "The path lies outside server DataRootPolicy"
+          },
           "409": {
             "description": "The database is read-only (newer schema)"
           }
@@ -131196,6 +135211,9 @@
               }
             }
           },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy"
+          },
           "404": {
             "description": "Unknown or forgotten item"
           }
@@ -131248,6 +135266,9 @@
               }
             }
           },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy"
+          },
           "404": {
             "description": "Unknown, forgotten or missing item"
           },
@@ -131256,6 +135277,123 @@
           },
           "413": {
             "description": "The folder exceeds the archive size or file limit"
+          }
+        },
+        "tags": [
+          "workspace_items"
+        ]
+      }
+    },
+    "/v2/workspace/items/{id}/content": {
+      "get": {
+        "operationId": "workspace_items_get_workspace_items_id_content",
+        "parameters": [
+          {
+            "description": "Script item id (decimal string)",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceItemContentResource"
+                }
+              }
+            },
+            "description": "Bounded UTF-8 text content of a registered workspace script"
+          },
+          "400": {
+            "description": "Item is not a script"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy or is unreadable"
+          },
+          "404": {
+            "description": "Unknown, forgotten, or missing item"
+          },
+          "415": {
+            "description": "File is binary or not valid UTF-8"
+          }
+        },
+        "tags": [
+          "workspace_items"
+        ]
+      }
+    },
+    "/v2/workspace/items/{id}/download": {
+      "get": {
+        "operationId": "workspace_items_get_workspace_items_id_download",
+        "parameters": [
+          {
+            "description": "Project or script item id (decimal string)",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "Streamed binary download of a registered project (.fms) or script (.py)"
+          },
+          "400": {
+            "description": "Item is a result folder (use /archive instead)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy or is unreadable"
+          },
+          "404": {
+            "description": "Unknown, forgotten, or missing item"
           }
         },
         "tags": [
@@ -131306,6 +135444,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy"
           },
           "404": {
             "description": "Unknown item"
@@ -131393,6 +135534,9 @@
               }
             }
           },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy"
+          },
           "404": {
             "description": "Unknown, forgotten or missing item"
           }
@@ -131459,6 +135603,9 @@
               }
             }
           },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy"
+          },
           "404": {
             "description": "Unknown item"
           }
@@ -131522,6 +135669,9 @@
               }
             }
           },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy"
+          },
           "404": {
             "description": "Unknown item"
           },
@@ -131580,6 +135730,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy"
           },
           "404": {
             "description": "The registered item or playback files are missing"
@@ -131667,6 +135820,9 @@
               }
             }
           },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy"
+          },
           "404": {
             "description": "The item, selected stage, frame, or chunk is missing"
           },
@@ -131743,6 +135899,9 @@
               }
             }
           },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy"
+          },
           "404": {
             "description": "The item or geometry file is missing"
           },
@@ -131800,6 +135959,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Item path lies outside server DataRootPolicy"
           },
           "404": {
             "description": "The item has no preview"
@@ -132507,6 +136669,9 @@
               }
             }
           },
+          "403": {
+            "description": "A root lies outside server DataRootPolicy"
+          },
           "409": {
             "description": "The database is read-only (newer schema)"
           }
@@ -132562,6 +136727,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "A requested scan root lies outside server DataRootPolicy"
           },
           "409": {
             "description": "A scan is already running, or the database is read-only"
@@ -132703,6 +136871,10 @@
     {
       "description": "Server-level health, capabilities, and API documents",
       "name": "platform"
+    },
+    {
+      "description": "Jailed server filesystem browser, text readback, streaming upload and download",
+      "name": "server_fs"
     },
     {
       "description": "Session discovery, current session summary, status, and realtime events",

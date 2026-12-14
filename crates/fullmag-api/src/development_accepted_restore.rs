@@ -3492,6 +3492,7 @@ pub(crate) fn build_accepted_snapshot(
         resolved_cpu_threads: None,
         resolved_fallback: None,
         fem_crossover_decision: None,
+        session_dir: String::new(),
         artifact_dir: artifact_dir.clone(),
         started_at_unix_ms: now,
         finished_at_unix_ms: 0,

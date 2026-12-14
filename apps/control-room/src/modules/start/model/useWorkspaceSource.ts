@@ -2,6 +2,10 @@
 
 import { useMemo } from "react";
 
+import { useOptionalKernel } from "@/kernel/KernelContext";
+import { canUseLocalDesktopFs } from "@/kernel/runtime/runtimeContext";
+import { useOptionalRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
+
 import type { RecentIndexController } from "./useRecentIndex";
 import type { WorkspaceItemsController } from "./useWorkspaceItems";
 import type { WorkspaceScriptsController } from "./useWorkspaceScripts";
@@ -63,23 +67,48 @@ function desktopScriptsView(desktop: WorkspaceScriptsController): WorkspaceScrip
  * reading and running a script, revealing a file) stay on the host, reaching
  * its own record of a script by path.
  */
+function parentDirOf(rawPath: string): string {
+  const trimmed = rawPath.replace(/[\\/]+$/, "");
+  const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (index <= 0) return trimmed;
+  return trimmed.slice(0, index);
+}
+
 export function useWorkspaceSource(
   workspace: WorkspaceItemsController,
   desktopRecent: RecentIndexController,
   desktopScripts: WorkspaceScriptsController,
 ): WorkspaceSource {
-  const origin = originOf(workspace.state);
+  const kernel = useOptionalKernel();
+  const runtimeContext = useOptionalRuntimeContext();
+  const canUseDesktopFs =
+    runtimeContext === null ? true : canUseLocalDesktopFs(runtimeContext);
+  const api = kernel?.api ?? null;
+  const rawOrigin = originOf(workspace.state);
+  // Fail-closed (RF-3): when local desktop FS is disabled (remote/web mode),
+  // transient workspace API errors must never fall back to local desktop SQLite/Tauri.
+  const origin: WorkspaceOrigin =
+    !canUseDesktopFs && rawOrigin === "desktop" ? "api" : rawOrigin;
   const apiList = workspace.state.kind === "ready" ? workspace.state.list : null;
   const desktopSession =
-    desktopRecent.state.kind === "ready" ? desktopRecent.state.index.continue : undefined;
-  const desktopScriptItems = desktopScripts.state.kind === "ready" ? desktopScripts.state.items : null;
+    canUseDesktopFs && desktopRecent.state.kind === "ready"
+      ? desktopRecent.state.index.continue
+      : undefined;
+  const desktopScriptItems =
+    canUseDesktopFs && desktopScripts.state.kind === "ready"
+      ? desktopScripts.state.items
+      : null;
 
   const { pin: apiPin, forget: apiForget, scan, refresh: apiRefresh, addByPath, thumbnailUrl } = workspace;
 
   const projectWorkspaceIds = useMemo(() => {
     const ids = new Map<string, string>();
     for (const item of apiList ? itemsOfKind(apiList.items, "project") : []) {
-      ids.set(item.projectId ?? item.id, item.id);
+      ids.set(item.id, item.id);
+      const projectId = item.projectId ?? item.id;
+      if (!ids.has(projectId)) {
+        ids.set(projectId, item.id);
+      }
     }
     return ids;
   }, [apiList]);
@@ -93,9 +122,13 @@ export function useWorkspaceSource(
       return desktopRecent;
     }
     const state: RecentIndexState =
-      origin === "pending" || !apiList
-        ? { kind: "loading" }
-        : recentStateFromApi(apiList.items, thumbnailUrl, desktopSession, new Date(0).toISOString());
+      workspace.state.kind === "error"
+        ? { kind: "error", message: workspace.state.message }
+        : workspace.state.kind === "unavailable"
+          ? { kind: "unavailable" }
+          : origin === "pending" || !apiList
+            ? { kind: "loading" }
+            : recentStateFromApi(apiList.items, thumbnailUrl, desktopSession, new Date(0).toISOString());
     return {
       state,
       rebuilding: workspace.scanning,
@@ -132,10 +165,15 @@ export function useWorkspaceSource(
   const scripts = useMemo<WorkspaceScriptsView>(() => {
     if (origin === "desktop") return desktopScriptsView(desktopScripts);
     const state =
-      origin === "pending" || !apiList
-        ? ({ kind: "loading" } as const)
-        : scriptsStateFromApi(apiList.items, apiList.outcome, apiList.skipped);
+      workspace.state.kind === "error"
+        ? ({ kind: "error", message: workspace.state.message } as const)
+        : workspace.state.kind === "unavailable"
+          ? ({ kind: "unavailable", reason: workspace.state.reason } as const)
+          : origin === "pending" || !apiList
+            ? ({ kind: "loading" } as const)
+            : scriptsStateFromApi(apiList.items, apiList.outcome, apiList.skipped);
     const desktopId = (id: WorkspaceItemId): number | null => {
+      if (!canUseDesktopFs) return null;
       if (typeof id === "number") return id;
       const path = apiList?.items.find((item) => item.id === id)?.path;
       return path && desktopScriptItems ? desktopIdForPath(path, desktopScriptItems) : null;
@@ -145,10 +183,13 @@ export function useWorkspaceSource(
       run: (n: number) => Promise<T>,
       otherwise: T,
     ): Promise<T> => {
+      if (!canUseDesktopFs) return otherwise;
       const n = desktopId(id);
       return n === null ? otherwise : run(n);
     };
-    const refusal = (): string => desktopActionRefusal(workspaceHostAvailable());
+    const refusal = (): string => desktopActionRefusal(canUseDesktopFs && workspaceHostAvailable());
+    const canBrowseServer = () =>
+      Boolean(kernel?.hasServerFileBrowserHost?.() && kernel?.requestServerFileBrowser);
     // A script the desktop dialog or Save created is not in the API's list yet:
     // register its path with the backend so the row exists and can be selected.
     const registered = async (
@@ -167,19 +208,106 @@ export function useWorkspaceSource(
       refresh: async () => apiRefresh(),
       pin: (id, pinned) => apiPin(String(id), pinned),
       forget: (id) => apiForget(String(id)),
-      open: (id) =>
-        viaDesktop(id, async (n) => {
-          const failure = await desktopScripts.open(n);
-          apiRefresh();
-          return failure;
-        }, refusal()),
-      reveal: (id) => viaDesktop(id, desktopScripts.reveal, refusal()),
+      open: async (id) => {
+        if (canUseDesktopFs) {
+          return viaDesktop(
+            id,
+            async (n) => {
+              const failure = await desktopScripts.open(n);
+              apiRefresh();
+              return failure;
+            },
+            refusal(),
+          );
+        }
+        return null;
+      },
+      reveal: async (id) => {
+        if (canUseDesktopFs) {
+          return viaDesktop(id, desktopScripts.reveal, refusal());
+        }
+        const scriptPath = apiList?.items.find((item) => item.id === String(id))?.path;
+        if (canBrowseServer() && kernel?.requestServerFileBrowser && scriptPath) {
+          await kernel.requestServerFileBrowser({
+            allowCreateFolder: false,
+            allowUpload: false,
+            confirmLabel: "Close",
+            initialPath: parentDirOf(scriptPath),
+            mode: "open-file",
+            title: "Browse Folder on Server",
+          });
+          return null;
+        }
+        return refusal();
+      },
       pickAndOpen: async () => {
+        if (canBrowseServer() && kernel?.requestServerFileBrowser) {
+          try {
+            const selection = await kernel.requestServerFileBrowser({
+              allowCreateFolder: false,
+              allowUpload: true,
+              confirmLabel: "Open Script",
+              extensions: [".py"],
+              mode: "open-file",
+              title: "Open Python Script",
+            });
+            if (!selection) return { item: null, failure: null };
+            const added = await addByPath(selection.path, "script");
+            return "item" in added
+              ? { item: apiScriptToItem(added.item), failure: null }
+              : { item: null, failure: added.failure };
+          } catch (error) {
+            return {
+              item: null,
+              failure: error instanceof Error ? error.message : String(error),
+            };
+          }
+        }
+        if (!canUseDesktopFs) {
+          return { item: null, failure: refusal() };
+        }
         const picked = await desktopScripts.pickAndOpen();
         if (picked.failure) return picked;
         return registered(picked.item);
       },
       saveNew: async (request) => {
+        if (canBrowseServer() && kernel?.requestServerFileBrowser && api) {
+          try {
+            const selection = await kernel.requestServerFileBrowser({
+              allowCreateFolder: true,
+              allowUpload: false,
+              confirmLabel: "Save Script",
+              defaultExtension: ".py",
+              extensions: [".py"],
+              initialFileName: request.suggestedName,
+              mode: "save-file",
+              title: "Save Python Script",
+            });
+            if (!selection) return { kind: "cancelled" };
+            const targetDir = parentDirOf(selection.path);
+            const fileName = selection.name || request.suggestedName;
+            const file = new File([request.text], fileName, {
+              type: "text/x-python",
+            });
+            const uploaded = await api.fs.upload(file, {
+              conflictPolicy: selection.overwrite ? "overwrite" : "error",
+              targetDir,
+            }).promise;
+            const savedPath = uploaded.uploaded[0]?.path ?? selection.path;
+            const added = await addByPath(savedPath, "script");
+            return "item" in added
+              ? { kind: "saved", item: apiScriptToItem(added.item) }
+              : { kind: "failed", message: added.failure };
+          } catch (error) {
+            return {
+              kind: "failed",
+              message: error instanceof Error ? error.message : String(error),
+            };
+          }
+        }
+        if (!canUseDesktopFs) {
+          return { kind: "failed", message: refusal() };
+        }
         const outcome = await desktopScripts.saveNew(request);
         if (outcome.kind !== "saved") return outcome;
         const added = await registered(outcome.item);
@@ -187,10 +315,29 @@ export function useWorkspaceSource(
           ? { kind: "saved", item: added.item }
           : { kind: "failed", message: added.failure ?? "The script was saved but not listed." };
       },
-      readText: (id) => viaDesktop(id, desktopScripts.readText, { failure: refusal() }),
+      readText: async (id) => {
+        if (api && typeof id === "string") {
+          try {
+            const result = await api.workspace.itemContent(id);
+            return { text: result.content };
+          } catch {
+            // Fall back to fs.readText by path or local desktop host if allowed.
+            const scriptPath = apiList?.items.find((item) => item.id === id)?.path;
+            if (scriptPath) {
+              try {
+                const file = await api.fs.readText({ path: scriptPath });
+                return { text: file.content };
+              } catch {
+                // Fall through to desktop host if permitted.
+              }
+            }
+          }
+        }
+        return viaDesktop(id, desktopScripts.readText, { failure: refusal() });
+      },
       desktopIdOf: desktopId,
     };
-  }, [origin, apiList, desktopScripts, desktopScriptItems, apiRefresh, apiPin, apiForget, addByPath]);
+  }, [origin, workspace.state, apiList, desktopScripts, desktopScriptItems, apiRefresh, apiPin, apiForget, addByPath, api, canUseDesktopFs, kernel]);
 
   const results = useMemo<WorkspaceResultsView>(() => {
     const state =

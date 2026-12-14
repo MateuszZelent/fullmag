@@ -13,6 +13,7 @@ pub mod instances;
 pub mod microlab;
 pub mod output_storage;
 pub mod realtime;
+pub mod runtime_context;
 pub mod runtime_service;
 pub mod system;
 

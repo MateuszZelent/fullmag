@@ -205,7 +205,7 @@ afterEach(() => {
 
 describe("Explorer 8th tab Outline & Go to Script", () => {
   it("registers script-outline as an Explorer left-rail tab and supports explorer.activate-tab", () => {
-    expect(EXPLORER_TABS).toHaveLength(9);
+    expect(EXPLORER_TABS).toHaveLength(10);
     const outlineTab = EXPLORER_TABS.find((t) => t.id === "script-outline");
     expect(outlineTab).toBeDefined();
     expect(outlineTab?.label).toBe("Outline");

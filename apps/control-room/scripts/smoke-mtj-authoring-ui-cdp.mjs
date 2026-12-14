@@ -429,6 +429,39 @@ export async function startMtjFixtureServer(options = {}) {
       });
       return;
     }
+    if (path === "/v2/platform/public-context" && request.method === "GET") {
+      writeJson(response, {
+        schema_version: "1.0.0",
+        server_mode: "local",
+        auth_required: false,
+        static_ui_enabled: true,
+      });
+      return;
+    }
+    if (path === "/v2/platform/runtime-context" && request.method === "GET") {
+      writeJson(response, {
+        schema_version: "1.0.0",
+        server_mode: "local",
+        hostname: "fixture-host",
+        platform_os: "linux",
+        path_separator: "/",
+        data_root: "/tmp/fullmag-fixture",
+        extra_data_roots: [],
+        browse_root_locked: false,
+        max_upload_bytes: 536870912,
+        max_text_read_bytes: 8388608,
+        static_ui_enabled: true,
+        auth_required: false,
+        capabilities: {
+          server_file_browser: true,
+          server_project_io: true,
+          session_files: true,
+          multipart_upload: true,
+          streaming_download: true,
+        },
+      });
+      return;
+    }
     if (path === "/v2/platform/dsl-schema" && request.method === "GET") {
       writeJson(response, {
         attributes: {},

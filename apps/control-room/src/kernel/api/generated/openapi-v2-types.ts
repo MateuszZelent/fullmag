@@ -91,6 +91,134 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/fs/browse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["server_fs_get_fs_browse"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/fs/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["server_fs_get_fs_download"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/fs/entry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["server_fs_delete_fs_entry"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/fs/mkdir": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["server_fs_post_fs_mkdir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/fs/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["server_fs_get_fs_read"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/fs/rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["server_fs_post_fs_rename"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/fs/roots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["server_fs_get_fs_roots"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/fs/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["server_fs_post_fs_upload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/persistence/imports/inspections": {
         parameters: {
             query?: never;
@@ -101,6 +229,44 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["persistence_post_persistence_imports_inspections"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/persistence/imports/inspections/from-path": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["persistence_post_persistence_imports_inspections_from_path"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/persistence/imports/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /v2/persistence/imports/upload`
+         * @description Dedicated streaming `multipart/form-data` upload for large (`>96 MiB`) session `.fms`
+         *     archives (O(1) RAM). Stages the validated archive in `<state_root>/tmp/staged-imports/<token>.fms`,
+         *     runs ADR 0038 `preflight_fms_staged`, and returns `{ staged_import_token, inspection }`.
+         */
+        post: operations["persistence_post_persistence_imports_upload"];
         delete?: never;
         options?: never;
         head?: never;
@@ -139,6 +305,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/persistence/projects/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v2/persistence/projects/download?path=<abs>` (or `?workspace_item_id=<id>`) */
+        get: operations["persistence_get_persistence_projects_download"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/persistence/projects/from-script": {
         parameters: {
             query?: never;
@@ -165,6 +348,79 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["persistence_post_persistence_projects_open"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/persistence/projects/open-path": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /v2/persistence/projects/open-path` */
+        post: operations["persistence_post_persistence_projects_open_path"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/persistence/projects/record-outcome": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /v2/persistence/projects/record-outcome` */
+        post: operations["persistence_post_persistence_projects_record_outcome"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/persistence/projects/save": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /v2/persistence/projects/save` */
+        post: operations["persistence_post_persistence_projects_save"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/persistence/projects/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /v2/persistence/projects/upload`
+         * @description Streaming `multipart/form-data` upload of a `.fms` project archive (O(1) RAM).
+         *     Fields: `file` (required), optional `target_dir`, `open` (default `true`),
+         *     `include_archive_base64` (default `false`), `conflict_policy` (`fail` | `overwrite` | `auto_rename`).
+         */
+        post: operations["persistence_post_persistence_projects_upload"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1000,6 +1256,38 @@ export interface paths {
         };
         get: operations["platform_get_platform_output_storage"];
         put: operations["platform_put_platform_output_storage"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/public-context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["platform_get_platform_public_context"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/runtime-context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["platform_get_platform_runtime_context"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -2319,6 +2607,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/data/artifacts/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["data_get_sessions_current_data_artifacts_content"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/data/artifacts/{artifact_id}": {
         parameters: {
             query?: never;
@@ -3353,6 +3657,102 @@ export interface paths {
         get: operations["platform_get_sessions_current_events_ws"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_current_files"];
+        put?: never;
+        post?: never;
+        delete: operations["sessions_delete_sessions_current_files"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/files/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_current_files_download"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/files/mkdir": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sessions_post_sessions_current_files_mkdir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/files/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_current_files_read"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/files/rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sessions_post_sessions_current_files_rename"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/files/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sessions_post_sessions_current_files_upload"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4902,6 +5302,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/model/script/save-as": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_current_model_script_save_as"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/model/spin-interfaces": {
         parameters: {
             query?: never;
@@ -5126,6 +5542,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/persistence/assets/import-from-session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["persistence_post_sessions_current_persistence_assets_import_from_session"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/persistence/checkpoints": {
         parameters: {
             query?: never;
@@ -5248,6 +5680,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["persistence_post_sessions_current_persistence_imports"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/persistence/imports/from-path": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["persistence_post_sessions_current_persistence_imports_from_path"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7142,6 +7590,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/{session_id}/data/artifacts/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["data_get_sessions_session_id_data_artifacts_content"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/data/artifacts/{artifact_id}": {
         parameters: {
             query?: never;
@@ -8176,6 +8640,102 @@ export interface paths {
         get: operations["platform_get_sessions_session_id_events_ws"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_session_id_files"];
+        put?: never;
+        post?: never;
+        delete: operations["sessions_delete_sessions_session_id_files"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/files/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_session_id_files_download"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/files/mkdir": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sessions_post_sessions_session_id_files_mkdir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/files/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["sessions_get_sessions_session_id_files_read"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/files/rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sessions_post_sessions_session_id_files_rename"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/files/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sessions_post_sessions_session_id_files_upload"];
         delete?: never;
         options?: never;
         head?: never;
@@ -9725,6 +10285,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/{session_id}/model/script/save-as": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["model_post_sessions_session_id_model_script_save_as"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/model/spin-interfaces": {
         parameters: {
             query?: never;
@@ -9949,6 +10525,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/{session_id}/persistence/assets/import-from-session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["persistence_post_sessions_session_id_persistence_assets_import_from_session"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/{session_id}/persistence/checkpoints": {
         parameters: {
             query?: never;
@@ -10071,6 +10663,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["persistence_post_sessions_session_id_persistence_imports"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/persistence/imports/from-path": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["persistence_post_sessions_session_id_persistence_imports_from_path"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10709,6 +11317,38 @@ export interface paths {
             cookie?: never;
         };
         get: operations["workspace_items_get_workspace_items_id_archive"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/workspace/items/{id}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workspace_items_get_workspace_items_id_content"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/workspace/items/{id}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workspace_items_get_workspace_items_id_download"];
         put?: never;
         post?: never;
         delete?: never;
@@ -20664,6 +21304,12 @@ export interface components {
          * @description Turns a Python script into a project. The operation EXECUTES the script in
          *     the Python helper (same trust model as a script run), so the request must
          *     carry explicit consent.
+         *
+         *     Provide exactly one of `source` (inline UTF-8 text up to 1 MiB),
+         *     `script_item_id` (or alias `workspace_item_id`, referencing a registered
+         *     script in `workspace.db` within `DataRootPolicy`, up to 8 MiB), or
+         *     `server_path` (a server-side `.py` file inside `DataRootPolicy` or the
+         *     active `session_dir`, up to 8 MiB).
          */
         ProjectFromScriptRequest: {
             consent?: null | components["schemas"]["ProjectFromScriptConsent"];
@@ -20675,11 +21321,10 @@ export interface components {
             origin?: string | null;
             /** @description Project name; defaults to the script file stem. */
             project_name?: string | null;
-            /**
-             * @description Workspace script item. Not supported by the API; the host reads the
-             *     file and sends its text as `source`. A request that sets it is refused.
-             */
+            /** @description Registered workspace script item id (decimal string; alias `workspace_item_id`). */
             script_item_id?: string | null;
+            /** @description Server-side `.py` script path inside `DataRootPolicy` or the active `session_dir`. */
+            server_path?: string | null;
             source?: null | components["schemas"]["ProjectFromScriptSource"];
         };
         /** @description The created project (same fields as create/open) plus what was imported. */
@@ -20703,6 +21348,13 @@ export interface components {
             source_schema: string;
             target_schema: string;
             warnings: string[];
+        };
+        /** @description Optional PNG preview thumbnail recorded alongside a finished run outcome. */
+        ProjectOutcomePreviewInput: {
+            /** @description Colouring convention declared in `fullmag_workspace_inspect::provenance::PREVIEW_COLOURINGS`. */
+            colouring: string;
+            /** @description Base64-encoded PNG bytes (must carry PNG signature and fit within 256 KiB). */
+            png_base64: string;
         };
         /** @description A run recorded in the project's provenance. */
         ProjectRun: {
@@ -20971,6 +21623,83 @@ export interface components {
             script_path: string;
             sha256: string;
         };
+        /** @description Request body for `POST /v2/persistence/projects/record-outcome`. */
+        ProjectServerRecordOutcomeRequest: {
+            expected_project_id?: string | null;
+            /** Format: int64 */
+            expected_revision?: number | null;
+            /** @description Server-side path to the `.fms` project file inside `DataRootPolicy`. */
+            path: string;
+            preview?: null | components["schemas"]["ProjectOutcomePreviewInput"];
+            /** @description Run record payload (`run_id`, `started_at`, `status`, ...). */
+            run_entry: unknown;
+        };
+        /** @description Filesystem durability receipt for server-side `.fms` commits. */
+        ProjectServerSaveDurabilityResource: {
+            data_file_synced: boolean;
+            kind: string;
+            parent_directory_synced: boolean;
+            power_loss_qualified: boolean;
+        };
+        /** @description Request body for `POST /v2/persistence/projects/save` (in-place Save and Save As). */
+        ProjectServerSaveRequest: {
+            /**
+             * @description Optional applied working Python script (`project/source.py`) while leaving
+             *     archival `project/source/script.py` immutable (ADR 0091 R3).
+             */
+            applied_source?: string | null;
+            /** @description Optional full base64-encoded `.fms` archive payload for legacy/detached clients. */
+            archive_base64?: string | null;
+            /** @description Optional client idempotency / intent identifier. */
+            client_intent_id?: string | null;
+            /** @description Expected project identity for optimistic concurrency checks. */
+            expected_project_id?: string | null;
+            /**
+             * Format: int64
+             * @description Expected persisted definition revision for optimistic concurrency checks.
+             */
+            expected_revision?: number | null;
+            /**
+             * @description Explicit confirmation to replace an existing writable project with a different
+             *     `project_id` on Save As. Never bypasses symlink, read-only, or non-project guards.
+             */
+            force_replace_different_project?: boolean;
+            /** @description Optional updated project display name. */
+            name?: string | null;
+            /** @description Explicit consent to overwrite an existing target file on Save As. */
+            overwrite?: boolean;
+            /** @description `false` for in-place Save, `true` for Save As. */
+            save_as?: boolean;
+            /** @description Optional updated `scene.v2` document to apply before committing. */
+            scene_document?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * @description Optional existing `.fms` source path inside `DataRootPolicy` whose embedded
+             *     assets, opaque documents, provenance, thumbnail, and immutable `script.py`
+             *     are merged into the saved archive when `archive_base64` is omitted.
+             */
+            source_path?: string | null;
+            /** @description Destination `.fms` path inside `DataRootPolicy`. */
+            target_path: string;
+        };
+        /**
+         * @description Response resource for `POST /v2/persistence/projects/save` and
+         *     `POST /v2/persistence/projects/record-outcome`.
+         */
+        ProjectServerSaveResource: {
+            durability: components["schemas"]["ProjectServerSaveDurabilityResource"];
+            previous_project_id: string | null;
+            project_id: string;
+            /** Format: int64 */
+            revision: number;
+            save_as: boolean;
+            server_path: string;
+            /** Format: int64 */
+            size_bytes: number;
+            source_hash: string | null;
+            workspace_item_id: string | null;
+        };
         ProjectSummary: {
             execution: components["schemas"]["ExecutionSummary"];
             model: components["schemas"]["ModelSummary"];
@@ -20981,6 +21710,16 @@ export interface components {
             field_path: string;
             scope?: string;
             value: unknown;
+        };
+        /**
+         * @description Minimal unauthenticated bootstrap metadata (`GET /v2/platform/public-context`).
+         *     Intentionally omits hostnames, filesystem paths, and internal topology details.
+         */
+        PublicRuntimeContextResource: {
+            auth_required: boolean;
+            schema_version: string;
+            server_mode: components["schemas"]["ServerDeploymentMode"];
+            static_ui_enabled: boolean;
         };
         PublishExecutionProfileRequest: {
             client_intent_id: string;
@@ -21461,6 +22200,8 @@ export interface components {
             /** Format: int64 */
             script_revision?: number;
             /** Format: int64 */
+            session_files_revision?: number;
+            /** Format: int64 */
             simulation_preparation_revision: number;
             /** Format: int64 */
             slice_revision: number;
@@ -21741,6 +22482,31 @@ export interface components {
             command_id: string;
             /** @enum {string} */
             kind: "command_id";
+        };
+        RuntimeContextCapabilities: {
+            multipart_upload: boolean;
+            server_file_browser: boolean;
+            server_project_io: boolean;
+            session_files: boolean;
+            streaming_download: boolean;
+        };
+        /** @description Authenticated full runtime environment discovery (`GET /v2/platform/runtime-context`). */
+        RuntimeContextResource: {
+            auth_required: boolean;
+            browse_root_locked: boolean;
+            capabilities: components["schemas"]["RuntimeContextCapabilities"];
+            data_root: string;
+            extra_data_roots: string[];
+            hostname: string;
+            /** Format: int64 */
+            max_text_read_bytes: number;
+            /** Format: int64 */
+            max_upload_bytes: number;
+            path_separator: string;
+            platform_os: string;
+            schema_version: string;
+            server_mode: components["schemas"]["ServerDeploymentMode"];
+            static_ui_enabled: boolean;
         };
         RuntimeInitialStateRequest: {
             /** @enum {string} */
@@ -23172,8 +23938,13 @@ export interface components {
             surgical_sync: boolean;
         };
         ScriptBindRequest: {
+            /**
+             * @description Optional server-side `.py` script path validated against `DataRootPolicy`
+             *     (alternative to `workspace_item_id` for Web/Remote file browser flows).
+             */
+            server_path?: string | null;
             /** @description Opaque workspace script item identifier registered in `workspace.db` (R2). */
-            workspace_item_id: string;
+            workspace_item_id?: string | null;
         };
         ScriptBindResponse: {
             /** Format: int64 */
@@ -23358,6 +24129,29 @@ export interface components {
         };
         /** @enum {string} */
         ScriptRoundTripState: "verified" | "failed" | "not_checked";
+        ScriptSaveAsRequest: {
+            /** @description Rebind the active session to the newly saved script path (defaults to `true`). */
+            bind_session?: boolean;
+            /** @description Allow overwriting an existing regular `.py` file at `target_path` (defaults to `false`). */
+            overwrite?: boolean;
+            /** @description Full Python script buffer to write atomically (UTF-8 without BOM). */
+            source: string;
+            /** @description Target `.py` file path inside `DataRootPolicy` (or active session directory). */
+            target_path: string;
+        };
+        ScriptSaveAsResponse: {
+            /** Format: int64 */
+            binding_revision: number;
+            bound: boolean;
+            bytes_written: number;
+            disk_sha256: string;
+            disk_write_policy: components["schemas"]["DiskWritePolicy"];
+            saved_path: string;
+            script_binding_id: string;
+            /** Format: int64 */
+            script_revision: number;
+            workspace_item_id?: string | null;
+        };
         /** @description R2-safe save request: never accepts any filesystem path from the renderer. */
         ScriptSaveRequest: {
             expected_disk_sha256?: string | null;
@@ -23716,6 +24510,183 @@ export interface components {
             kind: "abs";
             value: components["schemas"]["SelectionScalarExprSchema"];
         };
+        /** @enum {string} */
+        ServerDeploymentMode: "local" | "remote" | "remote-controlled";
+        ServerFsBrowseResponse: {
+            browse_root_locked: boolean;
+            current_path: string;
+            entries: components["schemas"]["ServerFsEntryResource"][];
+            parent_path?: string | null;
+            root_id: string;
+            truncated: boolean;
+        };
+        ServerFsDeleteResponse: {
+            deleted_path: string;
+            was_dir: boolean;
+        };
+        /** @enum {string} */
+        ServerFsEntryKind: "dir" | "run_dir" | "zarr" | "project" | "script" | "mesh" | "field_state" | "hdf5" | "csv" | "file";
+        ServerFsEntryResource: {
+            kind: components["schemas"]["ServerFsEntryKind"];
+            /** Format: int64 */
+            modified_unix_ms?: number | null;
+            name: string;
+            path: string;
+            readable: boolean;
+            /** Format: int64 */
+            size_bytes?: number | null;
+            writable: boolean;
+        };
+        ServerFsMkdirRequest: {
+            name: string;
+            parent_path: string;
+        };
+        ServerFsReadResponse: {
+            content: string;
+            name: string;
+            path: string;
+            sha256: string;
+            /** Format: int64 */
+            size_bytes: number;
+            truncated: boolean;
+        };
+        ServerFsRenameRequest: {
+            new_name: string;
+            path: string;
+        };
+        /** @enum {string} */
+        ServerFsRootKind: "current_session" | "data_root" | "extra_data_root" | "workspace_root";
+        ServerFsRootResource: {
+            id: string;
+            kind: components["schemas"]["ServerFsRootKind"];
+            label: string;
+            path: string;
+            writable: boolean;
+        };
+        ServerFsRootsResponse: {
+            browse_root_locked: boolean;
+            default_path: string;
+            roots: components["schemas"]["ServerFsRootResource"][];
+        };
+        ServerFsUploadResponse: {
+            target_dir: string;
+            uploaded: components["schemas"]["ServerFsUploadedFileResource"][];
+        };
+        ServerFsUploadedFileResource: {
+            kind: components["schemas"]["ServerFsEntryKind"];
+            name: string;
+            path: string;
+            renamed_from?: string | null;
+            sha256: string;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        /**
+         * @description Access mode reported on an opened server-side project document.
+         * @enum {string}
+         */
+        ServerProjectDocumentMode: "read_write" | "read_only";
+        /**
+         * @description Response resource for `POST /v2/persistence/projects/open-path` and
+         *     `POST /v2/persistence/projects/upload` (when `open = true`).
+         */
+        ServerProjectDocumentResource: {
+            archive_base64: string | null;
+            authoring_scene_document: {
+                [key: string]: unknown;
+            } | null;
+            dirty: boolean;
+            embedded_script_source: string | null;
+            migration: components["schemas"]["ProjectMigrationResource"];
+            mode: components["schemas"]["ServerProjectDocumentMode"];
+            name: string;
+            /** Format: int64 */
+            persisted_revision: number | null;
+            project_id: string;
+            read_only_reason: string | null;
+            /** Format: int64 */
+            revision: number;
+            schema_version: string;
+            /**
+             * @description Canonical server path inside `DataRootPolicy`, or `null` when detached
+             *     (for example, a temporary upload opened without `target_dir`).
+             */
+            server_path: string | null;
+            /** Format: int64 */
+            size_bytes: number;
+            source_hash: string | null;
+            workspace_item_id: string | null;
+        };
+        /**
+         * @description Query parameters for `GET /v2/persistence/projects/download`.
+         *
+         *     Exactly one of `path` or `workspace_item_id` must be supplied.
+         */
+        ServerProjectDownloadQuery: {
+            path?: string | null;
+            workspace_item_id?: string | null;
+        };
+        /**
+         * @description Request body for `POST /v2/persistence/projects/open-path`.
+         *
+         *     Exactly one of `path` or `workspace_item_id` must be supplied.
+         */
+        ServerProjectOpenPathRequest: {
+            /**
+             * @description When `true`, include base64-encoded archive bytes (capped at `PROJECT_ARCHIVE_MAX_BYTES`).
+             *     Defaults to `false` so thin remote clients never pull large archives into browser RAM.
+             */
+            include_archive_base64?: boolean;
+            /** @description Server-side path to a `.fms` project file within `DataRootPolicy`. */
+            path?: string | null;
+            /** @description Workspace database item id (decimal string) referring to a registered project. */
+            workspace_item_id?: string | null;
+        };
+        /** @description Response resource for `POST /v2/persistence/projects/upload`. */
+        ServerProjectUploadResponse: {
+            name: string;
+            project: null | components["schemas"]["ServerProjectDocumentResource"];
+            renamed_from: string | null;
+            /**
+             * @description Canonical path inside `DataRootPolicy` when `target_dir` was provided, or
+             *     `null` for a temporary detached upload.
+             */
+            server_path: string | null;
+            sha256: string;
+            /** Format: int64 */
+            size_bytes: number;
+            workspace_item_id: string | null;
+        };
+        /**
+         * @description Structured HTTP `422` payload returned when a pure session archive
+         *     (`manifest/session.json` without `manifest/project.json` or `manifest/workspace.json`)
+         *     is submitted to a project-open or project-upload endpoint.
+         */
+        SessionArchiveRequiresImportErrorResource: {
+            archive_kind: string;
+            code: string;
+            error: string;
+            message: string;
+            server_path: string | null;
+            staged_import_token: string | null;
+        };
+        SessionAssetImportFromSessionRequest: {
+            limit_consent?: unknown;
+            relative_path: string;
+            target_realization?: string | null;
+        };
+        SessionAssetImportFromSessionResponse: {
+            absolute_path: string;
+            bounds_max?: number[] | null;
+            bounds_min?: number[] | null;
+            format: string;
+            name: string;
+            relative_path: string;
+            sha256: string;
+            /** Format: int64 */
+            size_bytes: number;
+            triangle_count?: number | null;
+        };
         SessionAssetImportResponse: {
             artifact_ref: string;
             asset_id: string;
@@ -23856,6 +24827,62 @@ export interface components {
             session_id: string;
             size_bytes: number;
         };
+        SessionFileDeleteResponse: {
+            deleted_rel_path: string;
+            /** Format: int64 */
+            session_files_revision: number;
+            was_dir: boolean;
+        };
+        SessionFileEntryResource: {
+            absolute_path: string;
+            kind: components["schemas"]["ServerFsEntryKind"];
+            /** Format: int64 */
+            modified_unix_ms?: number | null;
+            name: string;
+            readable: boolean;
+            relative_path: string;
+            /** Format: int64 */
+            size_bytes?: number | null;
+            writable: boolean;
+        };
+        SessionFileListResource: {
+            current_rel_path: string;
+            entries: components["schemas"]["SessionFileEntryResource"][];
+            /** Format: int64 */
+            max_upload_bytes: number;
+            parent_rel_path?: string | null;
+            session_dir: string;
+            /** Format: int64 */
+            session_files_revision: number;
+            session_id: string;
+            /** Format: int64 */
+            total_bytes: number;
+        };
+        SessionFileMkdirRequest: {
+            /** @description Relative path inside `<session_dir>` (supports nested segments such as `inputs/meshes`). */
+            path: string;
+        };
+        SessionFileReadResponse: {
+            absolute_path: string;
+            content: string;
+            name: string;
+            relative_path: string;
+            sha256: string;
+            /** Format: int64 */
+            size_bytes: number;
+            truncated: boolean;
+        };
+        SessionFileRenameRequest: {
+            from_path: string;
+            to_path: string;
+        };
+        SessionFileUploadResponse: {
+            session_dir: string;
+            /** Format: int64 */
+            session_files_revision: number;
+            session_id: string;
+            uploaded: components["schemas"]["SessionUploadedFileResource"][];
+        };
         SessionGpuReservationRequest: {
             device_uuids?: string[];
             label?: string | null;
@@ -23900,6 +24927,30 @@ export interface components {
             session_id: string;
             ui_state?: unknown;
             warnings: string[];
+        };
+        SessionImportFromPathCommitRequest: {
+            /** @description Absolute `.fms` archive path inside `DataRootPolicy` / active `session_dir`. */
+            path?: string | null;
+            /** @description Requested import behavior. Defaults to a visualization-only restore. */
+            restore_mode?: components["schemas"]["SessionRestoreMode"];
+            /** @description Alias for `path`. */
+            server_path?: string | null;
+            /**
+             * @description Opaque staging token returned by `POST /v2/persistence/imports/upload`
+             *     or `422 session_archive_requires_import` from `POST /v2/persistence/projects/upload`.
+             */
+            staged_import_token?: string | null;
+        };
+        SessionImportFromPathInspectRequest: {
+            /** @description Absolute `.fms` archive path inside `DataRootPolicy` / active `session_dir`. */
+            path?: string | null;
+            /** @description Alias for `path`. */
+            server_path?: string | null;
+            /**
+             * @description Opaque staging token returned by `POST /v2/persistence/imports/upload`
+             *     or `422 session_archive_requires_import` from `POST /v2/persistence/projects/upload`.
+             */
+            staged_import_token?: string | null;
         };
         SessionImportInspectRequest: {
             /** @description Base64-encoded `.fms` file content. */
@@ -23988,6 +25039,8 @@ export interface components {
             /** @description API-instance and transition identity for current-session HTTP/cache ownership. */
             request_scope_epoch: string;
             script?: null | components["schemas"]["SessionScriptSummary"];
+            /** @description Dedicated per-session working directory on the server (distinct from user script folders). */
+            session_dir?: string | null;
             /** @description Scientific session identity shared with observation frames. */
             session_epoch: string;
             session_id: string;
@@ -24001,6 +25054,17 @@ export interface components {
             session_id: string;
             session_scope?: string | null;
             status: string;
+        };
+        SessionUploadedFileResource: {
+            absolute_path: string;
+            invalidated_bound_script: boolean;
+            kind: components["schemas"]["ServerFsEntryKind"];
+            name: string;
+            relative_path: string;
+            renamed_from?: string | null;
+            sha256: string;
+            /** Format: int64 */
+            size_bytes: number;
         };
         SimulationPreparationResource: {
             active_stage_id?: null | components["schemas"]["PreparationStageId"];
@@ -25092,6 +26156,16 @@ export interface components {
             sample_period_s?: number | null;
             table_id?: string;
         };
+        /** @description Response resource for `POST /v2/persistence/imports/upload`. */
+        StagedSessionImportUploadResponse: {
+            inspection: components["schemas"]["SessionInspection"];
+            name: string;
+            sha256: string;
+            /** Format: int64 */
+            size_bytes: number;
+            /** @description Opaque one-time token referencing `<state_root>/tmp/staged-imports/<token>.fms`. */
+            staged_import_token: string;
+        };
         StructuredCommandRequest: (components["schemas"]["RuntimeCommandIntent"] & {
             /** Format: double */
             fixed_timestep?: number | null;
@@ -25850,6 +26924,8 @@ export interface components {
             [key: string]: unknown;
         };
         /** @enum {string} */
+        UploadConflictPolicy: "fail" | "overwrite" | "auto_rename";
+        /** @enum {string} */
         VectorColorMode: "orientation" | "x" | "y" | "z" | "magnitude" | "monochrome";
         /** @enum {string} */
         VectorLayerDomain: "auto" | "magnetic_only" | "full_domain" | "airbox_only" | "selection" | "object" | "part";
@@ -26265,6 +27341,17 @@ export interface components {
             thumbnail_origin?: null | components["schemas"]["WorkspaceThumbnailOrigin"];
             /** Format: int64 */
             use_count: number;
+        };
+        /** @description Bounded UTF-8 text content of a registered workspace script item (`GET /v2/workspace/items/{id}/content`). */
+        WorkspaceItemContentResource: {
+            content: string;
+            item_id: string;
+            name: string;
+            path: string;
+            sha256: string;
+            /** Format: int64 */
+            size_bytes: number;
+            truncated: boolean;
         };
         WorkspaceItemDetail: {
             /** @description Facts read from the file now; a reader failure is `read_error` inside. */
@@ -26704,6 +27791,450 @@ export interface operations {
             };
         };
     };
+    server_fs_get_fs_browse: {
+        parameters: {
+            query?: {
+                /** @description Absolute server directory path (defaults to `data_root` when omitted). */
+                path?: string | null;
+                /** @description Include dot-prefixed hidden files and folders (default: false). */
+                include_hidden?: boolean | null;
+                /** @description Optional comma-separated list of file extensions to retain (e.g. `.fms,.py`). Directories are always retained. */
+                filter_ext?: string | null;
+                /** @description Optional explicit session ID so its `session_dir` is included in path authorization. */
+                session_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Jailed server directory listing */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerFsBrowseResponse"];
+                };
+            };
+            /** @description Invalid path or non-directory target */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Path outside data_root or unreadable */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Directory not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    server_fs_get_fs_download: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Streamed binary download of a file within DataRootPolicy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Invalid path or non-file target */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Path outside data_root or unreadable */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    server_fs_delete_fs_entry: {
+        parameters: {
+            query: {
+                path: string;
+                recursive?: boolean | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted file or directory */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerFsDeleteResponse"];
+                };
+            };
+            /** @description Invalid path or non-empty directory without recursive=true */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Path outside data_root or protected root */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Entry not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    server_fs_post_fs_mkdir: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServerFsMkdirRequest"];
+            };
+        };
+        responses: {
+            /** @description Created subdirectory */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerFsEntryResource"];
+                };
+            };
+            /** @description Invalid folder name or parent */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Path outside data_root or read-only */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Entry already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    server_fs_get_fs_read: {
+        parameters: {
+            query: {
+                path: string;
+                max_bytes?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bounded UTF-8 text file content */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerFsReadResponse"];
+                };
+            };
+            /** @description Invalid path or non-file target */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Path outside data_root or unreadable */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File is binary or not valid UTF-8 */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    server_fs_post_fs_rename: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServerFsRenameRequest"];
+            };
+        };
+        responses: {
+            /** @description Renamed entry */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerFsEntryResource"];
+                };
+            };
+            /** @description Invalid path or new name */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Path outside data_root or protected root */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Source entry not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Target name already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    server_fs_get_fs_roots: {
+        parameters: {
+            query?: {
+                /** @description Optional explicit session ID to expose its `session_dir` as the `Current Session` shortcut. */
+                session_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sidebar shortcut roots for the server file browser */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerFsRootsResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    server_fs_post_fs_upload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Uploaded one or more files into the target server directory */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerFsUploadResponse"];
+                };
+            };
+            /** @description Invalid multipart payload or target directory */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Target directory outside data_root or read-only */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File already exists (conflict_policy=fail) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Upload exceeds max_upload_bytes */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     persistence_post_persistence_imports_inspections: {
         parameters: {
             query?: never;
@@ -26743,6 +28274,107 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    persistence_post_persistence_imports_inspections_from_path: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionImportFromPathInspectRequest"];
+            };
+        };
+        responses: {
+            /** @description Server-path or staged-token session archive import inspection */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionImportInspectResponse"];
+                };
+            };
+            /** @description Invalid .fms payload or request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Archive path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Archive file or staged import token not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    persistence_post_persistence_imports_upload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Session .fms archive staged and preflight-inspected */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StagedSessionImportUploadResponse"];
+                };
+            };
+            /** @description Invalid multipart payload or failed ADR 0038 .fms preflight */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Uploaded archive exceeds max_upload_bytes */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -26844,6 +28476,61 @@ export interface operations {
             };
         };
     };
+    persistence_get_persistence_projects_download: {
+        parameters: {
+            query?: {
+                path?: string | null;
+                workspace_item_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Streaming .fms project archive download */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Invalid selector or non-.fms file */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Requested project path lies outside DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project file or workspace item not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     persistence_post_persistence_projects_from_script: {
         parameters: {
             query?: never;
@@ -26866,7 +28553,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectFromScriptResource"];
                 };
             };
-            /** @description Missing consent, missing source, invalid name or unsupported script_item_id */
+            /** @description Missing consent, missing/ambiguous source, invalid name, or invalid script selector */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -26884,6 +28571,20 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Requested server script or workspace item lies outside DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Requested server script file or workspace item was not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Import limit requires a one-time decision, or a hard import budget blocks this request */
             409: {
                 headers: {
@@ -26893,8 +28594,15 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectFromScriptLimitGateResource"];
                 };
             };
-            /** @description Script text exceeds 1 MiB */
+            /** @description Inline script exceeds 1 MiB or server script exceeds 8 MiB */
             413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Server script file is binary or not valid UTF-8 */
+            415: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -26947,6 +28655,274 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    persistence_post_persistence_projects_open_path: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServerProjectOpenPathRequest"];
+            };
+        };
+        responses: {
+            /** @description Opened and validated server-side .fms project document */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerProjectDocumentResource"];
+                };
+            };
+            /** @description Invalid project selector or invalid project document */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Requested path lies outside DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project file or workspace item not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project archive exceeds size limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Archive is a pure session archive and must be imported as a session */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionArchiveRequiresImportErrorResource"];
+                };
+            };
+        };
+    };
+    persistence_post_persistence_projects_record_outcome: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectServerRecordOutcomeRequest"];
+            };
+        };
+        responses: {
+            /** @description Recorded run outcome and optional preview thumbnail into server .fms file */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectServerSaveResource"];
+                };
+            };
+            /** @description Invalid run entry or invalid preview PNG / colouring */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Project path lies outside DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project file not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project revision, identity, read-only, or writer lock conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    persistence_post_persistence_projects_save: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectServerSaveRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated existing server-side .fms project file */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectServerSaveResource"];
+                };
+            };
+            /** @description Created new server-side .fms project file */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectServerSaveResource"];
+                };
+            };
+            /** @description Invalid scene document, target path, or archive */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Target or source path lies outside DataRootPolicy or is read-only */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File already exists, revision/identity conflict, target read-only/non-project, or writer lock busy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    persistence_post_persistence_projects_upload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Uploaded .fms project archive (and optionally opened it) */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerProjectUploadResponse"];
+                };
+            };
+            /** @description Invalid multipart payload or invalid .fms project */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description target_dir lies outside DataRootPolicy or is read-only */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Target file already exists under conflict_policy=fail */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Uploaded archive exceeds max_upload_bytes */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Uploaded file is a pure session archive; staged_import_token returned for 1-click session import */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionArchiveRequiresImportErrorResource"];
                 };
             };
         };
@@ -30616,8 +32592,73 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Output or temporary directory outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Output storage defaults could not be saved */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    platform_get_platform_public_context: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Minimal unauthenticated bootstrap context (server mode and auth requirement only; never exposes host paths) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicRuntimeContextResource"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_runtime_context: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authenticated server runtime environment, data roots, and transfer capabilities */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeContextResource"];
+                };
+            };
+            /** @description Missing or invalid Bearer token */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -34661,6 +36702,62 @@ export interface operations {
             };
         };
     };
+    data_get_sessions_current_data_artifacts_content: {
+        parameters: {
+            query: {
+                /** @description Relative artifact path (e.g. `imports/disk.stl` or `field-states/m.ovf`). */
+                path: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Streamed artifact content (reverse-proxy safe query path) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid artifact path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Symlink or forbidden path */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     data_get_sessions_current_data_artifacts_artifact_id: {
         parameters: {
             query?: never;
@@ -34669,14 +36766,14 @@ export interface operations {
                 "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
             };
             path: {
-                /** @description Artifact relative path */
+                /** @description Artifact relative path (supports nested segments) */
                 artifact_id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Artifact content */
+            /** @description Streamed artifact content */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -34693,6 +36790,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Symlink or forbidden path */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Artifact not found */
             404: {
@@ -39913,6 +42017,444 @@ export interface operations {
             };
             /** @description No active workspace */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_current_files: {
+        parameters: {
+            query?: {
+                /** @description Relative subdirectory inside `<session_dir>` (omit or `.` for session root). */
+                path?: string | null;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Contents of the active session working directory */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileListResource"];
+                };
+            };
+            /** @description Invalid relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden path or symlink escape */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or subdirectory not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_delete_sessions_current_files: {
+        parameters: {
+            query: {
+                path: string;
+                recursive?: boolean | null;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted file or directory from active session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileDeleteResponse"];
+                };
+            };
+            /** @description Invalid relative path or non-empty directory without recursive=true */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Cannot delete session root or internal .fullmag directory */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or entry not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_current_files_download: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Streamed binary download of a file from active session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Invalid relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden path or symlink */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or file not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_post_sessions_current_files_mkdir: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionFileMkdirRequest"];
+            };
+        };
+        responses: {
+            /** @description Created subdirectory in active session */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileEntryResource"];
+                };
+            };
+            /** @description Invalid relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden internal path or symlink escape */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Subdirectory already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_current_files_read: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bounded UTF-8 text preview of a file in active session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileReadResponse"];
+                };
+            };
+            /** @description Invalid relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden path or symlink */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or file not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File is binary or not valid UTF-8 */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_post_sessions_current_files_rename: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionFileRenameRequest"];
+            };
+        };
+        responses: {
+            /** @description Renamed or moved entry within active session directory */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileEntryResource"];
+                };
+            };
+            /** @description Invalid relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden internal path or symlink escape */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or source not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Destination already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_post_sessions_current_files_upload: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Uploaded one or more files into the active session directory */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileUploadResponse"];
+                };
+            };
+            /** @description Invalid multipart payload or relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden path or symlink escape */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File already exists (conflict_policy=fail/reject) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Upload exceeds max_upload_bytes */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -46711,6 +49253,81 @@ export interface operations {
             };
         };
     };
+    model_post_sessions_current_model_script_save_as: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScriptSaveAsRequest"];
+            };
+        };
+        responses: {
+            /** @description Overwrote existing script on server within DataRootPolicy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptSaveAsResponse"];
+                };
+            };
+            /** @description Created new script on server within DataRootPolicy */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptSaveAsResponse"];
+                };
+            };
+            /** @description Missing x-fullmag-session-scope, oversized source, or non-.py target path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authoring pin/CSRF check failed or target outside DataRootPolicy / read-only mount */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Target already exists with overwrite=false, active run locked, or session context stale */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     model_get_sessions_current_model_spin_interfaces: {
         parameters: {
             query?: never;
@@ -47820,6 +50437,65 @@ export interface operations {
             };
         };
     };
+    persistence_post_sessions_current_persistence_assets_import_from_session: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionAssetImportFromSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Validated existing session file for scene/asset import without re-uploading bytes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionAssetImportFromSessionResponse"];
+                };
+            };
+            /** @description Invalid relative path or unsupported/malformed geometry */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden path or symlink */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or file not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     persistence_get_sessions_current_persistence_checkpoints: {
         parameters: {
             query?: never;
@@ -48304,6 +50980,72 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    persistence_post_sessions_current_persistence_imports_from_path: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionImportFromPathCommitRequest"];
+            };
+        };
+        responses: {
+            /** @description Session import committed directly from server path or staged import token */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionImportCommitResponse"];
+                };
+            };
+            /** @description Invalid .fms payload or request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Archive path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Archive file or staged import token not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session ID conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -50696,7 +53438,10 @@ export interface operations {
     };
     sessions_delete_sessions_session_id: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description When true, also removes this session's dedicated <session_dir> under session_files_root. */
+                purge_files?: boolean;
+            };
             header?: {
                 /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
                 "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
@@ -54834,6 +57579,65 @@ export interface operations {
             };
         };
     };
+    data_get_sessions_session_id_data_artifacts_content: {
+        parameters: {
+            query: {
+                /** @description Relative artifact path (e.g. `imports/disk.stl` or `field-states/m.ovf`). */
+                path: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Streamed artifact content (reverse-proxy safe query path) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid artifact path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Symlink or forbidden path */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     data_get_sessions_session_id_data_artifacts_artifact_id: {
         parameters: {
             query?: never;
@@ -54844,14 +57648,14 @@ export interface operations {
             path: {
                 /** @description Live session identifier */
                 session_id: string;
-                /** @description Artifact relative path */
+                /** @description Artifact relative path (supports nested segments) */
                 artifact_id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Artifact content */
+            /** @description Streamed artifact content */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -54868,6 +57672,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Symlink or forbidden path */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Artifact not found */
             404: {
@@ -60246,6 +63057,465 @@ export interface operations {
             };
             /** @description No active workspace */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_session_id_files: {
+        parameters: {
+            query?: {
+                /** @description Relative subdirectory inside `<session_dir>` (omit or `.` for session root). */
+                path?: string | null;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Contents of the active session working directory */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileListResource"];
+                };
+            };
+            /** @description Invalid relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden path or symlink escape */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or subdirectory not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_delete_sessions_session_id_files: {
+        parameters: {
+            query: {
+                path: string;
+                recursive?: boolean | null;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted file or directory from active session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileDeleteResponse"];
+                };
+            };
+            /** @description Invalid relative path or non-empty directory without recursive=true */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Cannot delete session root or internal .fullmag directory */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or entry not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_session_id_files_download: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Streamed binary download of a file from active session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Invalid relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden path or symlink */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or file not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_post_sessions_session_id_files_mkdir: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionFileMkdirRequest"];
+            };
+        };
+        responses: {
+            /** @description Created subdirectory in active session */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileEntryResource"];
+                };
+            };
+            /** @description Invalid relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden internal path or symlink escape */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Subdirectory already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_get_sessions_session_id_files_read: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bounded UTF-8 text preview of a file in active session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileReadResponse"];
+                };
+            };
+            /** @description Invalid relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden path or symlink */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or file not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File is binary or not valid UTF-8 */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_post_sessions_session_id_files_rename: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionFileRenameRequest"];
+            };
+        };
+        responses: {
+            /** @description Renamed or moved entry within active session directory */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileEntryResource"];
+                };
+            };
+            /** @description Invalid relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden internal path or symlink escape */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or source not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Destination already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sessions_post_sessions_session_id_files_upload: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Uploaded one or more files into the active session directory */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionFileUploadResponse"];
+                };
+            };
+            /** @description Invalid multipart payload or relative path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden path or symlink escape */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File already exists (conflict_policy=fail/reject) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Upload exceeds max_upload_bytes */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -67391,6 +70661,84 @@ export interface operations {
             };
         };
     };
+    model_post_sessions_session_id_model_script_save_as: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScriptSaveAsRequest"];
+            };
+        };
+        responses: {
+            /** @description Overwrote existing script on server within DataRootPolicy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptSaveAsResponse"];
+                };
+            };
+            /** @description Created new script on server within DataRootPolicy */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScriptSaveAsResponse"];
+                };
+            };
+            /** @description Missing x-fullmag-session-scope, oversized source, or non-.py target path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authoring pin/CSRF check failed or target outside DataRootPolicy / read-only mount */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active workspace */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Target already exists with overwrite=false, active run locked, or session context stale */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     model_get_sessions_session_id_model_spin_interfaces: {
         parameters: {
             query?: never;
@@ -68566,6 +71914,68 @@ export interface operations {
             };
         };
     };
+    persistence_post_sessions_session_id_persistence_assets_import_from_session: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionAssetImportFromSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Validated existing session file for scene/asset import without re-uploading bytes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionAssetImportFromSessionResponse"];
+                };
+            };
+            /** @description Invalid relative path or unsupported/malformed geometry */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden path or symlink */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active session or file not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     persistence_get_sessions_session_id_persistence_checkpoints: {
         parameters: {
             query?: never;
@@ -69077,6 +72487,75 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    persistence_post_sessions_session_id_persistence_imports_from_path: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionImportFromPathCommitRequest"];
+            };
+        };
+        responses: {
+            /** @description Session import committed directly from server path or staged import token */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionImportCommitResponse"];
+                };
+            };
+            /** @description Invalid .fms payload or request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Archive path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Archive file or staged import token not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session ID conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -71556,6 +75035,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description The path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The database is read-only (newer schema) */
             409: {
                 headers: {
@@ -71596,6 +75082,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Item path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown or forgotten item */
             404: {
@@ -71645,6 +75138,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Item path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Unknown, forgotten or missing item */
             404: {
                 headers: {
@@ -71661,6 +75161,123 @@ export interface operations {
             };
             /** @description The folder exceeds the archive size or file limit */
             413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    workspace_items_get_workspace_items_id_content: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Script item id (decimal string) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bounded UTF-8 text content of a registered workspace script */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceItemContentResource"];
+                };
+            };
+            /** @description Item is not a script */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Item path lies outside server DataRootPolicy or is unreadable */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown, forgotten, or missing item */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File is binary or not valid UTF-8 */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    workspace_items_get_workspace_items_id_download: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project or script item id (decimal string) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Streamed binary download of a registered project (.fms) or script (.py) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Item is a result folder (use /archive instead) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Item path lies outside server DataRootPolicy or is unreadable */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown, forgotten, or missing item */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -71699,6 +75316,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Item path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown item */
             404: {
@@ -71760,6 +75384,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Item path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Unknown, forgotten or missing item */
             404: {
                 headers: {
@@ -71803,6 +75434,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Item path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown item */
             404: {
@@ -71848,6 +75486,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Item path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown item */
             404: {
@@ -71903,6 +75548,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Item path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description The registered item or playback files are missing */
             404: {
@@ -71973,6 +75625,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Item path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The item, selected stage, frame, or chunk is missing */
             404: {
                 headers: {
@@ -72040,6 +75699,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Item path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The item or geometry file is missing */
             404: {
                 headers: {
@@ -72101,6 +75767,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Item path lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description The item has no preview */
             404: {
@@ -72659,6 +76332,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description A root lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description The database is read-only (newer schema) */
             409: {
                 headers: {
@@ -72708,6 +76388,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description A requested scan root lies outside server DataRootPolicy */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description A scan is already running, or the database is read-only */
             409: {

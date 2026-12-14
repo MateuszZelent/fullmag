@@ -1,8 +1,10 @@
 "use client";
 
-import { Box, Plus, Shapes, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Box, FolderOpen, Plus, Shapes, Trash2, Upload } from "lucide-react";
+import { useCallback, useRef, useState } from "react";
 
+import { resolveStlSessionRelativePath } from "@/kernel/authoring/importedStlImport";
+import { useOptionalKernel } from "@/kernel/KernelContext";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
 
@@ -87,6 +89,151 @@ function PolygonVertexAxisInput({
         }
       }}
     />
+  );
+}
+
+function MeshAssetPathField({
+  value,
+  onChange,
+}: {
+  readonly value: string;
+  readonly onChange: (nextPath: string) => void;
+}) {
+  const kernel = useOptionalKernel();
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+
+  const canBrowseServer = Boolean(kernel?.hasServerFileBrowserHost?.());
+  const canUploadToSession = Boolean(kernel?.api?.sessionFiles?.upload);
+
+  const handleBrowse = useCallback(async () => {
+    if (!kernel?.hasServerFileBrowserHost?.() || !kernel.requestServerFileBrowser) return;
+    setStatusError(null);
+    try {
+      const picked = await kernel.requestServerFileBrowser({
+        mode: "open-file",
+        title: "Select surface mesh asset",
+        confirmLabel: "Select Mesh",
+        initialPath: value.trim() || undefined,
+        extensions: [".stl", ".msh", ".mesh.json"],
+        allowUpload: true,
+      });
+      if (!picked?.path) return;
+      let nextPath = picked.path;
+      if (kernel.api?.sessionFiles?.list) {
+        try {
+          const listing = await kernel.api.sessionFiles.list();
+          const relative = resolveStlSessionRelativePath(
+            picked.path,
+            listing.session_dir,
+          );
+          if (relative) {
+            nextPath = relative;
+          }
+        } catch {
+          // Keep full server path if session dir metadata is unavailable.
+        }
+      }
+      onChange(nextPath);
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : "Could not browse server files.",
+      );
+    }
+  }, [kernel, onChange, value]);
+
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      if (!kernel?.api?.sessionFiles?.upload) return;
+      setBusy(true);
+      setStatusError(null);
+      try {
+        const result = await kernel.api.sessionFiles.upload(file, {
+          targetDir: "assets",
+          conflictPolicy: "rename",
+        }).promise;
+        const entry = result.uploaded?.[0];
+        if (!entry) {
+          throw new Error("Upload completed without returning a session file path.");
+        }
+        onChange(entry.relative_path || entry.absolute_path);
+      } catch (err) {
+        setStatusError(
+          err instanceof Error ? err.message : "Could not upload mesh file.",
+        );
+      } finally {
+        setBusy(false);
+      }
+    },
+    [kernel, onChange],
+  );
+
+  return (
+    <div className="flex flex-col gap-1.5" data-slot="mesh-asset-path-field">
+      <div className="flex items-center gap-1.5">
+        <Input
+          aria-label="Surface mesh asset ID / path"
+          className="flex-1 font-mono text-xs"
+          disabled={busy}
+          placeholder="assets/waveguide_manifold.stl"
+          spellCheck={false}
+          type="text"
+          value={value}
+          onChange={(event) => {
+            setStatusError(null);
+            onChange(event.target.value);
+          }}
+        />
+        {canBrowseServer ? (
+          <Button
+            disabled={busy}
+            size="sm"
+            title="Pick a mesh file from the server or session directory"
+            type="button"
+            variant="secondary"
+            onClick={() => void handleBrowse()}
+          >
+            <FolderOpen aria-hidden="true" size={12} />
+            <span>Browse…</span>
+          </Button>
+        ) : null}
+        {canUploadToSession ? (
+          <>
+            <Input
+              ref={uploadInputRef}
+              accept=".stl,.msh,.mesh.json"
+              aria-label="Upload mesh asset file"
+              className="sr-only"
+              type="file"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file) {
+                  void handleUploadFile(file);
+                }
+              }}
+            />
+            <Button
+              disabled={busy}
+              size="sm"
+              title="Upload a local mesh file into the session assets directory"
+              type="button"
+              variant="secondary"
+              onClick={() => uploadInputRef.current?.click()}
+            >
+              <Upload aria-hidden="true" size={12} />
+              <span>{busy ? "Uploading…" : "Upload…"}</span>
+            </Button>
+          </>
+        ) : null}
+      </div>
+      {statusError ? (
+        <span className="text-xs text-red-300" role="alert">
+          {statusError}
+        </span>
+      ) : null}
+    </div>
   );
 }
 
@@ -566,12 +713,20 @@ export function buildGeometryShapeSections({
         /* ImportedMesh */
         {
           key: "meshAssetPath",
-          type: "expression",
+          type: "custom",
           label: "Surface mesh asset ID / path",
-          placeholder: "assets/waveguide_manifold.stl",
+          wide: true,
           showWhen: (d) => d.primitiveKind === "ImportedMesh",
           validate: (v) =>
-            v.trim().length === 0 ? "Provide a session mesh asset identifier or path." : null,
+            typeof v !== "string" || v.trim().length === 0
+              ? "Provide a session mesh asset identifier or path."
+              : null,
+          render: (ctx) => (
+            <MeshAssetPathField
+              value={ctx.draft.meshAssetPath}
+              onChange={(nextPath) => ctx.setField("meshAssetPath", nextPath)}
+            />
+          ),
         },
         {
           key: "meshUnitScale",

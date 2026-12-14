@@ -1006,8 +1006,15 @@ def resolve_geometry_sources(
         source_path = Path(geometry.source)
         if source_path.is_absolute():
             return geometry
+        resolved_source = (root / source_path).resolve()
+        if not resolved_source.exists():
+            env_session_dir = os.environ.get("FULLMAG_SESSION_DIR")
+            if env_session_dir:
+                session_candidate = (Path(env_session_dir) / source_path).resolve()
+                if session_candidate.exists():
+                    resolved_source = session_candidate
         return ImportedGeometry(
-            source=str((root / source_path).resolve()),
+            source=str(resolved_source),
             scale=geometry.scale,
             name=geometry.name,
             volume=geometry.volume,

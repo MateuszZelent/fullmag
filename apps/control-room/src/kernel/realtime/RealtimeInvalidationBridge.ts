@@ -74,6 +74,7 @@ import {
   MODEL_STUDY_PATH,
   PLATFORM_GPUS_PATH,
   SESSION_CURRENT_PATH,
+  SESSION_FILES_PATH,
   SESSIONS_PATH,
   SIMULATION_COMMANDS_PATH,
   SIMULATION_OBJECT_METRICS_PATH,
@@ -676,6 +677,12 @@ export class RealtimeInvalidationBridge {
               );
             }
           }
+        } else if (
+          change.resource === "session_files" ||
+          recommendedFetch === SESSION_FILES_PATH
+        ) {
+          this.queueResourceInvalidation(SESSION_FILES_PATH, change.revision);
+          this.queuePrefixInvalidation(SESSION_FILES_PATH, change.revision);
         } else if (change.resource === "artifacts") {
           this.queueResourceInvalidation(ANALYSIS_SESSIONLESS_RUNS_BASE_PATH, change.revision);
           this.queuePrefixInvalidation(`${DATA_FIELDS_PATH}?stage_id=`, change.revision);

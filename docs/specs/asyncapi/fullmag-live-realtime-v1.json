@@ -150,6 +150,11 @@
             "minimum": 0,
             "description": "Optional monotonic authoring script revision owned by the active session (S2_applied and disk-sync state, ADR 0091)."
           },
+          "session_files_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Monotonic revision bumped whenever files in the active session directory are uploaded, created, renamed, or deleted."
+          },
           "visualization_state_revision": { "type": "integer", "minimum": 0 }
         }
       },
@@ -178,6 +183,7 @@
               "planar_fields",
               "events",
               "script",
+              "session_files",
               "visualization_state",
               "visualization_client_acks"
             ]

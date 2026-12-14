@@ -22,6 +22,11 @@ import type { ObjectEditSessionController } from "../authoring/object-edit/Objec
 import type { GeometryObjectDraft } from "../authoring/object-edit/objectEditTypes";
 import type { PendingFormRegistry } from "../authoring/PendingFormRegistry";
 import type { ProjectDocumentController } from "../persistence/ProjectDocumentController";
+import type { RuntimeContextController } from "../runtime/runtimeContext";
+import type {
+  ServerFileBrowserRequest,
+  ServerFileBrowserSelection,
+} from "../runtime/serverFileBrowserBridge";
 
 export type CommandId = string;
 type CommandGroupId = string;
@@ -56,6 +61,11 @@ export interface CommandContext {
   modules?: ModuleRegistry;
   objectMoveTool?: ObjectMoveToolController;
   projectDocument?: ProjectDocumentController;
+  runtimeContext?: RuntimeContextController;
+  hasServerFileBrowserHost?: () => boolean;
+  requestServerFileBrowser?: (
+    request: ServerFileBrowserRequest,
+  ) => Promise<ServerFileBrowserSelection | null>;
   resourceData?: Readonly<Record<string, unknown>>;
   resources?: ResourceInvalidationController;
   /** Session identity used to partition current-session API request coalescing. */

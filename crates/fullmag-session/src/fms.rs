@@ -497,6 +497,246 @@ pub fn pack_fms_file(
     result
 }
 
+/// Durability receipt returned by [`pack_fms_via_local_staging_to_target`].
+///
+/// Even when the staged file and its parent directory are synced, network/HPC
+/// filesystems (NFS, Lustre, GPFS) and Windows do not establish power-loss
+/// qualification, so `power_loss_qualified` is reported honestly as `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedExportDurability {
+    pub data_file_synced: bool,
+    pub parent_directory_synced: bool,
+    pub power_loss_qualified: bool,
+}
+
+struct StagedTempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagedTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedTempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn reject_link_chain(path: &Path) -> Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("reading current directory for symlink validation")?
+            .join(path)
+    };
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        current.push(component.as_os_str());
+        crate::repository_path::reject_link(&current)?;
+    }
+    Ok(())
+}
+
+/// Pack a session archive in a qualified local staging directory, then publish
+/// it to `target_path` through a sibling `.part` file and atomic rename.
+///
+/// Unlike [`pack_fms_file`], `target_path` may reside on a shared HPC/network
+/// filesystem (e.g. Lustre, NFS, GPFS) as long as `local_temp_dir` passes
+/// local-filesystem qualification. Symlinks and parent traversals are rejected
+/// on both `local_temp_dir` and `target_path`, and durability is reported
+/// honestly (`power_loss_qualified: false`).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_fms_via_local_staging_to_target(
+    local_temp_dir: &Path,
+    target_path: &Path,
+    store: &SessionStore,
+    session: &FmsSessionManifest,
+    workspace: &FmsWorkspaceManifest,
+    export_profile: &FmsExportProfile,
+    documents: &HashMap<String, Vec<u8>>,
+    opts: &PackOptions,
+) -> Result<StagedExportDurability> {
+    if local_temp_dir
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!(
+            "local FMS staging directory may not contain parent traversal components: {}",
+            local_temp_dir.display()
+        );
+    }
+    if target_path.as_os_str().is_empty() || target_path.file_name().is_none() {
+        bail!("FMS target path must name a file");
+    }
+    if target_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!(
+            "FMS target path may not contain parent traversal components: {}",
+            target_path.display()
+        );
+    }
+
+    crate::writer::require_local_filesystem(local_temp_dir)?;
+    if !local_temp_dir.exists() {
+        fs::create_dir_all(local_temp_dir).with_context(|| {
+            format!(
+                "creating local FMS staging directory {}",
+                local_temp_dir.display()
+            )
+        })?;
+    }
+    reject_link_chain(local_temp_dir)?;
+    let local_meta = fs::symlink_metadata(local_temp_dir).with_context(|| {
+        format!(
+            "reading local FMS staging directory metadata {}",
+            local_temp_dir.display()
+        )
+    })?;
+    if !local_meta.is_dir() {
+        bail!(
+            "local FMS staging path is not a directory: {}",
+            local_temp_dir.display()
+        );
+    }
+
+    let target_parent = target_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    reject_link_chain(target_parent)?;
+    let parent_meta = fs::symlink_metadata(target_parent).with_context(|| {
+        format!(
+            "FMS output parent does not exist or is unreadable: {}",
+            target_parent.display()
+        )
+    })?;
+    if !parent_meta.is_dir() {
+        bail!(
+            "FMS output parent is not a directory: {}",
+            target_parent.display()
+        );
+    }
+    crate::repository_path::reject_link(target_path)?;
+    if let Ok(target_meta) = fs::symlink_metadata(target_path) {
+        if !target_meta.file_type().is_file() {
+            bail!(
+                "FMS target exists and is not a regular file: {}",
+                target_path.display()
+            );
+        }
+    }
+
+    // Stage 1: pack into local POSIX/Windows temp storage where session-store
+    // staging assumptions hold.
+    let local_stage = local_temp_dir.join(format!(
+        ".{}.fms.local.part",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _local_guard = StagedTempFileGuard::new(local_stage.clone());
+    let expected_bytes = {
+        let mut local_file = File::create_new(&local_stage).with_context(|| {
+            format!(
+                "creating locally staged FMS export {}",
+                local_stage.display()
+            )
+        })?;
+        pack_fms(
+            &mut local_file,
+            store,
+            session,
+            workspace,
+            export_profile,
+            documents,
+            opts,
+        )?;
+        local_file
+            .sync_all()
+            .context("syncing locally staged FMS export")?;
+        local_file
+            .metadata()
+            .context("reading locally staged FMS export metadata")?
+            .len()
+    };
+
+    // Stage 2: stream-copy into a unique sibling `.part` beside `target_path`,
+    // sync, verify no symlink race, and publish via same-directory rename.
+    let target_file_name = target_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("export");
+    let target_stage = target_parent.join(format!(
+        ".{target_file_name}.{}.part",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut target_guard = StagedTempFileGuard::new(target_stage.clone());
+    {
+        let mut source_file = File::open(&local_stage).with_context(|| {
+            format!(
+                "re-opening locally staged FMS export {}",
+                local_stage.display()
+            )
+        })?;
+        let mut target_file = File::create_new(&target_stage).with_context(|| {
+            format!(
+                "creating target staged FMS export {}",
+                target_stage.display()
+            )
+        })?;
+        let copied = std::io::copy(&mut source_file, &mut target_file).with_context(|| {
+            format!(
+                "streaming staged FMS export to {}",
+                target_stage.display()
+            )
+        })?;
+        if copied != expected_bytes {
+            bail!(
+                "staged FMS copy truncated: expected {expected_bytes} bytes, copied {copied} bytes"
+            );
+        }
+        target_file
+            .sync_all()
+            .context("syncing target staged FMS export")?;
+    }
+
+    reject_link_chain(target_parent)?;
+    crate::repository_path::reject_link(target_path)?;
+    fs::rename(&target_stage, target_path)
+        .with_context(|| format!("publishing FMS export {}", target_path.display()))?;
+    target_guard.disarm();
+
+    let target_is_local = crate::writer::classify_local_filesystem(target_parent).is_ok();
+    let parent_directory_synced = match crate::durability::sync_directory(target_parent) {
+        Ok(()) => cfg!(unix),
+        Err(error) => {
+            if target_is_local {
+                return Err(anyhow::Error::new(
+                    crate::durability::PublicationUncertain::new(target_path.to_path_buf(), error),
+                ));
+            }
+            false
+        }
+    };
+
+    Ok(StagedExportDurability {
+        data_file_synced: true,
+        parent_directory_synced,
+        power_loss_qualified: false,
+    })
+}
+
 fn canonical_store_root(store_root: &Path) -> Result<PathBuf> {
     crate::repository_path::reject_link(store_root)?;
     let metadata = std::fs::symlink_metadata(store_root)

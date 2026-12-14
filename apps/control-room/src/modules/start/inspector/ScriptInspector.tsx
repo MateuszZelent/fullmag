@@ -1,9 +1,18 @@
 "use client";
 
-import { Play } from "lucide-react";
+import { FolderPlus, Play } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 
+import { useOptionalKernel } from "@/kernel/KernelContext";
 import { Button } from "@/shared/ui/Button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/shared/ui/Dialog";
 import {
   Tooltip,
   TooltipContent,
@@ -79,6 +88,10 @@ export interface ScriptInspectorProps {
   /** The tab shown first (a deep link, or a test); Overview by default. */
   readonly initialTab?: ScriptTab;
   readonly executionAvailability?: ExecutionAvailability;
+  /** Creates a project on the backend from this server-side script (remote/web mode). */
+  readonly onCreateProjectFromScript?: (
+    item: WorkspaceItem,
+  ) => Promise<string | null>;
 }
 
 function scriptDetailOf(detail: WorkspaceItemDetailState): ScriptDetail | undefined {
@@ -155,10 +168,17 @@ export function ScriptInspector({
   thumbnailUrl,
   initialTab = "overview",
   executionAvailability,
+  onCreateProjectFromScript,
 }: ScriptInspectorProps) {
+  const kernel = useOptionalKernel();
+  const [createConsentOpen, setCreateConsentOpen] = useState(false);
   const baseId = useId();
   const [tab, setTab] = useState<ScriptTab>(initialTab);
   const runner = useScriptRun(desktopId ?? -1, onRunFinished);
+  const canBrowseServer = Boolean(
+    kernel?.hasServerFileBrowserHost?.() && kernel?.requestServerFileBrowser,
+  );
+  const canReadViaApi = Boolean(kernel?.api && typeof item.id === "string");
   const [notice, setNotice] = useState<{ readonly tone: "info" | "error"; readonly text: string } | null>(
     null,
   );
@@ -226,11 +246,29 @@ export function ScriptInspector({
           : null;
 
   const desktopReason = runner.hostAvailable ? null : NEEDS_DESKTOP;
+  const revealLabel = runner.hostAvailable
+    ? "Reveal in folder"
+    : canBrowseServer
+      ? "Browse folder on server"
+      : "Reveal in folder";
+  const revealDisabledReason = missing
+    ? "The file is missing."
+    : runner.hostAvailable || canBrowseServer
+      ? (busy ? "Another action is running" : null)
+      : desktopReason;
+  const copyScriptDisabledReason = missing
+    ? "The file is missing."
+    : runner.hostAvailable || canReadViaApi
+      ? (busy ? "Another action is running" : null)
+      : desktopReason;
   const menus = scriptMenus({
     item,
     readOnly,
     busy,
     desktopReason,
+    revealLabel,
+    revealDisabledReason,
+    copyScriptDisabledReason,
     onCopyPath: () => void copy(path, "Path"),
     onReveal: () => void run(() => onReveal(item.id)),
     onCopyScript: copyScript,
@@ -279,8 +317,8 @@ export function ScriptInspector({
       dataKind="script"
       footer={
         <InspectorActionBar
-          externalDisabledReason={missing ? "The file is missing." : desktopReason}
-          externalLabel="Reveal in folder"
+          externalDisabledReason={revealDisabledReason}
+          externalLabel={revealLabel}
           onExternal={() => void run(() => onReveal(item.id))}
           onPrimary={() => void run(() => onOpen(item.id), "Recorded as opened.")}
           primaryAction="open-script"
@@ -306,6 +344,70 @@ export function ScriptInspector({
             <Play aria-hidden="true" size={14} />
             Run in new window
           </Button>
+          {!runner.hostAvailable && onCreateProjectFromScript ? (
+            <>
+              <Button
+                data-action="create-project-from-script"
+                disabled={missing || busy}
+                onClick={() => setCreateConsentOpen(true)}
+                title={
+                  missing
+                    ? "The file is missing."
+                    : "Execute this script on the backend server to create a project"
+                }
+                type="button"
+                variant="secondary"
+              >
+                <FolderPlus aria-hidden="true" size={14} />
+                Create Project from Script…
+              </Button>
+              <Dialog
+                open={createConsentOpen}
+                onOpenChange={setCreateConsentOpen}
+              >
+                <DialogContent className="max-w-md">
+                  <DialogHeader>
+                    <DialogTitle>Run this script to create a project?</DialogTitle>
+                    <DialogDescription>
+                      Creating a project runs this script in the backend Python helper
+                      to read its model. Only continue if you trust the script.
+                    </DialogDescription>
+                  </DialogHeader>
+                  <dl className="fm-dialog__details">
+                    <div className="fm-dialog__details-row">
+                      <dt className="fm-dialog__details-label">Script</dt>
+                      <dd className="fm-dialog__details-value">{item.name}</dd>
+                    </div>
+                    <div className="fm-dialog__details-row">
+                      <dt className="fm-dialog__details-label">Path</dt>
+                      <dd className="fm-dialog__details-value">{path}</dd>
+                    </div>
+                  </dl>
+                  <DialogFooter>
+                    <Button
+                      disabled={busy}
+                      type="button"
+                      variant="secondary"
+                      onClick={() => setCreateConsentOpen(false)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      disabled={busy}
+                      type="button"
+                      variant="primary"
+                      onClick={() => {
+                        setCreateConsentOpen(false);
+                        void run(() => onCreateProjectFromScript(item));
+                      }}
+                    >
+                      Run script and create project
+                    </Button>
+                  </DialogFooter>
+                </DialogContent>
+              </Dialog>
+            </>
+          ) : null}
           {runDisabledReason ? (
             <p className="fm-start-inspector__note" id={`${baseId}-run-reason`}>
               {runDisabledReason}.

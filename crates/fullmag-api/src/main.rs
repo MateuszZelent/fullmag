@@ -62,12 +62,15 @@ mod assets;
 mod build_info;
 mod coordinator_persistence;
 pub(crate) mod compute_operator_env;
+pub(crate) mod data_root;
 mod development_accepted_restore;
 mod isolated_snapshot_restore;
 mod development_handoff_validation;
 mod development_owner_control;
 mod development_consumer_readiness;
 mod error;
+pub(crate) mod server_mode;
+pub(crate) mod session_files;
 mod material_library;
 mod fdm_planar_grid_overlay;
 mod feature_flags;
@@ -320,6 +323,7 @@ pub(crate) async fn current_live_realtime_state_from_snapshot(
             simulation_preparation_revision: snapshot.simulation_preparation_revision,
             scene_revision: snapshot.scene_document.as_ref().map(|scene| scene.revision),
             script_revision: snapshot.script_revision,
+            session_files_revision: snapshot.session_files_revision,
         },
     }
 }
@@ -617,6 +621,17 @@ fn current_live_realtime_changes(
             recommended_fetch: Some("/v2/sessions/current/model/script".to_string()),
         });
     }
+    if realtime_state.revisions.session_files_revision > 0 {
+        changes.push(RealtimeResourceChange {
+            resource: RealtimeResourceName::SessionFiles,
+            revision: realtime_state.revisions.session_files_revision,
+            resource_id: None,
+            quantity_ids: Vec::new(),
+            broad: false,
+            domain_generation_id: None,
+            recommended_fetch: Some("/v2/sessions/current/files".to_string()),
+        });
+    }
     changes.push(RealtimeResourceChange {
         resource: RealtimeResourceName::PlanarFields,
         revision: realtime_state.revisions.field_revision,
@@ -783,6 +798,7 @@ fn current_live_realtime_change_revision_changed(
         },
         RealtimeResourceName::Events => true,
         RealtimeResourceName::Script => previous.script_revision != change.revision,
+        RealtimeResourceName::SessionFiles => previous.session_files_revision != change.revision,
         RealtimeResourceName::VisualizationClientAcks => true,
     }
 }
@@ -820,6 +836,7 @@ mod realtime_change_tests {
             simulation_preparation_revision: 30,
             scene_revision: Some(28),
             script_revision: 32,
+            session_files_revision: 0,
             visualization_state_revision: 29,
         }
     }
@@ -6255,6 +6272,32 @@ async fn serve_api() {
     tracing_subscriber::fmt().with_env_filter("info").init();
 
     let bootstrap_started = std::time::Instant::now();
+    let port: u16 = std::env::var("FULLMAG_API_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8081);
+    let bind_ip = match std::env::var("FULLMAG_API_BIND_IP") {
+        Ok(value) => value
+            .parse::<IpAddr>()
+            .expect("FULLMAG_API_BIND_IP must be a valid IP address"),
+        Err(std::env::VarError::NotPresent) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        Err(error) => panic!("reading FULLMAG_API_BIND_IP failed: {error}"),
+    };
+    let api_auth_token = router_v2::middleware::auth::api_auth_token_from_environment();
+    let server_config =
+        match server_mode::ServerRuntimeConfig::from_env_and_bind(bind_ip, api_auth_token.is_some())
+        {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("[fullmag-api] startup configuration error: {error}");
+                std::process::exit(1);
+            }
+        };
+    if let Err(error) = data_root::DataRootPolicy::resolve_hpc_safe_state_dirs(&server_config) {
+        eprintln!("[fullmag-api] startup state directory error: {error}");
+        std::process::exit(1);
+    }
+
     eprintln!("[fullmag-api] bootstrap phase=runtime_state state=start elapsed_ms=0");
     let repo_root = repo_root();
     let runtime_state_root = crate::script::state_root(&repo_root).unwrap_or_else(|error| {
@@ -6268,7 +6311,23 @@ async fn serve_api() {
     let current_workspace_root = runtime_state_root.join("local-live").join("current");
     let current_command_journal_store_root =
         runtime_state_root.join("local-live").join("session-store");
-    let static_web_root = resolve_static_web_root(&repo_root);
+    let data_root_policy =
+        match data_root::DataRootPolicy::from_env(&server_config, &current_workspace_root) {
+            Ok(policy) => Arc::new(policy),
+            Err(error) => {
+                eprintln!("[fullmag-api] startup data root configuration error: {error}");
+                std::process::exit(1);
+            }
+        };
+    session_files::cleanup_stale_upload_artifacts(&data_root_policy);
+    router_v2::handlers::persistence::server_projects::cleanup_expired_server_project_staging(
+        &data_root_policy,
+    );
+    let static_web_root = if server_config.static_ui_enabled {
+        resolve_static_web_root(&repo_root)
+    } else {
+        None
+    };
 
     let feature_flags = FeatureFlags::resolve();
     if feature_flags.any_active() {
@@ -6304,6 +6363,8 @@ async fn serve_api() {
             .is_some_and(|value| !value.trim().is_empty());
     let state = Arc::new(AppState {
         api_started_at: bootstrap_started,
+        server_config,
+        data_root_policy,
         development_admission: Default::default(),
         development_restored_authoring: Default::default(),
         development_backend: router_v2::handlers::platform::development_backend::DevelopmentBackendConfig::from_environment(),
@@ -6432,19 +6493,15 @@ async fn serve_api() {
         }
     };
 
-    let port: u16 = std::env::var("FULLMAG_API_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8081);
-    let bind_ip = match std::env::var("FULLMAG_API_BIND_IP") {
-        Ok(value) => value
-            .parse::<IpAddr>()
-            .expect("FULLMAG_API_BIND_IP must be a valid IP address"),
-        Err(std::env::VarError::NotPresent) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        Err(error) => panic!("reading FULLMAG_API_BIND_IP failed: {error}"),
-    };
     let addr = SocketAddr::new(bind_ip, port);
-    info!(%addr, "starting fullmag-api");
+    info!(
+        %addr,
+        server_mode = state.server_config.server_mode.as_str(),
+        data_root = %state.data_root_policy.primary_data_root().display(),
+        data_root_locked = state.data_root_policy.is_locked(),
+        static_ui_enabled = state.server_config.static_ui_enabled,
+        "starting fullmag-api"
+    );
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -6478,13 +6535,22 @@ async fn serve_api() {
         // Register any startup-restored session in the multi-session registry and
         // start its single cancellable projector only after restores, owner
         // preparation, and owner publication have succeeded.
-        if let Some(restored_id) = state
-            .current_live_state
-            .read()
-            .await
-            .as_ref()
-            .map(|snapshot| snapshot.session.session_id.clone())
-        {
+        if let Some(restored_id) = {
+            let mut guard = state.current_live_state.write().await;
+            if let Some(snapshot) = guard.as_mut() {
+                if snapshot.session.session_dir.trim().is_empty()
+                    && !snapshot.session.session_id.trim().is_empty()
+                {
+                    let _ = session_files::ensure_snapshot_has_session_dir(
+                        &state.data_root_policy,
+                        snapshot,
+                    );
+                }
+                Some(snapshot.session.session_id.clone())
+            } else {
+                None
+            }
+        } {
             state.register_or_rekey_live_session(
                 None,
                 restored_id.clone(),
@@ -6493,12 +6559,12 @@ async fn serve_api() {
             );
             state.ensure_session_projector(restored_id, state.bound_session.clone());
         }
+        state.data_root_policy.seed_workspace_roots_and_scan_async();
         router_v2::handlers::model::script_authoring::disk::spawn_active_script_disk_watcher(
             state.clone(),
         );
     };
 
-    let api_auth_token = router_v2::middleware::auth::api_auth_token_from_environment();
     let app = build_full_api_router(
         state,
         api_auth_token,
@@ -6527,12 +6593,13 @@ pub(crate) fn build_full_api_router(
     static_web_root: Option<&Path>,
     runtime_diagnostic_only: bool,
 ) -> Router {
+    let cors = router_v2::middleware::cors::cors_layer_for_mode(state.server_config.server_mode);
     build_full_api_router_with_cors(
         state,
         api_auth_token,
         static_web_root,
         runtime_diagnostic_only,
-        router_v2::middleware::cors::cors_layer(),
+        cors,
     )
 }
 
@@ -6607,13 +6674,25 @@ pub(crate) fn build_full_api_router_with_cors(
     let app = merge_live_retirement_routes(maybe_merge_swagger_ui(app), state.clone())
         .layer(DefaultBodyLimit::max(LOCAL_BRIDGE_BODY_LIMIT_BYTES));
 
+    let bearer_auth_state = router_v2::middleware::auth::BearerAuthState {
+        expected_token: api_auth_token,
+        server_mode: state.server_config.server_mode,
+        static_ui_enabled: state.server_config.static_ui_enabled,
+    };
+    let effective_static_web_root = if state.server_config.static_ui_enabled {
+        static_web_root
+    } else {
+        None
+    };
+
     if runtime_diagnostic_only {
-        let app = attach_static_web_fallback(app.with_state(state.clone()), static_web_root);
+        let app =
+            attach_static_web_fallback(app.with_state(state.clone()), effective_static_web_root);
         app.layer(axum::middleware::from_fn(
             cold_runtime_diagnostic_only_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            api_auth_token,
+            bearer_auth_state,
             router_v2::middleware::auth::bearer_auth_middleware,
         ))
         // Keep the normal request/contract pin behavior for both allowed
@@ -6627,7 +6706,7 @@ pub(crate) fn build_full_api_router_with_cors(
         ))
         .layer(cors)
     } else {
-        let app_template = attach_static_web_fallback(app, static_web_root);
+        let app_template = attach_static_web_fallback(app, effective_static_web_root);
         router_v2::middleware::session_target::wrap_with_session_target(app_template, state)
             // Enforce x-fullmag-api-instance across ALL routes (including
             // /v1/internal/live/current/snapshot, /v1/internal/live/current/startup,
@@ -6637,7 +6716,7 @@ pub(crate) fn build_full_api_router_with_cors(
                 router_v2::middleware::version::contract_version_middleware,
             ))
             .layer(axum::middleware::from_fn_with_state(
-                api_auth_token,
+                bearer_auth_state,
                 router_v2::middleware::auth::bearer_auth_middleware,
             ))
             .layer(axum::middleware::from_fn(
@@ -6738,6 +6817,8 @@ pub(crate) async fn cold_runtime_diagnostic_only_middleware(
             request.uri().path(),
             "/healthz"
                 | "/v2/platform/health"
+                | "/v2/platform/public-context"
+                | "/v2/platform/runtime-context"
                 | "/v2/platform/runtime-service"
                 | "/v2/platform/openapi.json"
                 | "/v2/platform/dsl-schema"
@@ -8892,6 +8973,9 @@ where
             .await
             .clear();
     }
+    if next.session.session_dir.trim().is_empty() && !next.session.session_id.trim().is_empty() {
+        let _ = session_files::ensure_snapshot_has_session_dir(&state.data_root_policy, &mut next);
+    }
     let registered_bootstrap_session_id = first_session_min_epoch
         .is_some()
         .then(|| next.session.session_id.clone());
@@ -10010,6 +10094,15 @@ where
             state.current_live_session_epoch.load(Ordering::Acquire),
         )?;
         pre_validate(snapshot, &mut scene_document)?;
+        if let Some(ref storage) = scene_document.study.output_storage {
+            let session_dir = router_v2::handlers::fs::snapshot_session_dir(snapshot);
+            router_v2::handlers::platform::output_storage::validate_output_storage_paths_policy(
+                storage.output_dir.as_deref(),
+                storage.temp_dir.as_deref(),
+                &state.data_root_policy,
+                session_dir.as_deref(),
+            )?;
+        }
         if let Some(prev) = snapshot.scene_document.as_ref() {
             if scene_document.scene.id.trim().is_empty() && !prev.scene.id.trim().is_empty() {
                 scene_document.scene.id = prev.scene.id.clone();
@@ -10354,6 +10447,15 @@ async fn commit_current_live_scene_document_with_context(
                 state.current_live_session_epoch.load(Ordering::Acquire),
             )?;
         }
+        if let Some(ref storage) = scene_document.study.output_storage {
+            let session_dir = router_v2::handlers::fs::snapshot_session_dir(snapshot);
+            router_v2::handlers::platform::output_storage::validate_output_storage_paths_policy(
+                storage.output_dir.as_deref(),
+                storage.temp_dir.as_deref(),
+                &state.data_root_policy,
+                session_dir.as_deref(),
+            )?;
+        }
         if let Some((apply, context)) = magnetization_apply.zip(context) {
             if let Some((scene, receipt)) = snapshot.magnetization_applies.replay(
                 apply, context, snapshot.scene_document.as_ref(),
@@ -10536,8 +10638,11 @@ async fn commit_current_live_scene_document_with_context(
                 .as_ref()
                 .is_some_and(|applied| applied.scene_revision == 0)
         {
-            let origin = crate::script::script_origin(
+            let explicit_session_dir =
+                crate::router_v2::handlers::fs::explicit_session_dir(target);
+            let origin = crate::script::script_origin_for_session(
                 &state.current_workspace_root,
+                explicit_session_dir.as_deref(),
                 target.session.script_path.trim(),
             );
             if matches!(

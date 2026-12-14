@@ -1708,6 +1708,12 @@ fn build_startup_snapshot(
         resolved_cpu_threads: None,
         resolved_fallback: None,
         fem_crossover_decision: None,
+        session_dir: crate::session_files::ensure_session_dir_for_policy(
+            &state.data_root_policy,
+            &session_id,
+        )
+        .map(|d| d.session_dir.display().to_string())
+        .unwrap_or_default(),
         artifact_dir: state
             .current_workspace_root
             .join("runs")

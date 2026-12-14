@@ -865,8 +865,20 @@ pub(crate) fn collect_dependency_fingerprints(
     logical_script_path: &Path,
 ) -> BTreeMap<String, String> {
     let mut fingerprints = BTreeMap::new();
-    let Some(asset_root) = logical_script_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+    let Some(raw_parent) = logical_script_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return fingerprints;
+    };
+    let asset_root = if raw_parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some(crate::session_files::INTERNAL_SESSION_META_DIR)
+    {
+        raw_parent
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(raw_parent)
+    } else {
+        raw_parent
     };
     let canonical_root = crate::script::comparable_path(asset_root);
     let canonical_script = crate::script::comparable_path(logical_script_path);

@@ -6,7 +6,10 @@
 export class LruCache<K, V> {
   private readonly entries = new Map<K, V>();
 
-  constructor(private readonly capacity: number) {
+  constructor(
+    private readonly capacity: number,
+    private readonly onEvict?: (key: K, value: V) => void,
+  ) {
     if (!Number.isInteger(capacity) || capacity < 1) {
       throw new RangeError("LruCache capacity must be a positive integer.");
     }
@@ -33,13 +36,20 @@ export class LruCache<K, V> {
     this.entries.delete(key);
     this.entries.set(key, value);
     while (this.entries.size > this.capacity) {
-      const oldest = this.entries.keys().next();
+      const oldest = this.entries.entries().next();
       if (oldest.done) break;
-      this.entries.delete(oldest.value);
+      const [oldestKey, oldestValue] = oldest.value;
+      this.entries.delete(oldestKey);
+      this.onEvict?.(oldestKey, oldestValue);
     }
   }
 
   clear(): void {
+    if (this.onEvict) {
+      for (const [key, value] of this.entries) {
+        this.onEvict(key, value);
+      }
+    }
     this.entries.clear();
   }
 }

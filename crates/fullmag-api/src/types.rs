@@ -301,6 +301,8 @@ pub(crate) struct LiveSessionContext {
     /// by `(session_id, session_epoch)`. Cleaned up on build completion or drop.
     pub active_geometry_mesh_builds:
         Arc<std::sync::Mutex<HashMap<(String, u64), ActiveGeometryMeshBuildHandle>>>,
+    /// Monotonic revision of user-managed files in this session's dedicated `session_dir`.
+    pub session_files_revision: Arc<AtomicU64>,
 }
 
 impl LiveSessionContext {
@@ -382,6 +384,7 @@ impl LiveSessionContext {
             pending_gpu_reservation_reconcile: Arc::new(RwLock::new(None)),
             active_gpu_reservation_target: Arc::new(RwLock::new(None)),
             active_geometry_mesh_builds: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_files_revision: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -430,6 +433,10 @@ pub(crate) struct AppState {
     /// Durable cross-process GPU reservation ledger (ADR 0090).
     pub gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry,
     pub repo_root: PathBuf,
+    /// Explicit server deployment mode, upload caps, auth/CORS, and server provenance identity.
+    pub server_config: crate::server_mode::ServerRuntimeConfig,
+    /// Immutable server data-root jail and HPC split local-state vs shared-data policy.
+    pub data_root_policy: Arc<crate::data_root::DataRootPolicy>,
     /// Managed, project-owned run storage resolved before this API starts.
     pub submit_store_root: Option<PathBuf>,
     /// Immutable read authority only; never consulted by submission or execution.
@@ -1043,6 +1050,8 @@ pub(crate) struct SessionManifest {
     pub resolved_fallback: Option<fullmag_runner::ResolvedFallback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_crossover_decision: Option<fullmag_runner::FemCrossoverDecision>,
+    #[serde(default)]
+    pub session_dir: String,
     pub artifact_dir: String,
     pub started_at_unix_ms: u128,
     pub finished_at_unix_ms: u128,
@@ -1695,6 +1704,9 @@ pub(crate) struct SessionStateResponse {
     /// and disk-sync state, ADR 0091).
     #[serde(skip, default)]
     pub script_revision: u64,
+    /// Monotonic revision of user-managed files in this session's dedicated `session_dir`.
+    #[serde(skip, default)]
+    pub session_files_revision: u64,
     /// Server-owned opaque active file binding identity (canonical path-key hash)
     /// used for R3 consent pinning without exposing renderer-controlled paths.
     #[serde(skip, default)]
@@ -3375,6 +3387,7 @@ mod tests {
                 resolved_cpu_threads: None,
                 resolved_fallback: None,
                 fem_crossover_decision: None,
+                session_dir: String::new(),
                 artifact_dir: String::new(),
                 started_at_unix_ms: 0,
                 finished_at_unix_ms: 0,
@@ -3426,6 +3439,7 @@ mod tests {
             scene_history: VecDeque::new(),
             script_restore_history: VecDeque::new(),
             script_revision: 0,
+            session_files_revision: 0,
             script_binding_id: String::new(),
             binding_revision: 0,
         };

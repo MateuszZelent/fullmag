@@ -20,9 +20,11 @@ use fullmag_application::{
     RawJsonEnvelope,
 };
 use fullmag_authoring::{validate_scene_document_for_authoring, SceneDocument};
+use fullmag_workspace::{ItemKind, Workspace};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -30,6 +32,11 @@ use std::sync::Arc;
 use super::projects::{encode_current, resource_from_application};
 use crate::error::ApiError;
 use crate::imported_geometry_sources;
+use crate::resource_limits::{
+    LimitId, LimitWarning, LimitsPolicy, DISK_SCRIPT_IMPORT_MAX_BYTES,
+};
+use crate::router_v2::handlers::fs::{read_utf8_file_bounded, snapshot_session_dir};
+use crate::router_v2::handlers::workspace_limits::{map_policy_error, workspace_db_path};
 use crate::schemas::projects::{
     ProjectFromScriptLimitGateResource, ProjectFromScriptRequest,
     ProjectFromScriptResource, ProjectFromScriptSource,
@@ -38,8 +45,6 @@ use crate::schemas::projects::{
     SCRIPT_IMPORT_MAX_BYTES,
 };
 use crate::types::AppState;
-use crate::resource_limits::{LimitId, LimitWarning, LimitsPolicy};
-use crate::router_v2::handlers::workspace_limits::{map_policy_error, workspace_db_path};
 
 #[path = "script_import_limit_approval.rs"]
 pub(crate) mod limit_approval;
@@ -59,8 +64,11 @@ const MAX_STDERR_CHARS: usize = 2000;
     responses(
         (status = 201, description = "Project created from the script, with the original script embedded and a fidelity verdict", body = ProjectFromScriptResource),
         (status = 409, description = "Import limit requires a one-time decision, or a hard import budget blocks this request", body = ProjectFromScriptLimitGateResource),
-        (status = 400, description = "Missing consent, missing source, invalid name or unsupported script_item_id"),
-        (status = 413, description = "Script text exceeds 1 MiB"),
+        (status = 400, description = "Missing consent, missing/ambiguous source, invalid name, or invalid script selector"),
+        (status = 403, description = "Requested server script or workspace item lies outside DataRootPolicy"),
+        (status = 404, description = "Requested server script file or workspace item was not found"),
+        (status = 413, description = "Inline script exceeds 1 MiB or server script exceeds 8 MiB"),
+        (status = 415, description = "Server script file is binary or not valid UTF-8"),
         (status = 422, description = "The helper could not export a scene document from the script; nothing is kept")
     ),
     tag = "persistence"
@@ -69,7 +77,8 @@ pub async fn from_script(
     State(state): State<Arc<AppState>>,
     Json(mut request): Json<ProjectFromScriptRequest>,
 ) -> Result<Response, ApiError> {
-    let source = validate_script_source(&mut request)?;
+    let session_dir = active_session_dir(&state).await;
+    let source = resolve_script_source(&state, &mut request, session_dir.as_deref()).await?;
     let limit_consent = request.limit_consent.take();
     let origin = request
         .origin
@@ -88,11 +97,27 @@ pub async fn from_script(
     let repo_root = state.repo_root.clone();
     let workspace_root = state.current_workspace_root.clone();
     let limits_path = workspace_db_path(&state)?;
+    let mut extra_stl_roots = Vec::new();
+    if let Some(dir) = source.script_dir.as_ref() {
+        extra_stl_roots.push(dir.clone());
+    }
+    if let Some(dir) = session_dir.as_ref() {
+        extra_stl_roots.push(dir.clone());
+    }
+    let stl_allowed_roots = imported_geometry_sources::allowed_stl_roots(&state, &extra_stl_roots);
+    let stl_base_dir = source
+        .script_dir
+        .clone()
+        .or(session_dir)
+        .unwrap_or_else(|| workspace_root.clone());
+
     let outcome = tokio::task::spawn_blocking(move || {
         let script_bytes = source.text.into_bytes();
         let prepared = prepare_script_import(
             &repo_root,
             &workspace_root,
+            &stl_base_dir,
+            &stl_allowed_roots,
             &source.name,
             script_bytes,
         )?;
@@ -143,35 +168,56 @@ enum ScriptImportOutcome {
     Gate(ProjectFromScriptLimitGateResource),
 }
 
-fn validate_script_source(
-    request: &mut ProjectFromScriptRequest,
-) -> Result<ProjectFromScriptSource, ApiError> {
-    if !request
-        .consent
-        .as_ref()
-        .is_some_and(|consent| consent.executed_by_user)
-    {
+struct ResolvedScriptSource {
+    name: String,
+    text: String,
+    script_dir: Option<PathBuf>,
+}
+
+async fn active_session_dir(state: &AppState) -> Option<PathBuf> {
+    let guard = state.current_live_state.read().await;
+    guard.as_ref().and_then(snapshot_session_dir)
+}
+
+fn ensure_python_script_extension(path: &FsPath) -> Result<(), ApiError> {
+    let valid = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".py"));
+    if !valid {
         return Err(ApiError::with_status_and_code(
             StatusCode::BAD_REQUEST,
-            "consent_required",
-            "loading the model executes the script; \
-             consent.executed_by_user must be true",
+            "invalid_script_path",
+            format!(
+                "script path '{}' must end with the .py extension",
+                path.display()
+            ),
         ));
     }
-    if request.script_item_id.is_some() {
+    Ok(())
+}
+
+fn parse_script_workspace_item_id(raw: &str) -> Result<i64, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 18 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ApiError::with_status_and_code(
             StatusCode::BAD_REQUEST,
-            "script_item_unsupported",
-            "script_item_id is not supported by the API; send the script text as source",
+            "invalid_workspace_item_id",
+            format!("invalid script_item_id '{trimmed}': expected decimal string"),
         ));
     }
-    let source = request.source.take().ok_or_else(|| {
+    trimmed.parse::<i64>().map_err(|_| {
         ApiError::with_status_and_code(
             StatusCode::BAD_REQUEST,
-            "source_required",
-            "source {name, text} is required",
+            "invalid_workspace_item_id",
+            format!("invalid script_item_id '{trimmed}'"),
         )
-    })?;
+    })
+}
+
+fn validate_inline_script_source(
+    source: ProjectFromScriptSource,
+) -> Result<ResolvedScriptSource, ApiError> {
     if source.name.trim().is_empty() {
         return Err(ApiError::bad_request("source.name must not be empty"));
     }
@@ -191,7 +237,154 @@ fn validate_script_source(
             "source.text must not contain NUL characters",
         ));
     }
-    Ok(source)
+    Ok(ResolvedScriptSource {
+        name: source.name,
+        text: source.text,
+        script_dir: None,
+    })
+}
+
+fn read_verified_server_script(
+    canonical: &FsPath,
+    fallback_name: Option<String>,
+) -> Result<ResolvedScriptSource, ApiError> {
+    ensure_python_script_extension(canonical)?;
+    let (content, size_bytes, _sha256, truncated) =
+        read_utf8_file_bounded(canonical, DISK_SCRIPT_IMPORT_MAX_BYTES)?;
+    if truncated || size_bytes > DISK_SCRIPT_IMPORT_MAX_BYTES {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "script_too_large",
+            format!(
+                "script file is {size_bytes} bytes; the limit is {DISK_SCRIPT_IMPORT_MAX_BYTES} bytes"
+            ),
+        ));
+    }
+    let name = canonical
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or(fallback_name)
+        .unwrap_or_else(|| "script.py".to_string());
+    let script_dir = canonical.parent().map(FsPath::to_path_buf);
+    Ok(ResolvedScriptSource {
+        name,
+        text: content,
+        script_dir,
+    })
+}
+
+async fn resolve_script_source(
+    state: &AppState,
+    request: &mut ProjectFromScriptRequest,
+    session_dir: Option<&FsPath>,
+) -> Result<ResolvedScriptSource, ApiError> {
+    if !request
+        .consent
+        .as_ref()
+        .is_some_and(|consent| consent.executed_by_user)
+    {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "consent_required",
+            "loading the model executes the script; \
+             consent.executed_by_user must be true",
+        ));
+    }
+
+    let inline_source = request.source.take();
+    let script_item_id = request
+        .script_item_id
+        .take()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let server_path = request
+        .server_path
+        .take()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    let provided = usize::from(inline_source.is_some())
+        + usize::from(script_item_id.is_some())
+        + usize::from(server_path.is_some());
+    if provided == 0 {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "source_required",
+            "provide one of source {name, text}, script_item_id, or server_path",
+        ));
+    }
+    if provided > 1 {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "ambiguous_script_source",
+            "provide exactly one of source, script_item_id, or server_path",
+        ));
+    }
+
+    if let Some(source) = inline_source {
+        return validate_inline_script_source(source);
+    }
+
+    let policy = state.data_root_policy.clone();
+    let session_dir_owned = session_dir.map(FsPath::to_path_buf);
+
+    if let Some(item_str) = script_item_id {
+        let db_path = workspace_db_path(state)?;
+        return tokio::task::spawn_blocking(move || {
+            let item_id = parse_script_workspace_item_id(&item_str)?;
+            let (workspace, _) = Workspace::open(&db_path).map_err(|error| {
+                ApiError::internal(format!("failed to open workspace database: {error}"))
+            })?;
+            let item = match workspace.find(item_id) {
+                Ok(Some(item)) if !item.forgotten => item,
+                Ok(_) => {
+                    return Err(ApiError::not_found_with_code(
+                        "workspace_item_not_found",
+                        format!("workspace item '{item_id}' was not found"),
+                    ));
+                }
+                Err(error) => {
+                    return Err(ApiError::internal(format!(
+                        "failed to look up workspace item '{item_id}': {error}"
+                    )));
+                }
+            };
+            if item.kind != ItemKind::Script {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_workspace_item_kind",
+                    format!("workspace item '{item_id}' is not a script"),
+                ));
+            }
+            if policy.is_locked()
+                && !policy
+                    .is_path_within_policy(FsPath::new(&item.path), session_dir_owned.as_deref())
+            {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::FORBIDDEN,
+                    "path_outside_data_root",
+                    format!(
+                        "workspace script item '{item_id}' lies outside the server data_root policy"
+                    ),
+                ));
+            }
+            let resolved =
+                policy.resolve_existing_entry(&item.path, session_dir_owned.as_deref())?;
+            read_verified_server_script(&resolved.canonical, Some(item.name))
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("script source lookup task failed: {error}")))?;
+    }
+
+    let raw_path = server_path.expect("validated single source selector");
+    tokio::task::spawn_blocking(move || {
+        let resolved = policy.resolve_existing_entry(&raw_path, session_dir_owned.as_deref())?;
+        read_verified_server_script(&resolved.canonical, None)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("script source read task failed: {error}")))?
 }
 
 pub(crate) enum ScriptPreviewCapture {
@@ -206,7 +399,8 @@ pub(crate) async fn capture_script_preview(
     mut request: ProjectFromScriptRequest,
     capture_slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<ScriptPreviewCapture, ApiError> {
-    let source = validate_script_source(&mut request)?;
+    let session_dir = active_session_dir(state).await;
+    let source = resolve_script_source(state, &mut request, session_dir.as_deref()).await?;
     let limit_consent = request.limit_consent.take();
     let repo_root = state.repo_root.clone();
     let workspace_root = state.current_workspace_root.clone();
@@ -440,6 +634,8 @@ struct PreparedScriptImport {
 fn prepare_script_import(
     repo_root: &FsPath,
     workspace_root: &FsPath,
+    stl_base_dir: &FsPath,
+    stl_allowed_roots: &[PathBuf],
     script_name: &str,
     script_bytes: Vec<u8>,
 ) -> Result<PreparedScriptImport, ApiError> {
@@ -463,18 +659,13 @@ fn prepare_script_import(
         ));
     }
 
-    // From-script accepts explicit local STL sources under the repository,
-    // current workspace, or user-data tree. The display filename is not a
-    // path, so relative declarations are rooted at the current workspace.
-    let allowed_roots = vec![
-        repo_root.to_path_buf(),
-        workspace_root.to_path_buf(),
-        FsPath::new("/user-data").to_path_buf(),
-    ];
+    // Resolve local STL references relative to the script directory (or active
+    // session/workspace when inline) strictly within the caller's allowed roots
+    // (`DataRootPolicy` + script dir + active `session_dir`).
     let stl_assets = imported_geometry_sources::capture_and_bundle_stl_sources(
         &mut scene_document,
-        workspace_root,
-        &allowed_roots,
+        stl_base_dir,
+        stl_allowed_roots,
     )?;
     imported_geometry_sources::patch_scene_asset_fields(&mut scene_value, &scene_document)?;
 

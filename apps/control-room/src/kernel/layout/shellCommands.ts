@@ -10,8 +10,38 @@ import {
 import type { CommandContext, CommandContribution } from "../commands/commandTypes";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
 import { applyAuthoringHistoryWorkspaceTransition } from "../authoring/authoringHistoryWorkspaceRestore";
-import { pickProjectArchive } from "../persistence/ProjectDocumentController";
-import { openAndActivateAuthoringProject } from "../persistence/ScriptProjectActivation";
+import {
+  pickProjectArchive,
+  tauriInvoke,
+} from "../persistence/ProjectDocumentController";
+import {
+  openAndActivateAuthoringProject,
+  openAndActivateServerProject,
+} from "../persistence/ScriptProjectActivation";
+import { canUseLocalDesktopFs } from "../runtime/runtimeContext";
+
+function canUseLocalDesktopFsForCommand(context: CommandContext): boolean {
+  const runtimeSnapshot = context.runtimeContext?.getSnapshot();
+  if (runtimeSnapshot) {
+    return canUseLocalDesktopFs(runtimeSnapshot);
+  }
+  return Boolean(tauriInvoke());
+}
+
+function parentDirectoryOfPath(path: string | null | undefined): string | null {
+  if (!path) return null;
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const lastSlash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (lastSlash <= 0) return null;
+  return trimmed.slice(0, lastSlash);
+}
+
+interface SaveProjectAsInput {
+  readonly targetPath?: string;
+  readonly name?: string;
+  readonly overwrite?: boolean;
+  readonly forceReplaceDifferentProject?: boolean;
+}
 
 function canonicalCopyFileName(scriptPath: string): string {
   const name = scriptPath.split(/[\\/]/).pop() || "fullmag-study.py";
@@ -550,9 +580,55 @@ export const SHELL_COMMANDS: CommandContribution[] = [
       }
       const input = context.input as
         | { bytes: Uint8Array; fileName: string; hostPath?: string }
+        | { path?: string; workspaceItemId?: string; includeArchiveBase64?: boolean }
         | null
         | undefined;
-      const source = input ?? (await pickProjectArchive());
+      if (input && "bytes" in input && input.bytes instanceof Uint8Array) {
+        const resource = await openAndActivateAuthoringProject(context, input);
+        return {
+          message: `Opened project ${resource.name}.`,
+          status: "completed",
+        };
+      }
+      if (input && ("path" in input || "workspaceItemId" in input)) {
+        const resource = await openAndActivateServerProject(context, input);
+        return {
+          message: `Opened project ${resource.name}.`,
+          status: "completed",
+        };
+      }
+      const canUseDesktopFs = canUseLocalDesktopFsForCommand(context);
+      const serverBrowserAvailable =
+        Boolean(context.hasServerFileBrowserHost?.()) &&
+        typeof context.requestServerFileBrowser === "function";
+      const runtimeSnapshot = context.runtimeContext?.getSnapshot();
+      const preferServerBrowser =
+        serverBrowserAvailable &&
+        (!canUseDesktopFs || Boolean(runtimeSnapshot?.capabilities.server_file_browser));
+      if (preferServerBrowser && context.requestServerFileBrowser) {
+        const selection = await context.requestServerFileBrowser({
+          allowCreateFolder: false,
+          allowUpload: true,
+          confirmLabel: "Open",
+          extensions: [".fms"],
+          mode: "open-file",
+          title: "Open Project",
+        });
+        if (!selection) {
+          return { message: "No project file selected.", status: "cancelled" };
+        }
+        const resource = await openAndActivateServerProject(context, {
+          path: selection.path,
+          workspaceItemId: selection.workspaceItemId,
+        });
+        return {
+          message: `Opened project ${resource.name}.`,
+          status: "completed",
+        };
+      }
+      const source = await pickProjectArchive({
+        canUseLocalDesktopFs: canUseDesktopFs,
+      });
       if (!source) {
         return { message: "No project file selected.", status: "cancelled" };
       }
@@ -583,11 +659,135 @@ export const SHELL_COMMANDS: CommandContribution[] = [
           status: "failed",
         };
       }
+      const snapshot = context.projectDocument.getSnapshot?.();
+      if (snapshot?.storageLocation?.kind === "server") {
+        const saved = await context.projectDocument.saveToServer();
+        return {
+          message: `Project saved to ${saved.server_path}.`,
+          status: "completed",
+        };
+      }
+      const canUseDesktopFs = canUseLocalDesktopFsForCommand(context);
+      const serverBrowserAvailable =
+        Boolean(context.hasServerFileBrowserHost?.()) &&
+        typeof context.requestServerFileBrowser === "function";
+      const runtimeSnapshot = context.runtimeContext?.getSnapshot();
+      const shouldPromptServerSaveAs =
+        snapshot?.storageLocation == null &&
+        serverBrowserAvailable &&
+        (!canUseDesktopFs || Boolean(runtimeSnapshot?.capabilities.server_project_io));
+      if (shouldPromptServerSaveAs && context.requestServerFileBrowser) {
+        const selection = await context.requestServerFileBrowser({
+          allowCreateFolder: true,
+          allowUpload: false,
+          confirmLabel: "Save",
+          defaultExtension: ".fms",
+          extensions: [".fms"],
+          initialFileName: snapshot?.fileName ?? "fullmag-project.fms",
+          mode: "save-file",
+          title: "Save Project",
+        });
+        if (!selection) {
+          return { message: "Project save cancelled.", status: "cancelled" };
+        }
+        const saved = await context.projectDocument.saveToServer({
+          overwrite: selection.overwrite,
+          saveAs: true,
+          targetPath: selection.path,
+        });
+        return {
+          message: `Project saved to ${saved.server_path}.`,
+          status: "completed",
+        };
+      }
+      await context.projectDocument.save();
+      const postSnapshot = context.projectDocument.getSnapshot?.();
+      if (postSnapshot?.storageLocation?.kind === "server") {
+        return {
+          message: `Project saved to ${postSnapshot.storageLocation.path}.`,
+          status: "completed",
+        };
+      }
+      return {
+        message:
+          canUseDesktopFs && Boolean(tauriInvoke())
+            ? "Project saved to the host filesystem."
+            : "Project archive downloaded.",
+        status: "completed",
+      };
+    },
+  },
+  {
+    id: "workspace.save-project-as",
+    title: "Save Project As…",
+    group: "workspace-document",
+    category: "File",
+    scope: "global",
+    shortcut: "Ctrl+Shift+S",
+    isEnabled: (context) => Boolean(context.projectDocument?.canSave()),
+    disabledReason: (context) => {
+      if (!context.projectDocument) return projectDocumentUnavailableReason(context);
+      if (context.projectDocument.canSave()) return null;
+      return "Open a writable project before saving.";
+    },
+    run: async (context) => {
+      if (!context.projectDocument) {
+        return {
+          message: projectDocumentUnavailableReason(context) ?? "Project document lifecycle is unavailable.",
+          status: "failed",
+        };
+      }
+      const input = context.input as SaveProjectAsInput | null | undefined;
+      if (input?.targetPath) {
+        const saved = await context.projectDocument.saveToServer({
+          forceReplaceDifferentProject: input.forceReplaceDifferentProject,
+          name: input.name,
+          overwrite: input.overwrite,
+          saveAs: true,
+          targetPath: input.targetPath,
+        });
+        return {
+          message: `Project saved to ${saved.server_path}.`,
+          status: "completed",
+        };
+      }
+      const snapshot = context.projectDocument.getSnapshot?.();
+      const serverBrowserAvailable =
+        Boolean(context.hasServerFileBrowserHost?.()) &&
+        typeof context.requestServerFileBrowser === "function";
+      if (serverBrowserAvailable && context.requestServerFileBrowser) {
+        const initialPath =
+          snapshot?.storageLocation?.kind === "server"
+            ? parentDirectoryOfPath(snapshot.storageLocation.path)
+            : null;
+        const selection = await context.requestServerFileBrowser({
+          allowCreateFolder: true,
+          allowUpload: false,
+          confirmLabel: "Save As",
+          defaultExtension: ".fms",
+          extensions: [".fms"],
+          initialFileName: snapshot?.fileName ?? "fullmag-project.fms",
+          initialPath,
+          mode: "save-file",
+          title: "Save Project As",
+        });
+        if (!selection) {
+          return { message: "Save Project As cancelled.", status: "cancelled" };
+        }
+        const saved = await context.projectDocument.saveToServer({
+          overwrite: selection.overwrite,
+          saveAs: true,
+          targetPath: selection.path,
+        });
+        return {
+          message: `Project saved to ${saved.server_path}.`,
+          status: "completed",
+        };
+      }
       await context.projectDocument.save();
       return {
         message:
-          typeof window !== "undefined" &&
-          typeof window.__TAURI__?.core?.invoke === "function"
+          canUseLocalDesktopFsForCommand(context) && Boolean(tauriInvoke())
             ? "Project saved to the host filesystem."
             : "Project archive downloaded.",
         status: "completed",
@@ -668,6 +868,60 @@ export const SHELL_COMMANDS: CommandContribution[] = [
           message:
             "Canonical copy was not saved: the API did not return the rendered source for this scene revision.",
           status: "failed",
+        };
+      }
+      const exportInput =
+        ctx.input && typeof ctx.input === "object"
+          ? (ctx.input as {
+              saveToServer?: boolean;
+              targetPath?: string;
+              overwrite?: boolean;
+            })
+          : null;
+      let serverTargetPath =
+        typeof exportInput?.targetPath === "string" && exportInput.targetPath.trim().length > 0
+          ? exportInput.targetPath.trim()
+          : null;
+      let serverOverwrite = exportInput?.overwrite === true;
+      if (
+        !serverTargetPath &&
+        exportInput?.saveToServer === true &&
+        ctx.hasServerFileBrowserHost?.() &&
+        ctx.requestServerFileBrowser
+      ) {
+        const picked = await ctx.requestServerFileBrowser({
+          mode: "save-file",
+          title: "Save canonical Python copy to server",
+          confirmLabel: "Save to Server",
+          initialFileName: canonicalCopyFileName(sync.script_path),
+          defaultExtension: ".py",
+          extensions: [".py"],
+          allowCreateFolder: true,
+        });
+        if (!picked?.path) {
+          return { message: "Canonical copy export cancelled.", status: "cancelled" };
+        }
+        serverTargetPath = picked.path;
+        serverOverwrite = picked.overwrite === true;
+      }
+      if (serverTargetPath && typeof ctx.api.model.saveScriptAs === "function") {
+        const saved = await ctx.api.model.saveScriptAs(
+          {
+            target_path: serverTargetPath,
+            source: sync.source,
+            overwrite: serverOverwrite,
+            bind_session: false,
+          },
+          requestOptions,
+        );
+        const revisionNote =
+          typeof sync.scene_revision === "number"
+            ? ` Scene revision ${sync.scene_revision}.`
+            : "";
+        const fidelityNote = ` Round-trip fidelity: ${!sync.fidelity || sync.fidelity === "not_checked" ? "not checked" : sync.fidelity}.`;
+        return {
+          message: `Canonical Python saved on server to ${saved.saved_path}.${revisionNote}${fidelityNote}`,
+          status: "completed",
         };
       }
       if (typeof document !== "undefined") {

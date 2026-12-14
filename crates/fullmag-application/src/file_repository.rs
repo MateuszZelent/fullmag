@@ -7,12 +7,13 @@
 //! process, or runner job.
 
 use crate::project::{
-    MigrationReport, OpaqueAsset, OpaqueDocument, ProjectDefinition, ProjectEnvelope, ProjectId,
-    ProjectSource, ProjectTarget, RawJsonEnvelope, CURRENT_PROJECT_SCHEMA, CURRENT_SCENE_SCHEMA,
+    DefinitionRevision, MigrationReport, OpaqueAsset, OpaqueDocument, ProjectDefinition,
+    ProjectEnvelope, ProjectId, ProjectSource, ProjectTarget, RawJsonEnvelope,
+    CURRENT_PROJECT_SCHEMA, CURRENT_SCENE_SCHEMA,
 };
 use crate::repository::{
-    DurabilityGuarantee, ProjectRepository, RepositoryCommitRequest, RepositoryCommitResult,
-    RepositoryOpenResult,
+    CommitOverwritePolicy, DurabilityGuarantee, ProjectRepository, RepositoryCommitRequest,
+    RepositoryCommitResult, RepositoryOpenResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,7 +23,7 @@ use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -67,17 +68,100 @@ impl FileProjectRepository {
     ) -> Result<Vec<u8>, FileRepositoryError> {
         envelope
             .validate_for_save()
-            .map_err(|error| FileRepositoryError(error.to_string()))?;
+            .map_err(|error| FileRepositoryError::Message(error.to_string()))?;
         write_archive(envelope, self.compression)
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FileRepositoryError(pub String);
+pub enum FileRepositoryError {
+    Message(String),
+    TargetAlreadyExists {
+        path: PathBuf,
+    },
+    ProjectIdentityConflict {
+        path: PathBuf,
+        expected: ProjectId,
+        found: ProjectId,
+        found_name: String,
+    },
+    RevisionConflict {
+        path: PathBuf,
+        expected: DefinitionRevision,
+        found: DefinitionRevision,
+    },
+    TargetReadOnly {
+        path: PathBuf,
+        reason: String,
+    },
+    TargetNotWritableProject {
+        path: PathBuf,
+        reason: String,
+    },
+    WriterLockBusy {
+        lock_path: PathBuf,
+        owner: Option<String>,
+        reason: String,
+    },
+}
 
 impl fmt::Display for FileRepositoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        match self {
+            Self::Message(message) => formatter.write_str(message),
+            Self::TargetAlreadyExists { path } => {
+                write!(formatter, "project target already exists: {}", path.display())
+            }
+            Self::ProjectIdentityConflict {
+                path,
+                expected,
+                found,
+                ..
+            } => write!(
+                formatter,
+                "project identity conflict at {}: expected {}, found {}",
+                path.display(),
+                expected.as_str(),
+                found.as_str()
+            ),
+            Self::RevisionConflict {
+                path,
+                expected,
+                found,
+            } => write!(
+                formatter,
+                "revision conflict at {}: expected {}, found {}",
+                path.display(),
+                expected,
+                found
+            ),
+            Self::TargetReadOnly { path, reason } => write!(
+                formatter,
+                "existing project at {} is read-only and cannot be updated: {reason}",
+                path.display()
+            ),
+            Self::TargetNotWritableProject { path, reason } => write!(
+                formatter,
+                "target at {} is not a writable Fullmag project archive: {reason}",
+                path.display()
+            ),
+            Self::WriterLockBusy {
+                lock_path,
+                owner,
+                reason,
+            } => match owner.as_deref().filter(|value| !value.is_empty()) {
+                Some(owner) => write!(
+                    formatter,
+                    "project writer lock is busy ({}) [owner: {owner}]: {reason}",
+                    lock_path.display()
+                ),
+                None => write!(
+                    formatter,
+                    "project writer lock is busy or unavailable ({}): {reason}",
+                    lock_path.display()
+                ),
+            },
+        }
     }
 }
 
@@ -97,7 +181,7 @@ impl ProjectRepository for FileProjectRepository {
         {
             parse_legacy_archive(&entries, source_for_result.clone(), &bytes)?
         } else {
-            return Err(FileRepositoryError(
+            return Err(FileRepositoryError::Message(
                 "archive has no supported Fullmag project or legacy session manifest".into(),
             ));
         };
@@ -112,77 +196,138 @@ impl ProjectRepository for FileProjectRepository {
         request
             .envelope
             .validate_for_save()
-            .map_err(|error| FileRepositoryError(error.to_string()))?;
+            .map_err(|error| FileRepositoryError::Message(error.to_string()))?;
         let target = request.target.path().clone();
         let parent = validate_target(&target)?;
         let _lock = WriterLock::acquire(&parent, &target)?;
         validate_target(&target)?;
 
-        let existing = match fs::symlink_metadata(&target) {
+        let existing_metadata = match fs::symlink_metadata(&target) {
             Ok(metadata) => {
-                if metadata_is_link(&metadata) || !metadata.file_type().is_file() {
-                    return Err(FileRepositoryError(format!(
-                        "project target is not a regular file: {}",
+                if metadata_is_link(&metadata) {
+                    return Err(FileRepositoryError::Message(format!(
+                        "project target may not be a symlink: {}",
                         target.display()
                     )));
                 }
-                Some(self.open(ProjectSource::Path(target.clone()))?)
+                Some(metadata)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                return Err(FileRepositoryError(format!(
+                return Err(FileRepositoryError::Message(format!(
                     "reading project target {}: {error}",
                     target.display()
                 )));
             }
         };
 
-        match (
-            request.expected_project_id.as_ref(),
-            request.expected_revision,
-            existing.as_ref(),
-        ) {
-            (None, None, Some(_)) => {
-                return Err(FileRepositoryError(format!(
-                    "project target already exists: {}",
-                    target.display()
-                )));
-            }
-            (Some(expected_id), Some(expected_revision), Some(opened)) => {
-                if opened.envelope.definition.project_id != *expected_id {
-                    return Err(FileRepositoryError(format!(
-                        "project identity conflict at {}: expected {}, found {}",
-                        target.display(),
-                        expected_id.as_str(),
-                        opened.envelope.definition.project_id.as_str()
-                    )));
-                }
-                if opened.envelope.definition.revision != expected_revision {
-                    return Err(FileRepositoryError(format!(
-                        "revision conflict at {}: expected {}, found {}",
-                        target.display(),
-                        expected_revision,
-                        opened.envelope.definition.revision
-                    )));
-                }
-                if !opened.migration.can_write || opened.read_only_reason.is_some() {
-                    return Err(FileRepositoryError(
-                        "existing project is read-only and cannot be updated".into(),
+        match request.overwrite_policy {
+            CommitOverwritePolicy::CreateOnly => {
+                if request.expected_project_id.is_some() || request.expected_revision.is_some() {
+                    return Err(FileRepositoryError::Message(
+                        "CreateOnly overwrite policy cannot be combined with expected project identity or revision"
+                            .into(),
                     ));
                 }
+                if existing_metadata.is_some() {
+                    return Err(FileRepositoryError::TargetAlreadyExists { path: target });
+                }
             }
-            (Some(_), Some(_), None) => {
-                return Err(FileRepositoryError(format!(
-                    "expected existing project target is missing: {}",
-                    target.display()
-                )));
+            CommitOverwritePolicy::UpdateExistingSameProject => {
+                let (Some(expected_id), Some(expected_revision)) =
+                    (request.expected_project_id.as_ref(), request.expected_revision)
+                else {
+                    return Err(FileRepositoryError::Message(
+                        "expected project identity and revision must be supplied together".into(),
+                    ));
+                };
+                let Some(metadata) = existing_metadata.as_ref() else {
+                    return Err(FileRepositoryError::Message(format!(
+                        "expected existing project target is missing: {}",
+                        target.display()
+                    )));
+                };
+                if !metadata.file_type().is_file() {
+                    return Err(FileRepositoryError::TargetNotWritableProject {
+                        path: target,
+                        reason: "project target is not a regular file".into(),
+                    });
+                }
+                let opened = self
+                    .open(ProjectSource::Path(target.clone()))
+                    .map_err(|error| FileRepositoryError::TargetNotWritableProject {
+                        path: target.clone(),
+                        reason: error.to_string(),
+                    })?;
+                if opened.envelope.definition.project_id != *expected_id {
+                    return Err(FileRepositoryError::ProjectIdentityConflict {
+                        path: target,
+                        expected: expected_id.clone(),
+                        found: opened.envelope.definition.project_id,
+                        found_name: opened.envelope.definition.name,
+                    });
+                }
+                if opened.envelope.definition.revision != expected_revision {
+                    return Err(FileRepositoryError::RevisionConflict {
+                        path: target,
+                        expected: expected_revision,
+                        found: opened.envelope.definition.revision,
+                    });
+                }
+                if !opened.migration.can_write || opened.read_only_reason.is_some() {
+                    let reason = opened
+                        .read_only_reason
+                        .or_else(|| opened.migration.warnings.first().cloned())
+                        .unwrap_or_else(|| {
+                            "existing project is read-only and cannot be updated".into()
+                        });
+                    return Err(FileRepositoryError::TargetReadOnly {
+                        path: target,
+                        reason,
+                    });
+                }
             }
-            (Some(_), None, _) | (None, Some(_), _) => {
-                return Err(FileRepositoryError(
-                    "expected project identity and revision must be supplied together".into(),
-                ));
+            CommitOverwritePolicy::ReplaceExistingWritableProject => {
+                if request.expected_project_id.is_some() || request.expected_revision.is_some() {
+                    return Err(FileRepositoryError::Message(
+                        "ReplaceExistingWritableProject cannot be combined with expected project identity or revision"
+                            .into(),
+                    ));
+                }
+                if let Some(metadata) = existing_metadata.as_ref() {
+                    if !metadata.file_type().is_file() {
+                        return Err(FileRepositoryError::TargetNotWritableProject {
+                            path: target,
+                            reason: "project target is not a regular file".into(),
+                        });
+                    }
+                    let opened = self
+                        .open(ProjectSource::Path(target.clone()))
+                        .map_err(|error| FileRepositoryError::TargetNotWritableProject {
+                            path: target.clone(),
+                            reason: error.to_string(),
+                        })?;
+                    if !opened.migration.can_write || opened.read_only_reason.is_some() {
+                        let reason = opened
+                            .read_only_reason
+                            .or_else(|| opened.migration.warnings.first().cloned())
+                            .unwrap_or_else(|| {
+                                "existing project is read-only and cannot be overwritten".into()
+                            });
+                        return Err(FileRepositoryError::TargetReadOnly {
+                            path: target,
+                            reason,
+                        });
+                    }
+                    if opened.migration.migrated {
+                        return Err(FileRepositoryError::TargetNotWritableProject {
+                            path: target,
+                            reason: "existing archive is a session or legacy archive and cannot be replaced as a writable project"
+                                .into(),
+                        });
+                    }
+                }
             }
-            (None, None, None) => {}
         }
 
         let archive = self.encode_archive(&request.envelope)?;
@@ -197,30 +342,34 @@ impl ProjectRepository for FileProjectRepository {
         let mut parent_directory_synced = false;
         let result = (|| -> Result<(), FileRepositoryError> {
             let mut file = File::create_new(&temporary).map_err(|error| {
-                FileRepositoryError(format!(
+                FileRepositoryError::Message(format!(
                     "creating staged project {}: {error}",
                     temporary.display()
                 ))
             })?;
             file.write_all(&archive).map_err(|error| {
-                FileRepositoryError(format!(
+                FileRepositoryError::Message(format!(
                     "writing staged project {}: {error}",
                     temporary.display()
                 ))
             })?;
             file.sync_all().map_err(|error| {
-                FileRepositoryError(format!(
+                FileRepositoryError::Message(format!(
                     "syncing staged project {}: {error}",
                     temporary.display()
                 ))
             })?;
             drop(file);
+            validate_target(&target)?;
             fs::rename(&temporary, &target).map_err(|error| {
-                FileRepositoryError(format!("publishing project {}: {error}", target.display()))
+                FileRepositoryError::Message(format!(
+                    "publishing project {}: {error}",
+                    target.display()
+                ))
             })?;
-            // The Windows filesystem API does not provide the same directory
-            // barrier as POSIX.  The receipt reports that fact instead of
-            // upgrading it to a power-loss guarantee.
+            // Network/HPC filesystems and Windows do not provide a qualified
+            // power-loss directory barrier. The receipt reports sync status
+            // honestly and never claims power-loss qualification.
             parent_directory_synced = sync_parent(&parent)?;
             Ok(())
         })();
@@ -280,7 +429,7 @@ fn read_source(source: &ProjectSource) -> Result<(Vec<u8>, ProjectSource), FileR
         ProjectSource::Path(path) => {
             reject_link_chain(path)?;
             let bytes = fs::read(path).map_err(|error| {
-                FileRepositoryError(format!("reading project {}: {error}", path.display()))
+                FileRepositoryError::Message(format!("reading project {}: {error}", path.display()))
             })?;
             Ok((bytes, ProjectSource::Path(path.clone())))
         }
@@ -289,9 +438,9 @@ fn read_source(source: &ProjectSource) -> Result<(Vec<u8>, ProjectSource), FileR
 
 fn read_archive(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, FileRepositoryError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|error| FileRepositoryError(format!("opening project ZIP archive: {error}")))?;
+        .map_err(|error| FileRepositoryError::Message(format!("opening project ZIP archive: {error}")))?;
     if archive.len() > MAX_ZIP_ENTRIES {
-        return Err(FileRepositoryError(format!(
+        return Err(FileRepositoryError::Message(format!(
             "too many ZIP entries: {} exceeds {MAX_ZIP_ENTRIES}",
             archive.len()
         )));
@@ -302,28 +451,28 @@ fn read_archive(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, FileRepositor
     for index in 0..archive.len() {
         let mut file = archive
             .by_index(index)
-            .map_err(|error| FileRepositoryError(format!("reading ZIP entry {index}: {error}")))?;
+            .map_err(|error| FileRepositoryError::Message(format!("reading ZIP entry {index}: {error}")))?;
         let name = file.name().to_string();
         validate_archive_entry(&name, file.is_dir(), file.unix_mode())?;
         let key = name.to_ascii_lowercase();
         if !folded.insert(key) {
-            return Err(FileRepositoryError(format!(
+            return Err(FileRepositoryError::Message(format!(
                 "case-folded duplicate ZIP entry `{name}`"
             )));
         }
         total = total
             .checked_add(file.size())
-            .ok_or_else(|| FileRepositoryError("ZIP size overflow".into()))?;
+            .ok_or_else(|| FileRepositoryError::Message("ZIP size overflow".into()))?;
         if total > MAX_UNCOMPRESSED_ZIP_BYTES {
-            return Err(FileRepositoryError(format!(
+            return Err(FileRepositoryError::Message(format!(
                 "uncompressed ZIP size exceeds {MAX_UNCOMPRESSED_ZIP_BYTES} bytes"
             )));
         }
         let mut data = Vec::with_capacity(file.size().min(16 * 1024 * 1024) as usize);
         file.read_to_end(&mut data)
-            .map_err(|error| FileRepositoryError(format!("reading ZIP entry `{name}`: {error}")))?;
+            .map_err(|error| FileRepositoryError::Message(format!("reading ZIP entry `{name}`: {error}")))?;
         if data.len() as u64 != file.size() {
-            return Err(FileRepositoryError(format!(
+            return Err(FileRepositoryError::Message(format!(
                 "ZIP entry `{name}` size changed while reading"
             )));
         }
@@ -338,17 +487,17 @@ fn validate_archive_entry(
     unix_mode: Option<u32>,
 ) -> Result<(), FileRepositoryError> {
     if is_dir || name.is_empty() || name.ends_with('/') || name.starts_with('/') {
-        return Err(FileRepositoryError(format!(
+        return Err(FileRepositoryError::Message(format!(
             "unsafe project archive path `{name}`"
         )));
     }
     if name.contains('\\') || name.contains(':') {
-        return Err(FileRepositoryError(format!(
+        return Err(FileRepositoryError::Message(format!(
             "unsafe project archive path `{name}`"
         )));
     }
     if unix_mode.is_some_and(|mode| mode & 0o170000 == 0o120000) {
-        return Err(FileRepositoryError(format!(
+        return Err(FileRepositoryError::Message(format!(
             "symlink ZIP entries are not allowed: `{name}`"
         )));
     }
@@ -362,7 +511,7 @@ fn validate_archive_entry(
                 .chars()
                 .any(|character| character.is_control() || "<>\"|?*".contains(character))
         {
-            return Err(FileRepositoryError(format!(
+            return Err(FileRepositoryError::Message(format!(
                 "unsafe project archive path `{name}`"
             )));
         }
@@ -377,11 +526,11 @@ fn parse_current_archive(
     let manifest = parse_json::<ArchiveManifest>(
         entries
             .get(MANIFEST_PATH)
-            .ok_or_else(|| FileRepositoryError("missing project archive manifest".into()))?,
+            .ok_or_else(|| FileRepositoryError::Message("missing project archive manifest".into()))?,
         MANIFEST_PATH,
     )?;
     if manifest.format != ARCHIVE_FORMAT {
-        return Err(FileRepositoryError(format!(
+        return Err(FileRepositoryError::Message(format!(
             "unsupported project archive format `{}`",
             manifest.format
         )));
@@ -389,20 +538,20 @@ fn parse_current_archive(
     let definition_bytes = required_entry(entries, &manifest.definition)?;
     let scene_bytes = required_entry(entries, &manifest.scene)?;
     let raw_definition = RawJsonEnvelope::from_bytes(definition_bytes.to_vec())
-        .map_err(|error| FileRepositoryError(error.to_string()))?;
+        .map_err(|error| FileRepositoryError::Message(error.to_string()))?;
     let raw_scene = RawJsonEnvelope::from_bytes(scene_bytes.to_vec())
-        .map_err(|error| FileRepositoryError(error.to_string()))?;
+        .map_err(|error| FileRepositoryError::Message(error.to_string()))?;
     let definition_value = raw_definition
         .value()
         .as_object()
-        .ok_or_else(|| FileRepositoryError("project definition must be a JSON object".into()))?;
+        .ok_or_else(|| FileRepositoryError::Message("project definition must be a JSON object".into()))?;
     let project_id = ProjectId::parse(
         definition_value
             .get("project_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| FileRepositoryError("project definition has no project_id".into()))?,
+            .ok_or_else(|| FileRepositoryError::Message("project definition has no project_id".into()))?,
     )
-    .map_err(|error| FileRepositoryError(error.to_string()))?;
+    .map_err(|error| FileRepositoryError::Message(error.to_string()))?;
     let schema_version = definition_value
         .get("schema")
         .and_then(Value::as_str)
@@ -411,17 +560,17 @@ fn parse_current_archive(
     let name = definition_value
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| FileRepositoryError("project definition has no name".into()))?
+        .ok_or_else(|| FileRepositoryError::Message("project definition has no name".into()))?
         .to_string();
     let revision = definition_value
         .get("revision")
         .and_then(Value::as_u64)
-        .ok_or_else(|| FileRepositoryError("project definition has no numeric revision".into()))?;
+        .ok_or_else(|| FileRepositoryError::Message("project definition has no numeric revision".into()))?;
     let definition_scene = definition_value
         .get("scene")
-        .ok_or_else(|| FileRepositoryError("project definition has no scene".into()))?;
+        .ok_or_else(|| FileRepositoryError::Message("project definition has no scene".into()))?;
     if definition_scene != raw_scene.value() {
-        return Err(FileRepositoryError(
+        return Err(FileRepositoryError::Message(
             "project definition scene does not match scene document".into(),
         ));
     }
@@ -446,7 +595,7 @@ fn parse_current_archive(
                 bytes.to_vec(),
                 descriptor.media_type.clone(),
             )
-            .map_err(|error| FileRepositoryError(error.to_string()))?,
+            .map_err(|error| FileRepositoryError::Message(error.to_string()))?,
         );
     }
     let listed: BTreeSet<String> = manifest.opaque_documents.iter().cloned().collect();
@@ -469,7 +618,7 @@ fn parse_current_archive(
         }
         opaque_documents.push(
             OpaqueDocument::new(path, bytes.clone())
-                .map_err(|error| FileRepositoryError(error.to_string()))?,
+                .map_err(|error| FileRepositoryError::Message(error.to_string()))?,
         );
     }
     let envelope = ProjectEnvelope {
@@ -525,7 +674,7 @@ fn parse_legacy_archive(
     )?;
     let archive_hash = sha256_hex(archive_bytes);
     let project_id = ProjectId::parse(format!("project-legacy-{}", &archive_hash[..24]))
-        .map_err(|error| FileRepositoryError(error.to_string()))?;
+        .map_err(|error| FileRepositoryError::Message(error.to_string()))?;
     let name = workspace
         .get("problem_name")
         .and_then(Value::as_str)
@@ -547,7 +696,7 @@ fn parse_legacy_archive(
     let source_document = if entries.contains_key(source_path) && valid_project_path(source_path) {
         Some(
             OpaqueDocument::new(source_path, entries[source_path].clone())
-                .map_err(|error| FileRepositoryError(error.to_string()))?,
+                .map_err(|error| FileRepositoryError::Message(error.to_string()))?,
         )
     } else {
         warnings.push(format!(
@@ -560,7 +709,7 @@ fn parse_legacy_archive(
         .cloned()
         .unwrap_or_else(|| b"{}".to_vec());
     let raw_scene = RawJsonEnvelope::from_bytes(legacy_scene_bytes.clone())
-        .map_err(|error| FileRepositoryError(format!("legacy scene JSON: {error}")))?;
+        .map_err(|error| FileRepositoryError::Message(format!("legacy scene JSON: {error}")))?;
     let scene = if raw_scene.value().get("version").and_then(Value::as_str)
         == Some(CURRENT_SCENE_SCHEMA)
     {
@@ -572,13 +721,13 @@ fn parse_legacy_archive(
             "legacy_document": raw_scene.value(),
             "migration": "fullmag.session.v1"
         }))
-        .map_err(|error| FileRepositoryError(error.to_string()))?
+        .map_err(|error| FileRepositoryError::Message(error.to_string()))?
     };
     let mut envelope = ProjectEnvelope::blank(project_id, name)
-        .map_err(|error| FileRepositoryError(error.to_string()))?;
+        .map_err(|error| FileRepositoryError::Message(error.to_string()))?;
     envelope
         .replace_scene(scene)
-        .map_err(|error| FileRepositoryError(error.to_string()))?;
+        .map_err(|error| FileRepositoryError::Message(error.to_string()))?;
     envelope.source = source_document;
     let mut preserved_paths = Vec::new();
     let selected = [source_path, scene_path];
@@ -590,7 +739,7 @@ fn parse_legacy_archive(
                 let legacy_path = format!("project/legacy/{path}");
                 envelope.opaque_documents.push(
                     OpaqueDocument::new(legacy_path.clone(), bytes.clone())
-                        .map_err(|error| FileRepositoryError(error.to_string()))?,
+                        .map_err(|error| FileRepositoryError::Message(error.to_string()))?,
                 );
                 preserved_paths.push(path.clone());
             }
@@ -599,7 +748,7 @@ fn parse_legacy_archive(
         if path.starts_with("project/assets/") && path != "project/assets/index.json" {
             envelope.assets.push(
                 OpaqueAsset::new(path, bytes.clone(), None)
-                    .map_err(|error| FileRepositoryError(error.to_string()))?,
+                    .map_err(|error| FileRepositoryError::Message(error.to_string()))?,
             );
             preserved_paths.push(path.clone());
             continue;
@@ -607,7 +756,7 @@ fn parse_legacy_archive(
         let legacy_path = format!("project/legacy/{path}");
         envelope.opaque_documents.push(
             OpaqueDocument::new(legacy_path, bytes.clone())
-                .map_err(|error| FileRepositoryError(error.to_string()))?,
+                .map_err(|error| FileRepositoryError::Message(error.to_string()))?,
         );
         preserved_paths.push(path.clone());
     }
@@ -678,7 +827,7 @@ fn write_archive(
         &mut writer,
         MANIFEST_PATH,
         &serde_json::to_vec(&manifest).map_err(|error| {
-            FileRepositoryError(format!("serializing project manifest: {error}"))
+            FileRepositoryError::Message(format!("serializing project manifest: {error}"))
         })?,
         options,
     )?;
@@ -710,7 +859,7 @@ fn write_archive(
     writer
         .finish()
         .map(|cursor| cursor.into_inner())
-        .map_err(|error| FileRepositoryError(format!("finalizing project archive: {error}")))
+        .map_err(|error| FileRepositoryError::Message(format!("finalizing project archive: {error}")))
 }
 
 fn write_zip_entry<W: Write + std::io::Seek>(
@@ -721,11 +870,11 @@ fn write_zip_entry<W: Write + std::io::Seek>(
 ) -> Result<(), FileRepositoryError> {
     validate_archive_entry(path, false, None)?;
     writer.start_file(path, options).map_err(|error| {
-        FileRepositoryError(format!("starting project entry `{path}`: {error}"))
+        FileRepositoryError::Message(format!("starting project entry `{path}`: {error}"))
     })?;
     writer
         .write_all(bytes)
-        .map_err(|error| FileRepositoryError(format!("writing project entry `{path}`: {error}")))
+        .map_err(|error| FileRepositoryError::Message(format!("writing project entry `{path}`: {error}")))
 }
 
 fn required_entry<'a>(
@@ -733,13 +882,13 @@ fn required_entry<'a>(
     path: &str,
 ) -> Result<&'a Vec<u8>, FileRepositoryError> {
     if !valid_archive_pointer(path) {
-        return Err(FileRepositoryError(format!(
+        return Err(FileRepositoryError::Message(format!(
             "manifest points outside the portable archive namespace: `{path}`"
         )));
     }
     entries
         .get(path)
-        .ok_or_else(|| FileRepositoryError(format!("manifest entry is missing: `{path}`")))
+        .ok_or_else(|| FileRepositoryError::Message(format!("manifest entry is missing: `{path}`")))
 }
 
 fn document_from_entry(
@@ -747,7 +896,7 @@ fn document_from_entry(
     path: &str,
 ) -> Result<OpaqueDocument, FileRepositoryError> {
     let bytes = required_entry(entries, path)?;
-    OpaqueDocument::new(path, bytes.clone()).map_err(|error| FileRepositoryError(error.to_string()))
+    OpaqueDocument::new(path, bytes.clone()).map_err(|error| FileRepositoryError::Message(error.to_string()))
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(
@@ -755,7 +904,7 @@ fn parse_json<T: for<'de> Deserialize<'de>>(
     path: &str,
 ) -> Result<T, FileRepositoryError> {
     serde_json::from_slice(bytes)
-        .map_err(|error| FileRepositoryError(format!("invalid JSON in `{path}`: {error}")))
+        .map_err(|error| FileRepositoryError::Message(format!("invalid JSON in `{path}`: {error}")))
 }
 
 fn parse_json_value(bytes: &[u8], path: &str) -> Result<Value, FileRepositoryError> {
@@ -786,9 +935,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn validate_target(path: &Path) -> Result<PathBuf, FileRepositoryError> {
     if path.as_os_str().is_empty() || path.file_name().is_none() {
-        return Err(FileRepositoryError(
+        return Err(FileRepositoryError::Message(
             "project target must name a file".into(),
         ));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(FileRepositoryError::Message(format!(
+            "project target may not contain parent traversal components: {}",
+            path.display()
+        )));
     }
     let parent = path
         .parent()
@@ -796,21 +954,28 @@ fn validate_target(path: &Path) -> Result<PathBuf, FileRepositoryError> {
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     reject_link_chain(&parent)?;
-    let metadata = fs::metadata(&parent).map_err(|error| {
-        FileRepositoryError(format!(
+    let metadata = fs::symlink_metadata(&parent).map_err(|error| {
+        FileRepositoryError::Message(format!(
             "reading project target parent {}: {error}",
             parent.display()
         ))
     })?;
+    if metadata_is_link(&metadata) {
+        return Err(FileRepositoryError::Message(format!(
+            "project target parent may not be a symlink: {}",
+            parent.display()
+        )));
+    }
     if !metadata.is_dir() {
-        return Err(FileRepositoryError(format!(
+        return Err(FileRepositoryError::Message(format!(
             "project target parent is not a directory: {}",
             parent.display()
         )));
     }
+    reject_link_chain(path)?;
     if let Ok(metadata) = fs::symlink_metadata(path) {
         if metadata_is_link(&metadata) {
-            return Err(FileRepositoryError(format!(
+            return Err(FileRepositoryError::Message(format!(
                 "project target may not be a symlink: {}",
                 path.display()
             )));
@@ -824,7 +989,9 @@ fn reject_link_chain(path: &Path) -> Result<(), FileRepositoryError> {
         path.to_path_buf()
     } else {
         std::env::current_dir()
-            .map_err(|error| FileRepositoryError(format!("reading current directory: {error}")))?
+            .map_err(|error| {
+                FileRepositoryError::Message(format!("reading current directory: {error}"))
+            })?
             .join(path)
     };
     let mut current = PathBuf::new();
@@ -832,7 +999,7 @@ fn reject_link_chain(path: &Path) -> Result<(), FileRepositoryError> {
         current.push(component.as_os_str());
         if let Ok(metadata) = fs::symlink_metadata(&current) {
             if metadata_is_link(&metadata) {
-                return Err(FileRepositoryError(format!(
+                return Err(FileRepositoryError::Message(format!(
                     "project path crosses a symlink: {}",
                     current.display()
                 )));
@@ -862,18 +1029,66 @@ fn sync_parent(parent: &Path) -> Result<bool, FileRepositoryError> {
     #[cfg(unix)]
     {
         let directory = File::open(parent).map_err(|error| {
-            FileRepositoryError(format!("opening project parent for sync: {error}"))
+            FileRepositoryError::Message(format!("opening project parent for sync: {error}"))
         })?;
-        directory
-            .sync_all()
-            .map_err(|error| FileRepositoryError(format!("syncing project parent: {error}")))?;
-        Ok(true)
+        match directory.sync_all() {
+            Ok(()) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                // Some network/HPC filesystems do not support directory fsync;
+                // report `parent_directory_synced = false` honestly.
+                Ok(false)
+            }
+            Err(error) => Err(FileRepositoryError::Message(format!(
+                "syncing project parent: {error}"
+            ))),
+        }
     }
     #[cfg(windows)]
     {
         let _ = parent;
         Ok(false)
     }
+}
+
+fn current_host_label() -> String {
+    if let Ok(host) = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .map(|value| value.trim().to_string())
+    {
+        if !host.is_empty() {
+            return host;
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(host) = fs::read_to_string("/etc/hostname") {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+fn read_lock_owner_hint(lock_path: &Path) -> Option<String> {
+    let metadata = fs::symlink_metadata(lock_path).ok()?;
+    if metadata_is_link(&metadata) || !metadata.file_type().is_file() {
+        return None;
+    }
+    let file = File::open(lock_path).ok()?;
+    let mut raw = Vec::new();
+    file.take(512).read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let sanitized: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
 }
 
 struct WriterLock {
@@ -887,16 +1102,29 @@ impl WriterLock {
             .and_then(|name| name.to_str())
             .unwrap_or("project");
         let path = parent.join(format!(".{file_name}.fullmag-writer.lock"));
-        OpenOptions::new()
+        let mut lock_file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
             .map_err(|error| {
-                FileRepositoryError(format!(
-                    "project writer lock is busy or unavailable ({}): {error}",
-                    path.display()
-                ))
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    FileRepositoryError::WriterLockBusy {
+                        lock_path: path.clone(),
+                        owner: read_lock_owner_hint(&path),
+                        reason: error.to_string(),
+                    }
+                } else {
+                    FileRepositoryError::Message(format!(
+                        "project writer lock is unavailable ({}): {error}",
+                        path.display()
+                    ))
+                }
             })?;
+        // Write best-effort owner metadata so stale locks left by SIGKILL on
+        // HPC filesystems carry actionable PID/host diagnostics.
+        let owner_record = format!("pid={} host={}\n", std::process::id(), current_host_label());
+        let _ = lock_file.write_all(owner_record.as_bytes());
+        let _ = lock_file.flush();
         Ok(Self { path })
     }
 }

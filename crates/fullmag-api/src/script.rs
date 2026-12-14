@@ -378,7 +378,16 @@ pub(crate) fn comparable_path(path: &Path) -> PathBuf {
 /// Classify the session script. A script inside the live workspace or the
 /// session store is Fullmag-managed (`generated`); any other file is the
 /// user's own (`user_file`) and must never be written by the application.
+#[cfg(test)]
 pub(crate) fn script_origin(workspace_root: &Path, script_path: &str) -> &'static str {
+    script_origin_for_session(workspace_root, None, script_path)
+}
+
+pub(crate) fn script_origin_for_session(
+    workspace_root: &Path,
+    session_dir: Option<&Path>,
+    script_path: &str,
+) -> &'static str {
     let script_path = script_path.trim();
     if script_path.is_empty() {
         return SCRIPT_ORIGIN_NONE;
@@ -387,6 +396,11 @@ pub(crate) fn script_origin(workspace_root: &Path, script_path: &str) -> &'stati
     let mut managed_roots = vec![comparable_path(workspace_root)];
     if let Some(parent) = workspace_root.parent() {
         managed_roots.push(comparable_path(&parent.join("session-store")));
+    }
+    if let Some(session_dir) = session_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        managed_roots.push(comparable_path(
+            &session_dir.join(crate::session_files::INTERNAL_SESSION_META_DIR),
+        ));
     }
     if managed_roots.iter().any(|root| script.starts_with(root)) {
         SCRIPT_ORIGIN_GENERATED
@@ -512,13 +526,14 @@ pub(crate) fn verified_legacy_managed_export_copy_path(
     Some(legacy)
 }
 
-pub(crate) fn session_script_summary(
+pub(crate) fn session_script_summary_for_session(
     workspace_root: &Path,
+    session_dir: Option<&Path>,
     session_id: &str,
     script_path: &str,
     include_hash: bool,
 ) -> Option<SessionScriptSummary> {
-    let origin = script_origin(workspace_root, script_path);
+    let origin = script_origin_for_session(workspace_root, session_dir, script_path);
     if origin == SCRIPT_ORIGIN_NONE {
         return None;
     }
@@ -2072,25 +2087,35 @@ async fn sync_current_live_script_with_request_inner(
 ) -> Result<ScriptSyncResponse, ApiError> {
     let workspace_root = state.current_workspace_root.clone();
     let request_context = crate::capture_current_live_read_context(state).await?;
-    let (session_id, script_path, scene_document, has_input_script, origin) = {
+    let (session_id, session_dir, script_path, scene_document, has_input_script, origin) = {
         let current = state.current_live_state.read().await;
         let snapshot = current
             .as_ref()
             .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
         let session_id = snapshot.session.session_id.clone();
+        let session_dir = crate::router_v2::handlers::fs::snapshot_session_dir(snapshot);
+        let explicit_session_dir = crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
         let authored_script_path = snapshot.session.script_path.trim();
         let has_input_script = !authored_script_path.is_empty();
         let script_path = if has_input_script {
             PathBuf::from(authored_script_path)
+        } else if let Some(ref dir) = explicit_session_dir {
+            dir.join(crate::session_files::INTERNAL_SESSION_META_DIR)
+                .join("scene_document.py")
         } else {
             scratch_scene_script_path(&workspace_root, &session_id)
         };
         (
             session_id,
+            session_dir,
             script_path,
             snapshot.scene_document.clone(),
             has_input_script,
-            script_origin(&workspace_root, authored_script_path),
+            script_origin_for_session(
+                &workspace_root,
+                explicit_session_dir.as_deref(),
+                authored_script_path,
+            ),
         )
     };
 
@@ -2243,13 +2268,15 @@ async fn sync_current_live_script_with_request_inner(
             let repo_root = state.repo_root.clone();
             let ws_for_export = workspace_root.clone();
             let logical_path = script_path.clone();
+            let session_dir_for_export = session_dir.clone();
             let staged_bytes_for_export = staged_bytes.clone();
             let exported = run_blocking_script_operation(move || {
-                export_scene_document_from_source_snapshot(
+                export_scene_document_from_source_snapshot_with_session_dir(
                     &repo_root,
                     &ws_for_export,
                     &logical_path,
                     &staged_bytes_for_export,
+                    session_dir_for_export.as_deref(),
                 )
             })
             .await?;
@@ -2642,13 +2669,31 @@ fn ensure_expected_scene_revision(
 /// collision-free managed export copy when present; only fall back to a legacy
 /// folder copy when verified by matching `last_synced` path and digest;
 /// otherwise fall back to `script_path`.
+#[cfg(test)]
 pub(crate) fn resolve_canonical_script_path_with_verified_sync(
     workspace_root: &Path,
     session_id: &str,
     script_path: &Path,
     last_synced: Option<&SyncedCanonicalScript>,
 ) -> (PathBuf, &'static str, Option<PathBuf>, bool) {
-    let origin = script_origin(workspace_root, &script_path.to_string_lossy());
+    resolve_canonical_script_path_for_session_with_verified_sync(
+        workspace_root,
+        None,
+        session_id,
+        script_path,
+        last_synced,
+    )
+}
+
+pub(crate) fn resolve_canonical_script_path_for_session_with_verified_sync(
+    workspace_root: &Path,
+    session_dir: Option<&Path>,
+    session_id: &str,
+    script_path: &Path,
+    last_synced: Option<&SyncedCanonicalScript>,
+) -> (PathBuf, &'static str, Option<PathBuf>, bool) {
+    let origin =
+        script_origin_for_session(workspace_root, session_dir, &script_path.to_string_lossy());
     if origin == SCRIPT_ORIGIN_USER_FILE {
         let copy = managed_export_copy_path(workspace_root, session_id, script_path);
         if copy.is_file() {
@@ -2752,7 +2797,12 @@ fn get_current_live_script_source_inner(
             .as_mut()
             .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
         let trimmed_path = snapshot.session.script_path.trim().to_string();
-        let origin = script_origin(&workspace_root, &trimmed_path);
+        let explicit_session_dir = crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
+        let origin = script_origin_for_session(
+            &workspace_root,
+            explicit_session_dir.as_deref(),
+            &trimmed_path,
+        );
 
         if let Some(applied) = snapshot.applied_script.clone() {
             let (script_binding_id, binding_revision) =
@@ -3916,6 +3966,22 @@ pub(crate) fn export_scene_document_from_source_snapshot(
     logical_script_path: &Path,
     source_bytes: &[u8],
 ) -> Result<ExportedSceneSnapshot, ApiError> {
+    export_scene_document_from_source_snapshot_with_session_dir(
+        repo_root,
+        workspace_root,
+        logical_script_path,
+        source_bytes,
+        None,
+    )
+}
+
+pub(crate) fn export_scene_document_from_source_snapshot_with_session_dir(
+    repo_root: &Path,
+    workspace_root: &Path,
+    logical_script_path: &Path,
+    source_bytes: &[u8],
+    session_dir: Option<&Path>,
+) -> Result<ExportedSceneSnapshot, ApiError> {
     fs::create_dir_all(workspace_root).map_err(|error| {
         ApiError::internal(format!("failed to prepare script apply workspace: {error}"))
     })?;
@@ -3941,16 +4007,14 @@ pub(crate) fn export_scene_document_from_source_snapshot(
         snapshot_path.display().to_string(),
         "--with-provenance".to_string(),
     ];
-    let script_parent = logical_script_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
-    let output = run_python_helper_with_policy_and_extra_pythonpath(
+    let session_ctx = resolve_python_session_context(logical_script_path, None, session_dir);
+    let output = run_python_helper_with_context(
         repo_root,
         &helper_args,
         PythonHelperOutputPolicy::Bounded {
             workspace_root: &private_dir,
         },
-        script_parent,
+        session_ctx,
     )?;
     if output.status.code() == Some(2) {
         let stdout_str = String::from_utf8_lossy(&output.stdout);
@@ -4304,6 +4368,31 @@ pub(crate) fn applied_script_source_to_run_config(
     requested_execution: &fullmag_application::RequestedExecution,
     progress_sender: Option<&tokio::sync::mpsc::Sender<PythonHelperProgress>>,
 ) -> Result<fullmag_application::script_stage_contract::ScriptExecutionConfig, ApiError> {
+    applied_script_source_to_run_config_with_session_dir(
+        repo_root,
+        workspace_root,
+        logical_script_path,
+        asset_root,
+        None,
+        source_bytes,
+        expected_source_sha256,
+        requested_execution,
+        progress_sender,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn applied_script_source_to_run_config_with_session_dir(
+    repo_root: &Path,
+    workspace_root: &Path,
+    logical_script_path: &Path,
+    asset_root: Option<&Path>,
+    session_dir: Option<&Path>,
+    source_bytes: &[u8],
+    expected_source_sha256: &str,
+    requested_execution: &fullmag_application::RequestedExecution,
+    progress_sender: Option<&tokio::sync::mpsc::Sender<PythonHelperProgress>>,
+) -> Result<fullmag_application::script_stage_contract::ScriptExecutionConfig, ApiError> {
     requested_execution
         .validate()
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -4366,21 +4455,14 @@ pub(crate) fn applied_script_source_to_run_config(
         helper_args.push(normalized_device);
     }
 
-    let extra_pythonpath = asset_root
-        .or_else(|| logical_script_path.parent())
-        .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+    let session_ctx = resolve_python_session_context(logical_script_path, asset_root, session_dir);
     let policy = match progress_sender {
         Some(sender) => PythonHelperOutputPolicy::Progress { sender },
         None => PythonHelperOutputPolicy::BoundedAppliedRunConfig {
             workspace_root: &private_dir,
         },
     };
-    let output = run_python_helper_with_policy_and_extra_pythonpath(
-        repo_root,
-        &helper_args,
-        policy,
-        extra_pythonpath,
-    )?;
+    let output = run_python_helper_with_context(repo_root, &helper_args, policy, session_ctx)?;
 
     let post_sha = fs::read(&snapshot_path)
         .map(|bytes| sha256_hex(&bytes))
@@ -4446,11 +4528,47 @@ pub(crate) fn applied_script_source_to_study_execution_inputs(
     ),
     ApiError,
 > {
-    let config = applied_script_source_to_run_config(
+    applied_script_source_to_study_execution_inputs_with_session_dir(
         repo_root,
         workspace_root,
         logical_script_path,
         asset_root,
+        None,
+        source_bytes,
+        expected_source_sha256,
+        scene_document,
+        requested_execution,
+        study,
+        progress_sender,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn applied_script_source_to_study_execution_inputs_with_session_dir(
+    repo_root: &Path,
+    workspace_root: &Path,
+    logical_script_path: &Path,
+    asset_root: Option<&Path>,
+    session_dir: Option<&Path>,
+    source_bytes: &[u8],
+    expected_source_sha256: &str,
+    scene_document: &SceneDocument,
+    requested_execution: &fullmag_application::RequestedExecution,
+    study: &StudyPlan,
+    progress_sender: Option<&tokio::sync::mpsc::Sender<PythonHelperProgress>>,
+) -> Result<
+    (
+        Vec<fullmag_application::StudyStepExecutionInput>,
+        fullmag_application::script_stage_contract::ScriptExecutionConfig,
+    ),
+    ApiError,
+> {
+    let config = applied_script_source_to_run_config_with_session_dir(
+        repo_root,
+        workspace_root,
+        logical_script_path,
+        asset_root,
+        session_dir,
         source_bytes,
         expected_source_sha256,
         requested_execution,
@@ -5340,11 +5458,68 @@ fn run_python_helper_with_policy(
     run_python_helper_with_policy_and_extra_pythonpath(repo_root, args, policy, None)
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct PythonHelperSessionContext<'a> {
+    pub extra_pythonpath: Option<&'a Path>,
+    pub session_dir: Option<&'a Path>,
+    pub current_dir: Option<&'a Path>,
+}
+
+fn resolve_python_session_context<'a>(
+    logical_script_path: &'a Path,
+    asset_root: Option<&'a Path>,
+    session_dir: Option<&'a Path>,
+) -> PythonHelperSessionContext<'a> {
+    let valid_session_dir = session_dir.filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+    let is_scratch_internal = valid_session_dir.is_some_and(|sd| {
+        logical_script_path.parent().is_some_and(|parent| {
+            parent
+                .file_name()
+                .and_then(|name| name.to_str())
+                == Some(crate::session_files::INTERNAL_SESSION_META_DIR)
+                && parent.parent() == Some(sd)
+        })
+    });
+    if is_scratch_internal {
+        return PythonHelperSessionContext {
+            extra_pythonpath: valid_session_dir,
+            session_dir: valid_session_dir,
+            current_dir: valid_session_dir,
+        };
+    }
+    let primary_dir = asset_root
+        .or_else(|| logical_script_path.parent())
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
+    PythonHelperSessionContext {
+        extra_pythonpath: primary_dir,
+        session_dir: valid_session_dir,
+        current_dir: primary_dir.or(valid_session_dir),
+    }
+}
+
 fn run_python_helper_with_policy_and_extra_pythonpath(
     repo_root: &Path,
     args: &[String],
     policy: PythonHelperOutputPolicy<'_>,
     extra_pythonpath: Option<&Path>,
+) -> Result<Output, ApiError> {
+    run_python_helper_with_context(
+        repo_root,
+        args,
+        policy,
+        PythonHelperSessionContext {
+            extra_pythonpath,
+            session_dir: None,
+            current_dir: None,
+        },
+    )
+}
+
+fn run_python_helper_with_context(
+    repo_root: &Path,
+    args: &[String],
+    policy: PythonHelperOutputPolicy<'_>,
+    session_ctx: PythonHelperSessionContext<'_>,
 ) -> Result<Output, ApiError> {
     let real_root = python_workspace_root(repo_root);
     let interpreter = resolve_python(repo_root)?;
@@ -5384,6 +5559,18 @@ fn run_python_helper_with_policy_and_extra_pythonpath(
             command.env("FULLMAG_PROGRESS", "1");
         }
         command.env("FULLMAG_FEM_MESH_CACHE_DIR", &fem_mesh_cache_dir);
+        if let Some(session_dir) = session_ctx
+            .session_dir
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        {
+            command.env("FULLMAG_SESSION_DIR", session_dir);
+        }
+        if let Some(cwd) = session_ctx
+            .current_dir
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        {
+            command.current_dir(cwd);
+        }
         let mut python_paths = Vec::new();
         if pythonpath.is_dir() {
             python_paths.push(pythonpath.display().to_string());
@@ -5394,9 +5581,14 @@ fn run_python_helper_with_policy_and_extra_pythonpath(
         if python_extension_root.is_dir() {
             python_paths.push(python_extension_root.display().to_string());
         }
-        if let Some(extra) = extra_pythonpath {
+        if let Some(extra) = session_ctx.extra_pythonpath {
             if extra.is_dir() {
                 python_paths.push(extra.display().to_string());
+            }
+        }
+        if let Some(session_dir) = session_ctx.session_dir {
+            if session_dir.is_dir() && session_ctx.extra_pythonpath != Some(session_dir) {
+                python_paths.push(session_dir.display().to_string());
             }
         }
         if let Some(existing) = &inherited_pythonpath {
@@ -7256,6 +7448,24 @@ pub(crate) fn capture_startup_script_scene_with_options(
     requested_execution: Option<&fullmag_application::RequestedExecution>,
     include_run_config: bool,
 ) -> Result<fullmag_application::script_source_capture::CapturedScriptSource, ApiError> {
+    capture_startup_script_scene_with_session_dir(
+        repo_root,
+        workspace_root,
+        script_path,
+        requested_execution,
+        include_run_config,
+        None,
+    )
+}
+
+pub(crate) fn capture_startup_script_scene_with_session_dir(
+    repo_root: &Path,
+    workspace_root: &Path,
+    script_path: &Path,
+    requested_execution: Option<&fullmag_application::RequestedExecution>,
+    include_run_config: bool,
+    session_dir: Option<&Path>,
+) -> Result<fullmag_application::script_source_capture::CapturedScriptSource, ApiError> {
     let real_root = python_workspace_root(repo_root);
     let authored = real_root.join("packages/fullmag-py/src/fullmag");
     let fullmag = if authored.is_dir() { authored } else { real_root.join("python/site-packages/fullmag") };
@@ -7264,6 +7474,9 @@ pub(crate) fn capture_startup_script_scene_with_options(
     let backend = requested_execution.map(|req| req.backend.as_str());
     let mode = requested_execution.map(|req| req.mode.as_str());
     let precision = requested_execution.map(|req| req.precision.as_str());
+    let session_dir_owned = session_dir
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .map(Path::to_path_buf);
     fullmag_application::script_source_capture::capture_authored_script(script_path, &fullmag,
         &fullmag_application::script_source_capture::CaptureOptions {
             backend,
@@ -7279,6 +7492,9 @@ pub(crate) fn capture_startup_script_scene_with_options(
             command.env_clear();
             if let Some(parent) = interpreter.path.parent() { command.env("PATH", parent); }
             command.env("PYTHONHASHSEED", "0").env("PYTHONDONTWRITEBYTECODE", "1");
+            if let Some(sd) = session_dir_owned.as_deref() {
+                command.env("FULLMAG_SESSION_DIR", sd);
+            }
             command.args(args).stdin(input.map(Stdio::from).unwrap_or_else(Stdio::null));
             run_bounded_python_helper_with_budget(
                 command, workspace_root, u64::try_from(maximum)?, BOUNDED_SOURCE_CAPTURE_TIMEOUT,

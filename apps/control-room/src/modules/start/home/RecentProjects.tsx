@@ -14,6 +14,7 @@ import {
   type Ref,
 } from "react";
 
+import { useOptionalKernel } from "@/kernel/KernelContext";
 import { Button } from "@/shared/ui/Button";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 import { cn } from "@/shared/utils/className";
@@ -104,17 +105,24 @@ const SCRIPT_RUN_NOTE = "Use Run in new window in the details panel to run it.";
 
 type Notice = { readonly tone: "warning" | "info"; readonly text: string };
 
+const projectSelectionId = (entry: RecentEntry): string =>
+  entry.workspaceId ?? entry.projectId;
+
 const domIdOf = (row: RecentRow): string =>
   row.kind === "project"
-    ? rowDomId(row.entry.projectId)
+    ? rowDomId(projectSelectionId(row.entry))
     : row.kind === "script"
       ? scriptRowDomId(row.item.id)
       : resultRowDomId(row.item.id);
 
 function selectRow(row: RecentRow): void {
-  if (row.kind === "project") startScreenStore.setSelectedProject(row.entry.projectId);
-  else if (row.kind === "script") startScreenStore.setSelectedScript(row.item.id);
-  else startScreenStore.setSelectedResult(row.item.id);
+  if (row.kind === "project") {
+    startScreenStore.setSelectedProject(projectSelectionId(row.entry));
+  } else if (row.kind === "script") {
+    startScreenStore.setSelectedScript(row.item.id);
+  } else {
+    startScreenStore.setSelectedResult(row.item.id);
+  }
 }
 
 export interface RecentProjectsProps {
@@ -291,6 +299,22 @@ export function RecentProjects({
   // load lazily and are pinned in a bounded cache instead.
   const virtualised = view === "list" && selectable.length > VIRTUALISE_ABOVE;
 
+  const isRowSelected = useCallback(
+    (row: RecentRow): boolean => {
+      if (row.kind === "script") {
+        return selectedScriptId !== null && row.item.id === selectedScriptId;
+      }
+      if (row.kind === "result") {
+        return selectedResultId !== null && row.item.id === selectedResultId;
+      }
+      return (
+        selectedProjectId !== null &&
+        (row.entry.workspaceId === selectedProjectId ||
+          row.entry.projectId === selectedProjectId)
+      );
+    },
+    [selectedProjectId, selectedResultId, selectedScriptId],
+  );
   const selectedKey =
     selectedScriptId !== null
       ? scriptRowKey(selectedScriptId)
@@ -301,7 +325,7 @@ export function RecentProjects({
           : null;
   // The selection survives a rebuild only if its item does; otherwise fall
   // back to nothing selected rather than pointing at a row that is gone.
-  const activeIndex = selectable.findIndex((row) => row.key === selectedKey);
+  const activeIndex = selectable.findIndex(isRowSelected);
 
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({
@@ -327,14 +351,12 @@ export function RecentProjects({
   );
 
   const activateProject = useCallback(
-    async (projectId: string) => {
-      const row = selectable.find((r) => r.kind === "project" && r.entry.projectId === projectId);
-      if (!row || row.kind !== "project") return;
+    async (entry: RecentEntry) => {
       setNotice(null);
-      const failure = await onOpen(row.entry);
+      const failure = await onOpen(entry);
       setNotice(failure ? { tone: "warning", text: failure } : null);
     },
-    [onOpen, selectable],
+    [onOpen],
   );
 
   const activateScript = useCallback(
@@ -493,13 +515,17 @@ export function RecentProjects({
     const row = selectable[activeIndex];
     if (!row) return;
     if (action === "open") {
-      if (row.kind === "project") void activateProject(row.entry.projectId);
+      if (row.kind === "project") void activateProject(row.entry);
       else if (row.kind === "script") void activateScript(row.item.id);
       else activateResult(row.item.id);
     } else if (action === "pin") {
-      if (row.kind === "project") void recent.pin(row.entry.projectId, !row.entry.pinned);
-      else if (row.kind === "script") void pinScript(row.item.id, !row.item.pinned);
-      else void pinResult(row.item.id, !row.item.pinned);
+      if (row.kind === "project") {
+        void recent.pin(projectSelectionId(row.entry), !row.entry.pinned);
+      } else if (row.kind === "script") {
+        void pinScript(row.item.id, !row.item.pinned);
+      } else {
+        void pinResult(row.item.id, !row.item.pinned);
+      }
     } else {
       if (row.kind === "script" && scripts.readOnly) {
         setNotice({
@@ -508,7 +534,7 @@ export function RecentProjects({
         });
         return;
       }
-      if (row.kind === "project") void forgetProject(row.entry.projectId);
+      if (row.kind === "project") void forgetProject(projectSelectionId(row.entry));
       else if (row.kind === "script") void scripts.forget(row.item.id);
       else void results.forget(row.item.id);
       // Focus moves to the next row, or the previous one if this was last.
@@ -693,10 +719,10 @@ export function RecentProjects({
         <ProjectCard
           entry={row.entry}
           key={row.key}
-          onActivate={(projectId) => void activateProject(projectId)}
-          onSelect={(projectId) => startScreenStore.setSelectedProject(projectId)}
+          onActivate={() => void activateProject(row.entry)}
+          onSelect={() => startScreenStore.setSelectedProject(projectSelectionId(row.entry))}
           position={position}
-          selected={row.key === selectedKey}
+          selected={isRowSelected(row)}
         />
       );
     }
@@ -704,11 +730,13 @@ export function RecentProjects({
       <ProjectRow
         entry={row.entry}
         key={row.key}
-        onActivate={(projectId) => void activateProject(projectId)}
-        onSelect={(projectId) => startScreenStore.setSelectedProject(projectId)}
-        onTogglePin={(projectId, pinned) => void recent.pin(projectId, pinned)}
+        onActivate={() => void activateProject(row.entry)}
+        onSelect={() => startScreenStore.setSelectedProject(projectSelectionId(row.entry))}
+        onTogglePin={(_projectId, pinned) =>
+          void recent.pin(projectSelectionId(row.entry), pinned)
+        }
         position={position}
-        selected={row.key === selectedKey}
+        selected={isRowSelected(row)}
       />
     );
   };
@@ -973,6 +1001,15 @@ export function RecentProjects({
               value={addPath}
             />
           </label>
+          <AddPathServerBrowseButton
+            disabled={addBusy}
+            initialPath={addPath}
+            onError={setAddError}
+            onPicked={(selectedPath) => {
+              setAddPath(selectedPath);
+              setAddError(null);
+            }}
+          />
           <Button disabled={addBusy || addPath.trim() === ""} size="sm" type="submit" variant="primary">
             {addBusy ? "Adding…" : "Add"}
           </Button>
@@ -1095,6 +1132,53 @@ function jumpGroup(items: readonly RecentListItem[], from: number, direction: 1 
   if (boundaries.length === 0) return direction === 1 ? ordinal - 1 : 0;
   if (direction === 1) return boundaries.find((b) => b > from) ?? ordinal - 1;
   return [...boundaries].reverse().find((b) => b < from) ?? 0;
+}
+
+function AddPathServerBrowseButton({
+  disabled,
+  initialPath,
+  onError,
+  onPicked,
+}: {
+  readonly disabled: boolean;
+  readonly initialPath: string;
+  readonly onError: (message: string | null) => void;
+  readonly onPicked: (path: string) => void;
+}) {
+  const kernel = useOptionalKernel();
+  if (!kernel?.hasServerFileBrowserHost?.() || !kernel.requestServerFileBrowser) {
+    return null;
+  }
+  const requestBrowser = kernel.requestServerFileBrowser;
+  return (
+    <Button
+      disabled={disabled}
+      onClick={() => {
+        onError(null);
+        void requestBrowser({
+          allowCreateFolder: false,
+          allowUpload: true,
+          confirmLabel: "Select",
+          extensions: [".fms", ".py", ".zarr"],
+          initialPath: initialPath.trim() || null,
+          mode: "open-file",
+          title: "Select Project, Script, or Result on Server",
+        })
+          .then((selection) => {
+            if (selection) onPicked(selection.path);
+          })
+          .catch((error: unknown) => {
+            onError(error instanceof Error ? error.message : String(error));
+          });
+      }}
+      size="sm"
+      type="button"
+      variant="secondary"
+    >
+      <FolderOpen aria-hidden="true" size={14} />
+      Browse server…
+    </Button>
+  );
 }
 
 function SkeletonRows({ label }: { readonly label: string }) {

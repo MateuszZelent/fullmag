@@ -1,8 +1,9 @@
 "use client";
 
-import { FileUp } from "lucide-react";
+import { FileUp, FolderOpen } from "lucide-react";
 import { useReducer, useRef, useState, type DragEvent, type FormEvent } from "react";
 
+import { useOptionalKernel } from "@/kernel/KernelContext";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
 import { cn } from "@/shared/utils/className";
@@ -18,9 +19,23 @@ import { buildImportSaveRequest, saveTranslatedMx3, type ScriptSaver } from "../
 
 import { Mx3ImportReport } from "./Mx3ImportReport";
 
+export type ImportOpenFileOutcome =
+  | string
+  | null
+  | {
+      readonly message: string;
+      readonly stagedImportToken: string | null;
+      readonly serverPath: string | null;
+    };
+
 export interface ImportSectionProps {
-  /** Resolves to why the file did not open, or null on success. */
-  readonly onOpenFile: (file: File) => Promise<string | null>;
+  /** Resolves to why the file did not open, a structured 422 session-import recovery, or null on success. */
+  readonly onOpenFile: (file: File) => Promise<ImportOpenFileOutcome>;
+  readonly onOpenServerProject?: (path: string) => Promise<ImportOpenFileOutcome>;
+  readonly onImportStagedSession?: (target: {
+    readonly stagedImportToken?: string | null;
+    readonly serverPath?: string | null;
+  }) => Promise<string | null>;
   readonly openDisabledReason: string | null;
   /** Saves a translated script as a new file; null where there is no desktop host. */
   readonly scriptSaver?: ScriptSaver | null;
@@ -69,6 +84,8 @@ const studyNameFor = (fileName: string): string =>
 
 export function ImportSection({
   onOpenFile,
+  onOpenServerProject,
+  onImportStagedSession,
   openDisabledReason,
   scriptSaver = null,
   projectCreator = null,
@@ -77,8 +94,13 @@ export function ImportSection({
   onCreateFemWorkspace,
   stlWorkspaceState,
 }: ImportSectionProps) {
+  const kernel = useOptionalKernel();
   const [dragging, setDragging] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [stagedSessionRecovery, setStagedSessionRecovery] = useState<{
+    readonly serverPath: string | null;
+    readonly stagedImportToken: string | null;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [review, dispatch] = useReducer(updateImportReview, { kind: "none" });
   const staged = review.kind === "mx3" ? review.staged : null;
@@ -138,10 +160,89 @@ export function ImportSection({
     }
     setBusy(true);
     setMessage(null);
+    setStagedSessionRecovery(null);
     try {
-      setMessage(await onOpenFile(file));
+      const outcome = await onOpenFile(file);
+      if (outcome && typeof outcome === "object") {
+        setMessage(outcome.message);
+        setStagedSessionRecovery({
+          serverPath: outcome.serverPath,
+          stagedImportToken: outcome.stagedImportToken,
+        });
+      } else {
+        setMessage(outcome);
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pickFromServer = async () => {
+    if (!kernel?.requestServerFileBrowser || busy) return;
+    setMessage(null);
+    setStagedSessionRecovery(null);
+    try {
+      const selection = await kernel.requestServerFileBrowser({
+        allowCreateFolder: false,
+        allowUpload: true,
+        confirmLabel: "Select",
+        extensions: [".fms", ".py", ".mx3"],
+        mode: "open-file",
+        title: "Pick File from Server or Session",
+      });
+      if (!selection) return;
+      const verdict = classifyImportFile(selection.name);
+      if (verdict.kind !== "supported") {
+        setMessage(verdict.reason);
+        return;
+      }
+      setBusy(true);
+      try {
+        if (verdict.format.id === "python") {
+          const text = (await kernel.api.fs.readText({ path: selection.path })).content;
+          const file = new File([text], selection.name, { type: "text/x-python" });
+          dispatch({ type: "python", source: await readPythonImport(file) });
+          return;
+        }
+        if (verdict.format.id === "mx3") {
+          const text = (await kernel.api.fs.readText({ path: selection.path })).content;
+          const translation = translateMx3(text, { studyName: studyNameFor(selection.name) });
+          dispatch({ type: "mx3", staged: { fileName: selection.name, translation } });
+          return;
+        }
+        if (onOpenServerProject) {
+          const outcome = await onOpenServerProject(selection.path);
+          if (outcome && typeof outcome === "object") {
+            setMessage(outcome.message);
+            setStagedSessionRecovery({
+              serverPath: outcome.serverPath,
+              stagedImportToken: outcome.stagedImportToken,
+            });
+          } else {
+            setMessage(outcome);
+          }
+        }
+      } finally {
+        setBusy(false);
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const commitStagedSessionImport = async () => {
+    if (!stagedSessionRecovery || !onImportStagedSession || busy) return;
+    setBusy(true);
+    try {
+      const failure = await onImportStagedSession(stagedSessionRecovery);
+      if (failure) {
+        setMessage(failure);
+      } else {
+        setStagedSessionRecovery(null);
+        setMessage(null);
+      }
     } finally {
       setBusy(false);
     }
@@ -325,14 +426,27 @@ export function ImportSection({
       >
         <FileUp aria-hidden="true" size={20} />
         <p>Drop a file here, or choose one.</p>
-        <Button
-          disabled={busy}
-          onClick={() => inputRef.current?.click()}
-          type="button"
-          variant="secondary"
-        >
-          Choose file…
-        </Button>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <Button
+            disabled={busy}
+            onClick={() => inputRef.current?.click()}
+            type="button"
+            variant="secondary"
+          >
+            Choose file…
+          </Button>
+          {kernel?.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser ? (
+            <Button
+              disabled={busy}
+              onClick={() => void pickFromServer()}
+              type="button"
+              variant="secondary"
+            >
+              <FolderOpen aria-hidden="true" size={14} />
+              Pick from server / session…
+            </Button>
+          ) : null}
+        </div>
         <input
           accept={IMPORT_ACCEPT}
           aria-label="Import a file"
@@ -350,6 +464,28 @@ export function ImportSection({
 
       <div aria-live="polite" id="fm-start-import-status" role="status">
         {message ? <p className="fm-start-notice fm-start-notice--warning">{message}</p> : null}
+        {stagedSessionRecovery && onImportStagedSession ? (
+          <div className="mt-2 flex items-center gap-2">
+            <Button
+              disabled={busy}
+              onClick={() => void commitStagedSessionImport()}
+              size="sm"
+              type="button"
+              variant="primary"
+            >
+              Import as Session
+            </Button>
+            <Button
+              disabled={busy}
+              onClick={() => setStagedSessionRecovery(null)}
+              size="sm"
+              type="button"
+              variant="ghost"
+            >
+              Dismiss
+            </Button>
+          </div>
+        ) : null}
       </div>
 
       {pythonSource ? (

@@ -26,17 +26,35 @@ pub struct RepositoryOpenResult {
     pub read_only_reason: Option<String>,
 }
 
+/// Explicit overwrite contract enforced by a [`ProjectRepository`] under its
+/// writer lock during publication.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CommitOverwritePolicy {
+    /// Fail if a file already exists at the target path.
+    #[default]
+    CreateOnly,
+    /// Update an existing writable project at the target path whose identity
+    /// and revision match `expected_project_id` and `expected_revision`.
+    UpdateExistingSameProject,
+    /// Replace an existing writable Fullmag project archive at the target path
+    /// (or create one if absent), unconditionally refusing symlinks, read-only
+    /// future-schema projects, and non-project files.
+    ReplaceExistingWritableProject,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RepositoryCommitRequest {
     pub envelope: ProjectEnvelope,
     pub target: ProjectTarget,
     /// `Some` means update this exact existing project at `target`; the
     /// adapter must match both this id and `expected_revision`. `None` is a
-    /// create-only publication and must not overwrite an existing target.
+    /// create-only publication (or an explicit replacement when paired with
+    /// [`CommitOverwritePolicy::ReplaceExistingWritableProject`]).
     pub expected_project_id: Option<ProjectId>,
     pub expected_revision: Option<DefinitionRevision>,
     pub client_intent_id: Option<String>,
     pub save_as: bool,
+    pub overwrite_policy: CommitOverwritePolicy,
 }
 
 #[derive(Clone, Debug, PartialEq)]

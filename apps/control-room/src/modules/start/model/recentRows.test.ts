@@ -310,4 +310,32 @@ describe("result rows", () => {
     ];
     expect(keys(sortRows(tied, "name"))).toEqual(["project:c", "script:a", "result:b"]);
   });
+
+  it("keeps React row keys unique when multiple workspace items or paths share a projectId", () => {
+    const duplicateWorkspaceRows = buildRows({
+      kind: "project",
+      entries: [
+        project({ projectId: "shared-id", workspaceId: "wi-1", path: "/data/a.fms", name: "Demo A" }),
+        project({ projectId: "shared-id", workspaceId: "wi-2", path: "/data/b.fms", name: "Demo B" }),
+      ],
+      scripts: [],
+      filter: "all",
+      query: "",
+      sort: "name",
+    });
+    expect(new Set(keys(duplicateWorkspaceRows)).size).toBe(2);
+
+    const duplicateDesktopRows = buildRows({
+      kind: "project",
+      entries: [
+        project({ projectId: "shared-id", path: "/local/a.fms", name: "Local A" }),
+        project({ projectId: "shared-id", path: "/local/b.fms", name: "Local B" }),
+      ],
+      scripts: [],
+      filter: "all",
+      query: "",
+      sort: "name",
+    });
+    expect(new Set(keys(duplicateDesktopRows)).size).toBe(2);
+  });
 });

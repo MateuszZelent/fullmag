@@ -6,12 +6,15 @@ import {
   Code2,
   Copy,
   Download,
+  FolderOpen,
   Layers,
   Play,
   SlidersHorizontal,
   Square,
 } from "lucide-react";
 import { useEffect, useState, type JSX } from "react";
+
+import { useOptionalKernel } from "@/kernel/KernelContext";
 
 import {
   useAnalysisContextSelector,
@@ -71,6 +74,56 @@ import {
  * Fine-grained controls for time bounds `[t0, t1]`, component, baseline, window,
  * zero-padding, absorber crop, and explicit `roi_box` `[x0, x1, y0, y1]`.
  */
+function ReferenceM0PathRow({
+  value,
+  onChange,
+}: {
+  readonly value: string;
+  readonly onChange: (nextPath: string | null) => void;
+}) {
+  const kernel = useOptionalKernel();
+  const canBrowse = Boolean(
+    kernel?.hasServerFileBrowserHost?.() && kernel?.requestServerFileBrowser,
+  );
+  return (
+    <div className="flex items-center gap-fm-1.5">
+      <Input
+        aria-label="Reference m0 relaxation snapshot path"
+        className="min-w-0 flex-1 font-fm-mono text-fm-2xs"
+        placeholder="Path to relaxed m0 .zarr / .h5"
+        value={value}
+        onChange={(e) => onChange(e.target.value.trim() || null)}
+      />
+      {canBrowse && kernel?.requestServerFileBrowser ? (
+        <Button
+          aria-label="Browse server for reference m0 snapshot"
+          onClick={() => {
+            void kernel
+              .requestServerFileBrowser?.({
+                allowCreateFolder: false,
+                allowUpload: true,
+                confirmLabel: "Select",
+                extensions: [".zarr", ".zarr.zip", ".h5", ".hdf5", ".ovf"],
+                initialPath: value.trim() || null,
+                mode: "open-file",
+                title: "Select Reference m0 Snapshot",
+              })
+              .then((selection) => {
+                if (selection) onChange(selection.path);
+              });
+          }}
+          size="sm"
+          type="button"
+          variant="secondary"
+        >
+          <FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />
+          Browse…
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
 export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const controller = usePostprocessWorkspaceController();
   const spec = usePostprocessWorkspaceSelector((s) => s.spec, controller);
@@ -272,14 +325,11 @@ export function PipelineWindowToolPanel(_props: AnalyzeModulePanelProps): JSX.El
           ))}
         </select>
         {spec.baseline === "reference_m0" ? (
-          <Input
-            aria-label="Reference m0 relaxation snapshot path"
-            className="font-fm-mono text-fm-2xs"
-            placeholder="Path to relaxed m0 .zarr / .h5"
+          <ReferenceM0PathRow
             value={spec.reference_m0_path ?? ""}
-            onChange={(e) =>
+            onChange={(nextPath) =>
               controller.updateSpec({
-                reference_m0_path: e.target.value.trim() || null,
+                reference_m0_path: nextPath,
               })
             }
           />

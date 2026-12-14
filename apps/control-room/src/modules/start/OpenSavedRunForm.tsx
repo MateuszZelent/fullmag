@@ -131,6 +131,31 @@ export function OpenSavedRunForm({ kernel }: { kernel: KernelApi }) {
     }
   };
 
+  const openServerBrowser = async () => {
+    if (!kernel.requestServerFileBrowser) return;
+    setAnalyzeError(null);
+    try {
+      const selection = await kernel.requestServerFileBrowser({
+        allowCreateFolder: false,
+        allowUpload: false,
+        confirmLabel: "Select",
+        extensions: asFolderBatch ? undefined : [".zarr", ".zarr.zip", ".h5", ".hdf5"],
+        initialPath: analyzePath.trim() || null,
+        mode: asFolderBatch ? "select-dir" : "open-file",
+        title: asFolderBatch
+          ? "Select Sweep or Simulation Folder"
+          : "Select Run Folder or Trajectory (.zarr / .h5)",
+      });
+      if (selection) {
+        setAnalyzePath(selection.path);
+      }
+    } catch (failure) {
+      setAnalyzeError(
+        failure instanceof Error ? failure.message : String(failure),
+      );
+    }
+  };
+
   return (
     <div className="grid gap-3" data-start-analyze-entry="true">
       <section
@@ -176,6 +201,18 @@ export function OpenSavedRunForm({ kernel }: { kernel: KernelApi }) {
               value={analyzePath}
               onChange={(event) => setAnalyzePath(event.target.value)}
             />
+            {kernel.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser ? (
+              <Button
+                disabled={analyzePending}
+                onClick={() => void openServerBrowser()}
+                size="sm"
+                type="button"
+                variant="secondary"
+              >
+                <FolderOpen aria-hidden="true" size={14} />
+                <span>Browse…</span>
+              </Button>
+            ) : null}
             <Button
               disabled={analyzePending || !analyzePath.trim()}
               size="sm"

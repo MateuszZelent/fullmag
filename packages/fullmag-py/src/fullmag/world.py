@@ -36,6 +36,7 @@ import functools
 import json
 import asyncio
 import math
+import os
 import threading
 import warnings
 from contextlib import contextmanager
@@ -11453,7 +11454,14 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         if isinstance(source, str):
             source_path = Path(source).expanduser()
             if not source_path.is_absolute():
-                source_path = _mesh_source_root() / source_path
+                primary_source = _mesh_source_root() / source_path
+                if not primary_source.is_file():
+                    env_session_dir = os.environ.get("FULLMAG_SESSION_DIR")
+                    if env_session_dir:
+                        session_candidate = Path(env_session_dir) / source_path
+                        if session_candidate.is_file():
+                            primary_source = session_candidate
+                source_path = primary_source
             if source_path.is_file():
                 import hashlib
 

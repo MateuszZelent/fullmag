@@ -2355,6 +2355,59 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
     });
   });
 
+  await page.route("**/v2/platform/public-context", async (route) => {
+    const cors = {
+      "access-control-expose-headers": "x-api-contract-version",
+      "access-control-allow-origin": "*",
+      "x-api-contract-version": "1.0.0",
+    };
+    await route.fulfill({
+      body: JSON.stringify({
+        schema_version: "1.0.0",
+        server_mode: "local",
+        auth_required: false,
+        static_ui_enabled: true,
+      }),
+      contentType: "application/json",
+      headers: cors,
+      status: 200,
+    });
+  });
+
+  await page.route("**/v2/platform/runtime-context", async (route) => {
+    const cors = {
+      "access-control-expose-headers": "x-api-contract-version",
+      "access-control-allow-origin": "*",
+      "x-api-contract-version": "1.0.0",
+    };
+    await route.fulfill({
+      body: JSON.stringify({
+        schema_version: "1.0.0",
+        server_mode: "local",
+        hostname: "fixture-host",
+        platform_os: "linux",
+        path_separator: "/",
+        data_root: "/tmp/fullmag-fixture",
+        extra_data_roots: [],
+        browse_root_locked: false,
+        max_upload_bytes: 536870912,
+        max_text_read_bytes: 8388608,
+        static_ui_enabled: true,
+        auth_required: false,
+        capabilities: {
+          server_file_browser: true,
+          server_project_io: true,
+          session_files: true,
+          multipart_upload: true,
+          streaming_download: true,
+        },
+      }),
+      contentType: "application/json",
+      headers: cors,
+      status: 200,
+    });
+  });
+
   await page.route("**/v2/platform/dsl-schema", async (route) => {
     const cors = {
       "access-control-expose-headers": "x-api-contract-version",
