@@ -1033,7 +1033,7 @@ describe("MagneticTextureInspectorPanel & StageTextureAssignmentsEditor on 8-slo
     }
   });
 
-  it("lets the backend validate analytical FDM texture authoring after the held lane is retired", () => {
+  it.each(["fdm", "fem"])("allows analytical %s authoring while the execution lane is unresolved", (discretization) => {
     const unavailable = {
       state: "stale",
       reason_code: "capability_stale",
@@ -1042,15 +1042,31 @@ describe("MagneticTextureInspectorPanel & StageTextureAssignmentsEditor on 8-slo
     };
     const lane = {
       source: { kind: "planner" },
-      authored: { discretization: "fdm" },
+      authored: { discretization },
       resolved: null,
       operations: {
+        "initial_magnetization.uniform": unavailable,
+        "initial_magnetization.vortex": unavailable,
         "initial_magnetization.preset_v2": unavailable,
         "initial_magnetization.sampled_field": unavailable,
       },
     };
     const draft = { inheritanceMode: "override", sourceMode: "preset", presetKind: "neel_skyrmion" };
-    expect(resolveMagneticTextureCapabilityGate(lane as never, draft as never)?.enabled).toBe(true);
+    for (const presetKind of ["uniform", "vortex", "neel_skyrmion"]) {
+      expect(resolveMagneticTextureCapabilityGate(
+        lane as never, { ...draft, presetKind } as never,
+      )?.enabled).toBe(true);
+    }
+    expect(resolveMagneticTextureCapabilityGate(
+      { ...lane, source: { kind: "unavailable" } } as never, draft as never,
+    )?.enabled).toBe(false);
+    for (const requires of [["planner_capability_snapshot"], ["resolved_lane_identity", "mesh"]]) {
+      expect(resolveMagneticTextureCapabilityGate(
+        { ...lane, operations: {
+          "initial_magnetization.preset_v2": { ...unavailable, requires },
+        } } as never, draft as never,
+      )?.enabled).toBe(false);
+    }
     expect(resolveMagneticTextureCapabilityGate(
       lane as never, { ...draft, sourceMode: "field-file" } as never,
     )?.enabled).toBe(false);
@@ -1058,7 +1074,7 @@ describe("MagneticTextureInspectorPanel & StageTextureAssignmentsEditor on 8-slo
       { ...lane, authored: { discretization: "auto" } } as never, draft as never,
     )?.enabled).toBe(false);
     expect(resolveMagneticTextureCapabilityGate(
-      { ...lane, resolved: { discretization: "fdm" } } as never, draft as never,
+      { ...lane, resolved: { discretization } } as never, draft as never,
     )?.enabled).toBe(false);
     expect(resolveMagneticTextureCapabilityGate(
       { ...lane, operations: { "initial_magnetization.preset_v2": { state: "unsupported" } } } as never,

@@ -253,11 +253,11 @@ export function resolveMagneticTextureCapabilityGate(
   if (
     draft.sourceMode === "preset" &&
     activeLane.source?.kind === "planner" &&
-    activeLane.authored?.discretization === "fdm" &&
+    (activeLane.authored?.discretization === "fdm" || activeLane.authored?.discretization === "fem") &&
     !activeLane.resolved &&
     entry.state === "stale" &&
     entry.reason_code === "capability_stale" &&
-    entry.requires?.includes("resolved_lane_identity")
+    entry.requires?.length === 1 && entry.requires[0] === "resolved_lane_identity"
   ) {
     // An analytical Apply edits the authored scene. The scoped backend mutation
     // validates the preset and plans it on the published domain.
