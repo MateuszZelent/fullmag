@@ -279,7 +279,7 @@ function Restart-HubCaddy([string]$RootPath) {
     Start-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction Stop
 }
 
-function Repair-CaddyWorkingDirectory([string]$RootPath, [string]$AppDirPath) {
+function Repair-CaddyWorkingDirectory([string]$RootPath, [string]$AppDirPath, [switch]$PassThru) {
     $runCaddyPath = Join-Path $RootPath "bin\run-caddy.ps1"
     if (-not (Test-Path -LiteralPath $runCaddyPath)) { return }
     $content = [System.IO.File]::ReadAllText($runCaddyPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
@@ -303,6 +303,7 @@ function Repair-CaddyWorkingDirectory([string]$RootPath, [string]$AppDirPath) {
     }
     Write-UpdaterLog "Repaired bin\run-caddy.ps1 WorkingDirectory; restarting FullMagValid-Caddy to release the app directory lock."
     Restart-HubCaddy -RootPath $RootPath
+    if ($PassThru) { return $true }
 }
 
 function Invoke-DirectorySwapOpWithRetry(
@@ -362,9 +363,11 @@ function Invoke-HubHealthRequest([uri]$Uri, [int]$TimeoutMs) {
 function Wait-HubHealth([uri]$Uri, [int]$MaxSeconds, [string]$ExpectedSha, $NotBefore, $MatchStartedAt) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $deadlineMs = $MaxSeconds * 1000
+    $lastFailure = "unavailable"
     do {
         try {
-            $timeout = [Math]::Max(1, [Math]::Min(2500, [int]($deadlineMs - $clock.ElapsedMilliseconds)))
+            # Avoid repeatedly abandoning a connection during a slow TLS handshake.
+            $timeout = [Math]::Max(1, [Math]::Min(10000, [int]($deadlineMs - $clock.ElapsedMilliseconds)))
             $body = Invoke-HubHealthRequest -Uri $Uri -TimeoutMs $timeout | ConvertFrom-Json -ErrorAction Stop
             # The stamp is read from disk on every request. An old process can see
             # a new stamp, so verify its actual startup time on both endpoints.
@@ -377,14 +380,23 @@ function Wait-HubHealth([uri]$Uri, [int]$MaxSeconds, [string]$ExpectedSha, $NotB
                     return $startedAt
                 }
             }
-        } catch { }
+            $lastFailure = "unexpected service, status, revision or process start time"
+        } catch [Net.WebException] {
+            $lastFailure = [string]$_.Exception.Status
+        } catch {
+            $lastFailure = $_.Exception.GetType().Name
+        }
         $remaining = [int]($deadlineMs - $clock.ElapsedMilliseconds)
         if ($remaining -gt 0) { Start-Sleep -Milliseconds ([Math]::Min(400, $remaining)) }
     } while ($clock.ElapsedMilliseconds -lt $deadlineMs)
+    Write-UpdaterLog "Hub $($Uri.Scheme) readiness failed after $($clock.ElapsedMilliseconds) ms ($lastFailure)."
     return $null
 }
 
-function Confirm-HubReadiness([string]$RootPath, [int]$InternalPort, [uri]$HttpsUri, [int]$MaxSeconds, [string]$ExpectedSha, $NotBefore) {
+function Confirm-HubReadiness(
+    [string]$RootPath, [int]$InternalPort, [uri]$HttpsUri, [int]$MaxSeconds,
+    [string]$ExpectedSha, $NotBefore, [switch]$ProbeOnly
+) {
     $localUri = "http://127.0.0.1:$InternalPort/api/health"
     $startedAt = Wait-HubHealth -Uri $localUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore $NotBefore
     if ($null -eq $startedAt) {
@@ -392,8 +404,14 @@ function Confirm-HubReadiness([string]$RootPath, [int]$InternalPort, [uri]$Https
         return $false
     }
     Write-UpdaterLog "Hub loopback health confirmed process started at $startedAt; verifying $HttpsUri."
-    $proxyStartedAt = Wait-HubHealth -Uri $HttpsUri -MaxSeconds ([Math]::Min(5, $MaxSeconds)) -ExpectedSha $ExpectedSha -MatchStartedAt $startedAt
+    $proxyStartedAt = Wait-HubHealth -Uri $HttpsUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -MatchStartedAt $startedAt
     if ($null -eq $proxyStartedAt) {
+        # The installed release may still be serving traffic. A pre-swap probe
+        # must not turn a slow client request into an outage for every client.
+        if ($ProbeOnly) {
+            Write-UpdaterLog "ERROR: Cannot verify the installed Hub over HTTPS. Leaving Caddy running."
+            return $false
+        }
         try {
             Restart-HubCaddy -RootPath $RootPath
         } catch {
@@ -713,24 +731,31 @@ function Switch-HubBuild(
     $short = $TargetSha.Substring(0, 10)
     $script:RollbackVerified = $false
 
-    if (-not (Test-HubSwapSource $live $InstalledSha $InstalledBuiltAt)) { return $false }
+    # Re-check all mutable inputs after a slow probe or directory removal.
+    function Test-SwapAllowed([switch]$VerifyCurrent) {
+        if ($VerifyCurrent -and -not (Confirm-HubReadiness -RootPath $RootPath -InternalPort $Port -HttpsUri $script:HttpsUri -ExpectedSha $InstalledSha -MaxSeconds 60 -ProbeOnly)) {
+            throw "Cannot verify the current Hub. Preserving app-prev."
+        }
+        if (-not (Test-HubSwapSource $live $InstalledSha $InstalledBuiltAt)) { return $false }
+        Confirm-SwapDeadline $updateClock.Elapsed
+        return (-not $AutoUpdateDb -or (Test-HubAutoSwap $AutoUpdateDb $SettingsPath))
+    }
+
+    if (-not (Test-SwapAllowed)) { return $false }
     if (-not (Test-Path -LiteralPath (Join-Path $live "portal\api\dist\main.js"))) {
         throw "Missing installed Hub entrypoint. Preserving app-prev."
     }
-    Confirm-SwapDeadline $updateClock.Elapsed
-    if ($AutoUpdateDb -and -not (Test-HubAutoSwap $AutoUpdateDb $SettingsPath)) { return $false }
-    Repair-CaddyWorkingDirectory -RootPath $RootPath -AppDirPath $live
-    if (Test-Path -LiteralPath $previous) {
-        if (-not (Confirm-HubReadiness -RootPath $RootPath -InternalPort $Port -HttpsUri $script:HttpsUri -ExpectedSha $InstalledSha -MaxSeconds 10)) {
-            throw "Cannot verify the current Hub. Preserving app-prev."
-        }
+    $hasPrevious = Test-Path -LiteralPath $previous
+    if ($hasPrevious -and -not (Test-SwapAllowed -VerifyCurrent)) { return $false }
+    $repaired = Repair-CaddyWorkingDirectory -RootPath $RootPath -AppDirPath $live -PassThru
+    if ($hasPrevious) {
+        # Only legacy wrappers using app as the working directory need a restart.
+        if ($repaired -and -not (Test-SwapAllowed -VerifyCurrent)) { return $false }
         Remove-HubTree -Path $previous
     }
 
     # Retiring the previous tree may itself take minutes on a busy NTFS disk.
-    Confirm-SwapDeadline $updateClock.Elapsed
-    if (-not (Test-HubSwapSource $live $InstalledSha $InstalledBuiltAt)) { return $false }
-    if ($AutoUpdateDb -and -not (Test-HubAutoSwap $AutoUpdateDb $SettingsPath)) { return $false }
+    if (-not (Test-SwapAllowed)) { return $false }
     Save-UpdateStatus -State "swapping"
     $previousMoved = $false
     $candidateMoved = $false

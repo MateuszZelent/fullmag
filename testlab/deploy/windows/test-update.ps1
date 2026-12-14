@@ -406,6 +406,38 @@ Start-Sleep -Seconds 60
     # Simulate the legacy installation's absolute workspace junction into what is now the live app.
     [void](New-Item -ItemType Junction -Path (Join-Path $appPrevDir "old-link") -Target (Join-Path $appDir "portal"))
     New-TestRelease $appNextDir $other
+
+    # A slow HTTPS check must never restart the proxy, stop the live server or
+    # retire its rollback copy. An operator can also opt out during that check.
+    & {
+        $currentPid = $script:child.Id
+        function Repair-CaddyWorkingDirectory { throw "Tried to repair Caddy before validating the live Hub" }
+        function Restart-HubCaddy { $script:restartedDuringProbe = $true }
+        function Wait-HubHealth([uri]$Uri, [int]$MaxSeconds, [string]$ExpectedSha, $NotBefore, $MatchStartedAt) {
+            Assert-True ($ExpectedSha -eq $new -and $MaxSeconds -ge 60) "Wrong pre-swap probe"
+            if ($Uri.Scheme -eq 'http') { return [DateTimeOffset]::UtcNow }
+            if ($disableDuringProbe) {
+                Write-Utf8NoBom $settings '{"auto_update_enabled":false}'
+                return $MatchStartedAt
+            }
+            return $null
+        }
+        $disableDuringProbe = $false
+        $script:restartedDuringProbe = $false
+        try {
+            Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new @auto
+            throw "Accepted an unverified proxy"
+        } catch {
+            if ($_.Exception.Message -notmatch "Cannot verify the current Hub") { throw }
+        }
+        Assert-True (-not $script:restartedDuringProbe) "Restarted Caddy before the swap"
+        $disableDuringProbe = $true
+        $swapped = Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new @auto
+        Assert-True (-not $swapped) "Ignored settings changed during the pre-swap probe"
+        Assert-True ($script:child.Id -eq $currentPid -and -not $script:child.HasExited) "Stopped the live Hub"
+        Assert-True ((Read-JsonSafe (Join-Path $appPrevDir ".hub-build.json")).commit_sha -eq $old) "Lost the previous release"
+        Assert-True ((Read-JsonSafe (Join-Path $appNextDir ".hub-build.json")).commit_sha -eq $other) "Lost the staged release"
+    }
     $script:proxyRequests = 0
     $script:failStart = $true
     try {
