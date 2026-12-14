@@ -1,9 +1,9 @@
 use fullmag_application::{
-    ActiveExecutionPolicy, ApplicationError, CloseRequest, CreateProjectRequest, DirtyClosePolicy,
-    DocumentMode, DurabilityGuarantee, MigrationReport, OpaqueAsset, ProjectApplication,
-    ProjectEnvelope, ProjectId, ProjectRepository, ProjectSource, ProjectTarget, RawJsonEnvelope,
-    RepositoryCommitRequest, RepositoryCommitResult, RepositoryOpenResult, SaveAsProjectRequest,
-    SaveProjectRequest,
+    ActiveExecutionPolicy, ApplicationError, CloseRequest, CommitOverwritePolicy,
+    CreateProjectRequest, DirtyClosePolicy, DocumentMode, DurabilityGuarantee, MigrationReport,
+    OpaqueAsset, ProjectApplication, ProjectEnvelope, ProjectId, ProjectRepository, ProjectSource,
+    ProjectTarget, RawJsonEnvelope, RepositoryCommitRequest, RepositoryCommitResult,
+    RepositoryOpenResult, SaveAsProjectRequest, SaveProjectRequest,
 };
 use serde_json::json;
 use std::{
@@ -226,6 +226,7 @@ fn raw_unknown_fields_and_asset_bytes_survive_save_as() {
             target: target("copy.fms"),
             project_id: Some(ProjectId::parse("project-copy").unwrap()),
             client_intent_id: None,
+            overwrite_policy: CommitOverwritePolicy::CreateOnly,
         })
         .unwrap();
     assert!(receipt.save_as);
@@ -430,6 +431,7 @@ fn save_as_cannot_reassign_an_active_execution_to_a_new_project() {
             target: target("copy.fms"),
             project_id: None,
             client_intent_id: None,
+            overwrite_policy: CommitOverwritePolicy::CreateOnly,
         }),
         Err(ApplicationError::ActiveExecutionRequiresAction { .. })
     ));
@@ -442,6 +444,7 @@ fn save_as_cannot_reassign_an_active_execution_to_a_new_project() {
             target: target("copy.fms"),
             project_id: None,
             client_intent_id: None,
+            overwrite_policy: CommitOverwritePolicy::CreateOnly,
         })
         .unwrap();
     assert_ne!(receipt.project_id, initial.project_id);

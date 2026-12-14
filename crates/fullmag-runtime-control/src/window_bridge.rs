@@ -68,7 +68,65 @@ const WS_AUTH_SUBPROTOCOL_ANY_PREFIX: &str = "fullmag.auth.";
 const MAX_BRIDGE_BOOTSTRAP_STDIN_BYTES: usize = 8 * 1024;
 const MAX_BRIDGE_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_BRIDGE_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_BRIDGE_UPLOAD_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+pub const MIN_BRIDGE_UPLOAD_LIMIT_BYTES: usize = 1024 * 1024;
+pub const MAX_BRIDGE_UPLOAD_LIMIT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const BRIDGE_MAX_UPLOAD_ENV: &str = "FULLMAG_MAX_UPLOAD_BYTES";
 const STREAM_COPY_CHUNK_BYTES: usize = 64 * 1024;
+
+fn is_bridge_multipart_upload_path(path: &str) -> bool {
+    let path_only = path.split(['?', '#']).next().unwrap_or(path);
+    let trimmed = path_only.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.split('/').any(|segment| segment == "..")
+    {
+        return false;
+    }
+    trimmed == "/files/upload"
+        || trimmed.ends_with("/files/upload")
+        || trimmed == "/v2/fs/upload"
+        || trimmed.ends_with("/v2/fs/upload")
+        || trimmed == "/v2/persistence/projects/upload"
+        || trimmed.ends_with("/v2/persistence/projects/upload")
+        || trimmed == "/v2/persistence/imports/upload"
+        || trimmed.ends_with("/v2/persistence/imports/upload")
+}
+
+/// Return the maximum request body size enforced by the local authorized window
+/// bridge for `path`.
+///
+/// Ordinary JSON/control-plane routes retain the 128 MiB cap
+/// ([`MAX_BRIDGE_REQUEST_BODY_BYTES`]), while streaming multipart upload routes
+/// (`/files/upload`, `/v2/fs/upload`, `/v2/persistence/projects/upload`,
+/// `/v2/persistence/imports/upload`) honor `configured_upload_limit` clamped to
+/// `1 MiB ..= 16 GiB`.
+pub fn max_bridge_body_bytes_for_path(path: &str, configured_upload_limit: usize) -> usize {
+    if is_bridge_multipart_upload_path(path) {
+        let max_upload = usize::try_from(MAX_BRIDGE_UPLOAD_LIMIT_BYTES).unwrap_or(usize::MAX);
+        configured_upload_limit.clamp(MIN_BRIDGE_UPLOAD_LIMIT_BYTES, max_upload)
+    } else {
+        MAX_BRIDGE_REQUEST_BODY_BYTES
+    }
+}
+
+fn configured_bridge_upload_limit_bytes() -> usize {
+    let max_upload = usize::try_from(MAX_BRIDGE_UPLOAD_LIMIT_BYTES).unwrap_or(usize::MAX);
+    match std::env::var(BRIDGE_MAX_UPLOAD_ENV) {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(parsed) => {
+                let clamped = parsed.clamp(
+                    MIN_BRIDGE_UPLOAD_LIMIT_BYTES as u64,
+                    MAX_BRIDGE_UPLOAD_LIMIT_BYTES,
+                );
+                usize::try_from(clamped).unwrap_or(max_upload)
+            }
+            Err(_) => DEFAULT_BRIDGE_UPLOAD_LIMIT_BYTES,
+        },
+        Err(_) => DEFAULT_BRIDGE_UPLOAD_LIMIT_BYTES,
+    }
+}
 const BRIDGE_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const BRIDGE_HTTPS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const BRIDGE_HTTPS_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -364,6 +422,7 @@ struct WindowBridgeState {
     loopback_client: VerifiedLoopbackHttpClient,
     stop: Arc<AtomicBool>,
     timeouts: WindowBridgeTimeouts,
+    max_upload_bytes: usize,
     active_relay_sockets: Arc<ActiveRelaySocketRegistry>,
 }
 
@@ -467,6 +526,7 @@ impl LocalAuthorizedWindowBridge {
             loopback_client: VerifiedLoopbackHttpClient::new(),
             stop: Arc::clone(&stop),
             timeouts,
+            max_upload_bytes: configured_bridge_upload_limit_bytes(),
             active_relay_sockets: Arc::clone(&active_relay_sockets),
         });
 
@@ -684,6 +744,10 @@ impl<'a> CancellableTcpIo<'a> {
         }
     }
 
+    fn tcp_ref(&self) -> &TcpStream {
+        &self.tcp
+    }
+
     fn tcp_mut(&mut self) -> &mut TcpStream {
         &mut self.tcp
     }
@@ -771,6 +835,10 @@ struct RenewingClientTcpIo<'a>(CancellableTcpIo<'a>);
 impl<'a> RenewingClientTcpIo<'a> {
     fn new(tcp: TcpStream, stop: &'a AtomicBool, idle: Duration) -> Self {
         Self(CancellableTcpIo::new_renewable_idle(tcp, stop, idle))
+    }
+
+    fn tcp_ref(&self) -> &TcpStream {
+        self.0.tcp_ref()
     }
 
     fn tcp_mut(&mut self) -> &mut TcpStream {
@@ -1425,6 +1493,12 @@ fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
         return;
     }
 
+    let max_body_bytes = max_bridge_body_bytes_for_path(&head.target, state.max_upload_bytes);
+    if is_bridge_multipart_upload_path(&head.target) {
+        handle_streaming_upload_connection(client_reader, &head, max_body_bytes, state);
+        return;
+    }
+
     let body = match read_client_request_body(&mut client_reader, &head.headers) {
         Ok(body) => body,
         Err(ClientBodyError::PayloadTooLarge) => {
@@ -1441,6 +1515,612 @@ fn handle_bridge_connection(stream: TcpStream, state: &WindowBridgeState) {
 
     let mut client_stream = client_reader.into_inner().into_inner();
     handle_http_forward(&mut client_stream, &head, &body, state);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientUploadBodyFraming {
+    None,
+    ContentLength(u64),
+    Chunked,
+}
+
+enum StreamUploadError {
+    PayloadTooLarge,
+    ClientMalformedOrClosed,
+    Upstream(anyhow::Error),
+}
+
+fn parse_client_upload_framing(
+    headers: &[(String, String)],
+    max_body_bytes: usize,
+) -> std::result::Result<ClientUploadBodyFraming, ClientBodyError> {
+    let is_chunked = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        .any(|(_, v)| {
+            v.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+        });
+    let content_length = optional_single_header(headers, "content-length")
+        .map_err(|_| ClientBodyError::MalformedOrClosed)?;
+    if is_chunked && content_length.is_some() {
+        return Err(ClientBodyError::MalformedOrClosed);
+    }
+    if is_chunked {
+        return Ok(ClientUploadBodyFraming::Chunked);
+    }
+    if let Some(len_str) = content_length {
+        let len_u64 = len_str
+            .parse::<u64>()
+            .map_err(|_| ClientBodyError::MalformedOrClosed)?;
+        if len_u64 > max_body_bytes as u64 {
+            return Err(ClientBodyError::PayloadTooLarge);
+        }
+        return Ok(ClientUploadBodyFraming::ContentLength(len_u64));
+    }
+    Ok(ClientUploadBodyFraming::None)
+}
+
+fn build_forward_headers(
+    request: &ParsedClientRequestHead,
+    upstream_is_loopback: bool,
+) -> Vec<(String, String)> {
+    let mut forward_headers: Vec<(String, String)> = Vec::new();
+    for (name, value) in &request.headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "authorization"
+                | "proxy-authorization"
+                | "x-fullmag-api-instance"
+                | "connection"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "content-length"
+                | "upgrade"
+                | "origin"
+                | "expect"
+        ) || should_strip_local_secret_header(&lower, upstream_is_loopback)
+        {
+            continue;
+        }
+        if lower == "cookie" {
+            if let Some(stripped) = strip_bridge_cookies(value) {
+                forward_headers.push((name.clone(), stripped));
+            }
+            continue;
+        }
+        forward_headers.push((name.clone(), value.clone()));
+    }
+    forward_headers
+}
+
+fn build_streaming_upstream_request_head(
+    method: &str,
+    target: &str,
+    host_header: &str,
+    extra_headers: &[(String, String)],
+    framing: ClientUploadBodyFraming,
+    state: &WindowBridgeState,
+) -> Result<Vec<u8>> {
+    let method_upper = method.trim().to_ascii_uppercase();
+    if method_upper.is_empty()
+        || !method_upper
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        bail!("invalid HTTP method '{method}'");
+    }
+    if !target.starts_with('/') || target.contains(['\r', '\n', ' ']) {
+        bail!("invalid HTTP request target '{target}'");
+    }
+    let mut head = format!(
+        "{method_upper} {target} HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nx-fullmag-api-instance: {}\r\nConnection: close\r\n",
+        state.bearer_token, state.expected_instance_id
+    );
+    for (name, value) in extra_headers {
+        if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+            continue;
+        }
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    match framing {
+        ClientUploadBodyFraming::ContentLength(len) => {
+            head.push_str(&format!("Content-Length: {len}\r\n"));
+        }
+        ClientUploadBodyFraming::Chunked => {
+            head.push_str("Transfer-Encoding: chunked\r\n");
+        }
+        ClientUploadBodyFraming::None => {
+            if matches!(method_upper.as_str(), "POST" | "PUT" | "PATCH") {
+                head.push_str("Content-Length: 0\r\n");
+            }
+        }
+    }
+    head.push_str("\r\n");
+    Ok(head.into_bytes())
+}
+
+fn stream_client_upload_body<R, W>(
+    client_reader: &mut R,
+    framing: ClientUploadBodyFraming,
+    max_body_bytes: usize,
+    stop: &AtomicBool,
+    mut write_chunk: W,
+) -> std::result::Result<(), StreamUploadError>
+where
+    R: BufRead,
+    W: FnMut(&[u8]) -> std::io::Result<()>,
+{
+    let mut buf = vec![0u8; STREAM_COPY_CHUNK_BYTES];
+    match framing {
+        ClientUploadBodyFraming::None => Ok(()),
+        ClientUploadBodyFraming::ContentLength(mut remaining) => {
+            while remaining > 0 {
+                if stop.load(Ordering::Acquire) {
+                    return Err(StreamUploadError::Upstream(anyhow::anyhow!(
+                        "window bridge upload cancelled during shutdown"
+                    )));
+                }
+                let to_read = remaining.min(buf.len() as u64) as usize;
+                let n = client_reader
+                    .read(&mut buf[..to_read])
+                    .map_err(|_| StreamUploadError::ClientMalformedOrClosed)?;
+                if n == 0 {
+                    return Err(StreamUploadError::ClientMalformedOrClosed);
+                }
+                write_chunk(&buf[..n]).map_err(|err| {
+                    StreamUploadError::Upstream(
+                        anyhow::Error::new(err)
+                            .context("failed streaming upload chunk to upstream"),
+                    )
+                })?;
+                remaining -= n as u64;
+            }
+            Ok(())
+        }
+        ClientUploadBodyFraming::Chunked => {
+            let mut total_sent: u64 = 0;
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    return Err(StreamUploadError::Upstream(anyhow::anyhow!(
+                        "window bridge chunked upload cancelled during shutdown"
+                    )));
+                }
+                let mut size_line = String::new();
+                let n = client_reader
+                    .read_line(&mut size_line)
+                    .map_err(|_| StreamUploadError::ClientMalformedOrClosed)?;
+                if n == 0 {
+                    return Err(StreamUploadError::ClientMalformedOrClosed);
+                }
+                let size_hex = size_line
+                    .split(';')
+                    .next()
+                    .ok_or(StreamUploadError::ClientMalformedOrClosed)?
+                    .trim();
+                let chunk_size = u64::from_str_radix(size_hex, 16)
+                    .map_err(|_| StreamUploadError::ClientMalformedOrClosed)?;
+                if chunk_size == 0 {
+                    loop {
+                        let mut trailer = String::new();
+                        let t = client_reader
+                            .read_line(&mut trailer)
+                            .map_err(|_| StreamUploadError::ClientMalformedOrClosed)?;
+                        if t == 0 || trailer == "\r\n" || trailer == "\n" {
+                            break;
+                        }
+                    }
+                    write_chunk(b"0\r\n\r\n").map_err(|err| {
+                        StreamUploadError::Upstream(
+                            anyhow::Error::new(err)
+                                .context("failed terminating chunked upload to upstream"),
+                        )
+                    })?;
+                    break;
+                }
+                if total_sent
+                    .checked_add(chunk_size)
+                    .is_none_or(|t| t > max_body_bytes as u64)
+                {
+                    return Err(StreamUploadError::PayloadTooLarge);
+                }
+                let chunk_head = format!("{chunk_size:x}\r\n");
+                write_chunk(chunk_head.as_bytes()).map_err(|err| {
+                    StreamUploadError::Upstream(
+                        anyhow::Error::new(err)
+                            .context("failed writing chunk header to upstream"),
+                    )
+                })?;
+                let mut remaining = chunk_size;
+                while remaining > 0 {
+                    if stop.load(Ordering::Acquire) {
+                        return Err(StreamUploadError::Upstream(anyhow::anyhow!(
+                            "window bridge chunked upload cancelled during shutdown"
+                        )));
+                    }
+                    let to_read = remaining.min(buf.len() as u64) as usize;
+                    let read_n = client_reader
+                        .read(&mut buf[..to_read])
+                        .map_err(|_| StreamUploadError::ClientMalformedOrClosed)?;
+                    if read_n == 0 {
+                        return Err(StreamUploadError::ClientMalformedOrClosed);
+                    }
+                    write_chunk(&buf[..read_n]).map_err(|err| {
+                        StreamUploadError::Upstream(
+                            anyhow::Error::new(err)
+                                .context("failed streaming chunked upload payload to upstream"),
+                        )
+                    })?;
+                    remaining -= read_n as u64;
+                }
+                let mut crlf = [0u8; 2];
+                client_reader
+                    .read_exact(&mut crlf)
+                    .map_err(|_| StreamUploadError::ClientMalformedOrClosed)?;
+                if &crlf != b"\r\n" {
+                    return Err(StreamUploadError::ClientMalformedOrClosed);
+                }
+                write_chunk(b"\r\n").map_err(|err| {
+                    StreamUploadError::Upstream(
+                        anyhow::Error::new(err)
+                            .context("failed writing chunk trailer CRLF to upstream"),
+                    )
+                })?;
+                total_sent += chunk_size;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn forward_parsed_upstream_response<R: BufRead>(
+    client_stream: &mut TcpStream,
+    method: &str,
+    head: &crate::verified_loopback_http::ParsedHttpResponseHead,
+    upstream_reader: &mut R,
+    stop: &AtomicBool,
+    response_started: &mut bool,
+) -> Result<()> {
+    match head.framing {
+        HttpBodyFraming::NoBody => {
+            let known_head_len = if method.eq_ignore_ascii_case("HEAD") {
+                optional_single_header(&head.headers, "content-length")?
+                    .and_then(|v| v.parse::<u64>().ok())
+            } else {
+                None
+            };
+            let mut empty = std::io::empty();
+            *response_started = true;
+            write_streamed_bridge_response(
+                client_stream,
+                method,
+                head.status_code,
+                &head.headers,
+                known_head_len,
+                &mut empty,
+                stop,
+            )
+        }
+        HttpBodyFraming::ContentLength(content_len) => {
+            let mut limited = upstream_reader.take(content_len);
+            *response_started = true;
+            write_streamed_bridge_response(
+                client_stream,
+                method,
+                head.status_code,
+                &head.headers,
+                Some(content_len),
+                &mut limited,
+                stop,
+            )
+        }
+        HttpBodyFraming::Chunked => {
+            let mut chunked = ChunkedBodyReader::new(upstream_reader);
+            *response_started = true;
+            write_streamed_bridge_response(
+                client_stream,
+                method,
+                head.status_code,
+                &head.headers,
+                None,
+                &mut chunked,
+                stop,
+            )?;
+            if !chunked.finished_cleanly() {
+                bail!("chunked upstream response did not terminate cleanly");
+            }
+            Ok(())
+        }
+        HttpBodyFraming::CloseDelimited => {
+            *response_started = true;
+            write_streamed_bridge_response(
+                client_stream,
+                method,
+                head.status_code,
+                &head.headers,
+                None,
+                upstream_reader,
+                stop,
+            )
+        }
+    }
+}
+
+fn handle_streaming_upload_connection(
+    mut client_reader: BufReader<RenewingClientTcpIo<'_>>,
+    request: &ParsedClientRequestHead,
+    max_body_bytes: usize,
+    state: &WindowBridgeState,
+) {
+    let framing = match parse_client_upload_framing(&request.headers, max_body_bytes) {
+        Ok(framing) => framing,
+        Err(ClientBodyError::PayloadTooLarge) => {
+            write_simple_json_response(
+                client_reader.get_mut().tcp_mut(),
+                "413 Payload Too Large",
+                "window_bridge_payload_too_large",
+                &format!(
+                    "Request body exceeds {max_body_bytes} byte local authorized window bridge upload limit"
+                ),
+            );
+            return;
+        }
+        Err(ClientBodyError::MalformedOrClosed) => return,
+    };
+
+    let expects_continue = request.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("expect") && v.trim().eq_ignore_ascii_case("100-continue")
+    });
+    if expects_continue {
+        let _ = client_reader
+            .get_mut()
+            .tcp_mut()
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = client_reader.get_mut().tcp_mut().flush();
+    }
+
+    let upstream_is_loopback = is_loopback_host(&state.upstream.host);
+    let forward_headers = build_forward_headers(request, upstream_is_loopback);
+    let mut response_started = false;
+
+    let forward_res: std::result::Result<(), StreamUploadError> = if state.upstream.scheme == "http"
+    {
+        (|| -> std::result::Result<(), StreamUploadError> {
+            let Some(mut socket_guard) = state
+                .active_relay_sockets
+                .register_single(client_reader.get_ref().tcp_ref(), &state.stop)
+            else {
+                return Ok(());
+            };
+            let host_header = format_http_host_header(&state.upstream.host, state.upstream.port);
+            let req_head = build_streaming_upstream_request_head(
+                &request.method,
+                &request.target,
+                &host_header,
+                &forward_headers,
+                framing,
+                state,
+            )
+            .map_err(StreamUploadError::Upstream)?;
+            let upstream_reader = connect_and_verify_loopback_socket_with_hook(
+                &state.upstream.host,
+                state.upstream.port,
+                &state.expected_instance_id,
+                BRIDGE_UPSTREAM_TIMEOUT,
+                Some(&state.stop),
+                Some(&mut |upstream: &TcpStream| socket_guard.register(upstream, &state.stop)),
+            )
+            .map_err(StreamUploadError::Upstream)?;
+            if !upstream_reader.buffer().is_empty() {
+                return Err(StreamUploadError::Upstream(anyhow::anyhow!(
+                    "unexpected buffered upstream bytes after loopback /healthz verification"
+                )));
+            }
+            let mut upstream_io = CancellableTcpIo::new_renewable_idle(
+                upstream_reader.into_inner(),
+                &state.stop,
+                BRIDGE_UPSTREAM_TIMEOUT,
+            );
+            upstream_io.write_all(&req_head).map_err(|err| {
+                StreamUploadError::Upstream(
+                    anyhow::Error::new(err)
+                        .context("failed writing streamed loopback upload headers"),
+                )
+            })?;
+            stream_client_upload_body(
+                &mut client_reader,
+                framing,
+                max_body_bytes,
+                &state.stop,
+                |chunk| upstream_io.write_all(chunk),
+            )?;
+            upstream_io.flush().map_err(|err| {
+                StreamUploadError::Upstream(
+                    anyhow::Error::new(err).context("failed flushing streamed loopback upload"),
+                )
+            })?;
+
+            let mut upstream_buf = BufReader::new(RenewingClientTcpIo::new(
+                upstream_io.into_inner(),
+                &state.stop,
+                BRIDGE_UPSTREAM_TIMEOUT,
+            ));
+            let resp_head = read_http_response_head_from_reader(&mut upstream_buf, &request.method)
+                .context("failed reading loopback streaming upload response headers")
+                .map_err(StreamUploadError::Upstream)?;
+            validate_non_followed_redirect_status(resp_head.status_code, &resp_head.headers, true)
+                .map_err(StreamUploadError::Upstream)?;
+            if let Some(observed) =
+                optional_single_header(&resp_head.headers, "x-fullmag-api-instance")
+                    .map_err(StreamUploadError::Upstream)?
+            {
+                if observed != state.expected_instance_id {
+                    return Err(StreamUploadError::Upstream(anyhow::anyhow!(
+                        "loopback upstream x-fullmag-api-instance '{observed}' differs from expected '{}'",
+                        state.expected_instance_id
+                    )));
+                }
+            }
+            forward_parsed_upstream_response(
+                client_reader.get_mut().tcp_mut(),
+                &request.method,
+                &resp_head,
+                &mut upstream_buf,
+                &state.stop,
+                &mut response_started,
+            )
+            .map_err(StreamUploadError::Upstream)
+        })()
+    } else {
+        (|| -> std::result::Result<(), StreamUploadError> {
+            if state.stop.load(Ordering::Acquire) {
+                return Err(StreamUploadError::Upstream(anyhow::anyhow!(
+                    "HTTPS window bridge upload cancelled during shutdown"
+                )));
+            }
+            let tls_config = build_verified_tls_client_config()
+                .context("failed to build verified TLS configuration for HTTPS window bridge")
+                .map_err(StreamUploadError::Upstream)?;
+            let server_name = rustls_pki_types::ServerName::try_from(state.upstream.host.clone())
+                .map_err(|err| {
+                    StreamUploadError::Upstream(anyhow::anyhow!(
+                        "invalid HTTPS upstream server name: {err}"
+                    ))
+                })?;
+            let mut tls_conn = rustls::ClientConnection::new(tls_config, server_name)
+                .context("failed to create rustls ClientConnection for HTTPS window bridge")
+                .map_err(StreamUploadError::Upstream)?;
+            let host_header = format_https_host_header(&state.upstream.host, state.upstream.port);
+            let req_head = build_streaming_upstream_request_head(
+                &request.method,
+                &request.target,
+                &host_header,
+                &forward_headers,
+                framing,
+                state,
+            )
+            .map_err(StreamUploadError::Upstream)?;
+
+            let connect_deadline = Instant::now() + state.timeouts.https_connect;
+            let upstream_tcp = connect_upstream_tcp_for_tls_cancellable(
+                &state.upstream.host,
+                state.upstream.port,
+                connect_deadline,
+                &state.stop,
+            )
+            .map_err(StreamUploadError::Upstream)?;
+            let _ = upstream_tcp.set_nodelay(true);
+
+            let mut cancellable_io = CancellableTcpIo::new_fixed_deadline_at(
+                upstream_tcp,
+                &state.stop,
+                connect_deadline,
+            );
+            complete_tls_handshake_cancellable(&mut tls_conn, &mut cancellable_io)
+                .context("failed to complete verified TLS handshake for HTTPS window bridge")
+                .map_err(StreamUploadError::Upstream)?;
+
+            cancellable_io.switch_to_renewable_idle(state.timeouts.https_idle);
+            let mut tls_stream =
+                IdleRenewingTlsStream(rustls::StreamOwned::new(tls_conn, cancellable_io));
+            write_all_tls_streaming(&mut tls_stream, &req_head, &state.stop)
+                .context("failed writing verified HTTPS streaming upload headers")
+                .map_err(StreamUploadError::Upstream)?;
+            stream_client_upload_body(
+                &mut client_reader,
+                framing,
+                max_body_bytes,
+                &state.stop,
+                |chunk| write_all_tls_streaming(&mut tls_stream, chunk, &state.stop),
+            )?;
+            tls_stream.flush().map_err(|err| {
+                StreamUploadError::Upstream(
+                    anyhow::Error::new(err).context("failed flushing verified HTTPS upload"),
+                )
+            })?;
+
+            tls_stream.switch_to_fixed_deadline_at(Instant::now() + state.timeouts.https_header);
+            let mut tls_reader = BufReader::new(tls_stream);
+            let resp_head = read_http_response_head_from_reader(&mut tls_reader, &request.method)
+                .context("failed reading HTTPS window bridge upload response headers")
+                .map_err(StreamUploadError::Upstream)?;
+            validate_non_followed_redirect_status(resp_head.status_code, &resp_head.headers, true)
+                .map_err(StreamUploadError::Upstream)?;
+            if let Some(observed) =
+                optional_single_header(&resp_head.headers, "x-fullmag-api-instance")
+                    .map_err(StreamUploadError::Upstream)?
+            {
+                if observed != state.expected_instance_id {
+                    return Err(StreamUploadError::Upstream(anyhow::anyhow!(
+                        "HTTPS upstream x-fullmag-api-instance '{observed}' differs from expected '{}'",
+                        state.expected_instance_id
+                    )));
+                }
+            }
+            tls_reader
+                .get_mut()
+                .switch_to_renewable_idle(state.timeouts.https_idle);
+            forward_parsed_upstream_response(
+                client_reader.get_mut().tcp_mut(),
+                &request.method,
+                &resp_head,
+                &mut tls_reader,
+                &state.stop,
+                &mut response_started,
+            )
+            .map_err(StreamUploadError::Upstream)
+        })()
+    };
+
+    let mut client_stream = client_reader.into_inner().into_inner();
+    match forward_res {
+        Ok(()) | Err(StreamUploadError::ClientMalformedOrClosed) => {}
+        Err(StreamUploadError::PayloadTooLarge) => {
+            if !response_started && !state.stop.load(Ordering::Acquire) {
+                write_simple_json_response(
+                    &mut client_stream,
+                    "413 Payload Too Large",
+                    "window_bridge_payload_too_large",
+                    &format!(
+                        "Request body exceeds {max_body_bytes} byte local authorized window bridge upload limit"
+                    ),
+                );
+            }
+        }
+        Err(StreamUploadError::Upstream(error)) => {
+            if !response_started && !state.stop.load(Ordering::Acquire) {
+                if is_timeout_error(&error) {
+                    write_simple_json_response(
+                        &mut client_stream,
+                        "504 Gateway Timeout",
+                        "window_bridge_upstream_timeout",
+                        &format!("Pinned Fullmag API upstream timed out: {error}"),
+                    );
+                } else if is_saturated_error(&error) {
+                    write_simple_json_response(
+                        &mut client_stream,
+                        "503 Service Unavailable",
+                        "window_bridge_upstream_saturated",
+                        &format!(
+                            "Pinned Fullmag API upstream helper concurrency limit reached: {error}"
+                        ),
+                    );
+                } else {
+                    write_simple_json_response(
+                        &mut client_stream,
+                        "502 Bad Gateway",
+                        "window_bridge_upstream_failed",
+                        &format!("Pinned Fullmag API verification or forwarding failed: {error}"),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn should_strip_local_secret_header(lower_name: &str, upstream_is_loopback: bool) -> bool {
@@ -1627,34 +2307,7 @@ fn handle_http_forward(
 ) {
     let upstream_url = format!("{}{}", state.upstream.base_url(), request.target);
     let upstream_is_loopback = is_loopback_host(&state.upstream.host);
-    let mut forward_headers: Vec<(String, String)> = Vec::new();
-    for (name, value) in &request.headers {
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host"
-                | "authorization"
-                | "proxy-authorization"
-                | "x-fullmag-api-instance"
-                | "connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "content-length"
-                | "upgrade"
-                | "origin"
-                | "expect"
-        ) || should_strip_local_secret_header(&lower, upstream_is_loopback)
-        {
-            continue;
-        }
-        if lower == "cookie" {
-            if let Some(stripped) = strip_bridge_cookies(value) {
-                forward_headers.push((name.clone(), stripped));
-            }
-            continue;
-        }
-        forward_headers.push((name.clone(), value.clone()));
-    }
+    let forward_headers = build_forward_headers(request, upstream_is_loopback);
 
     let body_slice = (!request_body.is_empty()).then_some(request_body);
     let mut response_started = false;

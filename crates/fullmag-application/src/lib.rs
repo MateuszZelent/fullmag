@@ -137,8 +137,8 @@ pub use project::{
     CURRENT_SCENE_SCHEMA,
 };
 pub use repository::{
-    DurabilityGuarantee, ProjectRepository, RepositoryCommitRequest, RepositoryCommitResult,
-    RepositoryOpenResult,
+    CommitOverwritePolicy, DurabilityGuarantee, ProjectRepository, RepositoryCommitRequest,
+    RepositoryCommitResult, RepositoryOpenResult,
 };
 pub use run_spec::{
     ImmutableAssetReference, ProjectSnapshot, RequestedExecution, RequestedResourceBudget,

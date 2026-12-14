@@ -2,7 +2,9 @@ use crate::project::{
     DefinitionRevision, MigrationReport, ProjectEnvelope, ProjectId, ProjectSource, ProjectTarget,
     CURRENT_PROJECT_SCHEMA, CURRENT_SCENE_SCHEMA,
 };
-use crate::repository::{DurabilityGuarantee, ProjectRepository, RepositoryCommitRequest};
+use crate::repository::{
+    CommitOverwritePolicy, DurabilityGuarantee, ProjectRepository, RepositoryCommitRequest,
+};
 use std::fmt;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,6 +105,7 @@ pub struct SaveAsProjectRequest {
     pub target: ProjectTarget,
     pub project_id: Option<ProjectId>,
     pub client_intent_id: Option<String>,
+    pub overwrite_policy: CommitOverwritePolicy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -406,6 +409,11 @@ where
         let expected_project_id = envelope.definition.project_id.clone();
         let expected_revision = envelope.definition.revision;
         let expected_target = target.clone();
+        let overwrite_policy = if persisted_revision.is_some() {
+            CommitOverwritePolicy::UpdateExistingSameProject
+        } else {
+            CommitOverwritePolicy::CreateOnly
+        };
         let result = self
             .repository
             .commit(RepositoryCommitRequest {
@@ -415,6 +423,7 @@ where
                 expected_revision: persisted_revision,
                 client_intent_id: request.client_intent_id,
                 save_as: false,
+                overwrite_policy,
             })
             .map_err(ApplicationError::repository)?;
         self.apply_commit_result(
@@ -469,6 +478,7 @@ where
                 expected_revision: None,
                 client_intent_id,
                 save_as: false,
+                overwrite_policy: CommitOverwritePolicy::CreateOnly,
             })
             .map_err(ApplicationError::repository)?;
         self.apply_commit_result(
@@ -484,7 +494,7 @@ where
         &mut self,
         request: SaveAsProjectRequest,
     ) -> Result<SaveReceipt, ApplicationError<R::Error>> {
-        let (envelope, previous_project_id) = {
+        let (envelope, previous_project_id, same_target, persisted_revision) = {
             let context = self
                 .current
                 .as_ref()
@@ -499,16 +509,43 @@ where
                 .envelope
                 .validate_for_save()
                 .map_err(ApplicationError::invalid_definition)?;
-            if context.target.as_ref() == Some(&request.target) {
-                return Err(ApplicationError::invalid_request(
-                    "Save As target must differ from the current project target",
-                ));
-            }
+            let same_target = context.target.as_ref() == Some(&request.target);
             (
                 context.envelope.clone(),
                 context.envelope.definition.project_id.clone(),
+                same_target,
+                context.persisted_revision,
             )
         };
+        if same_target {
+            match request.overwrite_policy {
+                CommitOverwritePolicy::CreateOnly => {
+                    return Err(ApplicationError::invalid_request(
+                        "Save As target must differ from the current project target",
+                    ));
+                }
+                CommitOverwritePolicy::UpdateExistingSameProject
+                | CommitOverwritePolicy::ReplaceExistingWritableProject => {
+                    if let Some(requested_id) = request.project_id.as_ref() {
+                        if requested_id != &previous_project_id {
+                            return Err(ApplicationError::invalid_request(
+                                "Save As onto the current project target must preserve the existing project id",
+                            ));
+                        }
+                    }
+                    return self.save(SaveProjectRequest {
+                        target: Some(request.target),
+                        expected_revision: persisted_revision,
+                        client_intent_id: request.client_intent_id,
+                    });
+                }
+            }
+        }
+        if request.overwrite_policy == CommitOverwritePolicy::UpdateExistingSameProject {
+            return Err(ApplicationError::invalid_request(
+                "Save As to a different target requires CreateOnly or ReplaceExistingWritableProject",
+            ));
+        }
         let new_project_id = request.project_id.unwrap_or_default();
         if new_project_id == previous_project_id {
             return Err(ApplicationError::invalid_request(
@@ -534,6 +571,7 @@ where
                 expected_revision: None,
                 client_intent_id: request.client_intent_id,
                 save_as: true,
+                overwrite_policy: request.overwrite_policy,
             })
             .map_err(ApplicationError::repository)?;
         self.apply_commit_result(

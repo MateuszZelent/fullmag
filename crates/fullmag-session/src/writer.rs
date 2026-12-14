@@ -401,7 +401,7 @@ fn hostname() -> Result<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LocalFilesystemKind {
+pub enum LocalFilesystemKind {
     LinuxExtFamily,
     LinuxXfs,
     LinuxBtrfs,
@@ -442,7 +442,7 @@ fn nearest_existing_ancestor(root: &Path) -> Result<PathBuf> {
     }
 }
 
-pub(crate) fn classify_local_filesystem(root: &Path) -> Result<LocalFilesystemKind> {
+pub fn classify_local_filesystem(root: &Path) -> Result<LocalFilesystemKind> {
     let existing = nearest_existing_ancestor(root)?;
     #[cfg(target_os = "linux")]
     {

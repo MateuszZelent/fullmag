@@ -60,7 +60,7 @@ pub mod task_cancellation;
 mod typed_documents;
 pub mod types;
 mod worker_inbox;
-mod writer;
+pub mod writer;
 pub use development_owner::publish_managed_owner_record;
 pub use development_restart_transport::{
     RestartRequest, RestartResult, RestartResultState, publish_request, publish_result,
@@ -80,9 +80,10 @@ pub use durability::{
     WriterReleaseUnconfirmed, durability_capability, publish_directory,
 };
 pub use fms::{
-    FmsPreflight, FmsStagedPreflight, PackOptions, inspect_fms, pack_fms, pack_fms_file,
-    pack_fms_with_accepted_provenance, preflight_fms, preflight_fms_staged, unpack_fms,
-    unpack_fms_for_visualization, unpack_fms_staged, unpack_fms_staged_readonly,
+    FmsPreflight, FmsStagedPreflight, PackOptions, StagedExportDurability, inspect_fms, pack_fms,
+    pack_fms_file, pack_fms_via_local_staging_to_target, pack_fms_with_accepted_provenance,
+    preflight_fms, preflight_fms_staged, unpack_fms, unpack_fms_for_visualization,
+    unpack_fms_staged, unpack_fms_staged_readonly,
 };
 pub use store::{
     ACCEPTED_RUN_START_POLICY_KEY, AcceptedRunStartRelease, CheckpointStillReferenced,
