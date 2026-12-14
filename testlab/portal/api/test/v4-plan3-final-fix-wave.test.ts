@@ -778,3 +778,517 @@ test("Critical #1 E2E: GuardianSuite multi-stage accumulation -> PlaywrightUiExe
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Regression: composeUiAttemptVerdict stays monotonic and never upgrades evaluateThreePartVerdict failed/incomplete on interface_and_solver UI attempts", () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "fmv-p3-ui-3part-"));
+  const store = new TestLabStore({
+    dbPath: path.join(tmpDir, "hub.sqlite"),
+    artifactsDir: path.join(tmpDir, "artifacts"),
+  });
+  const commitSha = "c".repeat(40);
+
+  try {
+    store.createScenarioDraft({
+      scenario_id: "ui-solver-3part-gate",
+      title: "UI + Solver Three-Part Monotonicity Gate",
+      goal: "Ensure composeUiAttemptVerdict never upgrades PRECISION_MISMATCH or blocked_by_fidelity",
+      mode: "ui",
+      ui_scope: "interface_and_solver",
+      target: "fullmag-control-room",
+      profile: "fullmag-chromium",
+      catalog_tier: "release_gate",
+      entrypoint_source: 'import { test } from "@playwright/test";\ntest("ui+solver", async () => {});\n',
+      ui_guardian_policy: {
+        quick_on_every_stage: true,
+        fail_on_warning: false,
+      },
+      steps: [{ step_id: "stage_1", action: "Run solver from workspace" }],
+      assertions: [
+        {
+          assertion_id: "shell_visible",
+          step_id: "stage_1",
+          kind: "ui.visible",
+          locator: { test_id: "control-room-shell" },
+          expected: true,
+        },
+        {
+          assertion_id: "solver_done",
+          step_id: "stage_1",
+          kind: "solver.completed",
+        },
+      ],
+    });
+
+    store.registerWorker({
+      worker_id: "worker-ui-3part",
+      worker_type: "runner-ui",
+      supported_modes: ["ui"],
+      capabilities: [
+        "chromium",
+        "playwright",
+        "trace-zip",
+        "solver-evidence-read",
+        "contract-v1",
+      ],
+      environment_ids: ["env-fullmag-ui"],
+    });
+
+    const requestedSpec = {
+      engine: "fullmag" as const,
+      discretization: "fdm" as const,
+      device: "cpu" as const,
+      precision: "double" as const,
+      execution_mode: "in_house" as const,
+    };
+
+    const runUiSolverAttempt = (opts: {
+      targetCommit: string;
+      resolvedPrecision?: "double" | "single" | null;
+      stagePrecision?: "double" | "single";
+      stageFallbackOccurred?: boolean;
+      unsupportedReason?: string;
+      explicitFidelityStatus?: "verified" | "blocked_by_fidelity";
+      visualHygiene: "clean" | "failed";
+    }) => {
+      const enq = store.enqueueRun({
+        scenario_id: "ui-solver-3part-gate",
+        environment_id: "env-fullmag-ui",
+        target_commit: opts.targetCommit,
+        requested_lane: "fdm_cpu",
+        requested_solver_spec: requestedSpec,
+        force_rerun: true,
+      });
+      const claim = store.claimNextAttempt({
+        worker_id: "worker-ui-3part",
+        worker_type: "runner-ui",
+        supported_modes: ["ui"],
+        capabilities: [
+          "chromium",
+          "playwright",
+          "trace-zip",
+          "solver-evidence-read",
+          "contract-v1",
+        ],
+        environment_ids: ["env-fullmag-ui"],
+      });
+      assert.ok(claim, "Expected UI+solver attempt to be claimable");
+      void enq;
+
+      return store.completeWorkerAttempt(claim.attempt_id, {
+        worker_id: "worker-ui-3part",
+        lease_token: claim.lease_token,
+        lease_generation: claim.lease_generation,
+        status: "completed",
+        solver_completed: true,
+        solver_exit_code: 0,
+        executed_commit_sha: opts.targetCommit,
+        build_identity: {
+          git_commit: opts.targetCommit,
+          worktree_state: "clean",
+          built_at_utc: "2026-12-14T00:00:00Z",
+          source_snapshot_sha256: "d".repeat(64),
+          product_version: "0.4.0",
+        },
+        target_execution_id: "native_fdm_run_01",
+        resolved_profile: "fullmag-chromium",
+        resolved_lane: "fdm_cpu",
+        ...(opts.resolvedPrecision
+          ? {
+              resolved_solver_spec: {
+                ...requestedSpec,
+                precision: opts.resolvedPrecision,
+              },
+            }
+          : {}),
+        ...(opts.stagePrecision || opts.stageFallbackOccurred !== undefined
+          ? {
+              stages_provenance: [
+                {
+                  stage_index: 1,
+                  stage_id: "stage_1",
+                  study_kind: "Relaxation",
+                  discretization: "fdm",
+                  device: "cpu",
+                  precision: opts.stagePrecision ?? "double",
+                  execution_mode: "in_house",
+                  fallback_occurred: Boolean(opts.stageFallbackOccurred),
+                },
+              ],
+            }
+          : {}),
+        ...(opts.unsupportedReason ? { unsupported_reason: opts.unsupportedReason } : {}),
+        ...(opts.explicitFidelityStatus
+          ? { fidelity_status: opts.explicitFidelityStatus }
+          : {}),
+        solver_duration_ms: 120,
+        telemetry: {
+          target_execution_id: "native_fdm_run_01",
+          telemetry_complete: true,
+          missing_required_metrics: [],
+          cpu_time_s: 0.25,
+          ram_peak_bytes: 128 * 1024 * 1024,
+        },
+        evidence: [
+          {
+            assertion_id: "shell_visible",
+            producer_id: "runner-ui-observer",
+            target_execution_id: "native_fdm_run_01",
+            kind: "ui.visible",
+            artifact_path: null,
+            artifact_sha256: null,
+            reference_id: null,
+            expected: true,
+            observed: true,
+            deviation: null,
+            passed: true,
+            observed_at: "2026-12-14T00:00:01Z",
+          },
+        ],
+        functional_verdict: "passed",
+        visual_hygiene: opts.visualHygiene,
+        guardian_summary: {
+          visual_hygiene: opts.visualHygiene,
+          failed_count: opts.visualHygiene === "failed" ? 1 : 0,
+          warning_count: 0,
+          stage_ids: ["stage_1"],
+        },
+      });
+    };
+
+    // Control: matching double precision + clean Guardian -> passed
+    const controlSha = "e".repeat(40);
+    const control = runUiSolverAttempt({
+      targetCommit: controlSha,
+      resolvedPrecision: "double",
+      visualHygiene: "clean",
+    });
+    assert.equal(control.run.verdict, "passed");
+    assert.equal(control.attempt?.verdict, "passed");
+
+    // 1a. Stage-level PRECISION_MISMATCH + STAGE_FALLBACK_OCCURRED (where portalUiAssertionVerdict === "passed",
+    //     functionalVerdict === "passed", visualHygiene === "clean", and ONLY evaluateThreePartVerdict fails) MUST stay "failed"!
+    const stageMismatchSha = "f".repeat(40);
+    const stageMismatch = runUiSolverAttempt({
+      targetCommit: stageMismatchSha,
+      resolvedPrecision: "double",
+      stagePrecision: "single",
+      stageFallbackOccurred: true,
+      visualHygiene: "clean",
+    });
+    assert.equal(stageMismatch.run.verdict, "failed");
+    assert.equal(stageMismatch.attempt?.verdict, "failed");
+    assert.equal(stageMismatch.result?.verdict, "failed");
+    assert.equal(stageMismatch.run.execution_status, "failed");
+    assert.equal(stageMismatch.run.physics_verdict, "failed");
+    assert.equal(stageMismatch.run.functional_verdict, "failed");
+    assert.equal(stageMismatch.run.visual_hygiene, "clean");
+    assert.ok(stageMismatch.result?.verification_reasons.includes("PRECISION_MISMATCH"));
+    assert.ok(stageMismatch.result?.verification_reasons.includes("STAGE_FALLBACK_OCCURRED"));
+
+    // 1b. Top-level resolved_solver_spec PRECISION_MISMATCH ("double" -> "single") with functionalVerdict: "passed" & visualHygiene: "clean" MUST stay "failed"
+    const mismatch = runUiSolverAttempt({
+      targetCommit: commitSha,
+      resolvedPrecision: "single",
+      visualHygiene: "clean",
+    });
+    assert.equal(mismatch.run.verdict, "failed");
+    assert.equal(mismatch.attempt?.verdict, "failed");
+    assert.equal(mismatch.result?.verdict, "failed");
+    assert.equal(mismatch.run.execution_status, "failed");
+    assert.equal(mismatch.run.physics_verdict, "failed");
+    assert.equal(mismatch.run.functional_verdict, "failed");
+    assert.equal(mismatch.run.visual_hygiene, "clean");
+    assert.ok(mismatch.result?.verification_reasons.includes("PRECISION_MISMATCH"));
+
+    const qualOnMismatch = evaluateReleaseQualification(store, { gitCommit: stageMismatchSha });
+    assert.equal(qualOnMismatch.ok, false);
+    assert.ok(
+      qualOnMismatch.blocked_gates.some(
+        (g) => g.scenario_id === "ui-solver-3part-gate" && g.reason === "VERDICT_NOT_PASSED",
+      ),
+    );
+
+    // 2. blocked_by_fidelity with clean UI stays "incomplete" / "blocked_by_fidelity" (not "passed" and not "failed")
+    const blockedClean = runUiSolverAttempt({
+      targetCommit: "1".repeat(40),
+      resolvedPrecision: "double",
+      explicitFidelityStatus: "blocked_by_fidelity",
+      visualHygiene: "clean",
+    });
+    assert.equal(blockedClean.run.verdict, "incomplete");
+    assert.equal(blockedClean.attempt?.verdict, "incomplete");
+    assert.equal(blockedClean.result?.verdict, "incomplete");
+    assert.equal(blockedClean.run.fidelity_status, "blocked_by_fidelity");
+    assert.equal(blockedClean.run.physics_verdict, "blocked_by_fidelity");
+    assert.equal(blockedClean.run.functional_verdict, "passed");
+
+    // 3. blocked_by_fidelity + visual_hygiene: "failed" tightens monotonically to "failed"
+    const blockedFailedVisual = runUiSolverAttempt({
+      targetCommit: "2".repeat(40),
+      resolvedPrecision: "double",
+      explicitFidelityStatus: "blocked_by_fidelity",
+      visualHygiene: "failed",
+    });
+    assert.equal(blockedFailedVisual.run.verdict, "failed");
+    assert.equal(blockedFailedVisual.result?.verdict, "failed");
+    assert.ok(blockedFailedVisual.result?.verification_reasons.includes("VISUAL_HYGIENE_FAILED"));
+
+    // 4. UNSUPPORTED_COMBINATION & MISSING_RESOLVED_SOLVER_SPEC with clean UI stay "incomplete" (never upgraded to "passed")
+    const unsupportedComb = runUiSolverAttempt({
+      targetCommit: "4".repeat(40),
+      resolvedPrecision: "double",
+      unsupportedReason: "FEM GPU hybrid demag unsupported on target adapter",
+      visualHygiene: "clean",
+    });
+    assert.equal(unsupportedComb.run.verdict, "incomplete");
+    assert.equal(unsupportedComb.result?.verdict, "incomplete");
+    assert.ok(
+      unsupportedComb.result?.verification_reasons.some((r) =>
+        r.startsWith("UNSUPPORTED_COMBINATION"),
+      ),
+    );
+
+    const missingSpec = runUiSolverAttempt({
+      targetCommit: "3".repeat(40),
+      resolvedPrecision: null,
+      visualHygiene: "clean",
+    });
+    assert.equal(missingSpec.run.verdict, "incomplete");
+    assert.equal(missingSpec.result?.verdict, "incomplete");
+    assert.ok(
+      missingSpec.result?.verification_reasons.includes("MISSING_RESOLVED_SOLVER_SPEC"),
+    );
+  } finally {
+    store.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Regression: closing a Mode B UI recorder session while build_up is 'claimed' defers cleanup until completeProvisionJob supplies slot_id", async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "fmv-p3-defer-cleanup-"));
+  const store = new TestLabStore({
+    dbPath: path.join(tmpDir, "hub.sqlite"),
+    artifactsDir: path.join(tmpDir, "artifacts"),
+  });
+  const server = createPortalServer({
+    store,
+    authMode: "none",
+    provisionerToken: "prov-eos-secret",
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const masterSha = "9".repeat(40);
+
+  try {
+    const alice = store.upsertGitHubUser({ github_id: 950, github_login: "alice-defer" });
+    const recorderToken = store.createApiToken({
+      owner_user_id: alice.user_id,
+      label: "alice-defer-rec",
+      scopes: ["ui:recorder"],
+    });
+
+    const uiDraft = store.createScenarioDraft({
+      scenario_id: "ui-mode-b-claimed-close",
+      title: "Mode B Deferred Cleanup While Build-Up Claimed",
+      goal: "Ensure closing session during in-flight build_up waits for slot_id before enqueuing cleanup",
+      mode: "ui",
+      ui_scope: "interface_only",
+      target: "fullmag-control-room",
+      profile: "fullmag-chromium",
+      entrypoint_source: 'import { test } from "@playwright/test";\ntest("x", async () => {});\n',
+      steps: [{ step_id: "stage_1", action: "Open" }],
+      assertions: [
+        {
+          assertion_id: "a1",
+          step_id: "stage_1",
+          kind: "ui.visible",
+          locator: { test_id: "root" },
+          expected: true,
+        },
+      ],
+    });
+
+    store.upsertRunnerNode({
+      node_id: "eos",
+      hostname: "eos.lan",
+      display_name: "EOS Workstation",
+      main_repo: "/repo/fullmag",
+      checkouts: [],
+      capabilities: ["docker", "nvidia-gpu", "slot-pool"],
+      gpu_available: true,
+      gpu_devices: [],
+    });
+    store.upsertRemoteRef({
+      ref_name: "master",
+      ref_kind: "branch",
+      commit_sha: masterSha,
+      commit_date: "2026-12-14T00:00:00Z",
+      commit_title: "Head on master",
+      source: "provisioner_git",
+    });
+
+    const createRes = await fetch(`${baseUrl}/api/ui-recorder/sessions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${recorderToken.rawToken}`,
+      },
+      body: JSON.stringify({
+        scenario_id: uiDraft.scenario_id,
+        mode: "remote_stream",
+        environment_id: "env-fullmag-ui",
+        webgl_profile: "swiftshader",
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdBody = (await createRes.json()) as {
+      session: { recorder_session_id: string; slot_id: string | null };
+    };
+    const recId = createdBody.session.recorder_session_id;
+    assert.equal(createdBody.session.slot_id, null);
+
+    // 1. Provisioner claims build_up (cold slot build starts; slot_id is still null)
+    const buildUpJob = store.claimNextProvisionJob({
+      node_id: "eos",
+      lanes: ["build_up"],
+      claimed_by: "prov-eos",
+    });
+    assert.ok(buildUpJob);
+    assert.equal(buildUpJob.status, "claimed");
+    assert.equal(buildUpJob.slot_id, null);
+
+    // 2. Operator closes session WHILE build_up is 'claimed' -> MUST NOT enqueue premature slot_id:null cleanup!
+    const delRes = await fetch(`${baseUrl}/api/ui-recorder/sessions/${recId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${recorderToken.rawToken}` },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(store.getUiRecorderSession(recId)?.status, "closed");
+
+    const prematureCleanup = store.claimNextProvisionJob({
+      node_id: "eos",
+      lanes: ["cleanup"],
+      claimed_by: "prov-eos",
+    });
+    assert.equal(
+      prematureCleanup,
+      null,
+      "Must NOT enqueue a premature slot_id:null cleanup job while build_up is still claimed",
+    );
+
+    // 3. In-flight build_up completes via fullmag-provisioner -> completeProvisionJob records slot_id and immediately enqueues cleanup!
+    const slotRoot = path.join(tmpDir, "slot-root");
+    const mainRepo = path.join(slotRoot, "fullmag");
+    mkdirSync(mainRepo, { recursive: true });
+    const attachedPairs: string[] = [];
+    const detachedPairs: string[] = [];
+
+    const slotPool = new SlotPoolManager({
+      mainRepo,
+      projectRoot: slotRoot,
+      nodeId: "eos",
+      maxSlots: 2,
+      diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
+      execCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      checkReadiness: async ({ commitSha }: { commitSha: string }) => ({
+        cleanGit: true,
+        backendCommitSha: commitSha,
+        frontendHttpOk: true,
+      }),
+    });
+    const networkRegistry = new RefcountedNetworkRegistry({
+      stateFile: path.join(tmpDir, "network-attachments.json"),
+      dockerExec: async (args: string[]) => {
+        if (args[0] === "network" && args[1] === "connect") {
+          attachedPairs.push(`${args[3]}@${args[2]}`);
+        } else if (args[0] === "network" && args[1] === "disconnect") {
+          detachedPairs.push(`${args[args.length - 1]}@${args[args.length - 2]}`);
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    const provCtx = {
+      nodeId: "eos",
+      claimedBy: "prov-eos",
+      repoDir: mainRepo,
+      projectRoot: slotRoot,
+      slotPool,
+      networkRegistry,
+      attemptToSlot: new Map<string, string>(),
+      runnerUiContainer: "fullmagvalid-runner-ui",
+      runnerSolverContainer: "fullmagvalid-runner-solver",
+      jobHeartbeatMs: 60_000,
+      execCmd: async (_bin: string, args: string[]) => {
+        if (args[0] === "ps") {
+          return {
+            exitCode: 0,
+            stdout: [
+              "fullmag-worktree-valid-slot-1-frontend-1\tUp 2m (healthy)\t0.0.0.0:18080->8080/tcp\tfullmag-worktree-valid-slot-1\tfullmag-worktree-valid-slot-1_default",
+              "fullmag-worktree-valid-slot-1-backend-1\tUp 2m (healthy)\t\tfullmag-worktree-valid-slot-1\tfullmag-worktree-valid-slot-1_default",
+            ].join("\n"),
+            stderr: "",
+          };
+        }
+        if (args[0] === "inspect") {
+          const targetName = args[args.length - 1] ?? "";
+          const ip = targetName.includes("frontend") ? "172.28.0.10" : "172.28.0.11";
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              "fullmag-worktree-valid-slot-1_default": { IPAddress: ip },
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      portalRequest: async (apiPath: string, body: unknown) => {
+        const res = await fetch(`${baseUrl}${apiPath}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer prov-eos-secret",
+          },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => ({}));
+        return { status: res.status, data };
+      },
+    };
+
+    await executeBuildUpOrExecJob(buildUpJob, provCtx);
+    assert.equal(slotPool.getSlot("valid-slot-1")?.state, "leased");
+    assert.equal(store.getUiRecorderSession(recId)?.status, "closed");
+    assert.equal(store.getUiRecorderSession(recId)?.slot_id, "valid-slot-1");
+
+    const deferredCleanupJob = store.claimNextProvisionJob({
+      node_id: "eos",
+      lanes: ["cleanup"],
+      claimed_by: "prov-eos",
+    });
+    assert.ok(
+      deferredCleanupJob,
+      "Expected completeProvisionJob to immediately enqueue deferred cleanup once slot_id is known",
+    );
+    assert.equal(deferredCleanupJob.slot_id, "valid-slot-1");
+    assert.equal(deferredCleanupJob.payload.kind, "ui_recorder_session");
+    assert.equal(deferredCleanupJob.payload.recorder_session_id, recId);
+    assert.equal(deferredCleanupJob.payload.slot_id, "valid-slot-1");
+    assert.equal(
+      deferredCleanupJob.payload.attached_network,
+      "fullmag-worktree-valid-slot-1_default",
+    );
+
+    await executeCleanupJob(deferredCleanupJob, provCtx);
+    assert.deepEqual(attachedPairs, ["fullmagvalid-runner-ui@fullmag-worktree-valid-slot-1_default"]);
+    assert.deepEqual(detachedPairs, ["fullmagvalid-runner-ui@fullmag-worktree-valid-slot-1_default"]);
+    assert.equal(slotPool.getSlot("valid-slot-1")?.state, "warm_idle");
+    assert.equal(slotPool.getSlot("valid-slot-1")?.leased_recorder_session_id, null);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    store.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

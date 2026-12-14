@@ -9754,6 +9754,7 @@ export class TestLabStore {
         }
       }
 
+      const preUiVerdict: Verdict = finalVerdict;
       let persistedFunctionalVerdict: string | null = null;
       let persistedVisualHygiene: VisualHygieneVerdict | null = null;
       let persistedGuardianSummaryJson: string | null = null;
@@ -9778,11 +9779,11 @@ export class TestLabStore {
             : "not_applicable";
 
         const uiExecutionStatus =
-          req.status === "cancelled"
+          req.status === "cancelled" || threePart.executionStatus === "cancelled"
             ? ("cancelled" as const)
-            : finalVerdict === "timed_out"
+            : preUiVerdict === "timed_out" || threePart.executionStatus === "timed_out"
               ? ("timed_out" as const)
-              : finalVerdict === "infra_error"
+              : preUiVerdict === "infra_error" || threePart.executionStatus === "infra_error"
                 ? ("infra_error" as const)
                 : ("completed" as const);
 
@@ -9797,9 +9798,11 @@ export class TestLabStore {
         if (uiExecutionStatus !== "completed") {
           effectiveFunctionalVerdict = reqFunc === "failed" ? "failed" : "incomplete";
         } else if (
+          preUiVerdict === "failed" ||
           laneMismatch ||
+          threePart.overallVerdict === "failed" ||
+          threePart.executionStatus === "failed" ||
           threePart.fidelityStatus === "diverged" ||
-          threePart.fidelityStatus === "blocked_by_fidelity" ||
           portalUiAssertionVerdict === "failed" ||
           reqFunc === "failed"
         ) {
@@ -9810,9 +9813,9 @@ export class TestLabStore {
           effectiveFunctionalVerdict = "passed";
         } else {
           effectiveFunctionalVerdict =
-            finalVerdict === "passed"
+            preUiVerdict === "passed"
               ? "passed"
-              : finalVerdict === "incomplete"
+              : preUiVerdict === "incomplete"
                 ? "incomplete"
                 : "failed";
         }
@@ -9834,15 +9837,20 @@ export class TestLabStore {
           req.guardian_summary !== undefined;
 
         if (hasExplicitUiVerdictAxes && uiExecutionStatus === "completed") {
-          if (
-            threePart.fidelityStatus === "diverged" ||
-            threePart.fidelityStatus === "blocked_by_fidelity" ||
-            laneMismatch
-          ) {
-            finalVerdict = "failed";
-          } else {
-            finalVerdict = composedUi.verdict;
-          }
+          const uiVerdictRank: Readonly<Record<Verdict, number>> = {
+            passed: 0,
+            incomplete: 1,
+            failed: 2,
+            timed_out: 3,
+            infra_error: 4,
+            cancelled: 5,
+          };
+          const normalizedComposedVerdict: Verdict =
+            (composedUi.verdict as string) === "canceled" ? "cancelled" : composedUi.verdict;
+          finalVerdict =
+            uiVerdictRank[normalizedComposedVerdict] > uiVerdictRank[preUiVerdict]
+              ? normalizedComposedVerdict
+              : preUiVerdict;
           for (const code of composedUi.reasonCodes) {
             if (!evaluationReasons.includes(code)) {
               evaluationReasons.push(code);
@@ -20947,20 +20955,39 @@ export class TestLabStore {
             /^[0-9a-f]{40}$/i.test(resObj.commit_sha.trim())
               ? resObj.commit_sha.trim().toLowerCase()
               : null;
-          this.db
+          const recorderRow = this.db
             .prepare(
-              `UPDATE ui_recorder_sessions
-                  SET slot_id = COALESCE(?, slot_id),
-                      target_commit_sha = CASE
-                        WHEN ? IS NOT NULL AND (target_commit_sha = '' OR UPPER(target_commit_sha) = 'HEAD')
-                        THEN ?
-                        ELSE target_commit_sha
-                      END,
-                      updated_at = ?
-                WHERE recorder_session_id = ?
-                  AND status NOT IN ('closed', 'failed')`,
+              "SELECT status, node_id, slot_id FROM ui_recorder_sessions WHERE recorder_session_id = ?",
             )
-            .run(resolvedSlotId, resolvedCommitSha, resolvedCommitSha, now, recorderSessionId);
+            .get(recorderSessionId) as
+            | {
+                readonly status: string;
+                readonly node_id: string;
+                readonly slot_id: string | null;
+              }
+            | undefined;
+          if (recorderRow) {
+            this.db
+              .prepare(
+                `UPDATE ui_recorder_sessions
+                    SET slot_id = COALESCE(?, slot_id),
+                        target_commit_sha = CASE
+                          WHEN ? IS NOT NULL AND (target_commit_sha = '' OR UPPER(target_commit_sha) = 'HEAD')
+                          THEN ?
+                          ELSE target_commit_sha
+                        END,
+                        updated_at = ?
+                  WHERE recorder_session_id = ?`,
+              )
+              .run(resolvedSlotId, resolvedCommitSha, resolvedCommitSha, now, recorderSessionId);
+            if (recorderRow.status === "closed" || recorderRow.status === "failed") {
+              this.enqueueRecorderSessionCleanupIfNeeded(
+                recorderSessionId,
+                current.node_id || recorderRow.node_id,
+                resolvedSlotId ?? recorderRow.slot_id,
+              );
+            }
+          }
         } else {
           this.db
             .prepare(
@@ -22320,7 +22347,12 @@ export class TestLabStore {
         );
         return;
       }
-      if (buildUpJob.status !== "completed" && buildUpJob.status !== "claimed") {
+      if (buildUpJob.status === "claimed") {
+        // Defer cleanup until completeProvisionJob finishes the in-flight build_up
+        // and supplies the leased slot_id / attached_network.
+        return;
+      }
+      if (buildUpJob.status !== "completed") {
         return;
       }
       const resObj = buildUpJob.result ?? {};
@@ -22346,7 +22378,7 @@ export class TestLabStore {
           ? resObj.ephemeral_dir.trim()
           : null;
 
-      if (!resolvedSlotId && !attachedNetwork && !ephemeralDir && buildUpJob.status !== "claimed") {
+      if (!resolvedSlotId && !attachedNetwork && !ephemeralDir) {
         return;
       }
 
