@@ -82,6 +82,12 @@ Invoke-RestMethod 'https://valid.fullmag.mzelent.pl:8443/api/health' | Select-Ob
 
 Po udanym wdrożeniu `state` ma wartość `succeeded`, a `hub_commit_sha` jest taki sam jak `target_sha`. Przy wycofaniu widoczny jest SHA przywróconej wersji. Podczas diagnostyki zachowaj `app-prev`, katalogi nieudanych prób w `staging` i kopie SQLite.
 
+### Wznowienie przerwanej podmiany
+
+Jeżeli zadanie zostało przerwane w stanie `swapping` lub `verifying`, zachowaj `data\update-status.json`, wskazaną w nim kopię SQLite oraz katalogi aplikacji. Sprawdź stan zadania i blokadę wdrożenia. Gdy poprzednie zadanie już nie działa, a blokada została zwolniona, jako administrator uruchom `Start-ScheduledTask -TaskName 'FullMagValid-Updater'`. Samo uruchomienie serwera może połączyć niewłaściwe wersje aplikacji i bazy.
+
+Aktualizator kończy przerwaną operację przed pobraniem kolejnego wydania. Podczas odzyskiwania zachowuje SHA i ścieżkę kopii. Jeżeli przywrócenie wymaga brakującej lub uszkodzonej kopii, zatrzymuje się przed uruchomieniem poprzedniej aplikacji. Szczegóły zapisuje w `logs\updater.log`. Po zakończeniu sprawdź stan i oba adresy API poleceniami powyżej. Stan `rolled_back` oznacza sprawdzoną poprzednią wersję. Stan `succeeded` potwierdza wersję docelową.
+
 ### Limit czasu aktualizacji w Windows
 
 Pełny instalator ustawia limit **60 minut** dla zadania `FullMagValid-Updater`. Zadania `FullMagValid-Backup` i `FullMagValid-WSL-Firewall` zachowują limit 30 minut. Aktualizacja z panelu odświeża skrypt, ale pozostawia ustawienia Harmonogramu zadań bez zmian.

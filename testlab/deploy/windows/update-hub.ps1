@@ -478,7 +478,7 @@ function Restore-InterruptedHub([string]$RootPath, [int]$Port, [string]$Interrup
     if (-not (Test-Path -LiteralPath $live)) {
         Write-UpdaterLog "Recovering app-prev after an interrupted directory swap."
         Stop-HubServerProcess -RootPath $RootPath
-        if ($BackupFile -and $DbPath -and (Test-Path -LiteralPath $BackupFile -PathType Leaf)) {
+        if ($BackupFile) {
             Restore-PreUpdateSqliteDatabase -BackupPath $BackupFile -DbPath $DbPath
         }
         Restore-PreviousHub -RootPath $RootPath -Port $Port
@@ -491,7 +491,7 @@ function Restore-InterruptedHub([string]$RootPath, [int]$Port, [string]$Interrup
     if ($expected -eq $InterruptedTarget -and (Test-Path -LiteralPath (Join-Path $RootPath "app-prev"))) {
         $script:TargetSha = $InterruptedTarget
         Stop-HubServerProcess -RootPath $RootPath
-        if ($BackupFile -and $DbPath -and (Test-Path -LiteralPath $BackupFile -PathType Leaf)) {
+        if ($BackupFile) {
             Restore-PreUpdateSqliteDatabase -BackupPath $BackupFile -DbPath $DbPath
         }
         Restore-PreviousHub -RootPath $RootPath -Port $Port -FailedSha $InterruptedTarget
@@ -793,7 +793,7 @@ function Switch-HubBuild(
             if ($previousMoved) {
                 $failedSha = if ($candidateMoved) { $TargetSha } else { $null }
                 Stop-HubServerProcess -RootPath $RootPath
-                if ($backupFile -and $dbPath -and (Test-Path -LiteralPath $backupFile -PathType Leaf)) {
+                if ($backupFile) {
                     Restore-PreUpdateSqliteDatabase -BackupPath $backupFile -DbPath $dbPath
                 }
                 Restore-PreviousHub -RootPath $RootPath -Port $Port -FailedSha $failedSha
@@ -801,6 +801,7 @@ function Switch-HubBuild(
                 throw "Installed version failed its healthcheck."
             }
         } catch {
+            $script:RecoveryPending = $true
             throw "$reason$([Environment]::NewLine)Hub recovery failed: $($_.Exception.Message)"
         }
         throw "$reason$([Environment]::NewLine)Przywrocono i sprawdzono poprzednia wersje Hubu."
@@ -885,6 +886,26 @@ function Open-HubInstallLock([string]$RootPath) {
     }
 }
 
+function Initialize-HubUpdateStatus($Status) {
+    if (-not $Status -or $Status.state -notin @("swapping", "verifying")) {
+        Save-UpdateStatus -State "checking"
+        return $false
+    }
+
+    # Keep the durable marker untouched until the release and its database
+    # are usable again. Recovery itself can be interrupted by Task Scheduler.
+    $target = [string]$Status.target_sha
+    $path = [string]$Status.backup_path
+    if ($target -notmatch '^[a-f0-9]{40}$' -or
+        (Split-Path -Parent $path) -ne $backupsDir -or
+        (Split-Path -Leaf $path) -notmatch ('^pre-update-\d{8}-\d{6}-' + $target.Substring(0, 10) + '\.sqlite$')) {
+        throw "Cannot identify a matching backup for the interrupted Hub update."
+    }
+    $script:TargetSha = $target
+    $script:BackupPath = $path
+    return $true
+}
+
 function Save-UpdateStatus([string]$State, [string]$ErrorText = $null, [bool]$Finished = $false) {
     $nowIso = (Get-Date).ToUniversalTime().ToString("o")
     $payload = [ordered]@{
@@ -955,8 +976,8 @@ try {
         }
     }
 
+    $script:RecoveryPending = Initialize-HubUpdateStatus $existingStatus
     $statusReady = $true
-    Save-UpdateStatus -State "checking"
     Write-UpdaterLog "=== FullMagValid Hub self-update started (triggered_by=$triggeredBy) ==="
 
     if (-not (Test-Path -LiteralPath $envPath)) {
@@ -993,13 +1014,23 @@ try {
     if ($env:PATH -notlike "*$nodeDir*") {
         $env:PATH = "$nodeDir;$env:PATH"
     }
-    $interrupted = if ($existingStatus -and $existingStatus.state -in @("swapping", "verifying")) {
-        $existingStatus.target_sha
-    } else { $null }
-    $interruptedBackup = if ($existingStatus -and $existingStatus.PSObject.Properties["backup_path"] -and $existingStatus.backup_path) {
-        [string]$existingStatus.backup_path
-    } else { "" }
-    Restore-InterruptedHub -RootPath $DataRoot -Port $internalPort -InterruptedTarget $interrupted -BackupFile $interruptedBackup -DbPath $dbPath
+    Restore-InterruptedHub -RootPath $DataRoot -Port $internalPort -InterruptedTarget $script:TargetSha -BackupFile $script:BackupPath -DbPath $dbPath
+    if ($script:RecoveryPending) {
+        # A recovery run must never fall through into a fresh, unqueued update.
+        $recovered = Read-JsonSafe $buildStampPath
+        if (-not $recovered -or $recovered.commit_sha -notmatch '^[a-f0-9]{40}$') {
+            throw "Cannot verify the recovered Hub build stamp."
+        }
+        if ($recovered.commit_sha -ne $script:TargetSha) {
+            $script:RollbackVerified = $true
+            throw "Verified the previous Hub after an interrupted swap."
+        }
+        Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
+        $script:FailedTargetSha = $null
+        Save-UpdateStatus -State "succeeded" -Finished $true
+        Write-UpdaterLog "Verified the interrupted Hub release on loopback and HTTPS."
+        exit 0
+    }
     $ghToken = $null
     if ($envMap.ContainsKey("FULLMAGVALID_GITHUB_READ_TOKEN") -and $envMap["FULLMAGVALID_GITHUB_READ_TOKEN"]) {
         $ghToken = $envMap["FULLMAGVALID_GITHUB_READ_TOKEN"].Trim()
@@ -1180,6 +1211,10 @@ try {
     exit 0
 } catch {
     if (-not $statusReady) { throw }
+    if ($script:RecoveryPending -and -not $script:RollbackVerified) {
+        Write-UpdaterLog "Recovery incomplete. Keeping the Hub recovery marker: $($_.Exception.Message)"
+        throw
+    }
     $msg = $_.Exception.Message
     $state = if ($script:RollbackVerified) { "rolled_back" } else { "failed" }
     Write-UpdaterLog "Update $state - $msg"

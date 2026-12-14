@@ -499,11 +499,62 @@ Start-Sleep -Seconds 60
     New-TestRelease $appDir $other
     $failedPath = Join-Path $stagingDir ("app-failed-" + $other.Substring(0, 10))
     [IO.File]::WriteAllText((Join-Path $failedPath "keep.txt"), "previous failure")
+    $backupsDir = Join-Path $dataDir "backups"
+    [void][IO.Directory]::CreateDirectory($backupsDir)
+    $snapshot = Join-Path $backupsDir "pre-update-20261214-164333-cccccccccc.sqlite"
+    $restoreDb = Join-Path $dataDir "restore.sqlite"
+    $statusPath = Join-Path $dataDir "update-status.json"
+    $interrupted = @{ state="verifying"; target_sha=$other; backup_path=$snapshot } | ConvertTo-Json
+    Write-Utf8NoBom $statusPath $interrupted
+
+    & {
+        $script:normalCheck = $false
+        function Save-UpdateStatus([string]$State) { $script:normalCheck = $State -eq "checking" }
+        Assert-True (-not (Initialize-HubUpdateStatus $queued) -and $script:normalCheck) "New request lost its checking state"
+        $script:normalCheck = $false
+        $mismatch = Read-JsonSafe $statusPath
+        $mismatch.target_sha = $new
+        try {
+            Initialize-HubUpdateStatus $mismatch
+            throw "Accepted an unrelated snapshot"
+        } catch {
+            if ($_.Exception.Message -notmatch "matching backup") { throw }
+        }
+        Assert-True (-not $script:normalCheck) "Discarded an incomplete recovery"
+    }
+    # A missing snapshot must not silently pair the old app with a migrated database.
     try {
-        Restore-InterruptedHub -RootPath $DataRoot -Port $port -InterruptedTarget $other
+        Restore-InterruptedHub -RootPath $DataRoot -Port $port -InterruptedTarget $other -BackupFile $snapshot -DbPath $restoreDb
+        throw "Accepted an interrupted deployment without its SQLite snapshot"
+    } catch {
+        if ($_.Exception.Message -notmatch "missing or empty") { throw }
+    }
+    Assert-True ((Read-JsonSafe (Join-Path $appDir ".hub-build.json")).commit_sha -eq $other) "Moved the unverified app"
+    Assert-True ((Read-JsonSafe (Join-Path $appPrevDir ".hub-build.json")).commit_sha -eq $new) "Lost the previous release"
+
+    New-HubBackup -Source $queueDb -Destination $snapshot -Staging $stagingDir
+    Write-Utf8NoBom $restoreDb "partial migration"
+    foreach ($suffix in @("-wal", "-shm", ".server.lock")) { Write-Utf8NoBom "$restoreDb$suffix" "stale" }
+    & {
+        function Save-UpdateStatus { throw "Overwrote recovery information before verifying the restored Hub" }
+        foreach ($attempt in 1, 2) {
+            $script:TargetSha = $null
+            $script:BackupPath = $null
+            $recovering = Initialize-HubUpdateStatus (Read-JsonSafe $statusPath)
+            Assert-True ($recovering -and $script:TargetSha -eq $other -and $script:BackupPath -eq $snapshot) "Lost recovery information"
+            Assert-True ([IO.File]::ReadAllText($statusPath) -ceq $interrupted) "Modified the recovery marker"
+        }
+    }
+    try {
+        Restore-InterruptedHub -RootPath $DataRoot -Port $port -InterruptedTarget $script:TargetSha -BackupFile $script:BackupPath -DbPath $restoreDb
         throw "Did not flag an interrupted deployment"
     } catch {
         if ($_.Exception.Message -notmatch "interrupted swap") { throw }
+    }
+    Assert-True $script:RollbackVerified "Unverified restoration"
+    Assert-True ((Get-FileHash $restoreDb).Hash -eq (Get-FileHash $snapshot).Hash) "Restored a different SQLite snapshot"
+    foreach ($suffix in @("-wal", "-shm", ".server.lock")) {
+        Assert-True (-not (Test-Path -LiteralPath "$restoreDb$suffix")) "Stale SQLite file after restore"
     }
     Assert-True (Test-Path -LiteralPath (Join-Path $failedPath "keep.txt")) "Removed diagnostics from a previous failure"
     Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Stopped candidate was marked up to date"
