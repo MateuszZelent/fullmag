@@ -2945,7 +2945,7 @@ pub(super) fn encode_current(
         .map_err(|error| ApiError::bad_request(format!("project archive is not writable: {error}")))
 }
 
-fn opened_authoring_scene(
+pub(super) fn opened_authoring_scene(
     application: &ProjectApplication<FileProjectRepository>,
     view: &fullmag_application::DocumentView,
 ) -> Option<std::collections::BTreeMap<String, Value>> {
@@ -2959,6 +2959,7 @@ fn opened_authoring_scene(
     let document = application.current_document()?;
     let raw_scene = document.definition.scene.value();
     if raw_scene.get("version")?.as_str()? != "scene.v2" { return None; }
+    raw_scene.get("study")?.as_object()?;
     let scene: SceneDocument = serde_json::from_value(raw_scene.clone()).ok()?;
     if !imported_geometry_sources::contains_only_referenced_stl_assets(&scene, &document.assets)
         || !document.raw_definition.unknown_object_fields(

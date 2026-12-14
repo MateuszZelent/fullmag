@@ -370,50 +370,65 @@ fn extract_embedded_script_source(envelope: &ProjectEnvelope) -> Option<String> 
 }
 
 fn materialize_opened_scene_document(
-    envelope: &ProjectEnvelope,
+    application: &ProjectApplication<FileProjectRepository>,
+    view: &fullmag_application::DocumentView,
     workspace_root: &Path,
-    is_current_writable: bool,
 ) -> Result<Option<BTreeMap<String, Value>>, ApiError> {
-    let raw_scene = envelope.definition.scene.value();
-    if raw_scene.get("version").and_then(Value::as_str) != Some("scene.v2") {
-        return Ok(None);
+    let envelope = application
+        .current_document()
+        .ok_or_else(|| ApiError::internal("project application lost opened document"))?;
+    let archived_scene = envelope.definition.scene.value();
+    let current_project_scene = view.schema_version == fullmag_application::CURRENT_PROJECT_SCHEMA
+        && view.migration.source_schema == fullmag_application::CURRENT_PROJECT_SCHEMA
+        && !view.migration.migrated
+        && view.mode.is_writable()
+        && archived_scene.get("version").and_then(Value::as_str) == Some("scene.v2");
+    if current_project_scene && scene_contains_source_asset(archived_scene) {
+        let scene: SceneDocument = serde_json::from_value(archived_scene.clone()).map_err(|error| {
+            ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "invalid_project_document",
+                format!("invalid project scene: {error}"),
+            )
+        })?;
+        imported_geometry_sources::validate_embedded_stl_assets(&scene, &envelope.assets)?;
     }
-    let parsed_scene: SceneDocument = match serde_json::from_value(raw_scene.clone()) {
-        Ok(scene) => scene,
-        Err(error) => {
-            if is_current_writable {
-                return Err(ApiError::with_status_and_code(
+
+    let mut authoring_scene_document =
+        crate::router_v2::handlers::persistence::projects::opened_authoring_scene(
+            application,
+            view,
+        );
+    if let Some(scene_map) = authoring_scene_document.as_mut() {
+        let raw_obj = Value::Object(scene_map.clone().into_iter().collect());
+        let mut activation_scene: SceneDocument = serde_json::from_value(raw_obj.clone())
+            .map_err(|error| {
+                ApiError::with_status_and_code(
                     StatusCode::BAD_REQUEST,
                     "invalid_project_document",
-                    format!("project scene document is invalid: {error}"),
-                ));
-            }
-            return Ok(None);
+                    format!("invalid activation scene: {error}"),
+                )
+            })?;
+        if !envelope.assets.is_empty() && scene_contains_source_asset(&raw_obj) {
+            imported_geometry_sources::materialize_embedded_stl_sources(
+                &mut activation_scene,
+                &envelope.assets,
+                workspace_root,
+            )?;
+            let mut activation_value = raw_obj;
+            imported_geometry_sources::patch_scene_asset_fields(
+                &mut activation_value,
+                &activation_scene,
+            )?;
+            *scene_map = activation_value
+                .as_object()
+                .ok_or_else(|| ApiError::internal("activation scene is not an object"))?
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
         }
-    };
-    let has_source_asset = scene_contains_source_asset(raw_scene);
-    if is_current_writable && has_source_asset {
-        imported_geometry_sources::validate_embedded_stl_assets(&parsed_scene, &envelope.assets)?;
     }
-    let mut activation_scene = parsed_scene;
-    let mut activation_value = raw_scene.clone();
-    if !envelope.assets.is_empty() && has_source_asset {
-        imported_geometry_sources::materialize_embedded_stl_sources(
-            &mut activation_scene,
-            &envelope.assets,
-            workspace_root,
-        )?;
-        imported_geometry_sources::patch_scene_asset_fields(
-            &mut activation_value,
-            &activation_scene,
-        )?;
-    }
-    let Some(map) = activation_value.as_object() else {
-        return Ok(None);
-    };
-    Ok(Some(
-        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-    ))
+    Ok(authoring_scene_document)
 }
 
 pub(super) fn open_server_project_blocking(
@@ -454,13 +469,8 @@ pub(super) fn open_server_project_blocking(
         .current_document()
         .ok_or_else(|| ApiError::internal("project application lost opened document"))?;
 
-    let is_current_writable = opened.view.mode.is_writable()
-        && opened.view.migration.can_write
-        && !opened.view.migration.migrated
-        && opened.view.schema_version == fullmag_application::CURRENT_PROJECT_SCHEMA;
-
     let authoring_scene_document =
-        materialize_opened_scene_document(envelope, workspace_root, is_current_writable)?;
+        materialize_opened_scene_document(&application, &opened.view, workspace_root)?;
     let embedded_script_source = extract_embedded_script_source(envelope);
 
     let archive_base64 = if include_archive_base64 {
