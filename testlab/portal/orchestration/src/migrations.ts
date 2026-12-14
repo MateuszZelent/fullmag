@@ -1305,7 +1305,22 @@ const MIGRATIONS: readonly Migration[] = [
   },
   {
     id: "015_ui_recorder_resource_reservations",
-    disableForeignKeys: true,
+    // Only the child table changes. Keep foreign keys on so INSERT validates each
+    // lease before COMMIT without a post-commit scan of unrelated run history.
+    preCheck(db: DatabaseSync) {
+      // DROP TABLE with FK enforcement would cascade into any unexpected child.
+      const dependent = db
+        .prepare(
+          `SELECT s.name
+             FROM sqlite_schema AS s JOIN pragma_foreign_key_list(s.name) AS fk
+            WHERE s.type = 'table' AND fk."table" = 'resource_reservations' COLLATE NOCASE
+            LIMIT 1`,
+        )
+        .get();
+      if (dependent) {
+        throw new Error(`Migration 015 aborted: '${dependent.name}' references resource_reservations.`);
+      }
+    },
     sql: `
       CREATE TABLE resource_reservations_v15 (
         reservation_id TEXT PRIMARY KEY,
