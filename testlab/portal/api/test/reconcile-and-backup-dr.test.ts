@@ -818,6 +818,8 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
 
       const gpuUuid = "GPU-99999999-8888-7777-6666-555555555555";
       const shaA = "a".repeat(40);
+      const digest = "1234567890abcdef";
+      const secondProject = "fullmag-worktree-valid-slot-2-" + digest;
       const execCalls: string[][] = [];
       let failMkdirOnce = false;
 
@@ -834,6 +836,14 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
         diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
         execCommand: async (bin: string, args: string[]) => {
           execCalls.push([bin, ...args]);
+          if (args.includes("scripts/fullmag_storage.py") && args.includes("register")) {
+            const slot = args[args.indexOf("--task-id") + 1]!;
+            const registration = {
+              owner: "fullmagvalid", task_id: slot, state: "active",
+              worktree_id: slot + "-" + digest, repo_root: path.join(dir, "worktrees", slot),
+            };
+            return { exitCode: 0, stdout: JSON.stringify(registration), stderr: "" };
+          }
           return { exitCode: 0, stdout: "", stderr: "" };
         },
         checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
@@ -880,10 +890,10 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
       store.transitionExpiredLeasesToReconciling(new Date(Date.now() + 300_000).toISOString());
 
       // Pre-lease valid-slot-1 to a NEW active attempt ('att-new-active') so a late reconcile for an old attempt must NOT evict it
-      await slotPool.acquireSlot({ attemptId: "att-new-active", commitSha: shaA, needsUi: false });
+      const active = await slotPool.acquireSlot({ attemptId: "att-new-active", commitSha: shaA, needsUi: false });
       await networkRegistry.attach(
         "testlab-runner-solver-1",
-        "fullmag-worktree-valid-slot-1_default",
+        active.composeProject + "_fullmag",
         "att-new-active",
       );
 
@@ -902,7 +912,15 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
           if (bin === "nvidia-smi") {
             return { exitCode: 0, stdout: "\n", stderr: "" };
           }
+          if (bin === "docker" && args[0] === "ps") {
+            return {
+              exitCode: 0,
+              stdout: secondProject + "-backend-1\tUp (healthy)\t\t" + secondProject + "\t" + secondProject + "_fullmag",
+              stderr: "",
+            };
+          }
           if (bin === "docker" && args.includes("mkdir") && failMkdirOnce) {
+            assert.equal(args[1], secondProject + "-backend-1");
             failMkdirOnce = false;
             return { exitCode: 1, stdout: "", stderr: "simulated container mkdir failure" };
           }
@@ -974,6 +992,7 @@ describe("GPU held_reconciling auto-reconcile, 3-strike quarantine alerts, updat
         await new Promise((r) => setTimeout(r, 20));
       }
       assert.equal(store.getProvisionJob(failingBuild.job_id)?.status, "failed");
+      assert.equal(failMkdirOnce, false, "The failure must occur inside the leased backend after network selection");
       assert.notEqual(
         slotPool.getSlot("valid-slot-2")?.state,
         "leased",

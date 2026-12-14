@@ -3295,7 +3295,7 @@ pub(crate) fn materialize_resolved_study_inputs(
 }
 
 /// Match canonical CLI stage timing: relaxation may have only a step or
-/// convergence limit, while time evolution requires an explicit horizon.
+/// convergence limit. A static observation has no integration horizon.
 /// Infinity stays a runner argument; the authored optional horizon is unchanged.
 pub(crate) fn accepted_runner_horizon(accepted_step: &AcceptedWorkerStep) -> Result<f64> {
     let until_seconds =
@@ -3303,6 +3303,12 @@ pub(crate) fn accepted_runner_horizon(accepted_step: &AcceptedWorkerStep) -> Res
             &accepted_step.problem,
             accepted_step.until_seconds,
         )?;
+    if until_seconds == 0.0
+        && accepted_step.until_seconds.is_none()
+        && accepted_step.problem.static_field_probe().map_err(anyhow::Error::msg)?.is_some()
+    {
+        return Ok(0.0);
+    }
     if until_seconds.is_nan()
         || until_seconds <= 0.0
         || (!until_seconds.is_finite()

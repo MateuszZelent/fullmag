@@ -3246,6 +3246,42 @@ mod tests {
     }
 
     #[test]
+    fn dev_gpu_inventory_sorts_physical_ids_without_moving_cuda_ordinals() {
+        let devices = parse_nvidia_smi_output(
+            concat!(
+                "GPU-b,02:00.0,B,8192,63,71,Disabled\n",
+                "GPU-c,03:00.0,C,6144,8,66,Disabled\n",
+                "GPU-a,01:00.0,A,4096,22,55,Disabled\n",
+                "GPU-d,04:00.0,D,8192,0,45,Disabled\n",
+            ),
+            true,
+        )
+        .unwrap();
+        let selected = ["GPU-c", "GPU-a", "GPU-b"].map(String::from);
+        let visible = select_pinned_dev_cuda_devices(&devices, &selected).unwrap();
+        assert_eq!(visible.len(), 3);
+        for (index, ordinal) in [1, 2, 0].into_iter().enumerate() {
+            let mut expected = devices[index].clone();
+            expected.local_ordinal = Observation::Available { value: ordinal };
+            assert_eq!(visible[index], expected);
+        }
+        let gpu = select_pinned_dev_cuda_devices(&devices, &["GPU-c".into()]).unwrap();
+        assert_eq!(gpu[0].uuid, "GPU-c");
+        assert_eq!(gpu[0].local_ordinal, Observation::Available { value: 0 });
+    }
+
+    #[test]
+    fn dev_gpu_inventory_rejects_repeated_missing_and_ambiguous_ids() {
+        let mut devices = parse_nvidia_smi_output("GPU-a,01:00.0,A,4096,0,45,Disabled\n", true).unwrap();
+        for selection in [vec!["GPU-a", "GPU-a"], vec!["GPU-a", "gpu-A"], vec!["GPU-x"]] {
+            let pins = selection.into_iter().map(String::from).collect::<Vec<_>>();
+            assert!(select_pinned_dev_cuda_devices(&devices, &pins).is_err());
+        }
+        devices.push(devices[0].clone());
+        assert!(select_pinned_dev_cuda_devices(&devices, &["GPU-a".into()]).is_err());
+    }
+
+    #[test]
     fn disabled_mig_mode_is_the_only_full_device_report() {
         let devices = parse_nvidia_smi_output(
             "GPU-a,pci-0000:01:00.0,NVIDIA A,4096,0,42,Disabled\n",

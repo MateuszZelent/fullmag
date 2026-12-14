@@ -323,15 +323,17 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
         )
         self.assertEqual(result["state"], "succeeded")
 
-        for field, bad_value in (
-            ("hypre", {"gpu_architectures": "75;86"}),
-            ("petsc", {"cuda_architectures": "75 86"}),
-            ("libceed", {"cuda_architecture": "75,86"}),
+        for library, field, wrong_separator, single in (
+            ("cuda", "architectures", "75-real,86-real", "86-real"),
+            ("hypre", "gpu_architectures", "75;86", "86"),
+            ("petsc", "cuda_architectures", "75 86", "86"),
+            ("libceed", "cuda_architecture", "75,86", "86"),
         ):
-            with self.subTest(field=field):
+            for wrong in (wrong_separator, single, "75-real;86", ""):
                 bad_manifest = json.loads(json.dumps(multi_manifest))
-                bad_manifest["declared"][field] = bad_value
-                with self.assertRaisesRegex(control.BuildControlError, "attest the selected DEV CUDA target"):
+                bad_manifest["declared"][library][field] = wrong
+                with self.subTest(library=library, target=wrong), \
+                        self.assertRaisesRegex(control.BuildControlError, "attest the selected DEV CUDA target"):
                     self._run_toolchain(
                         FakeControl(receipt={
                             "state": "succeeded", "source_digest": "MATCH",

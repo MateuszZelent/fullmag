@@ -35,6 +35,7 @@ const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 export const LEGACY_DECLARATIVE_STUB_HEADER = "# Managed by declarative FullMagValid catalog";
 
 export type CatalogIntegrityErrorCode =
+  | "CATALOG_IMPORT_CONFLICT"
   | "CATALOG_MISSING_SCENARIO_PACKAGE"
   | "CATALOG_REFERENCE_SHA_MISMATCH"
   | "CATALOG_MANIFEST_ASSERTION_DRIFT";

@@ -54,7 +54,6 @@ const SAFE_EPHEMERAL_DIR_RE = /^\/tmp\/testlab-ephemeral-[a-zA-Z0-9_-]+$/;
 const SAFE_CONTAINER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
 const ALLOWED_BACKEND_CONTAINER_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)-backend(?:-\d+)?$/i;
 const ALLOWED_COMPOSE_NETWORK_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)_default$/i;
-const SLOT_FROM_RESOURCE_RE = /^fullmag-worktree-(valid-slot-\d+)(?:-backend(?:-\d+)?|_default)$/i;
 const EXEC_SOLVER_SAFE_ENV_RE =
   /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
 const EXEC_SOLVER_MAX_STDOUT_CHARS = 512 * 1024;
@@ -972,6 +971,16 @@ async function cleanupEphemeralWorkspaceInContainerAsync(containerName, ephemera
   }
 }
 
+// Even with the 16-character worktree digest, valid-slot-1..6 fit Docker's
+// 63-character bridge limit. Include the legacy name when recovering attachments.
+function slotNetworks(project) {
+  return [`${project}_fullmag`, `${project}_default`];
+}
+
+function slotAttempts(registry, project) {
+  return new Set(slotNetworks(project).flatMap(name => registry.getActiveAttemptsForNetwork(name)));
+}
+
 function inferSlotIdFromJob(job, slotPool, attemptToSlot, attemptKey) {
   const direct = String(job?.slot_id || job?.payload?.slot_id || "").trim();
   if (direct && slotPool?.getSlot(direct)) return direct;
@@ -990,11 +999,9 @@ function inferSlotIdFromJob(job, slotPool, attemptToSlot, attemptKey) {
     String(job?.backend_container || job?.payload?.backend_container || "").trim(),
     String(job?.attached_network || job?.payload?.attached_network || "").trim(),
   ];
-  for (const candidate of candidates) {
-    const match = candidate.match(SLOT_FROM_RESOURCE_RE);
-    if (match?.[1] && slotPool?.getSlot(match[1])) {
-      return match[1];
-    }
+  for (const { slot_id, compose_project: project } of slotPool?.listSlots() ?? []) {
+    const resources = [`${project}-backend-1`, `${project}-backend`, ...slotNetworks(project)];
+    if (candidates.some(candidate => resources.includes(candidate))) return slot_id;
   }
   return null;
 }
@@ -1179,16 +1186,10 @@ export async function executeCleanupJob(job, ctx) {
     String(job.attached_container ?? payload.attached_container ?? "").trim() ||
     resolveRunnerContainerForWorker(workerId, ctx, jobKind);
   const slotId = inferSlotIdFromJob(job, ctx.slotPool, ctx.attemptToSlot, attemptKey);
-  const inferredSlotNetwork =
-    !attachedNetwork && slotId && ctx.slotPool
-      ? `${ctx.slotPool.getSlot(slotId)?.compose_project || `fullmag-worktree-${slotId}`}_default`
-      : "";
-  const effectiveAttachedNetwork =
-    attachedNetwork ||
-    (inferredSlotNetwork &&
-    ctx.networkRegistry.getActiveAttempts(attachedContainer, inferredSlotNetwork).includes(networkAttemptId)
-      ? inferredSlotNetwork
-      : "");
+  const slot = slotId ? ctx.slotPool?.getSlot(slotId) : null;
+  const effectiveAttachedNetwork = attachedNetwork || (slot && slotNetworks(slot.compose_project).find(
+    name => ctx.networkRegistry.getActiveAttempts(attachedContainer, name).includes(networkAttemptId),
+  )) || "";
 
   const logQueue = [];
   const pushLog = (line, stream = "system", stageKey = "execution") => {
@@ -1234,7 +1235,9 @@ export async function executeCleanupJob(job, ctx) {
     }
 
     if (effectiveAttachedNetwork) {
-      if (!ALLOWED_COMPOSE_NETWORK_RE.test(effectiveAttachedNetwork) || !allowedRunnerContainers.has(attachedContainer)) {
+      const isSlotNetwork = slot && slotNetworks(slot.compose_project).includes(effectiveAttachedNetwork);
+      if ((!isSlotNetwork && !ALLOWED_COMPOSE_NETWORK_RE.test(effectiveAttachedNetwork)) ||
+          !allowedRunnerContainers.has(attachedContainer)) {
         errors.push(
           `Odrzucono nieautoryzowane odłączenie kontenera '${attachedContainer}' od sieci '${effectiveAttachedNetwork}'`,
         );
@@ -1265,11 +1268,8 @@ export async function executeCleanupJob(job, ctx) {
       if (attemptKey) {
         ctx.attemptToSlot.delete(attemptKey);
       }
-      const slotNetwork = `${ctx.slotPool.getSlot(slotId)?.compose_project || `fullmag-worktree-${slotId}`}_default`;
-      const remainingRefs =
-        ctx.networkRegistry.getActiveAttempts(ctx.runnerSolverContainer, slotNetwork).length +
-        ctx.networkRegistry.getActiveAttempts(ctx.runnerUiContainer, slotNetwork).length;
       const currentSlot = ctx.slotPool.getSlot(slotId);
+      const remainingRefs = currentSlot ? slotAttempts(ctx.networkRegistry, currentSlot.compose_project).size : 0;
       const currentLeaseStillActive =
         currentSlot?.leased_attempt_id &&
         attemptKey &&
@@ -1378,10 +1378,7 @@ async function executeReconcileJob(job, ctx) {
     if (slotId && ctx.slotPool) {
       const slot = ctx.slotPool.getSlot(slotId);
       if (slot) {
-        const slotNetwork = `${slot.compose_project || `fullmag-worktree-${slotId}`}_default`;
-        const remainingRefs =
-          ctx.networkRegistry.getActiveAttempts(ctx.runnerSolverContainer, slotNetwork).length +
-          ctx.networkRegistry.getActiveAttempts(ctx.runnerUiContainer, slotNetwork).length;
+        const remainingRefs = slotAttempts(ctx.networkRegistry, slot.compose_project).size;
         const leaseMatchesAttempt =
           !attemptKey || !slot.leased_attempt_id || slot.leased_attempt_id === attemptKey;
 
@@ -1861,29 +1858,25 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         recorderSessionId: payload.recorder_session_id ?? null,
         commitSha: targetCommit,
         needsUi: needsFrontend,
+        gpuAccess,
         forceRebuild: mode === "rebuild",
       });
       ctx.attemptToSlot.set(attemptKey, lease.slotId);
 
       try {
         const containers = await listDockerContainersAsync(ctx.execCmd);
-        const matchedFrontend = containers.find(
-          (c) =>
-            c.name.includes("frontend") &&
-            (c.project === lease.composeProject || c.name.startsWith(`${lease.composeProject}-`)),
+        const backendContainer = `${lease.composeProject}-backend-1`;
+        const frontendName = `${lease.composeProject}-frontend-1`;
+        const matchedBackend = containers.find(c => c.project === lease.composeProject && c.name === backendContainer);
+        const matchedFrontend = containers.find(c => c.project === lease.composeProject && c.name === frontendName);
+        const frontendContainer = needsFrontend ? frontendName : null;
+        const networks = slotNetworks(lease.composeProject);
+        const frontendNetwork = networks.find(name =>
+          matchedBackend?.networks.includes(name) && (!needsFrontend || matchedFrontend?.networks.includes(name)),
         );
-        const matchedBackend = containers.find(
-          (c) =>
-            c.name.includes("backend") &&
-            (c.project === lease.composeProject || c.name.startsWith(`${lease.composeProject}-`)),
-        );
-
-        const backendContainer = matchedBackend?.name || `${lease.composeProject}-backend-1`;
-        const frontendContainer = needsFrontend
-          ? matchedFrontend?.name || `${lease.composeProject}-frontend-1`
-          : (matchedFrontend?.name ?? null);
-        const frontendNetwork =
-          matchedFrontend?.networks?.[0] || matchedBackend?.networks?.[0] || `${lease.composeProject}_default`;
+        if (!frontendNetwork) {
+          throw new Error(`Brak sieci Compose przypisanej do slotu ${lease.slotId}.`);
+        }
         const frontendPort = matchedFrontend?.frontendPort ?? null;
 
         const ephemeralDir = buildEphemeralDir(attemptKey);
@@ -1947,10 +1940,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
           ctx.attemptToSlot.delete(attemptKey);
         }
         await ctx.networkRegistry.detachAttemptFromAll(attemptKey).catch(() => {});
-        const slotNetwork = `${lease.composeProject}_default`;
-        const remainingRefs =
-          ctx.networkRegistry.getActiveAttempts(ctx.runnerSolverContainer, slotNetwork).length +
-          ctx.networkRegistry.getActiveAttempts(ctx.runnerUiContainer, slotNetwork).length;
+        const remainingRefs = slotAttempts(ctx.networkRegistry, lease.composeProject).size;
         const currentSlot = ctx.slotPool.getSlot(lease.slotId);
         if (
           remainingRefs === 0 &&
@@ -2254,28 +2244,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
   await networkRegistry.reconcileOnStartup();
   await slotPool.reconcileOnStartup({
     getActiveAttempts: ({ slotId, composeProject }) => {
-      const slotNetwork = `${composeProject}_default`;
-      const containerList = Array.from(
-        new Set(
-          [runnerSolverContainer, runnerUiContainer, RUNNER_SOLVER_CONTAINER, RUNNER_UI_CONTAINER].filter(
-            (name) => typeof name === "string" && name.trim().length > 0,
-          ),
-        ),
-      );
-      const fromContainers = containerList.flatMap((container) =>
-        networkRegistry.getActiveAttempts(container, slotNetwork),
-      );
-      const fromNetwork =
-        typeof networkRegistry.getActiveAttemptsForNetwork === "function"
-          ? networkRegistry.getActiveAttemptsForNetwork(slotNetwork)
-          : [];
-      const activeIds = Array.from(
-        new Set(
-          [...fromContainers, ...fromNetwork]
-            .filter((id) => typeof id === "string" && id.trim().length > 0)
-            .map((id) => id.trim()),
-        ),
-      );
+      const activeIds = [...slotAttempts(networkRegistry, composeProject)];
       for (const attemptId of activeIds) {
         attemptToSlot.set(attemptId, slotId);
       }

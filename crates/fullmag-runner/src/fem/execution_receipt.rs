@@ -92,6 +92,60 @@ pub(crate) fn validate_strict_fem_gpu_execution_receipt(
     validate_strict_device_accounting(receipt, "cuda_fem", receipt.required_operator_mask, true)
 }
 
+pub(crate) fn validate_static_probe_receipt(
+    receipt: &FemGpuExecutionReceipt,
+    quantity: fullmag_ir::StaticFieldQuantityIR,
+) -> Result<(), FemGpuExecutionReceiptValidationError> {
+    use fullmag_ir::StaticFieldQuantityIR as Quantity;
+
+    // The API also replays durable receipts without linking the native library.
+    // Keep these wire bits checked against the C ABI in a native runner build.
+    const EXCHANGE: u64 = 1 << 0;
+    const DEMAG: u64 = (1 << 1) | (1 << 2) | (1 << 3);
+    const LOCAL_FIELDS_AND_TORQUES: u64 = (1 << 4) | (1 << 5);
+    const LLG_AND_REDUCTIONS: u64 = (1 << 6) | (1 << 8);
+    const DEMAG_SOLVERS: u64 = (1 << 9) | (1 << 12);
+    const ALLOWED: u64 =
+        EXCHANGE | DEMAG | LOCAL_FIELDS_AND_TORQUES | LLG_AND_REDUCTIONS | DEMAG_SOLVERS;
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    const _: () = {
+        use fullmag_fem_sys as ffi;
+        assert!(EXCHANGE == ffi::FULLMAG_FEM_GPU_OPERATOR_EXCHANGE);
+        assert!(DEMAG == ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_RHS
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_SOLVE
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_RECOVERY);
+        assert!(LOCAL_FIELDS_AND_TORQUES == ffi::FULLMAG_FEM_GPU_OPERATOR_LOCAL_FIELDS
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_DIRECT_TORQUES);
+        assert!(LLG_AND_REDUCTIONS == ffi::FULLMAG_FEM_GPU_OPERATOR_LLG_RHS
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_REDUCTIONS);
+        assert!(DEMAG_SOLVERS == ffi::FULLMAG_FEM_GPU_OPERATOR_PRECONDITIONER
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE);
+    };
+
+    let mask = receipt.required_operator_mask;
+    let necessary = LLG_AND_REDUCTIONS
+        | match quantity {
+            Quantity::Demag => DEMAG,
+            Quantity::Exchange => EXCHANGE,
+            Quantity::Effective | Quantity::External => 0,
+        };
+    if receipt.integrator != "not_used"
+        || receipt.accepted_step_count != 0
+        || receipt.rejected_attempt_count != 0
+        || receipt.failed_attempt_count != 0
+        || mask & !ALLOWED != 0
+    {
+        return Err(FemGpuExecutionReceiptValidationError::AccountingInvalid);
+    }
+    let has_demag = mask & (DEMAG | DEMAG_SOLVERS) != 0;
+    if mask & necessary != necessary
+        || (has_demag && (mask & DEMAG != DEMAG || (mask & DEMAG_SOLVERS).count_ones() != 1))
+    {
+        return Err(FemGpuExecutionReceiptValidationError::RequiredOperatorMissing);
+    }
+    validate_strict_device_accounting(receipt, "cuda_fem_static_probe", mask, false)
+}
+
 pub(crate) fn validate_strict_fem_gpu_initial_equilibrium_receipt(
     receipt: &FemGpuExecutionReceipt,
     field_operator_mask: u64,
@@ -204,6 +258,40 @@ mod tests {
     #[test]
     fn accepts_complete_strict_device_execution() {
         assert!(validate_strict_fem_gpu_execution_receipt(&strict_receipt_fixture()).is_ok());
+    }
+
+    #[test]
+    fn static_probe_receipt_is_disjoint_from_a_step_and_requires_full_field_accounting() {
+        use fullmag_ir::StaticFieldQuantityIR::{Demag, Exchange};
+        let mut receipt = strict_receipt_fixture();
+        receipt.executed = "cuda_fem_static_probe".into();
+        receipt.integrator = "not_used".into();
+        receipt.accepted_step_count = 0;
+        // Demag RHS, solve and recovery, LLG RHS, reductions, preconditioner.
+        let demag = 0x34e;
+        let with_mask = |mask| FemGpuExecutionReceipt {
+            required_operator_mask: mask,
+            resolved_device_operator_mask: mask,
+            executed_device_operator_mask: mask,
+            ..receipt.clone()
+        };
+        let probe = with_mask(demag);
+        assert!(probe.validate_strict_static_probe(Demag).is_ok());
+        assert!(probe.validate_strict_device().is_err());
+        assert!(probe.validate_strict_static_probe(Exchange).is_err());
+        assert!(with_mask(0x114e).validate_strict_static_probe(Demag).is_ok());
+        for mask in [demag | (1 << 7), demag | (1 << 22), demag ^ (1 << 2),
+                     demag ^ (1 << 9), demag | (1 << 12)] {
+            assert!(with_mask(mask).validate_strict_static_probe(Demag).is_err());
+        }
+        for invalid in [
+            FemGpuExecutionReceipt { integrator: "heun".into(), ..probe.clone() },
+            FemGpuExecutionReceipt { accepted_step_count: 1, ..probe.clone() },
+            FemGpuExecutionReceipt { hot_loop_compute_host_sync_count: 1, ..probe.clone() },
+            FemGpuExecutionReceipt { fallback_count: 1, ..probe },
+        ] {
+            assert!(invalid.validate_strict_static_probe(Demag).is_err());
+        }
     }
 
     #[test]

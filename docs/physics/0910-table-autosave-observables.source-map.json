@@ -1,8 +1,8 @@
 {
   "document": {
     "path": "docs/physics/0910-table-autosave-observables.md",
-    "source_revision": "96b352aa8861a7dfcea5e51b424eed177cc2aa5a",
-    "evidence_status": "The layout, observables and cadence changes are based on source inspection."
+    "source_revision": "4d5fa4d8ae6adf735edb1e669946637df69415d6",
+    "evidence_status": "Source contract including static field measurements. The matrix lists qualification separately from source checks."
   },
   "backend_matrix": [
     {
@@ -119,6 +119,28 @@
         "table-store",
         "table-final-step"
       ]
+    },
+    {
+      "id": "eq-static-field-average",
+      "symbols": [
+        "hi",
+        "mean-hi",
+        "mean-bi",
+        "mu0",
+        "i",
+        "x",
+        "domain",
+        "volume"
+      ],
+      "sources": [
+        "static-probe-reduction",
+        "static-probe-weights",
+        "static-probe-fdm",
+        "static-probe-cuda",
+        "static-probe-fem",
+        "static-probe-units"
+      ],
+      "evidence_status": "Signed field contributions at the initial state. The cube test checks all three prescribed magnetizations."
     }
   ],
   "symbols": [
@@ -265,6 +287,30 @@
       "latex": "\\boldsymbol{\\tau}",
       "meaning": "torque proxy",
       "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "hi",
+      "latex": "H_i",
+      "meaning": "Cartesian component of the selected solver field",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "mean-hi",
+      "latex": "\\langle H_i\\rangle",
+      "meaning": "signed volume mean of that component",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "mean-bi",
+      "latex": "\\langle B_i\\rangle",
+      "meaning": "mean of the corresponding field contribution in tesla",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "mu0",
+      "latex": "\\mu_0",
+      "meaning": "vacuum permeability in the solver convention",
+      "si_unit": "\\mathrm{T\\,m\\,A^{-1}}"
     }
   ],
   "public_api": {
@@ -475,6 +521,51 @@
           "stage-ir",
           "field-api"
         ]
+      },
+      {
+        "python": "add_static_probe.quantity",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "canonical H name or B alias",
+        "meaning": "field selection",
+        "backend_support": "FDM and FEM, CPU and GPU",
+        "problem_ir": "problem_meta.runtime_metadata.static_field_probe.quantity",
+        "sources": [
+          "static-probe-api",
+          "static-probe-direct",
+          "static-probe-ir"
+        ]
+      },
+      {
+        "python": "add_static_probe.stage_id",
+        "type": "str or None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "unique nonblank identifier when supplied",
+        "meaning": "stage identity",
+        "backend_support": "FDM and FEM, CPU and GPU",
+        "problem_ir": "problem_meta.runtime_metadata.active_stage_id",
+        "sources": [
+          "static-probe-api",
+          "static-probe-direct",
+          "static-probe-ir"
+        ]
+      },
+      {
+        "python": "static_probe.quantity",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "canonical H name or B alias",
+        "meaning": "direct field selection",
+        "backend_support": "FDM and FEM, CPU and GPU",
+        "problem_ir": "problem_meta.runtime_metadata.static_field_probe.quantity",
+        "sources": [
+          "static-probe-api",
+          "static-probe-direct",
+          "static-probe-ir"
+        ]
       }
     ]
   },
@@ -487,7 +578,7 @@
     },
     {
       "id": "run-table-canonical-capture",
-      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder.py",
+      "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/outputs_monitors.py",
       "symbol": "_render_scene_sampling_outputs",
       "responsibility": "Preserve captured Run table cadence, columns, expressions and ID, including missing/null table state."
     },
@@ -833,6 +924,72 @@
       "symbol": "weighted_average_magnetization_keeps_zero_magnetization_with_positive_weight",
       "responsibility": "Assert positive-weight zero vectors remain in the reducer denominator.",
       "evidence_status": "test_source_inspected_not_executed"
+    },
+    {
+      "id": "static-probe-api",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_static_probe",
+      "responsibility": "Capture the requested static observation."
+    },
+    {
+      "id": "static-probe-direct",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "static_probe",
+      "responsibility": "Measure the current state from an imperative study."
+    },
+    {
+      "id": "static-probe-ir",
+      "path": "crates/fullmag-ir/src/static_field_probe.rs",
+      "symbol": "static_field_probe",
+      "responsibility": "Validate the field source and deterministic observation contract."
+    },
+    {
+      "id": "static-probe-reduction",
+      "path": "crates/fullmag-runner/src/static_field_probe.rs",
+      "symbol": "volume_average",
+      "responsibility": "Reduce solver components over the magnetic domain."
+    },
+    {
+      "id": "static-probe-weights",
+      "path": "crates/fullmag-engine/src/fem.rs",
+      "symbol": "magnetic_lumped_node_volumes",
+      "responsibility": "Integrate nodal shape functions on the magnetic part of the mesh."
+    },
+    {
+      "id": "static-probe-fdm",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "execute_reference_fdm_with_terminal_context_and_vortex",
+      "responsibility": "Observe the initial FDM state and return before stepping."
+    },
+    {
+      "id": "static-probe-cuda",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
+      "symbol": "execute_cuda_fdm_impl",
+      "responsibility": "Collect a CUDA measurement and its device execution evidence."
+    },
+    {
+      "id": "static-probe-fem",
+      "path": "crates/fullmag-runner/src/native_fem.rs",
+      "symbol": "static_field_probe_stats",
+      "responsibility": "Read the native FEM observation on the selected device."
+    },
+    {
+      "id": "static-probe-units",
+      "path": "packages/fullmag-py/src/fullmag/runtime/static_field_probe.py",
+      "symbol": "parse_static_field_averages",
+      "responsibility": "Validate SI metadata and convert an H contribution into tesla."
+    },
+    {
+      "id": "static-probe-worker",
+      "path": "testlab/workers/solver/python/fullmagvalid_harness.py",
+      "symbol": "_static_probe_averages",
+      "responsibility": "Bind stage identity and the signed components to the solver record."
+    },
+    {
+      "id": "static-probe-cube",
+      "path": "testlab/workers/solver/test/verify_studies.py",
+      "symbol": "test_static_demag_cube",
+      "responsibility": "Exercise all nine signed components and zero-duration states on FDM CPU."
     }
   ],
   "tests": [
@@ -900,6 +1057,26 @@
       "path": "crates/fullmag-runner/src/autosave_zarr.rs",
       "symbol": "metadata_atomic_replace_preserves_exact_bytes",
       "scope": "Replace an existing metadata destination and restore exact bytes through the platform adapter."
+    },
+    {
+      "path": "packages/fullmag-py/tests/test_static_field_probe.py",
+      "symbol": "test_editable_exports_preserve_all_three_orientations",
+      "scope": "Capture and export of three zero-duration observations."
+    },
+    {
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "static_demag_cube_observes_each_prescribed_orientation_without_a_step",
+      "scope": "All nine signed cube components on FDM CPU."
+    },
+    {
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "static_demag_cube_proves_device_fields_at_stage_origin_without_stepping",
+      "scope": "Native CUDA stage origins and observations without advancement."
+    },
+    {
+      "path": "testlab/workers/solver/test/verify_studies.py",
+      "symbol": "test_static_demag_cube",
+      "scope": "Import, execute and verify a deliberately reordered cube sequence."
     }
   ]
 }

@@ -313,6 +313,15 @@ function isMx3ExtractedRow(row: EditableAssertionRow, stepId?: string): boolean 
   );
 }
 
+// Older packages can pin the same observables.json comparison on a dedicated
+// verification step, without source_line. Preserve their identity and provenance.
+function numericComparisonKey(row: EditableAssertionRow): string | undefined {
+  if (row.kind !== "numeric.close" || row.raw.kind !== "numeric.close") return undefined;
+  const numbers = [row.expectedValue, row.atol, row.rtol];
+  if (numbers.some(value => !String(value).trim() || !Number.isFinite(Number(value)))) return undefined;
+  return JSON.stringify([row.artifact, row.field, row.unit, row.raw.norm, ...numbers.map(Number)]);
+}
+
 export function applyMx3SourceEditToCriteria(
   existing: readonly EditableAssertionRow[],
   nextMx3Source: string,
@@ -363,18 +372,29 @@ export function refreshDefinitionCriteria(
   }
   const used = new Set(retained.map(row => row.assertion_id.trim()));
   const reused = new Set<string>();
-  const refreshed = fresh.map(row => {
+  const independent = new Set(retained.map(numericComparisonKey));
+  const refreshed = fresh.filter(row => {
+    const key = numericComparisonKey(row);
+    return key === undefined || !independent.has(key) || previous.has(keyOf(row));
+  }).map(row => {
     const key = keyOf(row);
     const old = previous.get(key);
     if (!old || counts.get(key) !== 1 || old.raw.kind !== "numeric.close") return row;
     used.add(old.assertion_id.trim());
     reused.add(old.rowKey);
     const editedExpected = old.expectedValue !== String(old.raw.expected_value ?? "");
+    const expectedValue = editedExpected ? old.expectedValue : row.expectedValue;
+    // Keep an approved reference only while its value still matches this criterion.
     return {
       ...row,
+      ...(expectedValue === old.expectedValue ? {
+        referenceField: old.referenceField, referenceSha256: old.referenceSha256, referenceSource: old.referenceSource,
+        oracleRunId: old.oracleRunId, oracleArtifactPath: old.oracleArtifactPath, oracleArtifactSha256: old.oracleArtifactSha256,
+      } : {}),
+      raw: row.raw.kind === "numeric.close" && old.raw.norm ? { ...row.raw, norm: old.raw.norm } : row.raw,
       rowKey: old.rowKey,
       assertion_id: old.assertion_id,
-      expectedValue: editedExpected ? old.expectedValue : row.expectedValue,
+      expectedValue,
       field: old.field,
       artifact: old.artifact,
       unit: old.unit !== old.raw.unit ? old.unit : row.unit,
@@ -391,6 +411,16 @@ export function refreshDefinitionCriteria(
     used.add(assertion_id);
     return { ...row, assertion_id };
   })];
+}
+
+/** A line move is harmless. Dropping a row or changing its comparison needs explicit consent. */
+export function replacedMx3Criteria(before: readonly EditableAssertionRow[], after: readonly EditableAssertionRow[]) {
+  const byKey = new Map(after.map(row => [row.rowKey, row]));
+  return before.filter(row => {
+    const next = byKey.get(row.rowKey);
+    return !next || row.expectedValue !== next.expectedValue || row.referenceSha256 !== next.referenceSha256
+      || String(row.atol) !== String(next.atol) || String(row.rtol) !== String(next.rtol);
+  }).map(row => row.assertion_id);
 }
 
 function allocateRowId(base: string, existingIds: ReadonlySet<string>): string {

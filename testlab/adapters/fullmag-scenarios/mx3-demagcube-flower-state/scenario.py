@@ -1,4 +1,4 @@
-"""3D Ferromagnetic Cube Flower-State Demagnetization & 4-Lane Parity (mx3-demagcube).
+"""3D Ferromagnetic Cube Flower-State Demagnetization & 4-Lane Parity (mx3-demagcube-flower-state).
 
 Canonical Fullmag Python DSL translation via `fullmag.importers.mx3.valid_bridge` of `reference.mx3`:
 - Cube: 100 x 100 x 100 nm (20 x 20 x 20 cells of 5 x 5 x 5 nm on FDM), Ms = 800 kA/m, Aex = 13 pJ/m

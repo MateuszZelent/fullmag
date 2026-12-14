@@ -20,6 +20,27 @@ void check(bool condition, const char *message) {
 
 using namespace fullmag::fem;
 
+void static_probe_requires_all_device_fields_and_no_advance() {
+    constexpr uint64_t fields = FEM_GPU_OPERATOR_LLG_RHS |
+        FEM_GPU_OPERATOR_EXCHANGE | FEM_GPU_OPERATOR_REDUCTIONS;
+    for (const uint64_t attempted : {fields, fields & ~FEM_GPU_OPERATOR_EXCHANGE,
+                                    fields | FEM_GPU_OPERATOR_RK_STEPPER}) {
+        FemGpuExecutionReceiptRuntimeState state{};
+        gpu_execution_receipt_resolve_plan(
+            state, fields, fields, 0, 0, FemGpuExecutionClass::DeviceResident,
+            0, FULLMAG_FEM_PRECISION_DOUBLE, FULLMAG_FEM_INTEGRATOR_HEUN);
+        gpu_execution_receipt_begin_attempt(state);
+        gpu_execution_receipt_note_device(state, attempted);
+        const bool ok = gpu_execution_receipt_commit_static_probe(state);
+        check(ok == (attempted == fields), "static field operator mismatch");
+        const auto receipt = gpu_execution_receipt_snapshot(state);
+        check(receipt.accepted_step_count == 0, "observations must never count as a step");
+        check(receipt.executed_device_operator_mask == (ok ? fields : 0),
+              "only a complete static observation can be published");
+        check(receipt.accounting_valid == ok, "invalid static receipt must fail closed");
+    }
+}
+
 void accepted_device_attempt_publishes_complete_receipt() {
     FemGpuExecutionReceiptRuntimeState state{};
     const uint64_t required =
@@ -886,6 +907,7 @@ void public_abi_v1_rejects_invalid_handshake_without_writing_output() {
 } // namespace
 
 int main() {
+    static_probe_requires_all_device_fields_and_no_advance();
     accepted_device_attempt_publishes_complete_receipt();
     committed_transfer_snapshot_is_scoped_to_the_current_attempt();
     late_outer_attempt_transfer_is_rejected_before_commit();

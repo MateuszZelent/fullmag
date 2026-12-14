@@ -222,6 +222,8 @@ import {
   evaluateTelemetryCompleteness,
   evaluateThreePartVerdict,
   ENERGY_RATIO_CERTIFICATE,
+  STATIC_DEMAG_CERTIFICATE,
+  verifyStaticDemag,
   extractMicromagneticEnergyScaleInUnit,
   extractNumericPayloadField,
   isDimensionalEnergyUnit,
@@ -258,6 +260,7 @@ import {
   analyzeMx3Source,
   canonicalSolverSpecHash,
   checkSolverSpecLegality,
+  hasOnlyStaticProbes,
   renderVariantPlan,
   requestedStudyTimestepSeconds,
   solverSpecToEnvironmentId,
@@ -7112,6 +7115,23 @@ export class TestLabStore {
     return this.liveFrames.get(attemptId) ?? null;
   }
 
+  private staticDemagBindings(version: ScenarioVersionRecord) {
+    if (version.source_kind !== "mx3" || !version.package_files.includes("reference.mx3")) return null;
+    // The version, not a worker-supplied check, selects the protocol. Preserve
+    // existing dynamic studies that use the same reference for manual scripts.
+    // Verify both files together before trusting the entrypoint to opt out.
+    const files = this.verifiedSnapshotFiles(version);
+    const entry = files?.[version.entrypoint];
+    const source = files?.["reference.mx3"];
+    if (!entry || !source) return [];
+    if (!hasOnlyStaticProbes(entry)) return null;
+    const bindings = analyzeMx3Source(source).static_demag_bindings;
+    if (bindings?.length) return bindings;
+    // A reference without reproducible demag bindings cannot certify these
+    // measurements. Other quantities may have their own manual reporting hook.
+    return /\bB_demag\s*\.\s*Average\s*\(/i.test(source) ? [] : null;
+  }
+
   private hasExploratoryFidelityWaiverReview(version: ScenarioVersionRecord): boolean {
     const authorUserId = this.resolveAuthorUserId(version.created_by);
     const reviewRow = this.db
@@ -7688,14 +7708,13 @@ export class TestLabStore {
           (version.mode === "ui" && version.ui_scope === "interface_and_solver"));
 
       const fidelityChecks: FidelityCheckRecord[] = Array.isArray(req.fidelity_checks)
-        ? req.fidelity_checks.filter((c) => c && c.check_id !== ENERGY_RATIO_CERTIFICATE)
+        ? req.fidelity_checks.filter((c) => c && c.check_id !== ENERGY_RATIO_CERTIFICATE && c.check_id !== STATIC_DEMAG_CERTIFICATE)
         : [];
       if (
         version &&
         requiresSolver &&
         req.status === "completed" &&
-        attempt.solver_engine !== "mumax3" &&
-        hasEnergyRatioAssertion(version.manifest.assertions)
+        attempt.solver_engine !== "mumax3"
       ) {
         const readProof = (name: string) => {
           const record = findAttemptArtifact(name);
@@ -7704,17 +7723,26 @@ export class TestLabStore {
           if (!file || sha256Buffer(file.content) !== record.sha256) return null;
           return parseJsonObjectSafe<Record<string, unknown>>(file.content.toString("utf8"));
         };
-        fidelityChecks.push(
-          verifyEnergyRatio({
-            checks: fidelityChecks,
-            target: targetExecutionId,
-            resolved: req.resolved_solver_spec ?? null,
-            requestedIntegrator: attemptReqSpecForAssertions?.integrator ?? null,
-            requestedStepSeconds: requestedStudyTimestepSeconds(attemptReqSpecForAssertions),
-            observables: readProof("observables.json"),
-            series: readProof("series.json"),
-          }),
-        );
+        if (hasEnergyRatioAssertion(version.manifest.assertions)) {
+          fidelityChecks.push(
+            verifyEnergyRatio({
+              checks: fidelityChecks,
+              target: targetExecutionId,
+              resolved: req.resolved_solver_spec ?? null,
+              requestedIntegrator: attemptReqSpecForAssertions?.integrator ?? null,
+              requestedStepSeconds: requestedStudyTimestepSeconds(attemptReqSpecForAssertions),
+              observables: readProof("observables.json"),
+              series: readProof("series.json"),
+            }),
+          );
+        }
+        const bindings = this.staticDemagBindings(version);
+        if (bindings) {
+          fidelityChecks.push(verifyStaticDemag({
+            bindings, checks: fidelityChecks, target: targetExecutionId,
+            observables: readProof("observables.json"), series: readProof("series.json"),
+          }));
+        }
       }
 
       const isMumaxOracleAttempt =
@@ -20359,6 +20387,28 @@ export class TestLabStore {
     readonly updated: number;
     readonly unchanged: number;
   } {
+    // A Git export can promote an imported study, but a reused identifier
+    // alone must not qualify a different reference. Check the entire catalog
+    // before registering reference files or publishing even the first gate.
+    const imported = this.db.prepare(
+      "SELECT latest_version_id FROM scenarios WHERE scenario_id = ? AND catalog_managed = 0 AND source_kind = 'mx3'",
+    );
+    for (const entry of entries) {
+      const row = imported.get(entry.scenario_id);
+      if (!row) continue;
+      const latest = this.getVersion(String(row.latest_version_id));
+      const original = latest && this.verifiedSnapshotFiles(latest)?.["reference.mx3"];
+      const incoming = entry.package_files?.["reference.mx3"];
+      if (entry.source_kind !== "mx3" || !original?.trim() ||
+          original.replaceAll("\r\n", "\n") !== incoming?.replaceAll("\r\n", "\n")) {
+        throw new CatalogIntegrityError(
+          "CATALOG_IMPORT_CONFLICT",
+          entry.scenario_id,
+          "Ten identyfikator należy do zaimportowanego badania. Użyj osobnego identyfikatora lub wyeksportuj jego aktualny plik reference.mx3.",
+        );
+      }
+    }
+
     let created = 0;
     let updated = 0;
     let unchanged = 0;
@@ -20578,7 +20628,80 @@ export class TestLabStore {
       updated += 1;
     }
 
+    if (entries.some(e => e.scenario_id === "mx3-demagcube-flower-state") &&
+        !entries.some(e => e.scenario_id === "mx3-demagcube")) {
+      this.runInTransaction(() => this.restoreImportedDemagCube());
+    }
     return { created, updated, unchanged };
+  }
+
+  // A published release gate once used the identifier of an imported 2³
+  // draft. Only undo that specific catalog assignment after its replacement
+  // has been published. Both digests identify public, immutable Git packages.
+  private restoreImportedDemagCube(): void {
+    const id = "mx3-demagcube";
+    const original = this.getScenario(id);
+    if (!original?.catalog_managed || original.versions.length < 2) return;
+    const replacement = this.getScenario("mx3-demagcube-flower-state");
+    if (!replacement) return;
+    const isFlowerGate = (s: ScenarioDetailRecord, digest: string) => {
+      const v = s.latest_version;
+      return s.catalog_managed && s.catalog_tier === "release_gate" && s.status === "active" &&
+        !s.archived_at && s.active_version_id === v.version_id && s.latest_version_id === v.version_id &&
+        v.created_by === "catalog" && v.qualification_status === "qualified" &&
+        v.source_kind === "mx3" && v.study_family === "magnetostatics_flower" &&
+        v.package_sha256 === digest;
+    };
+    if (!isFlowerGate(original, "c5724cc588cb1e2a8692e1d614efd8e2a56306d0d34e08f729fce4435703b85b") ||
+        !isFlowerGate(replacement, "831d9423beb205e2df5d4d124af4d2ba1b791b751fa44d0353717e8f0c190238")) return;
+
+    const [gate, imported] = original.versions;
+    if (!gate || !imported || imported.source_kind !== "mx3" ||
+        original.versions.slice(1).some(v => v.created_by === "catalog" || v.qualification_status !== "draft")) return;
+    // Never override a human decision or detach a scheduled or used gate.
+    const inUse = this.db.prepare(`
+      SELECT 1 FROM version_activations WHERE scenario_id = ?
+      UNION ALL SELECT 1 FROM version_qualifications WHERE scenario_id = ?
+      UNION ALL SELECT 1 FROM schedules WHERE target_kind = 'scenario' AND target_id = ?
+      UNION ALL SELECT 1 FROM security_audit_log WHERE target_type = 'scenario' AND target_id = ?
+      UNION ALL SELECT 1 FROM lab_runs WHERE version_id = ?
+      LIMIT 1
+    `).get(id, id, id, id, gate.version_id);
+    if (inUse) return;
+    const source = this.verifiedSnapshotFiles(imported)?.["reference.mx3"];
+    if (!source) return;
+    const analysis = analyzeMx3Source(source);
+    if (analysis.detected_grid?.join() !== "2,2,2" || analysis.static_probes_detected !== 3 ||
+        analysis.static_demag_bindings?.map(b => b.key).join() !== "kxx,kxy,kxz,kyx,kyy,kyz,kzx,kzy,kzz") return;
+    const next = replacement.latest_version;
+    const files = this.verifiedSnapshotFiles(next);
+    if (!files || !this.verifiedSnapshotFiles(gate) ||
+        JSON.stringify(gate.default_variants) !== JSON.stringify(next.default_variants)) return;
+    const plan = renderVariantPlan({
+      study_py: files[next.entrypoint] ?? "",
+      reference_mx3: files["reference.mx3"],
+      variants: next.default_variants ?? [],
+      include_mumax3_oracle: true,
+    });
+    if (plan.blocked_simulations || plan.runnable_simulations !== 7) return;
+
+    // Retain every version and its qualification. The next save appends a
+    // new draft after the historical catalog snapshot.
+    this.db.prepare(`
+      UPDATE scenarios SET status = 'draft', active_version_id = NULL,
+        catalog_managed = 0, catalog_tier = 'exploratory', updated_at = ?
+      WHERE scenario_id = ? AND active_version_id = ? AND latest_version_id = ?
+    `).run(nowIso(), id, gate.version_id, gate.version_id);
+    this.appendSecurityAuditLog({
+      actor_kind: "system", actor_id: "catalog", action: "scenario.catalog_import_restored",
+      target_type: "scenario", target_id: id, ip_address: null,
+      metadata: {
+        imported_version_id: imported.version_id, imported_package_sha256: imported.package_sha256,
+        previous_active_version_id: gate.version_id, previous_package_sha256: gate.package_sha256,
+        replacement_version_id: next.version_id, replacement_package_sha256: next.package_sha256,
+        previous_catalog_tier: original.catalog_tier, catalog_tier: "exploratory",
+      },
+    });
   }
 
   // ── FullMagValid v4: SQLite-persisted 4-lane provision_jobs queue & provision_slots registry ──

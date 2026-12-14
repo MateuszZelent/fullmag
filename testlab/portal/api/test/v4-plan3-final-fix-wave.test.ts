@@ -22,6 +22,20 @@ import {
   DEFAULT_WORKER_TUNNEL_MAX_WS_PAYLOAD_BYTES,
 } from "../dist/ui-recorder-relay.js";
 
+const SLOT_WORKTREE = "valid-slot-1-1234567890abcdef";
+const SLOT_PROJECT = `fullmag-worktree-${SLOT_WORKTREE}`;
+const SLOT_NETWORK = `${SLOT_PROJECT}_fullmag`;
+
+function slotCommand(root: string) {
+  return async (_bin: string, args: string[]) => {
+    const stdout = args.includes("register") ? JSON.stringify({
+      task_id: "valid-slot-1", owner: "fullmagvalid", state: "active",
+      worktree_id: SLOT_WORKTREE, repo_root: path.join(root, "worktrees", "valid-slot-1"),
+    }) : "";
+    return { exitCode: 0, stdout, stderr: "" };
+  };
+}
+
 const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
   "base64",
@@ -621,7 +635,7 @@ test("Critical #1 E2E: GuardianSuite multi-stage accumulation -> PlaywrightUiExe
       nodeId: "eos",
       maxSlots: 2,
       diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
-      execCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      execCommand: slotCommand(slotRoot),
       checkReadiness: async ({ commitSha }: { commitSha: string }) => ({
         cleanGit: true,
         backendCommitSha: commitSha,
@@ -656,8 +670,8 @@ test("Critical #1 E2E: GuardianSuite multi-stage accumulation -> PlaywrightUiExe
           return {
             exitCode: 0,
             stdout: [
-              "fullmag-worktree-valid-slot-1-frontend-1\tUp 2m (healthy)\t0.0.0.0:18080->8080/tcp\tfullmag-worktree-valid-slot-1\tfullmag-worktree-valid-slot-1_default",
-              "fullmag-worktree-valid-slot-1-backend-1\tUp 2m (healthy)\t\tfullmag-worktree-valid-slot-1\tfullmag-worktree-valid-slot-1_default",
+              `${SLOT_PROJECT}-frontend-1\tUp 2m (healthy)\t0.0.0.0:18080->8080/tcp\t${SLOT_PROJECT}\t${SLOT_NETWORK}`,
+              `${SLOT_PROJECT}-backend-1\tUp 2m (healthy)\t\t${SLOT_PROJECT}\t${SLOT_NETWORK}`,
             ].join("\n"),
             stderr: "",
           };
@@ -668,7 +682,7 @@ test("Critical #1 E2E: GuardianSuite multi-stage accumulation -> PlaywrightUiExe
           return {
             exitCode: 0,
             stdout: JSON.stringify({
-              "fullmag-worktree-valid-slot-1_default": { IPAddress: ip },
+              [SLOT_NETWORK]: { IPAddress: ip },
             }),
             stderr: "",
           };
@@ -704,7 +718,7 @@ test("Critical #1 E2E: GuardianSuite multi-stage accumulation -> PlaywrightUiExe
     assert.equal(buildUpJob.payload.target_commit, masterSha);
 
     await executeBuildUpOrExecJob(buildUpJob, provCtx);
-    assert.deepEqual(attachedPairs, ["fullmagvalid-runner-ui@fullmag-worktree-valid-slot-1_default"]);
+    assert.deepEqual(attachedPairs, [`fullmagvalid-runner-ui@${SLOT_NETWORK}`]);
     assert.equal(slotPool.getSlot("valid-slot-1")?.state, "leased");
     assert.equal(slotPool.getSlot("valid-slot-1")?.leased_recorder_session_id, recId);
 
@@ -767,8 +781,10 @@ test("Critical #1 E2E: GuardianSuite multi-stage accumulation -> PlaywrightUiExe
     assert.equal(cleanupJob.payload.recorder_session_id, recId);
     assert.equal(cleanupJob.payload.slot_id, "valid-slot-1");
 
-    await executeCleanupJob(cleanupJob, provCtx);
-    assert.deepEqual(detachedPairs, ["fullmagvalid-runner-ui@fullmag-worktree-valid-slot-1_default"]);
+    // Older close requests can omit the network. Recover only the recorded attachment.
+    const { attached_network: _unused, ...withoutNetwork } = cleanupJob.payload;
+    await executeCleanupJob({ ...cleanupJob, attached_network: null, payload: withoutNetwork }, provCtx);
+    assert.deepEqual(detachedPairs, [`fullmagvalid-runner-ui@${SLOT_NETWORK}`]);
     assert.equal(slotPool.getSlot("valid-slot-1")?.state, "warm_idle");
     assert.equal(slotPool.getSlot("valid-slot-1")?.leased_recorder_session_id, null);
   } finally {
@@ -1190,7 +1206,7 @@ test("Regression: closing a Mode B UI recorder session while build_up is 'claime
       nodeId: "eos",
       maxSlots: 2,
       diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
-      execCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      execCommand: slotCommand(slotRoot),
       checkReadiness: async ({ commitSha }: { commitSha: string }) => ({
         cleanGit: true,
         backendCommitSha: commitSha,
@@ -1224,8 +1240,8 @@ test("Regression: closing a Mode B UI recorder session while build_up is 'claime
           return {
             exitCode: 0,
             stdout: [
-              "fullmag-worktree-valid-slot-1-frontend-1\tUp 2m (healthy)\t0.0.0.0:18080->8080/tcp\tfullmag-worktree-valid-slot-1\tfullmag-worktree-valid-slot-1_default",
-              "fullmag-worktree-valid-slot-1-backend-1\tUp 2m (healthy)\t\tfullmag-worktree-valid-slot-1\tfullmag-worktree-valid-slot-1_default",
+              `${SLOT_PROJECT}-frontend-1\tUp 2m (healthy)\t0.0.0.0:18080->8080/tcp\t${SLOT_PROJECT}\t${SLOT_NETWORK}`,
+              `${SLOT_PROJECT}-backend-1\tUp 2m (healthy)\t\t${SLOT_PROJECT}\t${SLOT_NETWORK}`,
             ].join("\n"),
             stderr: "",
           };
@@ -1236,7 +1252,7 @@ test("Regression: closing a Mode B UI recorder session while build_up is 'claime
           return {
             exitCode: 0,
             stdout: JSON.stringify({
-              "fullmag-worktree-valid-slot-1_default": { IPAddress: ip },
+              [SLOT_NETWORK]: { IPAddress: ip },
             }),
             stderr: "",
           };
@@ -1277,12 +1293,12 @@ test("Regression: closing a Mode B UI recorder session while build_up is 'claime
     assert.equal(deferredCleanupJob.payload.slot_id, "valid-slot-1");
     assert.equal(
       deferredCleanupJob.payload.attached_network,
-      "fullmag-worktree-valid-slot-1_default",
+      SLOT_NETWORK,
     );
 
     await executeCleanupJob(deferredCleanupJob, provCtx);
-    assert.deepEqual(attachedPairs, ["fullmagvalid-runner-ui@fullmag-worktree-valid-slot-1_default"]);
-    assert.deepEqual(detachedPairs, ["fullmagvalid-runner-ui@fullmag-worktree-valid-slot-1_default"]);
+    assert.deepEqual(attachedPairs, [`fullmagvalid-runner-ui@${SLOT_NETWORK}`]);
+    assert.deepEqual(detachedPairs, [`fullmagvalid-runner-ui@${SLOT_NETWORK}`]);
     assert.equal(slotPool.getSlot("valid-slot-1")?.state, "warm_idle");
     assert.equal(slotPool.getSlot("valid-slot-1")?.leased_recorder_session_id, null);
   } finally {

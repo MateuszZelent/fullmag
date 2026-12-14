@@ -62,6 +62,7 @@ impl FemGpuAcceptedStateSnapshotV1 {
     pub(crate) fn from_magnetization_state(
         state: &MagnetizationStateArtifact,
         gpu_uuid: &str,
+        probe: Option<&crate::accepted_fem_state::AcceptedFemStaticProbe>,
     ) -> Result<Self, String> {
         validate_gpu_uuid(gpu_uuid)?;
         if state.layout.get("backend").and_then(Value::as_str) != Some("fem")
@@ -137,12 +138,14 @@ impl FemGpuAcceptedStateSnapshotV1 {
             if receipt.requested != "strict_device"
                 || receipt.precision != "double"
                 || receipt.device_ordinal != 0
-                || receipt.accepted_step_count == 0
             {
                 return Err("accepted FEM GPU state requires strict_device double precision on device ordinal 0".into());
             }
-            receipt.validate_strict_device()
-                .map_err(|error| format!("native FEM GPU receipt rejected: {error}"))?;
+            match probe {
+                Some(probe) => receipt.validate_strict_static_probe(probe.quantity),
+                None => receipt.validate_strict_device(),
+            }
+            .map_err(|error| format!("native FEM GPU receipt rejected: {error}"))?;
             canonical_receipt_sha256(&receipt)?
         };
 
@@ -169,11 +172,8 @@ impl FemGpuAcceptedStateSnapshotV1 {
             .native_indexed_geometry_sha256
             .as_deref()
             .ok_or_else(|| "native snapshot receipt has no indexed-geometry digest".to_string())?;
-        let dt_seconds = crate::accepted_fem_state::accepted_fem_clock_dt_seconds(state)?;
-        if state.step == 0
-            || !state.time_s.is_finite()
-            || state.time_s < 0.0
-            || !native_snapshot.snapshot_time_s.is_finite()
+        let dt_seconds = crate::accepted_fem_state::accepted_fem_clock_dt_seconds(state, probe)?;
+        if !native_snapshot.snapshot_time_s.is_finite()
             || native_snapshot.snapshot_time_s < 0.0
             || !native_snapshot.snapshot_solver_dt_s.is_finite()
             || !fullmag_quantities::is_canonical_sha256(&native_snapshot.values_sha256)
@@ -515,10 +515,95 @@ mod tests {
     }
 
     #[test]
+    fn static_fem_state_requires_a_matching_plan_sample_clock_and_native_proofs() {
+        use crate::accepted_fem_state::{AcceptedFemStaticProbe, FemCpuAcceptedStateSnapshotV1};
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.study.sampling_mut().outputs.clear();
+        let metadata = &mut problem.problem_meta.runtime_metadata;
+        metadata.insert("static_field_probe".into(), json!({"quantity": "H_ex"}));
+        metadata.insert("stage_start_time_s".into(), json!(4.0e-12));
+        let mut plan = fullmag_ir::FemPlanIR::default();
+        plan.fe_order = 1;
+        plan.enable_exchange = true;
+        plan.mesh.nodes = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        plan.mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        plan.time_stage.study_kind = problem.study.kind();
+        plan.time_stage.start_time_s = 4.0e-12;
+        assert!(AcceptedFemStaticProbe::from_plan(&problem, &plan, None).is_err());
+        plan.time_stage.static_field_probe = problem.static_field_probe().unwrap();
+        assert!(AcceptedFemStaticProbe::from_plan(&problem, &plan, Some(0.0)).is_err());
+        let probe = AcceptedFemStaticProbe::from_plan(&problem, &plan, None).unwrap().unwrap();
+        let observation = json!({
+            "quantity": "H_ex", "average": [0., 1., 2.], "unit": "A/m",
+            "magnetic_volume_m3": 3.2e-24, "time_s": 4.0e-12, "step": 0,
+        });
+        assert!(probe.validate_sample(&serde_json::to_vec(&observation).unwrap()).is_ok());
+        for (key, value) in [
+            ("quantity", json!("H_demag")), ("step", json!(1)), ("unit", json!("T")),
+            ("magnetic_volume_m3", json!(0.0)), ("time_s", json!(0.0)), ("average", json!([1., 2.])),
+        ] {
+            let mut invalid = observation.clone();
+            invalid[key] = value;
+            assert!(probe.validate_sample(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
+
+        let mut state = gpu_artifact_fixture();
+        state.step = 0;
+        state.solver_dt_s = 0.0;
+        let native = state.native_state_snapshot.as_mut().unwrap();
+        native.snapshot_step = 0;
+        native.snapshot_solver_dt_s = 0.0;
+        let mut receipt = strict_gpu_receipt();
+        receipt.executed = "cuda_fem_static_probe".into();
+        receipt.integrator = "not_used".into();
+        receipt.accepted_step_count = 0;
+        receipt.required_operator_mask = 0x141;
+        receipt.resolved_device_operator_mask = 0x141;
+        receipt.executed_device_operator_mask = 0x141;
+        state.provenance["fem_gpu_execution_receipt"] = json!(receipt);
+        let gpu = |artifact: &MagnetizationStateArtifact, request: Option<&AcceptedFemStaticProbe>| {
+            FemGpuAcceptedStateSnapshotV1::from_magnetization_state(artifact, "GPU-test-0", request)
+        };
+        assert!(gpu(&state, None).is_err());
+        let snapshot = gpu(&state, Some(&probe)).unwrap();
+        assert_eq!(snapshot.clock.accepted_step, 0);
+        assert_eq!(snapshot.clock.time_seconds, 4.0e-12);
+        assert_eq!(snapshot.clock.dt_seconds, None);
+        snapshot.validate().unwrap();
+        let mut advanced = state.clone();
+        advanced.provenance["fem_gpu_execution_receipt"]["accepted_step_count"] = json!(1);
+        assert!(gpu(&advanced, Some(&probe)).is_err());
+
+        let cpu = FemCpuAcceptedStateSnapshotV1::from_magnetization_state;
+        state.provenance["execution_engine"] = json!("fem_cpu_native");
+        assert!(cpu(&state, Some(&probe)).is_err());
+        state.provenance = json!({"execution_engine": "fem_cpu_native", "execution_mode": "strict"});
+        assert!(cpu(&state, None).is_err());
+        let snapshot = cpu(&state, Some(&probe)).unwrap();
+        assert_eq!(snapshot.clock.dt_seconds, None);
+        snapshot.validate().unwrap();
+        for dt in [-0.0, 1.0e-12] {
+            let mut advanced = state.clone();
+            advanced.solver_dt_s = dt;
+            advanced.native_state_snapshot.as_mut().unwrap().snapshot_solver_dt_s = dt;
+            assert!(cpu(&advanced, Some(&probe)).is_err());
+        }
+        let mut hidden_minimizer = state.clone();
+        hidden_minimizer.provenance["requested_energy_minimizer"] = json!("nonlinear_cg");
+        assert!(cpu(&hidden_minimizer, Some(&probe)).is_err());
+        plan.mesh.nodes.swap(1, 2);
+        let reordered = AcceptedFemStaticProbe::from_plan(&problem, &plan, None).unwrap().unwrap();
+        assert!(cpu(&state, Some(&reordered)).is_err());
+        state.time_s = 0.0;
+        state.native_state_snapshot.as_mut().unwrap().snapshot_time_s = 0.0;
+        assert!(cpu(&state, Some(&probe)).is_err());
+    }
+
+    #[test]
     fn constructor_accepts_canonical_native_gpu_artifact_and_binds_clock() {
         let state = gpu_artifact_fixture();
         let snapshot =
-            FemGpuAcceptedStateSnapshotV1::from_magnetization_state(&state, "GPU-test-0")
+            FemGpuAcceptedStateSnapshotV1::from_magnetization_state(&state, "GPU-test-0", None)
                 .expect("native GPU artifact is accepted");
         assert_eq!(snapshot.clock.accepted_step, state.step);
         assert_eq!(
@@ -536,7 +621,7 @@ mod tests {
         let mut cpu = gpu_artifact_fixture();
         cpu.provenance["execution_engine"] = json!("fem_cpu_native");
         assert!(
-            FemGpuAcceptedStateSnapshotV1::from_magnetization_state(&cpu, "GPU-test-0").is_err()
+            FemGpuAcceptedStateSnapshotV1::from_magnetization_state(&cpu, "GPU-test-0", None).is_err()
         );
 
         let mut hybrid = gpu_artifact_fixture();
@@ -548,13 +633,13 @@ mod tests {
         hybrid_receipt.insert("executed".into(), json!("cuda_fem_hybrid_cpu_poisson"));
         hybrid_receipt.insert("execution_class".into(), json!("hybrid_cpu_poisson"));
         assert!(
-            FemGpuAcceptedStateSnapshotV1::from_magnetization_state(&hybrid, "GPU-test-0").is_err()
+            FemGpuAcceptedStateSnapshotV1::from_magnetization_state(&hybrid, "GPU-test-0", None).is_err()
         );
 
         let mut fallback = gpu_artifact_fixture();
         fallback.provenance["resolved_fallback"] = json!({"occurred": true});
         assert!(
-            FemGpuAcceptedStateSnapshotV1::from_magnetization_state(&fallback, "GPU-test-0")
+            FemGpuAcceptedStateSnapshotV1::from_magnetization_state(&fallback, "GPU-test-0", None)
                 .is_err()
         );
 
@@ -562,7 +647,8 @@ mod tests {
         missing_map.native_node_map = None;
         assert!(FemGpuAcceptedStateSnapshotV1::from_magnetization_state(
             &missing_map,
-            "GPU-test-0"
+            "GPU-test-0",
+            None,
         )
         .is_err());
 
@@ -574,7 +660,8 @@ mod tests {
             .native_indexed_geometry_sha256 = None;
         assert!(FemGpuAcceptedStateSnapshotV1::from_magnetization_state(
             &missing_geometry,
-            "GPU-test-0"
+            "GPU-test-0",
+            None,
         )
         .is_err());
 
@@ -582,7 +669,8 @@ mod tests {
         unknown_receipt.provenance["fem_gpu_execution_receipt"]["future_field"] = json!(true);
         assert!(FemGpuAcceptedStateSnapshotV1::from_magnetization_state(
             &unknown_receipt,
-            "GPU-test-0"
+            "GPU-test-0",
+            None,
         )
         .is_err());
     }

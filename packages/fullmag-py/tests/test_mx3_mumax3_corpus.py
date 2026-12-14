@@ -205,7 +205,15 @@ def _audit_ir_sampling_contract(
             if isinstance(out, dict) and out.get("kind") in {"field", "snapshot", "scalar"}:
                 errors.append(f"{prefix}: relaxation sampling.outputs must not include periodic output {out!r}")
 
-    if _configure_problem_ir_autosave is not None and not is_action:
+    metadata = (ir.get("problem_meta") or {}).get("runtime_metadata") or {}
+    if "static_field_probe" in metadata:
+        if is_action or study_kind != "time_evolution" or until_seconds != 0.0:
+            errors.append(f"{prefix}: a static probe must measure one zero-duration stage")
+        if metadata["static_field_probe"] != {"quantity": "H_demag"}:
+            errors.append(f"{prefix}: incorrect B_demag probe quantity")
+        if sampling.get("stage_autosave") or ta or sampling.get("outputs"):
+            errors.append(f"{prefix}: static probe may not request periodic output")
+    elif _configure_problem_ir_autosave is not None and not is_action:
         lowered = copy.deepcopy(ir)
         lower_until = (
             float(until_seconds)
@@ -253,7 +261,9 @@ def _audit_ir_sampling_contract(
             errors.append(f"{prefix}: _core.validate_ir failed: {type(exc).__name__}: {exc}")
 
 
-def _audit_ir_and_planner(result: Any, label: str, *, source_path: Path | None = None) -> list[str]:
+def _audit_ir_and_planner(
+    result: Any, label: str, *, source_path: Path | None = None, probe_ids: tuple[str, ...] = (),
+) -> list[str]:
     """Validate public ProblemDSL execution, multi-stage ProblemIR lowering, and planner invariants."""
     if not _HAS_IR_LOADER or _load_problem_from_script is None:
         return []
@@ -267,6 +277,8 @@ def _audit_ir_and_planner(result: Any, label: str, *, source_path: Path | None =
             lightweight_assets=True,
         )
         stages = getattr(loaded, "stages", ()) or ()
+        if probe_ids and tuple(st.stage_id for st in stages) != probe_ids:
+            errors.append(f"{label}: loaded probe stage IDs differ from the generated stage order")
         if stages:
             study_pipeline = (
                 loaded.study_pipeline_document()
@@ -320,6 +332,9 @@ def _audit_ir_and_planner(result: Any, label: str, *, source_path: Path | None =
 
     for stage_idx, (ir, stage_until, is_action) in enumerate(stage_entries):
         prefix = f"{label} [stage {stage_idx}]"
+        metadata = (ir.get("problem_meta") or {}).get("runtime_metadata") or {}
+        if probe_ids and "static_field_probe" not in metadata:
+            errors.append(f"{prefix}: missing static_field_probe in ProblemIR")
         study = ir.get("study") or {}
         study_kind = study.get("kind")
         if not isinstance(study_kind, str) or not study_kind:
@@ -482,6 +497,7 @@ def audit_fullmag_script(result: Any, label: str, *, source_path: Path | None = 
     region_ms_or_aex = False
     region_sharp_transition = False
     emitted_solver_stages = 0
+    probe_ids: list[str] = []
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -505,8 +521,14 @@ def audit_fullmag_script(result: Any, label: str, *, source_path: Path | None = 
         if chain == "study.geometry":
             has_study_geometry = True
 
-        if chain in {"study.stages.add_run", "study.stages.add_relax", "study.stages.add_minimize"}:
+        if chain in {"study.stages.add_run", "study.stages.add_relax", "study.stages.add_minimize", "study.stages.add_static_probe"}:
             emitted_solver_stages += 1
+        if chain == "study.stages.add_static_probe":
+            args = {kw.arg: _const_str(kw.value) for kw in node.keywords}
+            probe_id = f"probe_{len(probe_ids) + 1}"
+            if node.args or args != {"stage_id": probe_id, "quantity": "B_demag"}:
+                errors.append(f"{label}: invalid arguments for {probe_id} at line {node.lineno}")
+            probe_ids.append(probe_id)
 
         if chain in {"study.mesh", "study.object_mesh_defaults", "study.stages.add_hysteresis", "study.stages.add_run_while", "fm.init.from_function"}:
             errors.append(f"{label}: forbidden Fullmag call {chain}() at line {node.lineno}")
@@ -632,12 +654,14 @@ def audit_fullmag_script(result: Any, label: str, *, source_path: Path | None = 
         errors.append(f"{label}: runnable script with study.geometry lacks explicit body.alpha assignment")
 
     if getattr(result, "runnable", False) and emitted_solver_stages == 0:
-        errors.append(f"{label}: runnable=True but script emits zero study.stages.add_run/add_relax/add_minimize calls")
+        errors.append(f"{label}: runnable=True but script emits no solver or static probe stages")
+    if probe_ids and (len(probe_ids) != emitted_solver_stages or len(probe_ids) != result.coverage_summary["stages_count"]):
+        errors.append(f"{label}: inconsistent static probe and stage counts")
 
     errors.extend(_audit_stage_observable_timeline(tree, label))
 
     if not errors and getattr(result, "runnable", False) and _HAS_IR_LOADER:
-        errors.extend(_audit_ir_and_planner(result, label, source_path=source_path))
+        errors.extend(_audit_ir_and_planner(result, label, source_path=source_path, probe_ids=tuple(probe_ids)))
 
     return errors
 
@@ -698,6 +722,12 @@ class TestMx3Mumax3Corpus(unittest.TestCase):
                 self.assertTrue(result.runnable, result.blockers)
                 self.assertEqual(result.unsupported, [])
                 self.assertEqual(result.coverage_summary["stages_count"], 2)
+            if path.name == "demagcube.mx3" and result is not None:
+                self.assertTrue(result.runnable, result.blockers)
+                self.assertEqual(result.unsupported, [])
+                self.assertEqual(result.coverage_summary["stages_count"], 3)
+                self.assertEqual(result.script.count("study.stages.add_static_probe("), 3)
+                self.assertEqual(len(result.harness), 9)
             all_failures.extend(failures)
 
         self.assertEqual(all_failures, [], "Corpus failures:\n" + "\n".join(all_failures))

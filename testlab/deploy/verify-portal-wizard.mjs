@@ -21,9 +21,99 @@ async function editCode(page, editor, code, replace = false) {
   await expect(input).toBeFocused();
 }
 
+// Use a disposable catalog entry. The edited reference, Python and criteria stay local to the page.
+async function verifyMx3Draft(page, origin, show) {
+  const id = name => page.getByTestId(name);
+  await page.goto(origin + "/?scenario=anisenergy-parity-convergence&tab=criteria");
+  const tolerance = id("def-atol-1");
+  await tolerance.fill("9.876e-6");
+  await id("scenario-subtab-definition").click();
+  await id("def-layout-split").click();
+  const manual = "def compute_observables(results):\n    return {'manual_metric': 1}\n";
+  const axes = ["x", "y", "z"];
+  const mx3 = [
+    "setgridsize(2, 2, 2)", "setcellsize(1e-9, 1e-9, 1e-9)", "Msat = 1 / mu0",
+    ...axes.flatMap(axis => [
+      `m = uniform(${axes.map(a => Number(a === axis)).join(", ")})`,
+      ...axes.map((a, i) => `expect("k${axis}${a}", B_demag.Average()[${i}], ${a === axis ? "-1./3." : 0}, 5e-4)`),
+    ]),
+  ].join("\n");
+  const script = id("definition-code-editor").locator(".cm-content");
+  const isTranslation = request => request.method() === "POST"
+    && new URL(request.url()).pathname === "/api/studies/translate-mx3";
+  const sources = [];
+  const track = request => {
+    if (isTranslation(request)) sources.push(request.postDataJSON().mx3_source);
+  };
+  page.on("request", track);
+  async function requestTranslation(button, source) {
+    // The local AST process may cold-start. Wait for this source's HTTP result
+    // before applying the UI assertion timeout to rendering.
+    const [response] = await Promise.all([
+      page.waitForResponse(res => isTranslation(res.request()) && res.request().postDataJSON().mx3_source === source),
+      id(button).click(),
+    ]);
+    assert.equal(response.status(), 200);
+    const { translation } = await response.json();
+    assert.equal(translation.translator_source, "fullmag_importer");
+  }
+  await editCode(page, "definition-code-editor", manual, true);
+  const bad = mx3 + '\nexpect("bad", B_demag.Average()[4], 0, 1e-4)';
+  await editCode(page, "def-mx3-textarea", bad, true);
+  await requestTranslation("def-translate-mx3-btn", bad);
+  await expect(id("mx3-import-error")).toContainText("Linia 16 · Indeks 4 jest poza zakresem");
+  await expect(id("mx3-import-error")).toContainText("0, 1 lub 2");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(script).toContainText("manual_metric");
+
+  await editCode(page, "def-mx3-textarea", mx3, true);
+  await expect(id("mx3-import-error")).toHaveCount(0);
+  const summary = id("mx3-import-summary");
+  await expect(summary).toHaveCount(0);
+  await requestTranslation("def-analyze-mx3-btn", mx3);
+  await expect(summary).toContainText("Odczyty statyczne · 3");
+  await expect(summary).toContainText("Porównywalne kryteria · 9 z 9");
+  await expect(summary).toContainText("Kryteria w szkicu · 1");
+  await expect(summary).toContainText("W zapisanej wersji · 1");
+  await expect(id("def-undo-translation-btn")).toHaveCount(0);
+  await expect(script).toContainText("manual_metric");
+  const details = id("def-translation-diagnostics").locator("summary");
+  await details.scrollIntoViewIfNeeded();
+  await show(page, "mx3-" + page.viewportSize().width);
+  await details.click();
+  const expressions = id("def-translation-diagnostics").locator(".tl-mx3-expects li");
+  await expect(expressions).toHaveCount(9);
+  await expect(expressions.last()).toContainText("kzz");
+  await details.click();
+
+  const dialog = page.getByRole("dialog", { name: "Zastąpić kod w scenario.py?" });
+  await id("def-translate-mx3-btn").click();
+  await expect(dialog.getByTestId("confirm-dialog-cancel")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(script).toContainText("manual_metric");
+  await expect(summary).toContainText("Kryteria w szkicu · 1");
+
+  await id("def-translate-mx3-btn").click();
+  await dialog.getByTestId("confirm-dialog-confirm").click();
+  await expect(script).toContainText("add_static_probe");
+  await expect(script).not.toContainText("manual_metric");
+  await expect(summary).toContainText("Kryteria w szkicu · 10");
+  page.off("request", track);
+  assert.deepEqual(sources, [bad, mx3], "Apply the reviewed script without repeated translation after cancellation");
+  await expect(summary).toContainText("W zapisanej wersji · 1");
+  await id("def-undo-translation-btn").click();
+  await expect(script).toContainText("manual_metric");
+  await expect(id("def-mx3-textarea")).toContainText("kxx");
+  await id("scenario-subtab-criteria").click();
+  await expect(page.locator('[data-testid^="def-atol-"]')).toHaveCount(1);
+  await expect(tolerance).toHaveValue("9.876e-6");
+}
+
 // Exercise the real read-only planner and translator against the disposable server.
 // Finish on the summary. Never create a study or enqueue a job.
 export async function verifyWizard(page, origin, show) {
+  await verifyMx3Draft(page, origin, show);
   const viewport = page.viewportSize();
   const id = name => page.getByTestId(`wizard-${name}`);
   const next = id("next-btn");
@@ -50,6 +140,17 @@ export async function verifyWizard(page, origin, show) {
   await expect(id("stale-criteria")).toHaveCount(0);
   await expect(tolerance).toHaveValue("1e-4");
   await checkWidth(page);
+
+  await editCode(page, "wizard-tr-py-editor", "# keep manual Python\n");
+  await id("retranslate-btn").click();
+  const confirm = page.getByRole("dialog", { name: "Zastąpić kod w scenario.py?" });
+  await confirm.getByTestId("confirm-dialog-cancel").click();
+  await expect(id("tr-py-editor")).toContainText("# keep manual Python");
+  await expect(tolerance).toHaveValue("1e-4");
+  await id("retranslate-btn").click();
+  await confirm.getByTestId("confirm-dialog-confirm").click();
+  await expect(id("tr-py-editor")).not.toContainText("# keep manual Python");
+  await expect(tolerance).toHaveValue("1e-4");
 
   await next.click();
   await id("panel-variants").waitFor();

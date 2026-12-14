@@ -1703,11 +1703,11 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
         }
     }
     // Relaxation runs to convergence or its step limit, so an unbounded
-    // horizon is legitimate there (the accepted worker passes +inf); every
-    // other stage needs a finite positive endpoint.
+    // horizon is legitimate there. Only an explicit observation has no duration.
+    let static_probe = crate::static_field_probe::check_horizon(&plan.time_stage, until_seconds)?;
     let unbounded_relaxation = until_seconds == f64::INFINITY && plan.relaxation.is_some();
     if until_seconds.is_nan()
-        || until_seconds <= 0.0
+        || (until_seconds <= 0.0 && !static_probe)
         || (!until_seconds.is_finite() && !unbounded_relaxation)
     {
         return Err(RunError {
@@ -1804,7 +1804,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             RelaxationAlgorithmIR::ProjectedGradientBb | RelaxationAlgorithmIR::NonlinearCg
         )
     });
-    let timestep_policy = if is_direct_minimization || spin_transport.is_some() {
+    let timestep_policy = if static_probe || is_direct_minimization || spin_transport.is_some() {
         None
     } else {
         Some(crate::resolve_timestep_policy(
@@ -2135,6 +2135,40 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
     } else {
         ArtifactRecorder::in_memory(provenance.clone())
     };
+
+    if let Some(request) = plan.time_stage.static_field_probe {
+        use fullmag_ir::StaticFieldQuantityIR as Quantity;
+        let fields = observe_state_with_antenna_field(
+            &problem,
+            &state,
+            Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
+        )?;
+        let values = match request.quantity {
+            Quantity::Demag => &fields.demag_field,
+            Quantity::Exchange => &fields.exchange_field,
+            Quantity::External => &fields.external_field,
+            Quantity::Effective => &fields.effective_field,
+        };
+        let measurement = crate::static_field_probe::fdm(plan, values)?;
+        let stats = make_step_stats(0, state.time_seconds, 0.0, 0, &fields, &problem);
+        let digest = problem.transactional_state_digest(&state).map_err(|error| RunError {
+            message: format!("CPU FDM initial transaction digest: {error}"),
+        })?;
+        let snapshot = fdm_cpu_accepted_state_snapshot(
+            plan, 0, state.time_seconds, None, &digest, state.magnetization(),
+        )?;
+        let mut executed =
+            crate::static_field_probe::finish(measurement, stats, initial_magnetization, artifacts)?;
+        if let Some(snapshot) = snapshot {
+            executed.auxiliary_artifacts.push(crate::types::AuxiliaryArtifact {
+                relative_path: FDM_CPU_ACCEPTED_STATE_SNAPSHOT_FILE.into(),
+                bytes: serde_json::to_vec_pretty(&snapshot).map_err(|error| RunError {
+                    message: format!("serializing FDM CPU initial state snapshot: {error}"),
+                })?,
+            });
+        }
+        return Ok(executed);
+    }
 
     let mut scalar_schedules = collect_scalar_schedules(outputs)?;
     let mut field_schedules = collect_field_schedules(outputs)?;
@@ -8168,6 +8202,46 @@ mod tests {
         );
         assert_eq!(telemetry.finalization_field_snapshot_payload_count, 0);
         assert_eq!(telemetry.finalization_field_snapshot_copy_bytes, 0);
+    }
+
+    #[test]
+    fn static_demag_cube_observes_each_prescribed_orientation_without_a_step() {
+        let mut plan = make_test_plan();
+        plan.grid.cells = [2; 3];
+        plan.cell_size = [1e-9; 3];
+        plan.region_mask = vec![0; 8];
+        plan.enable_exchange = false;
+        plan.enable_demag = true;
+        plan.material.saturation_magnetisation = 1.0 / crate::MU0;
+        plan.fixed_timestep = None;
+        plan.time_stage.start_time_s = 2e-10;
+        plan.time_stage.static_field_probe = Some(fullmag_ir::StaticFieldProbeIR {
+            quantity: fullmag_ir::StaticFieldQuantityIR::Demag,
+        });
+        for axis in 0..3 {
+            let mut m = [0.0; 3];
+            m[axis] = 1.0;
+            plan.initial_magnetization = vec![m; 8];
+            let run = execute_reference_fdm(&plan, 0.0, &[], None, None).unwrap();
+            assert!(run.provenance.timestep_policy.is_none());
+            assert_eq!(run.result.final_magnetization, plan.initial_magnetization);
+            assert_eq!(run.result.steps.len(), 1);
+            let row = &run.result.steps[0];
+            assert_eq!((row.step, row.time, row.dt), (0, plan.time_stage.start_time_s, 0.0));
+            let observation = crate::static_field_probe::measurement(&run).unwrap().unwrap();
+            let result = serde_json::to_value(observation).unwrap();
+            assert_eq!(result["quantity"], "H_demag");
+            assert_eq!(result["unit"], "A/m");
+            assert!((result["magnetic_volume_m3"].as_f64().unwrap() - 8e-27).abs() < 1e-40);
+            for component in 0..3 {
+                let expected = if axis == component { -1.0 / 3.0 } else { 0.0 };
+                let measured = crate::MU0 * result["average"][component].as_f64().unwrap();
+                assert!((measured - expected).abs() <= 5e-4, "{axis}/{component}: {measured}");
+            }
+        }
+        assert!(execute_reference_fdm(&plan, 1e-17, &[], None, None).is_err());
+        plan.time_stage.static_field_probe = None;
+        assert!(execute_reference_fdm(&plan, 0.0, &[], None, None).is_err());
     }
 
     #[test]

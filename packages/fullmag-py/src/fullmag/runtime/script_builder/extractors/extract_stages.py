@@ -337,6 +337,8 @@ def _study_pipeline_stage_label(
     stage_kind: str,
     index: int,
 ) -> str:
+    if "static_field_probe" in stage_draft:
+        return f"Static field probe {index + 1}"
     original_kind = str(stage_draft.get("kind") or "").strip()
     if original_kind and original_kind.lower() != stage_kind:
         return f"Imported {index + 1} · {original_kind}"
@@ -899,6 +901,8 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
         )
         or None,
     }
+    if "static_field_probe" in stage.problem.runtime_metadata:
+        payload["static_field_probe"] = copy.deepcopy(stage.problem.runtime_metadata["static_field_probe"])
     if stage.autosave is not None:
         payload["autosave"] = stage.autosave.to_ir()
     if study.mechanics is not None:

@@ -4359,6 +4359,11 @@ extern "C" {
         out_stats: *mut fullmag_fem_step_stats,
     ) -> i32;
 
+    pub fn fullmag_fem_backend_static_field_probe_v1(
+        handle: *mut fullmag_fem_backend,
+        out_stats: *mut fullmag_fem_step_stats,
+    ) -> i32;
+
     pub fn fullmag_fem_backend_snapshot_endpoint_cache_telemetry_v1(
         handle: *mut fullmag_fem_backend,
         out_telemetry: *mut fullmag_fem_endpoint_cache_telemetry_v1,

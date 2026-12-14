@@ -1558,6 +1558,13 @@ int fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked(
     const fullmag_fdm_plan_desc_v2 *plan,
     fullmag_fdm_backend **out_handle);
 
+/* Single-grid initial-state observation. Requires full statistics. Call
+ * snapshot_stats to evaluate the configured fields and reductions on CUDA,
+ * then copy_field for the solver field. This handle cannot advance time. */
+int fullmag_fdm_backend_create_static_probe_v1_checked(
+    const fullmag_fdm_plan_desc_v2 *plan,
+    fullmag_fdm_backend **out_handle);
+
 /**
  * Create a backend handle from the v2 executable FDM plan descriptor.
  *

@@ -43,6 +43,103 @@ class PreownerProbeStopTests(unittest.TestCase):
     def test_accepts_failed_source_copy_then_failed_preowner_resume(self):
         self.assertEqual(self.validate(), 'empty-gpu-probe')
 
+    def test_inventory_failure_cannot_be_substituted_for_a_different_gpu_failure(self):
+        reason = ('native Docker host profile initialization failed: native runtime service failed: '
+                  'GPU inventory must be sorted and unique by full UUID')
+        self.resume['error'] = 'Runtime startup failed; diagnostic API retained: ' + reason
+        self.assertEqual(self.validate(), 'empty-gpu-inventory')
+        self.resume['error'] += ' (other failure)'
+        with self.assertRaises(BuildControlError):
+            self.validate()
+
+    def test_gpu_offer_failure_is_bound_to_resume_and_exact_live_reason(self):
+        from docker_diagnostic_source_checks import PROBE, fence_validator
+        from docker_volume_preowner_probe_stop import GPU_REASONS, gpu_probe, require_offer_fence
+        reason = 'Docker host profile requires CPU, GPU and preparation offers'
+        prefix = 'Runtime startup failed; diagnostic API retained: ' + reason
+        path = '/opt/fullmag/runtime-control/runtime-service/api-failure-' + 'b' * 32 + '.json'
+        self.resume['error'] = prefix + '. Diagnostic: ' + path
+        self.assertEqual(self.validate(), 'empty-gpu-offers')
+        require_offer_fence(self.resume, path)
+        with self.assertRaises(BuildControlError):
+            require_offer_fence(self.resume, path.replace('b' * 32, 'c' * 32))
+        for suffix in ('', ' (other failure)', '. Diagnostic: /tmp/failure.json',
+                       '. Diagnostic: ' + path + ' invalid'):
+            self.resume['error'] = prefix + suffix
+            with self.subTest(suffix=suffix), self.assertRaises(BuildControlError):
+                self.validate()
+
+        def accepted(mode, cause):
+            source = gpu_probe(mode, live=True) if mode else PROBE
+            compile(source, 'live_probe', 'exec')
+            check = fence_validator(GPU_REASONS.get(mode))
+            self.assertTrue(source.startswith(check))
+            names = {}
+            exec(check, names)
+            names['validate_fence']({'schema': 'fullmag.api-runtime-failure-fence.v1',
+                                     'stage': 'runtime_startup', 'reason': cause})
+
+        mode = 'empty-gpu-offers'
+        accepted(mode, reason)
+        native_error = 'native Docker host profile initialization failed: out of memory'
+        accepted(None, native_error)
+        for scenario, cause in ((None, reason), (mode, native_error), (mode, reason + ' invalid'),
+                                ('empty-gpu-inventory', reason)):
+            with self.assertRaises(RuntimeError):
+                accepted(scenario, cause)
+
+    def test_inventory_probe_requires_matching_fence_and_no_native_state(self):
+        from docker_volume_preowner_probe_stop import gpu_probe
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            control = root / 'runtime-control'
+            store = root / 'store'
+            (store / 'runs').mkdir(parents=True)
+            (control / 'runtime-service').mkdir(parents=True)
+            path = control / 'runtime-service' / ('api-failure-' + 'a' * 32 + '.json')
+            reason = ('native Docker host profile initialization failed: native runtime service failed: '
+                      'GPU inventory must be sorted and unique by full UUID')
+            path.write_text(json.dumps({'schema': 'fullmag.api-runtime-failure-fence.v1',
+                                       'stage': 'runtime_startup', 'reason': reason + '\n'}))
+
+            def observe(mode):
+                source = gpu_probe(mode, live=False)
+                self.assertIn(source, gpu_probe(mode, live=True))
+                source = source.replace('/opt/fullmag/runtime-control', str(control))
+                source = source.replace('/state/runs/docker-all/session-store', str(store))
+                source = source.replace('/host-ledger/ledger', str(root / 'ledger'))
+                names = {}
+                exec(compile(source, 'gpu_probe', 'exec'), names)
+                return names['preserved'](path)
+
+            mode = 'empty-gpu-inventory'
+            self.assertEqual(observe(mode)['fence_sha256'], sha(path.read_bytes()))
+            with self.assertRaisesRegex(RuntimeError, 'failure fence differs'):
+                observe('empty-gpu-probe')
+            with self.assertRaises(BuildControlError):
+                observe('anything')
+            mode = 'empty-gpu-offers'
+            with self.assertRaisesRegex(RuntimeError, 'failure fence differs'):
+                observe(mode)
+            path.write_text(json.dumps({'schema': 'fullmag.api-runtime-failure-fence.v1',
+                                       'stage': 'runtime_startup',
+                                       'reason': 'Docker host profile requires CPU, GPU and preparation offers'}))
+            self.assertEqual(observe(mode)['fence_sha256'], sha(path.read_bytes()))
+            ledger = root / 'ledger'
+            ledger.mkdir()
+            journal = ledger / 'HOST_RESOURCE_LEDGER.json'
+            journal.write_text(json.dumps({'schema_version': 'host_resource_ledger.v4', 'reservations': [{}]}))
+            with self.assertRaisesRegex(RuntimeError, 'ledger is not empty'):
+                observe(mode)
+            journal.write_text(json.dumps({'schema_version': 'host_resource_ledger.v4', 'reservations': []}))
+            self.assertEqual(observe(mode)['ledger_sha256'], sha(journal.read_bytes()))
+            for entry in [store / 'runs' / 'run', control / 'runtime-service' / 'process-tree.json',
+                          control / 'runtime-service' / 'docker-all.json']:
+                entry.touch()
+                with self.subTest(entry=entry), self.assertRaises(RuntimeError):
+                    observe(mode)
+                entry.unlink()
+
     def _configure_worker_cgroup_deferral(self):
         backend_id = '1' * 64
         self.development['backend_container'] = backend_id

@@ -47,6 +47,28 @@ class TestMx3ValidBridge(unittest.TestCase):
         )
         return env
 
+    def test_static_probe_cli_decodes_utf8_from_hub_even_on_legacy_console(self) -> None:
+        source = """// Sześcian, pole średnie w T, μ₀
+SetGridsize(2, 2, 2)
+SetCellsize(1e-9, 1e-9, 1e-9)
+Msat = 1 / mu0
+m = Uniform(1, 0, 0)
+expect("kxx", B_demag.Average()[0], -1./3., 5e-4)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "mx3.valid_bridge"],
+            input=source.encode("utf-8"),
+            capture_output=True,
+            env={**self._importers_env(), "PYTHONIOENCODING": "ascii"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["fidelity_status"], "verified")
+        self.assertEqual(payload["static_demag_bindings"], [
+            {"stage_id": "probe_1", "key": "kxx", "axis": 0, "m": [1, 0, 0]},
+        ])
+        self.assertEqual(payload["extracted_expects"][0]["line"], 6)
+
     def test_zero_aex_and_default_zero_alpha_without_permalloy_fabrication(self) -> None:
         mx3 = """
         SetGridsize(16, 16, 16)

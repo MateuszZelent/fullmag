@@ -844,6 +844,21 @@ fn migrate_node(
 pub(crate) fn migrate_run_duration(
     payload: Option<&Value>,
 ) -> Result<Option<f64>, StudyContractError> {
+    if let Some(request) = payload.and_then(|p| p.get(fullmag_ir::STATIC_FIELD_PROBE_KEY)) {
+        serde_json::from_value::<fullmag_ir::StaticFieldProbeIR>(request.clone())
+            .map_err(|error| StudyContractError::Invalid(format!("invalid static_field_probe: {error}")))?;
+        let duration = payload.and_then(|p| p.get("until_seconds")).and_then(|value| {
+            value.as_f64().or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+        });
+        if duration != Some(0.0) {
+            return Err(StudyContractError::Invalid(
+                "static_field_probe requires an explicit zero duration".into(),
+            ));
+        }
+        // The request is retained in the authored payload. There is no
+        // integration horizon for the typed step to override.
+        return Ok(None);
+    }
     let Some(value) = payload
         .and_then(Value::as_object)
         .and_then(|payload| payload.get("until_seconds"))
@@ -1156,6 +1171,20 @@ fn write_unicode_escape(codepoint: u32, output: &mut Vec<u8>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn static_probe_preserves_a_zero_duration_only_with_an_explicit_field() {
+        let mut payload = json!({"until_seconds": "0", "static_field_probe": {"quantity": "H_demag"}});
+        assert_eq!(migrate_run_duration(Some(&payload)).unwrap(), None);
+        for duration in [json!(null), json!("NaN"), json!(-1), json!(1e-12)] {
+            payload["until_seconds"] = duration;
+            assert!(migrate_run_duration(Some(&payload)).is_err());
+        }
+        payload["until_seconds"] = json!(0);
+        payload["static_field_probe"] = json!({"quantity": "unknown"});
+        assert!(migrate_run_duration(Some(&payload)).is_err());
+        assert!(migrate_run_duration(Some(&json!({"until_seconds": 0}))).is_err());
+    }
 
     fn defaults() -> StudyPlanMigrationDefaults {
         StudyPlanMigrationDefaults {

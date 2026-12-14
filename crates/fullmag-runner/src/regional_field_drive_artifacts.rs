@@ -132,6 +132,7 @@ mod tests {
         let artifact = regional_field_drive_artifact(
             &[drive],
             &TimeStageContextIR {
+                static_field_probe: None,
                 active_stage_id: Some("run".into()),
                 start_time_s: 10e-12,
                 waveform_origin_time_s: None,
@@ -177,6 +178,7 @@ mod tests {
         let artifact = regional_field_drive_artifact(
             &[drive],
             &TimeStageContextIR {
+                static_field_probe: None,
                 active_stage_id: Some("run".into()),
                 start_time_s: 10.5,
                 waveform_origin_time_s: Some(10.0),

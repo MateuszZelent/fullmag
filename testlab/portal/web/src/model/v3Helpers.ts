@@ -1095,6 +1095,37 @@ export function mx3ComparisonIssue(ex: Mx3ExpectExpression): string | null {
   return null;
 }
 
+/** Importability describes the source, independently of saved or edited assertions and run verdicts. */
+export function mx3ImportSummary(translation: Pick<Mx3TranslateResponse,
+  "extracted_expects" | "stages_detected" | "static_probes_detected" | "diagnostics" | "fidelity_status"
+>) {
+  const total = translation.extracted_expects.length;
+  const skipped = translation.extracted_expects.filter(ex => mx3ComparisonIssue(ex) !== null).length;
+  const staticProbes = translation.static_probes_detected ?? 0;
+  return {
+    total, eligible: total - skipped, skipped, staticProbes,
+    otherStages: translation.stages_detected - staticProbes,
+    needsReview: skipped > 0 || translation.diagnostics.length > 0 || translation.fidelity_status !== "verified",
+  };
+}
+
+/** The AST bridge can return a Python error stub even when parsing failed. */
+export function mx3ImportFailure(translation: Pick<Mx3TranslateResponse, "diagnostics" | "study_py">): string | null {
+  const issue = translation.diagnostics.find(d => d.construct === "parse_or_interpret");
+  if (!issue && translation.study_py.trim() && !/^raise (?:SystemExit|ValueError)\(/m.test(translation.study_py)) {
+    return null;
+  }
+  const first = issue ?? translation.diagnostics[0];
+  const location = first?.line ? `Linia ${first.line} · ` : "";
+  const index = first?.message.match(/Vector index out of range:\s*(-?\d+)/i)?.[1];
+  if (index) return `${location}Indeks ${index} jest poza zakresem. Wybierz składową 0, 1 lub 2.`;
+  return location + (first?.message.replace(/^line \d+:\s*/i, "") || "Nie udało się przetłumaczyć pliku .mx3.");
+}
+
+export function mx3ScriptConflict(current: string, generated: string): boolean {
+  return current.trim().length > 0 && current !== generated;
+}
+
 export function mx3ExpectsToWizardCriteria(
   expects: readonly Mx3ExpectExpression[],
 ): WizardCriterionDraft[] {

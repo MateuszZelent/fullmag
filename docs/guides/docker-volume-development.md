@@ -208,6 +208,67 @@ Ta procedura nie przyznaje automatycznie prawa zapisu do `examples`.
 
 ## Iteracje i awarie
 
+Przy uruchamianiu środowiska DEV launcher czeka do czterech godzin na
+przygotowanie źródeł i start kompilacji. Po pierwszym wpisie o starcie
+`install-cli-dev` w tej samej instancji backendu ma do czterech godzin na
+odebranie pakietu. Kolejne odczyty tego samego wpisu nie wydłużają czasu.
+Jawny limit i operacje odzyskiwania zachowują jeden wspólny budżet czasu.
+Po przekroczeniu limitu launcher zachowuje usługi, wolumeny i dzierżawę.
+
+### Utrata obserwacji pierwszego startu przed przyjęciem pakietu na Linuxie
+
+Jeżeli początkowa próba `development` zakończyła się błędem
+`Backend publication observation timed out`, najpierw sprawdź stan backendu.
+Trwająca kompilacja i działające API wykluczają tę procedurę. Poniższe
+polecenie obsługuje przypadek, w którym Make zakończył się pomyślnie, ale
+backend sam zakończył pracę z kodem 2 po upływie czasu oczekiwania na
+`linux-native-v1`. Pierwotny kontroler musi nadal posiadać blokadę, frontend
+musi być zdrowy, a magazyn uruchomień pusty.
+
+```bash
+python3 -B scripts/docker_volume_publication_timeout.py --source-root "$PWD" \
+  --attempt "$attempt" --engine-id "$engine_id" \
+  --receipt-sha256 "$receipt_sha256" --compose-sha256 "$compose_sha256"
+```
+
+Wskaż identyfikator silnika i sumy SHA-256 dokładnych bajtów plików
+`receipt.json` i `compose.json` z katalogu `development/attempts/<attempt>`
+w wolumenie grupy. Podgląd niczego nie zapisuje. Po sprawdzeniu planu powtórz
+polecenie z `--apply --expected-plan-sha256 "$plan_sha256"`. Kontroler zachowa
+oryginał, zapisze dowód i wynik `failed-confirmed`. Blokadę zwalnia pierwotny
+proces. Wznowienie przez `just docker-dev-resume` wymaga pola `config_sha256`
+z podglądu, które dotyczy kanonicznego JSON, oraz `restart_backend=true`.
+Start nadal wymaga pełnej kontroli źródeł, mountów, pakietu i usług.
+
+Jeżeli przerwany podgląd pozostawił czytnik `namespaces/current.json` w stanie
+`Created`, przy kolejnym podglądzie dodaj `--pending-namespace-read <pełny ID>`
+dla każdego takiego czytnika. Kontroler weryfikuje grupę, obraz, komendę,
+uprawnienia i montowanie, kończy pierwotny odczyt i sprawdza automatyczne
+usunięcie kontenera przez Dockera. Opcja jest niedostępna przy `--apply`.
+
+Profil GPU udostępnia CPU i po jednej ofercie dla każdej karty z pełnym
+UUID. Każda oferta musi odpowiadać tej samej karcie w wykazie urządzeń,
+raporcie gotowości i budżecie VRAM. Jeden proces obliczeniowy wybiera jedną
+ofertę. Do najwyższego zapotrzebowania ofert na CPU i RAM dolicza się
+osobny budżet przygotowania.
+
+Jeżeli `resume` zakończy się przed przejęciem sesji przez proces natywny
+z powodu kolejności UUID lub odrzucenia wielu kart przez starszy obraz
+(`Docker host profile requires CPU, GPU and preparation offers`), API
+działa wyłącznie w trybie diagnostycznym. Dla tej pustej grupy można użyć
+`just docker-dev-stop-preowner-probe "$attempt" "$resume_attempt" "$config_sha256" "$PWD" "$image_id" "$port"`.
+Podaj próbę `development`, próbę `resume`, skrót kanonicznej konfiguracji,
+obraz backendu i port tej grupy. Po potwierdzeniu podglądu dodaj na końcu
+`true "$plan_sha256"`. Przed zatrzymaniem i po nim kontroler wymaga tej samej
+przyczyny awarii, braku uruchomień, rezerwacji i właściciela natywnego.
+Gdy zmieniono tylko źródła kodu natywnego, ponów `docker-dev-resume`
+z restartem backendu. Poprawka w `runtime_service.py` wymaga nowego obrazu.
+Dla potwierdzonej pustej grupy `docker-dev-recreate-volume` z argumentem
+`fresh_state=true` zachowuje poprzedni katalog sesji i archiwizuje dotychczasowy
+stan wykonania. Nowe usługi przechodzą wszystkie kontrole startu.
+
+### Publikacja po nieudanej próbie
+
 Gotowy kandydat pakietu po nieudanej publikacji jest odrębny od działającego
 pakietu. Backend najpierw sprawdza jego kompletność i dowody Make oraz
 zachowuje oryginalny manifest przed następnym capture źródeł. Dopiero świeże
@@ -1190,6 +1251,21 @@ pamięć podglądu i pełne snapshoty pola. Wymaga zdrowego backendu, czystego
 commita i zgodnego pakietu. Polecenie
 `just docker-dev-control-checks <source> fdm-cuda-single-layer`
 zapisuje tożsamość pakietu, urządzenia i wyniki w wolumenie grupy.
+
+Zakres `just docker-dev-control-checks <source> static-field-probes` sprawdza
+odczyty w zadanym stanie bez kroku integratora. Weryfikuje tożsamość bibliotek
+FDM i FEM oraz modułu `_fullmag_core.so`. Dla sześcianu 2×2×2 uruchamia
+importer, generator wariantów i wykonawcę FullMagValid z FDM CPU FP64 oraz
+FDM GPU FP32 w trybie ścisłym. Weryfikator portalu sprawdza dziewięć składowych
+pola względem próbek solvera. Log zawiera skróty SHA-256 wygenerowanych skryptów,
+urządzenie, precyzję i wartości w teslach. Osobne testy Rust kontrolują wykonanie
+operatorów na GPU i porównują pola FEM na siatce z dwóch czworościanów. Zakres wymaga
+czystego commita, zgodnego pakietu, CUDA i natywnego rozwiązywania problemu
+Poissona na GPU. Na pojedyncze polecenie Cargo w tym zakresie launcher
+przewiduje do dwóch godzin ze względu na kompilację w osobnym katalogu.
+Testy Pythona i odczyt stanu GPU zachowują limit 30 minut na polecenie.
+Porównanie FEM na małej siatce nie dowodzi zbieżności dla
+sześcianu z otwartą granicą.
 
 Zakres `fem-live-control-contracts` sprawdza przekazanie żądania Stop przez
 obserwatora do wykonawcy FEM na granicy zaakceptowanego kroku. Obejmuje sygnał

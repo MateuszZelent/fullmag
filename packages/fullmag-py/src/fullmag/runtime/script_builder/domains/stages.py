@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from fullmag.runtime.static_field_probe import stage_probe_quantity
 from fullmag.runtime.script_builder.authoring_doc import (
     AuthoringDoc,
     normalize_adaptive_timestep_fields,
@@ -1964,6 +1965,18 @@ def _render_stages(
             raise ValueError(
                 "canonical rewrite requires DEFAULT_UNTIL for time-evolution scripts"
             )
+        if "static_field_probe" in stage.problem.runtime_metadata:
+            quantity = stage_probe_quantity({
+                "kind": "run",
+                "until_seconds": until_seconds,
+                "static_field_probe": stage.problem.runtime_metadata["static_field_probe"],
+            })
+            probe_parts = [f"quantity={_py_repr(quantity)}"]
+            if stage.stage_id is not None:
+                probe_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+            method = "stages.add_static_probe" if stage.stage_id is not None else "static_probe"
+            lines.append(f"study.{method}({', '.join(probe_parts)})")
+            continue
         # Reproduce non-action sampling changes between Runs without inserting
         # configuration stages into the authored pipeline.
         stage_table = _study_table_autosave(study)
@@ -4047,6 +4060,16 @@ def emit_stages(
                 statements.append(base_call)
             continue
 
+        probe = stage_probe_quantity(stage)
+        if probe is not None:
+            probe_args = [("quantity", probe)]
+            if stage_id is not None:
+                probe_args.append(("stage_id", stage_id))
+            statements.append(CallStmt(
+                callee="study.stages.add_static_probe", kwargs=tuple(probe_args), meta=meta,
+            ))
+            continue
+
         # Default: run (time evolution)
         until = _number_or_none(stage.get("until_seconds", stage.get("until")))
         if until is None:
@@ -4492,6 +4515,10 @@ def _render_scene_stage_bootstrap(
         return [call]
 
     if kind == "run":
+        probe = stage_probe_quantity(stage)
+        if probe is not None:
+            args = _python_keyword_args({"quantity": probe, **stage_id_arg})
+            return [f"study.stages.add_static_probe({args})"]
         _reject_unrendered_scene_stage_fields(
             stage,
             kind=kind,

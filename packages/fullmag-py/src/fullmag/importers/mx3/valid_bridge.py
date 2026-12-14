@@ -37,7 +37,7 @@ if __package__ in (None, ""):
     )
     from mx3.emitter import _SOLVER_STAGE_KINDS, emit_fullmag_script
     from mx3.interpreter import _Interpreter
-    from mx3.interpreter_state import _HARNESS_FUNCS, Mx3ModelState
+    from mx3.interpreter_state import Mx3ModelState
     from mx3.parser import parse_mx3
     from mx3.stdlib import safe_int
     from mx3.values import Mx3Vector, SymbolicRuntimeValue, TimeExpr
@@ -58,7 +58,7 @@ else:
     )
     from .emitter import _SOLVER_STAGE_KINDS, emit_fullmag_script
     from .interpreter import _Interpreter
-    from .interpreter_state import _HARNESS_FUNCS, Mx3ModelState
+    from .interpreter_state import Mx3ModelState
     from .parser import parse_mx3
     from .stdlib import safe_int
     from .values import Mx3Vector, SymbolicRuntimeValue, TimeExpr
@@ -259,21 +259,33 @@ class _BridgeInterpreter(_Interpreter):
         if type(expr) is IndexExpr:
             target = self.eval_expr(expr.target, deferred=deferred)
             idx_val = self.eval_expr(expr.index, deferred=False)
-            idx = safe_int(idx_val)
             if isinstance(target, (Mx3Vector, SymbolicRuntimeValue)):
-                res = target[idx]
+                try:
+                    res = target[safe_int(idx_val)]
+                except (TypeError, ValueError, Mx3InterpretError) as exc:
+                    raise Mx3InterpretError(str(exc), line=expr.line) from exc
                 parent_meta = self._sampled_by_id.get(id(target))
                 if parent_meta is not None and isinstance(res, SymbolicRuntimeValue) and id(res) not in self._sampled_by_id:
                     self._record_sample(res, parent_meta)
                 return res
         return super().eval_expr(expr, deferred=deferred)
 
-    def _eval_call(self, expr: CallExpr, *, deferred: bool) -> Any:
+    def _dispatch_concrete_engine_call(self, key: str, raw_name: str, args: list[Any], line: int) -> Any:
+        # Keep malformed mesh arguments in the structured CLI error response.
+        if key not in {"setgridsize", "setcellsize", "setmesh"}:
+            return super()._dispatch_concrete_engine_call(key, raw_name, args, line)
+        try:
+            result = super()._dispatch_concrete_engine_call(key, raw_name, args, line)
+        except (TypeError, ValueError, OverflowError, IndexError) as exc:
+            raise Mx3InterpretError(f"{raw_name}: {exc}", line=line) from exc
+        if self.state.cell_size and not all(math.isfinite(v) for v in self.state.cell_size):
+            raise Mx3InterpretError("Cell dimensions must be finite", line=line)
+        return result
+
+    def _capture_harness_call(self, expr: CallExpr, args: list[Any]) -> None:
+        super()._capture_harness_call(expr, args)
         key = expr.callee.lower()
-        if key in {"expect", "expectv"} and len(expr.args) == 4:
-            self._record_symbol(expr.callee, expr.line, f"{expr.callee}(...)")
-            args = [self.eval_expr(a, deferred=False) for a in expr.args]
-            self.state.harness.append(f"L{expr.line}: {expr.callee}(...)")
+        if key in {"expect", "expectv"} and len(args) == 4:
             stage_now = self._solver_stage_count()
             actual_val = args[1]
             sampled_stage = self._min_sampled_stage(actual_val, stage_now)
@@ -292,13 +304,6 @@ class _BridgeInterpreter(_Interpreter):
                     dmi_active=self._is_dmi_active_now(),
                 )
             )
-            return None
-        if key in _HARNESS_FUNCS:
-            self._record_symbol(expr.callee, expr.line, f"{expr.callee}(...)")
-            _ = [self.eval_expr(a, deferred=False) for a in expr.args]
-            self.state.harness.append(f"L{expr.line}: {expr.callee}(...)")
-            return None
-        return super()._eval_call(expr, deferred=deferred)
 
 
 def _extract_binary_op(node: SymbolicRuntimeValue, binary_op_by_id: dict[int, str]) -> str | None:
@@ -749,13 +754,37 @@ def build_valid_bridge_payload(
         fidelity_status = "verified"
 
     solver_stages_count = sum(1 for st in state.stages if st.kind in _SOLVER_STAGE_KINDS)
-    extracted_expects = _build_extracted_expects(
-        interp.captured_expects,
-        total_solver_stages=solver_stages_count,
-        heterogeneous_ms=heterogeneous_ms,
-        sampled_by_id=interp._sampled_by_id,
-        binary_op_by_id=interp._binary_op_by_id,
-    )
+    bindings = []
+    if state.static_expects and result.runnable:
+        # Static stages are materialized at the end of interpretation. Use the
+        # exact bindings used by the emitter, including aliases of prior samples.
+        extracted_expects = []
+        # The standalone Windows Hub can use Python 3.9, before zip(strict=...).
+        if len(state.static_expects) != len(interp.captured_expects):
+            raise ValueError("Static field bindings and captured expectations must correspond one-to-one")
+        for item, rec in zip(state.static_expects, interp.captured_expects):
+            extracted_expects.append({
+                "line": item.line, "label": item.label, "actual_expr": rec.actual_expr_text,
+                "kind": "scalar", "component": "xyz"[item.component],
+                "expected_value": item.expected_value, "tolerance": item.tolerance,
+                "observable_key": item.observable_key, "unit": "T",
+            })
+            bindings.append({
+                "key": item.observable_key, "stage_id": item.stage_id,
+                "axis": item.component, "m": list(item.direction),
+            })
+    else:
+        extracted_expects = _build_extracted_expects(
+            interp.captured_expects,
+            total_solver_stages=solver_stages_count,
+            heterogeneous_ms=heterogeneous_ms,
+            sampled_by_id=interp._sampled_by_id,
+            binary_op_by_id=interp._binary_op_by_id,
+        )
+        if interp._static_demag.first_line and not result.runnable:
+            for entry in extracted_expects:
+                entry.pop("observable_key", None)
+                entry["comparison_issue"] = "Nie można potwierdzić statycznego pomiaru B_demag dla tego źródła."
 
     painted_region_count = sum(
         1 for rid, rdef in state.regions.items() if rid == 0 or rdef.has_geometry or bool(rdef.cells)
@@ -771,8 +800,12 @@ def build_valid_bridge_payload(
         "runnable": result.runnable,
     }
 
+    if bindings:
+        geometry_summary["static_probes_detected"] = solver_stages_count
+
     return {
         "canonical_python_script": canonical_script,
+        **({"static_demag_bindings": bindings} if bindings else {}),
         "extracted_expects": extracted_expects,
         "fidelity_diagnostics": fidelity_diagnostics,
         "fidelity_status": fidelity_status,
@@ -802,6 +835,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    # Node writes UTF-8 bytes to the pipe regardless of the Windows ANSI code page.
+    if not sys.stdin.isatty() and hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8-sig")
     raw_input = sys.stdin.read()
     mx3_source = raw_input
     study_name = args.study_name or "mx3_import"

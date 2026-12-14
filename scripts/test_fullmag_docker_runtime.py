@@ -2478,9 +2478,35 @@ class DockerRuntimeContract(unittest.TestCase):
             "schema_version": service.HOST_PROFILE_SCHEMA,
             "configuration": config,
             "host_identity": {"allowed_cpu_ids": [0, 1, 2, 3], "gpu_uuids": [gpu_uuid]},
-            "readiness": {"schema_version": service.HOST_READINESS_GPU_SCHEMA},
+            "readiness": {"schema_version": service.HOST_READINESS_GPU_SCHEMA,
+                          "gpu_runtime_compatibility": {gpu_uuid: ["fem.gpu"]}},
             "runtime_generation_sha256": "a" * 64,
         }
+
+    def multi_gpu_profile(self, service):
+        import copy
+        profile = self.host_profile_fixture(service)
+        config = profile["configuration"]
+        host = config["host_execution"]
+        template = config["compute_resources"].pop()
+        placement = host["compute_placements"].pop(template["resource_id"])
+        capacities = host["policy"]["gpu_vram_bytes_by_uuid"]
+        capacities.update({
+            "GPU-12345678-9abc-def0-1234-56789abcdef0": 11 * service.GIB,
+            "GPU-23456789-abcd-ef01-2345-6789abcdef01": 10 * service.GIB,
+        })
+        profile["host_identity"]["gpu_uuids"] = sorted(capacities)
+        profile["readiness"]["gpu_runtime_compatibility"] = {
+            uuid: ["fem.gpu"] for uuid in capacities
+        }
+        for uuid, vram in capacities.items():
+            resource = "docker-all.compute.gpu-" + uuid[4:]
+            offer = copy.deepcopy(template)
+            offer["resource_id"] = resource
+            offer["budget"]["gpu_memory_bytes"] = vram
+            host["compute_placements"][resource] = {**placement, "gpu_uuid": uuid}
+            config["compute_resources"].append(offer)
+        return profile
 
     def _post_build_fixture(self, service, root):
         import copy
@@ -3241,6 +3267,56 @@ class DockerRuntimeContract(unittest.TestCase):
             mutate(changed["configuration"])
             with self.subTest(profile=changed), self.assertRaises(service.RuntimeServiceError):
                 service._validate_host_profile(changed, service.RuntimePaths())
+
+    def test_native_host_profile_binds_each_gpu_under_one_compute_budget(self):
+        service = self.load_service()
+        profile = self.multi_gpu_profile(service)
+        config = profile["configuration"]
+        environment = {"FULLMAG_DOCKER_CPU_MILLIS": "4000",
+                       "FULLMAG_DOCKER_MEMORY_BYTES": str(8 * service.GIB)}
+        with patch.dict(os.environ, environment, clear=True):
+            self.assertIs(service._validate_host_profile(profile, service.RuntimePaths()), config)
+            # Placement is pinned by resource ID and UUID, independent of offer order.
+            config["compute_resources"].reverse()
+            self.assertIs(service._validate_host_profile(profile, service.RuntimePaths()), config)
+
+    def test_multi_gpu_host_profile_rejects_mismatched_inventory_and_budgets(self):
+        service = self.load_service()
+        def rekey_last(profile, compute, host, last):
+            original = last["gpu_uuid"]
+            alias = profile["host_identity"]["gpu_uuids"][0].upper()
+            last["gpu_uuid"] = alias
+            capacities = host["policy"]["gpu_vram_bytes_by_uuid"]
+            capacities[alias] = capacities.pop(original)
+            profile["host_identity"]["gpu_uuids"] = sorted(capacities)
+            readiness = profile["readiness"]["gpu_runtime_compatibility"]
+            readiness[alias] = readiness.pop(original)
+
+        mutations = {
+            "case alias": rekey_last,
+            "missing GPU": lambda p, c, h, last: c.pop(),
+            "duplicate resource": lambda p, c, h, last: c[-1].update(resource_id=c[1]["resource_id"]),
+            "duplicate placement": lambda p, c, h, last: last.update(gpu_uuid=p["host_identity"]["gpu_uuids"][1]),
+            "unlisted GPU": lambda p, c, h, last: p["host_identity"]["gpu_uuids"].pop(),
+            "missing readiness": lambda p, c, h, last: p["readiness"]["gpu_runtime_compatibility"].popitem(),
+            "unknown VRAM": lambda p, c, h, last: h["policy"]["gpu_vram_bytes_by_uuid"].update(
+                {last["gpu_uuid"]: None}),
+            "extra placement": lambda p, c, h, last: h["compute_placements"].update(other=last),
+            "misplaced CPU": lambda p, c, h, last: h["compute_placements"].update({c[0]["resource_id"]: last}),
+            "GPU RAM": lambda p, c, h, last: c[-1]["budget"].update(gpu_memory_bytes=11 * service.GIB),
+            "RAM": lambda p, c, h, last: c[-1]["budget"].update(memory_bytes=6 * service.GIB + 1),
+            "CPU": lambda p, c, h, last: c[-1]["budget"].update(cpu_millis=3001),
+            "concurrency": lambda p, c, h, last: h.update(compute_max_concurrency=2),
+            "boolean concurrency": lambda p, c, h, last: h.update(preparation_max_concurrency=True),
+        }
+        for name, mutate in mutations.items():
+            profile = self.multi_gpu_profile(service)
+            config = profile["configuration"]
+            host = config["host_execution"]
+            compute = config["compute_resources"]
+            mutate(profile, compute, host, host["compute_placements"][compute[-1]["resource_id"]])
+            with self.subTest(name=name), self.assertRaises(service.RuntimeServiceError):
+                service._validate_host_profile(profile, service.RuntimePaths())
 
     def test_native_host_profile_requires_matching_runtime_generation(self):
         import copy

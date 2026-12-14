@@ -31,8 +31,13 @@ pub(crate) fn frozen_spins_source_state_revision(
         })
 }
 
-pub(crate) fn time_stage_context(problem: &ProblemIR) -> fullmag_ir::TimeStageContextIR {
-    fullmag_ir::TimeStageContextIR {
+pub(crate) fn time_stage_context(
+    problem: &ProblemIR,
+) -> Result<fullmag_ir::TimeStageContextIR, crate::error::PlanError> {
+    Ok(fullmag_ir::TimeStageContextIR {
+        static_field_probe: problem.static_field_probe().map_err(|reason| crate::error::PlanError {
+            reasons: vec![reason],
+        })?,
         active_stage_id: active_stage_id(problem).map(str::to_owned),
         start_time_s: problem
             .problem_meta
@@ -46,7 +51,7 @@ pub(crate) fn time_stage_context(problem: &ProblemIR) -> fullmag_ir::TimeStageCo
             .get("stage_waveform_origin_time_s")
             .and_then(Value::as_f64),
         study_kind: problem.study.kind(),
-    }
+    })
 }
 
 pub(crate) fn drive_activation_is_active(

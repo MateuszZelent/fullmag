@@ -313,6 +313,29 @@ void gpu_execution_receipt_commit_attempt(FemGpuExecutionReceiptRuntimeState &st
     clear_attempt(state);
 }
 
+bool gpu_execution_receipt_commit_static_probe(FemGpuExecutionReceiptRuntimeState &state) {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    constexpr uint64_t required = FEM_GPU_OPERATOR_LLG_RHS | FEM_GPU_OPERATOR_REDUCTIONS;
+    constexpr uint64_t advancing = FEM_GPU_OPERATOR_RK_STEPPER |
+        FEM_GPU_OPERATOR_PROJECTED_GRADIENT_BB | FEM_GPU_OPERATOR_NONLINEAR_CG;
+    const bool valid = state.attempt_active && state.plan_resolved &&
+        state.execution_class == FemGpuExecutionClass::DeviceResident &&
+        (state.required_operator_mask & (required | advancing)) == required &&
+        state.executed_device_operator_mask == 0 && state.accepted_step_count == 0 &&
+        state.rejected_attempt_count == 0 && state.failed_attempt_count == 0 &&
+        state.fallback_count == 0 && attempt_is_valid(state);
+    if (valid) {
+        state.executed_device_operator_mask = state.attempt_device_operator_mask;
+    } else {
+        ++state.failed_attempt_count;
+        state.fallback_count += state.attempt_fallback_count;
+        state.accounting_valid = false;
+        state.execution_class = FemGpuExecutionClass::Unknown;
+    }
+    clear_attempt(state);
+    return valid;
+}
+
 bool gpu_execution_receipt_commit_equilibrium_observation(
     FemGpuExecutionReceiptRuntimeState &state) {
     std::lock_guard<std::mutex> lock(state.mutex);

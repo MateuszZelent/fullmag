@@ -575,8 +575,8 @@
       ]
     },
     {
-      "scenario_id": "mx3-demagcube",
-      "title": "3D Ferromagnetic Cube Flower-State Demagnetization & 4-Lane Parity (mx3-demagcube)",
+      "scenario_id": "mx3-demagcube-flower-state",
+      "title": "3D Ferromagnetic Cube Flower-State Demagnetization & 4-Lane Parity (mx3-demagcube-flower-state)",
       "goal": "Validate 3D flower-state magnetostatic + exchange equilibrium of a 100 x 100 x 100 nm Permalloy cube (Ms = 800 kA/m, Aex = 13 pJ/m) across 6 Fullmag variants (FDM CPU FP64, FDM GPU FP64/FP32, FEM CPU Poisson-Robin & Fredkin-Koehler, FEM GPU Poisson-Robin) against MuMax3 Oracle via scalar parity and interior 3D vector-field comparison.",
       "mode": "solver_headless",
       "target": "fullmag-solver",
@@ -725,7 +725,7 @@
         "packages/fullmag-py/src/fullmag/runtime/**",
         "packages/fullmag-py/src/fullmag/meshing/**",
         "packages/fullmag-py/src/fullmag/importers/**",
-        "testlab/adapters/fullmag-scenarios/mx3-demagcube/**"
+        "testlab/adapters/fullmag-scenarios/mx3-demagcube-flower-state/**"
       ],
       "steps": [
         {

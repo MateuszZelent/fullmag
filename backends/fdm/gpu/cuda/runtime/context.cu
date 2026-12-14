@@ -7112,6 +7112,43 @@ bool context_upload_layer_magnetization_f32(
     return context_upload_layer_magnetization_impl(ctx, layer_index, m_xyz, len);
 }
 
+// H_ext is the uniform input plus its optional spatial profile. Oersted and
+// time-dependent drive fields are separate observables. Use the same device
+// precision as H_eff and the idle RHS scratch of the non-stepping handle.
+template <typename Scalar>
+__global__ void static_probe_external_field_kernel(
+    uint64_t count, const uint8_t *active, Scalar hx, Scalar hy, Scalar hz,
+    DeviceVectorField profile, DeviceVectorField out)
+{
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    if (profile.x != nullptr) {
+        hx += static_cast<const Scalar *>(profile.x)[i];
+        hy += static_cast<const Scalar *>(profile.y)[i];
+        hz += static_cast<const Scalar *>(profile.z)[i];
+    }
+    const bool magnetic = active == nullptr || active[i] != 0;
+    static_cast<Scalar *>(out.x)[i] = magnetic ? hx : Scalar{};
+    static_cast<Scalar *>(out.y)[i] = magnetic ? hy : Scalar{};
+    static_cast<Scalar *>(out.z)[i] = magnetic ? hz : Scalar{};
+}
+
+template <typename Scalar>
+static bool static_probe_external_field(Context &ctx) {
+    const unsigned blocks = static_cast<unsigned>((ctx.cell_count + 255) / 256);
+    static_probe_external_field_kernel<Scalar><<<blocks, 256>>>(
+        ctx.cell_count, ctx.has_active_mask ? ctx.active_mask : nullptr,
+        ctx.has_external_field ? static_cast<Scalar>(ctx.external_field[0]) : Scalar{},
+        ctx.has_external_field ? static_cast<Scalar>(ctx.external_field[1]) : Scalar{},
+        ctx.has_external_field ? static_cast<Scalar>(ctx.external_field[2]) : Scalar{},
+        ctx.has_static_external_field_profile ? ctx.h_oe_static : DeviceVectorField{},
+        ctx.k1);
+    const cudaError_t err = cudaGetLastError();
+    if (err == cudaSuccess) return true;
+    set_cuda_error(ctx, "static_probe_external_field", err);
+    return false;
+}
+
 template <typename HostScalar>
 static bool context_download_field_impl(
     Context &ctx,
@@ -7142,11 +7179,15 @@ static bool context_download_field_impl(
         case FULLMAG_FDM_OBSERVABLE_H_EX:
             required_mask = OBSERVABLE_ENDPOINT_H_EX; break;
         case FULLMAG_FDM_OBSERVABLE_H_DEMAG:
-            required_mask = OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL; break;
+            required_mask = ctx.static_field_probe
+                ? OBSERVABLE_ENDPOINT_H_DEMAG : OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL;
+            break;
         case FULLMAG_FDM_OBSERVABLE_H_ANI:
             required_mask = OBSERVABLE_ENDPOINT_H_ANI; break;
         case FULLMAG_FDM_OBSERVABLE_H_EFF:
-            required_mask = OBSERVABLE_ENDPOINT_H_EFF_VISUAL; break;
+            required_mask = ctx.static_field_probe
+                ? OBSERVABLE_ENDPOINT_H_EFF : OBSERVABLE_ENDPOINT_H_EFF_VISUAL;
+            break;
         default:
             break;
     }
@@ -7158,6 +7199,10 @@ static bool context_download_field_impl(
         case FULLMAG_FDM_OBSERVABLE_M: field = &ctx.m; break;
         case FULLMAG_FDM_OBSERVABLE_H_EX: field = &ctx.h_ex; break;
         case FULLMAG_FDM_OBSERVABLE_H_DEMAG:
+            if (ctx.static_field_probe) {
+                field = &ctx.h_demag;
+                break;
+            }
             if (ctx.h_demag_visual.x == nullptr || ctx.h_demag_visual.y == nullptr ||
                 ctx.h_demag_visual.z == nullptr) {
                 ctx.last_error = "demag_visual_buffer_unavailable";
@@ -7168,7 +7213,9 @@ static bool context_download_field_impl(
         case FULLMAG_FDM_OBSERVABLE_H_ANI: field = &ctx.h_ani; break;
         case FULLMAG_FDM_OBSERVABLE_H_ROTATED_DMI:
             field = &ctx.h_rotated_dmi; break;
-        case FULLMAG_FDM_OBSERVABLE_H_EFF: field = &ctx.h_eff_visual; break;
+        case FULLMAG_FDM_OBSERVABLE_H_EFF:
+            field = ctx.static_field_probe ? &ctx.work : &ctx.h_eff_visual;
+            break;
         case FULLMAG_FDM_OBSERVABLE_H_OE: {
             if (ctx.has_static_external_field_profile) {
                 std::fill(out_xyz, out_xyz + (n * 3u), static_cast<HostScalar>(0.0));
@@ -7243,6 +7290,14 @@ static bool context_download_field_impl(
             return copy_components(float{0.0f});
         }
         case FULLMAG_FDM_OBSERVABLE_H_EXT: {
+            if (ctx.static_field_probe) {
+                const bool ok = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
+                    ? static_probe_external_field<double>(ctx)
+                    : static_probe_external_field<float>(ctx);
+                if (!ok) return false;
+                field = &ctx.k1;
+                break;
+            }
             if (ctx.has_static_external_field_profile) {
                 if (ctx.h_oe_static_host_valid) {
                     if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE &&

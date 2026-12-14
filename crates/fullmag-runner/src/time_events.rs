@@ -455,6 +455,7 @@ mod tests {
             DriveActivationIR::AllTimeEvolution {},
         );
         let mut stage = TimeStageContextIR {
+            static_field_probe: None,
             active_stage_id: Some("run".into()),
             start_time_s: 0.0,
             waveform_origin_time_s: None,

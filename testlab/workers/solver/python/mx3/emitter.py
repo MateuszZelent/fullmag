@@ -33,10 +33,11 @@ from .emitter_shapes import (
     _emit_texture_expr,
 )
 from .interpreter import Mx3ModelState, UnsupportedItem
+from .static_probes import emit_static_observables
 from .values import Mx3Config, Mx3Vector, TimeExpr, fmt_float, is_time_dependent
 
 _SOLVER_STAGE_KINDS = frozenset(
-    {"relax", "minimize", "run", "steps", "run_while", "run_without_precession"}
+    {"relax", "minimize", "run", "steps", "run_while", "run_without_precession", "static_probe"}
 )
 
 _STAGE_DIFF_KEYS: tuple[str, ...] = (
@@ -578,18 +579,12 @@ def emit_fullmag_script(
         )
         has_emitted_stt = any("study.spin_torque(" in ln for ln in lines)
 
-        # Solver settings (Rule 1 + Finding 10)
-        emit_solver_settings(
-            lines,
-            state,
-            first_snap,
-            first_assigned,
-            g,
-            solver_stages,
-            unsupported,
-            warnings,
-            blockers,
-        )
+        if state.static_expects:
+            lines.append("study.demag()")
+        else:
+            emit_solver_settings(
+                lines, state, first_snap, first_assigned, g, solver_stages, unsupported, warnings, blockers,
+            )
 
         _emit_b_ext_add_terms(lines, state.b_ext_extra_terms, world_size, cell, grid, state, unsupported)
 
@@ -827,7 +822,10 @@ def emit_fullmag_script(
                         unsupported.append(UnsupportedItem(st.line, f"{stage_lbl}() with spin torque", stage_lbl, msg, "unsupported"))
                         blockers.append(msg)
 
-                if st.kind == "relax":
+                if st.kind == "static_probe":
+                    emitted_solver_stages += 1
+                    lines.append(f'study.stages.add_static_probe(stage_id="probe_{emitted_solver_stages}", quantity="B_demag")')
+                elif st.kind == "relax":
                     if float(first_snap.get("relaxtorquethreshold", -1.0)) <= 0.0 and not reported_relax_thresh:
                         unsupported.append(
                             UnsupportedItem(
@@ -911,7 +909,9 @@ def emit_fullmag_script(
                         emitted_dynamic_stages += 1
                 elif st.kind == "run_while":
                     lines.append("# RunWhile(...) skipped: no dynamic stage predicate in script-capture mode")
-            if emitted_dynamic_stages == 0:
+            if state.static_expects:
+                emit_static_observables(lines, state.static_expects)
+            elif emitted_dynamic_stages == 0:
                 report_unconsumed_observables(
                     state,
                     obs_tracker,

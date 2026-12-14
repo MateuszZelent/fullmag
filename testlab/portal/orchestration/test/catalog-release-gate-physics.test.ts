@@ -188,6 +188,71 @@ test("rejects declarative catalog stub entries lacking scenario.py or reference 
   });
 });
 
+test("catalog preflight protects imported .mx3 drafts before registering any gate", () => {
+  const flower = loadAndVerifyRepoSuitesCatalog().scenarios.find(
+    (entry) => entry.scenario_id === "mx3-demagcube-flower-state",
+  )!;
+  withTempStore((store, rootDir) => {
+    const source = "SetGridSize(2, 2, 2)\nSetCellSize(1e-9, 1e-9, 1e-9)\n";
+    const original = store.createScenarioDraft({
+      scenario_id: "local-static-tensor",
+      title: "Local cube",
+      goal: "Keep an imported reference distinct from a catalog study.",
+      mode: "solver_headless",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-cpu",
+      source_kind: "mx3",
+      entrypoint_source: "# User script\n",
+      steps: [{ step_id: "measure", action: "Measure the demagnetizing field." }],
+      assertions: [
+        { assertion_id: "solve", kind: "solver.completed", step_id: "measure" },
+        { assertion_id: "check", kind: "numeric.close", step_id: "measure",
+          actual: { artifact: "observables.json", field: "kxx" }, reference: { field: "kxx" },
+          expected_value: -1 / 3, unit: "T", atol: 5e-4, rtol: 0 },
+      ],
+      package_files: { "reference.mx3": source },
+    });
+
+    const sameId = { ...flower, scenario_id: original.scenario_id };
+    const refuseConflict = () => {
+      assert.throws(
+        () => store.syncDeclarativeCatalog([flower, sameId]),
+        /CATALOG_IMPORT_CONFLICT.*local-static-tensor/,
+      );
+      assert.equal(store.getScenario(flower.scenario_id), null);
+      assert.deepEqual(store.getScenario(original.scenario_id), original);
+    };
+    refuseConflict();
+
+    // A forged file on disk must not make an unrelated catalog entry look like a valid export.
+    const ref = path.join(rootDir, "artifacts", "packages", original.latest_version.package_sha256, "reference.mx3");
+    writeFileSync(ref, sameId.package_files!["reference.mx3"]!);
+    refuseConflict();
+    writeFileSync(ref, source);
+
+    // A real export may acquire catalog ownership, including across Windows line endings.
+    const exported = {
+      ...sameId,
+      entrypoint_source: "# User script\n",
+      package_files: { "reference.mx3": source.replaceAll("\n", "\r\n") },
+      steps: original.latest_version.manifest.steps,
+      assertions: original.latest_version.manifest.assertions,
+    };
+    assert.equal(store.syncDeclarativeCatalog([exported]).updated, 1);
+    assert.equal(store.getScenario(original.scenario_id)?.catalog_managed, true);
+    assert.equal(store.syncDeclarativeCatalog([sameId]).updated, 1);
+    assert.deepEqual(store.getVersion(original.latest_version_id), original.latest_version);
+  });
+});
+
+test("the flower-state gate does not take ownership of the imported static demagcube study", () => {
+  const { scenarios } = loadAndVerifyRepoSuitesCatalog();
+  assert.ok(!scenarios.some((entry) => entry.scenario_id === "mx3-demagcube"));
+  const flower = scenarios.find((entry) => entry.scenario_id === "mx3-demagcube-flower-state");
+  assert.equal(flower?.study_family, "magnetostatics_flower");
+  assert.equal(flower?.catalog_tier, "release_gate");
+});
+
 test("loads all Release Gate v1 4-lane physics scenarios from disk with valid sha256 references and prevents exploratory stub qualification", () => {
   assert.equal(
     typeof loadAndVerifyRepoSuitesCatalog,
@@ -199,7 +264,7 @@ test("loads all Release Gate v1 4-lane physics scenarios from disk with valid sh
   const releaseGateIds = [
     "anisenergy-parity-convergence",
     "regional-exchange-spatial-convergence",
-    "mx3-demagcube",
+    "mx3-demagcube-flower-state",
     "demag-sphere-analytic",
     "mumag-sp4",
   ] as const;
@@ -373,7 +438,7 @@ test("all Release Gate v1 numeric.close and parity.close assertions match scenar
     t_mx_zero_s: 1.3841947434177254e-10,
   };
 
-  for (const id of ["mx3-demagcube", "demag-sphere-analytic", "mumag-sp4"] as const) {
+  for (const id of ["mx3-demagcube-flower-state", "demag-sphere-analytic", "mumag-sp4"] as const) {
     const entry = catalog.scenarios.find((s) => s.scenario_id === id);
     assert.ok(entry);
     const yamlManifest = parseScenarioManifestYaml(
@@ -1164,7 +1229,7 @@ test("marks all 5 release_gate physics scenarios as needs_rerun on fullmag-mesh,
   const releaseGateIds = [
     "anisenergy-parity-convergence",
     "regional-exchange-spatial-convergence",
-    "mx3-demagcube",
+    "mx3-demagcube-flower-state",
     "demag-sphere-analytic",
     "mumag-sp4",
   ] as const;

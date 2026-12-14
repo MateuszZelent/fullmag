@@ -820,13 +820,13 @@ class _InterpreterOpsMixin:
         receiver = self.eval_expr(expr.receiver, deferred=deferred)
         args = [self.eval_expr(a, deferred=False) for a in expr.args]
 
+        if (mkey == "average" and not args and isinstance(receiver, SymbolicRuntimeValue)
+                and receiver.name == "b_demag" and (not self._has_solver_stage or self.state.m_dirty_since_stage)):
+            return self._static_demag.average(self.state, expr.line)
+
         if isinstance(receiver, SymbolicRuntimeValue) and receiver.kind == "magnetization":
             if mkey == "set" and len(args) == 1:
-                self.state.m_explicit = True
-                self.state.m_initial = args[0]
-                self.state.m_dirty_since_stage = True
-                self.state.m_evolved = not (isinstance(args[0], Mx3Config) and args[0].kind == "Uniform" and not args[0].overlays)
-                self.state.supported_statements.append(f"L{expr.line}: m.Set(...)")
+                self._set_magnetization(args[0], expr.line, "m.Set(...)")
                 return None
             if mkey == "loadfile" and len(args) == 1:
                 fname = str(args[0])

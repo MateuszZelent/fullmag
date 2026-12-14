@@ -2122,6 +2122,7 @@ export interface StageProvenanceRecord {
 }
 
 export interface Mx3GeometrySummary {
+  readonly static_probes_detected?: number;
   readonly grid_size?: readonly [number, number, number] | null;
   readonly cell_size_m?: readonly [number, number, number] | null;
   readonly pbc_repetitions?: readonly [number, number, number] | null;
@@ -2137,6 +2138,7 @@ export interface Mx3CharacteristicLengthsNm {
 }
 
 export interface Mx3ValidBridgeOutput {
+  readonly static_demag_bindings?: Mx3TranslateResponse["static_demag_bindings"];
   readonly canonical_python_script: string;
   readonly fem_python_script?: string | null;
   readonly extracted_expects: readonly Mx3ExpectExpression[];
@@ -2172,6 +2174,15 @@ export interface Mx3TranslateResponse {
   readonly detected_grid: readonly [number, number, number] | null;
   readonly detected_cell_m: readonly [number, number, number] | null;
   readonly stages_detected: number;
+  /** Subset of stages_detected that sample a prescribed state without time integration. */
+  readonly static_probes_detected?: number;
+  /** Source-derived bindings for checking worker observations independently of the Python hook. */
+  readonly static_demag_bindings?: readonly {
+    readonly key: string;
+    readonly stage_id: string;
+    readonly axis: number;
+    readonly m: readonly [number, number, number];
+  }[];
 }
 
 export interface PlannerCapabilityCell {

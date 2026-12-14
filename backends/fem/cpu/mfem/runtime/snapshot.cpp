@@ -19,7 +19,9 @@
 #include "fem_common.hpp"
 #include "gpu/cuda/demag_poisson/stage_compute.hpp"
 #include "gpu/cuda/integrators/rk/rk.hpp"
+#include "gpu/cuda/runtime/execution_receipt.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
+#include "gpu/cuda/transfer/transfer_audit.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -141,6 +143,67 @@ bool download_gpu_snapshot_fields(fullmag::fem::Context &ctx, std::string &error
 namespace fullmag::fem {
 
 #if FULLMAG_HAS_MFEM_STACK
+bool context_static_field_probe_mfem(
+    Context &ctx,
+    fullmag_fem_step_stats &stats,
+    std::string &error)
+{
+    if (!ctx.mfem_context.ready || ctx.state.step_count != 0 ||
+        !has_any_field_or_direct_torque_term(ctx)) {
+        error = "static FEM field probe requires an initialized magnetic state at step zero";
+        return false;
+    }
+    if (!strict_gpu_snapshot_path(ctx)) {
+        return context_snapshot_stats_mfem(ctx, stats, error);
+    }
+    const auto plan = gpu_rk_plan_device_resident(ctx, error);
+    if (!gpu_rk_plan_is_strict_device_resident(plan, error)) {
+        return false;
+    }
+    auto &receipt = ctx.gpu_state.execution_receipt;
+    if (gpu_execution_receipt_attempt_active(receipt) ||
+        gpu_execution_receipt_snapshot(receipt).plan_resolved) {
+        error = "static FEM field probe requires a fresh device context";
+        return false;
+    }
+    // The device snapshot evaluates the full RHS and scalar reductions.
+    // It never invokes an RK advance or publishes an accepted step.
+    const uint64_t required = plan.required_operator_mask & ~FEM_GPU_OPERATOR_RK_STEPPER;
+    gpu_execution_receipt_resolve_plan(
+        receipt, required, plan.resolved_device_operator_mask & ~FEM_GPU_OPERATOR_RK_STEPPER,
+        plan.resolved_host_operator_mask, plan.resolved_unknown_operator_mask,
+        plan.execution_class, ctx.mfem_context.selected_device_index,
+        static_cast<uint32_t>(ctx.base_plan.precision),
+        static_cast<uint32_t>(ctx.base_plan.integrator));
+    auto &audit = ctx.transfer_audit.audit;
+    gpu_execution_receipt_begin_attempt(receipt, audit.counters);
+    if (!gpu_execution_receipt_attempt_active(receipt)) {
+        error = "static FEM device accounting failed to start";
+        return false;
+    }
+    bool complete = false;
+    {
+        ScopedFreshDemagInitialGuessIntent intent(ctx);
+        TransferAuditScope hot_loop(audit, TransferAuditScopeKind::HotLoop);
+        complete = gpu_rk_snapshot_current_state(
+            ctx, stats, error, SnapshotPurpose::StaticFieldProbe);
+    }
+    if (!complete || audit.hot_loop_violation || stats.step != 0 ||
+        !gpu_execution_receipt_update_attempt_transfer(receipt, audit.counters)) {
+        gpu_execution_receipt_fail_attempt(receipt);
+        if (error.empty()) {
+            error = "static FEM field evaluation violated device accounting";
+        }
+        return false;
+    }
+    if (!gpu_execution_receipt_commit_static_probe(receipt)) {
+        error = "static FEM device operators do not match the requested field plan";
+        return false;
+    }
+    // The caller downloads only the requested variational field.
+    return true;
+}
+
 bool context_snapshot_stats_mfem(
     Context &ctx,
     fullmag_fem_step_stats &stats,

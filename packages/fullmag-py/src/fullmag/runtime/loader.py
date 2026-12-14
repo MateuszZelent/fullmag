@@ -17,6 +17,7 @@ from fullmag.model import (
 from fullmag.model.antenna_inventory import AntennaAuthoringInventory
 from fullmag.model.structure import MagnetizationAssignment
 from fullmag.runtime.output_storage_lowering import configure_problem_ir_autosave
+from fullmag.runtime.static_field_probe import validate_probe_marker
 
 if TYPE_CHECKING:
     from fullmag.runtime.provenance import CallSiteRecord
@@ -80,24 +81,25 @@ class LoadedStage:
             runtime_metadata["output_storage_source_dir"] = str(Path(source_root).resolve())
             if source_stem:
                 runtime_metadata["output_storage_source_stem"] = source_stem
-        # Actions inherit the surrounding study snapshot but do not execute its
-        # integrator or produce a time-domain output stream of their own.
-        if isinstance(runtime_metadata, dict) and self.action is None:
+        # Neither an action nor a single measurement has a periodic output clock.
+        horizon = self.default_until_seconds if until_seconds is None else until_seconds
+        probe = isinstance(runtime_metadata, dict) and "static_field_probe" in runtime_metadata
+        if probe:
+            if self.action is not None or not isinstance(self.problem.study, TimeEvolution):
+                raise ValueError("static_field_probe requires a time-evolution stage")
+            validate_probe_marker(runtime_metadata["static_field_probe"], horizon)
+        elif isinstance(runtime_metadata, dict) and self.action is None:
             configure_problem_ir_autosave(
                 ir,
                 runtime_metadata.get("output_storage"),
-                until_seconds=(
-                    until_seconds
-                    if until_seconds is not None
-                    else self.default_until_seconds
-                ),
+                until_seconds=horizon,
                 output_every_seconds=self.output_every_seconds,
             )
-        if self.stage_id is not None:
-            runtime_metadata = ir.get("problem_meta", {}).get("runtime_metadata")
+        if self.stage_id is not None or probe:
             if not isinstance(runtime_metadata, dict):
                 raise ValueError("ProblemIR problem_meta.runtime_metadata must be an object")
-            runtime_metadata["active_stage_id"] = self.stage_id
+            if self.stage_id is not None:
+                runtime_metadata["active_stage_id"] = self.stage_id
             if (
                 not isinstance(stage_start_time_s, (int, float))
                 or not math.isfinite(float(stage_start_time_s))
@@ -239,6 +241,10 @@ class LoadedProblem:
         base_stage_problem = self.stages[0].problem if self.stages else None
         study = candidate.study
         runtime_metadata = dict(candidate.runtime_metadata)
+        if self.entrypoint_kind == "flat_sequence":
+            # The last imperative stage also supplies the workspace snapshot.
+            # Its measurement belongs only to its own stage.
+            runtime_metadata.pop("static_field_probe", None)
         if base_stage_problem is not None:
             base_study = base_stage_problem.study
             if isinstance(study, TimeEvolution) and isinstance(
@@ -566,7 +572,7 @@ def load_problem_from_script(
                 source_path=source_path,
                 script_source=script_source,
                 entrypoint_kind=extracted_entrypoint_kind or "flat_workspace",
-                default_until_seconds=_extract_default_until(module) if extracted_entrypoint_kind else None,
+                default_until_seconds=_extract_default_until(module, execution_problem) if extracted_entrypoint_kind else None,
                 stages=loaded_stages,
                 workspace_problem=workspace_problem,
                 auto_execute_stages=False,
@@ -581,7 +587,7 @@ def load_problem_from_script(
                 source_path=source_path,
                 script_source=script_source,
                 entrypoint_kind=extracted_entrypoint_kind or "flat_workspace",
-                default_until_seconds=_extract_default_until(module) if extracted_entrypoint_kind else None,
+                default_until_seconds=_extract_default_until(module, execution_problem) if extracted_entrypoint_kind else None,
                 stages=(),
                 workspace_problem=workspace_problem,
                 antenna_inventory=antenna_inventory,
@@ -607,11 +613,16 @@ def _extract_problem(module: ModuleType) -> tuple[Problem, str]:
     )
 
 
-def _extract_default_until(module: ModuleType) -> float | None:
+def _extract_default_until(module: ModuleType, problem: Problem) -> float | None:
     for attr_name in ("DEFAULT_UNTIL", "default_until"):
         value = getattr(module, attr_name, None)
         if value is None:
             continue
+        if "static_field_probe" in problem.runtime_metadata:
+            if not isinstance(problem.study, TimeEvolution):
+                raise ValueError("static_field_probe requires a time-evolution study")
+            validate_probe_marker(problem.runtime_metadata["static_field_probe"], value)
+            return 0.0
         if not isinstance(value, (int, float)):
             raise TypeError(f"{attr_name} must be a positive number if defined")
         value = float(value)

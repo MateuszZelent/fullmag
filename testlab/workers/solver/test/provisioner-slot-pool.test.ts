@@ -22,6 +22,22 @@ import {
   parseDfPkOutput,
 } from "../../../adapters/fullmag-provisioner/slot-pool.mjs";
 
+const slotDigest = "1234567890abcdef";
+const slotProject = (n: number) => "fullmag-worktree-valid-slot-" + n + "-" + slotDigest;
+
+function storageReply(args: string[]) {
+  if (!args.includes("scripts/fullmag_storage.py")) return "";
+  const repo = args[args.indexOf("--repo-root") + 1]!;
+  const slot = path.basename(repo);
+  const identity = { repo_root: repo, worktree_id: slot + "-" + slotDigest };
+  const record = { ...identity, owner: "fullmagvalid", task_id: slot, state: "active" };
+  if (args.includes("register")) return JSON.stringify(record);
+  const storage = path.join(path.dirname(path.dirname(repo)), "storage");
+  mkdirSync(path.join(storage, "index"), { recursive: true });
+  writeFileSync(path.join(storage, "index", identity.worktree_id + ".json"), JSON.stringify(record));
+  return JSON.stringify({ ...identity, storage_root: storage });
+}
+
 const EXPECTED_SLOT_RECORD_KEYS = [
   "block_reason",
   "compose_project",
@@ -52,7 +68,7 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
       diskProbe: async () => ({ freeBytes, usedPct }),
       execCommand: async (bin: string, args: string[]) => {
         commands.push([bin, ...args]);
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: storageReply(args), stderr: "" };
       },
       checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
         cleanGit: true,
@@ -71,7 +87,7 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
       assert.equal(lease1.slotId, "valid-slot-1");
       assert.equal(lease1.reusedWarmSlot, false);
       assert.equal(lease1.promotedFrontend, false);
-      assert.equal(lease1.composeProject, "fullmag-worktree-valid-slot-1");
+      assert.equal(lease1.composeProject, slotProject(1));
       assert.equal(lease1.worktreePath, path.join(root, "worktrees", "valid-slot-1"));
       assert.equal(lease1.frontendUrl, null);
       assert.ok(
@@ -177,7 +193,7 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
       nodeId: "eos",
       maxSlots: 2,
       diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 45 }),
-      execCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      execCommand: async (_bin: string, args: string[]) => ({ exitCode: 0, stdout: storageReply(args), stderr: "" }),
       checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
         cleanGit: true,
         backendCommitSha: commitSha,
@@ -257,7 +273,7 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
             stderr: "[fullmag worktree-lifecycle] Refusing to remove dirty worktree valid-slot-1",
           };
         }
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: storageReply(args), stderr: "" };
       },
       checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
         cleanGit: true,
@@ -312,7 +328,7 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
           usedPct = 70;
           freeBytes = 35 * 1024 ** 3;
         }
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: storageReply(args), stderr: "" };
       },
       checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
         cleanGit,
@@ -381,7 +397,7 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
       nodeId: "eos",
       maxSlots: 2,
       diskProbe: async () => ({ freeBytes: 50 * 1024 ** 3, usedPct: 50 }),
-      execCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      execCommand: async (_bin: string, args: string[]) => ({ exitCode: 0, stdout: storageReply(args), stderr: "" }),
       checkReadiness: async ({ needsUi }: { needsUi: boolean }) => ({
         cleanGit: true,
         backendCommitSha: reportedSha,
@@ -426,9 +442,9 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
       idleTtlMs: 45 * 60 * 1000,
       now: () => clockMs,
       diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
-      execCommand: async () => {
+      execCommand: async (_bin: string, args: string[]) => {
         await new Promise((r) => setTimeout(r, 5));
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: storageReply(args), stderr: "" };
       },
       checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
         cleanGit: true,
@@ -712,7 +728,7 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
             await slowBuildGate;
           }
         }
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: storageReply(args), stderr: "" };
       },
       checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
         cleanGit: true,
@@ -768,6 +784,14 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
             return { exitCode: 0, stdout, stderr: "" };
           }
           execCalls.push([bin, ...args]);
+          if (bin === "docker" && args[0] === "ps") {
+            const project = slotProject(1);
+            return {
+              exitCode: 0,
+              stdout: project + "-backend-1\tUp (healthy)\t\t" + project + "\tunrelated," + project + "_fullmag",
+              stderr: "",
+            };
+          }
           return { exitCode: 0, stdout: "", stderr: "" };
         },
       });
@@ -860,6 +884,8 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
         await new Promise((r) => setTimeout(r, 15));
       }
       assert.equal(store.getProvisionJob(slowBuildJob.job_id)?.status, "completed");
+      assert.equal(store.getProvisionJob(slowBuildJob.job_id)?.result?.attached_network, slotProject(1) + "_fullmag");
+      assert.equal(store.getProvisionJob(slowBuildJob.job_id)?.result?.backend_container, slotProject(1) + "-backend-1");
       assert.equal(store.listProvisionSlots("eos").find((s) => s.slot_id === "valid-slot-1")?.state, "leased");
 
       abortController.abort();
@@ -900,7 +926,7 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
         if (bin === "git" && args.includes("rev-parse") && args.includes(slot2Dir)) {
           return { exitCode: 1, stdout: "", stderr: "broken worktree" };
         }
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: storageReply(args), stderr: "" };
       },
       checkReadiness: async ({ slotId, commitSha, needsUi }: { slotId: string; commitSha: string; needsUi: boolean }) => ({
         cleanGit: slotId === "valid-slot-1",
@@ -939,7 +965,7 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
         diskProbe: async () => ({ freeBytes: 80 * 1024 ** 3, usedPct: 40 }),
         execCommand: async (bin: string, args: string[]) => {
           commands.push([bin, ...args]);
-          return { exitCode: 0, stdout: "", stderr: "" };
+          return { exitCode: 0, stdout: storageReply(args), stderr: "" };
         },
         checkReadiness: async ({ commitSha, needsUi }: { commitSha: string; needsUi: boolean }) => ({
           cleanGit: true,
@@ -1022,7 +1048,7 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
     });
     await preRestartRegistry.attach(
       "testlab-runner-solver-1",
-      "fullmag-worktree-valid-slot-1_default",
+      slotProject(1) + "_fullmag",
       "att-in-flight-1",
     );
 
@@ -1062,6 +1088,7 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
 
     let slot2Head = shaInFlight;
     const mockExecCommand = async (bin: string, args: string[]) => {
+      if (args.includes("scripts/fullmag_storage.py")) return { exitCode: 0, stdout: storageReply(args), stderr: "" };
       if (bin === "git" && args.includes("rev-parse") && args.includes(slot1Dir)) {
         return { exitCode: 0, stdout: `${shaInFlight}\n`, stderr: "" };
       }
@@ -1080,8 +1107,8 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
         return {
           exitCode: 0,
           stdout: [
-            `fullmag-worktree-valid-slot-1-backend-1\tUp 5 minutes (healthy)\t\tfullmag-worktree-valid-slot-1\tfullmag-worktree-valid-slot-1_default`,
-            `fullmag-worktree-valid-slot-2-backend-1\tUp 5 minutes (healthy)\t\tfullmag-worktree-valid-slot-2\tfullmag-worktree-valid-slot-2_default`,
+            `${slotProject(1)}-backend-1\tUp 5 minutes (healthy)\t\t${slotProject(1)}\t${slotProject(1)}_fullmag`,
+            `${slotProject(2)}-backend-1\tUp 5 minutes (healthy)\t\t${slotProject(2)}\t${slotProject(2)}_fullmag`,
           ].join("\n"),
           stderr: "",
         };
@@ -1090,8 +1117,8 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
         return {
           exitCode: 0,
           stdout: JSON.stringify({
-            "fullmag-worktree-valid-slot-1_default": { IPAddress: "172.28.1.2" },
-            "fullmag-worktree-valid-slot-2_default": { IPAddress: "172.28.2.2" },
+            [slotProject(1) + "_fullmag"]: { IPAddress: "172.28.1.2" },
+            [slotProject(2) + "_fullmag"]: { IPAddress: "172.28.2.2" },
           }),
           stderr: "",
         };
@@ -1196,8 +1223,8 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
           worker_id: "runner-solver-1",
           ephemeral_attempt_id: "att-in-flight-1",
           ephemeral_dir: "/tmp/testlab-ephemeral-att-in-flight-1",
-          backend_container: "fullmag-worktree-valid-slot-1-backend-1",
-          attached_network: "fullmag-worktree-valid-slot-1_default",
+          backend_container: slotProject(1) + "-backend-1",
+          attached_network: slotProject(1) + "_fullmag",
           attached_container: "testlab-runner-solver-1",
         },
       });

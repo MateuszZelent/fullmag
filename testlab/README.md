@@ -2,6 +2,13 @@
 
 Samodzielna, centralna platforma walidacji zespołu Fullmag do zarządzania testami solverów bez UI (`solver_headless`) oraz testami UI / UI z solverem (`ui`), z logowaniem GitHub OAuth, odwoływalnymi tokenami stacji roboczych (`fmv_...`), międzyzespołową deduplikacją commitów oraz automatycznym zgłaszaniem regresji do GitHub Issues.
 
+W trybie `solver_headless` dla konkretnego commita Fullmaga wykonawca
+przeznacza maksymalnie 8 godzin na oczekiwanie na pierwsze zlecenie
+przygotowania środowiska wraz z budowaniem. Po uzyskaniu gotowego backendu
+obowiązuje czas badania `timeout_s`. Ponowne odpytywanie o stan lub kolejne
+żądanie przygotowania w tej samej próbie nie odnawia limitu. Operator może
+anulować próbę również podczas przygotowania.
+
 ## Tryby wdrożenia
 
 1. **Centralny Hub natywnie na Windows (zalecane dla zespołu)**:
@@ -35,6 +42,18 @@ Portal dostępny jest pod jednym wewnętrznym adresem:
 - W Studio sprawdź źródła i kryteria. Przy tworzeniu wersji portal przenosi również pliki towarzyszące z pakietu. Jeśli zawartości poprzedniej wersji nie da się ustalić jednoznacznie, zapis zostaje zablokowany.
 - Przed startem wybierz cel rewizji. Lokalne źródła identyfikuje para złożona ze stacji oraz kopii roboczej. W widoku wariantów sprawdź plan i przyczyny zablokowania kombinacji. W macierzy regresji potwierdzenie dotyczy widocznych scenariuszy.
 - Kolejka pobiera po 50 podsumowań. Wyszukiwanie obejmuje całą historię. Szczegóły etapów i dowody są pobierane po wybraniu uruchomienia. Szczegóły uruchomienia można otworzyć też z dziennika w dolnym panelu. Inspektor pokazuje przypiętą wersję i rozróżnia rewizję docelową od potwierdzonej. Przed ponowieniem sprawdź parametry osobnej próby w oknie potwierdzenia.
+
+### Statyczne pomiary z pliku MuMax3
+
+1. W Studio otwórz `reference.mx3` i wybierz **Analizuj .mx3**. Analiza zachowuje kod i kryteria szkicu. W teście `demagcube.mx3` dla siatki 2×2×2 trzy ustawienia namagnesowania dają trzy odczyty i dziewięć porównań. Rozwiń **Wyrażenia i tolerancje**, aby sprawdzić linie źródłowe.
+2. Jeśli dotychczasowy skrypt wykonywał krótki krok czasowy, wybierz **Przetłumacz .mx3**. Zatwierdź wymianę po przejrzeniu zmian. Nowy skrypt mierzy pole bez kroku integratora. **Zastosuj tylko kryteria** pozostawia skrypt bez zmian i wymaga, aby już zwracał odpowiednie wielkości.
+3. Zapisz nową wersję i uruchom wybrane warianty. Licznik „9 z 9” opisuje rozpoznane porównania. Dopiero w wynikach sprawdzisz zmierzone wartości, tolerancje i urządzenie, które wykonało obliczenia.
+
+Automatyczna translacja tego przypadku wymaga jednorodnego materiału w prostopadłościanie bez warunków okresowych, stałej siatki i jawnie ustawianych jednorodnych stanów magnetyzacji. Używaj różnych etykiet `expect` dla składowych `B_demag.Average()[0]`, `[1]` i `[2]`.
+
+Katalog Git ma osobny test relaksacji sześcianu 20³ o identyfikatorze `mx3-demagcube-flower-state`. Przy pierwszym przejęciu importowanego badania przez katalog Hub sprawdza pakiet i porównuje źródło MuMax3 z ostatnią zapisaną wersją. Przy błędzie `CATALOG_IMPORT_CONFLICT` nadaj innemu badaniu odrębny identyfikator albo wyeksportuj do Git aktualną wersję właściwego badania.
+
+Jeśli wcześniejszy katalog przypisał test 20³ do szkicu `mx3-demagcube` 2³, synchronizacja przywraca szkic po sprawdzeniu obu opublikowanych pakietów, źródła importu i planu siedmiu wariantów testu 20³. Zachowuje wszystkie wersje i zapisuje zdarzenie `scenario.catalog_import_restored` w tej samej transakcji. W razie wcześniejszej decyzji operatora, harmonogramu lub wykonania przypisanej wersji katalogowej Hub pozostawia przypisanie bez zmian. Aby wrócić do własnego skryptu, otwórz wersję sprzed wpisu katalogowego i zapisz jej tłumaczenie jako nową wersję.
 
 ## Weryfikacja i testy
 

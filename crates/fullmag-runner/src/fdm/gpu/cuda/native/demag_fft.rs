@@ -159,7 +159,11 @@ pub(super) fn create_single_grid(
         }
         // All borrowed spectrum pointers are live through native construction.
         // A failed attempt destroys the handle and drops spectra before retrying.
-        create_handle(&descriptor, enable_async_preview_pool)
+        create_handle(
+            &descriptor,
+            enable_async_preview_pool,
+            plan.time_stage.static_field_probe.is_some(),
+        )
     })
 }
 
@@ -217,10 +221,13 @@ fn build_spectra(
 fn create_handle(
     plan_desc_v2: &ffi::fullmag_fdm_plan_desc_v2,
     enable_async_preview_pool: bool,
+    static_field_probe: bool,
 ) -> Result<*mut ffi::fullmag_fdm_backend, RunError> {
     let mut handle = std::ptr::null_mut();
     let create_status = unsafe {
-        if enable_async_preview_pool {
+        if static_field_probe {
+            ffi::fullmag_fdm_backend_create_static_probe_v1_checked(plan_desc_v2, &mut handle)
+        } else if enable_async_preview_pool {
             ffi::fullmag_fdm_backend_create_time_policy_v2_checked(plan_desc_v2, &mut handle)
         } else {
             ffi::fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked(
