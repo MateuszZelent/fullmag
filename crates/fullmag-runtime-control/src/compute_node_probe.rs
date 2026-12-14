@@ -2321,6 +2321,35 @@ fn validate_memory(memory: MemoryObservation) -> Result<MemoryObservation> {
     Ok(memory)
 }
 
+/// CUDA ordinals follow the visibility list. Snapshot rows follow the full
+/// UUID, independently of PCI order and the device selected as CUDA 0.
+fn pinned_dev_gpu_inventory(
+    devices: Vec<GpuDeviceSnapshot>,
+    pins: &[String],
+) -> Result<Vec<GpuDeviceSnapshot>> {
+    let mut available = BTreeMap::new();
+    for device in devices {
+        let key = device.uuid.to_ascii_lowercase();
+        if available.insert(key, device).is_some() {
+            bail!("NVIDIA inventory contains an ambiguous GPU UUID");
+        }
+    }
+
+    let mut visible = BTreeMap::new();
+    for (ordinal, pin) in pins.iter().enumerate() {
+        // Consume each physical row once, including case variants of a UUID.
+        let mut device = available.remove(&pin.to_ascii_lowercase()).with_context(|| {
+            format!("the pinned DEV CUDA UUID {pin} is missing or repeated")
+        })?;
+        device.uuid.clone_from(pin);
+        device.local_ordinal = Observation::Available {
+            value: u32::try_from(ordinal).context("GPU ordinal does not fit in u32")?,
+        };
+        visible.insert(pin, device);
+    }
+    Ok(visible.into_values().collect())
+}
+
 /// `previous_devices` is the GPU inventory of the last published sample of
 /// this node and boot; it is consulted only when NVML gives no observation.
 fn discover_nvidia_gpus(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Result<Vec<GpuDeviceSnapshot>> {
@@ -2361,27 +2390,7 @@ fn discover_nvidia_gpus(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Resul
             Vec::new()
         };
         if !selected_uuids.is_empty() {
-            let mut ordered_devices = Vec::with_capacity(selected_uuids.len());
-            for (ordinal, target_uuid) in selected_uuids.iter().enumerate() {
-                let mut matches: Vec<GpuDeviceSnapshot> = devices
-                    .iter()
-                    .filter(|device| target_uuid.eq_ignore_ascii_case(&device.uuid))
-                    .cloned()
-                    .collect();
-                if matches.len() != 1 {
-                    bail!(
-                        "the pinned DEV CUDA UUID {target_uuid} is missing or ambiguous in the NVIDIA inventory"
-                    );
-                }
-                let mut device = matches.remove(0);
-                device.uuid = target_uuid.clone();
-                // CUDA_VISIBLE_DEVICES exposes the pinned UUID list at ordinals 0..N.
-                device.local_ordinal = Observation::Available {
-                    value: u32::try_from(ordinal).unwrap_or(0),
-                };
-                ordered_devices.push(device);
-            }
-            devices = ordered_devices;
+            devices = pinned_dev_gpu_inventory(devices, &selected_uuids)?;
         }
     }
     let mig_enabled = if includes_mig_mode {
@@ -3166,6 +3175,42 @@ mod tests {
         );
         assert_eq!(devices[1].vram_bytes, Reported::Available { value: 8192 * NVIDIA_MEMORY_MIB });
         assert_eq!(devices[1].temperature_millicelsius, Observation::Available { value: 71_000 });
+    }
+
+    #[test]
+    fn dev_gpu_inventory_sorts_physical_ids_without_moving_cuda_ordinals() {
+        let devices = parse_nvidia_smi_output(
+            concat!(
+                "GPU-b,02:00.0,B,8192,63,71,Disabled\n",
+                "GPU-c,03:00.0,C,6144,8,66,Disabled\n",
+                "GPU-a,01:00.0,A,4096,22,55,Disabled\n",
+                "GPU-d,04:00.0,D,8192,0,45,Disabled\n",
+            ),
+            true,
+        )
+        .unwrap();
+        let selected = ["GPU-c", "GPU-a", "GPU-b"].map(String::from);
+        let visible = pinned_dev_gpu_inventory(devices.clone(), &selected).unwrap();
+        assert_eq!(visible.len(), 3);
+        for (index, ordinal) in [1, 2, 0].into_iter().enumerate() {
+            let mut expected = devices[index].clone();
+            expected.local_ordinal = Observation::Available { value: ordinal };
+            assert_eq!(visible[index], expected);
+        }
+        let gpu = pinned_dev_gpu_inventory(devices, &["GPU-c".into()]).unwrap();
+        assert_eq!(gpu[0].uuid, "GPU-c");
+        assert_eq!(gpu[0].local_ordinal, Observation::Available { value: 0 });
+    }
+
+    #[test]
+    fn dev_gpu_inventory_rejects_repeated_missing_and_ambiguous_ids() {
+        let mut devices = parse_nvidia_smi_output("GPU-a,01:00.0,A,4096,0,45,Disabled\n", true).unwrap();
+        for selection in [vec!["GPU-a", "GPU-a"], vec!["GPU-a", "gpu-A"], vec!["GPU-x"]] {
+            let pins = selection.into_iter().map(String::from).collect::<Vec<_>>();
+            assert!(pinned_dev_gpu_inventory(devices.clone(), &pins).is_err());
+        }
+        devices.push(devices[0].clone());
+        assert!(pinned_dev_gpu_inventory(devices, &["GPU-a".into()]).is_err());
     }
 
     #[test]
