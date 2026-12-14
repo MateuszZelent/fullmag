@@ -613,12 +613,16 @@ pub async fn patch_authoring_script(
             .applied_script
             .as_ref()
             .map(|a| a.source_sha256.clone());
+        let explicit_session_dir = crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
         let applied_is_generated_canonical = snapshot
             .applied_script
             .as_ref()
             .is_some_and(|a| a.generated_canonical)
-            && crate::script::script_origin(&state.current_workspace_root, path_str)
-                != crate::script::SCRIPT_ORIGIN_USER_FILE;
+            && crate::script::script_origin_for_session(
+                &state.current_workspace_root,
+                explicit_session_dir.as_deref(),
+                path_str,
+            ) != crate::script::SCRIPT_ORIGIN_USER_FILE;
         let applied_bindings = snapshot
             .applied_script
             .as_ref()
@@ -1071,8 +1075,11 @@ pub async fn patch_authoring_script(
                     } else {
                         PathBuf::from(trimmed)
                     };
-                    if crate::script::script_origin(
+                    let explicit_session_dir =
+                        crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
+                    if crate::script::script_origin_for_session(
                         &state.current_workspace_root,
+                        explicit_session_dir.as_deref(),
                         &managed_target.display().to_string(),
                     ) == crate::script::SCRIPT_ORIGIN_GENERATED
                     {
@@ -1081,10 +1088,18 @@ pub async fn patch_authoring_script(
                                 true
                             } else {
                                 let _ = fs::remove_file(&staged_path);
-                                fs::write(&managed_target, committed_src.as_bytes()).is_ok()
+                                managed_target
+                                    .parent()
+                                    .map_or(Ok(()), fs::create_dir_all)
+                                    .and_then(|()| {
+                                        fs::write(&managed_target, committed_src.as_bytes())
+                                    })
+                                    .is_ok()
                             }
                         } else {
-                            fs::create_dir_all(&state.current_workspace_root)
+                            managed_target
+                                .parent()
+                                .map_or(Ok(()), fs::create_dir_all)
                                 .and_then(|()| fs::write(&managed_target, committed_src.as_bytes()))
                                 .is_ok()
                         };
@@ -1514,7 +1529,12 @@ pub async fn save_authoring_script(
         )?;
         let trimmed = snapshot.session.script_path.trim().to_string();
         let session_dir = crate::router_v2::handlers::fs::snapshot_session_dir(snapshot);
-        let origin = crate::script::script_origin(&workspace_root, &trimmed);
+        let explicit_session_dir = crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
+        let origin = crate::script::script_origin_for_session(
+            &workspace_root,
+            explicit_session_dir.as_deref(),
+            &trimmed,
+        );
         let (binding_id, binding_rev) = snapshot.ensure_script_binding_identity(&workspace_root);
         (
             snapshot.session.session_id.clone(),
@@ -2358,7 +2378,12 @@ pub async fn bind_authoring_script(
         );
         snapshot.state_version = snapshot.state_version.wrapping_add(1);
 
-        let origin = crate::script::script_origin(&workspace_root, &bound_str);
+        let explicit_session_dir = crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
+        let origin = crate::script::script_origin_for_session(
+            &workspace_root,
+            explicit_session_dir.as_deref(),
+            &bound_str,
+        );
         let policy = crate::script::resolve_disk_write_policy(&workspace_root, &bound_path, origin);
         let scope = crate::current_live_publisher_scope_header(&state, snapshot);
         (
@@ -2603,7 +2628,13 @@ pub async fn save_script_as(
                 &disk_sha256,
             );
             snapshot.state_version = snapshot.state_version.wrapping_add(1);
-            let origin = crate::script::script_origin(&workspace_root, &saved_str);
+            let explicit_session_dir =
+                crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
+            let origin = crate::script::script_origin_for_session(
+                &workspace_root,
+                explicit_session_dir.as_deref(),
+                &saved_str,
+            );
             let policy =
                 crate::script::resolve_disk_write_policy(&workspace_root, &canonical_saved, origin);
             let scope = crate::current_live_publisher_scope_header(&state, snapshot);
@@ -2618,7 +2649,13 @@ pub async fn save_script_as(
             )
         } else {
             let (binding_id, binding_rev) = snapshot.ensure_script_binding_identity(&workspace_root);
-            let origin = crate::script::script_origin(&workspace_root, &saved_str);
+            let explicit_session_dir =
+                crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
+            let origin = crate::script::script_origin_for_session(
+                &workspace_root,
+                explicit_session_dir.as_deref(),
+                &saved_str,
+            );
             let policy =
                 crate::script::resolve_disk_write_policy(&workspace_root, &canonical_saved, origin);
             let scope = crate::current_live_publisher_scope_header(&state, snapshot);

@@ -61,12 +61,18 @@ pub(crate) async fn active_session_dir_for_state(
     guard.as_ref().and_then(snapshot_session_dir)
 }
 
-pub(crate) fn snapshot_session_dir(
+pub(crate) fn explicit_session_dir(
     snapshot: &crate::types::SessionStateResponse,
 ) -> Option<PathBuf> {
     let explicit = snapshot.session.session_dir.trim();
-    if !explicit.is_empty() {
-        return Some(PathBuf::from(explicit));
+    (!explicit.is_empty()).then(|| PathBuf::from(explicit))
+}
+
+pub(crate) fn snapshot_session_dir(
+    snapshot: &crate::types::SessionStateResponse,
+) -> Option<PathBuf> {
+    if let Some(dir) = explicit_session_dir(snapshot) {
+        return Some(dir);
     }
     crate::session::current_artifact_dir(snapshot)
 }

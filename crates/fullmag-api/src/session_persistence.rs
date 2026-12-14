@@ -3062,7 +3062,7 @@ fn accepted_captured_script(store: &SessionStore, accepted: &fullmag_runtime_con
 }
 
 async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExportCapture>) -> Result<Vec<u8>, ApiError> {
-    let (session_id, script_path, scene_document, applied_script, last_synced) = {
+    let (session_id, explicit_session_dir, script_path, scene_document, applied_script, last_synced) = {
         let guard = state.current_live_state.read().await;
         let snapshot = guard
             .as_ref()
@@ -3075,6 +3075,7 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
         let synced = state.last_synced_canonical_script.read().await.clone();
         (
             snapshot.session.session_id.clone(),
+            crate::router_v2::handlers::fs::explicit_session_dir(snapshot),
             PathBuf::from(&snapshot.session.script_path),
             snapshot.scene_document.clone(),
             snapshot.applied_script.clone(),
@@ -3082,8 +3083,9 @@ async fn read_canonical_script(state: &AppState, accepted: Option<&AcceptedExpor
         )
     };
     let (resolved_script_path, origin, _, canonical) =
-        crate::script::resolve_canonical_script_path_with_verified_sync(
+        crate::script::resolve_canonical_script_path_for_session_with_verified_sync(
             &state.current_workspace_root,
+            explicit_session_dir.as_deref(),
             &session_id,
             &script_path,
             last_synced.as_ref(),
@@ -4220,11 +4222,37 @@ pub(crate) async fn import_session_commit(
     import_session_commit_with_context(State(state), Json(req), None).await
 }
 
+async fn validate_import_commit_context_before_io(
+    state: &Arc<AppState>,
+    request_context: Option<&crate::types::CurrentLiveRequestContext>,
+) -> Result<(), ApiError> {
+    if let Some(
+        crate::router_v2::middleware::session_target::RequestedSessionTarget::Explicit(target_id),
+    ) = crate::router_v2::middleware::session_target::current_requested_session_target()
+    {
+        let expected_context_id = state.bound_session.context_id;
+        let target_still_bound = state
+            .get_live_session(&target_id)
+            .is_some_and(|ctx| ctx.context_id == expected_context_id);
+        if !target_still_bound {
+            return Err(ApiError::not_found_with_code(
+                "session_not_found",
+                format!("live session '{target_id}' was not found"),
+            ));
+        }
+    }
+    if let Some(context) = request_context {
+        crate::validate_current_live_request_context(state, context).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn import_session_commit_with_context(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SessionImportCommitRequest>,
     request_context: Option<&crate::types::CurrentLiveRequestContext>,
 ) -> Result<Json<SessionImportCommitResponse>, ApiError> {
+    validate_import_commit_context_before_io(&state, request_context).await?;
     let fms_bytes = base64_decode(&req.fms_base64)
         .map_err(|e| ApiError::bad_request(format!("invalid base64: {e}")))?;
     let decoding_root = session_store_root(&state).join("imports");
@@ -4245,6 +4273,7 @@ pub(crate) async fn import_session_commit_from_path_with_context(
     Json(req): Json<SessionImportFromPathCommitRequest>,
     request_context: Option<&crate::types::CurrentLiveRequestContext>,
 ) -> Result<Json<SessionImportCommitResponse>, ApiError> {
+    validate_import_commit_context_before_io(&state, request_context).await?;
     let session_dir =
         crate::router_v2::handlers::fs::active_session_dir_for_state(&state, None).await;
     let (archive_path, is_staged) = resolve_import_archive_file_path(

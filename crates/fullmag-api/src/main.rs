@@ -10638,8 +10638,11 @@ async fn commit_current_live_scene_document_with_context(
                 .as_ref()
                 .is_some_and(|applied| applied.scene_revision == 0)
         {
-            let origin = crate::script::script_origin(
+            let explicit_session_dir =
+                crate::router_v2::handlers::fs::explicit_session_dir(target);
+            let origin = crate::script::script_origin_for_session(
                 &state.current_workspace_root,
+                explicit_session_dir.as_deref(),
                 target.session.script_path.trim(),
             );
             if matches!(

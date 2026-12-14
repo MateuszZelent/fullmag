@@ -378,7 +378,16 @@ pub(crate) fn comparable_path(path: &Path) -> PathBuf {
 /// Classify the session script. A script inside the live workspace or the
 /// session store is Fullmag-managed (`generated`); any other file is the
 /// user's own (`user_file`) and must never be written by the application.
+#[cfg(test)]
 pub(crate) fn script_origin(workspace_root: &Path, script_path: &str) -> &'static str {
+    script_origin_for_session(workspace_root, None, script_path)
+}
+
+pub(crate) fn script_origin_for_session(
+    workspace_root: &Path,
+    session_dir: Option<&Path>,
+    script_path: &str,
+) -> &'static str {
     let script_path = script_path.trim();
     if script_path.is_empty() {
         return SCRIPT_ORIGIN_NONE;
@@ -387,6 +396,11 @@ pub(crate) fn script_origin(workspace_root: &Path, script_path: &str) -> &'stati
     let mut managed_roots = vec![comparable_path(workspace_root)];
     if let Some(parent) = workspace_root.parent() {
         managed_roots.push(comparable_path(&parent.join("session-store")));
+    }
+    if let Some(session_dir) = session_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        managed_roots.push(comparable_path(
+            &session_dir.join(crate::session_files::INTERNAL_SESSION_META_DIR),
+        ));
     }
     if managed_roots.iter().any(|root| script.starts_with(root)) {
         SCRIPT_ORIGIN_GENERATED
@@ -512,13 +526,14 @@ pub(crate) fn verified_legacy_managed_export_copy_path(
     Some(legacy)
 }
 
-pub(crate) fn session_script_summary(
+pub(crate) fn session_script_summary_for_session(
     workspace_root: &Path,
+    session_dir: Option<&Path>,
     session_id: &str,
     script_path: &str,
     include_hash: bool,
 ) -> Option<SessionScriptSummary> {
-    let origin = script_origin(workspace_root, script_path);
+    let origin = script_origin_for_session(workspace_root, session_dir, script_path);
     if origin == SCRIPT_ORIGIN_NONE {
         return None;
     }
@@ -2079,11 +2094,12 @@ async fn sync_current_live_script_with_request_inner(
             .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
         let session_id = snapshot.session.session_id.clone();
         let session_dir = crate::router_v2::handlers::fs::snapshot_session_dir(snapshot);
+        let explicit_session_dir = crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
         let authored_script_path = snapshot.session.script_path.trim();
         let has_input_script = !authored_script_path.is_empty();
         let script_path = if has_input_script {
             PathBuf::from(authored_script_path)
-        } else if let Some(ref dir) = session_dir {
+        } else if let Some(ref dir) = explicit_session_dir {
             dir.join(crate::session_files::INTERNAL_SESSION_META_DIR)
                 .join("scene_document.py")
         } else {
@@ -2095,7 +2111,11 @@ async fn sync_current_live_script_with_request_inner(
             script_path,
             snapshot.scene_document.clone(),
             has_input_script,
-            script_origin(&workspace_root, authored_script_path),
+            script_origin_for_session(
+                &workspace_root,
+                explicit_session_dir.as_deref(),
+                authored_script_path,
+            ),
         )
     };
 
@@ -2649,13 +2669,31 @@ fn ensure_expected_scene_revision(
 /// collision-free managed export copy when present; only fall back to a legacy
 /// folder copy when verified by matching `last_synced` path and digest;
 /// otherwise fall back to `script_path`.
+#[cfg(test)]
 pub(crate) fn resolve_canonical_script_path_with_verified_sync(
     workspace_root: &Path,
     session_id: &str,
     script_path: &Path,
     last_synced: Option<&SyncedCanonicalScript>,
 ) -> (PathBuf, &'static str, Option<PathBuf>, bool) {
-    let origin = script_origin(workspace_root, &script_path.to_string_lossy());
+    resolve_canonical_script_path_for_session_with_verified_sync(
+        workspace_root,
+        None,
+        session_id,
+        script_path,
+        last_synced,
+    )
+}
+
+pub(crate) fn resolve_canonical_script_path_for_session_with_verified_sync(
+    workspace_root: &Path,
+    session_dir: Option<&Path>,
+    session_id: &str,
+    script_path: &Path,
+    last_synced: Option<&SyncedCanonicalScript>,
+) -> (PathBuf, &'static str, Option<PathBuf>, bool) {
+    let origin =
+        script_origin_for_session(workspace_root, session_dir, &script_path.to_string_lossy());
     if origin == SCRIPT_ORIGIN_USER_FILE {
         let copy = managed_export_copy_path(workspace_root, session_id, script_path);
         if copy.is_file() {
@@ -2759,7 +2797,12 @@ fn get_current_live_script_source_inner(
             .as_mut()
             .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
         let trimmed_path = snapshot.session.script_path.trim().to_string();
-        let origin = script_origin(&workspace_root, &trimmed_path);
+        let explicit_session_dir = crate::router_v2::handlers::fs::explicit_session_dir(snapshot);
+        let origin = script_origin_for_session(
+            &workspace_root,
+            explicit_session_dir.as_deref(),
+            &trimmed_path,
+        );
 
         if let Some(applied) = snapshot.applied_script.clone() {
             let (script_binding_id, binding_revision) =

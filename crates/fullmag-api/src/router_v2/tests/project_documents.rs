@@ -5201,7 +5201,7 @@ async fn from_script_rejects_oversized_text_and_unsupported_item_ids() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(json["code"], "script_item_unsupported");
+    assert_eq!(json["code"], "invalid_workspace_item_id");
 
     let (status, json) = post_from_script(
         &app,

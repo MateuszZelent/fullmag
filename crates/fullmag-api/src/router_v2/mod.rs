@@ -2208,8 +2208,10 @@ async fn get_current_session(State(state): State<Arc<AppState>>) -> Result<Json<
         Some(active_id) => active_id == snapshot.session.session_id.as_str(),
         None => true,
     };
-    let script = crate::script::session_script_summary(
+    let explicit_session_dir = handlers::fs::explicit_session_dir(snapshot);
+    let script = crate::script::session_script_summary_for_session(
         state.current_workspace_root.as_path(),
+        explicit_session_dir.as_deref(),
         &snapshot.session.session_id,
         &snapshot.session.script_path,
         true,

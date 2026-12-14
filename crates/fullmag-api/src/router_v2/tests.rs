@@ -49688,6 +49688,7 @@ fn openapi_v2_exposes_professional_session_tree() {
         tag_names,
         vec![
             "platform",
+            "server_fs",
             "sessions",
             "model",
             "meshing",
