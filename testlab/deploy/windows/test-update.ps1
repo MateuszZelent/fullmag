@@ -151,24 +151,49 @@ try {
             if ($_.Exception.Message -notmatch "did not publish") { throw }
         }
     }
-    # The same 25m18s staging run must stop under the old cap and pass under the new one.
+    # The old five-minute reserve allowed a swap after 53 minutes that Task Scheduler
+    # interrupted during the second of three SQLite integrity checks.
+    $script:updaterLimit = "PT1H"
+    try {
+        Confirm-SwapDeadline ([TimeSpan]::Parse("00:53:22"))
+        throw "Accepted an update with only 398 seconds left for startup and rollback"
+    } catch {
+        if ($_.Exception.Message -notmatch "398 s.*20 min") { throw }
+    }
     $stagingElapsed = [TimeSpan]::Parse("00:25:18")
     $script:updaterLimit = "PT30M"
-    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(25))
+    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(10))
     try {
         Confirm-SwapDeadline $stagingElapsed
         throw "Ignored the old task deadline"
     } catch {
-        if ($_.Exception.Message -notmatch "FullMagValid-Updater.*00:30:00.*282 s.*5 min.*60 min") { throw }
+        if ($_.Exception.Message -notmatch "FullMagValid-Updater.*00:30:00.*282 s.*20 min.*60 min") { throw }
     }
     $script:updaterLimit = "PT1H"
     Confirm-SwapDeadline $stagingElapsed
-    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(55))
+    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(40))
     try {
-        Confirm-SwapDeadline ([TimeSpan]::Parse("00:55:01"))
+        Confirm-SwapDeadline ([TimeSpan]::Parse("00:40:01"))
         throw "Started a swap too close to the new task deadline"
     } catch {
-        if ($_.Exception.Message -notmatch "FullMagValid-Updater.*01:00:00.*299 s.*5 min") { throw }
+        if ($_.Exception.Message -notmatch "FullMagValid-Updater.*01:00:00.*1199 s.*20 min") { throw }
+    }
+    $slowBackup = [TimeSpan]::Parse("00:07:58")
+    Confirm-SwapDeadline ([TimeSpan]::FromMinutes(26)) -BackupElapsed $slowBackup
+    try {
+        Confirm-SwapDeadline ([TimeSpan]::FromMinutes(27)) -BackupElapsed $slowBackup
+        throw "Ignored a slow backup"
+    } catch {
+        if ($_.Exception.Message -notmatch "34 min") { throw }
+    }
+    & {
+        function Get-ScheduledTask { return $null }
+        try {
+            Confirm-SwapDeadline ([TimeSpan]::Zero)
+            throw "Assumed a missing task had unlimited time"
+        } catch {
+            if ($_.Exception.Message -notmatch "ExecutionTimeLimit") { throw }
+        }
     }
 
     $script:wrapper = Join-Path $DataRoot "bin\run-server.ps1"
@@ -403,6 +428,20 @@ Start-Sleep -Seconds 60
         Assert-True (-not (Test-Path -LiteralPath "$snapshot-wal")) "Snapshot needs an external WAL file"
     }
 
+    # A slow online backup must block the switch before even retiring app-prev.
+    & {
+        $currentPid = $script:child.Id
+        $updateClock = @{ Elapsed = [TimeSpan]::FromMinutes(30) }
+        try {
+            Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new -BackupElapsed $slowBackup
+            throw "Swapped with insufficient time after an eight-minute backup"
+        } catch {
+            if ($_.Exception.Message -notmatch "34 min") { throw }
+        }
+        Assert-True ($script:child.Id -eq $currentPid -and -not $script:child.HasExited) "Stopped the live Hub"
+        Assert-True ((Read-JsonSafe (Join-Path $appPrevDir ".hub-build.json")).commit_sha -eq $old) "Lost app-prev"
+    }
+
     # Simulate the legacy installation's absolute workspace junction into what is now the live app.
     [void](New-Item -ItemType Junction -Path (Join-Path $appPrevDir "old-link") -Target (Join-Path $appDir "portal"))
     New-TestRelease $appNextDir $other
@@ -471,11 +510,24 @@ Start-Sleep -Seconds 60
 
     # A running but incorrect candidate must take the same recovery path as a failed start.
     New-TestRelease $appNextDir $old
-    try {
-        Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new
-        throw "Accepted an incorrect Hub version"
-    } catch {
-        if ($_.Exception.Message -notmatch "healthcheck") { throw }
+    & {
+        $realWait = ${function:Wait-HubHealth}
+        function Wait-HubHealth([uri]$Uri, [int]$MaxSeconds, [string]$ExpectedSha, $NotBefore, $MatchStartedAt) {
+            if ($null -ne $NotBefore) {
+                Assert-True ($MaxSeconds -eq 180) "Cold API startup lost its migration budget"
+                if ($ExpectedSha -eq $other) { $MaxSeconds = 2 }
+            }
+            if ($Uri.Scheme -eq "https") {
+                Assert-True ($MaxSeconds -eq 30 -and $null -ne $MatchStartedAt) "Unexpected HTTPS budget or identity"
+            }
+            return & $realWait -Uri $Uri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore $NotBefore -MatchStartedAt $MatchStartedAt
+        }
+        try {
+            Switch-HubBuild -RootPath $DataRoot -Port $port -TargetSha $other -InstalledSha $new
+            throw "Accepted an incorrect Hub version"
+        } catch {
+            if ($_.Exception.Message -notmatch "healthcheck") { throw }
+        }
     }
     Assert-True $script:RollbackVerified "Incorrect release did not roll back"
     Assert-True (Wait-LocalHealth -Port $port -MaxSeconds 5 -ExpectedSha $new) "Incorrect release survived rollback"

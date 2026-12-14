@@ -395,10 +395,10 @@ function Wait-HubHealth([uri]$Uri, [int]$MaxSeconds, [string]$ExpectedSha, $NotB
 
 function Confirm-HubReadiness(
     [string]$RootPath, [int]$InternalPort, [uri]$HttpsUri, [int]$MaxSeconds,
-    [string]$ExpectedSha, $NotBefore, [switch]$ProbeOnly
+    [string]$ExpectedSha, $NotBefore, [switch]$ProbeOnly, [int]$LocalMaxSeconds = $MaxSeconds
 ) {
     $localUri = "http://127.0.0.1:$InternalPort/api/health"
-    $startedAt = Wait-HubHealth -Uri $localUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore $NotBefore
+    $startedAt = Wait-HubHealth -Uri $localUri -MaxSeconds $LocalMaxSeconds -ExpectedSha $ExpectedSha -NotBefore $NotBefore
     if ($null -eq $startedAt) {
         Write-UpdaterLog "ERROR: Hub loopback health did not confirm the expected process on port $InternalPort."
         return $false
@@ -428,11 +428,11 @@ function Confirm-HubReadiness(
     return $true
 }
 
-function Start-HubServer([int]$Port, [string]$ExpectedSha, [int]$MaxSeconds = 30) {
+function Start-HubServer([int]$Port, [string]$ExpectedSha) {
     Assert-HubTask -TaskName "FullMagValid-Server" -Wrapper (Join-Path $DataRoot "bin\run-server.ps1")
     $startedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     Start-ScheduledTask -TaskName "FullMagValid-Server" -TaskPath "\" | Out-Null
-    return Confirm-HubReadiness -RootPath $DataRoot -InternalPort $Port -HttpsUri $script:HttpsUri -MaxSeconds $MaxSeconds -ExpectedSha $ExpectedSha -NotBefore ([DateTimeOffset]::FromUnixTimeMilliseconds($startedMs))
+    return Confirm-HubReadiness -RootPath $DataRoot -InternalPort $Port -HttpsUri $script:HttpsUri -LocalMaxSeconds 180 -MaxSeconds 30 -ExpectedSha $ExpectedSha -NotBefore ([DateTimeOffset]::FromUnixTimeMilliseconds($startedMs))
 }
 
 function Remove-HubTree([string]$Path, [switch]$BestEffort) {
@@ -665,12 +665,17 @@ try {
     }
 }
 
-function Confirm-SwapDeadline([TimeSpan]$Elapsed) {
+function Confirm-SwapDeadline([TimeSpan]$Elapsed, [TimeSpan]$BackupElapsed = [TimeSpan]::Zero) {
     $task = Get-ScheduledTask -TaskName "FullMagValid-Updater" -TaskPath "\" -ErrorAction SilentlyContinue
-    if (-not $task -or -not $task.Settings.ExecutionTimeLimit) { return }
+    if (-not $task -or -not $task.Settings.ExecutionTimeLimit) {
+        throw "Cannot verify FullMagValid-Updater ExecutionTimeLimit. Leaving the Hub running."
+    }
     $limit = [Xml.XmlConvert]::ToTimeSpan($task.Settings.ExecutionTimeLimit)
-    # Reserve loopback + HTTPS for startup and rollback, Caddy recovery and four retried moves.
-    $reserve = [TimeSpan]::FromMinutes(5)
+    # Two cold starts (180s + two 30s HTTPS probes each), plus two minutes
+    # for stops, retried moves and Caddy. Allow at least another ten minutes
+    # for the restore, scaling with the three full SQLite integrity checks.
+    $restoreMinutes = [Math]::Max(10.0, [Math]::Ceiling(3 * $BackupElapsed.TotalMinutes))
+    $reserve = [TimeSpan]::FromMinutes(10 + $restoreMinutes)
     $remaining = $limit - $Elapsed
     if ($limit -gt [TimeSpan]::Zero -and $remaining -lt $reserve) {
         $seconds = [Math]::Max(0.0, [Math]::Floor($remaining.TotalSeconds))
@@ -723,7 +728,7 @@ function Test-HubSwapSource([string]$LivePath, [string]$InstalledSha, [string]$I
 function Switch-HubBuild(
     [string]$RootPath, [int]$Port, [string]$TargetSha, [string]$InstalledSha,
     [string]$AutoUpdateDb, [string]$SettingsPath, [string]$InstalledBuiltAt,
-    [string]$BackupFile = "", [string]$DbPath = ""
+    [string]$BackupFile = "", [string]$DbPath = "", [TimeSpan]$BackupElapsed = [TimeSpan]::Zero
 ) {
     $live = Join-Path $RootPath "app"
     $next = Join-Path $RootPath "app-next"
@@ -737,8 +742,9 @@ function Switch-HubBuild(
             throw "Cannot verify the current Hub. Preserving app-prev."
         }
         if (-not (Test-HubSwapSource $live $InstalledSha $InstalledBuiltAt)) { return $false }
-        Confirm-SwapDeadline $updateClock.Elapsed
-        return (-not $AutoUpdateDb -or (Test-HubAutoSwap $AutoUpdateDb $SettingsPath))
+        if ($AutoUpdateDb -and -not (Test-HubAutoSwap $AutoUpdateDb $SettingsPath)) { return $false }
+        Confirm-SwapDeadline $updateClock.Elapsed -BackupElapsed $BackupElapsed
+        return $true
     }
 
     if (-not (Test-SwapAllowed)) { return $false }
@@ -1131,8 +1137,11 @@ try {
     if (Test-Path -LiteralPath $dbPath) {
         $stampTs = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
         $backupFile = Join-Path $backupsDir "pre-update-$stampTs-$shortSha.sqlite"
+        $backupClock = [Diagnostics.Stopwatch]::StartNew()
         New-HubBackup -Source $dbPath -Destination $backupFile -Staging $stagingDir
+        $backupClock.Stop()
         $script:BackupPath = $backupFile
+        Write-UpdaterLog "SQLite backup completed in $($backupClock.ElapsedMilliseconds) ms."
 
         # Exclude incomplete files left by older updaters and snapshots still in use.
         $oldBackups = @(Get-ChildItem -LiteralPath $backupsDir -Filter "pre-update-*.sqlite" -File |
@@ -1158,7 +1167,7 @@ try {
             Join-Path (Split-Path -Parent $dbPath) "update-settings.json"
         }
     }
-    if (Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha -InstalledBuiltAt $installedBuiltAt -BackupFile $backupFile -DbPath $dbPath @auto) {
+    if (Switch-HubBuild -RootPath $DataRoot -Port $internalPort -TargetSha $targetSha -InstalledSha $installedSha -InstalledBuiltAt $installedBuiltAt -BackupFile $backupFile -DbPath $dbPath -BackupElapsed $backupClock.Elapsed @auto) {
         Sync-InstalledUpdaterScript -AppDirPath $appDir -RootPath $DataRoot
         Write-UpdaterLog "SUCCESS: FullMagValid Hub updated to $branch @ $shortSha and passed loopback and HTTPS health checks."
         $script:FailedTargetSha = $null
