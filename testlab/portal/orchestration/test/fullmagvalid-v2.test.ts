@@ -135,7 +135,7 @@ describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", 
     assert.equal(driftedVersion.scenario_version_changed, true);
   });
 
-  it("enqueues only impacted (needs_rerun) scenarios pinned to remote master HEAD", () => {
+  it("enqueues only impacted (needs_rerun) scenarios pinned to remote master HEAD", (t) => {
     withStore((store) => {
       const sha1 = "1".repeat(40);
       const sha2 = "2".repeat(40);
@@ -205,7 +205,17 @@ describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", 
         commit_date: "2026-12-07T14:00:00Z",
         source: "github_api",
       });
+      // Check the query issued by the poller, including the path where no pairs are missing.
+      const db = store["db"];
+      const prepare = t.mock.method(db, "prepare");
       assert.deepEqual(store.getMissingDiffPairs(), [{ base_sha: sha1, head_sha: sha2 }]);
+      const query = prepare.mock.calls.map(call => call.arguments[0]).find(sql => /FROM lab_runs\b/i.test(sql));
+      prepare.mock.restore();
+      assert.ok(query);
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(sha2, sha2);
+      assert.match(JSON.stringify(plan), /idx_lab_runs_diff_base/);
+      assert.doesNotMatch(JSON.stringify(plan), /USE TEMP B-TREE FOR DISTINCT/);
+
       store.upsertCommitDiff({
         base_sha: sha1,
         head_sha: sha2,

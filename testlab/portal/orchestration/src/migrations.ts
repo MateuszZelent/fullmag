@@ -1361,6 +1361,19 @@ const MIGRATIONS: readonly Migration[] = [
         WHERE recorder_session_id IS NOT NULL;
     `,
   },
+  {
+    id: "016_remote_diff_bases",
+    sql: `
+      -- Match getMissingDiffPairs so each background poll can stream distinct
+      -- revisions without fetching the full run rows on the Hub's request thread.
+      CREATE INDEX IF NOT EXISTS idx_lab_runs_diff_base
+        ON lab_runs(lower(trim(executed_commit_sha)))
+        WHERE status = 'completed'
+          AND verdict IN ('passed', 'failed')
+          AND target_dirty = 0 AND commit_mismatch = 0
+          AND executed_commit_sha IS NOT NULL;
+    `,
+  },
 ];
 
 export function applyMigrations(
