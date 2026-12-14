@@ -263,6 +263,47 @@ export async function installWorkspaceApi(page, options = {}) {
       await route.fulfill(json({ schema_version: "fullmag.session-list.v1", sessions: [] }));
       return;
     }
+    if (path === "/v2/platform/public-context" && request.method() === "GET") {
+      await route.fulfill(json({
+        schema_version: "1.0.0",
+        server_mode: "local",
+        auth_required: false,
+        static_ui_enabled: true,
+      }));
+      return;
+    }
+    if (path === "/v2/platform/runtime-context" && request.method() === "GET") {
+      await route.fulfill(json({
+        schema_version: "1.0.0",
+        server_mode: "local",
+        hostname: "fixture-host",
+        platform_os: "linux",
+        path_separator: "/",
+        data_root: "/tmp/fullmag-fixture",
+        extra_data_roots: [],
+        browse_root_locked: false,
+        max_upload_bytes: 536870912,
+        max_text_read_bytes: 8388608,
+        static_ui_enabled: true,
+        auth_required: false,
+        capabilities: {
+          server_file_browser: true,
+          server_project_io: true,
+          session_files: true,
+          multipart_upload: true,
+          streaming_download: true,
+        },
+      }));
+      return;
+    }
+    if (path === "/v2/fs/roots" && request.method() === "GET") {
+      await route.fulfill(json({
+        roots: [{ id: "data_root", label: "Data Root", path: "/tmp/fullmag-fixture", kind: "data_root", writable: true }],
+        default_path: "/tmp/fullmag-fixture",
+        browse_root_locked: false,
+      }));
+      return;
+    }
     if (!path.startsWith("/v2/workspace/")) {
       await route.fulfill(json({ error: { code: "not_found", message: "not found" } }, 404));
       return;

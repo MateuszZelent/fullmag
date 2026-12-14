@@ -90,6 +90,8 @@ const startupDiagnosticPaths = new Set([
   "/v2/sessions/current/diagnostics/gpu",
   "/v2/platform/compute/nodes",
   "/v2/platform/health",
+  "/v2/platform/public-context",
+  "/v2/platform/runtime-context",
   "/v2/sessions/current/model/planar-monitors",
   "/v2/sessions/current/simulation/preparation",
 ]);

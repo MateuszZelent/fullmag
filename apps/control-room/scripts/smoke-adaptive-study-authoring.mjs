@@ -363,6 +363,37 @@ async function openStudyInspector(browser, { id, stage, realtime = false }) {
         uptime_seconds: 1,
       });
     }
+    if (method === "GET" && path === "/v2/platform/public-context") {
+      return fulfillJson(route, {
+        schema_version: "1.0.0",
+        server_mode: "local",
+        auth_required: false,
+        static_ui_enabled: true,
+      });
+    }
+    if (method === "GET" && path === "/v2/platform/runtime-context") {
+      return fulfillJson(route, {
+        schema_version: "1.0.0",
+        server_mode: "local",
+        hostname: "fixture-host",
+        platform_os: "linux",
+        path_separator: "/",
+        data_root: "/tmp/fullmag-fixture",
+        extra_data_roots: [],
+        browse_root_locked: false,
+        max_upload_bytes: 536870912,
+        max_text_read_bytes: 8388608,
+        static_ui_enabled: true,
+        auth_required: false,
+        capabilities: {
+          server_file_browser: true,
+          server_project_io: true,
+          session_files: true,
+          multipart_upload: true,
+          streaming_download: true,
+        },
+      });
+    }
     if (method === "GET" && path === "/v2/platform/dsl-schema") {
       return fulfillJson(route, {
         attributes: {},

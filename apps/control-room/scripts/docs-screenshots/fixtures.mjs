@@ -1665,6 +1665,37 @@ export function createDocsFixtureContext({
           backend_ready: true,
         }));
       }
+      if (p === "/v2/platform/public-context") {
+        return fulfill(jsonResponse({
+          schema_version: "1.0.0",
+          server_mode: "local",
+          auth_required: false,
+          static_ui_enabled: true,
+        }));
+      }
+      if (p === "/v2/platform/runtime-context") {
+        return fulfill(jsonResponse({
+          schema_version: "1.0.0",
+          server_mode: "local",
+          hostname: "fixture-host",
+          platform_os: "linux",
+          path_separator: "/",
+          data_root: "/tmp/fullmag-fixture",
+          extra_data_roots: [],
+          browse_root_locked: false,
+          max_upload_bytes: 536870912,
+          max_text_read_bytes: 8388608,
+          static_ui_enabled: true,
+          auth_required: false,
+          capabilities: {
+            server_file_browser: true,
+            server_project_io: true,
+            session_files: true,
+            multipart_upload: true,
+            streaming_download: true,
+          },
+        }));
+      }
       if (p === "/v2/platform/capabilities") {
         return fulfill(jsonResponse({
           profile_version: "2026.11.15-docs",
