@@ -19,7 +19,6 @@ import {
   drawSeriesLine,
   fidelityStatusLabel,
   formatBytes,
-  formatCheckoutGroupBadge,
   formatDurationMs,
   formatScientific,
   isInverseSweepParam,
@@ -754,7 +753,7 @@ function CampaignResults(props: ConvergenceChartsViewProps) {
                               ) : null}
                               <div className="tl-result-detail">
                                 {ch.host_node_id ?? "Nieznany węzeł"}{" "}
-                                <code title={ch.commit_sha ?? undefined}>{formatCheckoutGroupBadge(ch.commit_sha) !== "—" ? formatCheckoutGroupBadge(ch.commit_sha) : formatCommitOrRunKey(ch.commit_sha)}</code>
+                                <code title={ch.commit_sha ?? undefined}>{formatCommitOrRunKey(ch.commit_sha)}</code>
                               </div>
                               {ch.gpu_uuid && resolvedRunDevice.device !== "cpu" ? (
                                 <code className="tl-result-detail">{ch.gpu_uuid}</code>

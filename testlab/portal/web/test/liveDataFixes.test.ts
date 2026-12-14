@@ -200,7 +200,21 @@ test("resolveChannelDisplayDevice preserves unconfirmed requested_device notice 
     { label: "Brak potwierdzenia", intent: "Żądano GPU" },
   );
 
-  // Runtime VRAM > 0 with device == null promotes to GPU so live GPU rows are never mislabeled CPU
+  // Bare VRAM without confirmed GPU hardware identity (gpu_model / gpu_uuid) must remain unconfirmed
+  const bareVramUnconfirmed = resolveChannelDisplayDevice({
+    device: null,
+    requested_device: "gpu",
+    gpu_model: null,
+    gpu_uuid: null,
+    vram_peak_bytes: 10_000_000,
+  });
+  assert.deepEqual(bareVramUnconfirmed, { device: null, gpuLabel: null });
+  assert.deepEqual(
+    describeDevice(bareVramUnconfirmed.device, "gpu", bareVramUnconfirmed.gpuLabel),
+    { label: "Brak potwierdzenia", intent: "Żądano GPU" },
+  );
+
+  // Confirmed GPU hardware identity with device == null promotes to GPU so live GPU rows are never mislabeled CPU
   const runtimeVram = resolveChannelDisplayDevice({
     device: null,
     requested_device: "gpu",

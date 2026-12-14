@@ -1367,10 +1367,8 @@ export function resolveChannelDisplayDevice(ch: {
     );
     return { device: "gpu", gpuLabel: resolved.gpuLabel };
   }
-  const hasRuntimeGpuEvidence =
-    (ch.vram_peak_bytes ?? 0) > 0 ||
-    Boolean(ch.gpu_model?.trim() || ch.gpu_uuid?.trim());
-  if (!hasRuntimeGpuEvidence) {
+  const hasConfirmedGpuIdentity = Boolean(ch.gpu_model?.trim() || ch.gpu_uuid?.trim());
+  if (!hasConfirmedGpuIdentity) {
     return { device: null, gpuLabel: null };
   }
   const resolved = resolveEffectiveRunDevice(
