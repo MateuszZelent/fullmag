@@ -2,6 +2,13 @@
 
 Samodzielna, centralna platforma walidacji zespołu Fullmag do zarządzania testami solverów bez UI (`solver_headless`) oraz testami UI / UI z solverem (`ui`), z logowaniem GitHub OAuth, odwoływalnymi tokenami stacji roboczych (`fmv_...`), międzyzespołową deduplikacją commitów oraz automatycznym zgłaszaniem regresji do GitHub Issues.
 
+W trybie `solver_headless` dla konkretnego commita Fullmaga wykonawca
+przeznacza maksymalnie 8 godzin na oczekiwanie na pierwsze zlecenie
+przygotowania środowiska wraz z budowaniem. Po uzyskaniu gotowego backendu
+obowiązuje czas badania `timeout_s`. Ponowne odpytywanie o stan lub kolejne
+żądanie przygotowania w tej samej próbie nie odnawia limitu. Operator może
+anulować próbę również podczas przygotowania.
+
 ## Tryby wdrożenia
 
 1. **Centralny Hub natywnie na Windows (zalecane dla zespołu)**:

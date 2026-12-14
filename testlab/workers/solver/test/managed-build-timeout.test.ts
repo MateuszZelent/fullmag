@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+
+import { WorkerRunnerLoop, type AttemptExecutionContext } from "../../common/src/runner.ts";
+
+const commit = "b".repeat(40);
+const minute = 60_000;
+const ready = { job_id: "job", status: "ready", result: { backend_api_url: "http://backend" } };
+
+async function run(t: TestContext, options: {
+  buildMs?: number;
+  executeMs?: number;
+  noProvision?: boolean;
+  unpinned?: boolean;
+  wrongJob?: boolean;
+  cancelled?: boolean;
+  cancelDuringBuild?: boolean;
+  pendingFirst?: boolean;
+  repeat?: boolean;
+}) {
+  t.mock.timers.enable({ apis: options.cancelDuringBuild ? ["setTimeout", "setInterval"] : ["setTimeout"] });
+  let polls = 0;
+  const result = { starts: 0, requests: 0, verdict: "", cause: "", afterBuild: false };
+  let context: AttemptExecutionContext;
+  const client = {
+    claimNext: async () => ({
+      attempt_id: "static-fields", mode: "solver_headless", timeout_s: 1200,
+      requested_commit_sha: options.unpinned ? null : commit,
+      target_checkout: options.noProvision ? null : "master", environment: { capabilities: [] },
+    }),
+    heartbeat: async () => ({
+      cancel_requested: options.cancelled || (options.cancelDuringBuild && polls > 0),
+    }),
+    fetchPackage: async () => ({ files: {} }),
+    postEvents: async () => {},
+    appendLogs: async () => {},
+    requestProvision: async () => {
+      result.requests++;
+      return { job_id: "job", status: "pending" };
+    },
+    getProvisionJob: async () => {
+      polls++;
+      t.mock.timers.tick(options.buildMs ?? 0);
+      if (polls === 1 && options.pendingFirst) {
+        setImmediate(() => t.mock.timers.tick(5000));
+        return { job_id: "job", status: "running" };
+      }
+      return options.wrongJob ? { ...ready, job_id: "other" } : ready;
+    },
+    completeAttempt: async (_id: string, value: { verdict: string }) => {
+      result.verdict = value.verdict;
+      result.cause = context.signal.reason?.message ?? "";
+    },
+  };
+  const loop = new WorkerRunnerLoop({
+    client, workerId: "test", workerType: "runner-solver", capabilities: [],
+    supportedModes: ["solver_headless"], logger: () => {},
+    executor: async (ctx) => {
+      context = ctx;
+      const checkout = { checkoutId: "master", needsFrontend: false };
+      if (!options.noProvision) {
+        await ctx.provisionFullmagCheckout(checkout);
+        result.afterBuild = true;
+        if (options.repeat) await ctx.provisionFullmagCheckout(checkout);
+      }
+      result.starts++;
+      t.mock.timers.tick(options.executeMs ?? 0);
+      return { status: "completed", verdict: "passed", solverCompleted: true, solverExitCode: 0 };
+    },
+  });
+  assert.equal(await loop.runOnce(), true);
+  return result;
+}
+
+test("a cold managed checkout can take hours without consuming solver time", async (t) => {
+  const result = await run(t, { buildMs: 135 * minute, executeMs: 20 * minute - 1 });
+  assert.equal(result.verdict, "passed");
+  assert.equal(result.starts, 1);
+});
+
+test("even a warm checkout grants only the declared solver time", async (t) => {
+  const result = await run(t, { buildMs: 100, executeMs: 20 * minute });
+  assert.equal(result.verdict, "timed_out");
+  assert.equal(result.cause, "ATTEMPT_TIMED_OUT");
+});
+
+test("late readiness after the checkout deadline cannot start a solver", async (t) => {
+  const result = await run(t, { buildMs: 8 * 60 * minute });
+  assert.equal(result.verdict, "timed_out");
+  assert.equal(result.cause, "CHECKOUT_BUILD_TIMED_OUT");
+  assert.equal(result.afterBuild, false);
+  assert.equal(result.starts, 0);
+});
+
+test("an operator cancellation before setup cannot submit a build", async (t) => {
+  const result = await run(t, { cancelled: true });
+  assert.equal(result.verdict, "cancelled");
+  assert.equal(result.requests, 0);
+});
+
+test("a heartbeat cancellation during build wins over a concurrent ready response", async (t) => {
+  const result = await run(t, { cancelDuringBuild: true, buildMs: 16_000 });
+  assert.equal(result.verdict, "cancelled");
+  assert.equal(result.starts, 0);
+  assert.equal(result.cause, "ATTEMPT_CANCELLED_BY_OPERATOR");
+});
+
+test("a running progress response cannot reset the original checkout deadline", async (t) => {
+  const result = await run(t, { pendingFirst: true, buildMs: 4 * 60 * minute });
+  assert.equal(result.verdict, "timed_out");
+  assert.equal(result.cause, "CHECKOUT_BUILD_TIMED_OUT");
+  assert.equal(result.starts, 0);
+});
+
+test("an unrelated provision result cannot start the solver", async (t) => {
+  const result = await run(t, { wrongJob: true });
+  assert.equal(result.verdict, "infra_error");
+  assert.equal(result.starts, 0);
+});
+
+test("a second checkout cannot renew the managed build budget", async (t) => {
+  const result = await run(t, { repeat: true, buildMs: 30 * minute });
+  assert.equal(result.afterBuild, true);
+  assert.equal(result.starts, 0);
+});
+
+test("an ordinary solver without checkout retains its original timeout", async (t) => {
+  const result = await run(t, { noProvision: true, executeMs: 20 * minute });
+  assert.equal(result.verdict, "timed_out");
+});
+
+test("an unpinned checkout retains the existing bounded allowance", async (t) => {
+  const result = await run(t, { unpinned: true, buildMs: 40 * minute });
+  assert.equal(result.verdict, "timed_out");
+  assert.equal(result.cause, "ATTEMPT_TIMED_OUT");
+});
