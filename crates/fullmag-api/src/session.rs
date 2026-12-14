@@ -1769,6 +1769,7 @@ pub(crate) fn default_current_live_state(req: &CurrentLiveSnapshotRequest) -> Se
             resolved_cpu_threads: None,
             resolved_fallback: None,
             fem_crossover_decision: None,
+            session_dir: String::new(),
             artifact_dir,
             started_at_unix_ms: now,
             finished_at_unix_ms: now,
@@ -1818,6 +1819,7 @@ pub(crate) fn default_current_live_state(req: &CurrentLiveSnapshotRequest) -> Se
         scene_history: std::collections::VecDeque::new(),
         script_restore_history: std::collections::VecDeque::new(),
         script_revision: 0,
+        session_files_revision: 0,
         script_binding_id: String::new(),
         binding_revision: 0,
     }

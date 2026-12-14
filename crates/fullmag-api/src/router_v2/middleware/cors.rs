@@ -1,18 +1,35 @@
 use axum::http::{header, HeaderName, HeaderValue, Method};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
-/// Canonical CORS policy for the resource-first API surface.
+use crate::server_mode::ServerDeploymentMode;
+
+/// Canonical CORS policy for the resource-first API surface (defaults to `Local` mode).
 pub fn cors_layer() -> CorsLayer {
+    cors_layer_for_mode(ServerDeploymentMode::Local)
+}
+
+/// Canonical CORS policy respecting `ServerDeploymentMode`: in `remote` and `remote-controlled`
+/// modes, omits the `AllowOrigin::Any` fallback when no explicit origins are configured
+/// (strict same-origin, fail-closed against CSRF behind OAuth proxies).
+pub fn cors_layer_for_mode(server_mode: ServerDeploymentMode) -> CorsLayer {
     let allow_origins = std::env::var("FULLMAG_CORS_ALLOW_ORIGINS").ok();
     let legacy_origin = match std::env::var("FULLMAG_API_CORS_ALLOWED_ORIGIN") {
         Ok(origin) => Some(origin),
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => panic!("reading FULLMAG_API_CORS_ALLOWED_ORIGIN failed: {error}"),
     };
-    cors_layer_with_origins(allow_origins.as_deref(), legacy_origin.as_deref())
+    build_cors_layer(server_mode, allow_origins.as_deref(), legacy_origin.as_deref())
 }
 
 pub(crate) fn cors_layer_with_origins(
+    allow_origins: Option<&str>,
+    legacy_origin: Option<&str>,
+) -> CorsLayer {
+    build_cors_layer(ServerDeploymentMode::Local, allow_origins, legacy_origin)
+}
+
+pub fn build_cors_layer(
+    server_mode: ServerDeploymentMode,
     allow_origins: Option<&str>,
     legacy_origin: Option<&str>,
 ) -> CorsLayer {
@@ -82,6 +99,7 @@ pub(crate) fn cors_layer_with_origins(
         header::IF_NONE_MATCH,
         header::IF_MATCH,
         HeaderName::from_static("idempotency-key"),
+        HeaderName::from_static("x-api-contract-version"),
         HeaderName::from_static("x-fullmag-session-scope"),
         HeaderName::from_static("x-request-id"),
         HeaderName::from_static("x-fullmag-api-instance"),
@@ -136,6 +154,11 @@ pub(crate) fn cors_layer_with_origins(
             .allow_methods(explicit_methods)
             .allow_headers(explicit_headers)
             .allow_credentials(true)
+            .expose_headers(exposed_headers),
+        None if server_mode.is_remote() => CorsLayer::new()
+            .allow_origin(AllowOrigin::list(std::iter::empty::<HeaderValue>()))
+            .allow_methods(explicit_methods)
+            .allow_headers(explicit_headers)
             .expose_headers(exposed_headers),
         None => CorsLayer::new()
             .allow_origin(Any)

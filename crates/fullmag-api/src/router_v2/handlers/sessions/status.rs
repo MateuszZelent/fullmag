@@ -243,6 +243,8 @@ pub(crate) fn build_live_status(
         name: snapshot.session.problem_name.clone(),
         created_at: snapshot.session.started_at_unix_ms.to_string(),
         workspace_root: workspace_root.display().to_string(),
+        session_dir: (!snapshot.session.session_dir.trim().is_empty())
+            .then(|| snapshot.session.session_dir.clone()),
         script: crate::script::session_script_summary(
             workspace_root,
             &snapshot.session.session_id,
@@ -382,6 +384,7 @@ pub(crate) fn build_live_status(
             .unwrap_or(0),
         scene_revision: snapshot.scene_document.as_ref().map(|scene| scene.revision),
         script_revision: snapshot.script_revision,
+        session_files_revision: snapshot.session_files_revision,
         region_topology_revision: snapshot.region_realization_revisions.topology,
         region_membership_revision: snapshot.region_realization_revisions.membership,
         region_coefficients_revision: snapshot.region_realization_revisions.coefficients,

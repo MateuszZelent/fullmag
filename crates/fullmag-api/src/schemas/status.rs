@@ -102,6 +102,9 @@ pub struct SessionSummary {
     pub name: String,
     pub created_at: String,
     pub workspace_root: String,
+    /// Dedicated per-session working directory on the server (distinct from user script folders).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_dir: Option<String>,
     /// Origin of the session's Python script. Absent when the session has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<crate::types::SessionScriptSummary>,
@@ -201,6 +204,8 @@ pub struct ResourceRevisionMap {
     pub scene_revision: Option<u64>,
     #[serde(default)]
     pub script_revision: u64,
+    #[serde(default)]
+    pub session_files_revision: u64,
     pub visualization_state_revision: u64,
     /// Independent revision of the lightweight per-object modal visualization composition.
     pub mode_composition_revision: u64,

@@ -27,15 +27,19 @@ use fullmag_workspace_inspect::scanner::{
 };
 use fullmag_workspace_inspect::{display_path, inspect_item, link};
 
+use super::fs::{
+    active_session_dir_for_state, browse_server_directory_blocking, read_utf8_file_bounded,
+    stream_existing_file_response,
+};
 use super::workspace_archive as archive;
-use crate::router_v2::handlers::analysis::results::dir_has_saved_result_artifacts;
-use crate::router_v2::handlers::analysis::sessionless_data::canonicalize_validated_host_path;
+use crate::data_root::DataRootPolicy;
 use crate::router_v2::handlers::persistence::solutions::saved_geometry as saved_geometry_binary;
 use crate::error::ApiError;
 use crate::resource_limits::WORKSPACE_HISTORY_MAX_ENTRIES;
 use crate::schemas::analysis_sessionless::{
     WorkspaceBrowseEntry, WorkspaceBrowseEntryKind, WorkspaceBrowseQuery, WorkspaceBrowseResponse,
 };
+use crate::schemas::server_fs::{ServerFsEntryKind, WorkspaceItemContentResource};
 use crate::types::AppState;
 use crate::schemas::workspace_items::{
     FramesPage, WorkspaceAddRequest, WorkspaceEvent, WorkspaceForgetResult, WorkspaceFramesQuery,
@@ -72,9 +76,16 @@ static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
     tag = "workspace_items"
 )]
 pub async fn list_items(
+    State(state): State<Arc<AppState>>,
     Query(query): Query<WorkspaceItemsQuery>,
 ) -> Result<Json<WorkspaceItemList>, ApiError> {
-    run(move |db| list_items_at(db, &query)).await.map(Json)
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    run_with_state(&state, move |db| {
+        list_items_at_with_policy(db, Some(&policy), session_dir.as_deref(), &query)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -83,12 +94,110 @@ pub async fn list_items(
     params(("id" = String, Path, description = "Item id (decimal string)")),
     responses(
         (status = 200, description = "Item with the facts read from its file now", body = WorkspaceItemDetail),
+        (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "Unknown or forgotten item"),
     ),
     tag = "workspace_items"
 )]
-pub async fn get_item(AxumPath(id): AxumPath<String>) -> Result<Json<WorkspaceItemDetail>, ApiError> {
-    run(move |db| get_item_at(db, &id)).await.map(Json)
+pub async fn get_item(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<WorkspaceItemDetail>, ApiError> {
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    run_with_state(&state, move |db| {
+        get_item_at_with_policy(db, Some(&policy), session_dir.as_deref(), &id)
+    })
+    .await
+    .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/workspace/items/{id}/content",
+    params(("id" = String, Path, description = "Script item id (decimal string)")),
+    responses(
+        (status = 200, description = "Bounded UTF-8 text content of a registered workspace script", body = WorkspaceItemContentResource),
+        (status = 400, description = "Item is not a script"),
+        (status = 403, description = "Item path lies outside server DataRootPolicy or is unreadable"),
+        (status = 404, description = "Unknown, forgotten, or missing item"),
+        (status = 415, description = "File is binary or not valid UTF-8"),
+    ),
+    tag = "workspace_items"
+)]
+pub async fn get_item_content(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<WorkspaceItemContentResource>, ApiError> {
+    let policy = state.data_root_policy.clone();
+    let max_bytes = state.server_config.max_text_read_bytes;
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    run_with_state(&state, move |db| {
+        let item_id = parse_id(&id)?;
+        let (workspace, _) = open(db)?;
+        let item = require_visible(&workspace, item_id)?;
+        require_item_in_policy(&item, Some(&policy), session_dir.as_deref())?;
+        if item.kind != ItemKind::Script {
+            return Err(ApiError::bad_request(
+                "only registered script items support text content reads",
+            ));
+        }
+        let resolved = policy.resolve_existing_entry(&item.path, session_dir.as_deref())?;
+        let (content, size_bytes, sha256, truncated) =
+            read_utf8_file_bounded(&resolved.canonical, max_bytes)?;
+        Ok(WorkspaceItemContentResource {
+            item_id: item.id.to_string(),
+            path: display_path(&resolved.canonical.to_string_lossy()),
+            name: item.name,
+            size_bytes,
+            sha256,
+            content,
+            truncated,
+        })
+    })
+    .await
+    .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/workspace/items/{id}/download",
+    params(("id" = String, Path, description = "Project or script item id (decimal string)")),
+    responses(
+        (status = 200, description = "Streamed binary download of a registered project (.fms) or script (.py)", content_type = "application/octet-stream"),
+        (status = 400, description = "Item is a result folder (use /archive instead)"),
+        (status = 403, description = "Item path lies outside server DataRootPolicy or is unreadable"),
+        (status = 404, description = "Unknown, forgotten, or missing item"),
+    ),
+    tag = "workspace_items"
+)]
+pub async fn get_item_download(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    let (canonical, file_name) = run_with_state(&state, move |db| {
+        let item_id = parse_id(&id)?;
+        let (workspace, _) = open(db)?;
+        let item = require_visible(&workspace, item_id)?;
+        require_item_in_policy(&item, Some(&policy), session_dir.as_deref())?;
+        if !matches!(item.kind, ItemKind::Project | ItemKind::Script) {
+            return Err(ApiError::bad_request(
+                "only registered project (.fms) and script (.py) items support direct download; use /archive for result folders",
+            ));
+        }
+        let resolved = policy.resolve_existing_entry(&item.path, session_dir.as_deref())?;
+        let name = resolved
+            .canonical
+            .file_name()
+            .and_then(|v| v.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| item.name.clone());
+        Ok((resolved.canonical, name))
+    })
+    .await?;
+    stream_existing_file_response(canonical, &file_name)
 }
 
 #[utoipa::path(
@@ -98,11 +207,13 @@ pub async fn get_item(AxumPath(id): AxumPath<String>) -> Result<Json<WorkspaceIt
     responses(
         (status = 200, description = "PNG preview of the item", content_type = "image/png"),
         (status = 304, description = "The preview did not change (ETag matched)"),
+        (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "The item has no preview"),
     ),
     tag = "workspace_items"
 )]
 pub async fn get_item_thumbnail(
+    State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
@@ -110,7 +221,12 @@ pub async fn get_item_thumbnail(
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let thumbnail = run(move |db| thumbnail_at(db, &id)).await?;
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    let thumbnail = run_with_state(&state, move |db| {
+        thumbnail_at_with_policy(db, Some(&policy), session_dir.as_deref(), &id)
+    })
+    .await?;
     let etag = format!("\"{}\"", thumbnail.sha256);
     let not_modified = matched.as_deref().is_some_and(|candidates| {
         candidates
@@ -142,14 +258,23 @@ pub async fn get_item_thumbnail(
     responses(
         (status = 200, description = "Zip of the result folder, streamed", content_type = "application/zip"),
         (status = 400, description = "The item is not a result folder"),
+        (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "Unknown, forgotten or missing item"),
         (status = 409, description = "The folder contains a link or a name that cannot be archived"),
         (status = 413, description = "The folder exceeds the archive size or file limit"),
     ),
     tag = "workspace_items"
 )]
-pub async fn get_item_archive(AxumPath(id): AxumPath<String>) -> Result<Response, ApiError> {
-    let (plan, file_name) = run(move |db| archive_plan_at(db, &id)).await?;
+pub async fn get_item_archive(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    let (plan, file_name) = run_with_state(&state, move |db| {
+        archive_plan_at_with_policy(db, Some(&policy), session_dir.as_deref(), &id)
+    })
+    .await?;
     let body = archive::archive_body(plan, archive::MAX_ARCHIVE_BYTES);
     let mut response = Response::new(body);
     let headers = response.headers_mut();
@@ -171,18 +296,24 @@ pub async fn get_item_archive(AxumPath(id): AxumPath<String>) -> Result<Response
     request_body = WorkspacePinRequest,
     responses(
         (status = 200, description = "The item with its new pin state", body = WorkspaceItem),
+        (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "Unknown item"),
         (status = 409, description = "The database is read-only (newer schema)"),
     ),
     tag = "workspace_items"
 )]
 pub async fn pin_item(
+    State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Json(request): Json<WorkspacePinRequest>,
 ) -> Result<Json<WorkspaceItem>, ApiError> {
-    run(move |db| pin_item_at(db, &id, request.pinned))
-        .await
-        .map(Json)
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    run_with_state(&state, move |db| {
+        pin_item_at_with_policy(db, Some(&policy), session_dir.as_deref(), &id, request.pinned)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -191,15 +322,23 @@ pub async fn pin_item(
     params(("id" = String, Path, description = "Item id (decimal string)")),
     responses(
         (status = 200, description = "The item no longer appears in lists; its file is untouched", body = WorkspaceForgetResult),
+        (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "Unknown item"),
         (status = 409, description = "The database is read-only (newer schema)"),
     ),
     tag = "workspace_items"
 )]
 pub async fn forget_item(
+    State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<WorkspaceForgetResult>, ApiError> {
-    run(move |db| forget_item_at(db, &id)).await.map(Json)
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    run_with_state(&state, move |db| {
+        forget_item_at_with_policy(db, Some(&policy), session_dir.as_deref(), &id)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -208,15 +347,23 @@ pub async fn forget_item(
     params(("id" = String, Path, description = "Item id (decimal string)"), WorkspaceHistoryQuery),
     responses(
         (status = 200, description = "Events of the item, newest first", body = WorkspaceHistory),
+        (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "Unknown item"),
     ),
     tag = "workspace_items"
 )]
 pub async fn get_item_history(
+    State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<WorkspaceHistoryQuery>,
 ) -> Result<Json<WorkspaceHistory>, ApiError> {
-    run(move |db| history_at(db, &id, &query)).await.map(Json)
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    run_with_state(&state, move |db| {
+        history_at_with_policy(db, Some(&policy), session_dir.as_deref(), &id, &query)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -226,15 +373,23 @@ pub async fn get_item_history(
     responses(
         (status = 200, description = "A page of the saved-frame index (`frames.json`); `indexed` is false when the run wrote none", body = FramesPage),
         (status = 400, description = "The item is not a result folder"),
+        (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "Unknown, forgotten or missing item"),
     ),
     tag = "workspace_items"
 )]
 pub async fn get_item_frames(
+    State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<WorkspaceFramesQuery>,
 ) -> Result<Json<FramesPage>, ApiError> {
-    run(move |db| frames_at(db, &id, &query)).await.map(Json)
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    run_with_state(&state, move |db| {
+        frames_at_with_policy(db, Some(&policy), session_dir.as_deref(), &id, &query)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -244,6 +399,7 @@ pub async fn get_item_frames(
     responses(
         (status = 200, description = "Validated saved-result playback metadata", body = SavedPlaybackResource),
         (status = 400, description = "The workspace item is not a result folder"),
+        (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "The registered item or playback files are missing"),
         (status = 409, description = "Playback source changed while it was read"),
         (status = 422, description = "The result has no supported playback descriptor or its metadata is invalid"),
@@ -251,9 +407,16 @@ pub async fn get_item_frames(
     tag = "workspace_items"
 )]
 pub async fn get_item_playback(
+    State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<SavedPlaybackResource>, ApiError> {
-    run(move |db| playback_at(db, &id)).await.map(Json)
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    run_with_state(&state, move |db| {
+        playback_at_with_policy(db, Some(&policy), session_dir.as_deref(), &id)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -267,6 +430,7 @@ pub async fn get_item_playback(
     responses(
         (status = 200, description = "One complete little-endian f64 AoS xyz frame", content_type = "application/octet-stream"),
         (status = 400, description = "Invalid item id or non-result item"),
+        (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "The item, selected stage, frame, or chunk is missing"),
         (status = 409, description = "The supplied playback revision is stale or the source changed during the read"),
         (status = 422, description = "Playback metadata or frame values are invalid"),
@@ -274,10 +438,23 @@ pub async fn get_item_playback(
     tag = "workspace_items"
 )]
 pub async fn get_item_playback_frame(
+    State(state): State<Arc<AppState>>,
     AxumPath((id, frame_index)): AxumPath<(String, usize)>,
     Query(query): Query<WorkspacePlaybackFrameQuery>,
 ) -> Result<Response, ApiError> {
-    let bytes = run(move |db| playback_frame_at(db, &id, frame_index, &query)).await?;
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    let bytes = run_with_state(&state, move |db| {
+        playback_frame_at_with_policy(
+            db,
+            Some(&policy),
+            session_dir.as_deref(),
+            &id,
+            frame_index,
+            &query,
+        )
+    })
+    .await?;
     let mut response = Response::new(axum::body::Body::from(bytes));
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, "application/octet-stream".parse().expect("static"));
@@ -295,6 +472,7 @@ pub async fn get_item_playback_frame(
     responses(
         (status = 200, description = "Revision-pinned saved FEM topology (FMMT v2) or active-node support (FMSP v1)", content_type = "application/octet-stream"),
         (status = 400, description = "Invalid item id or geometry part"),
+        (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "The item or geometry file is missing"),
         (status = 409, description = "The supplied playback revision is stale or the source changed during the read"),
         (status = 422, description = "The result has no FEM geometry or its metadata is invalid"),
@@ -302,10 +480,16 @@ pub async fn get_item_playback_frame(
     tag = "workspace_items"
 )]
 pub async fn get_item_playback_geometry(
+    State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<WorkspacePlaybackGeometryQuery>,
 ) -> Result<Response, ApiError> {
-    let body = run(move |db| playback_geometry_at(db, &id, &query)).await?;
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    let body = run_with_state(&state, move |db| {
+        playback_geometry_at_with_policy(db, Some(&policy), session_dir.as_deref(), &id, &query)
+    })
+    .await?;
     let mut response = Response::new(axum::body::Body::from(body));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -362,8 +546,13 @@ pub async fn put_setting(
     ),
     tag = "workspace_items"
 )]
-pub async fn get_roots() -> Result<Json<WorkspaceRoots>, ApiError> {
-    run(roots_at).await.map(Json)
+pub async fn get_roots(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<WorkspaceRoots>, ApiError> {
+    let policy = state.data_root_policy.clone();
+    run_with_state(&state, move |db| roots_at_with_policy(db, Some(&policy)))
+        .await
+        .map(Json)
 }
 
 #[utoipa::path(
@@ -373,14 +562,21 @@ pub async fn get_roots() -> Result<Json<WorkspaceRoots>, ApiError> {
     responses(
         (status = 200, description = "Roots saved", body = WorkspaceRoots),
         (status = 400, description = "A root is not an absolute existing folder"),
+        (status = 403, description = "A root lies outside server DataRootPolicy"),
         (status = 409, description = "The database is read-only (newer schema)"),
     ),
     tag = "workspace_items"
 )]
 pub async fn put_roots(
+    State(state): State<Arc<AppState>>,
     Json(request): Json<WorkspaceRootsRequest>,
 ) -> Result<Json<WorkspaceRoots>, ApiError> {
-    run(move |db| put_roots_at(db, &request.roots)).await.map(Json)
+    let policy = state.data_root_policy.clone();
+    run_with_state(&state, move |db| {
+        put_roots_at_with_policy(db, Some(&policy), &request.roots)
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -390,11 +586,15 @@ pub async fn put_roots(
     responses(
         (status = 200, description = "What the scan found", body = WorkspaceScanReport),
         (status = 400, description = "Invalid roots or body"),
+        (status = 403, description = "A requested scan root lies outside server DataRootPolicy"),
         (status = 409, description = "A scan is already running, or the database is read-only"),
     ),
     tag = "workspace_items"
 )]
-pub async fn post_scan(body: Bytes) -> Result<Json<WorkspaceScanReport>, ApiError> {
+pub async fn post_scan(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Result<Json<WorkspaceScanReport>, ApiError> {
     let request: WorkspaceScanRequest = if body.iter().all(u8::is_ascii_whitespace) {
         WorkspaceScanRequest::default()
     } else {
@@ -414,9 +614,12 @@ pub async fn post_scan(body: Bytes) -> Result<Json<WorkspaceScanReport>, ApiErro
         }
     }
     let _release = Release;
-    run(move |db| scan_at(db, request.roots.as_deref(), &ScanOptions::default()))
-        .await
-        .map(Json)
+    let policy = state.data_root_policy.clone();
+    run_with_state(&state, move |db| {
+        scan_at_with_policy(db, Some(&policy), request.roots.as_deref(), &ScanOptions::default())
+    })
+    .await
+    .map(Json)
 }
 
 #[utoipa::path(
@@ -426,24 +629,32 @@ pub async fn post_scan(body: Bytes) -> Result<Json<WorkspaceScanReport>, ApiErro
     responses(
         (status = 200, description = "The added (or refreshed) item", body = WorkspaceItem),
         (status = 400, description = "The path cannot be added"),
+        (status = 403, description = "The path lies outside server DataRootPolicy"),
         (status = 409, description = "The database is read-only (newer schema)"),
     ),
     tag = "workspace_items"
 )]
-pub async fn post_item(Json(request): Json<WorkspaceAddRequest>) -> Result<Json<WorkspaceItem>, ApiError> {
-    run(move |db| add_item_at(db, &request)).await.map(Json)
+pub async fn post_item(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<WorkspaceAddRequest>,
+) -> Result<Json<WorkspaceItem>, ApiError> {
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    run_with_state(&state, move |db| {
+        add_item_at_with_policy(db, Some(&policy), session_dir.as_deref(), &request)
+    })
+    .await
+    .map(Json)
 }
-
-const MAX_BROWSE_ENTRIES: usize = 2000;
 
 #[utoipa::path(
     get,
     path = "/v2/workspace/browse",
     params(WorkspaceBrowseQuery),
     responses(
-        (status = 200, description = "Host directory listing for plain-browser simulation/folder selection", body = WorkspaceBrowseResponse),
+        (status = 200, description = "Jailed host directory listing for simulation/folder selection", body = WorkspaceBrowseResponse),
         (status = 400, description = "Invalid path, relative '..' traversal, broken symlink, or non-directory target"),
-        (status = 403, description = "Directory is not readable"),
+        (status = 403, description = "Path lies outside server DataRootPolicy or directory is unreadable"),
     ),
     tag = "workspace_items"
 )]
@@ -451,123 +662,74 @@ pub async fn browse_directory(
     State(state): State<Arc<AppState>>,
     Query(query): Query<WorkspaceBrowseQuery>,
 ) -> Result<Json<WorkspaceBrowseResponse>, ApiError> {
-    let target_dir = if let Some(raw) = query.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        canonicalize_validated_host_path(raw, true)?
-    } else {
-        let fallback = if state.current_workspace_root.is_dir() {
-            state.current_workspace_root.clone()
-        } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            PathBuf::from(home)
-        } else {
-            std::env::current_dir().map_err(|error| {
-                ApiError::internal(format!("failed to determine default browse directory: {error}"))
-            })?
-        };
-        canonicalize_validated_host_path(&fallback.to_string_lossy(), true)?
-    };
+    let policy = state.data_root_policy.clone();
+    let session_dir = active_session_dir_for_state(&state, None).await;
+    let requested = query
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if !policy.is_locked() && state.current_workspace_root.is_dir() {
+                Some(state.current_workspace_root.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        });
 
-    let response = tokio::task::spawn_blocking(move || browse_directory_blocking(&target_dir))
-        .await
-        .map_err(|error| ApiError::internal(format!("workspace browse task failed: {error}")))??;
+    let response = tokio::task::spawn_blocking(move || {
+        let server_listing = browse_server_directory_blocking(
+            &policy,
+            requested.as_deref(),
+            session_dir.as_deref(),
+            true,
+            &[],
+        )?;
+        Ok::<WorkspaceBrowseResponse, ApiError>(WorkspaceBrowseResponse {
+            current_path: server_listing.current_path,
+            parent_path: server_listing.parent_path,
+            entries: server_listing
+                .entries
+                .into_iter()
+                .map(|entry| WorkspaceBrowseEntry {
+                    name: entry.name,
+                    path: entry.path,
+                    kind: match entry.kind {
+                        ServerFsEntryKind::Dir => WorkspaceBrowseEntryKind::Dir,
+                        ServerFsEntryKind::RunDir => WorkspaceBrowseEntryKind::RunDir,
+                        ServerFsEntryKind::Zarr => WorkspaceBrowseEntryKind::Zarr,
+                        ServerFsEntryKind::Hdf5 => WorkspaceBrowseEntryKind::Hdf5,
+                        _ => WorkspaceBrowseEntryKind::File,
+                    },
+                    size_bytes: entry.size_bytes,
+                    readable: entry.readable,
+                })
+                .collect(),
+        })
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("workspace browse task failed: {error}")))??;
     Ok(Json(response))
 }
 
-fn is_zarr_directory_fast(dir: &Path) -> bool {
-    dir.join("zarr.json").is_file()
-        || dir.join(".zgroup").is_file()
-        || dir.join(".zarray").is_file()
-}
-
-fn is_run_directory_fast(dir: &Path) -> bool {
-    dir_has_saved_result_artifacts(dir)
-        || dir.join("artifacts").is_dir() && dir_has_saved_result_artifacts(&dir.join("artifacts"))
-        || dir.join("manifest.json").is_file()
-        || dir.join("run_manifest.json").is_file()
-        || dir.join("frames.json").is_file()
-        || dir.join("playback.json").is_file()
-}
-
-fn browse_directory_blocking(dir: &Path) -> Result<WorkspaceBrowseResponse, ApiError> {
-    let read_dir = std::fs::read_dir(dir).map_err(|error| {
-        ApiError::with_status_and_code(
-            StatusCode::FORBIDDEN,
-            "path_unreadable",
-            format!("cannot read directory '{}': {error}", dir.display()),
-        )
-    })?;
-
-    let mut entries = Vec::new();
-    for entry in read_dir.flatten() {
-        if entries.len() >= MAX_BROWSE_ENTRIES {
-            break;
-        }
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|v| v.to_str()).map(str::to_string) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        let meta = match std::fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(_) => {
-                // Broken symlink or unreadable target inside the listing: surface honestly as unreadable.
-                entries.push(WorkspaceBrowseEntry {
-                    name,
-                    path: path.to_string_lossy().into_owned(),
-                    kind: WorkspaceBrowseEntryKind::File,
-                    size_bytes: None,
-                    readable: false,
-                });
-                continue;
-            }
-        };
-
-        let (kind, size_bytes, readable) = if meta.is_dir() {
-            let readable = std::fs::read_dir(&path).is_ok();
-            let kind = if lower.ends_with(".zarr") && is_zarr_directory_fast(&path) {
-                WorkspaceBrowseEntryKind::Zarr
-            } else if is_run_directory_fast(&path) {
-                WorkspaceBrowseEntryKind::RunDir
-            } else {
-                WorkspaceBrowseEntryKind::Dir
-            };
-            (kind, None, readable)
-        } else {
-            let readable = std::fs::File::open(&path).is_ok();
-            let kind = if lower.ends_with(".zarr.zip") {
-                WorkspaceBrowseEntryKind::Zarr
-            } else if lower.ends_with(".h5") || lower.ends_with(".hdf5") {
-                WorkspaceBrowseEntryKind::Hdf5
-            } else {
-                WorkspaceBrowseEntryKind::File
-            };
-            (kind, Some(meta.len()), readable)
-        };
-
-        let display = path.canonicalize().unwrap_or(path);
-        entries.push(WorkspaceBrowseEntry {
-            name,
-            path: display.to_string_lossy().into_owned(),
-            kind,
-            size_bytes,
-            readable,
-        });
-    }
-
-    entries.sort_by(|a, b| {
-        a.kind
-            .cmp(&b.kind)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    Ok(WorkspaceBrowseResponse {
-        current_path: dir.to_string_lossy().into_owned(),
-        parent_path: dir.parent().map(|p| p.to_string_lossy().into_owned()),
-        entries,
-    })
-}
-
 // ── plumbing ───────────────────────────────────────────────────────────────
+
+/// Run `body` on the blocking pool against the configured workspace database path.
+async fn run_with_state<T: Send + 'static>(
+    state: &AppState,
+    body: impl FnOnce(&Path) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let db = match state.workspace_db_path_override.clone() {
+        Some(override_path) => override_path,
+        None => fullmag_workspace::default_database_path().map_err(|error| {
+            ApiError::internal(format!("cannot resolve the Fullmag state directory: {error}"))
+        })?,
+    };
+    tokio::task::spawn_blocking(move || body(&db))
+        .await
+        .map_err(|_| ApiError::internal("workspace task failed"))?
+}
 
 /// Run `body` on the blocking pool against the default database path.
 async fn run<T: Send + 'static>(
@@ -785,9 +947,38 @@ fn require_visible(workspace: &Workspace, id: i64) -> Result<Item, ApiError> {
     }
 }
 
+fn require_item_in_policy(
+    item: &Item,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+) -> Result<(), ApiError> {
+    if let Some(policy) = policy {
+        if policy.is_locked() && !policy.is_path_within_policy(Path::new(&item.path), session_dir) {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "path_outside_data_root",
+                format!(
+                    "workspace item {} lies outside the server data_root policy",
+                    item.id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 // ── operations (testable without HTTP or the process environment) ─────────
 
 pub(crate) fn list_items_at(db: &Path, query: &WorkspaceItemsQuery) -> Result<WorkspaceItemList, ApiError> {
+    list_items_at_with_policy(db, None, None, query)
+}
+
+pub(crate) fn list_items_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    query: &WorkspaceItemsQuery,
+) -> Result<WorkspaceItemList, ApiError> {
     let (kind, include_results) = match query.kind.as_deref().unwrap_or("all") {
         "all" => (None, true),
         other => match ItemKind::parse(other) {
@@ -823,6 +1014,11 @@ pub(crate) fn list_items_at(db: &Path, query: &WorkspaceItemsQuery) -> Result<Wo
     let items: Vec<Item> = items
         .into_iter()
         .filter(|item| include_missing || live_status(item) != ItemStatus::Missing)
+        .filter(|item| {
+            policy.is_none_or(|p| {
+                !p.is_locked() || p.is_path_within_policy(Path::new(&item.path), session_dir)
+            })
+        })
         .collect();
     Ok(WorkspaceItemList {
         items: items_dto(&workspace, &items)?,
@@ -831,9 +1027,19 @@ pub(crate) fn list_items_at(db: &Path, query: &WorkspaceItemsQuery) -> Result<Wo
 }
 
 pub(crate) fn get_item_at(db: &Path, id: &str) -> Result<WorkspaceItemDetail, ApiError> {
+    get_item_at_with_policy(db, None, None, id)
+}
+
+pub(crate) fn get_item_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    id: &str,
+) -> Result<WorkspaceItemDetail, ApiError> {
     let id = parse_id(id)?;
     let (workspace, _) = open(db)?;
     let mut item = require_visible(&workspace, id)?;
+    require_item_in_policy(&item, policy, session_dir)?;
     if workspace.read_only_reason().is_none() {
         // Re-stat, and for a script record an `edit` when its digest changed.
         // A failure keeps the stored row: the detail below reports file problems.
@@ -869,9 +1075,19 @@ pub(crate) fn get_item_at(db: &Path, id: &str) -> Result<WorkspaceItemDetail, Ap
 }
 
 pub(crate) fn thumbnail_at(db: &Path, id: &str) -> Result<fullmag_workspace::Thumbnail, ApiError> {
+    thumbnail_at_with_policy(db, None, None, id)
+}
+
+pub(crate) fn thumbnail_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    id: &str,
+) -> Result<fullmag_workspace::Thumbnail, ApiError> {
     let id = parse_id(id)?;
     let (workspace, _) = open(db)?;
     let item = require_visible(&workspace, id)?;
+    require_item_in_policy(&item, policy, session_dir)?;
     let (owner, _) = thumbnails_of(&workspace)?
         .target(&item)
         .ok_or_else(|| ApiError::not_found(format!("workspace item {id} has no preview")))?;
@@ -887,9 +1103,19 @@ pub(crate) fn archive_plan_at(
     db: &Path,
     id: &str,
 ) -> Result<(archive::ArchivePlan, String), ApiError> {
+    archive_plan_at_with_policy(db, None, None, id)
+}
+
+pub(crate) fn archive_plan_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    id: &str,
+) -> Result<(archive::ArchivePlan, String), ApiError> {
     let id = parse_id(id)?;
     let (workspace, _) = open(db)?;
     let item = require_visible(&workspace, id)?;
+    require_item_in_policy(&item, policy, session_dir)?;
     if item.kind != ItemKind::Result {
         return Err(ApiError::bad_request(
             "only result folders can be downloaded as an archive",
@@ -900,8 +1126,10 @@ pub(crate) fn archive_plan_at(
             "the folder of workspace item {id} is missing"
         )));
     }
-    let plan = archive::plan_archive(
+    let plan = archive::plan_archive_with_policy(
         Path::new(&item.path),
+        policy,
+        session_dir,
         archive::MAX_ARCHIVE_BYTES,
         archive::MAX_ARCHIVE_FILES,
     )?;
@@ -919,9 +1147,20 @@ pub(crate) fn frames_at(
     id: &str,
     query: &WorkspaceFramesQuery,
 ) -> Result<FramesPage, ApiError> {
+    frames_at_with_policy(db, None, None, id, query)
+}
+
+pub(crate) fn frames_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    id: &str,
+    query: &WorkspaceFramesQuery,
+) -> Result<FramesPage, ApiError> {
     let id = parse_id(id)?;
     let (workspace, _) = open(db)?;
     let item = require_visible(&workspace, id)?;
+    require_item_in_policy(&item, policy, session_dir)?;
     if item.kind != ItemKind::Result {
         return Err(ApiError::bad_request(
             "only result folders have a saved-frame index",
@@ -941,9 +1180,19 @@ pub(crate) fn frames_at(
 
 /// Read-only playback metadata for an already registered result item.
 pub(crate) fn playback_at(db: &Path, id: &str) -> Result<SavedPlaybackResource, ApiError> {
+    playback_at_with_policy(db, None, None, id)
+}
+
+pub(crate) fn playback_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    id: &str,
+) -> Result<SavedPlaybackResource, ApiError> {
     let id = parse_id(id)?;
     let (workspace, _) = open(db)?;
     let item = require_visible(&workspace, id)?;
+    require_item_in_policy(&item, policy, session_dir)?;
     if item.kind != ItemKind::Result {
         return Err(ApiError::bad_request(
             "only registered result folders have saved playback",
@@ -978,9 +1227,21 @@ pub(crate) fn playback_frame_at(
     frame_index: usize,
     query: &WorkspacePlaybackFrameQuery,
 ) -> Result<Vec<u8>, ApiError> {
+    playback_frame_at_with_policy(db, None, None, id, frame_index, query)
+}
+
+pub(crate) fn playback_frame_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    id: &str,
+    frame_index: usize,
+    query: &WorkspacePlaybackFrameQuery,
+) -> Result<Vec<u8>, ApiError> {
     let id = parse_id(id)?;
     let (workspace, _) = open(db)?;
     let item = require_visible(&workspace, id)?;
+    require_item_in_policy(&item, policy, session_dir)?;
     if item.kind != ItemKind::Result {
         return Err(ApiError::bad_request(
             "only registered result folders have saved playback",
@@ -1003,9 +1264,20 @@ pub(crate) fn playback_geometry_at(
     id: &str,
     query: &WorkspacePlaybackGeometryQuery,
 ) -> Result<Vec<u8>, ApiError> {
+    playback_geometry_at_with_policy(db, None, None, id, query)
+}
+
+pub(crate) fn playback_geometry_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    id: &str,
+    query: &WorkspacePlaybackGeometryQuery,
+) -> Result<Vec<u8>, ApiError> {
     let id = parse_id(id)?;
     let (workspace, _) = open(db)?;
     let item = require_visible(&workspace, id)?;
+    require_item_in_policy(&item, policy, session_dir)?;
     if item.kind != ItemKind::Result {
         return Err(ApiError::bad_request(
             "only registered result folders have saved playback geometry",
@@ -1143,18 +1415,39 @@ pub(crate) fn put_setting_at(
 }
 
 pub(crate) fn pin_item_at(db: &Path, id: &str, pinned: bool) -> Result<WorkspaceItem, ApiError> {
+    pin_item_at_with_policy(db, None, None, id, pinned)
+}
+
+pub(crate) fn pin_item_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    id: &str,
+    pinned: bool,
+) -> Result<WorkspaceItem, ApiError> {
     let id = parse_id(id)?;
     let workspace = open_writable(db)?;
-    require_visible(&workspace, id)?;
+    let item = require_visible(&workspace, id)?;
+    require_item_in_policy(&item, policy, session_dir)?;
     let item = workspace.pin(id, pinned, Actor::Web).map_err(map_error)?;
     let thumbnails = thumbnails_of(&workspace)?;
     Ok(item_dto(&item, &thumbnails))
 }
 
 pub(crate) fn forget_item_at(db: &Path, id: &str) -> Result<WorkspaceForgetResult, ApiError> {
+    forget_item_at_with_policy(db, None, None, id)
+}
+
+pub(crate) fn forget_item_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    id: &str,
+) -> Result<WorkspaceForgetResult, ApiError> {
     let id = parse_id(id)?;
     let workspace = open_writable(db)?;
-    require_visible(&workspace, id)?;
+    let item = require_visible(&workspace, id)?;
+    require_item_in_policy(&item, policy, session_dir)?;
     workspace.forget(id, Actor::Web).map_err(map_error)?;
     Ok(WorkspaceForgetResult {
         id: id.to_string(),
@@ -1167,9 +1460,20 @@ pub(crate) fn history_at(
     id: &str,
     query: &WorkspaceHistoryQuery,
 ) -> Result<WorkspaceHistory, ApiError> {
+    history_at_with_policy(db, None, None, id, query)
+}
+
+pub(crate) fn history_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    id: &str,
+    query: &WorkspaceHistoryQuery,
+) -> Result<WorkspaceHistory, ApiError> {
     let id = parse_id(id)?;
     let (workspace, _) = open(db)?;
-    require_visible(&workspace, id)?;
+    let item = require_visible(&workspace, id)?;
+    require_item_in_policy(&item, policy, session_dir)?;
     let limit = query
         .limit
         .unwrap_or(DEFAULT_HISTORY_LIMIT)
@@ -1224,18 +1528,36 @@ fn effective_roots(
 }
 
 pub(crate) fn roots_at(db: &Path) -> Result<WorkspaceRoots, ApiError> {
+    roots_at_with_policy(db, None)
+}
+
+pub(crate) fn roots_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+) -> Result<WorkspaceRoots, ApiError> {
     let (workspace, _) = open(db)?;
     let (roots, source) = effective_roots(&workspace)?;
-    Ok(WorkspaceRoots {
-        roots: roots.iter().map(root_dto).collect(),
-        source,
-    })
+    let roots: Vec<WorkspaceRoot> = roots
+        .iter()
+        .filter(|root| {
+            policy.is_none_or(|p| !p.is_locked() || p.is_path_within_policy(Path::new(&root.path), None))
+        })
+        .map(root_dto)
+        .collect();
+    Ok(WorkspaceRoots { roots, source })
 }
 
 /// Roots must be absolute existing folders; they are stored in their
 /// normalised absolute spelling, once each.
 pub(crate) fn validate_roots(
     roots: &[WorkspaceRoot],
+) -> Result<Vec<fullmag_workspace::WorkspaceRoot>, ApiError> {
+    validate_roots_with_policy(roots, None)
+}
+
+pub(crate) fn validate_roots_with_policy(
+    roots: &[WorkspaceRoot],
+    policy: Option<&DataRootPolicy>,
 ) -> Result<Vec<fullmag_workspace::WorkspaceRoot>, ApiError> {
     if roots.len() > MAX_ROOTS {
         return Err(ApiError::bad_request(format!(
@@ -1264,6 +1586,17 @@ pub(crate) fn validate_roots(
                 root.path
             )));
         }
+        if let Some(policy) = policy {
+            if policy.is_locked() {
+                let resolved = policy.resolve_existing_entry(&root.path, None)?;
+                if !resolved.canonical.is_dir() {
+                    return Err(ApiError::bad_request(format!(
+                        "root `{}` is not an existing folder",
+                        root.path
+                    )));
+                }
+            }
+        }
         let ident = identity(&path).map_err(map_error)?;
         if !seen.insert(ident.key) {
             continue;
@@ -1286,7 +1619,15 @@ pub(crate) fn validate_roots(
 }
 
 pub(crate) fn put_roots_at(db: &Path, roots: &[WorkspaceRoot]) -> Result<WorkspaceRoots, ApiError> {
-    let accepted = validate_roots(roots)?;
+    put_roots_at_with_policy(db, None, roots)
+}
+
+pub(crate) fn put_roots_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    roots: &[WorkspaceRoot],
+) -> Result<WorkspaceRoots, ApiError> {
+    let accepted = validate_roots_with_policy(roots, policy)?;
     let workspace = open_writable(db)?;
     workspace.set_roots(&accepted).map_err(map_error)?;
     Ok(WorkspaceRoots {
@@ -1304,10 +1645,27 @@ pub(crate) fn scan_at(
     explicit: Option<&[WorkspaceRoot]>,
     options: &ScanOptions,
 ) -> Result<WorkspaceScanReport, ApiError> {
+    scan_at_with_policy(db, None, explicit, options)
+}
+
+pub(crate) fn scan_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    explicit: Option<&[WorkspaceRoot]>,
+    options: &ScanOptions,
+) -> Result<WorkspaceScanReport, ApiError> {
     let workspace = open_writable(db)?;
     let roots = match explicit {
-        Some(roots) => validate_roots(roots)?,
-        None => effective_roots(&workspace)?.0,
+        Some(roots) => validate_roots_with_policy(roots, policy)?,
+        None => effective_roots(&workspace)?
+            .0
+            .into_iter()
+            .filter(|root| {
+                policy.is_none_or(|p| {
+                    !p.is_locked() || p.is_path_within_policy(Path::new(&root.path), None)
+                })
+            })
+            .collect(),
     };
     let report = scan_roots(&workspace, &roots, options, Actor::Web);
     Ok(WorkspaceScanReport {
@@ -1321,7 +1679,22 @@ pub(crate) fn scan_at(
 }
 
 pub(crate) fn add_item_at(db: &Path, request: &WorkspaceAddRequest) -> Result<WorkspaceItem, ApiError> {
-    let path = PathBuf::from(&request.path);
+    add_item_at_with_policy(db, None, None, request)
+}
+
+pub(crate) fn add_item_at_with_policy(
+    db: &Path,
+    policy: Option<&DataRootPolicy>,
+    session_dir: Option<&Path>,
+    request: &WorkspaceAddRequest,
+) -> Result<WorkspaceItem, ApiError> {
+    let path = if let Some(policy) = policy.filter(|p| p.is_locked()) {
+        policy
+            .resolve_existing_entry(&request.path, session_dir)?
+            .canonical
+    } else {
+        PathBuf::from(&request.path)
+    };
     let kind = classify_path(&path, request.kind.map(kind_from_dto)).map_err(ApiError::bad_request)?;
     let workspace = open_writable(db)?;
     let receipt = store_observed(&workspace, &describe(&path, kind), Actor::Web, true)

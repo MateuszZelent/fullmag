@@ -63,6 +63,7 @@ pub(crate) fn restore_authoring_snapshot(
         resolved_cpu_threads: None,
         resolved_fallback: None,
         fem_crossover_decision: None,
+        session_dir: String::new(),
         artifact_dir: String::new(),
         started_at_unix_ms: now,
         finished_at_unix_ms: 0,

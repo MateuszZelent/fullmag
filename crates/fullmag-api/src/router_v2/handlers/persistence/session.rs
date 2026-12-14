@@ -13,7 +13,8 @@ use crate::session_persistence::{
     FieldStateExportResponse, FieldStateImportRequest, FieldStateImportResponse,
     FieldStateInspectRequest, FieldStateInspectResponse, RecoveryClearResponse,
     RecoveryListResponse, SessionExportRequest, SessionExportResponse, SessionImportCommitRequest,
-    SessionImportCommitResponse, SessionImportInspectRequest, SessionImportInspectResponse,
+    SessionImportCommitResponse, SessionImportFromPathCommitRequest,
+    SessionImportFromPathInspectRequest, SessionImportInspectRequest, SessionImportInspectResponse,
 };
 use crate::types::AppState;
 
@@ -76,6 +77,54 @@ pub async fn commit_session(
     })?;
     let context = crate::capture_optional_current_live_request_context(&state).await?;
     crate::session_persistence::import_session_commit_with_context(
+        State(state),
+        request,
+        context.as_ref(),
+    )
+    .await
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/persistence/imports/inspections/from-path",
+    request_body = SessionImportFromPathInspectRequest,
+    responses(
+        (status = 200, description = "Server-path or staged-token session archive import inspection", body = SessionImportInspectResponse),
+        (status = 400, description = "Invalid .fms payload or request"),
+        (status = 403, description = "Archive path lies outside server DataRootPolicy"),
+        (status = 404, description = "Archive file or staged import token not found"),
+    ),
+    tag = "persistence"
+)]
+pub async fn inspect_project_archive_from_path(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SessionImportFromPathInspectRequest>,
+) -> Result<Json<SessionImportInspectResponse>, ApiError> {
+    crate::session_persistence::import_session_inspect_from_path(State(state), Json(req)).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/sessions/current/persistence/imports/from-path",
+    request_body = SessionImportFromPathCommitRequest,
+    responses(
+        (status = 200, description = "Session import committed directly from server path or staged import token", body = SessionImportCommitResponse),
+        (status = 400, description = "Invalid .fms payload or request"),
+        (status = 403, description = "Archive path lies outside server DataRootPolicy"),
+        (status = 404, description = "Archive file or staged import token not found"),
+        (status = 409, description = "Session ID conflict"),
+    ),
+    tag = "persistence"
+)]
+pub async fn commit_session_from_path(
+    State(state): State<Arc<AppState>>,
+    request: Result<Json<SessionImportFromPathCommitRequest>, JsonRejection>,
+) -> Result<Json<SessionImportCommitResponse>, ApiError> {
+    let request = request.map_err(|error| {
+        ApiError::bad_request(format!("invalid_session_import_request: {error}"))
+    })?;
+    let context = crate::capture_optional_current_live_request_context(&state).await?;
+    crate::session_persistence::import_session_commit_from_path_with_context(
         State(state),
         request,
         context.as_ref(),

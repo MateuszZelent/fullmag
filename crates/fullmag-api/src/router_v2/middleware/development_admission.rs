@@ -560,7 +560,10 @@ pub(crate) async fn mutation_admission_middleware(
     let read_only_diagnostic = matches!(*request.method(), Method::GET | Method::HEAD)
         && (matches!(
             request.uri().path(),
-            "/v2/platform/health" | "/v2/platform/runtime-service"
+            "/v2/platform/health"
+                | "/v2/platform/runtime-service"
+                | "/v2/platform/public-context"
+                | "/v2/platform/runtime-context"
         ) || (request.uri().query().is_none()
             && (retained_result_observation(request.uri().path())
                 || retained_fdm_active_mask_observation(request.uri().path())))
@@ -583,6 +586,8 @@ pub(crate) async fn mutation_admission_middleware(
                 // freeze. A temporary mutation fence is not a failed API.
                 | "/v2/platform/health"
                 | "/v2/platform/runtime-service"
+                | "/v2/platform/public-context"
+                | "/v2/platform/runtime-context"
                 | "/v2/platform/compute/profiles"
                 | "/v1/internal/live/current/control/wait"
         );

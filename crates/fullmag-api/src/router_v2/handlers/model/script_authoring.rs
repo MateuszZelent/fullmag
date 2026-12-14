@@ -329,10 +329,19 @@ pub struct ScriptRestoreResponse {
     pub bindings: Vec<ScriptEntityBinding>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ScriptBindRequest {
     /// Opaque workspace script item identifier registered in `workspace.db` (R2).
-    pub workspace_item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_item_id: Option<String>,
+    /// Optional server-side `.py` script path validated against `DataRootPolicy`
+    /// (alternative to `workspace_item_id` for Web/Remote file browser flows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -342,6 +351,34 @@ pub struct ScriptBindResponse {
     pub script_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_sha256: Option<String>,
+    pub disk_write_policy: DiskWritePolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ScriptSaveAsRequest {
+    /// Target `.py` file path inside `DataRootPolicy` (or active session directory).
+    pub target_path: String,
+    /// Full Python script buffer to write atomically (UTF-8 without BOM).
+    pub source: String,
+    /// Allow overwriting an existing regular `.py` file at `target_path` (defaults to `false`).
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Rebind the active session to the newly saved script path (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub bind_session: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ScriptSaveAsResponse {
+    pub saved_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_item_id: Option<String>,
+    pub bytes_written: usize,
+    pub disk_sha256: String,
+    pub bound: bool,
+    pub script_binding_id: String,
+    pub binding_revision: u64,
+    pub script_revision: u64,
     pub disk_write_policy: DiskWritePolicy,
 }
 
@@ -1193,7 +1230,7 @@ pub async fn apply_authoring_script(
     let repo_root = state.repo_root.clone();
 
     // 5. Verify binding identity, RUN_LOCKED, and optimistic revisions BEFORE running Python.
-    let (logical_script_path, expected_binding_id, expected_binding_rev) = {
+    let (logical_script_path, session_dir, expected_binding_id, expected_binding_rev) = {
         let mut guard = state.current_live_state.write().await;
         let snapshot = guard
             .as_mut()
@@ -1244,25 +1281,34 @@ pub async fn apply_authoring_script(
             ));
         }
         let trimmed = snapshot.session.script_path.trim();
+        let session_dir = crate::router_v2::handlers::fs::snapshot_session_dir(snapshot);
         let logical_path = if trimmed.is_empty() {
-            workspace_root.join("scene_document.py")
+            session_dir
+                .as_ref()
+                .map(|dir| {
+                    dir.join(crate::session_files::INTERNAL_SESSION_META_DIR)
+                        .join("scene_document.py")
+                })
+                .unwrap_or_else(|| workspace_root.join("scene_document.py"))
         } else {
             PathBuf::from(trimmed)
         };
-        (logical_path, binding_id, binding_rev)
+        (logical_path, session_dir, binding_id, binding_rev)
     };
 
     // 6. Execute fast `export-scene-document --source-snapshot --with-provenance` off the state lock.
     let source_for_exec = req.source.clone();
     let logical_for_exec = logical_script_path.clone();
+    let session_dir_for_exec = session_dir.clone();
     let ws_for_exec = workspace_root.clone();
     let (lowered_scene, runtime_trace, disk_hashes, dependency_fingerprints) =
         tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-            let exported = crate::script::export_scene_document_from_source_snapshot(
+            let exported = crate::script::export_scene_document_from_source_snapshot_with_session_dir(
                 &repo_root,
                 &ws_for_exec,
                 &logical_for_exec,
                 source_for_exec.as_bytes(),
+                session_dir_for_exec.as_deref(),
             )?;
             let disk_hashes = if logical_for_exec.is_file() {
                 crate::script::stream_sha256_and_normalized_lf_regular_file(&logical_for_exec).ok()
@@ -1452,6 +1498,7 @@ pub async fn save_authoring_script(
         session_id,
         run_id,
         session_script_path,
+        session_dir,
         origin,
         expected_binding_id,
         expected_binding_rev,
@@ -1466,12 +1513,14 @@ pub async fn save_authoring_script(
             state.current_live_session_epoch.load(Ordering::Acquire),
         )?;
         let trimmed = snapshot.session.script_path.trim().to_string();
+        let session_dir = crate::router_v2::handlers::fs::snapshot_session_dir(snapshot);
         let origin = crate::script::script_origin(&workspace_root, &trimmed);
         let (binding_id, binding_rev) = snapshot.ensure_script_binding_identity(&workspace_root);
         (
             snapshot.session.session_id.clone(),
             snapshot.run.as_ref().map(|r| r.run_id.clone()),
             trimmed,
+            session_dir,
             origin,
             binding_id,
             binding_rev,
@@ -1486,6 +1535,21 @@ pub async fn save_authoring_script(
         origin,
         req.target,
     )?;
+    if req.target == ScriptSaveTarget::SessionScript
+        && state.data_root_policy.is_locked()
+        && !state
+            .data_root_policy
+            .is_path_within_policy(&target_path, session_dir.as_deref())
+    {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "path_outside_data_root",
+            format!(
+                "bound script path '{}' lies outside server DataRootPolicy",
+                target_path.display()
+            ),
+        ));
+    }
 
     // Serialize compare-and-save strictly per canonical target path so two concurrent
     // saves sharing `expected_disk_sha256` can never race (second deterministically gets 409).
@@ -2058,30 +2122,61 @@ pub async fn bind_authoring_script(
     require_session_scope_header()?;
     verify_desktop_authoring_pin(&state, &headers)?;
 
-    let trimmed_id = req.workspace_item_id.trim();
-    if trimmed_id.is_empty()
-        || trimmed_id.len() > 18
-        || !trimmed_id.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(ApiError::with_status_and_code(
-            StatusCode::BAD_REQUEST,
-            "script_bind_invalid_item_id",
-            format!("invalid workspace_item_id `{trimmed_id}`: expected a decimal item id"),
-        ));
-    }
-    let item_id = trimmed_id.parse::<i64>().map_err(|_| {
-        ApiError::with_status_and_code(
-            StatusCode::BAD_REQUEST,
-            "script_bind_invalid_item_id",
-            format!("invalid workspace_item_id `{trimmed_id}`"),
-        )
-    })?;
+    let trimmed_id = req
+        .workspace_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let trimmed_server_path = req
+        .server_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let bind_target = match (trimmed_id, trimmed_server_path) {
+        (Some(id_str), None) => {
+            if id_str.len() > 18 || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "script_bind_invalid_item_id",
+                    format!("invalid workspace_item_id `{id_str}`: expected a decimal item id"),
+                ));
+            }
+            let item_id = id_str.parse::<i64>().map_err(|_| {
+                ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "script_bind_invalid_item_id",
+                    format!("invalid workspace_item_id `{id_str}`"),
+                )
+            })?;
+            BindTarget::WorkspaceItem(item_id)
+        }
+        (None, Some(path_str)) => BindTarget::ServerPath(path_str.to_string()),
+        (Some(_), Some(_)) => {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "script_bind_invalid_request",
+                "provide exactly one of workspace_item_id or server_path",
+            ));
+        }
+        (None, None) => {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "script_bind_invalid_item_id",
+                "missing workspace_item_id or server_path",
+            ));
+        }
+    };
 
     let request_context = crate::capture_current_live_request_context(&state).await?;
+    let session_dir =
+        crate::router_v2::handlers::fs::active_session_dir_for_state(&state, Some(&request_context.session_id))
+            .await;
     let workspace_root = state.current_workspace_root.clone();
     let db_override = state.workspace_db_path_override.clone();
+    let policy = state.data_root_policy.clone();
 
-    // 2. Resolve opaque `workspace_item_id` server-side from `workspace.db` and hash file.
+    // 2. Resolve target path server-side, enforce DataRootPolicy, verify regular .py file, and hash.
     let (bound_path, disk_sha256) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
         let db_path = match db_override {
             Some(path) => path,
@@ -2089,69 +2184,124 @@ pub async fn bind_authoring_script(
                 ApiError::internal(format!("cannot resolve workspace database path: {error}"))
             })?,
         };
-        let (workspace, _) = fullmag_workspace::Workspace::open(&db_path).map_err(|error| {
-            ApiError::internal(format!("failed to open workspace database: {error}"))
-        })?;
-        let item = match workspace.find(item_id).map_err(|error| {
-            ApiError::internal(format!("failed to look up workspace item {item_id}: {error}"))
-        })? {
-            Some(item) if !item.forgotten => item,
-            _ => {
-                return Err(ApiError::not_found_with_code(
-                    "workspace_item_not_found",
-                    format!("workspace script item `{item_id}` was not found"),
-                ));
+        let canonical = match bind_target {
+            BindTarget::WorkspaceItem(item_id) => {
+                let (workspace, _) = fullmag_workspace::Workspace::open(&db_path).map_err(|error| {
+                    ApiError::internal(format!("failed to open workspace database: {error}"))
+                })?;
+                let item = match workspace.find(item_id).map_err(|error| {
+                    ApiError::internal(format!("failed to look up workspace item {item_id}: {error}"))
+                })? {
+                    Some(item) if !item.forgotten => item,
+                    _ => {
+                        return Err(ApiError::not_found_with_code(
+                            "workspace_item_not_found",
+                            format!("workspace script item `{item_id}` was not found"),
+                        ));
+                    }
+                };
+                if item.kind != fullmag_workspace::ItemKind::Script {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "script_bind_invalid_item_kind",
+                        format!(
+                            "workspace item `{item_id}` is not a script (kind: {})",
+                            item.kind.as_str()
+                        ),
+                    ));
+                }
+                let path = PathBuf::from(&item.path);
+                if !path.is_absolute()
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "script_bind_invalid_path",
+                        "workspace script item path is invalid",
+                    ));
+                }
+                let is_py = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
+                if !is_py {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "script_bind_invalid_path",
+                        "workspace script item must refer to a .py script file",
+                    ));
+                }
+                let meta = fs::symlink_metadata(&path).map_err(|error| {
+                    ApiError::not_found_with_code(
+                        "workspace_item_file_missing",
+                        format!(
+                            "bound script file for workspace item `{item_id}` is unavailable: {error}"
+                        ),
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::FORBIDDEN,
+                        "script_path_read_only_in_container",
+                        "workspace script item must refer to a regular non-symlink file",
+                    ));
+                }
+                let canonical = fs::canonicalize(&path).map_err(|error| {
+                    ApiError::internal(format!("failed to canonicalize bound script path: {error}"))
+                })?;
+                if policy.is_locked()
+                    && !policy.is_path_within_policy(&canonical, session_dir.as_deref())
+                {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::FORBIDDEN,
+                        "path_outside_data_root",
+                        format!(
+                            "workspace script item `{item_id}` lies outside server DataRootPolicy"
+                        ),
+                    ));
+                }
+                canonical
+            }
+            BindTarget::ServerPath(raw_path) => {
+                let resolved = policy.resolve_existing_entry(&raw_path, session_dir.as_deref())?;
+                let canonical = resolved.canonical;
+                let is_py = canonical
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
+                if !is_py {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "script_bind_invalid_path",
+                        "server_path must refer to a .py script file",
+                    ));
+                }
+                let meta = fs::symlink_metadata(&canonical).map_err(|error| {
+                    ApiError::not_found_with_code(
+                        "file_not_found",
+                        format!("script file '{}' is unavailable: {error}", canonical.display()),
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::FORBIDDEN,
+                        "script_path_read_only_in_container",
+                        "server_path must refer to a regular non-symlink file",
+                    ));
+                }
+                if let Ok((workspace, _)) = fullmag_workspace::Workspace::open(&db_path) {
+                    let _ = workspace.record(&fullmag_workspace::RecordEvent::new(
+                        fullmag_workspace::ItemKind::Script,
+                        &canonical,
+                        fullmag_workspace::EventKind::Open,
+                        fullmag_workspace::Actor::Web,
+                    ));
+                }
+                canonical
             }
         };
-        if item.kind != fullmag_workspace::ItemKind::Script {
-            return Err(ApiError::with_status_and_code(
-                StatusCode::BAD_REQUEST,
-                "script_bind_invalid_item_kind",
-                format!(
-                    "workspace item `{item_id}` is not a script (kind: {})",
-                    item.kind.as_str()
-                ),
-            ));
-        }
-        let path = PathBuf::from(&item.path);
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(ApiError::with_status_and_code(
-                StatusCode::BAD_REQUEST,
-                "script_bind_invalid_path",
-                "workspace script item path is invalid",
-            ));
-        }
-        let is_py = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
-        if !is_py {
-            return Err(ApiError::with_status_and_code(
-                StatusCode::BAD_REQUEST,
-                "script_bind_invalid_path",
-                "workspace script item must refer to a .py script file",
-            ));
-        }
-        let meta = fs::symlink_metadata(&path).map_err(|error| {
-            ApiError::not_found_with_code(
-                "workspace_item_file_missing",
-                format!("bound script file for workspace item `{item_id}` is unavailable: {error}"),
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(ApiError::with_status_and_code(
-                StatusCode::FORBIDDEN,
-                "script_path_read_only_in_container",
-                "workspace script item must refer to a regular non-symlink file",
-            ));
-        }
-        let canonical = fs::canonicalize(&path).map_err(|error| {
-            ApiError::internal(format!("failed to canonicalize bound script path: {error}"))
-        })?;
         let sha = crate::script::stream_sha256_regular_file(&canonical).map_err(|error| {
             ApiError::internal(format!("failed to hash bound script file: {error}"))
         })?;
@@ -2250,6 +2400,279 @@ pub async fn bind_authoring_script(
     ))
 }
 
+enum BindTarget {
+    WorkspaceItem(i64),
+    ServerPath(String),
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/sessions/current/model/script/save-as",
+    request_body = ScriptSaveAsRequest,
+    responses(
+        (status = 200, description = "Overwrote existing script on server within DataRootPolicy", body = ScriptSaveAsResponse),
+        (status = 201, description = "Created new script on server within DataRootPolicy", body = ScriptSaveAsResponse),
+        (status = 400, description = "Missing x-fullmag-session-scope, oversized source, or non-.py target path"),
+        (status = 403, description = "Authoring pin/CSRF check failed or target outside DataRootPolicy / read-only mount"),
+        (status = 404, description = "No active workspace"),
+        (status = 409, description = "Target already exists with overwrite=false, active run locked, or session context stale"),
+    ),
+    tag = "model"
+)]
+pub async fn save_script_as(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ScriptSaveAsRequest>,
+) -> Result<(StatusCode, HeaderMap, Json<ScriptSaveAsResponse>), ApiError> {
+    require_session_scope_header()?;
+    verify_desktop_authoring_pin(&state, &headers)?;
+    if req.source.len() > MAX_SCRIPT_SOURCE_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "script_source_too_large: script exceeds {} byte limit",
+            MAX_SCRIPT_SOURCE_BYTES
+        )));
+    }
+    let trimmed_target = req.target_path.trim();
+    if trimmed_target.is_empty() {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_script_path",
+            "target_path must not be empty",
+        ));
+    }
+    let is_py = std::path::Path::new(trimmed_target)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"));
+    if !is_py {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_script_path",
+            "target_path must end with .py",
+        ));
+    }
+
+    let request_context = crate::capture_current_live_request_context(&state).await?;
+    let workspace_root = state.current_workspace_root.clone();
+    let session_dir = {
+        let guard = state.current_live_state.read().await;
+        let snapshot = guard
+            .as_ref()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        crate::ensure_current_live_request_context(
+            snapshot,
+            &request_context,
+            state.current_live_session_epoch.load(Ordering::Acquire),
+        )?;
+        if req.bind_session && is_session_run_locked(snapshot) {
+            return Err(ApiError::conflict_with_code(
+                "accepted_execution_input_locked",
+                "finish or stop the active run before saving and rebinding the active script",
+            ));
+        }
+        crate::router_v2::handlers::fs::snapshot_session_dir(snapshot)
+    };
+
+    let resolved = state
+        .data_root_policy
+        .resolve_new_target(trimmed_target, session_dir.as_deref())?;
+
+    // Reject read-only container source root unless FULLMAG_SCRIPT_OUTPUT_ROOT remaps it.
+    let container_ro_source = std::path::Path::new("/opt/fullmag/source");
+    if std::env::var_os("FULLMAG_SCRIPT_OUTPUT_ROOT").is_none()
+        && container_ro_source.is_dir()
+        && crate::script::comparable_path(&resolved.full_target)
+            .starts_with(crate::script::comparable_path(container_ro_source))
+        && !crate::script::comparable_path(&resolved.full_target)
+            .starts_with(crate::script::comparable_path(&workspace_root))
+    {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "script_path_read_only_in_container",
+            "cannot save script into read-only /opt/fullmag/source mount",
+        ));
+    }
+
+    let canonical_lock_key = crate::script::comparable_path(&resolved.full_target);
+    let path_mutex = script_save_mutex_for_path(&state, &canonical_lock_key);
+    let _path_save_guard = path_mutex.lock().await;
+
+    let parent_anchor = resolved.parent_canonical.clone();
+    let full_target = resolved.full_target.clone();
+    let source_for_save = req.source.clone();
+    let overwrite = req.overwrite;
+    let db_override = state.workspace_db_path_override.clone();
+
+    let (canonical_saved, bytes_written, disk_sha256, existed_before, workspace_item_id) =
+        tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+            let (anchored_dir, file_name) =
+                disk::open_anchored_target_parent(&parent_anchor, &full_target, true)?;
+            let existing = disk::read_existing_file_in_dir(&anchored_dir, &file_name)?;
+            let existed_before = existing.is_some();
+            if existed_before && !overwrite {
+                return Err(ApiError::conflict_with_code(
+                    "file_already_exists",
+                    format!(
+                        "script file '{}' already exists; set overwrite=true to replace it",
+                        full_target.display()
+                    ),
+                ));
+            }
+            let line_ending = existing
+                .as_deref()
+                .map(disk::detect_line_ending_bytes)
+                .unwrap_or_else(|| disk::detect_line_ending_bytes(source_for_save.as_bytes()));
+            let encoded =
+                disk::encode_utf8_no_bom_preserving_line_ending(&source_for_save, line_ending);
+            disk::write_file_atomically_in_dir(&anchored_dir, &file_name, &encoded)?;
+            let disk_sha256 = crate::script::sha256_hex(&encoded);
+            let canonical_saved = fs::canonicalize(&full_target).unwrap_or(full_target);
+
+            let db_path = match db_override {
+                Some(path) => Ok(path),
+                None => fullmag_workspace::default_database_path(),
+            };
+            let workspace_item_id = db_path
+                .ok()
+                .and_then(|path| fullmag_workspace::Workspace::open(&path).ok())
+                .and_then(|(ws, _)| {
+                    ws.record(&fullmag_workspace::RecordEvent::new(
+                        fullmag_workspace::ItemKind::Script,
+                        &canonical_saved,
+                        fullmag_workspace::EventKind::Save,
+                        fullmag_workspace::Actor::Web,
+                    ))
+                    .ok()
+                })
+                .map(|receipt| receipt.item_id.to_string());
+
+            Ok((
+                canonical_saved,
+                encoded.len(),
+                disk_sha256,
+                existed_before,
+                workspace_item_id,
+            ))
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("script save-as task failed: {error}")))??;
+
+    let (
+        session_id,
+        run_id,
+        script_binding_id,
+        binding_revision,
+        script_revision,
+        disk_write_policy,
+        scope_header,
+    ) = {
+        let _transition = state.current_live_session_transition.lock().await;
+        let mut guard = state.current_live_state.write().await;
+        let snapshot = guard
+            .as_mut()
+            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+        crate::ensure_current_live_request_context(
+            snapshot,
+            &request_context,
+            state.current_live_session_epoch.load(Ordering::Acquire),
+        )?;
+        let saved_str = canonical_saved.display().to_string();
+        if req.bind_session {
+            if is_session_run_locked(snapshot) {
+                return Err(ApiError::conflict_with_code(
+                    "accepted_execution_input_locked",
+                    "finish or stop the active run before rebinding the active script",
+                ));
+            }
+            snapshot.session.script_path = saved_str.clone();
+            let prev_binding_rev = snapshot.binding_revision;
+            let (binding_id, mut binding_rev) =
+                snapshot.ensure_script_binding_identity(&workspace_root);
+            if binding_rev == prev_binding_rev {
+                snapshot.binding_revision = snapshot.binding_revision.saturating_add(1).max(1);
+                binding_rev = snapshot.binding_revision;
+            }
+            snapshot.script_revision = snapshot.script_revision.saturating_add(1).max(1);
+            let next_script_rev = snapshot.script_revision;
+            if let Some(applied) = snapshot.applied_script.as_mut() {
+                applied.disk_sha256_at_apply = Some(disk_sha256.clone());
+            }
+            disk::record_self_saved_script_sha256(
+                &snapshot.session.session_id,
+                &canonical_saved,
+                &disk_sha256,
+            );
+            snapshot.state_version = snapshot.state_version.wrapping_add(1);
+            let origin = crate::script::script_origin(&workspace_root, &saved_str);
+            let policy =
+                crate::script::resolve_disk_write_policy(&workspace_root, &canonical_saved, origin);
+            let scope = crate::current_live_publisher_scope_header(&state, snapshot);
+            (
+                snapshot.session.session_id.clone(),
+                snapshot.run.as_ref().map(|r| r.run_id.clone()),
+                binding_id,
+                binding_rev,
+                next_script_rev,
+                policy,
+                scope,
+            )
+        } else {
+            let (binding_id, binding_rev) = snapshot.ensure_script_binding_identity(&workspace_root);
+            let origin = crate::script::script_origin(&workspace_root, &saved_str);
+            let policy =
+                crate::script::resolve_disk_write_policy(&workspace_root, &canonical_saved, origin);
+            let scope = crate::current_live_publisher_scope_header(&state, snapshot);
+            (
+                snapshot.session.session_id.clone(),
+                snapshot.run.as_ref().map(|r| r.run_id.clone()),
+                binding_id,
+                binding_rev,
+                snapshot.script_revision,
+                policy,
+                scope,
+            )
+        }
+    };
+
+    if req.bind_session {
+        let _ = crate::publish_current_live_script_invalidation(
+            &state,
+            session_id,
+            run_id,
+            script_revision,
+        )
+        .await;
+    }
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        session_scope::HEADER_NAME,
+        axum::http::HeaderValue::from_str(&scope_header)
+            .map_err(|error| ApiError::internal(error.to_string()))?,
+    );
+    let status = if existed_before {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+
+    Ok((
+        status,
+        resp_headers,
+        Json(ScriptSaveAsResponse {
+            saved_path: canonical_saved.display().to_string(),
+            workspace_item_id,
+            bytes_written,
+            disk_sha256,
+            bound: req.bind_session,
+            script_binding_id,
+            binding_revision,
+            script_revision,
+            disk_write_policy,
+        }),
+    ))
+}
+
 // ─── Internal Security & Lock Helpers ───────────────────────────────────────
 
 fn require_session_scope_header() -> Result<(), ApiError> {
@@ -2291,6 +2714,28 @@ fn verify_desktop_authoring_pin(state: &AppState, headers: &HeaderMap) -> Result
             StatusCode::FORBIDDEN,
             "script_authoring_pin_required",
             "script authoring pin is required to execute script authoring mutations",
+        ));
+    }
+    if state.server_config.server_mode.is_remote() {
+        if state.server_config.auth_required {
+            // Request already passed bearer_auth_middleware with FULLMAG_API_AUTH_TOKEN.
+            return Ok(());
+        }
+        if let Some(expected) = state.local_compute_operator_token.as_deref() {
+            if header_matches_authoring_pin(headers, expected) {
+                return Ok(());
+            }
+        }
+        if state.server_config.allow_insecure_no_auth {
+            return crate::router_v2::middleware::auth::verify_remote_csrf_origin(
+                headers,
+                &state.server_config.cors_allow_origins,
+            );
+        }
+        return Err(ApiError::with_status_and_code(
+            StatusCode::FORBIDDEN,
+            "script_authoring_pin_required",
+            "remote script authoring requires Bearer auth, operator token, or same-origin insecure-no-auth mode",
         ));
     }
     if state.docker_dev_browser_script_authoring {

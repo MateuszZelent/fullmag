@@ -475,6 +475,7 @@ mod script_authoring_state {
             simulation_preparation_revision: 1,
             scene_revision: Some(1),
             script_revision: 0,
+            session_files_revision: 0,
             visualization_state_revision: 1,
         };
         let encoded = serde_json::to_value(&prev).expect("serialize revision map");

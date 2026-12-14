@@ -419,7 +419,7 @@ async fn submit_live_command_with_optional_transition<'a>(
     // replacement across the durable publication. The initial context
     // capture protects the read, while this recheck prevents a replacement
     // or scene commit from landing between that read and RunIntent/CAS.
-    {
+    let session_dir = {
         let current = state.current_live_state.read().await;
         let snapshot = current
             .as_ref()
@@ -440,7 +440,8 @@ async fn submit_live_command_with_optional_transition<'a>(
                 "accepted_execution_scene_revision_changed",
             ));
         }
-    }
+        crate::router_v2::handlers::fs::snapshot_session_dir(snapshot)
+    };
 
     let has_published_profile = scene.study.execution_profile.is_some();
     if !has_published_profile && !docker_api_only_runtime() {
@@ -509,10 +510,16 @@ async fn submit_live_command_with_optional_transition<'a>(
 
     let preparation = async move {
         tokio::task::spawn_blocking(move || {
-            prepare_live_accepted(
+            let explicit_asset_root = if source_script_path.is_none() {
+                session_dir.as_deref()
+            } else {
+                None
+            };
+            prepare_live_accepted_with_session_dir(
                 &repo_root,
                 &workspace_root,
-                None,
+                explicit_asset_root,
+                session_dir.as_deref(),
                 &store_root,
                 backlog_limit,
                 &api_instance_id,
@@ -1334,11 +1341,17 @@ async fn prepare_live_study_with_source_paths(
         Some(value) => value,
         None => next_solver_profile_admission_config(state, context).await?,
     };
+    let session_dir = crate::router_v2::handlers::fs::active_session_dir_for_state(
+        state,
+        Some(&context.session_id),
+    )
+    .await;
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare_live_accepted(
+        prepare_live_accepted_with_session_dir(
             &repo_root,
             &workspace_root,
             asset_root.as_deref(),
+            session_dir.as_deref(),
             &store_root,
             backlog_limit,
             &api_instance_id,
@@ -2559,10 +2572,50 @@ fn stamp_applied_script_provenance<'a>(
 /// materialize bounded geometry/cache/staging assets in the workspace and reads
 /// immutable profile data; RunIntent/CAS and run catalog publication happen in
 /// `commit_prepared_live_accepted`.
+#[allow(clippy::too_many_arguments)]
 fn prepare_live_accepted(
     repo_root: &Path,
     workspace_root: &Path,
     asset_root: Option<&Path>,
+    store_root: &Path,
+    backlog_limit: NonZeroUsize,
+    api_instance_id: &str,
+    context: &CurrentLiveRequestContext,
+    scene: &fullmag_authoring::SceneDocument,
+    source_script_path: Option<PathBuf>,
+    submission: LiveAcceptedSubmission,
+    progress_sender: Option<tokio::sync::mpsc::Sender<crate::script::PythonHelperProgress>>,
+    solver_profile: Option<serde_json::Value>,
+    cuda_trace: Option<serde_json::Value>,
+    applied_script: Option<crate::types::AppliedScriptSnapshot>,
+    allow_canonical_scene_fallback: bool,
+) -> Result<PreparedLiveAcceptedStudy, ApiError> {
+    prepare_live_accepted_with_session_dir(
+        repo_root,
+        workspace_root,
+        asset_root,
+        None,
+        store_root,
+        backlog_limit,
+        api_instance_id,
+        context,
+        scene,
+        source_script_path,
+        submission,
+        progress_sender,
+        solver_profile,
+        cuda_trace,
+        applied_script,
+        allow_canonical_scene_fallback,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_live_accepted_with_session_dir(
+    repo_root: &Path,
+    workspace_root: &Path,
+    asset_root: Option<&Path>,
+    session_dir: Option<&Path>,
     store_root: &Path,
     backlog_limit: NonZeroUsize,
     api_instance_id: &str,
@@ -2793,11 +2846,12 @@ fn prepare_live_accepted(
         ) => {
             let effective_asset_root = applied_asset_root.as_deref().or(asset_root);
             let (mut direct_inputs, mut direct_config) =
-                crate::script::applied_script_source_to_study_execution_inputs(
+                crate::script::applied_script_source_to_study_execution_inputs_with_session_dir(
                     repo_root,
                     workspace_root,
                     logical_script_path,
                     effective_asset_root,
+                    session_dir,
                     applied.source.as_bytes(),
                     &applied.source_sha256,
                     &effective_scene,
@@ -2875,19 +2929,22 @@ fn prepare_live_accepted(
         let mut capture = if is_direct_s2_applied {
             // Single Python execution on the immutable staged byte set produces
             // BOTH `capture.scene` / file inventory AND `capture.config`!
-            crate::script::capture_startup_script_scene_with_options(
+            crate::script::capture_startup_script_scene_with_session_dir(
                 repo_root,
                 workspace_root,
                 source_path,
                 Some(&requested_execution),
                 true,
+                session_dir,
             )?
         } else {
-            crate::script::capture_startup_script_scene(
+            crate::script::capture_startup_script_scene_with_session_dir(
                 repo_root,
                 workspace_root,
                 source_path,
+                None,
                 capture_fdm_stt_stages,
+                session_dir,
             )?
         };
         let entry = capture.manifest["entry_relative_path"].as_str().ok_or_else(|| ApiError::unprocessable("captured source entry missing"))?;
@@ -3249,11 +3306,12 @@ fn prepare_live_accepted(
                     ));
                 };
                 let effective_asset_root = applied_asset_root.as_deref().or(asset_root);
-                let mut materialized_config = crate::script::applied_script_source_to_run_config(
+                let mut materialized_config = crate::script::applied_script_source_to_run_config_with_session_dir(
                     repo_root,
                     workspace_root,
                     logical_script_path,
                     effective_asset_root,
+                    session_dir,
                     applied.source.as_bytes(),
                     &applied.source_sha256,
                     &prepared_request,
@@ -3285,11 +3343,12 @@ fn prepare_live_accepted(
                 .get(entry)
                 .ok_or_else(|| ApiError::unprocessable("captured startup source bytes missing"))?;
             let effective_asset_root = startup_path.parent().or(asset_root);
-            let mut materialized_config = crate::script::applied_script_source_to_run_config(
+            let mut materialized_config = crate::script::applied_script_source_to_run_config_with_session_dir(
                 repo_root,
                 workspace_root,
                 startup_path,
                 effective_asset_root,
+                session_dir,
                 source_bytes,
                 startup_sha256,
                 &prepared_request,

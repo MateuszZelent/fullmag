@@ -597,7 +597,9 @@ pub async fn submit_batch(
         let output_storage_defaults = if batch_already_accepted {
             None
         } else {
-            let settings = crate::router_v2::handlers::platform::output_storage::load_defaults()?;
+            let settings = crate::router_v2::handlers::platform::output_storage::load_defaults_with_policy(
+                &state.data_root_policy,
+            )?;
             settings.validate().map_err(|error| {
                 ApiError::internal(format!("resolved OutputStorage defaults are invalid: {error}"))
             })?;
@@ -2569,10 +2571,12 @@ pub async fn authoring_update(
     } else {
         None
     };
+    let allowed_roots = crate::imported_geometry_sources::allowed_stl_roots(&state, &[]);
     let resource = tokio::task::spawn_blocking(move || {
         authoring_update_blocking(
             &repo_root,
             &workspace_root,
+            &allowed_roots,
             display_name,
             archive_base64,
             expected_project_id,
@@ -2591,6 +2595,7 @@ pub async fn authoring_update(
 fn authoring_update_blocking(
     repo_root: &FsPath,
     workspace_root: &FsPath,
+    allowed_roots: &[FsPathBuf],
     display_name: String,
     archive_base64: String,
     expected_project_id: ProjectId,
@@ -2633,16 +2638,11 @@ fn authoring_update_blocking(
         .ok_or_else(|| ApiError::internal("project application has no current document"))?;
     let mut scene_value = scene_value;
     let mut scene_document = scene_document;
-    let allowed_roots = vec![
-        repo_root.to_path_buf(),
-        workspace_root.to_path_buf(),
-        FsPath::new("/user-data").to_path_buf(),
-    ];
     let newly_uploaded_assets = imported_geometry_sources::resolve_authoring_stl_sources(
         &mut scene_document,
         &current.assets,
         workspace_root,
-        &allowed_roots,
+        allowed_roots,
     )?;
     imported_geometry_sources::patch_scene_asset_fields(&mut scene_value, &scene_document)?;
     let raw_scene_matches = current.definition.scene.value() == &scene_value;

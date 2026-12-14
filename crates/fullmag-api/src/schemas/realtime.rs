@@ -34,6 +34,8 @@ pub struct RealtimeResourceRevisionMap {
     pub scene_revision: Option<u64>,
     #[serde(default)]
     pub script_revision: u64,
+    #[serde(default)]
+    pub session_files_revision: u64,
     pub visualization_state_revision: u64,
 }
 
@@ -58,6 +60,7 @@ pub enum RealtimeResourceName {
     PlanarFields,
     Events,
     Script,
+    SessionFiles,
     VisualizationState,
     VisualizationClientAcks,
 }

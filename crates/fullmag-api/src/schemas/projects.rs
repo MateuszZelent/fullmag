@@ -646,21 +646,35 @@ pub(crate) enum ProjectFromScriptLimitConsentAction {
 /// Turns a Python script into a project. The operation EXECUTES the script in
 /// the Python helper (same trust model as a script run), so the request must
 /// carry explicit consent.
+///
+/// Provide exactly one of `source` (inline UTF-8 text up to 1 MiB),
+/// `script_item_id` (or alias `workspace_item_id`, referencing a registered
+/// script in `workspace.db` within `DataRootPolicy`, up to 8 MiB), or
+/// `server_path` (a server-side `.py` file inside `DataRootPolicy` or the
+/// active `session_dir`, up to 8 MiB).
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub(crate) struct ProjectFromScriptRequest {
-    /// The script text. Required: the API cannot resolve workspace items.
+    /// Inline UTF-8 script text (at most 1 MiB).
+    #[serde(default)]
     pub source: Option<ProjectFromScriptSource>,
-    /// Workspace script item. Not supported by the API; the host reads the
-    /// file and sends its text as `source`. A request that sets it is refused.
+    /// Registered workspace script item id (decimal string; alias `workspace_item_id`).
+    #[serde(default, alias = "workspace_item_id")]
     pub script_item_id: Option<String>,
+    /// Server-side `.py` script path inside `DataRootPolicy` or the active `session_dir`.
+    #[serde(default)]
+    pub server_path: Option<String>,
     /// Project name; defaults to the script file stem.
+    #[serde(default)]
     pub project_name: Option<String>,
     /// Where the script came from (for example `template:umag-sp1`,
     /// `mx3:model.mx3`, `script_file`); recorded in `script.json`.
+    #[serde(default)]
     pub origin: Option<String>,
+    #[serde(default)]
     pub consent: Option<ProjectFromScriptConsent>,
     /// Request-specific consent returned by an over-budget preflight. It is
     /// bound to the exact script and captured dependency bytes.
+    #[serde(default)]
     pub limit_consent: Option<ProjectFromScriptLimitConsent>,
 }
 

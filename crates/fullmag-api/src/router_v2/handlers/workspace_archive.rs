@@ -70,6 +70,29 @@ fn too_large(message: String) -> ApiError {
     }
 }
 
+/// Walk `folder` once after enforcing `DataRootPolicy` and list what would be archived.
+pub(crate) fn plan_archive_with_policy(
+    folder: &Path,
+    policy: Option<&crate::data_root::DataRootPolicy>,
+    session_dir: Option<&Path>,
+    max_bytes: u64,
+    max_files: usize,
+) -> Result<ArchivePlan, ApiError> {
+    if let Some(policy) = policy {
+        if policy.is_locked() && !policy.is_path_within_policy(folder, session_dir) {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "path_outside_data_root",
+                format!(
+                    "result folder '{}' lies outside the server data_root policy",
+                    folder.display()
+                ),
+            ));
+        }
+    }
+    plan_archive(folder, max_bytes, max_files)
+}
+
 /// Walk `folder` once and list what would be archived, or say why not.
 pub(crate) fn plan_archive(
     folder: &Path,

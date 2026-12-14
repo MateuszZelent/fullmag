@@ -85,7 +85,7 @@ swagger-ui = ["dep:utoipa-swagger-ui"]
 [dependencies]
 rusqlite = "0.37"
 anyhow.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["multipart"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 futures-core = "0.3"

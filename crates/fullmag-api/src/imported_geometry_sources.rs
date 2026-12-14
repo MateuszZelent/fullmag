@@ -504,20 +504,88 @@ pub(crate) fn patch_scene_asset_fields(
     Ok(())
 }
 
+/// Build the canonical list of allowed STL source roots for `state`:
+/// - Always includes `DataRootPolicy` roots (`data_root`, `extra_data_roots`, `session_files_root`)
+///   and any caller-supplied `extra_roots` (e.g. `session_dir`, `script_dir`).
+/// - In unlocked `local` mode, also retains `repo_root`, `workspace_root`, and `/user-data`.
+/// - In locked `remote` / `remote-controlled` mode, never admits arbitrary `/user-data` or
+///   `repo_root` outside `DataRootPolicy` (only adds the private `imported-stl-snapshots` cache).
+pub(crate) fn allowed_stl_roots(
+    state: &crate::types::AppState,
+    extra_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for entry in state.data_root_policy.allowed_roots() {
+        roots.push(entry.path.clone());
+    }
+    roots.push(state.current_workspace_root.join("imported-stl-snapshots"));
+    if !state.data_root_policy.is_locked() {
+        roots.push(state.repo_root.clone());
+        roots.push(state.current_workspace_root.clone());
+        roots.push(PathBuf::from("/user-data"));
+    }
+    for extra in extra_roots {
+        if !roots.iter().any(|existing| existing == extra) {
+            roots.push(extra.clone());
+        }
+    }
+    roots
+}
+
 pub(crate) fn snapshot_pinned_stl_sources(
     repo_root: &Path,
     workspace_root: &Path,
     asset_root: Option<&Path>,
     scene: &SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
+    let base = asset_root.unwrap_or(workspace_root);
+    let is_remote = crate::server_mode::ServerDeploymentMode::from_env()
+        .map(crate::server_mode::ServerDeploymentMode::is_remote)
+        .unwrap_or(false);
+    let mut roots = vec![
+        base.to_path_buf(),
+        workspace_root.join("imported-stl-snapshots"),
+    ];
+    if !is_remote {
+        roots.push(repo_root.to_path_buf());
+        roots.push(workspace_root.to_path_buf());
+        roots.push(PathBuf::from("/user-data"));
+    }
+    if let Some(data_root) = std::env::var_os(crate::data_root::DATA_ROOT_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        roots.push(data_root.clone());
+        roots.push(data_root.join(".fullmag-sessions"));
+    }
+    if let Some(session_files_root) = std::env::var_os(crate::data_root::SESSION_FILES_ROOT_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        roots.push(session_files_root);
+    }
+    if let Some(extras) = std::env::var_os(crate::data_root::EXTRA_DATA_ROOTS_ENV) {
+        for extra in std::env::split_paths(&extras) {
+            if !extra.as_os_str().is_empty() {
+                roots.push(extra);
+            }
+        }
+    }
+    snapshot_pinned_stl_sources_with_roots(&roots, workspace_root, asset_root, scene)
+}
+
+pub(crate) fn snapshot_pinned_stl_sources_with_roots(
+    allowed_roots: &[PathBuf],
+    workspace_root: &Path,
+    asset_root: Option<&Path>,
+    scene: &SceneDocument,
+) -> Result<SceneDocument, ApiError> {
     let mut frozen = scene.clone();
     let base = asset_root.unwrap_or(workspace_root);
-    let roots = vec![
-        repo_root.to_path_buf(),
-        workspace_root.to_path_buf(),
-        base.to_path_buf(),
-        PathBuf::from("/user-data"),
-    ];
+    let mut roots = allowed_roots.to_vec();
+    if !roots.iter().any(|existing| existing == base) {
+        roots.push(base.to_path_buf());
+    }
     for object in &mut frozen.objects {
         let Some(reference) = &object.geometry.source_asset else {
             continue;
