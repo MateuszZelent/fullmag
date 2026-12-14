@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,6 +46,156 @@ class WorktreeLifecycleTests(unittest.TestCase):
         wt = self.project / "worktrees" / name
         _git(self.main, "worktree", "add", "-b", f"codex/{name}", str(wt))
         return wt
+
+    def _recipe_fixture(self):
+        wt = self._add_worktree("recipe")
+        scripts = wt / "scripts"
+        scripts.mkdir()
+        shutil.copyfile(SCRIPT_DIR.parent / "justfile", wt / "justfile")
+        for name in ("fullmag_storage.py", "worktree_lifecycle.py", "just_storage_shell.sh",
+                     "just_worktree.py"):
+            shutil.copyfile(SCRIPT_DIR / name, scripts / name)
+        # Exercise the actual recipe, Git identity, resolver, locks and registry.
+        # The fixture has no Docker daemon or archive service.
+        (scripts / "docker_result_archive.py").write_text(
+            "def stop_workspace_archive(project): pass\n", encoding="utf-8"
+        )
+        (scripts / "docker_worktree_finish.py").write_text(
+            "def finish(*args, **kwargs): return {'state': 'succeeded'}\n", encoding="utf-8"
+        )
+        tools = self.project / "tools"
+        tools.mkdir()
+        python = tools / "python3"
+        python.symlink_to(sys.executable)
+        (tools / "docker").write_text(
+            '#!/bin/sh\n'
+            'test -n "$FULLMAG_STORAGE_LOCK_TOKEN" || exit 3\n'
+            'echo "$@" >> "$WORKTREE_PROBE"\n', encoding="utf-8",
+        )
+        (tools / "docker").chmod(0o755)
+        self.probe = tools / "calls"
+        os.environ.update(
+            PYTHONPATH=str(SCRIPT_DIR), FULLMAG_STORAGE_PYTHON=str(python),
+            PATH=str(tools) + os.pathsep + os.environ["PATH"], WORKTREE_PROBE=str(self.probe),
+        )
+        return wt
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("just"), "requires just and Bash")
+    def test_registration_review_and_close_do_not_run_a_build(self):
+        wt = self._recipe_fixture()
+        layout = storage.resolve_layout(wt)
+        reason = "Ready for 'review' with $HOME and $(touch marker)"
+        for recipe, extra in (("register", []), ("finish", ["review"]), ("close", [])):
+            with self.subTest(recipe=recipe):
+                run = subprocess.run(
+                    ["just", f"worktree-{recipe}", "recipe", "codex", reason, *extra],
+                    cwd=wt, capture_output=True, text=True,
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                result = json.loads(run.stdout)
+                record = result.get("registry_record", result)
+                self.assertEqual(record["purpose"], reason)
+                self.assertFalse((wt / "marker").exists())
+                for path in (wt / "target", wt / ".fullmag", Path(layout["build_root"]) / "build-status.json"):
+                    self.assertFalse(os.path.lexists(path), path)
+        self.assertIn("network ls", self.probe.read_text(encoding="utf-8"))
+        self.assertEqual(record["state"], "completed")
+        self.assertFalse(Path(layout["build_root"]).exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires Bash")
+    def test_shell_finish_forwards_retirement_resume_without_creating_links(self):
+        wt = self._recipe_fixture()
+        layout = storage.resolve_layout(wt)
+        pin = "a" * 32 + "@" + "b" * 64
+        (wt / "scripts/docker_worktree_finish.py").write_text(
+            "def finish(layout, task, owner, *, resume, **kw):\n"
+            "    return {'state': 'succeeded', 'resume': resume}\n", encoding="utf-8"
+        )
+        for operation, options in (
+            ("register", ""),
+            ("finish", f" --state 'completed' --retirement-resume '{pin}' --cleanup-ephemera"),
+        ):
+            body = (
+                f'python3 "{wt}/scripts/fullmag_storage.py" {operation} --repo-root "{wt}" '
+                f"--task-id 'recipe' --owner 'codex' --purpose 'test $PWD'{options}"
+            )
+            r = subprocess.run(
+                ["bash", "scripts/just_storage_shell.sh", body], cwd=wt, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(os.path.lexists(wt / "target"))
+        result = json.loads(r.stdout)
+        self.assertEqual(result["purpose"], "test $PWD")
+        self.assertEqual(result["docker_cache_retirement"]["resume"], pin)
+        self.assertFalse(result["ephemera_cleanup"]["dry_run"])
+        self.assertFalse(Path(layout["build_root"]).exists())
+
+    def test_close_checks_task_ownership_before_touching_services(self):
+        wt = self._add_worktree("protected")
+        layout = storage.resolve_layout(wt)
+        storage.register(layout, "protected", "codex", "active")
+        for task, owner in (("other", "codex"), ("protected", "antigravity")):
+            with self.subTest(task=task, owner=owner), patch.object(lifecycle, "_stop_and_remove_group_containers") as stop, \
+                    patch("docker_result_archive.stop_workspace_archive"):
+                with self.assertRaises((storage.StorageError, lifecycle.LifecycleError)):
+                    lifecycle.close_worktree(wt, task, owner, "done")
+                stop.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink fixture")
+    def test_close_refuses_foreign_target_before_touching_services(self):
+        wt = self._add_worktree("link-guard")
+        storage.register(storage.resolve_layout(wt), "link-guard", "codex", "active")
+        outside = self.project / "foreign"
+        outside.mkdir()
+        (wt / "target").symlink_to(outside)
+        with patch.object(lifecycle, "_stop_and_remove_group_containers") as stop, \
+                patch("docker_result_archive.stop_workspace_archive"), \
+                patch("docker_worktree_finish.finish", return_value={"state": "succeeded"}) as finish:
+            with self.assertRaisesRegex(storage.StorageError, "symlinked Cargo target"):
+                lifecycle.close_worktree(wt, "link-guard", "codex", "done")
+            stop.assert_not_called()
+            finish.assert_not_called()
+        self.assertTrue((wt / "target").samefile(outside))
+
+    @unittest.skipUnless(os.name == "posix", "requires Bash")
+    def test_close_rejects_retargeting_and_unmanaged_flags(self):
+        wt = self._recipe_fixture()
+        storage.register(storage.resolve_layout(wt), "recipe", "codex", "active")
+        command = (
+            f'python3 "{wt}/scripts/worktree_lifecycle.py" close --repo-root "{wt}" '
+            "--task-id 'recipe' --owner 'codex' --purpose 'done'"
+        )
+        for invalid in (
+            command + " --allow-unmerged",
+            command + " --no-cleanup-ephemera",
+            command + " && touch marker",
+            command.replace(f'--repo-root "{wt}"', f'--repo-root "{self.main}"'),
+        ):
+            with self.subTest(command=invalid):
+                r = subprocess.run(["bash", "scripts/just_storage_shell.sh", invalid], cwd=wt, capture_output=True)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertFalse(self.probe.exists())
+                self.assertFalse(os.path.lexists(wt / "target"))
+                self.assertFalse((wt / "marker").exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires Bash")
+    def test_close_leaves_busy_checkout_untouched(self):
+        wt = self._recipe_fixture()
+        layout = storage.resolve_layout(wt)
+        storage.register(layout, "recipe", "codex", "active")
+        command = (
+            f'python3 "{wt}/scripts/worktree_lifecycle.py" close --repo-root "{wt}" '
+            "--task-id 'recipe' --owner 'codex' --purpose 'done'"
+        )
+        independent = os.environ.copy()
+        with storage.build_lock(layout):
+            r = subprocess.run(
+                ["bash", "scripts/just_storage_shell.sh", command],
+                cwd=wt, env=independent, capture_output=True, text=True,
+            )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Storage is busy", r.stderr)
+        self.assertFalse(self.probe.exists())
 
     def test_close_refuses_main_checkout(self):
         with self.assertRaisesRegex(lifecycle.LifecycleError, "main checkout"):
