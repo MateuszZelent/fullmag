@@ -52,6 +52,42 @@ class PreownerProbeStopTests(unittest.TestCase):
         with self.assertRaises(BuildControlError):
             self.validate()
 
+    def test_gpu_offer_failure_is_bound_to_resume_and_exact_live_reason(self):
+        from docker_diagnostic_source_checks import PROBE, fence_validator
+        from docker_volume_preowner_probe_stop import GPU_REASONS, gpu_probe, require_offer_fence
+        reason = 'Docker host profile requires CPU, GPU and preparation offers'
+        prefix = 'Runtime startup failed; diagnostic API retained: ' + reason
+        path = '/opt/fullmag/runtime-control/runtime-service/api-failure-' + 'b' * 32 + '.json'
+        self.resume['error'] = prefix + '. Diagnostic: ' + path
+        self.assertEqual(self.validate(), 'empty-gpu-offers')
+        require_offer_fence(self.resume, path)
+        with self.assertRaises(BuildControlError):
+            require_offer_fence(self.resume, path.replace('b' * 32, 'c' * 32))
+        for suffix in ('', ' (other failure)', '. Diagnostic: /tmp/failure.json',
+                       '. Diagnostic: ' + path + ' invalid'):
+            self.resume['error'] = prefix + suffix
+            with self.subTest(suffix=suffix), self.assertRaises(BuildControlError):
+                self.validate()
+
+        def accepted(mode, cause):
+            source = gpu_probe(mode, live=True) if mode else PROBE
+            compile(source, 'live_probe', 'exec')
+            check = fence_validator(GPU_REASONS.get(mode))
+            self.assertTrue(source.startswith(check))
+            names = {}
+            exec(check, names)
+            names['validate_fence']({'schema': 'fullmag.api-runtime-failure-fence.v1',
+                                     'stage': 'runtime_startup', 'reason': cause})
+
+        mode = 'empty-gpu-offers'
+        accepted(mode, reason)
+        native_error = 'native Docker host profile initialization failed: out of memory'
+        accepted(None, native_error)
+        for scenario, cause in ((None, reason), (mode, native_error), (mode, reason + ' invalid'),
+                                ('empty-gpu-inventory', reason)):
+            with self.assertRaises(RuntimeError):
+                accepted(scenario, cause)
+
     def test_inventory_probe_requires_matching_fence_and_no_native_state(self):
         from docker_volume_preowner_probe_stop import gpu_probe
         with tempfile.TemporaryDirectory() as directory:
@@ -82,6 +118,21 @@ class PreownerProbeStopTests(unittest.TestCase):
                 observe('empty-gpu-probe')
             with self.assertRaises(BuildControlError):
                 observe('anything')
+            mode = 'empty-gpu-offers'
+            with self.assertRaisesRegex(RuntimeError, 'failure fence differs'):
+                observe(mode)
+            path.write_text(json.dumps({'schema': 'fullmag.api-runtime-failure-fence.v1',
+                                       'stage': 'runtime_startup',
+                                       'reason': 'Docker host profile requires CPU, GPU and preparation offers'}))
+            self.assertEqual(observe(mode)['fence_sha256'], sha(path.read_bytes()))
+            ledger = root / 'ledger'
+            ledger.mkdir()
+            journal = ledger / 'HOST_RESOURCE_LEDGER.json'
+            journal.write_text(json.dumps({'schema_version': 'host_resource_ledger.v4', 'reservations': [{}]}))
+            with self.assertRaisesRegex(RuntimeError, 'ledger is not empty'):
+                observe(mode)
+            journal.write_text(json.dumps({'schema_version': 'host_resource_ledger.v4', 'reservations': []}))
+            self.assertEqual(observe(mode)['ledger_sha256'], sha(journal.read_bytes()))
             for entry in [store / 'runs' / 'run', control / 'runtime-service' / 'process-tree.json',
                           control / 'runtime-service' / 'docker-all.json']:
                 entry.touch()

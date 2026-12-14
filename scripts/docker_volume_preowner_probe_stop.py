@@ -12,7 +12,7 @@ import re
 import shlex
 
 from docker_build_control import BuildControl, BuildControlError, canonical, docker_capture, semantic_build_inputs
-from docker_diagnostic_source_checks import PROBE as ADMISSION_PROBE, validate_diagnostic_evidence
+from docker_diagnostic_source_checks import diagnostic_probe, validate_diagnostic_evidence
 from docker_volume_reconcile import fingerprint
 
 PHASE = 'preowner-probe-stop'
@@ -22,6 +22,7 @@ GPU_REASONS = {
     'empty-gpu-probe': REASON,
     'empty-gpu-inventory': ('native Docker host profile initialization failed: native runtime service failed: '
                             'GPU inventory must be sorted and unique by full UUID'),
+    'empty-gpu-offers': 'Docker host profile requires CPU, GPU and preparation offers',
 }
 WORKER_CGROUP_DEFERRED_REASON = (
     'native Docker host profile initialization failed: '
@@ -38,6 +39,15 @@ def require(value, message):
 
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def require_offer_fence(resume, fence_path):
+    """The one-line Python failure includes the precise fence path in the resume receipt."""
+    prefix = 'Runtime startup failed; diagnostic API retained: ' + GPU_REASONS['empty-gpu-offers']
+    require(isinstance(fence_path, str) and re.fullmatch(
+        r'/opt/fullmag/runtime-control/runtime-service/api-failure-[0-9a-f]{32}[.]json', fence_path)
+        and resume.get('error') == prefix + '. Diagnostic: ' + fence_path,
+        'GPU offer diagnostic path differs from the resume receipt')
 
 
 def validate_origin(development, resume, document, scope):
@@ -61,7 +71,11 @@ def validate_origin(development, resume, document, scope):
             and document.get('name') == scope['project'], 'predecessor/Compose digest differs')
     error_text = resume.get('error')
     mode = next((name for name, reason in GPU_REASONS.items()
-                 if error_text == 'Runtime startup failed; diagnostic API retained: ' + reason), None)
+                 if name != 'empty-gpu-offers'
+                 and error_text == 'Runtime startup failed; diagnostic API retained: ' + reason), None)
+    if isinstance(error_text, str) and '. Diagnostic: ' in error_text:
+        require_offer_fence(resume, error_text.partition('. Diagnostic: ')[2])
+        mode = 'empty-gpu-offers'
     if error_text == 'Runtime startup failed; diagnostic API retained: ' + WORKER_CGROUP_DEFERRED_REASON:
         cgroup = resume.get('worker_cgroup')
         require(isinstance(cgroup, dict)
@@ -156,7 +170,7 @@ def gpu_probe(mode, *, live):
     """Bind both observations to the exact GPU failure recorded by resume."""
     require(mode in GPU_REASONS, 'unknown empty GPU diagnostic')
     source = f'EXPECTED_GPU_REASON = {GPU_REASONS[mode]!r}\n' + PRESERVATION_PROBE
-    return ADMISSION_PROBE + '\n' + source + GPU_PROCESS_PROBE if live else source
+    return diagnostic_probe(GPU_REASONS[mode]) + '\n' + source + GPU_PROCESS_PROBE if live else source
 
 
 DRAINED_PRESERVATION_PROBE = r'''import hashlib,json,os,pathlib,re,stat,sys,uuid
@@ -441,6 +455,8 @@ def collect(control, args, selected, operation):
                 'drained evidence changed during observation')
     else:
         validate_diagnostic_evidence(admission)
+        if mode == 'empty-gpu-offers':
+            require_offer_fence(resume, guest['preserved']['fence_path'])
         require(admission['fence_sha256'] == guest['preserved']['fence_sha256'], 'fence changed during observation')
     assert_consumers(control, operation, ids)
     plan = {'schema': 'fullmag.preowner-probe-stop-plan.v1', 'mode': mode, 'scope': scope,

@@ -246,15 +246,26 @@ dla każdego takiego czytnika. Kontroler weryfikuje grupę, obraz, komendę,
 uprawnienia i montowanie, kończy pierwotny odczyt i sprawdza automatyczne
 usunięcie kontenera przez Dockera. Opcja jest niedostępna przy `--apply`.
 
-Jeżeli `resume` zatrzyma się przy weryfikacji kolejności UUID kart GPU
-przed przejęciem sesji przez proces natywny, API działa wyłącznie w trybie
-diagnostycznym. Dla tej pustej grupy można użyć
+Profil GPU udostępnia CPU i po jednej ofercie dla każdej karty z pełnym
+UUID. Każda oferta musi odpowiadać tej samej karcie w wykazie urządzeń,
+raporcie gotowości i budżecie VRAM. Jeden proces obliczeniowy wybiera jedną
+ofertę. Do najwyższego zapotrzebowania ofert na CPU i RAM dolicza się
+osobny budżet przygotowania.
+
+Jeżeli `resume` zakończy się przed przejęciem sesji przez proces natywny
+z powodu kolejności UUID lub odrzucenia wielu kart przez starszy obraz
+(`Docker host profile requires CPU, GPU and preparation offers`), API
+działa wyłącznie w trybie diagnostycznym. Dla tej pustej grupy można użyć
 `just docker-dev-stop-preowner-probe "$attempt" "$resume_attempt" "$config_sha256" "$PWD" "$image_id" "$port"`.
 Podaj próbę `development`, próbę `resume`, skrót kanonicznej konfiguracji,
 obraz backendu i port tej grupy. Po potwierdzeniu podglądu dodaj na końcu
 `true "$plan_sha256"`. Przed zatrzymaniem i po nim kontroler wymaga tej samej
 przyczyny awarii, braku uruchomień, rezerwacji i właściciela natywnego.
-Po poprawieniu przyczyny ponów zwykłe `docker-dev-resume` z restartem backendu.
+Gdy zmieniono tylko źródła kodu natywnego, ponów `docker-dev-resume`
+z restartem backendu. Poprawka w `runtime_service.py` wymaga nowego obrazu.
+Dla potwierdzonej pustej grupy `docker-dev-recreate-volume` z argumentem
+`fresh_state=true` zachowuje poprzedni katalog sesji i archiwizuje dotychczasowy
+stan wykonania. Nowe usługi przechodzą wszystkie kontrole startu.
 
 ### Publikacja po nieudanej próbie
 

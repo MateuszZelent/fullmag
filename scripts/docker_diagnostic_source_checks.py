@@ -6,7 +6,26 @@ import uuid
 from docker_build_control import BuildControlError, docker_capture
 
 SCHEMA = 'fullmag.pre-owner-diagnostic-source-check.v1'
-PROBE = r'''import hashlib,json,os,pathlib,re,sys,urllib.request,uuid
+
+
+def fence_validator(expected_reason=None):
+    """Source checks require native initialization failure. A stop pins one exact cause."""
+    return f'EXPECTED_FENCE_REASON = {expected_reason!r}\n' + r'''
+def validate_fence(fence):
+    reason = str(fence.get('reason', ''))
+    matches = (reason.startswith('native Docker host profile initialization failed:')
+               if EXPECTED_FENCE_REASON is None else reason.strip() == EXPECTED_FENCE_REASON)
+    if (fence.get('schema') != 'fullmag.api-runtime-failure-fence.v1' or
+            fence.get('stage') != 'runtime_startup' or not matches):
+        raise RuntimeError('API lacks the required pre-owner runtime failure fence')
+'''
+
+
+def diagnostic_probe(expected_reason=None):
+    return fence_validator(expected_reason) + _OBSERVE
+
+
+_OBSERVE = r'''import hashlib,json,os,pathlib,re,sys,urllib.request,uuid
 sys.path.insert(0,'/opt/fullmag')
 import runtime_service as runtime
 paths=runtime.canonical_paths()
@@ -47,11 +66,7 @@ if (fence_path.parent!=receipt.parent or
         re.fullmatch(r'api-failure-[0-9a-f]{32}\.json',fence_path.name) is None):
     raise RuntimeError('failure fence is outside canonical control storage')
 fence_raw=read(fence_path,'runtime startup fence',256*1024)
-fence=json.loads(fence_raw)
-if (fence.get('schema')!='fullmag.api-runtime-failure-fence.v1' or
-        fence.get('stage')!='runtime_startup' or
-        not str(fence.get('reason','')).startswith('native Docker host profile initialization failed:')):
-    raise RuntimeError('API is not fenced before native host initialization')
+validate_fence(json.loads(fence_raw))
 ledger_root=runtime.HOST_LEDGER_ROOT
 if os.path.lexists(paths.config):
     config=json.loads(read(paths.config,'runtime configuration',256*1024))
@@ -84,6 +99,9 @@ print(json.dumps({'schema':'fullmag.pre-owner-diagnostic-source-check.v1',
     'active_reservations':0,'active_local_leases':0,
     'api_health':health.get('status'),'active_session':health.get('active_session')}))
 '''
+
+PROBE = diagnostic_probe()
+
 
 def validate_diagnostic_evidence(value):
     if not isinstance(value,dict) or value.get('schema')!=SCHEMA:
