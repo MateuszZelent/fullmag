@@ -475,4 +475,115 @@ describe("SHELL_COMMANDS", () => {
     expect(layout.get().focusedSlot).toBe("viewport-main");
     expect(scriptView?.isActive?.(ctx)).toBe(true);
   });
+
+  it("routes workspace.open-project, workspace.save-project, and workspace.save-project-as through requestServerFileBrowser when mounted", async () => {
+    const openProject = SHELL_COMMANDS.find((cmd) => cmd.id === "workspace.open-project");
+    const saveProject = SHELL_COMMANDS.find((cmd) => cmd.id === "workspace.save-project");
+    const saveProjectAs = SHELL_COMMANDS.find((cmd) => cmd.id === "workspace.save-project-as");
+    expect(saveProjectAs?.shortcut).toBe("Ctrl+Shift+S");
+
+    const openFromServerPath = vi.fn(async () => projectResource);
+    const saveToServer = vi.fn(async (opts?: { targetPath?: string }) => ({
+      durability: {
+        data_file_synced: true,
+        kind: "atomic_rename_fsync",
+        parent_directory_synced: true,
+        power_loss_qualified: true,
+      },
+      previous_project_id: null,
+      project_id: "project-1",
+      revision: 1,
+      save_as: true,
+      server_path: opts?.targetPath ?? "/scratch/demo.fms",
+      size_bytes: 512,
+      source_hash: "sha256:saved",
+      workspace_item_id: "ws-1",
+    }));
+
+    const projectDocument = {
+      canSave: () => true,
+      getSnapshot: () => ({
+        error: null,
+        fileName: "demo.fms",
+        hostPath: null,
+        resource: projectResource,
+        state: "ready",
+        storageLocation: null,
+      }),
+      openFromServerPath,
+      saveToServer,
+    } as unknown as CommandContext["projectDocument"];
+
+    const requestServerFileBrowser = vi
+      .fn()
+      .mockResolvedValueOnce({
+        kind: "project",
+        name: "remote.fms",
+        path: "/scratch/remote.fms",
+        workspaceItemId: null,
+      })
+      .mockResolvedValueOnce({
+        kind: "new_file",
+        name: "demo.fms",
+        overwrite: false,
+        path: "/scratch/demo.fms",
+      })
+      .mockResolvedValueOnce({
+        kind: "new_file",
+        name: "demo-copy.fms",
+        overwrite: true,
+        path: "/scratch/demo-copy.fms",
+      });
+
+    const baseCtx: CommandContext = {
+      hasServerFileBrowserHost: () => true,
+      projectDocument,
+      requestServerFileBrowser,
+      runtimeContext: {
+        getSnapshot: () => ({
+          capabilities: {
+            multipart_upload: true,
+            server_file_browser: true,
+            server_project_io: true,
+            session_files: true,
+            streaming_download: true,
+          },
+          hasTauriBridge: false,
+          isExplicitRemote: false,
+          isLoopbackApiBase: false,
+          serverMode: "remote",
+        }),
+      } as unknown as CommandContext["runtimeContext"],
+      source: "menu",
+    };
+
+    await expect(openProject?.run(baseCtx)).resolves.toMatchObject({
+      status: "completed",
+    });
+    expect(openFromServerPath).toHaveBeenCalledWith(
+      { path: "/scratch/remote.fms", workspaceItemId: null },
+      expect.any(Function),
+      expect.anything(),
+    );
+
+    await expect(saveProject?.run(baseCtx)).resolves.toEqual({
+      message: "Project saved to /scratch/demo.fms.",
+      status: "completed",
+    });
+    expect(saveToServer).toHaveBeenCalledWith({
+      overwrite: false,
+      saveAs: true,
+      targetPath: "/scratch/demo.fms",
+    });
+
+    await expect(saveProjectAs?.run(baseCtx)).resolves.toEqual({
+      message: "Project saved to /scratch/demo-copy.fms.",
+      status: "completed",
+    });
+    expect(saveToServer).toHaveBeenLastCalledWith({
+      overwrite: true,
+      saveAs: true,
+      targetPath: "/scratch/demo-copy.fms",
+    });
+  });
 });

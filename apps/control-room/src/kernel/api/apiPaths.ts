@@ -40,6 +40,14 @@ export const PLATFORM_RUNTIME_SERVICE_PATH = openApiV2Path(
   "/v2/platform/runtime-service",
 );
 
+export const PLATFORM_PUBLIC_CONTEXT_PATH = openApiV2Path(
+  "/v2/platform/public-context",
+);
+
+export const PLATFORM_RUNTIME_CONTEXT_PATH = openApiV2Path(
+  "/v2/platform/runtime-context",
+);
+
 export const PLATFORM_MICROLAB_SESSION_PATH = openApiV2Path(
   "/v2/platform/microlab/session",
 );
@@ -1461,4 +1469,75 @@ export const PROJECT_SAVED_PLANAR_OCCUPANCY_PATH = openApiV2Path(
 
 export const PROJECT_SAVED_PLANAR_PROBE_PATH = openApiV2Path(
   "/v2/persistence/projects/{project_id}/runs/{run_id}/solution-sets/{solution_set_id}/revisions/{revision}/members/{member_id}/artifacts/{artifact_id}/saved-planar/probe",
+);
+
+// ── Server filesystem, remote project I/O, and session files ─────────────────
+
+export const FS_ROOTS_PATH = openApiV2Path("/v2/fs/roots");
+export const FS_BROWSE_PATH = openApiV2Path("/v2/fs/browse");
+export const FS_MKDIR_PATH = openApiV2Path("/v2/fs/mkdir");
+export const FS_RENAME_PATH = openApiV2Path("/v2/fs/rename");
+export const FS_ENTRY_PATH = openApiV2Path("/v2/fs/entry");
+export const FS_READ_PATH = openApiV2Path("/v2/fs/read");
+export const FS_DOWNLOAD_PATH = openApiV2Path("/v2/fs/download");
+export const FS_UPLOAD_PATH = openApiV2Path("/v2/fs/upload");
+
+export const WORKSPACE_ITEM_CONTENT_PATH = openApiV2Path(
+  "/v2/workspace/items/{id}/content",
+);
+export const WORKSPACE_ITEM_DOWNLOAD_PATH = openApiV2Path(
+  "/v2/workspace/items/{id}/download",
+);
+
+export const PERSISTENCE_PROJECT_OPEN_PATH_PATH = openApiV2Path(
+  "/v2/persistence/projects/open-path",
+);
+export const PERSISTENCE_PROJECT_SAVE_PATH = openApiV2Path(
+  "/v2/persistence/projects/save",
+);
+export const PERSISTENCE_PROJECT_RECORD_OUTCOME_PATH = openApiV2Path(
+  "/v2/persistence/projects/record-outcome",
+);
+export const PERSISTENCE_PROJECT_UPLOAD_PATH = openApiV2Path(
+  "/v2/persistence/projects/upload",
+);
+export const PERSISTENCE_PROJECT_DOWNLOAD_PATH = openApiV2Path(
+  "/v2/persistence/projects/download",
+);
+
+export const PERSISTENCE_IMPORTS_UPLOAD_PATH = openApiV2Path(
+  "/v2/persistence/imports/upload",
+);
+export const PERSISTENCE_IMPORT_INSPECTIONS_FROM_PATH_PATH = openApiV2Path(
+  "/v2/persistence/imports/inspections/from-path",
+);
+export const PERSISTENCE_IMPORTS_FROM_PATH_PATH = openApiV2Path(
+  "/v2/sessions/current/persistence/imports/from-path",
+);
+export const PERSISTENCE_ASSET_IMPORT_FROM_SESSION_PATH = openApiV2Path(
+  "/v2/sessions/current/persistence/assets/import-from-session",
+);
+
+export const SESSION_FILES_PATH = openApiV2Path("/v2/sessions/current/files");
+export const SESSION_FILES_UPLOAD_PATH = openApiV2Path(
+  "/v2/sessions/current/files/upload",
+);
+export const SESSION_FILES_MKDIR_PATH = openApiV2Path(
+  "/v2/sessions/current/files/mkdir",
+);
+export const SESSION_FILES_RENAME_PATH = openApiV2Path(
+  "/v2/sessions/current/files/rename",
+);
+export const SESSION_FILES_DOWNLOAD_PATH = openApiV2Path(
+  "/v2/sessions/current/files/download",
+);
+export const SESSION_FILES_READ_PATH = openApiV2Path(
+  "/v2/sessions/current/files/read",
+);
+
+export const MODEL_SCRIPT_SAVE_AS_PATH = openApiV2Path(
+  "/v2/sessions/current/model/script/save-as",
+);
+export const DATA_ARTIFACT_CONTENT_PATH = openApiV2Path(
+  "/v2/sessions/current/data/artifacts/content",
 );

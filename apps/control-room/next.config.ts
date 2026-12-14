@@ -1,4 +1,4 @@
-import { CONTROL_ROOM_JSON_BODY_LIMIT_BYTES } from "./src/kernel/api/transportLimits";
+import { CONTROL_ROOM_MULTIPART_BODY_LIMIT_BYTES } from "./src/kernel/api/transportLimits";
 import type { NextConfig } from "next";
 import { realpathSync } from "node:fs";
 import path from "node:path";
@@ -409,11 +409,30 @@ function securityHeaders() {
 // These are owner phase budgets, not a hard maximum for locks/CPU/filesystem work.
 export const CONTROL_ROOM_SYNC_COMMAND_PROXY_TIMEOUT_MS = (30 + 90 + 1800) * 1000 + 250;
 
+export function resolveControlRoomProxyMaxBodySize(
+  rawOverride = process.env.FULLMAG_PROXY_MAX_BODY_SIZE,
+): number | `${number}${"b" | "kb" | "mb" | "gb"}` {
+  const trimmed = rawOverride?.trim();
+  if (!trimmed) {
+    return CONTROL_ROOM_MULTIPART_BODY_LIMIT_BYTES;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const parsed = Number(trimmed);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  if (/^\d+(?:b|kb|mb|gb)$/i.test(trimmed)) {
+    return trimmed.toLowerCase() as `${number}${"b" | "kb" | "mb" | "gb"}`;
+  }
+  return CONTROL_ROOM_MULTIPART_BODY_LIMIT_BYTES;
+}
+
 const nextConfig: NextConfig = {
   devIndicators: false,
   experimental: {
     proxyTimeout: CONTROL_ROOM_SYNC_COMMAND_PROXY_TIMEOUT_MS,
-    proxyClientMaxBodySize: CONTROL_ROOM_JSON_BODY_LIMIT_BYTES,
+    proxyClientMaxBodySize: resolveControlRoomProxyMaxBodySize(),
   },
   allowedDevOrigins,
   distDir,

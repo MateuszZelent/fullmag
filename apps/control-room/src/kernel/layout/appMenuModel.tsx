@@ -90,6 +90,7 @@ const MAIN_MENU_DEFINITIONS: AppMenuNode[] = [
       { id: "workspace.open-project", label: "Open Project", icon: <Upload size={14} />, shortcut: "Ctrl+O" },
       { id: "study.import-state", label: "Restore Runtime State", icon: <Upload size={14} />, shortcut: "Ctrl+Shift+O" },
       { id: "workspace.save-project", label: "Save Project", icon: <Save size={14} />, shortcut: "Ctrl+S" },
+      { id: "workspace.save-project-as", label: "Save Project As…", icon: <Save size={14} />, shortcut: "Ctrl+Shift+S" },
       { id: "workspace.close-project", label: "Close Project", icon: <X size={14} />, shortcut: "Ctrl+W" },
       { id: "workspace.export-python", label: "Save canonical copy as…", icon: <FileCode2 size={14} /> },
       {

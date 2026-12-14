@@ -1,4 +1,9 @@
-import { CONTROL_ROOM_JSON_BODY_LIMIT_BYTES, JSON_UPLOAD_ENVELOPE_RESERVE_BYTES, STL_UPLOAD_MAX_BYTES } from "./src/kernel/api/transportLimits";
+import {
+  CONTROL_ROOM_JSON_BODY_LIMIT_BYTES,
+  CONTROL_ROOM_MULTIPART_BODY_LIMIT_BYTES,
+  JSON_UPLOAD_ENVELOPE_RESERVE_BYTES,
+  STL_UPLOAD_MAX_BYTES,
+} from "./src/kernel/api/transportLimits";
 import {
   mkdtempSync,
   mkdirSync,
@@ -20,6 +25,7 @@ import nextConfig, {
   instanceTabPortsClientValue,
   isDockerDevGeneratedWatchPath,
   resolveControlRoomDistDir,
+  resolveControlRoomProxyMaxBodySize,
   resolveDockerDevWatchOptions,
   resolveDockerDevWatchPollingMs,
   validateManagedControlRoomStorage,
@@ -30,15 +36,24 @@ import {
 } from "./src/kernel/layout/instanceTabVisibility";
 
 describe("control-room Next dev proxy config", () => {
-  it("forwards complete large STL and project bodies within the admitted API limit", () => {
+  it("forwards complete large STL, project, and multipart bodies within the admitted API limits", () => {
     const backend = readFileSync(new URL("../../crates/fullmag-api/src/main.rs", import.meta.url), "utf8");
     const registry = readFileSync(new URL("../../crates/fullmag-api/src/resource_limits.rs", import.meta.url), "utf8");
+    const serverMode = readFileSync(new URL("../../crates/fullmag-api/src/server_mode.rs", import.meta.url), "utf8");
     expect(backend).toMatch(/LOCAL_BRIDGE_BODY_LIMIT_BYTES[^=]*=\s*resource_limits::JSON_REQUEST_MAX_BYTES/);
     const limit = /JSON_REQUEST_MAX_BYTES[^=]*=\s*(\d+)\s*\*\s*MIB/.exec(registry);
     expect(limit).not.toBeNull();
     const backendBytes = Number(limit![1]) * 1024 * 1024;
+    const uploadLimit = /DEFAULT_MAX_UPLOAD_BYTES:\s*u64\s*=\s*(\d+)\s*\*\s*1024\s*\*\s*1024/.exec(serverMode);
+    expect(uploadLimit).not.toBeNull();
+    const defaultUploadBytes = Number(uploadLimit![1]) * 1024 * 1024;
     expect(CONTROL_ROOM_JSON_BODY_LIMIT_BYTES).toBe(backendBytes);
-    expect(nextConfig.experimental?.proxyClientMaxBodySize).toBe(backendBytes);
+    expect(CONTROL_ROOM_MULTIPART_BODY_LIMIT_BYTES).toBe(defaultUploadBytes);
+    expect(nextConfig.experimental?.proxyClientMaxBodySize).toBe(defaultUploadBytes);
+    expect(Number(nextConfig.experimental?.proxyClientMaxBodySize)).toBeGreaterThanOrEqual(backendBytes);
+    expect(resolveControlRoomProxyMaxBodySize("256mb")).toBe("256mb");
+    expect(resolveControlRoomProxyMaxBodySize("104857600")).toBe(104_857_600);
+    expect(resolveControlRoomProxyMaxBodySize("invalid")).toBe(defaultUploadBytes);
     expect(Math.ceil(STL_UPLOAD_MAX_BYTES / 3) * 4 + JSON_UPLOAD_ENVELOPE_RESERVE_BYTES)
       .toBeLessThanOrEqual(backendBytes);
     expect(STL_UPLOAD_MAX_BYTES).toBeGreaterThan(100_000_084); // maximum binary STL at the parser's 2M-face limit

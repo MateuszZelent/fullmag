@@ -481,6 +481,7 @@ describe("ProjectDocumentController", () => {
       hostPath: null,
       resource: null,
       state: "empty",
+      storageLocation: null,
     });
   });
 

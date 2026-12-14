@@ -6,6 +6,7 @@ const PROJECT_WORKSPACE_COMMAND_IDS = new Set([
   "workspace.open-project",
   "workspace.open-results-folder",
   "workspace.save-project",
+  "workspace.save-project-as",
   "workspace.close-project",
   "workspace.home",
   "workspace.return-to-workspace",

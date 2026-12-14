@@ -1,4 +1,18 @@
-import type { ProjectDocumentResource } from "../api/apiTypes";
+import type {
+  ProjectDocumentResource,
+  ServerProjectDocumentResource,
+} from "../api/apiTypes";
+
+export type ManagedProjectDocumentResource = Omit<
+  ProjectDocumentResource,
+  "archive_base64"
+> & {
+  archive_base64: string | null;
+  embedded_script_source?: string | null;
+  server_path?: string | null;
+  size_bytes?: number;
+  workspace_item_id?: string | null;
+};
 
 const MAX_PROJECT_JSON_BYTES = 64 * 1024 * 1024;
 const MAX_PROJECT_JSON_DEPTH = 32;
@@ -10,6 +24,19 @@ export function validateProjectDocumentResource(
   value: unknown,
 ): ProjectDocumentResource {
   const resource = normalizeResource(cloneJsonValue(value));
+  ensureBoundedJson(resource);
+  return resource;
+}
+
+/**
+ * Validate a server-backed project document returned by
+ * `POST /v2/persistence/projects/open-path` or `POST /v2/persistence/projects/upload`,
+ * normalizing its mode and nullable `archive_base64` into the shared controller shape.
+ */
+export function validateServerProjectDocumentResource(
+  value: unknown,
+): ManagedProjectDocumentResource {
+  const resource = normalizeServerResource(cloneJsonValue(value));
   ensureBoundedJson(resource);
   return resource;
 }
@@ -114,6 +141,169 @@ function normalizeResource(value: unknown): ProjectDocumentResource {
     resource.authoring_scene_document = scene;
   }
   return resource;
+}
+
+function normalizeServerResource(value: unknown): ManagedProjectDocumentResource {
+  const record = requireRecord(value, "server project document resource");
+  const serverRecord = record as Partial<ServerProjectDocumentResource> & Record<string, unknown>;
+  requireExactKeys(
+    record,
+    [
+      "dirty",
+      "migration",
+      "mode",
+      "name",
+      "project_id",
+      "revision",
+      "schema_version",
+    ],
+    [
+      "archive_base64",
+      "authoring_scene_document",
+      "embedded_script_source",
+      "persisted_revision",
+      "read_only_reason",
+      "server_path",
+      "size_bytes",
+      "source_hash",
+      "workspace_item_id",
+    ],
+  );
+
+  let archiveBase64: string | null = null;
+  if (serverRecord.archive_base64 !== undefined && serverRecord.archive_base64 !== null) {
+    archiveBase64 = boundedString(
+      serverRecord.archive_base64,
+      "project archive base64",
+      MAX_ARCHIVE_BASE64_CHARS,
+    );
+    validateCanonicalBase64(archiveBase64);
+  }
+
+  if (typeof serverRecord.dirty !== "boolean") {
+    throw new Error("Invalid project document dirty flag.");
+  }
+
+  const migration = normalizeMigration(serverRecord.migration);
+  const mode = normalizeServerMode(serverRecord.mode, serverRecord.read_only_reason);
+  if (
+    (mode.kind === "read_write" && !migration.can_write) ||
+    (!migration.can_write && mode.kind !== "read_only")
+  ) {
+    throw new Error("Project document mode disagrees with migration writability.");
+  }
+
+  const resource: ManagedProjectDocumentResource = {
+    archive_base64: archiveBase64,
+    dirty: serverRecord.dirty,
+    durability: "memory_only",
+    migration,
+    mode,
+    name: boundedString(serverRecord.name, "project document name", 4096),
+    project_id: boundedString(serverRecord.project_id, "project document id", 512),
+    revision: safeRevision(serverRecord.revision, "project document revision"),
+    schema_version: boundedString(
+      serverRecord.schema_version,
+      "project document schema version",
+      256,
+    ),
+  };
+
+  if (Object.hasOwn(record, "persisted_revision")) {
+    resource.persisted_revision =
+      serverRecord.persisted_revision === null
+        ? null
+        : safeRevision(
+            serverRecord.persisted_revision,
+            "project document persisted revision",
+          );
+    if (
+      (resource.persisted_revision !== null &&
+        resource.persisted_revision !== undefined &&
+        resource.persisted_revision > resource.revision) ||
+      (!resource.dirty && resource.persisted_revision !== resource.revision)
+    ) {
+      throw new Error("Project document persisted revision is inconsistent.");
+    }
+  } else if (!resource.dirty) {
+    resource.persisted_revision = resource.revision;
+  }
+
+  if (Object.hasOwn(record, "source_hash")) {
+    resource.source_hash =
+      serverRecord.source_hash === null
+        ? null
+        : boundedString(serverRecord.source_hash, "project document source hash", 512);
+  }
+
+  if (Object.hasOwn(record, "server_path")) {
+    resource.server_path =
+      serverRecord.server_path === null
+        ? null
+        : boundedString(serverRecord.server_path, "project server path", 4096);
+  }
+
+  if (Object.hasOwn(record, "workspace_item_id")) {
+    resource.workspace_item_id =
+      serverRecord.workspace_item_id === null
+        ? null
+        : boundedString(
+            serverRecord.workspace_item_id,
+            "project workspace item id",
+            256,
+          );
+  }
+
+  if (Object.hasOwn(record, "size_bytes") && serverRecord.size_bytes !== undefined) {
+    resource.size_bytes = safeRevision(
+      serverRecord.size_bytes,
+      "project size bytes",
+    );
+  }
+
+  if (Object.hasOwn(record, "embedded_script_source")) {
+    if (serverRecord.embedded_script_source === null) {
+      resource.embedded_script_source = null;
+    } else if (typeof serverRecord.embedded_script_source === "string") {
+      if (serverRecord.embedded_script_source.length > MAX_PROJECT_JSON_BYTES) {
+        throw new Error("Invalid embedded script source.");
+      }
+      resource.embedded_script_source = serverRecord.embedded_script_source;
+    } else {
+      throw new Error("Invalid embedded script source.");
+    }
+  }
+
+  if (serverRecord.authoring_scene_document != null) {
+    const scene = cloneBoundedProjectJsonObject(serverRecord.authoring_scene_document);
+    if (
+      resource.mode.kind !== "read_write" ||
+      resource.schema_version !== "fullmag.project.v1" ||
+      scene.version !== "scene.v2"
+    ) {
+      throw new Error("Invalid authoring scene projection for this project.");
+    }
+    resource.authoring_scene_document = scene;
+  }
+
+  return resource;
+}
+
+function normalizeServerMode(
+  modeValue: unknown,
+  reasonValue: unknown,
+): ProjectDocumentResource["mode"] {
+  if (modeValue === "read_write") {
+    return { kind: "read_write" };
+  }
+  if (modeValue === "read_only") {
+    const reason =
+      typeof reasonValue === "string" && reasonValue.trim().length > 0
+        ? boundedString(reasonValue, "project document mode reason", 4096)
+        : "This project is read-only.";
+    return { kind: "read_only", reason };
+  }
+  return normalizeMode(modeValue);
 }
 
 function normalizeMode(value: unknown): ProjectDocumentResource["mode"] {

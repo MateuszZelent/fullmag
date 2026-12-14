@@ -1681,3 +1681,148 @@ export type WorkspaceLimitsPatch = components["schemas"]["WorkspaceLimitsPatch"]
 export type WorkspaceLimitChange = components["schemas"]["WorkspaceLimitChange"];
 export type LimitApprovalResource = components["schemas"]["LimitApprovalResource"];
 export type LimitDecisionRequest = components["schemas"]["LimitDecisionRequest"];
+
+// ── Remote mode, server filesystem, server projects, and session files ────────
+
+export type ServerDeploymentMode = components["schemas"]["ServerDeploymentMode"];
+export type PublicRuntimeContextResource =
+  components["schemas"]["PublicRuntimeContextResource"];
+export type RuntimeContextCapabilities =
+  components["schemas"]["RuntimeContextCapabilities"];
+export type RuntimeContextResource = components["schemas"]["RuntimeContextResource"];
+
+export type ServerFsRootKind = components["schemas"]["ServerFsRootKind"];
+export type ServerFsRootResource = components["schemas"]["ServerFsRootResource"];
+export type ServerFsRootsResponse = components["schemas"]["ServerFsRootsResponse"];
+export type ServerFsEntryKind = components["schemas"]["ServerFsEntryKind"];
+export type ServerFsEntryResource = components["schemas"]["ServerFsEntryResource"];
+export type ServerFsBrowseResponse = components["schemas"]["ServerFsBrowseResponse"];
+export type ServerFsMkdirRequest = components["schemas"]["ServerFsMkdirRequest"];
+export type ServerFsRenameRequest = components["schemas"]["ServerFsRenameRequest"];
+export type ServerFsDeleteResponse = components["schemas"]["ServerFsDeleteResponse"];
+export type ServerFsReadResponse = components["schemas"]["ServerFsReadResponse"];
+export type ServerFsUploadResponse = components["schemas"]["ServerFsUploadResponse"];
+export type ServerFsUploadedFileResource =
+  components["schemas"]["ServerFsUploadedFileResource"];
+
+export type WorkspaceItemContentResource =
+  components["schemas"]["WorkspaceItemContentResource"];
+
+export type ServerProjectDocumentMode =
+  components["schemas"]["ServerProjectDocumentMode"];
+export type ServerProjectDocumentResource =
+  components["schemas"]["ServerProjectDocumentResource"];
+export type ServerProjectOpenPathRequest =
+  components["schemas"]["ServerProjectOpenPathRequest"];
+export type ServerProjectDownloadQuery =
+  components["schemas"]["ServerProjectDownloadQuery"];
+export type ServerProjectUploadResponse =
+  components["schemas"]["ServerProjectUploadResponse"];
+export type ProjectServerSaveRequest =
+  components["schemas"]["ProjectServerSaveRequest"];
+export type ProjectServerSaveResource =
+  components["schemas"]["ProjectServerSaveResource"];
+export type ProjectServerSaveDurabilityResource =
+  components["schemas"]["ProjectServerSaveDurabilityResource"];
+export type ProjectServerRecordOutcomeRequest =
+  components["schemas"]["ProjectServerRecordOutcomeRequest"];
+export type ProjectOutcomePreviewInput =
+  components["schemas"]["ProjectOutcomePreviewInput"];
+export type SessionArchiveRequiresImportErrorResource =
+  components["schemas"]["SessionArchiveRequiresImportErrorResource"];
+
+export type StagedSessionImportUploadResponse =
+  components["schemas"]["StagedSessionImportUploadResponse"];
+export type SessionImportFromPathInspectRequest =
+  components["schemas"]["SessionImportFromPathInspectRequest"];
+export type SessionImportFromPathCommitRequest =
+  components["schemas"]["SessionImportFromPathCommitRequest"];
+
+export type SessionFileEntryResource =
+  components["schemas"]["SessionFileEntryResource"];
+export type SessionFileListResource =
+  components["schemas"]["SessionFileListResource"];
+export type SessionFileMkdirRequest =
+  components["schemas"]["SessionFileMkdirRequest"];
+export type SessionFileRenameRequest =
+  components["schemas"]["SessionFileRenameRequest"];
+export type SessionFileDeleteResponse =
+  components["schemas"]["SessionFileDeleteResponse"];
+export type SessionFileReadResponse =
+  components["schemas"]["SessionFileReadResponse"];
+export type SessionFileUploadResponse =
+  components["schemas"]["SessionFileUploadResponse"];
+export type SessionUploadedFileResource =
+  components["schemas"]["SessionUploadedFileResource"];
+
+export type SessionAssetImportFromSessionRequest =
+  components["schemas"]["SessionAssetImportFromSessionRequest"];
+export type SessionAssetImportFromSessionResponse =
+  components["schemas"]["SessionAssetImportFromSessionResponse"];
+
+export type ScriptSaveAsRequest = components["schemas"]["ScriptSaveAsRequest"];
+export type ScriptSaveAsResponse = components["schemas"]["ScriptSaveAsResponse"];
+
+export type UploadConflictPolicy = "error" | "rename" | "overwrite";
+
+export interface UploadProgressEvent {
+  readonly loaded: number;
+  readonly total: number | null;
+  readonly fraction: number | null;
+}
+
+export interface StreamingUploadOptions {
+  readonly signal?: AbortSignal;
+  readonly sessionScopeKey?: string | null;
+  readonly onProgress?: (event: UploadProgressEvent) => void;
+}
+
+export interface StreamingUploadHandle<T> {
+  readonly promise: Promise<T>;
+  abort(): void;
+}
+
+export interface ServerFsRootsQuery {
+  readonly session_id?: string | null;
+}
+
+export interface ServerFsBrowseQuery {
+  readonly path?: string;
+  readonly include_hidden?: boolean;
+  readonly filter_ext?: string | readonly string[];
+  readonly session_id?: string | null;
+}
+
+export interface ServerFsDeleteQuery {
+  readonly path: string;
+  readonly recursive?: boolean;
+}
+
+export interface ServerFsReadQuery {
+  readonly path: string;
+  readonly max_bytes?: number;
+}
+
+export interface ServerFsUploadOptions extends StreamingUploadOptions {
+  readonly targetDir: string;
+  readonly conflictPolicy?: UploadConflictPolicy;
+}
+
+export interface SessionFileUploadOptions extends StreamingUploadOptions {
+  readonly targetDir?: string;
+  readonly conflictPolicy?: UploadConflictPolicy;
+}
+
+export interface ServerProjectUploadOptions extends StreamingUploadOptions {
+  readonly targetDir?: string;
+  readonly open?: boolean;
+  readonly conflictPolicy?: UploadConflictPolicy;
+}
+
+export interface BinaryDownloadOptions extends RequestOptions {
+  readonly fallbackFileName?: string;
+}
+
+export interface DeleteSessionOptions extends RequestOptions {
+  readonly purgeFiles?: boolean;
+}

@@ -1,3 +1,14 @@
+import {
+  downloadBinaryToDevice as performAuthenticatedBinaryDownload,
+  fetchAuthenticatedBlob as performAuthenticatedBlobFetch,
+  type AuthenticatedBinaryFetchClient,
+  type AuthenticatedBinaryFetchOptions,
+  type AuthenticatedBlobResult,
+  type AuthenticatedQueryParams,
+  type BinaryDownloadResult,
+} from "./authenticatedMedia";
+import { createServerFsApi, type ServerFsApi, type ServerFsTransport } from "./serverFsApi";
+import { createSessionFilesApi, type SessionFilesApi } from "./sessionFilesApi";
 import type { LimitApprovalResource, LimitDecisionRequest, WorkspaceLimitsPatch, WorkspaceLimitsResource } from "./apiTypes";
 import { SESSION_LIMIT_APPROVALS_PATH, SESSION_LIMIT_APPROVAL_PATH } from "./apiPaths";
 import type { MaterialLibraryResource, MaterialLibraryMutationResource, MaterialLibraryWriteRequest, MaterialLibraryUpdateRequest, MaterialLibraryDeleteRequest, MaterialLibraryDeleteResource, SceneMaterialSource } from "./apiTypes";
@@ -91,8 +102,25 @@ import {
   DATA_FIELDS_PATH,
   DATA_FROZEN_SPINS_RESOLVED_MASK_PATH,
   DATA_QUANTITIES_PATH,
+  DATA_ARTIFACT_CONTENT_PATH,
   DATA_ARTIFACT_PATH,
   DATA_ARTIFACTS_PATH,
+  MODEL_SCRIPT_SAVE_AS_PATH,
+  PERSISTENCE_ASSET_IMPORT_FROM_SESSION_PATH,
+  PERSISTENCE_IMPORT_INSPECTIONS_FROM_PATH_PATH,
+  PERSISTENCE_IMPORTS_FROM_PATH_PATH,
+  PERSISTENCE_IMPORTS_UPLOAD_PATH,
+  PERSISTENCE_PROJECT_DOWNLOAD_PATH,
+  PERSISTENCE_PROJECT_OPEN_PATH_PATH,
+  PERSISTENCE_PROJECT_RECORD_OUTCOME_PATH,
+  PERSISTENCE_PROJECT_SAVE_PATH,
+  PERSISTENCE_PROJECT_UPLOAD_PATH,
+  PLATFORM_PUBLIC_CONTEXT_PATH,
+  PLATFORM_RUNTIME_CONTEXT_PATH,
+  WORKSPACE_ITEM_ARCHIVE_PATH,
+  WORKSPACE_ITEM_CONTENT_PATH,
+  WORKSPACE_ITEM_DOWNLOAD_PATH,
+  WORKSPACE_ITEM_THUMBNAIL_PATH,
   DATA_ANTENNA_FIELD_SOLUTION_PATH,
   DATA_ANTENNA_FIELD_SOLUTION_PAYLOAD_PATH,
   DATA_ANTENNA_EXTERNAL_LEAD_INSPECTION_PATH,
@@ -672,6 +700,29 @@ import type {
   ProjectFromScriptResource,
   ProjectCreateRequest,
   ProjectDocumentResource,
+  ProjectServerRecordOutcomeRequest,
+  ProjectServerSaveRequest,
+  ProjectServerSaveResource,
+  PublicRuntimeContextResource,
+  RuntimeContextResource,
+  ScriptSaveAsRequest,
+  ScriptSaveAsResponse,
+  ServerProjectDocumentResource,
+  ServerProjectDownloadQuery,
+  ServerProjectOpenPathRequest,
+  ServerProjectUploadOptions,
+  ServerProjectUploadResponse,
+  SessionArchiveRequiresImportErrorResource,
+  SessionAssetImportFromSessionRequest,
+  SessionAssetImportFromSessionResponse,
+  SessionImportFromPathCommitRequest,
+  SessionImportFromPathInspectRequest,
+  StagedSessionImportUploadResponse,
+  StreamingUploadHandle,
+  StreamingUploadOptions,
+  BinaryDownloadOptions,
+  DeleteSessionOptions,
+  WorkspaceItemContentResource,
   ProjectRunSubmitRequest,
   ProjectRunSubmitResource,
   ProjectRunMaterializationResource,
@@ -1648,6 +1699,19 @@ export function isScriptRestoreHistoryExpiredError(
   );
 }
 
+export function isSessionArchiveRequiresImportError(
+  error: unknown,
+): error is ControlRoomApiError & {
+  readonly details: SessionArchiveRequiresImportErrorResource;
+} {
+  return (
+    error instanceof ControlRoomApiError &&
+    error.status === 422 &&
+    error.code === "session_archive_requires_import" &&
+    error.details !== null
+  );
+}
+
 function isHeldStudyRetirementPending(error: unknown): boolean {
   return error instanceof ControlRoomApiError &&
     error.status === 503 && error.code === "accepted_held_supersession_pending";
@@ -1705,7 +1769,7 @@ function parseReplaceScopeIdentity(
   return null;
 }
 
-export class ControlRoomApi {
+export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
   /** Unique cache namespace for this API client instance. */
   readonly resourceCacheScope: string;
 
@@ -1714,7 +1778,8 @@ export class ControlRoomApi {
   private readonly allowLocalAuthoringPin: boolean;
   private readonly allowLocalBridgeCapability: boolean;
   private localBridgeCapabilityPromise: Promise<string | null> | null = null;
-  private readonly authToken: string | null;
+  private authToken: string | null;
+  private readonly authTokenListeners = new Set<(token: string | null) => void>();
   private readonly credentialsMode: RequestCredentials | undefined;
   private readonly sessionListeners = new Set<(sessionId: string | null) => void>();
   private readonly sessionScopeListeners = new Set<(scopeKey: string | null) => void>();
@@ -1868,9 +1933,12 @@ export class ControlRoomApi {
       }
       return response;
     },
-    delete: (sessionId: string, options?: RequestOptions) =>
+    delete: (sessionId: string, options?: DeleteSessionOptions) =>
       this.deleteJson<void>(SESSION_BY_ID_PATH, options, {
         path: { session_id: sessionId },
+        ...(options?.purgeFiles !== undefined
+          ? { query: { purge_files: options.purgeFiles } }
+          : {}),
       }),
     current: {
       status: (options?: RequestOptions) =>
@@ -2008,6 +2076,28 @@ export class ControlRoomApi {
         kind ? { path, kind } : { path },
         options,
       ),
+    itemContent: (id: string, options?: RequestOptions) =>
+      this.requestJson<WorkspaceItemContentResource>(
+        WORKSPACE_ITEM_CONTENT_PATH,
+        options,
+        { path: { id } },
+      ),
+    downloadItem: (id: string, options?: BinaryDownloadOptions) =>
+      this.downloadBinaryToDevice(WORKSPACE_ITEM_DOWNLOAD_PATH, {
+        ...options,
+        pathParams: { id },
+      }),
+    downloadArchive: (id: string, options?: BinaryDownloadOptions) =>
+      this.downloadBinaryToDevice(WORKSPACE_ITEM_ARCHIVE_PATH, {
+        ...options,
+        fallbackFileName: options?.fallbackFileName ?? `${id}.zip`,
+        pathParams: { id },
+      }),
+    fetchThumbnailBlob: (id: string, options?: RequestOptions) =>
+      this.fetchAuthenticatedBlob(WORKSPACE_ITEM_THUMBNAIL_PATH, {
+        ...options,
+        pathParams: { id },
+      }),
   };
 
   // Credentials belong to the app's own API, never a user-selected remote workspace.
@@ -2116,6 +2206,16 @@ export class ControlRoomApi {
     capabilities: (options?: RequestOptions) =>
       this.requestJson<PlatformCapabilitiesResource>(
         PLATFORM_CAPABILITIES_PATH,
+        options,
+      ),
+    getPublicContext: (options?: RequestOptions) =>
+      this.requestJson<PublicRuntimeContextResource>(
+        PLATFORM_PUBLIC_CONTEXT_PATH,
+        options,
+      ),
+    getRuntimeContext: (options?: RequestOptions) =>
+      this.requestJson<RuntimeContextResource>(
+        PLATFORM_RUNTIME_CONTEXT_PATH,
         options,
       ),
     dslSchema: async (options?: RequestOptions): Promise<DslSchemaResource> => {
@@ -2876,6 +2976,17 @@ export class ControlRoomApi {
           options,
           { artifact_id: artifactRef },
         ),
+      contentBlob: (path: string, options?: RequestOptions) =>
+        this.fetchAuthenticatedBlob(DATA_ARTIFACT_CONTENT_PATH, {
+          ...options,
+          query: { path },
+        }),
+      downloadContent: (path: string, options?: BinaryDownloadOptions) =>
+        this.downloadBinaryToDevice(DATA_ARTIFACT_CONTENT_PATH, {
+          ...options,
+          fallbackFileName: options?.fallbackFileName ?? path.split(/[\\/]/).pop(),
+          query: { path },
+        }),
     },
     domain: {
       meta: (options?: RequestOptions) =>
@@ -4347,6 +4458,15 @@ export class ControlRoomApi {
         request,
         options,
       ),
+    saveScriptAs: (
+      request: ScriptSaveAsRequest,
+      options?: RequestOptions,
+    ) =>
+      this.postJson<ScriptSaveAsResponse, ScriptSaveAsRequest>(
+        MODEL_SCRIPT_SAVE_AS_PATH,
+        request,
+        options,
+      ),
     restoreScript: (
       request: ScriptRestoreRequest,
       options?: ScriptApplyOptions,
@@ -4399,6 +4519,14 @@ export class ControlRoomApi {
           request,
           options,
         ),
+      importFromSession: (
+        request: SessionAssetImportFromSessionRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<
+          SessionAssetImportFromSessionResponse,
+          SessionAssetImportFromSessionRequest
+        >(PERSISTENCE_ASSET_IMPORT_FROM_SESSION_PATH, request, options),
     },
     checkpoints: {
       create: (request: CheckpointCreateRequest, options?: RequestOptions) =>
@@ -4487,6 +4615,34 @@ export class ControlRoomApi {
           SessionImportInspectResponse,
           SessionImportInspectRequest
         >(PERSISTENCE_IMPORT_INSPECTIONS_PATH, request, options),
+      uploadArchive: (
+        file: File,
+        options?: StreamingUploadOptions,
+      ): StreamingUploadHandle<StagedSessionImportUploadResponse> => {
+        const formData = new FormData();
+        formData.append("file", file, file.name);
+        return this.uploadMultipart<StagedSessionImportUploadResponse>(
+          PERSISTENCE_IMPORTS_UPLOAD_PATH,
+          formData,
+          options,
+        );
+      },
+      inspectFromPath: (
+        request: SessionImportFromPathInspectRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<
+          SessionImportInspectResponse,
+          SessionImportFromPathInspectRequest
+        >(PERSISTENCE_IMPORT_INSPECTIONS_FROM_PATH_PATH, request, options),
+      commitFromPath: (
+        request: SessionImportFromPathCommitRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<
+          SessionImportCommitResponse,
+          SessionImportFromPathCommitRequest
+        >(PERSISTENCE_IMPORTS_FROM_PATH_PATH, request, options),
     },
     projects: {
       listRuns: (
@@ -4907,6 +5063,70 @@ export class ControlRoomApi {
           request,
           options,
         ),
+      openPath: (
+        request: ServerProjectOpenPathRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<ServerProjectDocumentResource, ServerProjectOpenPathRequest>(
+          PERSISTENCE_PROJECT_OPEN_PATH_PATH,
+          request,
+          options,
+        ),
+      saveToServer: (
+        request: ProjectServerSaveRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<ProjectServerSaveResource, ProjectServerSaveRequest>(
+          PERSISTENCE_PROJECT_SAVE_PATH,
+          request,
+          options,
+        ),
+      recordOutcomeOnServer: (
+        request: ProjectServerRecordOutcomeRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<
+          ProjectServerSaveResource,
+          ProjectServerRecordOutcomeRequest
+        >(PERSISTENCE_PROJECT_RECORD_OUTCOME_PATH, request, options),
+      uploadArchive: (
+        file: File,
+        options: ServerProjectUploadOptions = {},
+      ): StreamingUploadHandle<ServerProjectUploadResponse> => {
+        const formData = new FormData();
+        if (options.targetDir !== undefined && options.targetDir.length > 0) {
+          formData.append("target_dir", options.targetDir);
+        }
+        if (options.open !== undefined) {
+          formData.append("open", options.open ? "true" : "false");
+        }
+        if (options.conflictPolicy) {
+          formData.append("conflict_policy", options.conflictPolicy);
+        }
+        formData.append("file", file, file.name);
+        return this.uploadMultipart<ServerProjectUploadResponse>(
+          PERSISTENCE_PROJECT_UPLOAD_PATH,
+          formData,
+          options,
+        );
+      },
+      downloadArchive: (
+        query: ServerProjectDownloadQuery,
+        options?: BinaryDownloadOptions,
+      ) =>
+        this.downloadBinaryToDevice(PERSISTENCE_PROJECT_DOWNLOAD_PATH, {
+          ...options,
+          fallbackFileName:
+            options?.fallbackFileName ??
+            (query.path ? query.path.split(/[\\/]/).pop() : undefined) ??
+            "fullmag-project.fms",
+          query: {
+            ...(query.path ? { path: query.path } : {}),
+            ...(query.workspace_item_id
+              ? { workspace_item_id: query.workspace_item_id }
+              : {}),
+          },
+        }),
       /**
        * Executes the supplied script in the Python helper (the request must
        * carry `consent.executed_by_user: true`) and returns a project with the
@@ -5200,6 +5420,33 @@ export class ControlRoomApi {
       ),
   };
 
+  readonly fs: ServerFsApi = createServerFsApi(this.createServerFsTransport());
+
+  readonly sessionFiles: SessionFilesApi = createSessionFilesApi(
+    this.createServerFsTransport(),
+  );
+
+  get persistenceProjects() {
+    return this.persistence.projects;
+  }
+
+  private createServerFsTransport(): ServerFsTransport {
+    return {
+      requestJson: (path, options, params) =>
+        this.requestJson(path as OpenApiV2Path, options, params),
+      postJson: (path, body, options, params) =>
+        this.postJson(path as OpenApiV2Path, body, options, params),
+      deleteJson: (path, options, params) =>
+        this.deleteJson(path as OpenApiV2Path, options, params),
+      uploadMultipart: (path, formData, options) =>
+        this.uploadMultipart(path, formData, options),
+      downloadBinaryToDevice: (path, options) =>
+        this.downloadBinaryToDevice(path, options),
+      fetchAuthenticatedBlob: (path, options) =>
+        this.fetchAuthenticatedBlob(path, options),
+    };
+  }
+
   constructor({
     allowLocalAuthoringPin,
     allowLocalBridgeCapability,
@@ -5393,6 +5640,428 @@ export class ControlRoomApi {
 
   getAuthToken(): string | null {
     return this.authToken;
+  }
+
+  /**
+   * Updates the runtime Bearer token in memory (e.g. after same-origin
+   * `RemoteAuthGate` sign-in or sign-out) without recreating the kernel.
+   */
+  setAuthToken(token: string | null): void {
+    const normalized = normalizeAuthTokenOption(token);
+    if (this.authToken === normalized) {
+      return;
+    }
+    this.authToken = normalized;
+    this.localBridgeCapabilityPromise = null;
+    for (const listener of [...this.authTokenListeners]) {
+      listener(normalized);
+    }
+  }
+
+  subscribeAuthToken(listener: (token: string | null) => void): () => void {
+    this.authTokenListeners.add(listener);
+    return () => {
+      this.authTokenListeners.delete(listener);
+    };
+  }
+
+  private buildRequestUrl(
+    path: string,
+    pathParams?: Record<string, string>,
+    query?: AuthenticatedQueryParams,
+  ): string {
+    let resolved = this.rewritePath(path);
+    if (pathParams) {
+      for (const [key, value] of Object.entries(pathParams)) {
+        resolved = resolved.replace(`{${key}}`, encodeURIComponent(value));
+      }
+    }
+    const search = new URLSearchParams();
+    if (query) {
+      for (const [key, value] of Object.entries(query)) {
+        if (value === undefined || value === null) continue;
+        search.set(key, String(value));
+      }
+    }
+    const queryString = search.toString();
+    const suffix = queryString.length > 0 ? `?${queryString}` : "";
+    return `${this.baseUrl}${resolved}${suffix}`;
+  }
+
+  async fetchAuthenticatedResponse(
+    path: string,
+    options: AuthenticatedBinaryFetchOptions = {},
+  ): Promise<Response> {
+    const url = this.buildRequestUrl(path, options.pathParams, options.query);
+    const headers = new Headers(sessionScopeHeaders(options));
+    headers.set(API_CONTRACT_VERSION_HEADER, EXPECTED_API_CONTRACT_VERSION);
+    const response = await this.executeFetchRequest(
+      url,
+      "GET",
+      {
+        cache: "no-store",
+        headers,
+        signal: options.signal,
+      },
+      new Set(),
+      true,
+    );
+    this.requireApiInstanceCurrent();
+    if (!response.ok) {
+      const requestId = response.headers.get("x-request-id");
+      const text = await response.text().catch(() => "");
+      let parsed: ParsedOpenApiError = {
+        code: null,
+        details: null,
+        message: `Request failed with status ${response.status}`,
+      };
+      if (text) {
+        try {
+          parsed = parseOpenApiError(JSON.parse(text), response.status);
+        } catch {
+          parsed = parseOpenApiError(text, response.status);
+        }
+      }
+      throw new ControlRoomApiError(
+        parsed.message,
+        response.status,
+        requestId,
+        parsed.code,
+        parsed.details,
+      );
+    }
+    return response;
+  }
+
+  fetchAuthenticatedBlob(
+    path: string,
+    options?: AuthenticatedBinaryFetchOptions,
+  ): Promise<AuthenticatedBlobResult> {
+    return performAuthenticatedBlobFetch(this, path, options);
+  }
+
+  downloadBinaryToDevice(
+    path: string,
+    options?: BinaryDownloadOptions & {
+      readonly pathParams?: Record<string, string>;
+      readonly query?: AuthenticatedQueryParams;
+    },
+  ): Promise<BinaryDownloadResult> {
+    return performAuthenticatedBinaryDownload(this, path, options);
+  }
+
+  uploadMultipart<T>(
+    path: string,
+    formData: FormData,
+    options: StreamingUploadOptions = {},
+  ): StreamingUploadHandle<T> {
+    let activeXhr: XMLHttpRequest | null = null;
+    let fetchAbortController: AbortController | null = null;
+    let aborted = false;
+
+    const triggerAbort = () => {
+      if (aborted) return;
+      aborted = true;
+      if (activeXhr) {
+        activeXhr.abort();
+      }
+      if (fetchAbortController) {
+        fetchAbortController.abort();
+      }
+    };
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        aborted = true;
+      } else {
+        options.signal.addEventListener("abort", triggerAbort, { once: true });
+      }
+    }
+
+    const promise = (async (): Promise<T> => {
+      if (aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      this.requireApiInstanceCurrent();
+
+      const url = this.buildRequestUrl(path);
+      const requestId = this.requestIdFactory();
+      const scopeHeaders = sessionScopeHeaders({
+        sessionScopeKey: options.sessionScopeKey ?? undefined,
+      });
+      const requestedSessionScopeKey = scopeHeaders[FULLMAG_SESSION_SCOPE_HEADER];
+      if (
+        requestedSessionScopeKey &&
+        this.isSessionScopeKeyRetired(requestedSessionScopeKey)
+      ) {
+        throw new DOMException(
+          "session scope retired after current-session replacement",
+          "AbortError",
+        );
+      }
+
+      const bridgeToken =
+        this.authToken === null
+          ? await this.resolveLocalBridgeCapabilityToken()
+          : null;
+      if (aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      this.requireApiInstanceCurrent();
+
+      const effectiveAuthToken =
+        bridgeToken && sameApiOrigin(url, this.baseUrl)
+          ? bridgeToken
+          : this.authToken;
+      const diagnosticPath = pathFromUrl(url);
+      const sessionScopeKey =
+        requestedSessionScopeKey ?? this.getSessionScopeKey();
+      const started = Date.now();
+
+      this.requestDiagnostics?.record({
+        byteLength: null,
+        channel: "http",
+        contentType: "multipart/form-data",
+        detail: "multipart upload",
+        direction: "tx",
+        durationMs: null,
+        etag: null,
+        method: "POST",
+        outcome: "sent",
+        path: diagnosticPath,
+        requestId,
+        resourceKey: diagnosticPath,
+        sessionScopeKey,
+        status: null,
+      });
+
+      if (typeof XMLHttpRequest === "function") {
+        return await new Promise<T>((resolve, reject) => {
+          if (aborted) {
+            reject(new DOMException("Aborted", "AbortError"));
+            return;
+          }
+          const xhr = new XMLHttpRequest();
+          activeXhr = xhr;
+          xhr.open("POST", url, true);
+          xhr.withCredentials = this.credentialsMode === "include";
+          xhr.setRequestHeader(
+            API_CONTRACT_VERSION_HEADER,
+            EXPECTED_API_CONTRACT_VERSION,
+          );
+          xhr.setRequestHeader("x-request-id", requestId);
+          if (this.expectedApiInstance) {
+            xhr.setRequestHeader(API_INSTANCE_HEADER, this.expectedApiInstance);
+          }
+          if (requestedSessionScopeKey) {
+            xhr.setRequestHeader(
+              FULLMAG_SESSION_SCOPE_HEADER,
+              requestedSessionScopeKey,
+            );
+          }
+          if (effectiveAuthToken) {
+            xhr.setRequestHeader("Authorization", `Bearer ${effectiveAuthToken}`);
+          }
+
+          if (xhr.upload && options.onProgress) {
+            const onProgress = options.onProgress;
+            xhr.upload.onprogress = (event) => {
+              const total =
+                event.lengthComputable && event.total > 0 ? event.total : null;
+              const fraction =
+                total !== null
+                  ? Math.max(0, Math.min(1, event.loaded / total))
+                  : null;
+              onProgress({
+                fraction,
+                loaded: event.loaded,
+                total,
+              });
+            };
+          }
+
+          xhr.onload = () => {
+            activeXhr = null;
+            const status = xhr.status;
+            const responseRequestId =
+              xhr.getResponseHeader("x-request-id") ?? requestId;
+            const observedApiInstance =
+              xhr.getResponseHeader(API_INSTANCE_HEADER)?.trim() || null;
+            if (
+              this.expectedApiInstance &&
+              status < 500 &&
+              observedApiInstance !== this.expectedApiInstance
+            ) {
+              this.apiInstanceMismatch = true;
+              reject(
+                new ControlRoomApiError(
+                  "API instance changed; reopen Fullmag",
+                  409,
+                  responseRequestId,
+                  "API_INSTANCE_MISMATCH",
+                ),
+              );
+              return;
+            }
+            const ok = status >= 200 && status < 300;
+            this.requestDiagnostics?.record({
+              byteLength: xhr.responseText ? xhr.responseText.length : null,
+              channel: "http",
+              contentType: xhr.getResponseHeader("content-type"),
+              detail: ok ? "multipart upload completed" : `HTTP ${status}`,
+              direction: "rx",
+              durationMs: Date.now() - started,
+              etag: null,
+              method: "POST",
+              outcome: ok ? "ok" : "error",
+              path: diagnosticPath,
+              requestId: responseRequestId,
+              resourceKey: diagnosticPath,
+              sessionScopeKey,
+              status,
+            });
+            const rawText = xhr.responseText ?? "";
+            if (!ok) {
+              let parsed: ParsedOpenApiError = {
+                code: null,
+                details: null,
+                message: `Request failed with status ${status}`,
+              };
+              if (rawText) {
+                try {
+                  parsed = parseOpenApiError(JSON.parse(rawText), status);
+                } catch {
+                  parsed = parseOpenApiError(rawText, status);
+                }
+              }
+              reject(
+                new ControlRoomApiError(
+                  parsed.message,
+                  status,
+                  responseRequestId,
+                  parsed.code,
+                  parsed.details,
+                ),
+              );
+              return;
+            }
+            if (!rawText) {
+              resolve(undefined as T);
+              return;
+            }
+            try {
+              resolve(JSON.parse(rawText) as T);
+            } catch {
+              reject(
+                new ControlRoomApiError(
+                  "Upload response was not valid JSON",
+                  status,
+                  responseRequestId,
+                ),
+              );
+            }
+          };
+
+          xhr.onerror = () => {
+            activeXhr = null;
+            this.requestDiagnostics?.record({
+              byteLength: null,
+              channel: "http",
+              contentType: null,
+              detail: "multipart upload network error",
+              direction: "rx",
+              durationMs: Date.now() - started,
+              etag: null,
+              method: "POST",
+              outcome: "network-error",
+              path: diagnosticPath,
+              requestId,
+              resourceKey: diagnosticPath,
+              sessionScopeKey,
+              status: null,
+            });
+            reject(
+              new ControlRoomApiError(
+                API_UNAVAILABLE_MESSAGE,
+                0,
+                requestId,
+                API_UNAVAILABLE_CODE,
+              ),
+            );
+          };
+
+          xhr.onabort = () => {
+            activeXhr = null;
+            this.requestDiagnostics?.record({
+              byteLength: null,
+              channel: "http",
+              contentType: null,
+              detail: "multipart upload aborted",
+              direction: "rx",
+              durationMs: Date.now() - started,
+              etag: null,
+              method: "POST",
+              outcome: "aborted",
+              path: diagnosticPath,
+              requestId,
+              resourceKey: diagnosticPath,
+              sessionScopeKey,
+              status: null,
+            });
+            reject(new DOMException("Aborted", "AbortError"));
+          };
+
+          xhr.send(formData);
+        });
+      }
+
+      fetchAbortController = new AbortController();
+      const headers = new Headers(scopeHeaders);
+      headers.set(API_CONTRACT_VERSION_HEADER, EXPECTED_API_CONTRACT_VERSION);
+      const response = await this.executeFetchRequest(
+        url,
+        "POST",
+        {
+          body: formData,
+          cache: "no-store",
+          headers,
+          signal: fetchAbortController.signal,
+        },
+        new Set(),
+        false,
+      );
+      this.requireApiInstanceCurrent();
+      const text = await response.text();
+      if (!response.ok) {
+        let parsed: ParsedOpenApiError = {
+          code: null,
+          details: null,
+          message: `Request failed with status ${response.status}`,
+        };
+        if (text) {
+          try {
+            parsed = parseOpenApiError(JSON.parse(text), response.status);
+          } catch {
+            parsed = parseOpenApiError(text, response.status);
+          }
+        }
+        throw new ControlRoomApiError(
+          parsed.message,
+          response.status,
+          response.headers.get("x-request-id") ?? requestId,
+          parsed.code,
+          parsed.details,
+        );
+      }
+      return (text ? JSON.parse(text) : undefined) as T;
+    })().finally(() => {
+      options.signal?.removeEventListener("abort", triggerAbort);
+    });
+
+    return {
+      abort: triggerAbort,
+      promise,
+    };
   }
 
   getCredentialsMode(): RequestCredentials | undefined {
@@ -6825,6 +7494,8 @@ function resolveRequestTimeoutMs(
   const pathname = path.split("?", 1)[0];
   if (
     pathname === PLATFORM_HEALTH_PATH ||
+    pathname === PLATFORM_PUBLIC_CONTEXT_PATH ||
+    pathname === PLATFORM_RUNTIME_CONTEXT_PATH ||
     pathname === PLATFORM_RUNTIME_SERVICE_PATH ||
     pathname === PLATFORM_GPUS_PATH ||
     pathname === PLATFORM_COMPUTE_NODES_PATH ||
@@ -6834,6 +7505,14 @@ function resolveRequestTimeoutMs(
     return FAST_POLL_TIMEOUT_MS;
   }
   if (
+    pathname.endsWith("/download") ||
+    pathname.endsWith("/upload") ||
+    pathname.endsWith("/archive") ||
+    pathname.endsWith("/data/artifacts/content")
+  ) {
+    return null;
+  }
+  if (
     pathname.includes("/analysis/") ||
     pathname.includes("/meshing/") ||
     pathname.includes("/simulation/commands") ||
@@ -6841,6 +7520,9 @@ function resolveRequestTimeoutMs(
     pathname.includes("/data/fields") ||
     pathname.includes("/playback") ||
     pathname.includes("/export") ||
+    pathname.includes("/persistence/projects/") ||
+    pathname.includes("/persistence/imports/") ||
+    pathname.includes("/persistence/assets/") ||
     method === "PUT"
   ) {
     return LONG_OPERATION_TIMEOUT_MS;
