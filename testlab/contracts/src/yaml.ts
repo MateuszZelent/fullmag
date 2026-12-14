@@ -1,3 +1,5 @@
+import YAML from "yaml";
+
 import type { ScenarioAssertion, ScenarioInputRef, ScenarioManifestV1, UiLocator } from "./types.js";
 
 function quoteYamlScalar(value: string): string {
@@ -391,6 +393,24 @@ export function canonicalizeScenarioYaml(manifest: ScenarioManifestV1): string {
   lines.push(`profile: ${quoteYamlScalar(manifest.profile)}`);
   lines.push(`timeout_s: ${manifest.timeout_s}`);
 
+  if (manifest.webgl_profile !== undefined) {
+    lines.push(`webgl_profile: ${manifest.webgl_profile}`);
+  }
+  if (manifest.ui_seed !== undefined) {
+    lines.push(YAML.stringify({ ui_seed: manifest.ui_seed }, { lineWidth: 0 }).trimEnd());
+  }
+  if (manifest.ui_guardian_policy !== undefined) {
+    lines.push(
+      YAML.stringify({ ui_guardian_policy: manifest.ui_guardian_policy }, { lineWidth: 0 }).trimEnd(),
+    );
+  }
+  if (manifest.functional_verdict !== undefined) {
+    lines.push(`functional_verdict: ${manifest.functional_verdict}`);
+  }
+  if (manifest.visual_hygiene !== undefined) {
+    lines.push(`visual_hygiene: ${manifest.visual_hygiene}`);
+  }
+
   if (manifest.inputs.length === 0) {
     lines.push("inputs: []");
   } else {
@@ -406,9 +426,17 @@ export function canonicalizeScenarioYaml(manifest: ScenarioManifestV1): string {
     lines.push(`    action: ${quoteYamlScalar(step.action)}`);
   }
 
-  lines.push("assertions:");
-  for (const assertion of manifest.assertions) {
-    lines.push(...serializeAssertion(assertion));
+  if (manifest.assertions.length === 0) {
+    lines.push("assertions: []");
+  } else {
+    lines.push("assertions:");
+    for (const assertion of manifest.assertions) {
+      lines.push(...serializeAssertion(assertion));
+    }
+  }
+
+  if (manifest.ui_stages !== undefined) {
+    lines.push(YAML.stringify({ ui_stages: manifest.ui_stages }, { lineWidth: 0 }).trimEnd());
   }
 
   return `${lines.join("\n")}\n`;

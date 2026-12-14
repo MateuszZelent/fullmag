@@ -1,4 +1,8 @@
-import { createUiRunnerLoop } from "./index.js";
+import {
+  createUiRecorderWorkerLoop,
+  createUiRunnerLoop,
+  UiWorkerBrowserMutex,
+} from "./index.js";
 
 const portalUrl =
   process.env.FULLMAGVALID_HUB_URL ?? process.env.TESTLAB_PORTAL_URL ?? "http://portal:8080";
@@ -24,19 +28,33 @@ const environmentIds = envIdsRaw
   .map((v) => v.trim())
   .filter((v) => v.length > 0);
 
+const resolvedPollIntervalMs = Number.isFinite(pollIntervalMs) ? pollIntervalMs : 1200;
+const browserMutex = new UiWorkerBrowserMutex();
+
 const loop = createUiRunnerLoop({
   baseUrl: portalUrl,
   workerId,
   workerToken,
   environmentIds: environmentIds.length > 0 ? environmentIds : undefined,
-  pollIntervalMs: Number.isFinite(pollIntervalMs) ? pollIntervalMs : 1200,
+  pollIntervalMs: resolvedPollIntervalMs,
+  browserMutex,
+});
+
+const recorderLoop = createUiRecorderWorkerLoop({
+  baseUrl: portalUrl,
+  workerId,
+  workerToken,
+  pollIntervalMs: resolvedPollIntervalMs,
+  browserMutex,
 });
 
 process.on("SIGTERM", () => {
   loop.stop();
+  recorderLoop.stop();
 });
 process.on("SIGINT", () => {
   loop.stop();
+  recorderLoop.stop();
 });
 
-await loop.start();
+await Promise.all([loop.start(), recorderLoop.start()]);

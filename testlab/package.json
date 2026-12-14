@@ -20,8 +20,8 @@
     "workers/ui"
   ],
   "scripts": {
-    "build": "npm run build -w @testlab/contracts && npm run build -w @testlab/cli && npm run build -w @testlab/verification && npm run build -w @testlab/orchestration && npm run build -w @testlab/worker-common && npm run build -w @testlab/playwright && npm run build -w @testlab/worker-solver && npm run build -w @testlab/worker-ui && npm run build -w @testlab/api && npm run build -w @testlab/web && node deploy/windows/prepare-hub.mjs",
-    "typecheck": "npm run typecheck -w @testlab/contracts && npm run typecheck -w @testlab/cli && npm run typecheck -w @testlab/verification && npm run typecheck -w @testlab/orchestration && npm run typecheck -w @testlab/worker-common && npm run typecheck -w @testlab/playwright && npm run typecheck -w @testlab/worker-solver && npm run typecheck -w @testlab/worker-ui && npm run typecheck -w @testlab/api && npm run typecheck -w @testlab/web",
+    "build": "npm run build -w @testlab/contracts && npm run build -w @testlab/verification && npm run build -w @testlab/orchestration && npm run build -w @testlab/worker-common && npm run build -w @testlab/playwright && npm run build -w @testlab/cli && npm run build -w @testlab/worker-solver && npm run build -w @testlab/worker-ui && npm run build -w @testlab/api && npm run build -w @testlab/web && node deploy/windows/prepare-hub.mjs",
+    "typecheck": "npm run typecheck -w @testlab/contracts && npm run typecheck -w @testlab/verification && npm run typecheck -w @testlab/orchestration && npm run typecheck -w @testlab/worker-common && npm run typecheck -w @testlab/playwright && npm run typecheck -w @testlab/cli && npm run typecheck -w @testlab/worker-solver && npm run typecheck -w @testlab/worker-ui && npm run typecheck -w @testlab/api && npm run typecheck -w @testlab/web",
     "test:contracts": "npm test -w @testlab/contracts",
     "test:cli": "npm test -w @testlab/cli",
     "test:verification": "npm test -w @testlab/verification",
@@ -29,10 +29,15 @@
     "test:api": "npm test -w @testlab/api",
     "test:web": "npm test -w @testlab/web",
     "test:solver": "npm test -w @testlab/worker-solver",
-    "test": "npm run test:contracts && npm run test:cli && npm run test:verification && npm run test:orchestration && npm run test:api && npm run test:web"
+    "test:playwright": "npm test -w @testlab/playwright",
+    "test:ui": "npm test -w @testlab/worker-ui",
+    "test": "npm run test:contracts && npm run test:cli && npm run test:verification && npm run test:orchestration && npm run test:playwright && npm run test:ui && npm run test:api && npm run test:web"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.8.3"
+  },
+  "overrides": {
+    "axe-core": "4.10.1"
   }
 }

@@ -367,4 +367,162 @@ describe("draftFormModel", () => {
       "env-app-ui",
     );
   });
+
+  it("preserves base_version_id, v4 assertion metadata (tolerance_profile, norm, apply_on_sweep, vector expected_value), and all 7 new physics assertion kinds", () => {
+    const v4Assertions: ScenarioVersionRecord["manifest"]["assertions"] = [
+      {
+        assertion_id: "solver_done",
+        step_id: "s1",
+        kind: "solver.completed",
+      },
+      {
+        assertion_id: "num_vec",
+        step_id: "s1",
+        kind: "numeric.close",
+        actual: { artifact: "observables.json", field: "m_final_vec" },
+        reference: { field: "m_final_vec" },
+        expected_value: [0.8, 0.6, 0.0],
+        norm: "l2",
+        tolerance_profile: "same_disc_fp64_cpu_gpu",
+        apply_on_sweep: "finest_only",
+        unit: "1",
+        atol: 1e-11,
+        rtol: 1e-10,
+      },
+      {
+        assertion_id: "par_sweep",
+        step_id: "s1",
+        kind: "parity.close",
+        actual: { artifact: "observables.json", field: "mx_final" },
+        baseline: { source: "oracle_mumax3", field: "mx_final" },
+        norm: "linf",
+        tolerance_profile: "fdm_vs_mumax3_fp32",
+        apply_on_sweep: "finest_only",
+        unit: "1",
+        atol: 5e-4,
+        rtol: 1e-3,
+      },
+      {
+        assertion_id: "ser_1",
+        kind: "series.close",
+        metric: "mx",
+        unit: "1",
+        baseline_source: "oracle_mumax3",
+        max_rel_l2: 0.01,
+        max_linf: 0.02,
+        tolerance_profile: "fdm_vs_mumax3_fp32",
+        apply_on_sweep: "all",
+      },
+      {
+        assertion_id: "f3d_1",
+        kind: "field3d.close",
+        quantity: "m",
+        baseline_source: "oracle_mumax3",
+        invariance: "collective_shift",
+        max_rel_l2_interior: 0.015,
+        max_core_shift_nm: 1.5,
+      },
+      {
+        assertion_id: "conv_1",
+        kind: "convergence.order",
+        metric: "mx_final",
+        min_order_p: 1.8,
+        min_r2: 0.98,
+        require_monotonic_tail: true,
+      },
+      {
+        assertion_id: "spec_1",
+        kind: "spectrum.peaks",
+        artifact: "spectrum.json",
+        expected_peaks_ghz: [9.45, 14.2],
+        max_freq_err_ghz: 0.08,
+      },
+      {
+        assertion_id: "hyst_1",
+        kind: "hysteresis.metrics",
+        artifact: "hysteresis.json",
+        hc_expected_t: 0.045,
+        hc_atol_t: 0.002,
+        mr_expected: 0.92,
+        mr_atol: 0.01,
+      },
+      {
+        assertion_id: "stoch_1",
+        kind: "stochastic.ensemble",
+        artifact: "observables.json",
+        confidence_level: 0.99,
+        mean_expected: 0.0,
+        mean_atol: 0.02,
+      },
+      {
+        assertion_id: "perf_1",
+        kind: "perf.regression",
+        ms_per_step_max_ratio: 1.2,
+        require_same_gpu_uuid: true,
+      },
+    ];
+
+    const v4Version: ScenarioVersionRecord = {
+      version_id: "v4-physics-preserve@v3",
+      scenario_id: "v4-physics-preserve",
+      version_number: 3,
+      schema_version: "testlab/v1",
+      mode: "solver_headless",
+      ui_scope: null,
+      entrypoint: "scenario.py",
+      target: "fullmag-solver",
+      profile: "fullmag-solver-gpu",
+      timeout_s: 300,
+      goal: "Verify v4 physics assertions survive DraftFormState round-trip unchanged.",
+      manifest: {
+        schema_version: "testlab/v1",
+        scenario_id: "v4-physics-preserve",
+        title: "v4 Physics Study",
+        goal: "Verify v4 physics assertions survive DraftFormState round-trip unchanged.",
+        mode: "solver_headless",
+        entrypoint: "scenario.py",
+        target: "fullmag-solver",
+        profile: "fullmag-solver-gpu",
+        timeout_s: 300,
+        inputs: [],
+        steps: [{ step_id: "s1", action: "Run study" }],
+        assertions: v4Assertions,
+      },
+      manifest_yaml: "",
+      layout: {
+        directory: "<backend>/tests/v4-physics-preserve",
+        manifest_path: "<backend>/tests/v4-physics-preserve/scenario.yaml",
+        entrypoint_path: "<backend>/tests/v4-physics-preserve/scenario.py",
+        entrypoint_filename: "scenario.py",
+        fixtures_dir: "<backend>/tests/v4-physics-preserve/fixtures",
+        runner_service: "runner-solver",
+      },
+      source_commit: null,
+      package_sha256: "c".repeat(64),
+      package_files: ["scenario.yaml", "scenario.py"],
+      authoring_session_id: null,
+      qualification_status: "draft",
+      test_level: "physics_validation",
+      purposes: ["parity"],
+      product_area: "fem",
+      evidence_tier: "runtime_solver",
+      execution_adapter: "fullmag_solver",
+      requested_lane: "fem_gpu",
+      repo_suite_key: null,
+      watch_paths: ["crates/fullmag-fem/**"],
+      created_by: "operator",
+      created_at: "2026-12-12T00:00:00.000Z",
+    };
+
+    const formState = formStateFromVersion(v4Version, "operator", {
+      "scenario.py": "import fullmag as fm\n",
+      "reference.mx3": "Relax()\n",
+    });
+    const payload = buildDraftPayloadFromForm({ ...formState, title: "v4 Physics Study (edited)" });
+    assert.equal(payload.base_version_id, "v4-physics-preserve@v3");
+    assert.deepEqual(payload.assertions, v4Assertions);
+
+    const validated = validateScenarioDraftInput(payload);
+    assert.equal(validated.ok, true, JSON.stringify(validated.errors));
+  });
 });

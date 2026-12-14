@@ -1,4 +1,9 @@
-import type { CreateCampaignInput, RenderVariantsRequest, RenderVariantsResponse } from "@testlab/contracts";
+import type {
+  CreateCampaignInput,
+  EnvironmentRecord,
+  RenderVariantsRequest,
+  RenderVariantsResponse,
+} from "@testlab/contracts";
 import type { StudyLiveScriptDraft } from "./studyDefinitionDraft";
 import type { TargetRevisionApiFields } from "./v2Helpers";
 import type { ParsedSweepPoint, WizardCriterionDraft } from "./v3Helpers";
@@ -129,13 +134,44 @@ export function classifyPlan(plan: RenderVariantsResponse) {
   };
 }
 
-export function workerLabel(environment: string, worker: string) {
+export function workerLabel(
+  environment: string,
+  worker: string,
+  environments?: readonly Pick<EnvironmentRecord, "environment_id" | "name">[],
+) {
   const labels: Record<string, string> = {
     "env-mumax3-oracle": "MuMax3 Oracle",
     "env-fullmag-solver-gpu": "Fullmag GPU",
     "env-fullmag-solver": "Fullmag CPU",
   };
-  return `${labels[environment] ?? environment} · ${worker || "bez wskazania"}`;
+  const customName = environments?.find((e) => e.environment_id === environment)?.name?.trim();
+  const envName = labels[environment] ?? customName ?? environment;
+  const cleanWorker = worker.trim();
+  if (!cleanWorker) return `${envName} · bez wskazania`;
+  if (cleanWorker.toLowerCase().startsWith(`${envName.toLowerCase()} · `)) return cleanWorker;
+  return `${envName} · ${cleanWorker}`;
+}
+
+export interface SummarizedPlanWorkerPill {
+  readonly key: string;
+  readonly label: string;
+  readonly job_count: number;
+}
+
+export function summarizePlanWorkers(
+  groups: RenderVariantsResponse["worker_summary"],
+  environments?: readonly Pick<EnvironmentRecord, "environment_id" | "name">[],
+): SummarizedPlanWorkerPill[] {
+  const byLabel = new Map<string, number>();
+  for (const group of groups) {
+    const label = workerLabel(group.environment_id, group.worker_hint, environments);
+    byLabel.set(label, (byLabel.get(label) ?? 0) + group.job_count);
+  }
+  return [...byLabel.entries()].map(([label, job_count]) => ({
+    key: label,
+    label,
+    job_count,
+  }));
 }
 
 export function targetLabel(target: TargetRevisionApiFields) {

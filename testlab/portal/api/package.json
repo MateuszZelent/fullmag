@@ -14,6 +14,7 @@
   "dependencies": {
     "@testlab/contracts": "0.1.0",
     "@testlab/orchestration": "0.1.0",
+    "@testlab/playwright": "0.1.0",
     "@testlab/verification": "0.1.0",
     "@testlab/worker-common": "0.1.0"
   },
@@ -21,6 +22,6 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/main.js",
-    "test": "npm run build && node --expose-gc --test test/*.test.ts"
+    "test": "npm run build && node --expose-gc --test --test-concurrency=3 test/*.test.ts"
   }
 }

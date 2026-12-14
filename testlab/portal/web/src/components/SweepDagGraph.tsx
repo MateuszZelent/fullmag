@@ -221,6 +221,7 @@ function CampaignMap({ layout, selectedId, title, onSelect, inspectorId }: {
   inspectorId: string;
 }) {
   const [list, setList] = useState(false);
+  const [fitToWidth, setFitToWidth] = useState(true);
   const [focusId, setFocusId] = useState(selectedId);
   const scroller = useRef<HTMLDivElement>(null);
   const controls = useRef(new Map<string, SVGGElement | HTMLButtonElement>());
@@ -294,6 +295,17 @@ function CampaignMap({ layout, selectedId, title, onSelect, inspectorId }: {
               {failures.length > 1 ? `Następny błąd (${failures.length})` : "Pokaż błąd"}
             </button>
           ) : null}
+          {!list ? (
+            <button
+              type="button"
+              className="fm-button fm-button--ghost"
+              aria-pressed={fitToWidth}
+              onClick={() => setFitToWidth((prev) => !prev)}
+              data-testid="dag-fit-toggle-btn"
+            >
+              {fitToWidth ? "100%" : "Dopasuj"}
+            </button>
+          ) : null}
           <div className="tl-segmented" role="group" aria-label="Widok kampanii">
             <button type="button" className="tl-segmented__btn" aria-pressed={!list} onClick={() => setList(false)}>Graf</button>
             <button type="button" className="tl-segmented__btn" aria-pressed={list} onClick={() => setList(true)}>Lista</button>
@@ -318,8 +330,9 @@ function CampaignMap({ layout, selectedId, title, onSelect, inspectorId }: {
         ) : (
           <svg
             className="tl-dag-svg"
-            width={layout.width}
-            height={layout.height}
+            width={fitToWidth ? undefined : layout.width}
+            height={fitToWidth ? undefined : layout.height}
+            style={fitToWidth ? { width: "100%", height: "auto" } : undefined}
             viewBox={`0 0 ${layout.width} ${layout.height}`}
             role="group"
             aria-label={`Graf wykonania kampanii ${title}`}

@@ -1,17 +1,26 @@
 import { execFileSync } from "node:child_process";
 
-import type { AuthoringClientId, ScenarioDetailRecord, ScenarioVersionRecord } from "@testlab/contracts";
+import type {
+  AuthoringClientId,
+  ScenarioDetailRecord,
+  ScenarioVersionRecord,
+} from "@testlab/contracts";
 
+import { createAuthenticatedHubClient } from "./auth-client.js";
 import { validateScenarioDirectory } from "./validate.js";
 
 export interface PublishOptions {
-  readonly portalUrl: string;
+  readonly portalUrl?: string;
+  readonly hubUrl?: string;
+  readonly token?: string | null;
+  readonly fetchImpl?: typeof fetch;
   readonly revision?: string | null;
   readonly sessionId?: string | null;
   readonly clientId?: AuthoringClientId;
   readonly author?: string;
   readonly idempotencyKey?: string | null;
   readonly allowDirNameMismatch?: boolean;
+  readonly publishCandidate?: boolean;
 }
 
 export interface PublishResult {
@@ -49,12 +58,30 @@ export async function publishScenarioDirectory(
   const validation = validateScenarioDirectory(dirPath, {
     allowDirNameMismatch: options.allowDirNameMismatch,
   });
-  if (!validation.ok || !validation.manifest || !validation.entrypoint_source) {
-    const details = validation.errors.map((e) => `${e.field}: [${e.code}] ${e.message}`).join("; ");
+  if (
+    !validation.ok ||
+    !validation.manifest ||
+    !validation.manifest_yaml ||
+    !validation.entrypoint_source
+  ) {
+    const details = validation.errors
+      .map((e) => `${e.field}: [${e.code}] ${e.message}`)
+      .join("; ");
     throw new Error(`Walidacja pakietu przed publikacją nie powiodła się: ${details}`);
   }
 
-  const baseUrl = options.portalUrl.replace(/\/+$/, "");
+  const rawHubUrl = (options.hubUrl ?? options.portalUrl ?? "").trim();
+  if (!rawHubUrl) {
+    throw new Error("HUB_URL_REQUIRED: publishScenarioDirectory requires hubUrl or portalUrl.");
+  }
+
+  const hubClient = createAuthenticatedHubClient({
+    hubUrl: rawHubUrl,
+    token: options.token,
+    fetchImpl: options.fetchImpl,
+  });
+
+  const baseUrl = hubClient.hubUrl;
   const manifest = validation.manifest;
   const clientId: AuthoringClientId = options.clientId ?? "codex";
   const author = options.author?.trim() || clientId;
@@ -63,6 +90,15 @@ export async function publishScenarioDirectory(
     options.idempotencyKey?.trim() ||
     `pub-${clientId}-${manifest.scenario_id}-${validation.package_sha256?.slice(0, 16)}`;
 
+  const extraPackageFiles = validation.package_files ?? {
+    [manifest.entrypoint]: validation.entrypoint_source,
+    ...(validation.fixtures ?? {}),
+  };
+  const completePackageFiles: Record<string, string> = {
+    "scenario.yaml": validation.manifest_yaml,
+    ...extraPackageFiles,
+  };
+
   const payload = {
     scenario_id: manifest.scenario_id,
     title: manifest.title,
@@ -70,6 +106,15 @@ export async function publishScenarioDirectory(
     author,
     mode: manifest.mode,
     ...(manifest.mode === "ui" ? { ui_scope: manifest.ui_scope } : {}),
+    ...(manifest.webgl_profile !== undefined ? { webgl_profile: manifest.webgl_profile } : {}),
+    ...(manifest.ui_seed !== undefined ? { ui_seed: manifest.ui_seed } : {}),
+    ...(manifest.ui_stages !== undefined ? { ui_stages: manifest.ui_stages } : {}),
+    ...(manifest.ui_guardian_policy !== undefined
+      ? { ui_guardian_policy: manifest.ui_guardian_policy }
+      : {}),
+    ...(manifest.mode === "solver_headless" && extraPackageFiles["reference.mx3"] !== undefined
+      ? { source_kind: "mx3" as const }
+      : {}),
     entrypoint: manifest.entrypoint,
     target: manifest.target,
     profile: manifest.profile,
@@ -81,39 +126,37 @@ export async function publishScenarioDirectory(
     authoring_session_id: options.sessionId ?? null,
     entrypoint_source: validation.entrypoint_source,
     fixtures: validation.fixtures ?? {},
-    publish_candidate: true,
+    package_files: completePackageFiles,
+    publish_candidate: options.publishCandidate ?? true,
     client_id: clientId,
   };
 
-  // Check if scenario already exists on portal (e.g. operator created a draft in portal UI)
-  const checkRes = await fetch(
-    `${baseUrl}/api/scenarios/${encodeURIComponent(manifest.scenario_id)}`,
-    { headers: { Accept: "application/json" } },
+  const checkRes = await hubClient.fetch(
+    `/api/scenarios/${encodeURIComponent(manifest.scenario_id)}`,
   );
-
   const exists = checkRes.status === 200;
   const targetEndpoint = exists
-    ? `${baseUrl}/api/scenarios/${encodeURIComponent(manifest.scenario_id)}/versions`
-    : `${baseUrl}/api/scenarios`;
+    ? `/api/scenarios/${encodeURIComponent(manifest.scenario_id)}/versions`
+    : `/api/scenarios`;
 
-  const publishRes = await fetch(targetEndpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
+  const publishRes = await hubClient.requestJson<Record<string, unknown>>(
+    "POST",
+    targetEndpoint,
+    payload,
+    {
       "Idempotency-Key": idempotencyKey,
     },
-    body: JSON.stringify(payload),
-  });
+  );
 
-  const text = await publishRes.text();
-  const body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
   if (!publishRes.ok) {
     throw new Error(
-      `Publikacja w portalu nie powiodła się (HTTP ${publishRes.status}): ${String(body.error ?? text)}`,
+      `Publikacja w portalu nie powiodła się (HTTP ${publishRes.status}): ${String(
+        publishRes.data.error ?? JSON.stringify(publishRes.data),
+      )}`,
     );
   }
 
+  const body = publishRes.data;
   const scenario = body.scenario as ScenarioDetailRecord;
   const version = (body.version as ScenarioVersionRecord | undefined) ?? scenario.latest_version;
   const relativeCardUrl =

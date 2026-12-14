@@ -25,11 +25,14 @@ import type {
   FemGpuExecutionReceiptV1,
   FidelityCheckRecord,
   FidelityStatusKind,
+  FunctionalVerdict,
   GpuDeviceDescriptor,
+  GuardianReport,
   ResolvedSolverSpec,
   ScenarioMode,
   StageProvenanceRecord,
   Verdict,
+  VisualHygieneVerdict,
   WorkerClaimAssignment,
   WorkerEventInput,
   WorkerLogLineInput,
@@ -199,6 +202,12 @@ export interface AttemptExecutionResult {
   readonly stages_provenance?: readonly StageProvenanceRecord[] | null;
   readonly fem_gpu_receipt?: FemGpuExecutionReceiptV1 | null;
   readonly fdm_gpu_receipt?: FdmGpuExecutionReceiptV2 | null;
+  readonly functionalVerdict?: FunctionalVerdict | null;
+  readonly visualHygiene?: VisualHygieneVerdict | null;
+  readonly guardianSummary?: GuardianReport | Record<string, unknown> | null;
+  readonly functional_verdict?: FunctionalVerdict | null;
+  readonly visual_hygiene?: VisualHygieneVerdict | null;
+  readonly guardian_summary?: GuardianReport | Record<string, unknown> | null;
   readonly message?: string;
 }
 
@@ -218,6 +227,7 @@ export interface WorkerRunnerLoopOptions {
   readonly leaseTtlS?: number;
   readonly pollIntervalMs?: number;
   readonly heartbeatIntervalMs?: number;
+  readonly canClaim?: () => boolean;
   readonly executor: AttemptExecutor;
   readonly logger?: (entry: Record<string, unknown>) => void;
 }
@@ -237,6 +247,35 @@ function guessContentType(relativePath: string): string {
 
 function defaultLogger(entry: Record<string, unknown>): void {
   console.log(JSON.stringify(entry));
+}
+
+export function materializePackageFile(
+  packageDir: string,
+  relPath: string,
+  content: string,
+): string {
+  const clean = path.posix.normalize(relPath.replace(/\\/g, "/"));
+  if (!clean || clean === "." || clean.startsWith("..") || clean.startsWith("/")) {
+    throw new Error(`Invalid package path '${relPath}'`);
+  }
+  const resolvedRoot = path.resolve(packageDir);
+  const target = path.resolve(resolvedRoot, clean);
+  if (!target.startsWith(`${resolvedRoot}${path.sep}`)) {
+    throw new Error(`Package path escapes sandbox: '${relPath}'`);
+  }
+  mkdirSync(path.dirname(target), { recursive: true });
+  if (clean.toLowerCase().endsWith(".fms") && content.startsWith("base64:")) {
+    const rawBytes = Buffer.from(content.slice("base64:".length).trim(), "base64");
+    writeFileSync(target, rawBytes);
+  } else {
+    writeFileSync(target, content, "utf8");
+  }
+  try {
+    chmodSync(target, 0o444);
+  } catch {
+    // Best-effort read-only flag.
+  }
+  return target;
 }
 
 export class WorkerRunnerLoop {
@@ -314,6 +353,9 @@ export class WorkerRunnerLoop {
    * Returns `true` if an attempt was claimed and processed, `false` if queue had no matching work.
    */
   async runOnce(): Promise<boolean> {
+    if (this.options.canClaim && !this.options.canClaim()) {
+      return false;
+    }
     const gpuDevices = await this.resolveVisibleGpuDevices();
     const assignment = await this.options.client.claimNext({
       worker_id: this.options.workerId,
@@ -391,7 +433,11 @@ export class WorkerRunnerLoop {
 
         const maxConcurrency = this.getEffectiveMaxConcurrency(this.cachedGpuDevices);
         let claimedAny = false;
-        while (!this.stopRequested && this.activeAssignments.size < maxConcurrency) {
+        while (
+          !this.stopRequested &&
+          this.activeAssignments.size < maxConcurrency &&
+          (!this.options.canClaim || this.options.canClaim())
+        ) {
           const assignment = await this.options.client.claimNext({
             worker_id: this.options.workerId,
             worker_type: this.options.workerType,
@@ -529,21 +575,7 @@ export class WorkerRunnerLoop {
         assignment.attempt_id,
       );
       for (const [relPath, content] of Object.entries(pkg.files)) {
-        const clean = path.posix.normalize(relPath.replace(/\\/g, "/"));
-        if (!clean || clean.startsWith("..") || clean.startsWith("/")) {
-          throw new Error(`Invalid package path '${relPath}'`);
-        }
-        const target = path.resolve(packageDir, clean);
-        if (!target.startsWith(`${path.resolve(packageDir)}${path.sep}`)) {
-          throw new Error(`Package path escapes sandbox: '${relPath}'`);
-        }
-        mkdirSync(path.dirname(target), { recursive: true });
-        writeFileSync(target, content, "utf8");
-        try {
-          chmodSync(target, 0o444);
-        } catch {
-          // Best-effort read-only flag.
-        }
+        materializePackageFile(packageDir, relPath, content);
       }
 
       const emitEvent = async (event: WorkerEventInput): Promise<void> => {
@@ -1075,6 +1107,15 @@ export class WorkerRunnerLoop {
           : {}),
         ...(outcome.fdmGpuReceipt !== undefined || outcome.fdm_gpu_receipt !== undefined
           ? { fdm_gpu_receipt: outcome.fdmGpuReceipt ?? outcome.fdm_gpu_receipt }
+          : {}),
+        ...(outcome.functionalVerdict !== undefined || outcome.functional_verdict !== undefined
+          ? { functional_verdict: outcome.functionalVerdict ?? outcome.functional_verdict }
+          : {}),
+        ...(outcome.visualHygiene !== undefined || outcome.visual_hygiene !== undefined
+          ? { visual_hygiene: outcome.visualHygiene ?? outcome.visual_hygiene }
+          : {}),
+        ...(outcome.guardianSummary !== undefined || outcome.guardian_summary !== undefined
+          ? { guardian_summary: outcome.guardianSummary ?? outcome.guardian_summary }
           : {}),
         message: outcome.message,
       });

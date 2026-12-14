@@ -14,9 +14,14 @@ import {
   type NumericCloseAssertion,
   type ScenarioAssertion,
   type ScenarioInputRef,
+  type ScenarioManifestV1,
   type ScenarioMode,
   type StudySourceKind,
+  type UiGuardianPolicy,
+  type UiSeedSpec,
+  type UiStageSpec,
   type ValidationIssue,
+  type WebGlProfile,
 } from "@testlab/contracts";
 import { extractNumericPayloadField } from "@testlab/verification";
 
@@ -82,6 +87,10 @@ export interface VerifyCatalogEntryInput {
   readonly source_kind?: StudySourceKind | string | null;
   readonly inputs?: readonly ScenarioInputRef[] | null;
   readonly assertions?: readonly ScenarioAssertion[] | null;
+  readonly webgl_profile?: WebGlProfile | null;
+  readonly ui_seed?: UiSeedSpec | null;
+  readonly ui_stages?: readonly UiStageSpec[] | null;
+  readonly ui_guardian_policy?: UiGuardianPolicy | null;
 }
 
 function isCatalogTierValue(value: unknown): value is CatalogTier {
@@ -438,7 +447,7 @@ export function verifyCatalogEntryFiles(
     );
   }
 
-  if (Array.isArray(entry.assertions) && entry.assertions.length > 0) {
+  if (Array.isArray(entry.assertions)) {
     const catalogSpec = entry.assertions.map((a) => `${a.assertion_id}:${a.kind}`);
     const manifestSpec = parsedManifest.assertions.map((a) => `${a.assertion_id}:${a.kind}`);
     const sameSequence =
@@ -450,6 +459,51 @@ export function verifyCatalogEntryFiles(
         scenarioId,
         `Niezgodność listy asercji między katalogiem ([${catalogSpec.join(", ")}]) a 'scenario.yaml' ([${manifestSpec.join(", ")}]) w pakiecie '${scenarioId}'.`,
       );
+    }
+  }
+
+  // For mode='ui' packages, fail-closed verify all referenced ui_seed fixture files on disk.
+  const effectiveUiSeed = parsedManifest.ui_seed ?? entry.ui_seed ?? null;
+  if (effectiveUiSeed) {
+    if (effectiveUiSeed.kind === "python_script") {
+      const seedScriptFile = resolveConfinedFile(realScenarioDir, effectiveUiSeed.script_path);
+      if (!seedScriptFile || readFileSync(seedScriptFile, "utf8").trim().length === 0) {
+        throw new CatalogIntegrityError(
+          "CATALOG_MISSING_SCENARIO_PACKAGE",
+          scenarioId,
+          `Pakiet UI '${scenarioId}' wymaga niepustego pliku ui_seed.script_path '${effectiveUiSeed.script_path}'.`,
+        );
+      }
+    } else if (effectiveUiSeed.kind === "fms_archive") {
+      const seedArchiveFile = resolveConfinedFile(realScenarioDir, effectiveUiSeed.archive_path);
+      if (!seedArchiveFile || lstatSync(seedArchiveFile).size === 0) {
+        throw new CatalogIntegrityError(
+          "CATALOG_MISSING_SCENARIO_PACKAGE",
+          scenarioId,
+          `Pakiet UI '${scenarioId}' wymaga niepustego archiwum ui_seed.archive_path '${effectiveUiSeed.archive_path}'.`,
+        );
+      }
+    }
+    if (effectiveUiSeed.workspace_state_path) {
+      const wsFile = resolveConfinedFile(realScenarioDir, effectiveUiSeed.workspace_state_path);
+      if (!wsFile) {
+        throw new CatalogIntegrityError(
+          "CATALOG_MISSING_SCENARIO_PACKAGE",
+          scenarioId,
+          `Pakiet UI '${scenarioId}' odwołuje się do brakującego pliku ui_seed.workspace_state_path '${effectiveUiSeed.workspace_state_path}'.`,
+        );
+      }
+      try {
+        JSON.parse(readFileSync(wsFile, "utf8"));
+      } catch (err) {
+        throw new CatalogIntegrityError(
+          "CATALOG_MISSING_SCENARIO_PACKAGE",
+          scenarioId,
+          `Plik ui_seed.workspace_state_path '${effectiveUiSeed.workspace_state_path}' w '${scenarioId}' zawiera niepoprawny JSON: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
     }
   }
 
@@ -607,6 +661,7 @@ export function hydrateCatalogEntryFromDirectory(
   scenariosDir: string | null,
 ): DeclarativeCatalogEntry {
   let diskFiles: Record<string, string> = {};
+  let diskManifest: ScenarioManifestV1 | null = null;
 
   if (scenariosDir && isSafeScenarioDirName(entry.scenario_id)) {
     const realScenariosRoot = realpathSync(scenariosDir);
@@ -618,10 +673,19 @@ export function hydrateCatalogEntryFromDirectory(
           const realCandidateDir = realpathSync(candidateDir);
           if (realCandidateDir.startsWith(`${realScenariosRoot}${path.sep}`)) {
             diskFiles = collectSafePackageFilesFromDir(realCandidateDir);
+            const manifestPath = resolveConfinedFile(realCandidateDir, "scenario.yaml");
+            if (manifestPath) {
+              try {
+                diskManifest = parseScenarioManifestYaml(readFileSync(manifestPath, "utf8"));
+              } catch {
+                diskManifest = null;
+              }
+            }
           }
         }
       } catch {
         diskFiles = {};
+        diskManifest = null;
       }
     }
   }
@@ -681,6 +745,10 @@ export function hydrateCatalogEntryFromDirectory(
     : undefined;
 
   const catalogTier: CatalogTier = entry.catalog_tier ?? "pr_gate";
+  const webglProfile = entry.webgl_profile ?? diskManifest?.webgl_profile;
+  const uiSeed = entry.ui_seed ?? diskManifest?.ui_seed;
+  const uiStages = entry.ui_stages ?? diskManifest?.ui_stages;
+  const uiGuardianPolicy = entry.ui_guardian_policy ?? diskManifest?.ui_guardian_policy;
 
   return {
     ...entry,
@@ -694,6 +762,10 @@ export function hydrateCatalogEntryFromDirectory(
     ...(sourceKind !== undefined ? { source_kind: sourceKind } : {}),
     ...(studyFamily !== undefined ? { study_family: studyFamily } : {}),
     ...(defaultVariants !== undefined ? { default_variants: defaultVariants } : {}),
+    ...(webglProfile !== undefined ? { webgl_profile: webglProfile } : {}),
+    ...(uiSeed !== undefined ? { ui_seed: uiSeed } : {}),
+    ...(uiStages !== undefined ? { ui_stages: uiStages } : {}),
+    ...(uiGuardianPolicy !== undefined ? { ui_guardian_policy: uiGuardianPolicy } : {}),
   };
 }
 

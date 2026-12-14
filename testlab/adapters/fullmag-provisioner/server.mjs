@@ -68,7 +68,14 @@ export const MODULE_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.m
 
 let mainRepo;
 
-function resolveRunnerContainerForWorker(workerId, { runnerSolverContainer = RUNNER_SOLVER_CONTAINER, runnerUiContainer = RUNNER_UI_CONTAINER } = {}) {
+function resolveRunnerContainerForWorker(
+  workerId,
+  { runnerSolverContainer = RUNNER_SOLVER_CONTAINER, runnerUiContainer = RUNNER_UI_CONTAINER } = {},
+  jobKind = "",
+) {
+  if (jobKind === "ui_recorder_session") {
+    return runnerUiContainer;
+  }
   if (typeof workerId === "string" && workerId.trim().startsWith("runner-solver")) {
     return runnerSolverContainer;
   }
@@ -1004,6 +1011,8 @@ function extractAttemptKey(job) {
     job?.attempt_id,
     job?.payload?.attempt_id,
     job?.payload?.ephemeral_attempt_id,
+    job?.recorder_session_id,
+    job?.payload?.recorder_session_id,
   ];
   for (const c of candidates) {
     if (typeof c === "string" && c.trim().length > 0) {
@@ -1163,7 +1172,7 @@ export async function executeFastRpcJob(job, ctx) {
   }
 }
 
-async function executeCleanupJob(job, ctx) {
+export async function executeCleanupJob(job, ctx) {
   const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
   const claimedBy = typeof job?.claimed_by === "string" && job.claimed_by.trim() ? job.claimed_by.trim() : ctx.claimedBy;
   const attemptKey = extractAttemptKey(job);
@@ -1172,10 +1181,15 @@ async function executeCleanupJob(job, ctx) {
   const ephemeralDir = String(job.ephemeral_dir ?? payload.ephemeral_dir ?? "").trim();
   const attachedNetwork = String(job.attached_network ?? payload.attached_network ?? "").trim();
   const workerId = job.worker_id ?? payload.worker_id;
+  const jobKind = String(job.kind ?? payload.kind ?? "").trim();
   const attachedContainer =
     String(job.attached_container ?? payload.attached_container ?? "").trim() ||
-    resolveRunnerContainerForWorker(workerId, ctx);
+    resolveRunnerContainerForWorker(workerId, ctx, jobKind);
   const slotId = inferSlotIdFromJob(job, ctx.slotPool, ctx.attemptToSlot, attemptKey);
+  const slot = slotId ? ctx.slotPool?.getSlot(slotId) : null;
+  const effectiveAttachedNetwork = attachedNetwork || (slot && slotNetworks(slot.compose_project).find(
+    name => ctx.networkRegistry.getActiveAttempts(attachedContainer, name).includes(networkAttemptId),
+  )) || "";
 
   const logQueue = [];
   const pushLog = (line, stream = "system", stageKey = "execution") => {
@@ -1220,32 +1234,31 @@ async function executeCleanupJob(job, ctx) {
       }
     }
 
-    if (attachedNetwork) {
-      const slot = slotId ? ctx.slotPool?.getSlot(slotId) : null;
-      const isSlotNetwork = slot && slotNetworks(slot.compose_project).includes(attachedNetwork);
-      if ((!isSlotNetwork && !ALLOWED_COMPOSE_NETWORK_RE.test(attachedNetwork)) ||
+    if (effectiveAttachedNetwork) {
+      const isSlotNetwork = slot && slotNetworks(slot.compose_project).includes(effectiveAttachedNetwork);
+      if ((!isSlotNetwork && !ALLOWED_COMPOSE_NETWORK_RE.test(effectiveAttachedNetwork)) ||
           !allowedRunnerContainers.has(attachedContainer)) {
         errors.push(
-          `Odrzucono nieautoryzowane odłączenie kontenera '${attachedContainer}' od sieci '${attachedNetwork}'`,
+          `Odrzucono nieautoryzowane odłączenie kontenera '${attachedContainer}' od sieci '${effectiveAttachedNetwork}'`,
         );
       } else {
         try {
-          const outcome = await ctx.networkRegistry.detach(attachedContainer, attachedNetwork, networkAttemptId);
+          const outcome = await ctx.networkRegistry.detach(attachedContainer, effectiveAttachedNetwork, networkAttemptId);
           detachedNetwork = outcome.disconnectedNow;
           activeNetworkCount = outcome.activeCount;
           if (outcome.disconnectedNow) {
-            pushLog(`[CLEANUP] Odłączono ${attachedContainer} od sieci ${attachedNetwork} (activeCount=0).`);
+            pushLog(`[CLEANUP] Odłączono ${attachedContainer} od sieci ${effectiveAttachedNetwork} (activeCount=0).`);
           } else if (outcome.activeCount > 0) {
             pushLog(
-              `[CLEANUP] Zachowano połączenie ${attachedContainer} z siecią ${attachedNetwork} dla równoległych prób Multi-GPU (activeCount=${outcome.activeCount}).`,
+              `[CLEANUP] Zachowano połączenie ${attachedContainer} z siecią ${effectiveAttachedNetwork} dla równoległych prób Multi-GPU (activeCount=${outcome.activeCount}).`,
             );
           } else {
-            pushLog(`[CLEANUP] Kontener ${attachedContainer} nie był już podłączony do sieci ${attachedNetwork}.`);
+            pushLog(`[CLEANUP] Kontener ${attachedContainer} nie był już podłączony do sieci ${effectiveAttachedNetwork}.`);
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(msg);
-          pushLog(`[CLEANUP] Błąd odłączania sieci ${attachedNetwork}: ${msg}`, "stderr");
+          pushLog(`[CLEANUP] Błąd odłączania sieci ${effectiveAttachedNetwork}: ${msg}`, "stderr");
         }
       }
     }
@@ -1296,7 +1309,7 @@ async function executeCleanupJob(job, ctx) {
       slot_state: releasedSlotState,
       ephemeral_dir: ephemeralDir || null,
       backend_container: containerName || null,
-      attached_network: attachedNetwork || null,
+      attached_network: effectiveAttachedNetwork || null,
       attached_container: attachedContainer || null,
     };
     await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
@@ -1474,7 +1487,7 @@ async function executeReconcileJob(job, ctx) {
   }
 }
 
-async function executeBuildUpOrExecJob(job, ctx) {
+export async function executeBuildUpOrExecJob(job, ctx) {
   const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
   const mode = String(job.mode ?? payload.mode ?? "reuse_or_build").trim();
   if (mode === "cleanup") return executeCleanupJob(job, ctx);
@@ -1826,8 +1839,9 @@ async function executeBuildUpOrExecJob(job, ctx) {
     const needsFrontend = (job.needs_frontend ?? payload.needs_frontend) !== false;
     const gpuAccess = String(job.gpu_access ?? payload.gpu_access ?? "auto").trim();
     const workerId = job.worker_id ?? payload.worker_id;
+    const jobKind = String(job.kind ?? payload.kind ?? "").trim();
     const attemptKey = extractAttemptKey(job) || String(job.job_id);
-    const runnerContainer = resolveRunnerContainerForWorker(workerId, ctx);
+    const runnerContainer = resolveRunnerContainerForWorker(workerId, ctx, jobKind);
 
     // Pinned commit SHA runs use the bounded `SlotPoolManager` (`valid-slot-1..K`) instead of mutating
     // `master` or leaking `_valid-*` directories.

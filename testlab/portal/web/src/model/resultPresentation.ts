@@ -3,8 +3,8 @@ import type { CampaignDagNodeRecord, SolverDevice } from "@testlab/contracts";
 export function formatCommitOrRunKey(key: string | null | undefined): string {
   const value = key?.trim();
   if (!value) return "—";
-  if (!value.startsWith("run:")) return value.slice(0, 8);
-  const id = value.slice(4).replace(/^run_/, "");
+  if (!value.startsWith("run:")) return value.replace(/\.+$/, "").slice(0, 8) || "—";
+  const id = value.replace(/^(?:run:)+/, "").replace(/^run_/, "");
   return id ? `Próba ${id.slice(0, 8)}` : "—";
 }
 

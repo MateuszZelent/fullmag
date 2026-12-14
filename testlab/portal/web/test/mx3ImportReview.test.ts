@@ -27,6 +27,8 @@ test("the nine existing cube references survive repeated imports without duplica
   });
   const incoming = mx3.buildNumericAssertionsFromMx3Expects(inputs, "s1");
   const before = draft.toEditableRows(saved);
+  const numericRows = saved.map(row => draft.createEditableAssertionRow(row));
+  assert.deepEqual(draft.refreshDefinitionCriteria(numericRows, "s1", incoming), numericRows);
   const once = draft.refreshDefinitionCriteria(before, "s1", incoming);
   const twice = draft.refreshDefinitionCriteria(once, "s1", incoming);
   assert.deepEqual(twice, before);
@@ -45,7 +47,11 @@ test("a repeat import of the same expression retains the saved reference and nor
     reference: { field: "reference_kxx", sha256: "a".repeat(64), source: "fixture" },
   };
   const current = draft.toEditableRows([saved]);
-  const next = draft.refreshDefinitionCriteria(current, "solve", incoming);
+  const stale = draft.applyMx3SourceEditToCriteria(current, "updated", "original");
+  assert.equal(stale[0]!.staleFromMx3, true);
+  const next = draft.refreshDefinitionCriteria(stale, "solve", incoming);
+  assert.equal(next[0]!.staleFromMx3, false);
+  assert.deepEqual(draft.replacedMx3Criteria([{ ...current[0]!, atol: 5e-4, rtol: 0 }], next), []);
   assert.deepEqual(draft.buildAssertionsFromEditable(next), [saved]);
   assert.deepEqual(draft.replacedMx3Criteria(current, next), []);
 });

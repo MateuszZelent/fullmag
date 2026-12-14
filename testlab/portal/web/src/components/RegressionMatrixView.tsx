@@ -15,15 +15,18 @@ import type {
   RegressionMatrixCell,
   RegressionMatrixResponse,
   ScenarioFreshnessStatus,
+  ScenarioRecord,
   TestLevel,
 } from "@testlab/contracts";
 import { testlabApi, type RemoteStatusResponse } from "../api/client";
 import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import {
+  filterScenariosV2,
   formatUtcDateTime,
   laneLabel,
   matrixSummaryFromCatalog,
   selectMatrixReruns,
+  summarizeFreshnessCounts,
   type FreshnessSummaryCounts,
   productAreaLabel,
   shortSha,
@@ -41,7 +44,9 @@ export interface MatrixRunSelection {
 }
 
 export interface RegressionMatrixViewProps {
-  readonly catalogCounts: FreshnessSummaryCounts | null;
+  readonly freshnessSummary?: FreshnessSummaryCounts | null;
+  readonly catalogCounts?: FreshnessSummaryCounts | null;
+  readonly scenarios?: readonly ScenarioRecord[];
   readonly remoteStatus: RemoteStatusResponse | null;
   readonly syncingRemote: boolean;
   readonly rerunningImpacted: boolean;
@@ -133,9 +138,44 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
   const availableBranches = props.remoteStatus?.branches ?? [];
   const headRef = branch === "master" ? props.remoteStatus?.master :
     availableBranches.find(ref => ref.ref_name === branch);
+  const effectiveFreshnessSummary = props.freshnessSummary ?? props.catalogCounts ?? null;
   const unfilteredMaster = branch === "master" && !testLevel && !productArea && !purpose && !lane;
-  const summary = matrix?.summary ?? (unfilteredMaster ? matrixSummaryFromCatalog(props.catalogCounts) : null);
-  const rerunIds = readOnly ? [] : selectMatrixReruns(visibleRows, includeNeverRun);
+  const filteredCatalogScenarios = useMemo(() => {
+    if (branch !== "master" || !props.scenarios) return null;
+    const base = filterScenariosV2(props.scenarios, {
+      testLevel: testLevel || undefined,
+      productArea: productArea || undefined,
+      purpose: purpose || undefined,
+    });
+    return lane ? base.filter((sc) => sc.requested_lane === lane) : base;
+  }, [branch, lane, productArea, props.scenarios, purpose, testLevel]);
+  const fallbackCatalogSummary = unfilteredMaster
+    ? matrixSummaryFromCatalog(effectiveFreshnessSummary)
+    : filteredCatalogScenarios
+      ? matrixSummaryFromCatalog(summarizeFreshnessCounts(filteredCatalogScenarios))
+      : null;
+  const summary = matrix?.summary ?? fallbackCatalogSummary;
+  const fallbackRerunIds = useMemo(() => {
+    if (readOnly || matrix || !filteredCatalogScenarios) return [];
+    const matchingStatus = filteredCatalogScenarios.filter((sc) => {
+      if (!freshnessFilter) return true;
+      const st = sc.freshness?.status ?? "never_run";
+      if (freshnessFilter === "untested") return st === "never_run" || st === "unknown";
+      return st === freshnessFilter;
+    });
+    return matchingStatus
+      .filter(
+        (sc) =>
+          sc.freshness?.status === "needs_rerun" ||
+          (includeNeverRun && (sc.freshness?.status ?? "never_run") === "never_run"),
+      )
+      .map((sc) => sc.scenario_id);
+  }, [filteredCatalogScenarios, freshnessFilter, includeNeverRun, matrix, readOnly]);
+  const rerunIds = readOnly
+    ? []
+    : matrix
+      ? selectMatrixReruns(visibleRows, includeNeverRun)
+      : fallbackRerunIds;
   const rerunActionCount = rerunIds.length;
 
   return (
@@ -215,8 +255,11 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               className="fm-button fm-button--primary"
               style={{ paddingInline: 14 }}
               disabled={props.rerunningImpacted || rerunActionCount === 0}
-              onClick={() => matrix && setSelection({
-                refName: branch, includeNeverRun, ids: rerunIds, head: matrix.remote_head_sha,
+              onClick={() => rerunActionCount > 0 && setSelection({
+                refName: branch,
+                includeNeverRun,
+                ids: rerunIds,
+                head: matrix?.remote_head_sha ?? headRef?.commit_sha ?? null,
               })}
               data-testid="matrix-rerun-impacted-btn"
             >
@@ -224,7 +267,7 @@ export function RegressionMatrixView(props: RegressionMatrixViewProps) {
               <span>
                 {props.rerunningImpacted
                   ? "Kolejkowanie…"
-                  : matrix ? `Uruchom widoczne testy (${rerunActionCount})` : "Uruchom widoczne testy"}
+                  : (matrix || summary) ? `Uruchom widoczne testy (${rerunActionCount})` : "Uruchom widoczne testy"}
               </span>
             </button>
           </div>}

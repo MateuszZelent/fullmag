@@ -311,7 +311,12 @@ test("loads all Release Gate v1 4-lane physics scenarios from disk with valid sh
     assert.equal(rendered.blocked_simulations, 0, `Unexpected blocked variants in ${id}`);
   }
 
-  for (const removedStub of ["mumag-sp4-fdm-cpu", "mumag-sp4-fdm-gpu", "mumag-sp4-fem-cpu"]) {
+  for (const removedStub of [
+    "mumag-sp4-fdm-cpu",
+    "mumag-sp4-fdm-gpu",
+    "mumag-sp4-fem-cpu",
+    "control-room-workspace-smoke",
+  ]) {
     assert.equal(
       catalog.scenarios.some((s) => s.scenario_id === removedStub),
       false,
@@ -319,12 +324,15 @@ test("loads all Release Gate v1 4-lane physics scenarios from disk with valid sh
     );
   }
 
-  const uiSmoke = catalog.scenarios.find((s) => s.scenario_id === "control-room-workspace-smoke");
-  assert.ok(uiSmoke);
-  assert.equal(uiSmoke.catalog_tier, "exploratory");
-  const uiPurposes = (uiSmoke.purposes ?? []) as string[];
-  assert.equal(uiPurposes.includes("pr_gate"), false);
-  assert.equal(uiPurposes.includes("release_gate"), false);
+  const uiPrSmoke = catalog.scenarios.find((s) => s.scenario_id === "fullmag-control-room-smoke");
+  assert.ok(uiPrSmoke);
+  assert.equal(uiPrSmoke.catalog_tier, "pr_gate");
+  assert.deepEqual(uiPrSmoke.purposes, ["smoke", "pr_gate", "regression"]);
+
+  const uiReleaseE2e = catalog.scenarios.find((s) => s.scenario_id === "control-room-workspace-e2e");
+  assert.ok(uiReleaseE2e);
+  assert.equal(uiReleaseE2e.catalog_tier, "release_gate");
+  assert.deepEqual(uiReleaseE2e.purposes, ["regression", "release_gate"]);
 
   // Sync full catalog into TestLabStore: all release_gate & pr_gate entries become active/qualified,
   // while exploratory without-package entry stays unqualified draft, and re-sync is strictly idempotent.
@@ -372,12 +380,47 @@ test("loads all Release Gate v1 4-lane physics scenarios from disk with valid sh
 
     assert.ok(CatalogIntegrityError.prototype instanceof Error);
 
-    const smokeStored = store.getScenario("control-room-workspace-smoke");
-    assert.ok(smokeStored);
-    assert.equal(smokeStored.catalog_tier, "exploratory");
-    assert.notEqual(smokeStored.status, "active");
-    assert.equal(smokeStored.active_version_id, null);
-    assert.notEqual(smokeStored.latest_version.qualification_status, "qualified");
+    for (const [uiId, expectedTier] of [
+      ["fullmag-control-room-smoke", "pr_gate"],
+      ["control-room-workspace-e2e", "release_gate"],
+    ] as const) {
+      const uiStored = store.getScenario(uiId);
+      assert.ok(uiStored);
+      assert.equal(uiStored.catalog_tier, expectedTier);
+      assert.equal(uiStored.status, "active");
+      assert.equal(uiStored.active_version_id, uiStored.latest_version_id);
+      assert.equal(uiStored.latest_version.qualification_status, "qualified");
+    }
+
+    // Any exploratory catalog entry lacking an on-disk package must still remain an unqualified draft.
+    store.syncDeclarativeCatalog([
+      {
+        scenario_id: "exploratory-no-package-draft",
+        title: "Exploratory Draft Without Package",
+        goal: "Ensure exploratory fileless entry never auto-qualifies.",
+        mode: "ui",
+        ui_scope: "interface_only",
+        target: "fullmag-control-room",
+        profile: "fullmag-chromium",
+        catalog_tier: "exploratory",
+        steps: [{ step_id: "open", action: "Open workspace" }],
+        assertions: [
+          {
+            assertion_id: "main_ok",
+            step_id: "open",
+            kind: "ui.visible",
+            locator: { role: "main" },
+            expected: true,
+          },
+        ],
+      },
+    ]);
+    const exploratoryStored = store.getScenario("exploratory-no-package-draft");
+    assert.ok(exploratoryStored);
+    assert.equal(exploratoryStored.catalog_tier, "exploratory");
+    assert.notEqual(exploratoryStored.status, "active");
+    assert.equal(exploratoryStored.active_version_id, null);
+    assert.notEqual(exploratoryStored.latest_version.qualification_status, "qualified");
   });
 });
 

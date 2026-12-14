@@ -25,7 +25,16 @@
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
     },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
     "title": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 160
+    },
+    "name": {
       "type": "string",
       "minLength": 2,
       "maxLength": 160
@@ -60,6 +69,28 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 86400
+    },
+    "webgl_profile": {
+      "type": "string",
+      "enum": ["swiftshader", "nvidia_egl"]
+    },
+    "ui_seed": {
+      "$ref": "#/$defs/uiSeed"
+    },
+    "ui_stages": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/uiStage" }
+    },
+    "ui_guardian_policy": {
+      "$ref": "#/$defs/uiGuardianPolicy"
+    },
+    "functional_verdict": {
+      "type": "string",
+      "enum": ["passed", "failed", "incomplete"]
+    },
+    "visual_hygiene": {
+      "type": "string",
+      "enum": ["clean", "warning", "failed", "not_applicable"]
     },
     "inputs": {
       "type": "array",
@@ -254,7 +285,15 @@
     {
       "if": { "properties": { "mode": { "const": "solver_headless" } } },
       "then": {
-        "not": { "required": ["ui_scope"] },
+        "not": {
+          "anyOf": [
+            { "required": ["ui_scope"] },
+            { "required": ["webgl_profile"] },
+            { "required": ["ui_seed"] },
+            { "required": ["ui_stages"] },
+            { "required": ["ui_guardian_policy"] }
+          ]
+        },
         "properties": {
           "entrypoint": { "const": "scenario.py" }
         }
@@ -282,6 +321,330 @@
           }
         }
       ]
+    },
+    "safePackageRelativePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 260,
+      "pattern": "^(?!/)(?![a-zA-Z]:)(?!.*\\\\)(?!.*://)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*(?:^|/)\\.(?:/|$))[^\\u0000]+$"
+    },
+    "uiSeed": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "empty_workspace" },
+            "workspace_state_path": { "$ref": "#/$defs/safePackageRelativePath" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "script_path"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "python_script" },
+            "script_path": { "$ref": "#/$defs/safePackageRelativePath" },
+            "workspace_state_path": { "$ref": "#/$defs/safePackageRelativePath" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "archive_path"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "fms_archive" },
+            "archive_path": { "$ref": "#/$defs/safePackageRelativePath" },
+            "restore_mode": { "type": "string", "enum": ["replace_project", "resume"] },
+            "workspace_state_path": { "$ref": "#/$defs/safePackageRelativePath" }
+          }
+        }
+      ]
+    },
+    "semanticTargetLocator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["strategy", "action_id"],
+          "additionalProperties": false,
+          "properties": {
+            "strategy": { "const": "action_id" },
+            "action_id": { "type": "string", "minLength": 1 },
+            "scope": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["strategy", "command_id"],
+          "additionalProperties": false,
+          "properties": {
+            "strategy": { "const": "command_id" },
+            "command_id": { "type": "string", "minLength": 1 },
+            "scope": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["strategy"],
+          "anyOf": [{ "required": ["label"] }, { "required": ["node_id"] }],
+          "additionalProperties": false,
+          "properties": {
+            "strategy": { "const": "scene_node" },
+            "label": { "type": "string", "minLength": 1 },
+            "node_id": { "type": "string", "minLength": 1 },
+            "node_kind": { "type": "string", "minLength": 1 },
+            "path": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "scope": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["strategy", "testid"],
+          "additionalProperties": false,
+          "properties": {
+            "strategy": { "const": "scoped_testid" },
+            "testid": { "type": "string", "minLength": 1 },
+            "scope": { "type": "string", "minLength": 1 },
+            "slot": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["strategy", "role"],
+          "additionalProperties": false,
+          "properties": {
+            "strategy": { "const": "aria_role" },
+            "role": { "type": "string", "minLength": 1 },
+            "name": { "type": "string", "minLength": 1 },
+            "exact": { "type": "boolean" },
+            "scope": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["strategy", "label"],
+          "additionalProperties": false,
+          "properties": {
+            "strategy": { "const": "form_label" },
+            "label": { "type": "string", "minLength": 1 },
+            "exact": { "type": "boolean" },
+            "scope": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["strategy", "selector"],
+          "additionalProperties": false,
+          "properties": {
+            "strategy": { "const": "css_fallback" },
+            "selector": { "type": "string", "minLength": 1 },
+            "warning_reason": { "type": "string", "minLength": 1 },
+            "scope": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "viewport3dCameraSnapshot": {
+      "type": "object",
+      "required": ["position", "target", "up"],
+      "additionalProperties": false,
+      "properties": {
+        "position": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+        "target": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+        "up": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+        "zoom": { "type": "number", "exclusiveMinimum": 0 },
+        "projection": { "type": "string", "minLength": 1 }
+      }
+    },
+    "uiAction": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "click",
+            "double_click",
+            "hover",
+            "press_key",
+            "fill_text",
+            "numeric_commit",
+            "numeric_draft_typing",
+            "inspector_apply",
+            "codemirror_set",
+            "codemirror_set_doc",
+            "codemirror_replace_range",
+            "select_option",
+            "toggle_switch",
+            "file_upload",
+            "viewport3d_pick",
+            "viewport3d_orbit",
+            "noop_seal"
+          ]
+        },
+        "target": { "$ref": "#/$defs/semanticTargetLocator" },
+        "camera_pose": { "$ref": "#/$defs/viewport3dCameraSnapshot" },
+        "fixture_path": { "$ref": "#/$defs/safePackageRelativePath" }
+      }
+    },
+    "stageBarrier": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "scene_revision_advance" },
+            "min_delta": { "type": "integer", "minimum": 1 },
+            "timeout_ms": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "mesh_build_completed" },
+            "timeout_ms": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "simulation_run_completed" },
+            "command_kind": { "type": "string", "minLength": 1 },
+            "timeout_ms": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "field_revision_rendered" },
+            "min_frames": { "type": "integer", "minimum": 1 },
+            "timeout_ms": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "workspace_state_settled" },
+            "resource": {
+              "type": "string",
+              "enum": ["selection", "layout", "ribbon", "visualization"]
+            },
+            "timeout_ms": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "project_lifecycle_state" },
+            "expected_state": { "type": "string", "minLength": 1 },
+            "expect_no_session": { "type": "boolean" },
+            "timeout_ms": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
+    },
+    "uiStageAssertion": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "dom_text_contains",
+            "dom_visible",
+            "dom_value_equals",
+            "dom_attribute_equals",
+            "viewport_3d_healthy",
+            "echarts_non_empty",
+            "inspector_clean"
+          ]
+        },
+        "target": { "$ref": "#/$defs/semanticTargetLocator" }
+      }
+    },
+    "uiStage": {
+      "type": "object",
+      "required": [
+        "stage_id",
+        "title",
+        "setup_actions",
+        "seal_action",
+        "barriers",
+        "assertions",
+        "guardian_checkpoint"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "stage_id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "setup_actions": { "type": "array", "items": { "$ref": "#/$defs/uiAction" } },
+        "seal_action": { "$ref": "#/$defs/uiAction" },
+        "barriers": { "type": "array", "items": { "$ref": "#/$defs/stageBarrier" } },
+        "assertions": { "type": "array", "items": { "$ref": "#/$defs/uiStageAssertion" } },
+        "guardian_checkpoint": { "type": "string", "enum": ["none", "quick", "full_matrix"] },
+        "notes": { "type": "string", "maxLength": 2000 }
+      }
+    },
+    "uiGuardianPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "quick_on_every_stage": { "type": "boolean" },
+        "full_matrix_stages": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" }
+        },
+        "viewports": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^([2-9]\\d{2}|[1-9]\\d{3,})x([2-9]\\d{2}|[1-9]\\d{3,})$"
+          }
+        },
+        "themes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "enum": ["dark", "light"] }
+        },
+        "check_reduced_transparency": { "type": "boolean" },
+        "fail_on_warning": { "type": "boolean" },
+        "expected_console_errors": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "expected_http_errors": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              {
+                "type": "object",
+                "required": ["path_pattern", "status"],
+                "additionalProperties": false,
+                "properties": {
+                  "method": { "type": "string", "minLength": 1 },
+                  "path_pattern": { "type": "string", "minLength": 1 },
+                  "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+                  "max_count": { "type": "integer", "minimum": 1 }
+                }
+              }
+            ]
+          }
+        }
+      }
     }
   }
 }
