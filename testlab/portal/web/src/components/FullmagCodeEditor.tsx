@@ -207,12 +207,7 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
     return () => { active = false; };
   }, [language, languageCompartment]);
 
-  const enablePythonDsl = useMemo(
-    () =>
-      shouldEnableFullmagPythonDsl(language) &&
-      (!fileLabel || shouldEnableFullmagPythonDsl(fileLabel)),
-    [fileLabel, language],
-  );
+  const enablePythonDsl = useMemo(() => shouldEnableFullmagPythonDsl(language), [language]);
 
   useEffect(() => {
     viewRef.current?.dispatch({

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { ApiClientError, testlabApi } from "../src/api/client.ts";
@@ -9,7 +10,7 @@ import {
 } from "../src/model/draftFormModel.ts";
 import { computeQueueVirtualWindow, QUEUE_MAX_DOM_ROWS } from "../src/model/runQueue.ts";
 import { describeDevice } from "../src/model/resultPresentation.ts";
-import { summarizePlanWorkers } from "../src/model/studyPlan.ts";
+import { summarizePlanWorkers, workerLabel } from "../src/model/studyPlan.ts";
 import {
   formatCheckoutGroupBadge,
   resolveChannelDisplayDevice,
@@ -183,6 +184,34 @@ test("summarizePlanWorkers namespaces environment names and deduplicates identic
       job_count: 5,
     },
   ]);
+
+  const oracleContainerLabel = workerLabel(
+    "env-mumax3-oracle",
+    "MuMax3 Oracle container (CUDA GPU)",
+  );
+  assert.ok(
+    oracleContainerLabel.startsWith("MuMax3 Oracle · "),
+    `Expected canonical "MuMax3 Oracle · " prefix, got: ${oracleContainerLabel}`,
+  );
+  assert.equal(
+    oracleContainerLabel,
+    "MuMax3 Oracle · MuMax3 Oracle container (CUDA GPU)",
+  );
+  assert.equal(
+    workerLabel("env-mumax3-oracle", "MuMax3 Oracle · eos (RTX 3080)"),
+    "MuMax3 Oracle · eos (RTX 3080)",
+  );
+});
+
+test("FullmagCodeEditor derives enablePythonDsl strictly from language so fileLabel display fallbacks keep dslCompartment stable", () => {
+  const editorSrc = readFileSync(
+    new URL("../src/components/FullmagCodeEditor.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    editorSrc,
+    /const\s+enablePythonDsl\s*=\s*useMemo\(\s*\(\)\s*=>\s*shouldEnableFullmagPythonDsl\(language\)\s*,\s*\[language\]\s*,?\s*\);/,
+  );
 });
 
 test("resolveChannelDisplayDevice preserves unconfirmed requested_device notice while promoting runtime VRAM/GPU evidence (B-04, P3-R2)", () => {

@@ -148,7 +148,7 @@ export function workerLabel(
   const envName = labels[environment] ?? customName ?? environment;
   const cleanWorker = worker.trim();
   if (!cleanWorker) return `${envName} · bez wskazania`;
-  if (cleanWorker.toLowerCase().startsWith(envName.toLowerCase())) return cleanWorker;
+  if (cleanWorker.toLowerCase().startsWith(`${envName.toLowerCase()} · `)) return cleanWorker;
   return `${envName} · ${cleanWorker}`;
 }
 
