@@ -153,6 +153,17 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-application', '--lib', 'script_imported_run'),
         ),
+        "magnetoelastic-contracts": tuple(
+            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '-p', package, '--lib', '--', *filters)
+            for package, filters in (
+                ('fullmag-authoring', ('mechanical_constraints_drives_and_interfaces',
+                                       'scene_mechanics_survive_builder', 'magnetoelastic')),
+                ('fullmag-engine', ('elastic_pk1_snapshot_tests', 'magnetoelastic::tests')),
+                ('fullmag-plan', ('magnetoelastic', 'explicit_stage_mechanics_none')),
+            )
+        ),
         "time-expression-contracts": (
             ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',

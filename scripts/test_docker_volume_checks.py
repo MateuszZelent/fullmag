@@ -749,7 +749,8 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                          ['--source-root', '/selected', '--scope', 'frontend-field-map'])
 
     def test_dispatches_closed_material_and_authoring_scopes(self):
-        for scope in ('fdm-cuda-single-layer', 'static-field-probes', 'authoring-contracts', 'material-library-contracts',
+        for scope in ('fdm-cuda-single-layer', 'static-field-probes', 'authoring-contracts', 'magnetoelastic-contracts',
+                      'material-library-contracts',
                       'material-library-python-contracts', 'frontend-materials', 'frontend-materials-full'):
             with self.subTest(scope=scope):
                 recipe = ('python "/ignored/scripts/docker_volume_checks.py" '
