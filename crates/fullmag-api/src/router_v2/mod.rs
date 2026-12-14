@@ -23,6 +23,38 @@ use crate::error::ApiError;
 use crate::types::{AppState, EigenModeQuery};
 
 pub fn build_v2_router() -> Router<Arc<AppState>> {
+    let mut router = Router::new();
+    router = router.merge(build_platform_and_fs_routes());
+    router = router.merge(build_session_and_model_core_routes());
+    router = router.merge(build_analysis_postprocessing_routes());
+    router = router.merge(build_sessionless_analysis_routes());
+    router = router.merge(build_model_physics_and_transport_routes());
+    router = router.merge(build_model_geometry_and_object_routes());
+    router = router.merge(build_model_script_and_drive_routes());
+    router = router.merge(build_meshing_routes());
+    router = router.merge(build_simulation_and_stage_routes());
+    router = router.merge(build_data_domain_routes());
+    router = router.merge(build_data_planar_and_slice_routes());
+    router = router.merge(build_data_table_and_antenna_routes());
+    router = router.merge(build_visualization_and_workspace_routes());
+    router = router.merge(build_session_analysis_frequency_routes());
+    router = router.merge(build_session_analysis_result_routes());
+    router = router.merge(build_persistence_core_routes());
+    router = router.merge(build_persistence_solution_and_diagnostic_routes());
+
+    router
+        .layer(axum::middleware::from_fn(
+            middleware::request_id::request_id_middleware,
+        ))
+        .layer(axum::middleware::from_fn(
+            middleware::version::contract_version_middleware,
+        ))
+        .layer(axum::middleware::from_fn(
+            middleware::session_scope::session_scope_middleware,
+        ))
+}
+
+fn build_platform_and_fs_routes() -> Router<Arc<AppState>> {
     let (microlab_session_routes, microlab_workspace_routes) =
         handlers::platform::microlab::routes::<Arc<AppState>>();
 
@@ -128,6 +160,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/platform/docs/asyncapi",
             get(handlers::platform::get_asyncapi_docs),
         )
+}
+
+fn build_session_and_model_core_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions",
             get(list_sessions).post(handlers::sessions::create),
@@ -238,6 +274,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/model/planar-monitors/:monitor_id/duplicate",
             post(handlers::model::duplicate_planar_monitor),
         )
+}
+
+fn build_analysis_postprocessing_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/analysis/references/analytic-models",
             get(handlers::analysis::list_analytic_reference_models),
@@ -318,6 +358,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/analysis/postprocessing/als-baseline",
             post(handlers::analysis::run_postprocessing_als_baseline),
         )
+}
+
+fn build_sessionless_analysis_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/analysis/runs",
             get(handlers::analysis::list_analysis_runs),
@@ -427,6 +471,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_analysis_sidecar)
                 .put(handlers::analysis::put_analysis_sidecar),
         )
+}
+
+fn build_model_physics_and_transport_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/model/frozen-spins",
             get(handlers::model::list_frozen_spins)
@@ -550,6 +598,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
                 .patch(handlers::model::patch_oersted_field)
                 .delete(handlers::model::delete_oersted_field),
         )
+}
+
+fn build_model_geometry_and_object_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/model/geometry/capabilities",
             get(handlers::model::get_authoring_geometry_capabilities),
@@ -641,6 +693,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/model/universe/fit",
             post(handlers::model::fit_authoring_universe),
         )
+}
+
+fn build_model_script_and_drive_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/model/script",
             get(handlers::model::get_authoring_script_source),
@@ -761,6 +817,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/model/regions/:region_id",
             patch(handlers::model::patch_authoring_region),
         )
+}
+
+fn build_meshing_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/meshing/capabilities",
             get(handlers::meshing::get_mesh_capabilities),
@@ -905,6 +965,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/meshing/meshes/interfaces/:interface_id/report",
             get(handlers::meshing::get_mesh_interface_report),
         )
+}
+
+fn build_simulation_and_stage_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/simulation/commands",
             get(handlers::simulation::get_command_status)
@@ -1012,6 +1076,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/simulation/objects/:object_id/metrics",
             get(handlers::simulation::get_object_metrics),
         )
+}
+
+fn build_data_domain_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/data/quantities",
             get(handlers::data::get_quantities_catalog),
@@ -1104,6 +1172,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/data/fields/:quantity_id/samples/vector",
             get(handlers::data::get_field_vector),
         )
+}
+
+fn build_data_planar_and_slice_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/data/fields/:quantity_id/planar-monitors/:monitor_id/meta",
             get(handlers::data::get_planar_field_meta),
@@ -1212,6 +1284,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/data/fields/:quantity_id/samples/slice/arrows",
             get(handlers::data::get_field_slice_arrows),
         )
+}
+
+fn build_data_table_and_antenna_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/data/scalars",
             get(handlers::data::get_scalars),
@@ -1288,6 +1364,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/data/antenna/source-spectra/:output_id/payloads/:payload_kind",
             get(handlers::data::get_antenna_source_spectrum_payload),
         )
+}
+
+fn build_visualization_and_workspace_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/visualization/display",
             get(handlers::visualization::get_display)
@@ -1438,6 +1518,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/workspace/browse",
             get(handlers::workspace_items::browse_directory),
         )
+}
+
+fn build_session_analysis_frequency_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/analysis/eigenmodes/spectrum",
             get(handlers::analysis::get_spectrum),
@@ -1578,6 +1662,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/analysis/frequency-domain/response/field/:frequency_index/meta",
             get(handlers::analysis::get_frequency_domain_response_field_meta),
         )
+}
+
+fn build_session_analysis_result_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/analysis/results/runs/:run_id/datasets",
             get(handlers::analysis::get_analysis_result_dataset_catalog),
@@ -1694,6 +1782,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/analysis/hysteresis/:stage_id/steps/:point_id/settle-trace",
             get(handlers::analysis::get_settle_trace),
         )
+}
+
+fn build_persistence_core_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/sessions/current/persistence/checkpoints",
             get(handlers::persistence::list_checkpoints)
@@ -1816,6 +1908,10 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/persistence/projects/:project_id/runs/:run_id",
             get(handlers::persistence::projects::get_run),
         )
+}
+
+fn build_persistence_solution_and_diagnostic_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/v2/persistence/projects/:project_id/runs/:run_id/antenna-inspections/:step_id/payloads/:payload_kind",
             get(handlers::data::accepted_antenna_payload::get_accepted_antenna_payload),
@@ -1940,15 +2036,6 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
             "/v2/sessions/current/diagnostics/engine-log",
             get(handlers::diagnostics::get_engine_log),
         )
-        .layer(axum::middleware::from_fn(
-            middleware::request_id::request_id_middleware,
-        ))
-        .layer(axum::middleware::from_fn(
-            middleware::version::contract_version_middleware,
-        ))
-        .layer(axum::middleware::from_fn(
-            middleware::session_scope::session_scope_middleware,
-        ))
 }
 
 async fn get_v2_index() -> Json<Value> {
