@@ -51,7 +51,7 @@ def hashes(): return {name:hashlib.sha256((source/name).read_bytes()).hexdigest(
 try:
     if hashes()!=expected: raise ValueError('retirement helper sources differ')
 except (OSError,ValueError):
-    print('fullmag.retirement-helper-source-rejected.v1')
+    sys.stdout.buffer.write(b'fullmag.retirement-helper-source-rejected.v1\\n')
     sys.exit(78)
 sys.path.insert(0,str(source))
 from backend_group_retirement import retire

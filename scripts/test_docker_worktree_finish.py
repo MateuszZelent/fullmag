@@ -66,6 +66,10 @@ class WorktreeFinishTests(unittest.TestCase):
             command[index] = command[index].replace('/opt/fullmag', packaged.as_posix()).replace(
                 '/control/cache-retirement/group-intents', (root / 'intents').as_posix())
             self.assertIn((root / 'intents').as_posix(), command[index])
+            # Reproduce Windows text translation on every test runner. The refusal
+            # handshake is a byte protocol, including its single LF terminator.
+            if fault in ('missing', 'mismatch'):
+                command[index] = "import sys; sys.stdout.reconfigure(newline='\\r\\n')\n" + command[index]
             return subprocess.run([sys.executable, *command[1:]], capture_output=True, check=False)
 
         def helper(command, *, name):
