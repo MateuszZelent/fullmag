@@ -103,7 +103,7 @@ export function MicroLabQueuePanel({ queue, refresh }: Props) {
             </label>
             <label>
               CPUs
-              <Input name="num_cpus" type="number" defaultValue={5} min={1} max={32} required />
+              <Input name="num_cpus" type="number" defaultValue={5} min={remote ? 4 : 1} max={32} required />
             </label>
             <label>
               RAM (GB)

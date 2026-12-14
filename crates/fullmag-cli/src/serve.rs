@@ -19,6 +19,8 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
+mod slurm;
+
 use crate::args::{ServeCli, ServeModeArg};
 use crate::control_room;
 
@@ -772,8 +774,12 @@ fn ensure_supervised_runtime_service(
 
     let capacity = LocalCpuCapacity::observe(&store_root)
         .context("failed to observe local CPU/memory/storage capacity for runtime service")?;
-    let config = application_service_config(&store_root, capacity)
-        .context("failed to build RuntimeServiceConfig for fullmag serve")?;
+    let config = if mode != ServeModeArg::Local && env_flag_enabled("FULLMAG_SERVE_SLURM_GPU") {
+        slurm::configured_service(&store_root, capacity)?
+    } else {
+        application_service_config(&store_root, capacity)
+            .context("failed to build RuntimeServiceConfig for fullmag serve")?
+    };
     let config_path = state_root
         .join("serve-runtime")
         .join("runtime-service-config.json");

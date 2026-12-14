@@ -69,6 +69,7 @@ mod development_handoff_validation;
 mod development_owner_control;
 mod development_consumer_readiness;
 mod error;
+mod remote_runtime_store;
 pub(crate) mod server_mode;
 pub(crate) mod session_files;
 mod material_library;
@@ -6319,6 +6320,15 @@ async fn serve_api() {
                 std::process::exit(1);
             }
         };
+    let submit_store_root = remote_runtime_store::resolve(
+        &repo_root,
+        &runtime_state_root,
+        &data_root_policy,
+        std::env::var_os("FULLMAG_RUNTIME_SERVICE_CONFIG").as_deref().map(std::path::Path::new),
+    ).unwrap_or_else(|error| {
+        eprintln!("[fullmag-api] startup runtime storage configuration error: {error:#}");
+        std::process::exit(1);
+    });
     session_files::cleanup_stale_upload_artifacts(&data_root_policy);
     router_v2::handlers::persistence::server_projects::cleanup_expired_server_project_staging(
         &data_root_policy,
@@ -6375,10 +6385,7 @@ async fn serve_api() {
         docker_dev_browser_script_authoring,
         gpu_reservations: fullmag_runner::gpu_reservations::GpuReservationRegistry::open_default(),
         repo_root: repo_root.clone(),
-        submit_store_root: run_intent_persistence::configured_submit_store_root(
-            &repo_root,
-            &runtime_state_root,
-        ),
+        submit_store_root,
         readonly_result_archive: readonly_result_archive::ReadonlyResultArchive::from_environment()
             .expect("read-only result archive configuration must be valid"),
         submit_backlog_limit: run_intent_persistence::configured_submit_backlog_limit()
