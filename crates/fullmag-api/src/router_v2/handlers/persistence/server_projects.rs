@@ -453,6 +453,12 @@ fn save_project_server_blocking(
             }
         }
         if opened_from_disk_target {
+            if expected_project_id.is_none() || request.expected_revision.is_none() {
+                return Err(ApiError::conflict_with_code(
+                    "project_revision_conflict",
+                    "in-place project save requires both expected_project_id and expected_revision",
+                ));
+            }
             let provenance_snapshot = draft.clone();
             finalize_stamped_draft(
                 &mut draft,
@@ -472,6 +478,22 @@ fn save_project_server_blocking(
                 })
                 .map_err(map_server_application_error)?
         } else if target_exists {
+            let (expected_id, expected_rev) =
+                match (expected_project_id.as_ref(), request.expected_revision) {
+                    (None, None) => {
+                        return Err(ApiError::conflict_with_code(
+                            "file_already_exists",
+                            format!("project target already exists: {}", target_path.display()),
+                        ));
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(ApiError::conflict_with_code(
+                            "project_revision_conflict",
+                            "in-place project save requires both expected_project_id and expected_revision",
+                        ));
+                    }
+                    (Some(id), Some(rev)) => (id, rev),
+                };
             let mut target_app = ProjectApplication::new(FileProjectRepository::new());
             let opened_existing = target_app
                 .open(ProjectSource::Path(target_path.clone()))
@@ -483,35 +505,36 @@ fn save_project_server_blocking(
                     "existing project at target is read-only and cannot be updated",
                 ));
             }
-            if let Some(expected_id) = expected_project_id.as_ref() {
-                if &opened_existing.view.project_id != expected_id {
-                    return Err(ApiError::conflict_with_code(
-                        "project_identity_conflict",
-                        format!(
-                            "project identity conflict at {}: expected {}, found {}",
-                            target_path.display(),
-                            expected_id.as_str(),
-                            opened_existing.view.project_id.as_str()
-                        ),
-                    ));
-                }
-            } else if draft.definition.project_id != opened_existing.view.project_id {
+            if &opened_existing.view.project_id != expected_id {
                 return Err(ApiError::conflict_with_code(
-                    "file_already_exists",
-                    format!("project target already exists: {}", target_path.display()),
+                    "project_identity_conflict",
+                    format!(
+                        "project identity conflict at {}: expected {}, found {}",
+                        target_path.display(),
+                        expected_id.as_str(),
+                        opened_existing.view.project_id.as_str()
+                    ),
                 ));
             }
-            if let Some(expected_rev) = request.expected_revision {
-                if opened_existing.view.revision != expected_rev {
-                    return Err(ApiError::conflict_with_code(
-                        "project_revision_conflict",
-                        format!(
-                            "project revision conflict at {}: expected {expected_rev}, found {}",
-                            target_path.display(),
-                            opened_existing.view.revision
-                        ),
-                    ));
-                }
+            if opened_existing.view.revision != expected_rev {
+                return Err(ApiError::conflict_with_code(
+                    "project_revision_conflict",
+                    format!(
+                        "project revision conflict at {}: expected {expected_rev}, found {}",
+                        target_path.display(),
+                        opened_existing.view.revision
+                    ),
+                ));
+            }
+            if &draft.definition.project_id != expected_id {
+                return Err(ApiError::conflict_with_code(
+                    "project_identity_conflict",
+                    format!(
+                        "supplied archive project identity {} does not match expected_project_id {}",
+                        draft.definition.project_id.as_str(),
+                        expected_id.as_str()
+                    ),
+                ));
             }
             let existing_doc = target_app
                 .current_document()
