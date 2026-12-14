@@ -13,6 +13,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[path = "microlab_output.rs"]
+pub(crate) mod microlab;
+
 pub(crate) struct AcceptedProjectStorage {
     lease: ProjectStorageLease,
     data_root: PathBuf,
@@ -63,13 +66,16 @@ impl AcceptedProjectStorage {
         store: &SessionStore,
         step_id: &str,
     ) -> Result<Option<(OutputStorageIR, PathBuf, PathBuf)>> {
-        let Some(value) = problem.problem_meta.runtime_metadata.get("output_storage") else {
-            // Legacy accepted runs keep their original artifact contract. New
-            // UI/Python projects carry an explicit canonical storage policy.
+        // Recheck the task boundary in the worker, including rematerialized
+        // FEM inputs and legacy scripts which did not specify storage.
+        let remote = microlab::configured()?;
+        let mut settings: OutputStorageIR = if let Some(root) = &remote {
+            root.settings(problem)?
+        } else if let Some(value) = problem.problem_meta.runtime_metadata.get("output_storage") {
+            serde_json::from_value(value.clone()).context("read accepted project output policy")?
+        } else {
             return Ok(None);
         };
-        let mut settings: OutputStorageIR =
-            serde_json::from_value(value.clone()).context("read accepted project output policy")?;
         settings
             .validate()
             .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
@@ -87,12 +93,11 @@ impl AcceptedProjectStorage {
             bail!("accepted stage format conflicts with project output_storage; no solver was launched");
         }
         fullmag_session::repository_path::validate_store_id(step_id)?;
-        let source_dir = problem
-            .problem_meta
-            .runtime_metadata
-            .get("output_storage_source_dir")
-            .and_then(serde_json::Value::as_str)
-            .map(PathBuf::from)
+        let source_dir = remote.map(|root| root.output)
+            .or_else(|| problem.problem_meta.runtime_metadata
+                .get("output_storage_source_dir")
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from))
             .unwrap_or_else(|| store.root().to_path_buf());
         let requested_base = settings
             .output_dir
@@ -410,6 +415,34 @@ mod tests {
         };
         storage.write_manifest();
         (storage, leaf)
+    }
+
+    #[test]
+    fn microlab_applied_script_publishes_to_the_attempt_and_keeps_private_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let data = base.join("project");
+        let output = data.join("tasks/12/123");
+        let attempt = base.join("state/attempt");
+        fs::create_dir_all(&output).unwrap();
+        fs::create_dir_all(attempt.join("solver")).unwrap();
+        fs::write(attempt.join("solver/m_final.json"), b"{}").unwrap();
+        let store = SessionStore::open(base.join("state/session-store")).unwrap();
+        let mut problem = ProblemIR::bootstrap_example();
+        let root = microlab::OutputRoot::new("remote-controlled", data, output.clone()).unwrap();
+        root.bind(&mut problem).unwrap();
+        let mut storage = AcceptedProjectStorage::prepare(
+            &problem, &store, &claim(ResourceKind::Cpu), "step", manifest()
+        ).unwrap().unwrap();
+        let leaf = output.join("results.zarr/run-test/step-attempt-2");
+        assert_eq!(read_run_manifest(&leaf).unwrap().unwrap().status, "running");
+        storage.finish(true, &attempt).unwrap();
+        let complete = read_run_manifest(&leaf).unwrap().unwrap();
+        assert_eq!(complete.status, "completed");
+        assert_eq!(complete.run_id, "run-test-2");
+        assert!(leaf.join("run.json").is_file());
+        assert_eq!(fs::read(leaf.join("solver/m_final.json")).unwrap(), b"{}");
+        assert!(attempt.join("solver/m_final.json").is_file());
     }
 
     #[test]
