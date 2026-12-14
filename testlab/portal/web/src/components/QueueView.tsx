@@ -12,6 +12,7 @@ import {
   QUEUE_MAX_DOM_ROWS,
   QUEUE_ROW_HEIGHT_PX,
   queueStatus,
+  RUN_PAGE_SIZE,
 } from "../model/runQueue";
 import { shortSha } from "../model/v2Helpers";
 
@@ -69,7 +70,7 @@ export function QueueView(props: QueueViewProps) {
   const { queue, selectedRunId, onSelectRun, onSearch } = props;
   const { selected, pending, data, error, number } = queue;
   const visibleRuns = queue.allRuns ?? data.runs;
-  const virtualized = visibleRuns.length > QUEUE_MAX_DOM_ROWS;
+  const virtualized = visibleRuns.length > RUN_PAGE_SIZE;
   const filtered = Boolean(queue.mode || props.search);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const prevScrollIdentityRef = useRef<QueueScrollIdentity | null>(null);
@@ -113,6 +114,7 @@ export function QueueView(props: QueueViewProps) {
         scrollTop,
         viewportHeight,
         rowHeight: QUEUE_ROW_HEIGHT_PX,
+        maxDomRows: QUEUE_MAX_DOM_ROWS,
       })
     : {
         startIndex: 0,

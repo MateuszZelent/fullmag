@@ -203,11 +203,7 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
       unauthorizedHandler();
     }
     const rawMessage = typeof parsed.error === "string" ? parsed.error.trim() : "";
-    const formattedMessage = !rawMessage
-      ? `HTTP ${response.status}`
-      : response.status >= 500 && !rawMessage.includes(String(response.status))
-        ? `HTTP ${response.status}: ${rawMessage}`
-        : rawMessage;
+    const formattedMessage = rawMessage || `HTTP ${response.status}`;
     throw new ApiClientError(
       response.status,
       code,

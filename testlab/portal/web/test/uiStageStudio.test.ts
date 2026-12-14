@@ -481,15 +481,42 @@ test("UiStageStudioTab mounts for mode==='ui' without .mx3/numeric.close physics
   );
 
   // Must display Mode B & Mode A launch buttons, Stage 0 Auto-Seed, stage_1, and scenario.spec.ts TypeScript editor
+  assert.match(studioHtml, /class="tl-definition-workspace"/);
+  assert.match(studioHtml, /data-testid="ui-stage-studio-tab"/);
   assert.match(studioHtml, /Nagrywaj tutaj \(Mode B\)/);
   assert.match(studioHtml, /Nagrywaj lokalnie 60 FPS \(Mode A\)/);
   assert.match(studioHtml, /Wybór falowodu i zatwierdzenie Ms w Inspectorze/);
   assert.match(studioHtml, /scenario\.spec\.ts/);
   assert.match(studioHtml, /data-editor-language="typescript"/);
+  // Before async readVersionFile hydration completes (initial SSR / unhydrated render),
+  // FullmagCodeEditor must stay readOnly so Playwright contenteditable=true waits for hydration.
+  assert.match(studioHtml, /tl-cm-shell--readonly/);
+  assert.match(studioHtml, /tylko do odczytu/);
   // Must NOT display MuMax3 .mx3 or numeric.close physics widgets
   assert.doesNotMatch(studioHtml, /Parsuj \.mx3/);
   assert.doesNotMatch(studioHtml, /reference\.mx3/);
   assert.doesNotMatch(studioHtml, /numeric\.close/);
+
+  const studioSrc = readFileSync(
+    new URL("../src/components/UiStageStudioTab.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.ok(
+    studioSrc.includes('data-testid="definition-save-new-version-btn"') &&
+      studioSrc.includes("createSubmissionKey") &&
+      studioSrc.includes("package_files: extraEdited"),
+    "UiStageStudioTab.tsx must align version save button, idempotency key, and package_files with StudyDefinitionTab",
+  );
+
+  const definitionCss = readFileSync(
+    new URL("../src/styles/definition.css", import.meta.url),
+    "utf8",
+  );
+  assert.ok(
+    definitionCss.includes(".tl-definition-workspace .tl-pill") &&
+      definitionCss.includes(".tl-definition-workspace .tl-select"),
+    "definition.css must wrap .tl-pill and bound .tl-select inside .tl-definition-workspace for 320px viewports",
+  );
 
   // Verify ScenarioCard mounts UiStageStudioTab when scenario.mode === "ui"
   const scenarioCardSrc = readFileSync(

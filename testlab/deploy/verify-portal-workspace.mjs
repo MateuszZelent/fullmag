@@ -72,9 +72,9 @@ export async function verifyViews(page, origin, show) {
     await show(page, view + "-" + width);
   }
   await page.goto(origin + "/?scenario=" + ui + "&tab=definition");
-  await page.getByTestId("study-definition-tab").waitFor();
+  await page.getByTestId("ui-stage-studio-tab").waitFor();
   await page.locator(".cm-editor").first().waitFor();
-  await expect(page.getByTestId("study-definition-tab")).toContainText("TypeScript");
+  await expect(page.getByTestId("ui-stage-studio-tab")).toContainText("TypeScript");
   await expect(page.getByTestId("def-attach-mx3-btn")).toHaveCount(0);
   await expect(page.getByTestId("definition-oracle-calibration-card")).toHaveCount(0);
   await show(page, "typescript-" + width);

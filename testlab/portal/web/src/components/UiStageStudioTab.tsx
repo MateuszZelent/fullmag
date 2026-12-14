@@ -17,6 +17,7 @@ import type {
   AttemptArtifactRecord,
   GuardianReport,
   ScenarioDetailRecord,
+  ScenarioDraftInput,
   ScenarioVersionRecord,
   UiRecorderSessionRecord,
   UiStageSpec,
@@ -25,6 +26,7 @@ import type {
 import { ApiClientError, testlabApi } from "../api/client";
 import { detectEditorLanguageForPath } from "../editor/cmLanguages";
 import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
+import { createSubmissionKey } from "../model/draftFormModel";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FullmagCodeEditor } from "./FullmagCodeEditor";
 import { RemoteRecorderCanvas, type RemoteCanvasInputEvent } from "./RemoteRecorderCanvas";
@@ -136,11 +138,14 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
     const raw = version.package_files ?? ["scenario.yaml", "scenario.spec.ts"];
     return raw.includes("scenario.spec.ts") ? raw : ["scenario.spec.ts", ...raw];
   }, [version.package_files]);
+  const [hydratedVersionId, setHydratedVersionId] = useState<string>(version.version_id);
   const [activeFile, setActiveFile] = useState<string>("scenario.spec.ts");
   const [fileContents, setFileContents] = useState<Record<string, string>>({});
   const [dirtyFiles, setDirtyFiles] = useState<Record<string, boolean>>({});
   const [loadingFile, setLoadingFile] = useState(false);
   const [savingSpec, setSavingSpec] = useState(false);
+  const originalFilesRef = useRef(new Map<string, string>());
+  const submissionKey = useMemo(() => createSubmissionKey(), [version.version_id]);
 
   // Mode A CLI helper state
   const [showModeAPanel, setShowModeAPanel] = useState(false);
@@ -166,17 +171,24 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const anyDirty = Object.values(dirtyFiles).some(Boolean);
+  const isSameVersion = hydratedVersionId === version.version_id;
+  const effectiveFileContents = isSameVersion ? fileContents : {};
+  const effectiveDirtyFiles = isSameVersion ? dirtyFiles : {};
+
+  const anyDirty = Object.values(effectiveDirtyFiles).some(Boolean);
   useEffect(() => {
     props.onDirtyChange?.(anyDirty);
-  }, [anyDirty, props]);
+  }, [anyDirty, props.onDirtyChange]);
 
   useEffect(() => {
     props.onBusyChange?.(startingModeB || savingSpec || savingRecordedVersion);
-  }, [savingRecordedVersion, savingSpec, startingModeB, props]);
+  }, [props.onBusyChange, savingRecordedVersion, savingSpec, startingModeB]);
 
-  // Reset per-version editor state when version changes
+  // Reset per-version editor state when version.version_id changes
   useEffect(() => {
+    if (hydratedVersionId === version.version_id) return;
+    originalFilesRef.current.clear();
+    setHydratedVersionId(version.version_id);
     setActiveFile("scenario.spec.ts");
     setFileContents({});
     setDirtyFiles({});
@@ -184,15 +196,24 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
       version.webgl_profile ?? version.manifest.webgl_profile ?? "swiftshader",
     );
     setRailSnapshot(createInitialRailSnapshot(version));
-  }, [version]);
+  }, [hydratedVersionId, version, version.version_id]);
 
   // Hydrate active package file (skipping binary .fms archives in text editor)
   useEffect(() => {
     if (typeof window === "undefined") return;
-    if (activeFile.toLowerCase().endsWith(".fms")) return;
-    if (fileContents[activeFile] !== undefined) return;
+    if (hydratedVersionId !== version.version_id) return;
+    if (activeFile.toLowerCase().endsWith(".fms")) {
+      setLoadingFile(false);
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(fileContents, activeFile)) {
+      setLoadingFile(false);
+      return;
+    }
     if (activeFile === "scenario.yaml") {
+      originalFilesRef.current.set("scenario.yaml", version.manifest_yaml);
       setFileContents((prev) => ({ ...prev, "scenario.yaml": version.manifest_yaml }));
+      setLoadingFile(false);
       return;
     }
 
@@ -202,15 +223,18 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
       .readVersionFile(version.version_id, activeFile)
       .then((res) => {
         if (!cancelled) {
+          originalFilesRef.current.set(activeFile, res.content);
           setFileContents((prev) => ({ ...prev, [activeFile]: res.content }));
         }
       })
       .catch(() => {
         if (!cancelled && activeFile === "scenario.spec.ts") {
+          const fallbackSpec =
+            'import { test } from "@playwright/test";\n\ntest("ui stage scenario", async ({ page }) => {\n  await page.goto("/workspace");\n});\n';
+          originalFilesRef.current.set("scenario.spec.ts", fallbackSpec);
           setFileContents((prev) => ({
             ...prev,
-            "scenario.spec.ts":
-              'import { test } from "@playwright/test";\n\ntest("ui stage scenario", async ({ page }) => {\n  await page.goto("/workspace");\n});\n',
+            "scenario.spec.ts": fallbackSpec,
           }));
         }
       })
@@ -221,7 +245,7 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
     return () => {
       cancelled = true;
     };
-  }, [activeFile, fileContents, version.manifest_yaml, version.version_id]);
+  }, [activeFile, fileContents, hydratedVersionId, version.manifest_yaml, version.version_id]);
 
   // Load GuardianSuite PNG heatmaps & guardian-report.json from latest attempt
   const latestAttemptId = useMemo(() => {
@@ -415,20 +439,20 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
   };
 
   const handleSaveManualSpecEdit = async () => {
-    const nextSpec = fileContents["scenario.spec.ts"];
+    const nextSpec = effectiveFileContents["scenario.spec.ts"];
     if (typeof nextSpec !== "string") return;
     setErrorMessage(null);
     setStatusMessage(null);
     setSavingSpec(true);
     try {
       const extraEdited: Record<string, string> = {};
-      for (const [rel, isDirty] of Object.entries(dirtyFiles)) {
+      for (const [rel, isDirty] of Object.entries(effectiveDirtyFiles)) {
         if (isDirty && rel !== "scenario.spec.ts" && rel !== "scenario.yaml") {
-          const val = fileContents[rel];
+          const val = effectiveFileContents[rel];
           if (typeof val === "string") extraEdited[rel] = val;
         }
       }
-      const saved = await testlabApi.createScenarioVersion(scenario.scenario_id, {
+      const payload: Omit<ScenarioDraftInput, "scenario_id"> = {
         base_version_id: version.version_id,
         title: version.manifest.title,
         goal: version.goal,
@@ -444,8 +468,16 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
         steps: version.manifest.steps,
         assertions: version.manifest.assertions,
         entrypoint_source: nextSpec,
-        ...(Object.keys(extraEdited).length > 0 ? { fixtures: extraEdited } : {}),
-      });
+        ...(Object.keys(extraEdited).length > 0 ? { package_files: extraEdited } : {}),
+      };
+      const saved = await testlabApi.createScenarioVersion(
+        scenario.scenario_id,
+        payload,
+        submissionKey(payload),
+      );
+      for (const [rel, val] of Object.entries(effectiveFileContents)) {
+        originalFilesRef.current.set(rel, val);
+      }
       setDirtyFiles({});
       setStatusMessage(`Zapisano wersję ${saved.version.version_id}.`);
       props.onVersionCreated(saved.scenario, saved.version.version_id);
@@ -460,9 +492,24 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
 
   const activeLanguage = detectEditorLanguageForPath(activeFile);
   const isBinaryFmsFile = activeFile.toLowerCase().endsWith(".fms");
+  const isActiveFileHydrated =
+    isBinaryFmsFile ||
+    (isSameVersion && Object.prototype.hasOwnProperty.call(fileContents, activeFile));
+  const editorReadOnly =
+    readOnly || activeFile === "scenario.yaml" || loadingFile || !isActiveFileHydrated;
 
   return (
-    <div data-testid="ui-stage-studio-tab" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <div
+      className="tl-definition-workspace"
+      data-testid="ui-stage-studio-tab"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 12,
+        minWidth: 0,
+        maxWidth: "100%",
+      }}
+    >
       {/* Top Studio Launcher Bar: Mode B + Mode A + WebGL Profile */}
       <section className="tl-surface-card" aria-label="Sterowanie nagrywaniem etapów UI">
         <div
@@ -472,9 +519,11 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
             alignItems: "center",
             justifyContent: "space-between",
             gap: 12,
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
-          <div>
+          <div style={{ minWidth: 0, maxWidth: "100%" }}>
             <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
               UI Stage Studio · Rejestrator Etapów Control Room i Strażnik Wizualny
             </h2>
@@ -485,7 +534,16 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
             </p>
           </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 8,
+              minWidth: 0,
+              maxWidth: "100%",
+            }}
+          >
             <label
               htmlFor={`${controlId}-webgl-profile`}
               style={{ fontSize: 12, color: "var(--fm-text-secondary)" }}
@@ -503,6 +561,7 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
                   e.target.value === "nvidia_egl" ? "nvidia_egl" : "swiftshader",
                 )
               }
+              style={{ minWidth: 0, maxWidth: "100%" }}
               data-testid="ui-studio-webgl-select"
             >
               <option value="swiftshader">SwiftShader CPU (deterministyczny)</option>
@@ -548,7 +607,17 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
               gap: 8,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
+            >
               <span style={{ fontSize: 12, fontWeight: 600 }}>
                 <Terminal size={13} style={{ verticalAlign: "-2px", marginRight: 6 }} aria-hidden="true" />
                 Lokalny rejestrator 60 FPS z multiplekserem Same-Origin (zgodny z CSP{" "}
@@ -673,15 +742,17 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
             justifyContent: "space-between",
             gap: 8,
             marginBottom: 10,
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <Layers size={15} aria-hidden="true" />
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, maxWidth: "100%" }}>
+            <Layers size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
             <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
               Zadeklarowane etapy UI ({stages.length}) oraz Stage 0 (Auto-Seed)
             </h3>
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, minWidth: 0, maxWidth: "100%" }}>
             <span className="tl-pill tl-pill--mono">
               Stage 0:{" "}
               {uiSeed
@@ -720,15 +791,17 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
                   alignItems: "center",
                   justifyContent: "space-between",
                   gap: 8,
+                  minWidth: 0,
+                  maxWidth: "100%",
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, minWidth: 0, maxWidth: "100%" }}>
                   <code className="tl-pill tl-pill--mono">
                     #{idx + 1} · {st.stage_id}
                   </code>
                   <strong style={{ fontSize: 13 }}>{st.title}</strong>
                 </div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, minWidth: 0, maxWidth: "100%" }}>
                   <span className="tl-pill tl-pill--mono">
                     akcje tła: {st.setup_actions.length}
                   </span>
@@ -754,10 +827,12 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
             justifyContent: "space-between",
             gap: 8,
             marginBottom: 10,
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-            <FileCode2 size={15} aria-hidden="true" />
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, minWidth: 0, maxWidth: "100%" }}>
+            <FileCode2 size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
             <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
               Pakiet testu UI (TypeScript · bez dopełnień Pythona <code>fm.*</code>)
             </h3>
@@ -768,7 +843,7 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
               className="fm-button fm-button--primary"
               disabled={savingSpec}
               onClick={() => void handleSaveManualSpecEdit()}
-              data-testid="ui-studio-save-spec-btn"
+              data-testid="definition-save-new-version-btn"
             >
               <Save size={14} aria-hidden="true" />{" "}
               {savingSpec ? "Zapisywanie…" : "Zapisz nową wersję"}
@@ -779,7 +854,7 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
         <div
           role="tablist"
           aria-label="Pliki pakietu scenariusza UI"
-          style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}
+          style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10, minWidth: 0, maxWidth: "100%" }}
         >
           {packageFiles.map((file) => (
             <button
@@ -794,7 +869,7 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
               data-testid={`ui-studio-file-tab-${file}`}
             >
               {file}
-              {dirtyFiles[file] ? " *" : ""}
+              {effectiveDirtyFiles[file] ? " *" : ""}
             </button>
           ))}
         </div>
@@ -814,14 +889,17 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
             language={activeLanguage}
             fileLabel={activeFile}
             ariaLabel={`Edytor pliku ${activeFile}`}
-            readOnly={readOnly || activeFile === "scenario.yaml" || loadingFile}
-            statusBadge={dirtyFiles[activeFile] ? "zmodyfikowano" : null}
+            readOnly={editorReadOnly}
+            statusBadge={effectiveDirtyFiles[activeFile] ? "zmodyfikowano" : null}
             minHeight={360}
             maxHeight={620}
-            value={fileContents[activeFile] ?? ""}
+            value={effectiveFileContents[activeFile] ?? ""}
             onChange={(nextVal) => {
+              if (editorReadOnly || savingSpec) return;
+              setStatusMessage(null);
               setFileContents((prev) => ({ ...prev, [activeFile]: nextVal }));
-              setDirtyFiles((prev) => ({ ...prev, [activeFile]: true }));
+              const isDirty = originalFilesRef.current.get(activeFile) !== nextVal;
+              setDirtyFiles((prev) => ({ ...prev, [activeFile]: isDirty }));
             }}
             testId="ui-studio-code-editor"
           />
@@ -838,10 +916,12 @@ export function UiStageStudioTab(props: UiStageStudioTabProps) {
             justifyContent: "space-between",
             gap: 8,
             marginBottom: 10,
+            minWidth: 0,
+            maxWidth: "100%",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <ImageIcon size={15} aria-hidden="true" />
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, maxWidth: "100%" }}>
+            <ImageIcon size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
             <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
               Strażnik Jakości Wizualnej (GuardianSuite · Mapy ciepła PNG)
             </h3>

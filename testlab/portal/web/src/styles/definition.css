@@ -48,6 +48,19 @@
   white-space: normal;
 }
 
+.tl-definition-workspace .tl-pill {
+  max-inline-size: 100%;
+  height: auto;
+  min-height: 20px;
+  padding-block: 2px;
+  white-space: normal;
+}
+
+.tl-definition-workspace .tl-select {
+  max-inline-size: 100%;
+  min-inline-size: 0;
+}
+
 .tl-mx3-expects {
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;

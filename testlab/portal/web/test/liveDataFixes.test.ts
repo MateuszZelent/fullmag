@@ -249,7 +249,14 @@ test("computeQueueVirtualWindow renders 27..40 rows in full without spacers and 
 });
 
 test("apiRequest formats HTTP 502 HTML gateway errors cleanly without raw HTML markup (B-07)", async (t) => {
+  let mode: "html502" | "json503" = "html502";
   t.mock.method(globalThis, "fetch", async () => {
+    if (mode === "json503") {
+      return new Response(JSON.stringify({ error: "Przerwane połączenie z Hubem" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     return new Response(
       "<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>",
       { status: 502, headers: { "Content-Type": "text/html" } },
@@ -262,6 +269,17 @@ test("apiRequest formats HTTP 502 HTML gateway errors cleanly without raw HTML m
       assert.equal(err.status, 502);
       assert.match(err.message, /HTTP 502/);
       assert.doesNotMatch(err.message, /<html>/i);
+      return true;
+    },
+  );
+
+  mode = "json503";
+  await assert.rejects(
+    () => testlabApi.getScenario("control-room-workspace-smoke", "master"),
+    (err: unknown) => {
+      assert.ok(err instanceof ApiClientError);
+      assert.equal(err.status, 503);
+      assert.equal(err.message, "Przerwane połączenie z Hubem");
       return true;
     },
   );
