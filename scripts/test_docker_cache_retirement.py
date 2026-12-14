@@ -281,6 +281,137 @@ class RetirementTests(unittest.TestCase):
         receipt_sha = retirement.hashlib.sha256(read_bytes(f"cache-retirement/attempts/{attempt}/receipt.json")).hexdigest()
         return identity, plan, closing, inputs, f"{attempt}@{receipt_sha}"
 
+    def _interrupted_group_preflight(self):
+        identity, plan, closing, inputs, pin = self._interrupted_retirement()
+        attempt = pin.split("@")[0]
+        self.docker.volumes = {name: self.docker.volumes[name]
+                               for name in (self.control.volume, self.shared_name)}
+        self.docker.containers[HELPER_ID]["Name"] = "/fullmag-control-" + attempt
+        private = self.control.records[retirement.PRIVATE_GROUP_RESULT_PATH]
+        private.update(
+            state="succeeded", preserved=list(retirement._PRIVATE_PRESERVED),
+            retained={role: {key: [] for key in ("root_entries", "workspace_entries",
+                      "control_room_entries", "unknown_next_cache_entries")}
+                      for role in ("backend", "frontend")},
+            leaves={"backend/workspace/.fullmag-build": "absent",
+                    "frontend/workspace/node_modules": "cleared",
+                    "frontend/workspace/apps/control-room/node_modules": "cleared",
+                    "frontend/workspace/apps/control-room/.next": "unlinked",
+                    "frontend/workspace/apps/control-room/.next-control-room-8080": "unlinked",
+                    "frontend/cache/next/default": "cleared", "frontend/cache/next/dev-8080": "cleared"},
+        )
+        path = f"cache-retirement/attempts/{attempt}/receipt.json"
+        failed_helper = "fullmag-group-retirement-" + "2" * 32
+        self.control.records[path]["error"] = (
+            "Group retirement did not confirm completion; preserve plan and retry after inspecting helper "
+            f"{failed_helper}: Traceback (most recent call last):\n"
+            '  File "<string>", line 5, in <module>\n'
+            '  File "<string>", line 4, in hashes\n'
+            '  File "<string>", line 4, in <dictcomp>\n'
+            '  File "/usr/local/lib/python3.10/pathlib.py", line 1126, in read_bytes\n'
+            "    with self.open(mode='rb') as f:\n"
+            '  File "/usr/local/lib/python3.10/pathlib.py", line 1119, in open\n'
+            "    return self._accessor.open(self, mode, buffering, encoding, errors,\n"
+            "PermissionError: [Errno 13] Permission denied: '/opt/fullmag/retirement-helpers/backend_shared_store.py'\n"
+        )
+        return identity, plan, closing, inputs, attempt, path, failed_helper
+
+    def test_group_preflight_resumes_exact_lease_once_without_replaying_private_cleanup(self):
+        identity, plan, closing, inputs, attempt, path, failed_helper = self._interrupted_group_preflight()
+        records = self.control.records
+        pin = attempt + "@" + retirement.hashlib.sha256(self.control.read_bytes(path)).hexdigest()
+        private_raw = self.control.read_bytes(retirement.PRIVATE_GROUP_RESULT_PATH)
+
+        def publish(control, helper_id, token, terminal_path, terminal, pins, docker):
+            self.assertEqual((helper_id, token), (HELPER_ID, attempt))
+            self.assertEqual(pins[retirement.PRIVATE_GROUP_RESULT_PATH], private_raw)
+            self.assertEqual(pins[path], control.read_bytes(path))
+            self.assertEqual(terminal["state"], "failed-confirmed")
+            proof = terminal["group_preflight_recovery"]
+            self.assertEqual(proof["failed_group_helper"], failed_helper)
+            self.assertEqual(proof["original_receipt_sha256"], pin.split("@")[1])
+            control.write(terminal_path, terminal)
+            del records["active"]
+            del docker.containers[helper_id]
+
+        original_run = retirement._run
+        callback = mock.Mock(return_value={"state": "succeeded", "unit_keys": plan["namespaces_pending"]})
+        with mock.patch.object(retirement, "_run", side_effect=lambda args, docker: (
+                "READY\nLOGGED\n" if args == ("logs", HELPER_ID) else original_run(args, docker)
+        )), mock.patch.object(retirement, "_publish_interrupted_terminal", side_effect=publish) as write, \
+                mock.patch.object(retirement, "bounded_capture") as private_launch:
+            # Simulate the client exiting between recovery and the new operation.
+            observed = retirement._reconcile_private_cleanup(
+                self.control, identity, plan, closing, inputs, pin, self.docker)
+            self.assertEqual(observed, private_raw)
+            terminal = records[f"cache-retirement/attempts/{attempt}/terminal.json"]
+            with mock.patch.dict(terminal["group_preflight_recovery"], completed_private_receipt_sha256="b" * 64):
+                with self.assertRaisesRegex(retirement.CacheRetirementError, "Existing retirement terminal"):
+                    retirement._reconcile_private_cleanup(
+                        self.control, identity, plan, closing, inputs, pin, self.docker)
+                callback.assert_not_called()
+            for _ in range(2):
+                result = retirement.retire(self.control, self.layout, "task-1", "owner-1",
+                                           retire_namespaces=callback, docker=self.docker, resume=pin)
+                self.assertEqual(result["state"], "succeeded")
+            callback.assert_called_once()
+            write.assert_called_once()
+            private_launch.assert_not_called()
+            self.assertEqual(self.control.read_bytes(retirement.PRIVATE_GROUP_RESULT_PATH), private_raw)
+
+    def test_group_preflight_refuses_late_uncertain_or_unbound_failures(self):
+        identity, plan, closing, inputs, attempt, path, helper = self._interrupted_group_preflight()
+        baseline = copy.deepcopy(self.control.records)
+        message = baseline[path]["error"]
+        cases = {
+            "late": message.replace("line 5,", "line 11,"),
+            "late-private": message.replace("line 5,", "line 11,"),
+            "nested": message + "RuntimeError: another failure\n",
+            "other": message.replace("backend_shared_store.py", "other.py"),
+            "wrong-helper": message.replace(helper, helper + "a"),
+            "ambiguous": "timeout", "wrong-phase": message, "malformed-private": message,
+            "still-present": message, "logged-result": message, "wrong-pin": message,
+        }
+        original_run = retirement._run
+        with mock.patch.object(retirement, "_run", side_effect=lambda args, docker: (
+                "READY\nLOGGED\n" if args == ("logs", HELPER_ID) else original_run(args, docker)
+        )), mock.patch.object(retirement, "_publish_interrupted_terminal",
+                              side_effect=AssertionError("unexpected recovery")) as publish:
+            for case, error in cases.items():
+                with self.subTest(case=case):
+                    publish.reset_mock()
+                    self.control.records = records = copy.deepcopy(baseline)
+                    records[path]["error"] = error
+                    self.docker.containers.pop("e" * 64, None)
+                    if case == "wrong-phase":
+                        records[path]["state"] = "starting"
+                    elif case == "late-private":
+                        private = records[retirement.PRIVATE_GROUP_RESULT_PATH]
+                        for key in ("leaves", "preserved", "retained"):
+                            del private[key]
+                        private["state"] = "outcome-unknown"
+                    elif case == "malformed-private":
+                        records[retirement.PRIVATE_GROUP_RESULT_PATH]["leaves"].clear()
+                    elif case == "still-present":
+                        self.docker.containers["e" * 64] = {
+                            "Id": "e" * 64, "Name": "/" + helper, "Mounts": [], "Config": {"Labels": {}}}
+                    elif case == "logged-result":
+                        records[retirement.NAMESPACE_RESULT_PATH] = {"state": "succeeded"}
+                    digest = retirement.hashlib.sha256(self.control.read_bytes(path)).hexdigest()
+                    pin = attempt + "@" + ("0" * 64 if case == "wrong-pin" else digest)
+                    with self.assertRaises(retirement.CacheRetirementError):
+                        retirement._reconcile_private_cleanup(
+                            self.control, identity, plan, closing, inputs, pin, self.docker)
+                    self.assertEqual(records["active"], baseline["active"])
+                    publish.assert_not_called()
+
+    def test_group_preflight_rechecks_successful_private_receipt_bytes(self):
+        identity, plan, _, inputs, *_ = self._interrupted_group_preflight()
+        reencoded = json.dumps(self.control.read(retirement.PRIVATE_GROUP_RESULT_PATH), indent=2).encode()
+        with self.assertRaisesRegex(retirement.CacheRetirementError, "outcome is not proven"):
+            retirement._clear_private_group_cache(self.control, identity, plan["private_group_cache"],
+                                                  {}, inputs["plan_sha256"], resumed_private_raw=reencoded)
+
     def test_interrupted_private_retirement_releases_only_bound_lease_and_can_retry_terminal(self):
         identity, plan, closing, inputs, pin = self._interrupted_retirement()
 
@@ -375,6 +506,12 @@ class RetirementTests(unittest.TestCase):
                 publish()
             self.assertFalse(terminal_file.exists())
             (self.root / retirement.PLAN_PATH).write_bytes(pins[retirement.PLAN_PATH])
+            intents = self.root / "cache-retirement/group-intents"
+            intents.mkdir()
+            with self.assertRaises(retirement.CacheRetirementError):
+                publish()
+            self.assertFalse(terminal_file.exists())
+            intents.rmdir()
             publish()
         self.assertEqual(json.loads(terminal_file.read_bytes()), proof)
         self.assertEqual((self.root / "active").read_bytes(), active)

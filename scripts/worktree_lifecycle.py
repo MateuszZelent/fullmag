@@ -60,23 +60,30 @@ def _list_group_containers(compose_project: str) -> list[dict[str, str]]:
     if not compose_project.startswith(WORKTREE_PROJECT_PREFIX):
         raise LifecycleError(f"Refusing container operations outside worktree prefix: {compose_project!r}")
     res = _docker(
-        "ps", "-a",
+        "ps", "-a", "--no-trunc",
         "--filter", f"label=com.docker.compose.project={compose_project}",
-        "--format", "{{.ID}}\t{{.State}}\t{{.Names}}",
+        "--format", '{{.ID}}\t{{.State}}\t{{.Names}}\t{{.Label "com.docker.compose.service"}}',
     )
     items: list[dict[str, str]] = []
     for line in res.stdout.splitlines():
-        line = line.strip()
-        if not line:
+        if not line.strip():
             continue
         parts = line.split("\t")
-        if len(parts) >= 3:
-            items.append({"id": parts[0], "state": parts[1], "name": parts[2]})
+        if len(parts) != 4 or not all(parts[:3]):
+            raise LifecycleError("Incomplete container identity during worktree close")
+        items.append({"id": parts[0], "state": parts[1], "name": parts[2], "service": parts[3]})
     return items
 
 
 def _stop_and_remove_group_containers(compose_project: str, *, stop_timeout: int = 15) -> dict[str, Any]:
     containers = _list_group_containers(compose_project)
+    # A retained lease must exit through its own terminal, never docker stop.
+    for item in containers:
+        if item["service"] == "build-control" or item["name"].startswith("fullmag-control-"):
+            raise LifecycleError(
+                f"Retained build-control helper {item['name']}. Inspect its receipt and use the pinned "
+                "recovery for that operation before closing the worktree."
+            )
     stopped: list[str] = []
     removed: list[str] = []
     for item in containers:

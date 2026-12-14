@@ -14,6 +14,8 @@ import docker_shared_build_storage as shared
 
 
 def _retire_groups(control, selected, cache_project_id, unit_keys, operation):
+    # Nothing can mutate a namespace until we dispatch the guest below.
+    operation['daemon_pending'] = False
     if not unit_keys:
         return {'state': 'succeeded', 'unit_keys': []}
     receipt = (control.read('image-backend/verified.json', optional=True)
@@ -34,13 +36,23 @@ def _retire_groups(control, selected, cache_project_id, unit_keys, operation):
     if any(observed[0].get('Labels', {}).get(k) != v for k, v in shared.shared_volume_labels(cache_project_id, shared.PACKAGE_ROLE).items()):
         raise BuildControlError('Shared package labels differ before retirement')
     helpers = selected / 'docker/all-in-one'
-    hashes = {name: hashlib.sha256((helpers / name).read_bytes()).hexdigest()
-              for name in ('backend_shared_store.py', 'backend_group_retirement.py')}
+    hashes = {}
+    for name in ('backend_shared_store.py', 'backend_group_retirement.py'):
+        path = helpers / name
+        if path.is_symlink() or not path.is_file():
+            raise BuildControlError('Retirement requires regular helper sources: ' + name)
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    # Dockerfile.backend installs these modules read-only for UID 65532, even
+    # when the checkout is private. Verify both before importing either one.
     code = '''import hashlib,json,pathlib,sys
-source=pathlib.Path('/opt/fullmag/retirement-helpers')
+source=pathlib.Path('/opt/fullmag')
 expected=json.loads(sys.argv[1])
 def hashes(): return {name:hashlib.sha256((source/name).read_bytes()).hexdigest() for name in expected}
-if hashes()!=expected: raise RuntimeError('retirement helper sources changed')
+try:
+    if hashes()!=expected: raise ValueError('retirement helper sources differ')
+except (OSError,ValueError):
+    sys.stdout.buffer.write(b'fullmag.retirement-helper-source-rejected.v1\\n')
+    sys.exit(78)
 sys.path.insert(0,str(source))
 from backend_group_retirement import retire
 archive=pathlib.Path('/control/cache-retirement/group-intents')
@@ -49,22 +61,29 @@ result=retire(pathlib.Path('/opt/fullmag/shared-backend'),json.loads(sys.argv[2]
 if hashes()!=expected: raise RuntimeError('retirement helper sources changed during execution')
 print(json.dumps(result))
 '''
-    command = '/usr/local/bin/python3 -B -c ' + shlex.quote(code) + ' ' + shlex.quote(json.dumps(hashes)) + ' ' + shlex.quote(json.dumps(unit_keys)) + ' ' + shlex.quote(volume)
+    command = shlex.join(['/usr/local/bin/python3', '-I', '-B', '-S', '-c', code,
+                          json.dumps(hashes), json.dumps(unit_keys), volume])
     probe = BuildControl(control.identity, receipt['image_id'])
+    if (probe.volume != control.volume or probe.namespace != control.namespace
+            or probe.namespace_registry_sha256 != control.namespace_registry_sha256):
+        raise BuildControlError('Retirement helper no longer targets the leased control namespace')
     name = 'fullmag-group-retirement-' + uuid.uuid4().hex
     args = probe.helper_args(command, name=name)
     args[args.index('--entrypoint'):args.index('--entrypoint')] = [
-        '--volume', str(helpers)+':/opt/fullmag/retirement-helpers:ro',
         '--mount', 'type=volume,src='+volume+',dst=/opt/fullmag/shared-backend,volume-nocopy']
     args[args.index('--memory')+1] = '256m'
     operation['daemon_pending'] = True
     result = bounded_capture(args, data=b'', timeout=600, maximum=1024*1024)
+    if result.returncode == 78 and result.stdout == b'fullmag.retirement-helper-source-rejected.v1\n':
+        operation['daemon_pending'] = False
+        raise BuildControlError('Retained backend image lacks matching retirement modules; no group intent created')
     if result.returncode:
         raise ControlOutcomeUnknown('Group retirement did not confirm completion; preserve plan and retry after inspecting helper '+name+': '+result.stderr.decode(errors='replace')[-2048:])
     proof = json.loads(result.stdout)
     if proof.get('state') != 'succeeded' or proof.get('unit_keys') != unit_keys:
         raise ControlOutcomeUnknown('Group retirement returned an unbound receipt')
     operation['daemon_pending'] = False
+    proof['helper_image_id'] = receipt['image_id']
     proof['helper_source_sha256'] = hashes
     return proof
 
