@@ -198,6 +198,14 @@ pub(crate) fn run(cli: ServeCli) -> Result<()> {
 
     // 3. Supervise fullmag-runtime-service by default (opt-out via --no-runtime-service).
     let mut effective_state_root = explicit_state_root.clone();
+    if env_flag_enabled("FULLMAG_SERVE_SLURM_GPU")
+        && (cli.mode == ServeModeArg::Local
+            || cli.no_runtime_service
+            || explicit_state_root.is_none()
+            || non_empty_env("FULLMAG_RUNTIME_SERVICE_CONFIG").is_some())
+    {
+        bail!("Slurm GPU serving requires supervised remote mode, explicit --state-root and no external runtime configuration");
+    }
     let supervised_runtime = if cli.no_runtime_service {
         None
     } else {

@@ -3395,7 +3395,13 @@ impl HostResourceLedger {
         let snapshot = self
             .read_compute_node_snapshot_locked()?
             .context("host CPU admission requires a published compute-node sample")?;
+        // An external Slurm job owns the cpuset for this step. Revalidate it
+        // on every admission without claiming a delegated cpu.max quota.
+        let job_placement = crate::slurm_allocation::job_placement(
+            &document.policy, &request.cpu_ids, request.budget.cpu_millis,
+        )?;
         if cfg!(target_os = "linux")
+            && !job_placement
             && snapshot.enforcement.cpu_quota
                 != crate::compute_node_snapshot::EnforcementStatus::Supported
         {

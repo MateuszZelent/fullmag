@@ -418,11 +418,11 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
             #[cfg(not(windows))]
             let cpu_rate_limit = None;
             #[cfg(target_os = "linux")]
-            let linux_cgroup = if host.is_some() {
+            let linux_cgroup = if let Some(host) = host {
                 stage = "prepare lease-bound Linux worker cgroup";
-                Some(owned_worker_process::LinuxWorkerCgroup::prepare(
-                    _allocated_cpu_millis,
-                )?)
+                owned_worker_process::prepare_cpu_limit(
+                    host.ledger().policy(), &cpu_ids, _allocated_cpu_millis,
+                )?
             } else {
                 None
             };
