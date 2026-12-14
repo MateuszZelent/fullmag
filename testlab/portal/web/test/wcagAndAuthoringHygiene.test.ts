@@ -216,3 +216,43 @@ test("workspace budget on 1440x900 keeps >= 580px stage height, 600px split-edit
   assert.ok(runPipelineSrc.includes("<span>Wróć do badania</span>"));
   assert.equal(runPipelineSrc.includes("← Wróć do badania"), false);
 });
+
+test("ConfirmDialog reconciles modal open state via useLayoutEffect, closes on unmount, and intercepts native onCancel Escape synchronously", () => {
+  const confirmDialogSrc = readFileSync(
+    new URL("../src/components/ConfirmDialog.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.ok(
+    confirmDialogSrc.includes("useLayoutEffect"),
+    "ConfirmDialog must reconcile <dialog> open state synchronously via useLayoutEffect",
+  );
+  assert.equal(
+    /\buseEffect\b/.test(confirmDialogSrc),
+    false,
+    "ConfirmDialog must not defer <dialog> open/close reconciliation to passive useEffect",
+  );
+  assert.ok(
+    confirmDialogSrc.includes("onCancel={"),
+    "ConfirmDialog <dialog> must intercept native cancel events via onCancel",
+  );
+  assert.ok(
+    confirmDialogSrc.includes("if (event.target !== event.currentTarget) return;"),
+    "ConfirmDialog onCancel must ignore bubbled cancel events from nested elements",
+  );
+  assert.ok(
+    confirmDialogSrc.includes("event.preventDefault()"),
+    "ConfirmDialog onCancel must prevent uncontrolled native dialog close before React updates state",
+  );
+  assert.ok(
+    confirmDialogSrc.includes("event.stopPropagation()"),
+    "ConfirmDialog onCancel must stop propagation to any enclosing PortalDialog",
+  );
+  assert.ok(
+    confirmDialogSrc.includes("props.onCancel()"),
+    "ConfirmDialog onCancel must invoke props.onCancel() synchronously",
+  );
+  assert.ok(
+    confirmDialogSrc.includes("return () =>"),
+    "ConfirmDialog must close an open <dialog> on unmount so conditionally mounted confirmations restore focus",
+  );
+});
