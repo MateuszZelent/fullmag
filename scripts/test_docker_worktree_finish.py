@@ -2,6 +2,9 @@
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -15,6 +18,93 @@ import fullmag_storage as storage
 
 
 class WorktreeFinishTests(unittest.TestCase):
+    def _namespace_helper(self, root, operation, *, fault=None):
+        image = 'sha256:' + 'd' * 64
+        project = 'fullmag-worktree-sample'
+        volume = finish.shared.shared_volume_names('project')[finish.shared.PACKAGE_ROLE]
+        labels = finish.shared.shared_volume_labels('project', finish.shared.PACKAGE_ROLE)
+        inspected = {'Name': volume, 'Labels': labels, 'Driver': 'local',
+                     'Mountpoint': '/var/lib/docker/volumes/' + volume + '/_data'}
+        receipt = {'state': 'succeeded', 'compose_project': project,
+                   'control_volume': 'control', 'image_id': image}
+        current = SimpleNamespace(identity={}, project=project, volume='control', namespace='',
+                                  namespace_registry_sha256=None, read=lambda *args, **kwargs: receipt)
+        checkout = root / 'docker/all-in-one'
+        checkout.mkdir(parents=True)
+        packaged = root / 'installed'
+        packaged.mkdir()
+        (checkout / 'backend_shared_store.py').write_text('VALID = True\n')
+        (checkout / 'backend_group_retirement.py').write_text(
+            'from backend_shared_store import VALID\n'
+            'def retire(root, keys, volume, archive):\n'
+            '    assert VALID\n'
+            '    (archive / "called").touch()\n'
+            '    return {"state":"succeeded","unit_keys":keys}\n'
+        )
+        for path in checkout.iterdir():
+            path.chmod(0o660)
+            (packaged / path.name).write_bytes(path.read_bytes())
+        if fault == 'mismatch':
+            (packaged / 'backend_shared_store.py').write_text('raise AssertionError("imported stale helper")')
+        if fault == 'missing':
+            (packaged / 'backend_group_retirement.py').unlink()
+        if fault in ('late', 'late-78'):
+            for directory in (packaged, checkout):
+                with (directory / 'backend_group_retirement.py').open('a') as source:
+                    error = 'SystemExit(78)' if fault == 'late-78' else 'PermissionError("inside retirement")'
+                    source.write('def retire(*args): raise ' + error + '\n')
+
+        def launch(args, **kwargs):
+            self.assertNotIn('--volume', args)
+            self.assertFalse(any(str(checkout) in arg for arg in args))
+            self.assertIn('65532:65532', args)
+            self.assertIn(image, args)
+            command = shlex.split(args[-1])
+            self.assertIn('-I', command)
+            # Run the guest entrypoint in a disposable file tree. No Docker or host mounts.
+            index = command.index('-c') + 1
+            command[index] = command[index].replace('/opt/fullmag', packaged.as_posix()).replace(
+                '/control/cache-retirement/group-intents', (root / 'intents').as_posix())
+            self.assertIn((root / 'intents').as_posix(), command[index])
+            return subprocess.run([sys.executable, *command[1:]], capture_output=True, check=False)
+
+        def helper(command, *, name):
+            return ['docker', 'run', '--user', '65532:65532', '--memory', '64m',
+                    '--entrypoint', '/bin/bash', image, '-c', command]
+
+        observed = [SimpleNamespace(stdout=json.dumps([doc])) for doc in ({'Id': image}, inspected)]
+        guest = SimpleNamespace(helper_args=helper, volume='control', namespace='',
+                                namespace_registry_sha256='0' * 64 if fault == 'namespace' else None)
+        with patch.object(finish, 'docker_capture', side_effect=observed), \
+                patch.object(finish, 'BuildControl', return_value=guest) as probe, \
+                patch.object(finish, 'bounded_capture', side_effect=launch):
+            result = finish._retire_groups(current, root, 'project', ['a' * 64], operation)
+            probe.assert_called_once_with(current.identity, image)
+            return result
+
+    def test_namespace_uses_matching_image_modules_without_mounting_checkout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            operation = {'daemon_pending': True}
+            proof = self._namespace_helper(root, operation)
+            self.assertTrue((root / 'intents/called').is_file())
+            self.assertEqual(proof['unit_keys'], ['a' * 64])
+            self.assertEqual(len(proof['helper_source_sha256']), 2)
+            self.assertEqual(proof['helper_image_id'], 'sha256:' + 'd' * 64)
+            self.assertFalse(operation['daemon_pending'])
+
+    def test_namespace_preflight_refuses_stale_image_before_intent_but_retains_late_failure(self):
+        for fault in ('missing', 'mismatch', 'namespace', 'late', 'late-78'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                operation = {'daemon_pending': True}
+                with self.assertRaises(control.BuildControlError) as raised:
+                    self._namespace_helper(root, operation, fault=fault)
+                late = fault in ('late', 'late-78')
+                self.assertEqual(isinstance(raised.exception, control.ControlOutcomeUnknown), late)
+                self.assertEqual(operation['daemon_pending'], late)
+                self.assertEqual((root / 'intents').exists(), late)
+
     def registry(self, root):
         index = root / 'index'
         index.mkdir()
