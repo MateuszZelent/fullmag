@@ -309,6 +309,36 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                     f"{rel_path} missing structured JSON record field `{key}` (Chapter 06 §4)",
                 )
 
+    def test_g1_binds_requested_lane_to_completed_device_execution(self) -> None:
+        from examples.validation.magnetoelastic_g1_variational_fd import extract_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+            def extract(engine="cuda_fdm", *, device="gpu", fallback=False, mask=1, precision="double"):
+                provenance = {
+                    "execution_engine": engine,
+                    "execution_resolution": {
+                        "resolved_execution": {
+                            "backend": "fdm", "device": device, "precision": precision, "mode": "strict",
+                        },
+                        "fallback_occurred": fallback,
+                    },
+                    "fdm_gpu_execution_receipt": {
+                        "executed": "cuda_fdm", "executed_device_operator_mask": mask, "fallback_count": 0,
+                    },
+                }
+                (out / "metadata.json").write_text(json.dumps({"execution_provenance": provenance}))
+                return extract_lane_and_receipt(
+                    out, {"status": "completed"}, expected_engine="fdm", expected_device="gpu",
+                )
+
+            self.assertEqual(extract()[0], "fdm_gpu_cuda")
+            for override in ({"engine": "fem_native_gpu"}, {"engine": "cpu_reference"},
+                             {"engine": ""}, {"fallback": True}, {"device": "cpu"},
+                             {"mask": 0}, {"precision": "single"}):
+                with self.subTest(override=override), self.assertRaises(AssertionError):
+                    extract(**override)
+
     def test_qualified_mode_selectors_reach_the_eigenstage_ir(self) -> None:
         import fullmag as fm
         from examples.validation.test_task14_fdm_floquet_magnon_polaron import _add_hbar_eigen_stage
