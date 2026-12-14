@@ -1,3 +1,4 @@
+import { normalizeUploadConflictPolicy } from "./apiTypes";
 import {
   downloadBinaryToDevice as performAuthenticatedBinaryDownload,
   fetchAuthenticatedBlob as performAuthenticatedBlobFetch,
@@ -5100,8 +5101,11 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         if (options.open !== undefined) {
           formData.append("open", options.open ? "true" : "false");
         }
-        if (options.conflictPolicy) {
-          formData.append("conflict_policy", options.conflictPolicy);
+        const normalizedPolicy = normalizeUploadConflictPolicy(
+          options.conflictPolicy,
+        );
+        if (normalizedPolicy) {
+          formData.append("conflict_policy", normalizedPolicy);
         }
         formData.append("file", file, file.name);
         return this.uploadMultipart<ServerProjectUploadResponse>(

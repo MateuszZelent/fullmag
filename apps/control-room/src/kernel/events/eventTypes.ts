@@ -88,7 +88,8 @@ export interface KernelEventMap {
       | "model"
       | "resources"
       | "results"
-      | "script-outline";
+      | "script-outline"
+      | "session-files";
   };
   "footer:tab-requested": {
     reason?: string;

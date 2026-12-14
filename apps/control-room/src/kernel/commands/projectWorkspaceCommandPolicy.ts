@@ -20,6 +20,7 @@ const PROJECT_WORKSPACE_COMMAND_IDS = new Set([
   "workspace.command-palette",
   "panels:explorer:toggle",
   "panels:inspector:toggle",
+  "explorer.open-session-files",
   "panels", // Menu container; it is not an executable command.
   "start.section.home",
   "start.section.templates",

@@ -149,6 +149,7 @@ import {
 } from "./runtime/runtimeContext";
 import { RemoteAuthGate } from "./runtime/RemoteAuthGate";
 import { createServerFileBrowserBridge } from "./runtime/serverFileBrowserBridge";
+import { ServerFileBrowserHost } from "@/shared/files/ServerFileBrowserHost";
 import { RunOutcomeConnector } from "./persistence/RunOutcomeConnector";
 import { resolveControlRoomModules } from "@/modules";
 
@@ -1710,7 +1711,10 @@ export function KernelProvider({
             controller={runtimeContextController}
           />
         ) : (
-          children
+          <>
+            {children}
+            <ServerFileBrowserHost kernel={kernel} />
+          </>
         )}
       </KernelContext.Provider>
     </KernelActivityControlContext.Provider>

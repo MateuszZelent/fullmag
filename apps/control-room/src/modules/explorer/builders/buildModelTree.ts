@@ -259,7 +259,8 @@ export function buildExplorerTree(
     tabId === "live-charts" ||
     tabId === "helper" ||
     tabId === "errors" ||
-    tabId === "script-outline"
+    tabId === "script-outline" ||
+    tabId === "session-files"
   ) {
     return [];
   }

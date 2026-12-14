@@ -6,6 +6,7 @@ import {
   Compass,
   Database,
   FileCode2,
+  FolderOpen,
   LineChart,
   ListChecks,
   type LucideIcon,
@@ -24,4 +25,5 @@ export const EXPLORER_TABS: ReadonlyArray<{ id: ExplorerTabId; label: string; ic
   { id: "helper", label: "Helper", icon: Compass },
   { id: "errors", label: "Errors", icon: AlertOctagon },
   { id: "script-outline", label: "Outline", icon: FileCode2 },
+  { id: "session-files", label: "Files", icon: FolderOpen },
 ];

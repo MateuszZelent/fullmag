@@ -1763,7 +1763,30 @@ export type SessionAssetImportFromSessionResponse =
 export type ScriptSaveAsRequest = components["schemas"]["ScriptSaveAsRequest"];
 export type ScriptSaveAsResponse = components["schemas"]["ScriptSaveAsResponse"];
 
-export type UploadConflictPolicy = "error" | "rename" | "overwrite";
+export type UploadConflictPolicy =
+  | "fail"
+  | "reject"
+  | "auto_rename"
+  | "overwrite"
+  | "error"
+  | "rename";
+
+export function normalizeUploadConflictPolicy(
+  policy: UploadConflictPolicy | undefined,
+): "fail" | "auto_rename" | "overwrite" | undefined {
+  if (!policy) return undefined;
+  switch (policy) {
+    case "error":
+    case "reject":
+    case "fail":
+      return "fail";
+    case "rename":
+    case "auto_rename":
+      return "auto_rename";
+    case "overwrite":
+      return "overwrite";
+  }
+}
 
 export interface UploadProgressEvent {
   readonly loaded: number;

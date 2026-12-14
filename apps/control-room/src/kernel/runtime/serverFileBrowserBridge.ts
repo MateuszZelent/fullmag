@@ -4,7 +4,8 @@ export type ServerFileBrowserMode =
   | "open-file"
   | "save-file"
   | "select-dir"
-  | "browse-session";
+  | "browse-session"
+  | "browse";
 
 export interface ServerFileBrowserRequest {
   readonly mode: ServerFileBrowserMode;

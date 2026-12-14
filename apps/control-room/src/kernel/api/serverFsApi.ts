@@ -8,24 +8,25 @@ import {
   FS_ROOTS_PATH,
   FS_UPLOAD_PATH,
 } from "./apiPaths";
-import type {
-  BinaryDownloadOptions,
-  RequestOptions,
-  ServerFsBrowseQuery,
-  ServerFsBrowseResponse,
-  ServerFsDeleteQuery,
-  ServerFsDeleteResponse,
-  ServerFsEntryResource,
-  ServerFsMkdirRequest,
-  ServerFsReadQuery,
-  ServerFsReadResponse,
-  ServerFsRenameRequest,
-  ServerFsRootsQuery,
-  ServerFsRootsResponse,
-  ServerFsUploadOptions,
-  ServerFsUploadResponse,
-  StreamingUploadHandle,
-  StreamingUploadOptions,
+import {
+  normalizeUploadConflictPolicy,
+  type BinaryDownloadOptions,
+  type RequestOptions,
+  type ServerFsBrowseQuery,
+  type ServerFsBrowseResponse,
+  type ServerFsDeleteQuery,
+  type ServerFsDeleteResponse,
+  type ServerFsEntryResource,
+  type ServerFsMkdirRequest,
+  type ServerFsReadQuery,
+  type ServerFsReadResponse,
+  type ServerFsRenameRequest,
+  type ServerFsRootsQuery,
+  type ServerFsRootsResponse,
+  type ServerFsUploadOptions,
+  type ServerFsUploadResponse,
+  type StreamingUploadHandle,
+  type StreamingUploadOptions,
 } from "./apiTypes";
 import type {
   AuthenticatedBinaryFetchOptions,
@@ -199,8 +200,11 @@ export function createServerFsApi(transport: ServerFsTransport): ServerFsApi {
     upload: (files, options) => {
       const formData = new FormData();
       formData.append("target_dir", options.targetDir);
-      if (options.conflictPolicy) {
-        formData.append("conflict_policy", options.conflictPolicy);
+      const normalizedPolicy = normalizeUploadConflictPolicy(
+        options.conflictPolicy,
+      );
+      if (normalizedPolicy) {
+        formData.append("conflict_policy", normalizedPolicy);
       }
       const list = Array.isArray(files) ? files : [files];
       for (const file of list) {

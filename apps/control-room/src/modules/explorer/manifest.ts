@@ -22,6 +22,7 @@ const VALID_EXPLORER_TABS = new Set<ExplorerTabId>([
   "helper",
   "errors",
   "script-outline",
+  "session-files",
 ]);
 
 function currentTabNodeIds(): string[] {
@@ -76,6 +77,18 @@ export const explorerManifest: ModuleManifest = {
               : null;
           if (!tab) return { status: "failed", message: "Invalid explorer tab" };
           setExplorerActiveTab(tab);
+          ctx.layout?.setPanelVisible("left", true);
+          return { status: "completed" };
+        },
+      },
+      {
+        id: "explorer.open-session-files",
+        title: "Open Session Files",
+        group: "explorer",
+        category: "Explorer",
+        scope: "global",
+        run: (ctx) => {
+          setExplorerActiveTab("session-files");
           ctx.layout?.setPanelVisible("left", true);
           return { status: "completed" };
         },

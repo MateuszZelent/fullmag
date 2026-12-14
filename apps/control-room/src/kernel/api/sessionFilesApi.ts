@@ -7,20 +7,21 @@ import {
   SESSION_FILES_RENAME_PATH,
   SESSION_FILES_UPLOAD_PATH,
 } from "./apiPaths";
-import type {
-  BinaryDownloadOptions,
-  RequestOptions,
-  SessionAssetImportFromSessionRequest,
-  SessionAssetImportFromSessionResponse,
-  SessionFileDeleteResponse,
-  SessionFileEntryResource,
-  SessionFileListResource,
-  SessionFileMkdirRequest,
-  SessionFileReadResponse,
-  SessionFileRenameRequest,
-  SessionFileUploadOptions,
-  SessionFileUploadResponse,
-  StreamingUploadHandle,
+import {
+  normalizeUploadConflictPolicy,
+  type BinaryDownloadOptions,
+  type RequestOptions,
+  type SessionAssetImportFromSessionRequest,
+  type SessionAssetImportFromSessionResponse,
+  type SessionFileDeleteResponse,
+  type SessionFileEntryResource,
+  type SessionFileListResource,
+  type SessionFileMkdirRequest,
+  type SessionFileReadResponse,
+  type SessionFileRenameRequest,
+  type SessionFileUploadOptions,
+  type SessionFileUploadResponse,
+  type StreamingUploadHandle,
 } from "./apiTypes";
 import type {
   AuthenticatedBlobResult,
@@ -85,8 +86,11 @@ export function createSessionFilesApi(
       if (options.targetDir !== undefined && options.targetDir.length > 0) {
         formData.append("target_dir", options.targetDir);
       }
-      if (options.conflictPolicy) {
-        formData.append("conflict_policy", options.conflictPolicy);
+      const normalizedPolicy = normalizeUploadConflictPolicy(
+        options.conflictPolicy,
+      );
+      if (normalizedPolicy) {
+        formData.append("conflict_policy", normalizedPolicy);
       }
       const list = Array.isArray(files) ? files : [files];
       for (const file of list) {

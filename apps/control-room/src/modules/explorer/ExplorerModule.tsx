@@ -133,6 +133,7 @@ import {
   modelTreeSnapshotWithHysteresisExecutionTree,
   modelTreeSnapshotWithStageExecution,
 } from "./builders/sceneModelTreeAdapter";
+import { SessionFilesPanel } from "./session-files/SessionFilesPanel";
 import { ExplorerTabBar } from "./ExplorerTabBar";
 import { ExplorerErrorsPanel } from "./ExplorerErrorsPanel";
 import { ExplorerHelperPanel } from "./ExplorerHelperPanel";
@@ -843,7 +844,8 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
       activeTab === "live-charts" ||
       activeTab === "helper" ||
       activeTab === "errors" ||
-      activeTab === "script-outline"
+      activeTab === "script-outline" ||
+      activeTab === "session-files"
         ? []
         : activeTab === "model"
         ? buildModelTree(
@@ -1146,6 +1148,8 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
           <ExplorerErrorsPanel />
         ) : activeTab === "script-outline" ? (
           <ScriptOutlinePanel kernel={kernel} />
+        ) : activeTab === "session-files" ? (
+          <SessionFilesPanel kernel={kernel} />
         ) : activeTab === "live-charts" ? (
           <LiveChartSignalBrowser
             onOpenLiveCharts={() => {
