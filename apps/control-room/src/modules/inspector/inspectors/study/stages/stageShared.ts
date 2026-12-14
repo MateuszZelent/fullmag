@@ -81,6 +81,7 @@ export function fallbackPipelineSteps(
 /* ── 1. study.stage.relax — RelaxStageInspectorPanel ────────────────────── */
 
 export interface RelaxStageDraft {
+  preservedMechanics?: StudyStageDraft["preservedMechanics"];
   stageId: string;
   stageEnabled: boolean;
   method:
@@ -143,6 +144,7 @@ export function toRelaxStudyStageDraft(
 
   return {
     ...seed,
+    preservedMechanics: draft.preservedMechanics ?? seed.preservedMechanics,
     kind: "relax",
     stageId: draft.stageId,
     stageEnabled: serializeStageEnabled(draft.stageEnabled, base),
@@ -225,6 +227,7 @@ export function toRelaxStudyStageDraft(
 }
 
 export interface RunStageDraft {
+  preservedMechanics?: StudyStageDraft["preservedMechanics"];
   stageId: string;
   stageEnabled: boolean;
   untilSeconds: number;
