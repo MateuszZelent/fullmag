@@ -20,7 +20,6 @@ import type {
 } from "@testlab/contracts";
 import { ApiClientError, testlabApi } from "../api/client";
 import { rememberLoginRoute } from "../model/portalRoutes";
-import { buildGitHubOAuthStartHref } from "../model/v2Helpers";
 import { Brand } from "./Brand";
 import { PortalDialog } from "./PortalDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -35,10 +34,6 @@ export interface GitHubAuthGateProps {
 }
 
 export function GitHubAuthGate(props: GitHubAuthGateProps) {
-  const loginHref =
-    typeof window !== "undefined"
-      ? buildGitHubOAuthStartHref(`${window.location.pathname}${window.location.search}`)
-      : "/api/auth/github/start";
   return (
     <main className="tl-auth-gate" data-testid="github-auth-gate">
       <div className="tl-auth-card">
@@ -69,7 +64,7 @@ export function GitHubAuthGate(props: GitHubAuthGateProps) {
         ) : null}
 
         <a
-          href={loginHref}
+          href="/api/auth/github/start"
           onClick={() => rememberLoginRoute(window.location.search)}
           className="fm-button fm-button--primary tl-auth-cta"
           data-testid="github-login-button"

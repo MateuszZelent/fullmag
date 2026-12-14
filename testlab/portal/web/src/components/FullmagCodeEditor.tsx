@@ -1,5 +1,5 @@
 import { completionKeymap } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import {
   bracketMatching,
   foldGutter,
@@ -88,7 +88,6 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
 
   const languageCompartment = useMemo(() => new Compartment(), []);
   const readOnlyCompartment = useMemo(() => new Compartment(), []);
-  const tabKeymapCompartment = useMemo(() => new Compartment(), []);
   const dslCompartment = useMemo(() => new Compartment(), []);
   const ariaCompartment = useMemo(() => new Compartment(), []);
   const [languageError, setLanguageError] = useState(false);
@@ -140,9 +139,9 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
           EditorState.readOnly.of(readOnly),
           EditorView.editable.of(!readOnly),
         ]),
-        tabKeymapCompartment.of(readOnly ? [] : keymap.of([indentWithTab])),
         ariaCompartment.of(contentAttributes),
         keymap.of([
+          // Keep Tab and Shift+Tab available for keyboard navigation.
           ...defaultKeymap,
           ...historyKeymap,
           ...foldKeymap,
@@ -222,20 +221,17 @@ export function FullmagCodeEditor(props: FullmagCodeEditorProps) {
     });
   }, [enablePythonDsl, readOnly, dslCompartment]);
 
-  // Sync readOnly & Tab indentation compartments (keeps Tab free in readOnly mode)
+  // Sync readOnly compartment
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: [
-        readOnlyCompartment.reconfigure([
-          EditorState.readOnly.of(readOnly),
-          EditorView.editable.of(!readOnly),
-        ]),
-        tabKeymapCompartment.reconfigure(readOnly ? [] : keymap.of([indentWithTab])),
-      ],
+      effects: readOnlyCompartment.reconfigure([
+        EditorState.readOnly.of(readOnly),
+        EditorView.editable.of(!readOnly),
+      ]),
     });
-  }, [readOnly, readOnlyCompartment, tabKeymapCompartment]);
+  }, [readOnly, readOnlyCompartment]);
 
   // Sync aria attributes
   useEffect(() => {

@@ -180,13 +180,13 @@ test("NumericDraftInput parser supports free Backspace empty draft, scientific n
   assert.equal(parseNumericDraft("16", { integer: true, min: 1 }), 16);
 });
 
-test("FullmagCodeEditor gates indentWithTab on !readOnly and releases focus on Escape (B-11)", () => {
+test("FullmagCodeEditor keeps Tab/Shift+Tab free for keyboard navigation and releases focus on Escape (B-11)", () => {
   const editorSrc = readFileSync(
     new URL("../src/components/FullmagCodeEditor.tsx", import.meta.url),
     "utf8",
   );
-  assert.ok(editorSrc.includes("indentWithTab"));
-  assert.match(editorSrc, /readOnly\s*\?\s*\[\]\s*:\s*keymap\.of\(\[indentWithTab\]\)/);
+  assert.equal(editorSrc.includes("indentWithTab"), false);
+  assert.ok(editorSrc.includes("// Keep Tab and Shift+Tab available for keyboard navigation."));
   assert.ok(editorSrc.includes('key: "Escape"'));
   assert.ok(editorSrc.includes("contentDOM.blur()"));
 });

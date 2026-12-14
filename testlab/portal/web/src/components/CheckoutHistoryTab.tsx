@@ -16,13 +16,12 @@ import { usePortalReadOnly } from "../hooks/usePortalReadOnly";
 import { testlabApi } from "../api/client";
 import {
   formatBytes,
-  formatCheckoutGroupBadge,
   formatDurationMs,
   formatScientific,
   trendControlState,
 } from "../model/v3Helpers";
 import { verdictLabelPl } from "../model/v2Helpers";
-import { comparisonPair } from "../model/resultPresentation";
+import { comparisonPair, formatCommitOrRunKey } from "../model/resultPresentation";
 import { chartPadding, drawChartAxes, prepareChart, seriesColor, tickLabels, useChartRedraw } from "../model/useChartRedraw";
 
 export interface CheckoutHistoryTabProps {
@@ -101,7 +100,7 @@ function RevisionTrends(props: CheckoutHistoryTabProps) {
         const date = point.commit_date ?? point.runs[0]?.created_at ?? "";
         const existing = seen.get(sha);
         if (!existing || date < existing.date) {
-          seen.set(sha, { sha, shortSha: formatCheckoutGroupBadge(sha), refLabel: point.ref_label, date });
+          seen.set(sha, { sha, shortSha: formatCommitOrRunKey(sha), refLabel: point.ref_label, date });
         }
       }
     }
@@ -367,7 +366,7 @@ function RevisionTrends(props: CheckoutHistoryTabProps) {
                   <label className="tl-chart-range" style={{ marginInline: `${chartPadding.left - 8}px ${chartPadding.right - 8}px` }}>
                     <span className="tl-sr-only">Wybierz rewizję B na wykresie</span>
                     <input type="range" min={0} max={orderedCommits.length - 1} value={candidateIndex}
-                      aria-valuetext={formatCheckoutGroupBadge(commitB)}
+                      aria-valuetext={formatCommitOrRunKey(commitB)}
                       onChange={e => selectB(orderedCommits[Number(e.target.value)]!.sha)} />
                   </label>
                 ) : null}
@@ -446,8 +445,8 @@ function RevisionTrends(props: CheckoutHistoryTabProps) {
                   <thead>
                     <tr>
                       <th scope="col">Solver</th>
-                      <th scope="col" title={commitA}>Baza A ({formatCheckoutGroupBadge(commitA)})</th>
-                      <th scope="col" title={commitB}>Kandydat B ({formatCheckoutGroupBadge(commitB)})</th>
+                      <th scope="col" title={commitA}>Baza A ({formatCommitOrRunKey(commitA)})</th>
+                      <th scope="col" title={commitB}>Kandydat B ({formatCommitOrRunKey(commitB)})</th>
                       <th scope="col">Δ (B − A) [{trends.unit}]</th>
                     </tr>
                   </thead>
@@ -503,7 +502,7 @@ function RevisionTrends(props: CheckoutHistoryTabProps) {
                     const hostNodes = Array.from(
                       new Set(pt.runs.map((r) => r.host_node_id).filter((h): h is string => Boolean(h))),
                     );
-                    const revision = formatCheckoutGroupBadge(pt.commit_sha);
+                    const revision = formatCommitOrRunKey(pt.commit_sha);
                     const toggle = () => setExpandedKey(isOpen ? null : rowKey);
                     return [
                       <tr key={rowKey} className="tl-trend-row" data-expanded={isOpen} onClick={toggle}>
