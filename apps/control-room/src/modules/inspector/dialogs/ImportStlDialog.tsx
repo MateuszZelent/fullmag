@@ -367,6 +367,7 @@ export function ImportStlDialog({
               <input
                 ref={fileInputRef}
                 accept=".stl"
+                aria-label="Choose STL file to upload"
                 className="sr-only"
                 data-testid="import-stl-file-input"
                 type="file"
@@ -419,7 +420,7 @@ export function ImportStlDialog({
                     role="progressbar"
                   >
                     <div
-                      className="h-full bg-fm-accent transition-all"
+                      className="h-full bg-fm-accent transition-[width]"
                       style={{ width: `${uploadProgress}%` }}
                     />
                   </div>

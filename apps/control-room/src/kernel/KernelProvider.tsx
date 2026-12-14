@@ -1149,6 +1149,7 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
     };
   }, []);
 
+  // react-doctor-disable-next-line react-doctor/effect-needs-cleanup -- appendTimer, abortController, bus subscriptions, and DOM listeners are all torn down in the cleanup return.
   useEffect(() => {
     const sessionId = sessionIdentity?.sessionId;
     if (!sessionId || !sessionScopeKey || !errorScopeKey) return;
@@ -1162,7 +1163,7 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
     let running = false;
     let rerun = false;
     let refreshRequested = true;
-    let appendTimer: number | null = null;
+    let appendTimer: ReturnType<typeof setTimeout> | undefined;
     let consecutiveFailures = 0;
     let nextAllowedSyncAt = 0;
     const BASE_SYNC_BACKOFF_MS = 2_000;
@@ -1275,18 +1276,18 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
         consecutiveFailures = 0;
         nextAllowedSyncAt = 0;
       }
-      if (refresh && appendTimer !== null) {
-        window.clearTimeout(appendTimer);
-        appendTimer = null;
+      if (refresh && appendTimer !== undefined) {
+        clearTimeout(appendTimer);
+        appendTimer = undefined;
       }
       refreshRequested = refreshRequested || refresh;
       void synchronize();
     };
     const scheduleAppend = () => {
-      if (appendTimer !== null) return;
+      if (appendTimer !== undefined) return;
       const delayMs = Math.max(200, nextAllowedSyncAt - Date.now());
-      appendTimer = window.setTimeout(() => {
-        appendTimer = null;
+      appendTimer = setTimeout(() => {
+        appendTimer = undefined;
         schedule(false);
       }, delayMs);
     };
@@ -1313,7 +1314,7 @@ function SessionErrorConnector({ kernel }: { kernel: KernelApi }) {
     return () => {
       active = false;
       abortController.abort();
-      if (appendTimer !== null) window.clearTimeout(appendTimer);
+      clearTimeout(appendTimer);
       unsubscribeOutbox();
       unsubscribeConnection();
       window.removeEventListener("online", onOnline);

@@ -310,7 +310,9 @@ export function ServerFileBrowserDialog({
     prevOpenRef.current = open;
     prevDefaultFileNameRef.current = defaultFileName;
     if (!justOpened && !defaultChanged) return;
+    let cancelled = false;
     queueMicrotask(() => {
+      if (cancelled) return;
       if (justOpened) {
         setFilterText("");
         setSelectedPath(null);
@@ -325,6 +327,9 @@ export function ServerFileBrowserDialog({
       }
       setSaveFileName(defaultFileName ?? "");
     });
+    return () => {
+      cancelled = true;
+    };
   }, [api, defaultFileName, initialShowHidden, open]);
 
   const visibleEntries = useMemo(
@@ -647,16 +652,17 @@ export function ServerFileBrowserDialog({
     ],
   );
 
-  const handleSortToggle = useCallback((key: ServerEntrySortKey) => {
-    setSortKey((currentKey) => {
-      if (currentKey === key) {
+  const handleSortToggle = useCallback(
+    (key: ServerEntrySortKey) => {
+      if (sortKey === key) {
         setSortDirection((dir) => (dir === "asc" ? "desc" : "asc"));
-        return currentKey;
+      } else {
+        setSortKey(key);
+        setSortDirection("asc");
       }
-      setSortDirection("asc");
-      return key;
-    });
-  }, []);
+    },
+    [sortKey],
+  );
 
   const handleCreateFolderSubmit = useCallback(
     async (event: FormEvent) => {
@@ -1327,6 +1333,15 @@ export function ServerFileBrowserDialog({
                           key={entry.path}
                           onClick={() => handleRowSelect(entry)}
                           onDoubleClick={() => handleActivateEntry(entry)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              handleActivateEntry(entry);
+                            } else if (event.key === " ") {
+                              event.preventDefault();
+                              handleRowSelect(entry);
+                            }
+                          }}
                         >
                           <td className="fm-file-browser__cell-name" title={entry.path}>
                             <div className="fm-file-browser__name-inner">

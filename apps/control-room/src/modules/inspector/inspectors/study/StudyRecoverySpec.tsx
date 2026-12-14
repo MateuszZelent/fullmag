@@ -15,6 +15,7 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -209,9 +210,9 @@ function StudyRecoveryInspectorPanelView({
   const [selectedRestoreId, setSelectedRestoreId] = useState<string | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [importFileName, setImportFileName] = useState<string | null>(null);
-  const [importBase64, setImportBase64] = useState<string | null>(null);
+  const importBase64Ref = useRef<string | null>(null);
   const [importServerPath, setImportServerPath] = useState<string | null>(null);
-  const [importStagedToken, setImportStagedToken] = useState<string | null>(null);
+  const importStagedTokenRef = useRef<string | null>(null);
   const [importUploadProgress, setImportUploadProgress] = useState<number | null>(null);
   const [importInspecting, setImportInspecting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
@@ -224,9 +225,9 @@ function StudyRecoveryInspectorPanelView({
       setImportFileName(file?.name ?? null);
       setImportError(null);
       setImportInspection(null);
-      setImportBase64(null);
+      importBase64Ref.current = null;
       setImportServerPath(null);
-      setImportStagedToken(null);
+      importStagedTokenRef.current = null;
       setImportUploadProgress(null);
       if (!file || !kernel) return;
       setImportInspecting(true);
@@ -242,7 +243,7 @@ function StudyRecoveryInspectorPanelView({
               }
             },
           }).promise;
-          setImportStagedToken(staged.staged_import_token);
+          importStagedTokenRef.current = staged.staged_import_token;
           setImportInspection(staged.inspection);
           return;
         }
@@ -250,7 +251,7 @@ function StudyRecoveryInspectorPanelView({
         const res = await kernel.api.persistence.imports.inspect({
           fms_base64: b64,
         });
-        setImportBase64(b64);
+        importBase64Ref.current = b64;
         setImportInspection(res.inspection);
       } catch (err) {
         setImportError(
@@ -271,8 +272,8 @@ function StudyRecoveryInspectorPanelView({
       setImportFileName(trimmed.split(/[\\/]/).at(-1) ?? trimmed);
       setImportError(null);
       setImportInspection(null);
-      setImportBase64(null);
-      setImportStagedToken(null);
+      importBase64Ref.current = null;
+      importStagedTokenRef.current = null;
       setImportUploadProgress(null);
       setImportServerPath(trimmed);
       setImportInspecting(true);
@@ -754,13 +755,13 @@ function StudyRecoveryInspectorPanelView({
         onBrowseServerFile={() => void handleBrowseServerFile()}
         onConfirm={() => {
           setImportDialogOpen(false);
-          if (kernel && (importStagedToken || importServerPath || importBase64)) {
+          const stagedToken = importStagedTokenRef.current;
+          const base64 = importBase64Ref.current;
+          if (kernel && (stagedToken || importServerPath || base64)) {
             void runRecoveryCommand("study.import-state", {
-              ...(importStagedToken
-                ? { staged_import_token: importStagedToken }
-                : {}),
+              ...(stagedToken ? { staged_import_token: stagedToken } : {}),
               ...(importServerPath ? { server_path: importServerPath } : {}),
-              ...(importBase64 ? { fms_base64: importBase64 } : {}),
+              ...(base64 ? { fms_base64: base64 } : {}),
               restore_mode: restoreMode,
             });
           }

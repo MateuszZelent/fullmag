@@ -634,10 +634,17 @@ function RuntimeDegradedBanner({
       if (document.visibilityState === "visible") refetchHealth();
     };
     document.addEventListener("visibilitychange", refreshVisible);
-    const timer = degraded ? window.setInterval(refreshVisible, 5_000) : undefined;
     return () => {
       document.removeEventListener("visibilitychange", refreshVisible);
-      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [refetchHealth]);
+  useEffect(() => {
+    if (!degraded) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") refetchHealth();
+    }, 5_000);
+    return () => {
+      clearInterval(timer);
     };
   }, [degraded, refetchHealth]);
   const runtimeService = usePlatformRuntimeServiceResource({

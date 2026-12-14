@@ -51,9 +51,8 @@ export function RemoteAuthGate({ controller, context }: RemoteAuthGateProps) {
   };
 
   return (
-    <div
+    <main
       data-slot="remote-auth-gate"
-      role="main"
       style={{
         alignItems: "center",
         background: "var(--fm-bg-app)",
@@ -217,6 +216,6 @@ export function RemoteAuthGate({ controller, context }: RemoteAuthGateProps) {
           </div>
         </form>
       </div>
-    </div>
+    </main>
   );
 }

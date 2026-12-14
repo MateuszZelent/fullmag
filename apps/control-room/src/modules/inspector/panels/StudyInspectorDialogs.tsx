@@ -298,7 +298,7 @@ export function ImportStateDialog({
                 role="progressbar"
               >
                 <div
-                  className="h-full bg-fm-accent transition-all"
+                  className="h-full bg-fm-accent transition-[width]"
                   style={{ width: `${uploadProgress}%` }}
                 />
               </div>
