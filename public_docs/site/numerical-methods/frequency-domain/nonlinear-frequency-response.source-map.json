@@ -1,8 +1,8 @@
 {
   "document": {
     "path": "public_docs/site/numerical-methods/frequency-domain/nonlinear-frequency-response.md",
-    "reviewed_revision": "eba164348cbbba34bd65b6484a5f83444b19bffc",
-    "source_of_truth": "docs/physics/0843-driven-nonlinear-frequency-response-frc.md"
+    "reviewed_revision": "3797046b465f490a5e6ccfcfce18373c0d13b3f3",
+    "source_of_truth": "docs/physics/0843-driven-nonlinear-frequency-response-frc.md, docs/physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md"
   },
   "backend_matrix": [
     {
@@ -13,8 +13,8 @@
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "The planner requires FEM CPU."
+      "status": "implemented",
+      "reason": "P1, FP64, finite samples or periodic cells driven by a uniform RF field. Both quadratures are supported."
     },
     {
       "solver": "FDM",
@@ -47,6 +47,30 @@
       "path": "backends/fem/cpu/frequency_domain/nonlinear/driven_orbit.cpp",
       "symbol": "correct_driven_orbit_palc",
       "responsibility": "Corrects the periodic response orbit using the native FEM field evaluator."
+    },
+    {
+      "id": "gpu-nonlinear-stage",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "nonlinear_fem_gpu_stage",
+      "responsibility": "Classifies the HBM and Floquet stages eligible for CUDA before mesh and source checks."
+    },
+    {
+      "id": "gpu-rf-residual",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven_kernels.cuh",
+      "symbol": "driven_residual",
+      "responsibility": "Evaluates the driven residual with both RF quadratures at the current frequency."
+    },
+    {
+      "id": "gpu-rf",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_driven.cuh",
+      "symbol": "DrivenSystem",
+      "responsibility": "Corrects the driven orbit at fixed frequency or with a pseudo-arclength constraint."
+    },
+    {
+      "id": "gpu-field-q",
+      "path": "backends/fem/gpu/frequency_domain/nonlinear/orbit_field_linear.cpp",
+      "symbol": "OrbitFieldLinearOps::prepare_periodic_bloch",
+      "responsibility": "Prepares the mass, exchange and optional P2 potential operators at the signed Bloch vector."
     }
   ],
   "symbols": [
@@ -128,7 +152,10 @@
       ],
       "sources": [
         "model",
-        "solver"
+        "solver",
+        "gpu-rf-residual",
+        "gpu-rf",
+        "gpu-field-q"
       ]
     }
   ],
@@ -141,7 +168,7 @@
         "si_unit": "$\\mathrm{Hz}$",
         "validation": "Finite and positive. endpoints must differ after conversion to angular frequency",
         "meaning": "First frequency endpoint for continuation",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.frequency_start_hz`"
       },
       {
@@ -151,7 +178,7 @@
         "si_unit": "$\\mathrm{Hz}$",
         "validation": "Finite and positive. endpoints may descend",
         "meaning": "Last frequency endpoint for continuation",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.driven_response.frequency_stop_hz`"
       },
       {
@@ -161,7 +188,7 @@
         "si_unit": "$1$",
         "validation": "Integer $\\ge1$",
         "meaning": "Fourier harmonics retained for the driven response",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.harmonics`"
       },
       {
@@ -171,7 +198,7 @@
         "si_unit": "$1$",
         "validation": "If set, integer $\\ge4K+1$",
         "meaning": "Phase samples used to project the driven response",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.phase_samples`"
       },
       {
@@ -181,7 +208,7 @@
         "si_unit": "$1$",
         "validation": "If set, at least twice the projection count plus one",
         "meaning": "Independent phase samples for residual validation",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.validation_samples`"
       },
       {
@@ -191,7 +218,7 @@
         "si_unit": "$1$",
         "validation": "Finite and $0<r<1$",
         "meaning": "Relative tolerance for the full LLG residual",
-        "backend_support": "FEM CPU FP64",
+        "backend_support": "FEM CPU and supported GPU cases in FP64",
         "problem_ir": "`study.llg_residual_rtol`"
       }
     ]

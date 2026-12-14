@@ -85,6 +85,14 @@ if is_windows_shell && command -v cygpath >/dev/null 2>&1; then
   fi
 fi
 
+# Worktree administration owns its storage lock and lifecycle receipt. The
+# generic build runner would create a target link before cleanup and rewrite
+# build-status.json after the build directory had already been retired.
+worktree_recipe='^python3? "[^"]+/scripts/(fullmag_storage[.]py|worktree_lifecycle[.]py)" (register|finish|close) '
+if [[ "${recipe}" =~ ${worktree_recipe} ]]; then
+  exec "${python_cmd}" -B "${script_dir}/just_worktree.py" "${recipe}"
+fi
+
 # Closed continuation for one explicitly verified ledger migration.
 case "${recipe}" in
   *"scripts/docker_group_ledger_finish_host.py"*)
@@ -529,6 +537,19 @@ case "${recipe}" in
     fi
     exec "${python_cmd}" -B "${script_dir}/docker_volume_frontend_refresh_reconcile.py" "${frontend_completion_args[@]}"
     ;;
+  *"scripts/docker_volume_idle_restart_interrupted.py"*)
+    idle_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_idle_restart_interrupted.py\" --source-root '(/[^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
+    if [[ ! "$recipe" =~ $idle_interrupted_pattern || "${BASH_REMATCH[1]}" != "$repo_root" ]]; then
+      echo "[fullmag just] invalid interrupted idle restart recipe or source checkout" >&2
+      exit 2
+    fi
+    idle_interrupted_args=(--source-root "$repo_root" --attempt "${BASH_REMATCH[2]}"
+      --receipt-sha256 "${BASH_REMATCH[3]}")
+    if [[ -n "${BASH_REMATCH[4]:-}" ]]; then
+      idle_interrupted_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[5]}")
+    fi
+    exec "$python_cmd" -B "$script_dir/docker_volume_idle_restart_interrupted.py" "${idle_interrupted_args[@]}"
+    ;;
   *"scripts/docker_volume_verification_interrupted.py"*)
     verification_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_verification_interrupted.py\" --source-root '([^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})' --active-sha256 '([0-9a-f]{64})' --development-attempt '([0-9a-f]{32})' --development-terminal-sha256 '([0-9a-f]{64})' --compose-sha256 '([0-9a-f]{64})' --engine-id '([0-9a-f-]{36})' --boot-id '([0-9a-f-]{36})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${verification_interrupted_pattern} ]]; then
@@ -689,7 +710,7 @@ case "${recipe}" in
     # MPI batch runner owns its resolver, Compose project discovery, and
     # read-only control-volume verification; do not create host compatibility
     # links or enter the generic linux-host storage wrapper.
-    mpi_script_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev_mpi.py\" --repo-root \"[^\"]+\"[[:space:]]+--np '([0-9]{1,4})'[[:space:]]+--script '([^']+)'([[:space:]]+--source-root '([^']+)')?([[:space:]]+--port '([0-9]{1,5})')?[[:space:]]*$"
+    mpi_script_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev_mpi.py\" --repo-root \"[^\"]+\"[[:space:]]+--np '([0-9]{1,4})'[[:space:]]+--script '([^']+)'([[:space:]]+--source-root '([^']+)')?([[:space:]]+--port '([0-9]{1,5})')?([[:space:]]+--output-group '([A-Za-z0-9][A-Za-z0-9_.-]{0,95})'[[:space:]]+--bind-to 'none'([[:space:]]+--nonlinear-cuda-trace)?)?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${mpi_script_pattern} ]]; then
       echo "[fullmag just] invalid managed Docker DEV MPI script recipe" >&2
       exit 2
@@ -700,6 +721,12 @@ case "${recipe}" in
     fi
     if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
       mpi_script_args+=(--port "${BASH_REMATCH[6]}")
+    fi
+    if [[ -n "${BASH_REMATCH[8]:-}" ]]; then
+      mpi_script_args+=(--output-group "${BASH_REMATCH[8]}" --bind-to none)
+      if [[ -n "${BASH_REMATCH[9]:-}" ]]; then
+        mpi_script_args+=(--nonlinear-cuda-trace)
+      fi
     fi
     exec "${python_cmd}" -B "${script_dir}/docker_dev_mpi.py" "${mpi_script_args[@]}"
     ;;
@@ -768,7 +795,7 @@ case "${recipe}" in
   *"scripts/docker_dev.py"*)
     docker_dev_preowner_probe_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" stop-preowner-probe-volume --attempt '([0-9a-f]{32})' --resume-attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --image-id '(sha256:[0-9a-f]{64})' --port '([0-9]{4,5})'( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     docker_dev_build_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" build --gpu-access '(auto|required|disabled)'( --source-root '([^']+)')?[[:space:]]*$"
-    docker_dev_up_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" up[ ]+(--port '([0-9]{4,5})'[ ]+)?--gpu-access '(auto|required|disabled)'( --source-root '([^']+)')?( --script '([^']+)')?([[:space:]]+--native-contract '(fem-demag-poisson|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear)')?([[:space:]]+--network-subnet '([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2})')?[[:space:]]*$"
+    docker_dev_up_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" up[ ]+(--port '([0-9]{4,5})'[ ]+)?--gpu-access '(auto|required|disabled)'( --source-root '([^']+)')?( --script '([^']+)')?([[:space:]]+--native-contract '(fem-demag-poisson|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear)')?([[:space:]]+--network-subnet '([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2})')?[[:space:]]*$"
     docker_dev_codegen_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" codegen-openapi( --source-root '([^']+)')?[[:space:]]*$"
     docker_dev_recreate_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" recreate --direct-development --run-receipt '([^']+)' --previous-config-sha256 '([0-9a-f]{64})' --gpu-access '(auto|required|disabled)'[ ]+(--source-root '([^']+)'[ ]+)?--port '([0-9]{4,5})'[[:space:]]*$"
     docker_dev_recovery_build_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" resume-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})' --restart-backend --build-for-recovery '(verification/[A-Za-z0-9._/-]+\\.json)' --build-for-recovery-sha256 '([0-9a-f]{64})'[[:space:]]*$"

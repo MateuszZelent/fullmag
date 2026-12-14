@@ -15,6 +15,12 @@ type Point = ffi::fullmag_fem_autonomous_orbit_point_v1;
 type Summary = ffi::fullmag_fem_autonomous_orbit_summary_v1;
 type OnPoint<'a> = dyn FnMut(AutonomousPoint, &[f64]) -> Result<(), RunError> + 'a;
 
+pub(crate) struct AutonomousTrace {
+    pub(crate) completed: bool,
+    pub(crate) gpu_receipt: Option<ffi::fullmag_fem_nonlinear_gpu_receipt_v1>,
+    pub(crate) gpu_poisson_receipt: Option<ffi::fullmag_fem_nonlinear_gpu_poisson_v1>,
+}
+
 fn error(message: impl Into<String>) -> RunError {
     RunError {
         message: message.into(),
@@ -251,10 +257,10 @@ impl NativeFemBackend {
         second: Option<&[[f64; 3]]>,
         physics: [u8; 32],
         publish: &mut OnPoint<'_>,
-    ) -> Result<bool, RunError> {
+    ) -> Result<AutonomousTrace, RunError> {
         let active = self.magnetic_node_mask.iter().filter(|&&m| m).count();
-        if self.is_gpu_device || active == 0 || self.magnetic_node_mask.len() != reference.len() {
-            return Err(error("Autonomous LLGS needs a magnetic FEM CPU carrier"));
+        if active == 0 || self.magnetic_node_mask.len() != reference.len() {
+            return Err(error("Autonomous LLGS needs a magnetic FEM carrier"));
         }
         let request = make_request(orbit, reference, first, second, physics)?;
         let mut state = CallbackState {
@@ -266,22 +272,40 @@ impl NativeFemBackend {
             error: None,
         };
         let mut summary = Summary::default();
+        let mut gpu_receipt = ffi::fullmag_fem_nonlinear_gpu_receipt_v1::default();
+        let mut gpu_poisson_receipt = ffi::fullmag_fem_nonlinear_gpu_poisson_v1::default();
         // SAFETY: reference, both seeds, the request and callback state
         // live through the synchronous C call. No thread retains them.
         let status = unsafe {
-            ffi::fullmag_fem_backend_trace_autonomous_orbit_v1(
-                self.handle,
-                &request,
-                Some(on_point),
-                (&mut state as *mut CallbackState<'_, '_>).cast(),
-                &mut summary,
-            )
+            if self.is_gpu_device {
+                ffi::fullmag_fem_backend_trace_autonomous_orbit_gpu_v2(
+                    self.handle,
+                    &request,
+                    Some(on_point),
+                    (&mut state as *mut CallbackState<'_, '_>).cast(),
+                    &mut summary,
+                    &mut gpu_receipt,
+                    &mut gpu_poisson_receipt,
+                )
+            } else {
+                ffi::fullmag_fem_backend_trace_autonomous_orbit_v1(
+                    self.handle,
+                    &request,
+                    Some(on_point),
+                    (&mut state as *mut CallbackState<'_, '_>).cast(),
+                    &mut summary,
+                )
+            }
         };
         if let Some(failure) = state.error {
             return Err(failure);
         }
         if status == ffi::FULLMAG_FEM_ERR_INTERRUPTED {
-            return Ok(false);
+            return Ok(AutonomousTrace {
+                completed: false,
+                gpu_receipt: None,
+                gpu_poisson_receipt: None,
+            });
         }
         if status != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("Native autonomous LLGS solve failed"));
@@ -291,7 +315,11 @@ impl NativeFemBackend {
                 "Autonomous LLGS summary does not match the certified branch",
             ));
         }
-        Ok(true)
+        Ok(AutonomousTrace {
+            completed: true,
+            gpu_receipt: self.is_gpu_device.then_some(gpu_receipt),
+            gpu_poisson_receipt: self.is_gpu_device.then_some(gpu_poisson_receipt),
+        })
     }
 }
 

@@ -352,8 +352,8 @@ def _stability_sample(
                 "Goldstone phase certificate requires a phase line in the emitted spectrum"
             )
 
-        goldstone_growth_bound = log1p(distance) * (omega / tau)
-        if growth <= goldstone_growth_bound + resolution:
+        upper_growth_bound = log1p(distance) * (omega / tau) + resolution
+        if growth <= upper_growth_bound:
             sign = "near_neutral"
 
     sample = FloquetStabilitySample(
@@ -368,7 +368,10 @@ def _stability_sample(
     if is_dc and goldstone_distance is not None:
         # All 2C modes use the principal HBM strip, so distances and
         # exponents remain in the same order, including repeated values.
-        return _dc_sample(manifest, record, sample, phase_candidates, phase_is_present)
+        return _dc_sample(
+            manifest, record, sample, phase_candidates, phase_is_present,
+            (lower_growth_bound, upper_growth_bound),
+        )
     if record.get("dc_torque_linearized") is not None:
         raise ValueError("unexpected DC torque certificate for this source")
     return sample
@@ -382,20 +385,168 @@ def _zero_rf(value: object) -> bool:
     )
 
 
+def _gpu_hill_executor(manifest: dict) -> str | None:
+    """Bind the engine to the orbit kind before reading per-solve receipts."""
+    engine = manifest.get("engine", "")
+    if not isinstance(engine, str):
+        raise ValueError("malformed Hill engine identifier")
+    if manifest.get("resolved_device") != "gpu":
+        if manifest.get("requested_device") in {"gpu", "cuda"} or engine.startswith("mfem_cuda_"):
+            raise ValueError("GPU Hill request or engine has no matching GPU result")
+        return None
+    executors = {
+        "conservative_nnm": "mfem_cuda_fourier_hill_v1",
+        "driven_frc": "mfem_cuda_fourier_hill_v1",
+        "periodic_driven_frc_2b": "mfem_cuda_periodic_fourier_hill_v1",
+        "auto_oscillator": "mfem_cuda_dc_fourier_hill_v1",
+    }
+    if (
+        manifest["requested_device"] != "gpu"
+        or manifest["resolved_backend"] != "fem"
+        or manifest["resolved_precision"] != "double"
+        or not engine
+        or engine != executors.get(manifest["source_orbit_kind"])
+    ):
+        raise ValueError("inconsistent GPU Hill backend, precision or source engine")
+    _digest(manifest["source_orbit_manifest_sha256"])
+    return engine
+
+
+def _gpu_hill_identity(record: dict, engine: str) -> tuple[str, int, int, int]:
+    """Require a native FP64 Hill solve on the same board for every sample."""
+    execution = record["execution"]
+    request = execution["requested_execution"]
+    resolved = execution["resolved_execution"]
+    receipt = execution["receipt"]
+    ordinal = resolved["device_ordinal"]
+    uuid = resolved["device_uuid"]
+    cc = resolved["compute_capability"]
+    if (
+        request["device"] != "gpu"
+        or request["mode"] != "strict"
+        or request["precision"] != "double"
+        or resolved["backend"] != "fem"
+        or resolved["device"] != "gpu"
+        or resolved["precision"] != "double"
+        or resolved["executor"] != engine
+        or resolved["linear_solver"] != "cusolverDnXgeev"
+        or resolved["linear_solver_execution"] != "cuda_with_host_workspace"
+        or resolved["host_solver_fallback"] is not False
+        or resolved["fallback"] not in (None, "none")
+        or type(ordinal) is not int
+        or ordinal < 0
+        or not isinstance(uuid, str)
+        or len(uuid) != 32
+        or set(uuid) - set("0123456789abcdef")
+        or not isinstance(cc, list)
+        or len(cc) != 2
+        or any(type(value) is not int or value < 0 for value in cc)
+        or cc[0] == 0
+    ):
+        raise ValueError("invalid GPU Hill execution or device identity")
+    fields = {
+        "abi_version": 1,
+        "struct_size": 128,
+        "fallback_count": 0,
+        "device_ordinal": ordinal,
+        "compute_major": cc[0],
+        "compute_minor": cc[1],
+    }
+    if (
+        any(type(receipt[key]) is not int or receipt[key] != value for key, value in fields.items())
+        or receipt["device_uuid"] != uuid
+        or receipt["precision"] != "double"
+        or type(receipt["kernel_count"]) is not int
+        or receipt["kernel_count"] <= 0
+        or type(receipt["linear_solve_count"]) is not int
+        or receipt["linear_solve_count"] < 2
+    ):
+        raise ValueError("invalid native GPU Hill receipt")
+    return uuid, ordinal, cc[0], cc[1]
+
+
+def _dc_hill_dimensions(manifest: dict, record: dict) -> int | None:
+    """Bind the full finite FEM LLGS certificate to the source sampling grid."""
+    params = manifest["parameters"]
+    source = manifest["source_orbit_parameters"]
+    a = record["analysis"]
+    gpu = manifest["resolved_device"] == "gpu"
+    if (
+        record.get("spatial_bloch_demag") is not None
+        or manifest.get("bloch_phase_convention") is not None
+    ):
+        raise ValueError("the finite 2C Hill operator cannot carry a spatial Bloch phase")
+    # Compact CPU v1 exports only contained the selected exponents and
+    # scalar error certificates. Never interpret a partial full record as one.
+    if not gpu and not (
+        "hill_harmonics" in params
+        or "harmonics" in source
+        or "output_phase_count" in source
+        or "source_mesh_topology_fingerprint_v6" in manifest
+        or any(
+            key in a
+            for key in (
+                "hill_harmonics",
+                "refinement_hill_harmonics",
+                "operator_phase_count",
+                "field_evaluations",
+            )
+        )
+    ):
+        return None
+
+    k = params["hill_harmonics"]
+    saved = source["output_phase_count"]
+    active = a["active_node_count"]
+    refined = a["refinement_hill_harmonics"]
+    phases = a["operator_phase_count"]
+    dimension = a["complex_matrix_dimension"]
+    work = a["field_evaluations"]
+    if (
+        any(
+            type(value) is not int
+            for value in (
+                source["harmonics"],
+                k,
+                a["hill_harmonics"],
+                refined,
+                saved,
+                active,
+                phases,
+                dimension,
+                work,
+            )
+        )
+        or not 1 <= source["harmonics"] <= k <= 31
+        or a["hill_harmonics"] != k
+        or refined != k + 1
+        or not 2 * k + 1 <= saved <= 128
+        or phases != (max(saved, 4 * refined + 1) | 1)
+        or active < 1
+        or dimension != 2 * active * (2 * refined + 1)
+        or dimension > (2**31 - 1 if gpu else 512)
+        or not 1 <= params["num_exponents"] <= 256
+        or work != phases * (1 + (2 if gpu else 4) * active)
+        or (not gpu and (work > 4096 or 4 * active * phases > 2048))
+    ):
+        raise ValueError("2C Hill band, dimensions or field work disagree with the source")
+    return active
+
+
 def _dc_selection(manifest: dict) -> set[int]:
     """Recover the expected source indices without trusting the output row count."""
     controls = manifest["parameters"]
     if (
         manifest["failure"] is not None
         or manifest["resolved_backend"] != "fem"
-        or manifest["resolved_device"] != "cpu"
+        or manifest["resolved_device"] not in {"cpu", "gpu"}
         or manifest["resolved_precision"] != "double"
         or controls["orbit_stage_id"] != manifest["source_orbit_stage_id"]
         or controls.get("orbit_method", "hbm_s2") != "hbm_s2"
         or not _zero_rf(manifest["source_rf_cos_a_per_m"])
         or not _zero_rf(manifest["source_rf_sin_a_per_m"])
     ):
-        raise ValueError("the 2C source must be a static, completed FEM CPU LLGS orbit")
+        raise ValueError("the 2C source must be a static, completed FEM FP64 LLGS orbit")
     auto = manifest["source_orbit_parameters"]["auto_oscillator"]
     if not isinstance(auto, dict):
         raise ValueError("missing 2C current controls")
@@ -445,6 +596,7 @@ def _dc_sample(
     sample: FloquetStabilitySample,
     distances: list[float],
     matches: bool,
+    phase_growth_bounds: tuple[float, float],
 ) -> FloquetStabilitySample:
     """Resolve growth transverse to one isolated time-translation mode."""
 
@@ -457,7 +609,7 @@ def _dc_sample(
     current = scalar(record["source_current_density_a_per_m2"])
     omega = sample.pump_angular_frequency_rad_s
     if (
-        manifest["engine"] != "fem_cpu_llgs_fourier_hill"
+        (manifest["resolved_device"] == "cpu" and manifest["engine"] != "fem_cpu_llgs_fourier_hill")
         or params["regime"] != "auto_oscillator"
         or params["method"] != "hbm_s2"
         or manifest["goldstone_policy"] != "autonomous_source_only"
@@ -489,16 +641,15 @@ def _dc_sample(
         or not 0.0 <= scalar(result["orbit_relative_gilbert_residual"]) <= tolerance
     ):
         raise ValueError("the 2C orbit failed independent full LLGS certification")
-    goldstone = scalar(result["goldstone_multiplier_distance"])
     phase_tol = scalar(controls["goldstone_multiplier_tol"])
     exponents = result["exponents_per_s"]
     resolution = sample.growth_sign_resolution_per_s
-    upper = log1p(goldstone) * (omega / tau) + resolution
-    # The phase tolerance is an acceptance threshold, not a frequency
-    # resolution. A distinct unstable mode can also lie inside that disk.
+    # The acceptance disk can contain a distinct decaying or growing mode.
+    # Bound phase growth on both sides using the measured phase distance.
+    lower, upper = phase_growth_bounds
     rates = [
         real for (real, _), d in zip(exponents, distances, strict=True)
-        if d > phase_tol or real > upper
+        if d > phase_tol or real < lower or real > upper
     ]
     phases = len(exponents) - len(rates)
     transverse = max(rates, default=None)
@@ -529,6 +680,8 @@ def floquet_stability_crossings(
     For 2C, follow the signed current in continuation order. A unique
     isolated neutral phase mode is excluded only for transverse growth.
     The original maximum and leading sign are retained in each sample.
+    FEM GPU results require consistent strict FP64 execution receipts
+    for the requested HBM source and every point on the same device.
     """
     folder = Path(artifact_folder)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
@@ -584,6 +737,9 @@ def floquet_stability_crossings(
         if dc and sectors != [(0.0, 0.0, 0.0)]:
             raise ValueError("autonomous 2C has only the finite Q=0 sector")
         dc_indices = _dc_selection(manifest) if dc else None
+        gpu_engine = _gpu_hill_executor(manifest)
+        gpu_identity = None
+        dc_grid = None
         samples: dict[Wavevector, dict[int, FloquetStabilitySample]] = {
             q: {} for q in sectors
         }
@@ -596,6 +752,18 @@ def floquet_stability_crossings(
                 q = _wavevector(record["modulation_q_rad_per_m"])
                 if q not in samples:
                     raise ValueError("unexpected Floquet Bloch sector")
+                if dc:
+                    grid = _dc_hill_dimensions(manifest, record)
+                    if identities and grid != dc_grid:
+                        raise ValueError("2C spectra use inconsistent dimensions or completeness")
+                    dc_grid = grid
+                if gpu_engine is not None:
+                    device = _gpu_hill_identity(record, gpu_engine)
+                    if gpu_identity is not None and device != gpu_identity:
+                        raise ValueError("Floquet spectra use different GPU devices")
+                    gpu_identity = device
+                elif record.get("execution") is not None:
+                    raise ValueError("unexpected execution receipt on CPU Hill spectrum")
                 sample = _stability_sample(
                     record,
                     q,

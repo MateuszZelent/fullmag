@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 
 import type { CommandId } from "@/kernel/commands/commandTypes";
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import type { ToastVariant } from "@/shared/ui/toastStore";
 
 /** Seven canonical visual domains mapped to `--fm-hue-<domain>` and `--fm-hue-<domain>-text`. */
 export type InspectorDomain =
@@ -165,6 +166,13 @@ export interface InspectorNotice<TDraft> {
   };
 }
 
+/** Optional toast metadata for `InspectorActionContext.notify` / `InspectorTemplateProps.onNotify`. */
+export interface InspectorNotifyOptions {
+  readonly variant?: ToastVariant;
+  readonly technical?: string;
+  readonly durationMs?: number | null;
+}
+
 /** Typed action and row context passed to callbacks, validators, and controlled `custom` slots. */
 export interface InspectorActionContext<TDraft> {
   specId: string;
@@ -177,7 +185,7 @@ export interface InspectorActionContext<TDraft> {
   focusField: (key: keyof TDraft & string) => void;
   selectNode: (next: Omit<Selection, "moduleSource">) => void;
   openCodePreview: (title: string, language: "python" | "json", code: string) => void;
-  notify: (title: string, description?: string) => void;
+  notify: (title: string, description?: string, options?: InspectorNotifyOptions) => void;
 }
 
 export type InspectorRowContext<TDraft> = InspectorActionContext<TDraft>;

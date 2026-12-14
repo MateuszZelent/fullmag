@@ -12,8 +12,8 @@
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "unsupported",
-      "reason": "Brak natywnej realizacji GPU dla tego operatora."
+      "status": "implemented",
+      "reason": "Tryb strict FP64 dla skończonych orbit HBM 2A, 2B, 2C oraz komórki okresowej 2B przy ustalonym Q. TW pozostaje poza zakresem. Dowody i ograniczenia w 0853."
     },
     {
       "solver": "FDM",
@@ -81,7 +81,10 @@
       "sources": [
         "hill-core",
         "larmor-exchange-abi",
-        "gamma-rank"
+        "gamma-rank",
+        "operator-gpu-hbm",
+        "reader-gpu-identity",
+        "reader-2c-work"
       ]
     },
     {
@@ -138,6 +141,35 @@
       ]
     },
     {
+      "id": "floquet-tw-exchange-bands",
+      "symbols": [
+        "gamma",
+        "tet-exchange",
+        "permeability",
+        "demag-ms",
+        "omega",
+        "tet-bias",
+        "k0",
+        "kappa",
+        "h",
+        "Q",
+        "kf",
+        "tw-edge",
+        "tw-angle",
+        "tw-coeff",
+        "tw-transverse",
+        "tw-total",
+        "tw-line"
+      ],
+      "sources": [
+        "scenario-tw",
+        "tw-field",
+        "hill-core",
+        "tw-exchange-oracle",
+        "tw-exchange-regression"
+      ]
+    },
+    {
       "id": "floquet-periodic-cell-bloch",
       "symbols": [
         "delta",
@@ -153,7 +185,8 @@
         "hill-core",
         "fem-orbit-field",
         "forced-leading-multipliers",
-        "forced-modulation-case"
+        "forced-modulation-case",
+        "cell-demag-abi"
       ]
     },
     {
@@ -226,7 +259,9 @@
         "test-periodic-p2-demag",
         "test-forced-bloch-demag-abi",
         "periodic-gamma-demag",
-        "gamma-fresh-solve"
+        "gamma-fresh-solve",
+        "cell-demag-abi",
+        "cell-gpu-abi"
       ]
     },
     {
@@ -283,7 +318,10 @@
         "dc-reference-spectrum",
         "dc-independent-derivative",
         "dc-growth",
-        "torque-direction"
+        "torque-direction",
+        "reader-gpu-identity",
+        "reader-2c-work",
+        "reader-2c-regression"
       ]
     },
     {
@@ -352,6 +390,22 @@
       ]
     },
     {
+      "id": "floquet-driven-real-basis",
+      "symbols": [
+        "eta-h",
+        "h",
+        "drive-cos-mode",
+        "drive-sin-mode",
+        "drive-real-map"
+      ],
+      "sources": [
+        "real-harmonic-map",
+        "signed-q-realification",
+        "polarization-test",
+        "test-signed-q-realification"
+      ]
+    },
+    {
       "id": "floquet-cell-matching",
       "symbols": [
         "mode-cost",
@@ -366,7 +420,8 @@
         "mode-overlap",
         "mode-members",
         "mode-cluster",
-        "polarization-test"
+        "polarization-test",
+        "operator-gpu-hbm"
       ]
     },
     {
@@ -537,9 +592,33 @@
       "si_unit": "$1$"
     },
     {
+      "id": "dc-active-count",
+      "latex": "$N$",
+      "meaning": "Liczba aktywnych węzłów skończonej orbity 2C.",
+      "si_unit": "$1$"
+    },
+    {
       "id": "eta-h",
       "latex": "$\\widehat\\eta_h$",
       "meaning": "Harmoniczna współrzędnych stycznych.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "drive-cos-mode",
+      "latex": "$a_h$",
+      "meaning": "Współczynnik unormowanej funkcji kosinusowej dla dodatniego indeksu.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "drive-sin-mode",
+      "latex": "$b_h$",
+      "meaning": "Współczynnik unormowanej funkcji sinusowej dla dodatniego indeksu.",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "drive-real-map",
+      "latex": "$S_h$",
+      "meaning": "Unitarny blok zmiany bazy między parą funkcji rzeczywistych i parą harmonicznych zespolonych.",
       "si_unit": "$1$"
     },
     {
@@ -559,6 +638,42 @@
       "latex": "$\\kappa_h$",
       "meaning": "Osiowa liczba falowa $h$-tej wstęgi.",
       "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "tw-edge",
+      "latex": "$L_\\perp$",
+      "meaning": "Długość przyprostokątnej przekroju falowodu.",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "tw-angle",
+      "latex": "$\\beta$",
+      "meaning": "Kąt między magnetyzacją stożka a osią falowodu.",
+      "si_unit": "$\\mathrm{rad}$"
+    },
+    {
+      "id": "tw-coeff",
+      "latex": "$D_\\omega$",
+      "meaning": "Współczynnik dyspersji wymiany w jednostkach częstości kątowej.",
+      "si_unit": "$\\mathrm{m^2\\,s^{-1}}$"
+    },
+    {
+      "id": "tw-transverse",
+      "latex": "$\\lambda_j$",
+      "meaning": "Wartość własna ujemnego laplasjanu P1 dla modu przekroju o indeksie $j$.",
+      "si_unit": "$\\mathrm{m^{-2}}$"
+    },
+    {
+      "id": "tw-total",
+      "latex": "$a_{jh}$",
+      "meaning": "Suma poprzecznej wartości własnej i kwadratu osiowej liczby falowej wstęgi.",
+      "si_unit": "$\\mathrm{m^{-2}}$"
+    },
+    {
+      "id": "tw-line",
+      "latex": "$\\mu_{jh,\\pm}$",
+      "meaning": "Surowy wykładnik dla modu przekroju, wstęgi i jednej z dwóch gałęzi.",
+      "si_unit": "$\\mathrm{s^{-1}}$"
     },
     {
       "id": "field-bloch",
@@ -875,7 +990,7 @@
     {
       "id": "tet-exchange",
       "latex": "$A_{\\rm ex}$",
-      "meaning": "Sztywność wymiany w jednorodnym czworościanie.",
+      "meaning": "Sztywność wymiany jednorodnego materiału magnetycznego.",
       "si_unit": "$\\mathrm{J\\,m^{-1}}$"
     },
     {
@@ -1082,7 +1197,19 @@
       "id": "scenario-tw",
       "path": "examples/validation/fem_floquet_waveguide_bloch_exchange.py",
       "symbol": "study",
-      "responsibility": "Porównuje wstęgi fali biegnącej z widmem analitycznym."
+      "responsibility": "Definiuje stożek wymiany, przekrój P1 i pięć sektorów osiowych 2A."
+    },
+    {
+      "id": "tw-exchange-oracle",
+      "path": "examples/validation/check_fem_bloch_oracles.py",
+      "symbol": "check_floquet",
+      "responsibility": "Wiąże sektory z jedną orbitą i przyporządkowuje oba wykładniki niezależnym modom wymiany."
+    },
+    {
+      "id": "tw-exchange-regression",
+      "path": "scripts/test_fem_spectral_certificates.py",
+      "symbol": "class WaveguideExchangeTests",
+      "responsibility": "Sprawdza linie neutralne, wzrost, krotność i zgodność sektorów z żądaniem dla falowodu."
     },
     {
       "id": "fem-orbit-field",
@@ -1283,6 +1410,12 @@
       "responsibility": "Koryguje wykładnik na nieprzesuniętej macierzy Hilla i ponownie sprawdza względne residuum."
     },
     {
+      "id": "real-harmonic-map",
+      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "symbol": "real_harmonic_basis",
+      "responsibility": "Tworzy rzeczywistą bazę 2B w punkcie Γ do rozwiązania problemu Hilla bez podwojenia wymiaru."
+    },
+    {
       "id": "signed-q-realification",
       "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
       "symbol": "FloquetHillStatus solve_dense_spectrum",
@@ -1386,7 +1519,7 @@
     },
     {
       "id": "gamma-rank",
-      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp",
       "symbol": "void retain_independent_gamma_modes",
       "responsibility": "Sprawdza niezależność rzutów wektorów własnych po wyrównaniu replik w punkcie Γ."
     },
@@ -1399,36 +1532,36 @@
     {
       "id": "polarization-test",
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
-      "symbol": "bool periodic_cell_refinement_preserves_polarization_under_time_rescaling",
-      "responsibility": "Sprawdza przypisanie polaryzacji przy jednym i dwóch żądanych modach dla czterech skal czasu."
+      "symbol": "bool refinement_preserves_polarization_under_time_rescaling",
+      "responsibility": "Sprawdza polaryzacje w obu geometriach dla czterech skal czasu, dubletu i trzech kierunków o wspólnym mnożniku."
     },
     {
       "id": "mode-matching",
-      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp",
       "symbol": "minimum_cost_spectrum_matching",
       "responsibility": "Dopasowuje mody między kolejnymi obcięciami Hilla z zachowaniem przypisania jeden do jednego."
     },
     {
       "id": "mode-overlap",
-      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
-      "symbol": "double fixed_q_vector_mismatch",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp",
+      "symbol": "double polarization_vector_mismatch",
       "responsibility": "Mierzy różnicę kierunków po wyrównaniu indeksów harmonicznych na wspólnym paśmie."
     },
     {
       "id": "mode-members",
-      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
-      "symbol": "fixed_q_spectral_cluster_indices",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp",
+      "symbol": "spectral_cluster_indices",
       "responsibility": "Grupuje zespolone wykładniki w skali częstości orbity niezależnie od progu oceny znaku wzrostu."
     },
     {
       "id": "mode-cluster",
-      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
-      "symbol": "double fixed_q_degenerate_cluster_mismatch",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_refinement.hpp",
+      "symbol": "double polarization_cluster_mismatch",
       "responsibility": "Sprawdza wspólne pasmo i zachowanie wymiaru grupy zdegenerowanych modów."
     },
     {
       "id": "mode-basis",
-      "path": "backends/fem/cpu/frequency_domain/nonlinear/floquet_hill.cpp",
+      "path": "backends/fem/shared/frequency_domain/nonlinear/floquet_hill_spectral.hpp",
       "symbol": "double basis_invariant_subspace_mismatch",
       "responsibility": "Oblicza błąd między podprzestrzeniami na podstawie iloczynów skalarnych baz ortonormalnych."
     },
@@ -1437,6 +1570,42 @@
       "path": "backends/fem/tests/frequency_domain/floquet_hill_contract.cpp",
       "symbol": "bool degenerate_eigenspace_matching_is_basis_invariant",
       "responsibility": "Sprawdza obrót bazy, utratę kierunku i różnicę między podprzestrzeniami."
+    },
+    {
+      "id": "operator-gpu-hbm",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/floquet_hill.cu",
+      "symbol": "select_gpu_hill_mode_indices",
+      "responsibility": "Oddziela wybór wiodących linii fizycznych od pobrania ich obu sąsiednich replik."
+    },
+    {
+      "id": "cell-demag-abi",
+      "path": "backends/fem/tests/frequency_domain/forced_bloch_demag_contract.hpp",
+      "symbol": "void check_periodic_demag_branch",
+      "responsibility": "Uruchamia ten sam test gałęzi i 24 mnożników przez oba ABI, z licznikami właściwymi dla urządzenia."
+    },
+    {
+      "id": "cell-gpu-abi",
+      "path": "backends/fem/tests/frequency_domain/gpu_driven_orbit_contract.cpp",
+      "symbol": "static void verify",
+      "responsibility": "Weryfikuje tożsamość CUDA oraz liczby rzeczywistych i zespolonych prawych stron Poissona."
+    },
+    {
+      "id": "reader-gpu-identity",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "_gpu_hill_identity",
+      "responsibility": "Porównuje urządzenie, funkcję wykonawczą i natywne potwierdzenie obliczeń wszystkich widm."
+    },
+    {
+      "id": "reader-2c-work",
+      "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py",
+      "symbol": "_dc_hill_dimensions",
+      "responsibility": "W pełnym rekordzie wiąże liczby próbek i kierunków z pasmem Hilla przy ustalonym prądzie."
+    },
+    {
+      "id": "reader-2c-regression",
+      "path": "packages/fullmag-py/tests/test_parametric_stability.py",
+      "symbol": "test_complete_dc_spectrum_binds_band_and_field_work",
+      "responsibility": "Odrzuca niezgodne pasma, liczniki i przestrzenną fazę Blocha w 2C."
     }
   ],
   "public_api": {
@@ -1448,7 +1617,7 @@
         "si_unit": "$1$",
         "validation": "Niepusty identyfikator wcześniejszego etapu HBM 2A, 2B, 2C albo TW-Bloch-S2 2A.",
         "meaning": "Źródło okresowego stanu FEM. Dla 2B natywny runner ponownie wiąże pełne RF quadratures, fingerprint fizyki, dokładną MeshIR i `periodic_mesh_certificate_v6`.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853",
         "problem_ir": "study.orbit_stage_id"
       },
       {
@@ -1458,7 +1627,7 @@
         "si_unit": "$1$",
         "validation": "last, all albo rosnąca lista indeksów FRC lub gałęzi prądowej 2C.",
         "meaning": "Wybór punktów z kontynuacji PALC.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853",
         "problem_ir": "study.arc_step_selector"
       },
       {
@@ -1468,7 +1637,7 @@
         "si_unit": "$\\mathrm{rad\\,m^{-1}}$",
         "validation": "Wektory muszą być skończone i różne. W falowodzie 2A TW każdy wektor jest osiowy. W skończonym HBM jedynym sektorem jest Q=0. W periodycznym 2B wektor leży w przestrzeni translacji komórki P1.",
         "meaning": "Sektor zaburzenia wykorzystuje pełną transformację węzłową $C(Q)$. W 2B Q pozostaje stałe dla wszystkich harmonicznych czasowych.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853",
         "problem_ir": "study.modulation_q_grid"
       },
       {
@@ -1478,7 +1647,7 @@
         "si_unit": "$1$",
         "validation": "1..31, co najmniej rząd źródła, ograniczenie pamięci FEM.",
         "meaning": "Obcięcie szeregu Floqueta.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853",
         "problem_ir": "study.hill_harmonics"
       },
       {
@@ -1488,7 +1657,7 @@
         "si_unit": "$1$",
         "validation": "1..256 i najwyżej rozmiar przestrzeni stycznej.",
         "meaning": "Liczba wiodących wykładników.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853",
         "problem_ir": "study.num_exponents"
       },
       {
@@ -1498,7 +1667,7 @@
         "si_unit": "$1$",
         "validation": "(0, 1e-2].",
         "meaning": "Tolerancja neutralnego mnożnika dla autonomicznych 2A i 2C przy Q=0. Wymuszona 2B nigdy nie żąda mnożnika Goldstone’a, także w Γ.",
-        "backend_support": "FEM CPU P1 FP64",
+        "backend_support": "FEM CPU P1 FP64, FEM GPU FP64 dla HBM według 0853",
         "problem_ir": "study.goldstone_multiplier_tol"
       },
       {

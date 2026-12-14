@@ -1,7 +1,10 @@
 #include "fullmag_fem_driven_orbit.h"
 #include "orbit_phase_grid.hpp"
 
-#include "backend_handle.hpp"
+#include "nonlinear_execution.hpp"
+#if FULLMAG_FEM_NONLINEAR_CUDA
+#include "gpu/frequency_domain/nonlinear/harmonic_balance.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -123,7 +126,9 @@ struct AcceptedPointWorkspace {
     const fullmag_fem_driven_orbit_request_v1 &request;
     fullmag_fem_driven_orbit_accepted_point_fn_v1 callback;
     void *callback_user_data;
-    const nonlinear::FemOrbitField &field;
+    const std::vector<std::size_t> &magnetic_nodes;
+    const std::vector<std::size_t> &orbit_nodes;
+    const std::vector<std::size_t> &orbit_spin_index_by_node;
     Context &context;
     std::string error;
 };
@@ -141,9 +146,9 @@ DrivenOrbitBranchDecision stream_accepted_point(
     std::size_t error_capacity) noexcept {
     auto &workspace = *static_cast<AcceptedPointWorkspace *>(user_context);
     try {
-        const auto &nodes = workspace.field.magnetic_nodes();
-        const auto &orbit_nodes = workspace.field.orbit_nodes();
-        const auto &spin_index_by_node = workspace.field.orbit_spin_index_by_node();
+        const auto &nodes = workspace.magnetic_nodes;
+        const auto &orbit_nodes = workspace.orbit_nodes;
+        const auto &spin_index_by_node = workspace.orbit_spin_index_by_node;
         const auto node_count = static_cast<std::size_t>(workspace.request.node_count);
         const auto output_phases = static_cast<std::size_t>(workspace.request.output_phase_count);
         const auto full_stride = 3 * node_count;
@@ -262,12 +267,15 @@ fullmag_fem_driven_orbit_summary_v1 summarize(const DrivenOrbitBranchResult &bra
 
 } // namespace
 
-int fullmag_fem_backend_trace_driven_orbit_v1(
+template <bool Device>
+static int trace_driven_orbit_impl(
     fullmag_fem_backend *handle,
     const fullmag_fem_driven_orbit_request_v1 *request,
     fullmag_fem_driven_orbit_accepted_point_fn_v1 on_accepted_point,
     void *callback_user_data,
-    fullmag_fem_driven_orbit_summary_v1 *summary) {
+    fullmag_fem_driven_orbit_summary_v1 *summary,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
+    fullmag_fem_nonlinear_gpu_poisson_v1 *poisson = nullptr) {
     if (handle == nullptr) {
         fullmag_fem_set_global_error("Driven FEM orbit requires a backend handle");
         return FULLMAG_FEM_ERR_INVALID;
@@ -312,7 +320,8 @@ int fullmag_fem_backend_trace_driven_orbit_v1(
             return FULLMAG_FEM_ERR_INTERRUPTED;
         }
 
-        nonlinear::FemOrbitField field(ctx);
+        nonlinear::abi::Execution<Device> execution(ctx);
+        auto &field = execution.field;
         std::string field_error;
         if (!field.prepare_driven(field_error)) {
             fullmag_fem_set_handle_error(handle, field_error);
@@ -345,7 +354,6 @@ int fullmag_fem_backend_trace_driven_orbit_v1(
                         seed_active.data() + phase * active_stride);
         }
 
-        DrivenFieldWorkspace field_workspace{field, {}, {}, {}};
         DrivenOrbitProblem problem{};
         problem.spin_count = orbit_nodes.size();
         problem.seed_phase_count = output_phases;
@@ -374,8 +382,6 @@ int fullmag_fem_backend_trace_driven_orbit_v1(
         problem.llg_residual_rtol = request->llg_residual_rtol;
         std::copy_n(request->physics_fingerprint, problem.physics_fingerprint.size(),
                     problem.physics_fingerprint.begin());
-        problem.field = {&field_workspace, evaluate_driven_fields};
-        // evaluate_driven_fields performs an independent FEM solve per phase.
         problem.field_is_phase_local = true;
         problem.interrupt_user_context = &ctx;
         problem.should_interrupt = interrupted;
@@ -390,19 +396,33 @@ int fullmag_fem_backend_trace_driven_orbit_v1(
         policy.max_steps = request->max_branch_steps;
 
         AcceptedPointWorkspace accepted_workspace{
-            *request, on_accepted_point, callback_user_data, field, ctx, {}};
+            *request, on_accepted_point, callback_user_data, nodes, orbit_nodes,
+            field.orbit_spin_index_by_node(), ctx, {}};
         DrivenOrbitBranchCallbacks callbacks{};
         callbacks.user_context = &accepted_workspace;
         callbacks.cancel_requested = cancel_branch;
         callbacks.on_certified_point = stream_accepted_point;
 
-        const auto branch = continue_driven_orbit_branch(problem, policy, callbacks);
+        execution.prepared();
+        const auto branch = [&]() {
+#if FULLMAG_FEM_NONLINEAR_CUDA
+            if constexpr (Device) {
+                return nonlinear::gpu::continue_driven_orbit_branch(problem, policy, callbacks, field);
+            } else
+#endif
+            {
+                DrivenFieldWorkspace field_workspace{field, {}, {}, {}};
+                problem.field = {&field_workspace, evaluate_driven_fields};
+                return fd::continue_driven_orbit_branch(problem, policy, callbacks);
+            }
+        }();
         *summary = summarize(branch);
-        if (poll_interrupt(ctx) || branch.status == DrivenOrbitBranchStatus::cancelled) {
+        if (ctx.interrupt.step_interrupted || poll_interrupt(ctx) || branch.status == DrivenOrbitBranchStatus::cancelled) {
             fullmag_fem_set_handle_error(handle, "Driven FEM orbit interrupted");
             return FULLMAG_FEM_ERR_INTERRUPTED;
         }
         if (branch.status == DrivenOrbitBranchStatus::completed) {
+            execution.finish(receipt, poisson);
             return FULLMAG_FEM_OK;
         }
         const char *message = branch.message[0] == '\0'
@@ -424,7 +444,45 @@ int fullmag_fem_backend_trace_driven_orbit_v1(
         return FULLMAG_FEM_ERR_INTERNAL;
     }
 #else
+    (void)receipt;
+    (void)poisson;
     fullmag_fem_set_handle_error(handle, "Driven FEM orbit requires native MFEM and real PETSc/SLEPc");
     return FULLMAG_FEM_ERR_UNAVAILABLE;
 #endif
+}
+
+int fullmag_fem_backend_trace_driven_orbit_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_driven_orbit_request_v1 *request,
+    fullmag_fem_driven_orbit_accepted_point_fn_v1 on_accepted_point,
+    void *callback_user_data,
+    fullmag_fem_driven_orbit_summary_v1 *summary) {
+    return trace_driven_orbit_impl<false>(
+        handle, request, on_accepted_point, callback_user_data, summary, nullptr);
+}
+
+int fullmag_fem_backend_trace_driven_orbit_gpu_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_driven_orbit_request_v1 *request,
+    fullmag_fem_driven_orbit_accepted_point_fn_v1 on_accepted_point,
+    void *callback_user_data,
+    fullmag_fem_driven_orbit_summary_v1 *summary,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt) {
+    fullmag_fem_nonlinear_gpu_poisson_v1 poisson{};
+    return fullmag_fem_backend_trace_driven_orbit_gpu_v2(
+        handle, request, on_accepted_point, callback_user_data, summary, receipt, &poisson);
+}
+
+int fullmag_fem_backend_trace_driven_orbit_gpu_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_driven_orbit_request_v1 *request,
+    fullmag_fem_driven_orbit_accepted_point_fn_v1 on_accepted_point,
+    void *callback_user_data,
+    fullmag_fem_driven_orbit_summary_v1 *summary,
+    fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
+    fullmag_fem_nonlinear_gpu_poisson_v1 *poisson) {
+    return fullmag::fem::nonlinear::abi::invoke_gpu(handle, receipt, poisson, [&](auto device) {
+        return trace_driven_orbit_impl<decltype(device)::value>(
+            handle, request, on_accepted_point, callback_user_data, summary, receipt, poisson);
+    });
 }

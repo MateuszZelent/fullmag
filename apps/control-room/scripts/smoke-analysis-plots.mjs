@@ -223,7 +223,7 @@ async function assertNoVisibleResourceErrors(page, errors) {
     throw new Error(`Browser page errors before screenshot capture: ${errors.join(" | ")}`);
   }
   const visibleErrors = await page.locator(
-    '.fm-notifications__toast[data-kind="error"]:visible, .fm-toast[data-variant="error"]:visible',
+    '.fm-toast[data-variant="error"]:visible',
   ).allTextContents();
   if (visibleErrors.length > 0) {
     throw new Error(

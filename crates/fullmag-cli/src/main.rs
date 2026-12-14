@@ -26,7 +26,7 @@ mod interactive_runtime_host;
 mod ledger_relocation;
 mod live_publisher_diagnostics;
 mod live_workspace;
-mod modal_cuda_trace;
+mod stage_cuda_trace;
 mod nvtx_range;
 mod orchestrator;
 mod python_bridge;

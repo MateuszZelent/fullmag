@@ -79,8 +79,13 @@ class DockerVolumeDevRuntimeStateTests(unittest.TestCase):
             docker_volume_dev._native_contracts(["fem-demag-poisson"]),
             ("fem-demag-poisson",),
         )
+        self.assertEqual(
+            docker_volume_dev._native_contracts(["fem-gpu-nonlinear"]),
+            ("fem-gpu-nonlinear",),
+        )
         for values in (
             ["unknown-contract"],
+            ["fem-gpu-nonlinear", "fem-cpu-nonlinear"],
             ["fem-cuda-activity-trace", "fem-demag-poisson"],
             ["fem-cuda-activity-trace", "fem-cuda-activity-trace"],
             "fem-cuda-activity-trace",

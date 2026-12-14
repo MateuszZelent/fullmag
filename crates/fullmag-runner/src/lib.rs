@@ -8088,17 +8088,30 @@ pub fn resolve_planned_runtime_engine(
     if is_nep {
         dispersive_nep::checked_plan(problem, plan)?;
     }
-    if is_nep || matches!(problem.study, fullmag_ir::StudyIR::FloquetStability { .. }) {
-        solver_runtime::registry::resolve_fem_nonlinear_orbit_runtime(problem, None)?;
+    if is_nep
+        || matches!(problem.study, fullmag_ir::StudyIR::FloquetStability { .. })
+        || matches!(&plan.backend_plan, BackendPlanIR::Fem(fem)
+            if solver_runtime::registry::is_nonlinear_fem_stage(fem))
+    {
+        let resolved = dispatch::resolve_fem_nonlinear_orbit_runtime(problem, None)?;
+        let dispatch::DispatchEngine::Fem(engine) = resolved.engine else {
+            return Err(RunError { message: "nonlinear FEM requires an FEM runtime".into() });
+        };
+        let (engine_id, label, accelerator) = fem_runtime_engine_info(engine);
         let (backend_family, engine_label) = match &problem.study {
-            fullmag_ir::StudyIR::FloquetStability { .. } => ("fem_floquet_stability", "FEM CPU Fourier–Hill stability"),
-            _ => ("fem_dispersive_nep", "FEM CPU dispersive NEP (SLEPc EPS)"),
+            fullmag_ir::StudyIR::FloquetStability { .. } if engine == dispatch::FemEngine::NativeGpu =>
+                ("fem_floquet_stability", "FEM GPU Fourier–Hill stability"),
+            fullmag_ir::StudyIR::FloquetStability { .. } =>
+                ("fem_floquet_stability", "FEM CPU Fourier–Hill stability"),
+            fullmag_ir::StudyIR::DispersiveNep { .. } =>
+                ("fem_dispersive_nep", "FEM CPU dispersive NEP (SLEPc EPS)"),
+            _ => ("fem", label),
         };
         return Ok(RuntimeEngineInfo {
             backend_family: backend_family.into(),
-            engine_id: dispatch::fem_engine_id(dispatch::FemEngine::CpuNative).into(),
+            engine_id: engine_id.into(),
             engine_label: engine_label.into(),
-            accelerator: "cpu".into(),
+            accelerator: accelerator.into(),
         });
     }
     match &plan.backend_plan {

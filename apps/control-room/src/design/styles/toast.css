@@ -1,0 +1,455 @@
+/* ── Unified Toast Notifications (sole visual owner, @layer fm-primitives) ── */
+
+.fm-toast-viewport {
+  /* Breathing room around cards so --fm-elevation-md shadows & --fm-focus-ring never clip inside overflow-y: auto. */
+  --fm-toast-pad: var(--fm-space-3);
+  --fm-toast-inset-inline: max(
+    calc(var(--fm-space-4) - var(--fm-toast-pad)),
+    env(safe-area-inset-right, 0px)
+  );
+  --fm-toast-inset-block-end: calc(
+    var(--fm-status-height) + var(--fm-space-3) - var(--fm-toast-pad) +
+      env(safe-area-inset-bottom, 0px)
+  );
+  position: fixed;
+  inset: auto var(--fm-toast-inset-inline) var(--fm-toast-inset-block-end) auto;
+  z-index: var(--fm-z-toast);
+  margin: 0;
+  padding: var(--fm-toast-pad);
+  border: 0;
+  background: transparent;
+  color: var(--fm-text-primary);
+  inline-size: min(
+    calc(24rem + 2 * var(--fm-toast-pad)),
+    calc(
+      100dvw - 2 * (var(--fm-space-4) - var(--fm-toast-pad)) -
+        env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)
+    )
+  );
+  block-size: auto;
+  max-block-size: min(
+    calc(52dvh + 2 * var(--fm-toast-pad)),
+    calc(100dvh - var(--fm-menu-height) - var(--fm-status-height) - 2rem)
+  );
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  pointer-events: none;
+}
+
+/* Native popover keeps UA `display: none` until `:popover-open`; fallback toggles `[data-open]`. */
+.fm-toast-viewport:is(:popover-open, [data-popover-mode="fallback"][data-open]) {
+  display: grid;
+  gap: var(--fm-space-2);
+}
+
+.fm-toast-viewport[data-popover-mode="fallback"]:not([data-open]) {
+  display: none;
+}
+
+.fm-toast-viewport::backdrop {
+  display: none;
+}
+
+/* Zero-JS coordination above the bottom-right simulation startup restore pill. */
+@media (min-width: 760px) {
+  body:has(.fm-simulation-startup__restore:not(.fm-stage-recovery-notice))
+    .fm-toast-viewport {
+    --fm-toast-inset-block-end: calc(
+      var(--fm-space-8) + 48px + var(--fm-space-2) - var(--fm-toast-pad) +
+        env(safe-area-inset-bottom, 0px)
+    );
+  }
+}
+
+/* Narrow / mobile (< 760px, down to 320x256 CSS px WCAG 1.4.10): top-center placement. */
+@media (max-width: 759px) {
+  .fm-toast-viewport {
+    --fm-toast-pad: var(--fm-space-2);
+    inset: max(var(--fm-space-2), env(safe-area-inset-top, 0px)) auto auto 50%;
+    translate: -50% 0;
+    inline-size: min(
+      calc(24rem + 2 * var(--fm-toast-pad)),
+      calc(
+        100dvw - 2 * (var(--fm-space-3) - var(--fm-toast-pad)) -
+          env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)
+      )
+    );
+    max-block-size: min(
+      calc(45dvh + 2 * var(--fm-toast-pad)),
+      calc(100dvh - 2 * var(--fm-space-4))
+    );
+  }
+}
+
+.fm-toast-overflow {
+  pointer-events: auto;
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fm-space-2);
+  padding: var(--fm-space-1) var(--fm-space-2);
+  border: 1px solid var(--fm-glass-line);
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-glass-strong);
+  -webkit-backdrop-filter: var(--fm-glass-backdrop);
+  backdrop-filter: var(--fm-glass-backdrop);
+  box-shadow: var(--fm-elevation-sm), inset 0 1px 0 var(--fm-glass-highlight);
+}
+
+.fm-toast-overflow__count {
+  padding-inline-start: var(--fm-space-1);
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+
+.fm-toast-overflow__dismiss-all {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: var(--fm-control-height-compact);
+  min-inline-size: var(--fm-control-height-compact);
+  padding: 0 var(--fm-space-2);
+  border: 1px solid var(--fm-border-default);
+  border-radius: var(--fm-radius-pill);
+  background: transparent;
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+  cursor: pointer;
+}
+
+.fm-toast-overflow__dismiss-all:hover {
+  background: var(--fm-bg-hover);
+  color: var(--fm-text-primary);
+}
+
+.fm-toast-list {
+  display: grid;
+  gap: var(--fm-space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fm-toast-item {
+  container: fm-toast / inline-size;
+  min-inline-size: 0;
+}
+
+.fm-toast {
+  --fm-toast-accent: var(--fm-info);
+  --fm-toast-title-color: var(--fm-info-text);
+  --fm-toast-tint: 6%;
+  position: relative;
+  pointer-events: auto;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--fm-space-2) var(--fm-space-3);
+  min-block-size: 44px;
+  padding: var(--fm-space-3) var(--fm-space-4) var(--fm-space-3)
+    calc(var(--fm-space-4) + var(--fm-space-1));
+  border: 1px solid
+    color-mix(in oklab, var(--fm-toast-accent) 24%, var(--fm-glass-line));
+  border-radius: var(--fm-radius-section);
+  background: color-mix(
+    in oklab,
+    var(--fm-toast-accent) var(--fm-toast-tint),
+    var(--fm-glass-strong)
+  );
+  -webkit-backdrop-filter: var(--fm-glass-backdrop);
+  backdrop-filter: var(--fm-glass-backdrop);
+  box-shadow: var(--fm-elevation-md), inset 0 1px 0 var(--fm-glass-highlight);
+  color: var(--fm-text-primary);
+  outline: none;
+}
+
+/* Crisp inset vertical accent pill preserves smooth 16px corner curvature. */
+.fm-toast::before {
+  content: "";
+  position: absolute;
+  inset-block: 10px;
+  inset-inline-start: 4px;
+  inline-size: 3px;
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-toast-accent, var(--fm-info));
+  pointer-events: none;
+}
+
+.fm-toast:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow: var(--fm-focus-ring), var(--fm-elevation-md);
+}
+
+.fm-toast[data-variant="info"] {
+  --fm-toast-accent: var(--fm-info);
+  --fm-toast-title-color: var(--fm-info-text);
+  --fm-toast-tint: 6%;
+}
+
+.fm-toast[data-variant="success"] {
+  --fm-toast-accent: var(--fm-success);
+  --fm-toast-title-color: var(--fm-success-text);
+  --fm-toast-tint: 7%;
+}
+
+.fm-toast[data-variant="warning"] {
+  --fm-toast-accent: var(--fm-warning);
+  --fm-toast-title-color: var(--fm-warning-text);
+  --fm-toast-tint: 8%;
+}
+
+.fm-toast[data-variant="error"] {
+  --fm-toast-accent: var(--fm-danger);
+  --fm-toast-title-color: var(--fm-danger-text);
+  --fm-toast-tint: 10%;
+  border-color: color-mix(in oklab, var(--fm-danger) 42%, var(--fm-glass-line));
+}
+
+.fm-toast__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  margin-block-start: 1px;
+  color: var(--fm-toast-accent);
+}
+
+.fm-toast__body {
+  display: grid;
+  gap: var(--fm-space-1);
+  min-inline-size: 0;
+}
+
+.fm-toast__title {
+  font-size: var(--fm-font-size-sm);
+  font-weight: var(--fm-font-weight-semibold);
+  line-height: var(--fm-line-height-normal);
+  color: var(--fm-toast-title-color);
+  text-wrap: balance;
+  overflow-wrap: break-word;
+}
+
+.fm-toast__repeat {
+  color: var(--fm-text-muted);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--fm-font-weight-normal);
+}
+
+.fm-toast__description {
+  margin: 0;
+  font-size: var(--fm-font-size-xs);
+  color: var(--fm-text-secondary);
+  line-height: 1.45;
+  text-wrap: pretty;
+  overflow-wrap: break-word;
+  max-block-size: 6rem;
+  overflow-y: auto;
+}
+
+.fm-toast__technical {
+  min-inline-size: 0;
+  margin-block-start: var(--fm-space-1);
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-xs);
+}
+
+.fm-toast__technical summary {
+  width: fit-content;
+  color: var(--fm-text-secondary);
+  font-weight: var(--fm-font-weight-medium);
+  cursor: pointer;
+}
+
+.fm-toast__technical summary:hover {
+  color: var(--fm-text-primary);
+}
+
+.fm-toast__technical code {
+  display: block;
+  max-block-size: 8rem;
+  margin-block-start: var(--fm-space-1);
+  padding: var(--fm-space-2);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-sm);
+  background: var(--fm-field-bg);
+  color: var(--fm-text-secondary);
+  font-family: var(--fm-font-mono);
+  font-size: var(--fm-font-size-2xs);
+  line-height: 1.4;
+}
+
+.fm-toast__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fm-space-1);
+  flex: 0 0 auto;
+}
+
+.fm-toast__action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: var(--fm-control-height-compact);
+  min-inline-size: var(--fm-control-height-compact);
+  padding: 0 var(--fm-space-2);
+  border: 1px solid var(--fm-border-default);
+  border-radius: var(--fm-radius-sm);
+  background: transparent;
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+  cursor: pointer;
+}
+
+.fm-toast__action:hover {
+  background: var(--fm-bg-panel-raised);
+  color: var(--fm-text-primary);
+}
+
+.fm-toast__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: var(--fm-control-height-compact);
+  min-inline-size: var(--fm-control-height-compact);
+  padding: 0;
+  border: 0;
+  border-radius: var(--fm-radius-sm);
+  background: transparent;
+  color: var(--fm-text-muted);
+  cursor: pointer;
+}
+
+.fm-toast__close:hover {
+  background: var(--fm-bg-hover);
+  color: var(--fm-text-primary);
+}
+
+.fm-toast__action:focus-visible,
+.fm-toast__close:focus-visible,
+.fm-toast-overflow__dismiss-all:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow: var(--fm-focus-ring);
+}
+
+/* Container query: stack actions cleanly below body on narrow cards (< 20rem). */
+@container fm-toast (inline-size < 20rem) {
+  .fm-toast {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .fm-toast__actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+
+/* Coarse pointer touch targets (WCAG 2.5.5 >= 44x44 CSS px). */
+@media (pointer: coarse) {
+  .fm-toast__action,
+  .fm-toast__close,
+  .fm-toast-overflow__dismiss-all {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+}
+
+/* Reduced transparency: opaque panel surface without translucent tint. */
+@media (prefers-reduced-transparency: reduce) {
+  .fm-toast {
+    --fm-toast-tint: 0%;
+  }
+}
+
+/* High contrast / Windows Forced Colors support. */
+@media (forced-colors: active) {
+  .fm-toast,
+  .fm-toast-overflow {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+    forced-color-adjust: auto;
+  }
+
+  .fm-toast {
+    border-inline-start-width: 3px;
+  }
+
+  .fm-toast::before {
+    display: none;
+  }
+
+  .fm-toast__action,
+  .fm-toast__close,
+  .fm-toast-overflow__dismiss-all {
+    border: 1px solid ButtonText;
+    color: ButtonText;
+  }
+
+  .fm-toast__action:focus-visible,
+  .fm-toast__close:focus-visible,
+  .fm-toast-overflow__dismiss-all:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
+
+/* Motion strictly gated on no-preference so reduced-motion snaps immediately without fighting base.css. */
+@media (prefers-reduced-motion: no-preference) {
+  .fm-toast {
+    opacity: 1;
+    translate: 0 0;
+    transition-property: opacity, translate, display;
+    transition-duration: var(--fm-duration-normal);
+    transition-timing-function: var(--fm-ease-out-soft);
+    /* Separate after transition so older browsers ignore only this property. */
+    transition-behavior: allow-discrete;
+  }
+
+  .fm-toast__action,
+  .fm-toast__close,
+  .fm-toast-overflow__dismiss-all {
+    transition:
+      background var(--fm-transition-fast),
+      color var(--fm-transition-fast);
+  }
+
+  .fm-toast:where([data-closing]) {
+    opacity: 0;
+    translate: 16px 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) and (max-width: 759px) {
+  .fm-toast:where([data-closing]) {
+    translate: 0 -12px;
+  }
+}
+
+/* Unscoped @starting-style for declarative entry transitions. */
+@media (prefers-reduced-motion: no-preference) {
+  @starting-style {
+    .fm-toast:not([data-closing]) {
+      opacity: 0;
+      translate: 0 12px;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) and (max-width: 759px) {
+  @starting-style {
+    .fm-toast:not([data-closing]) {
+      translate: 0 -12px;
+    }
+  }
+}

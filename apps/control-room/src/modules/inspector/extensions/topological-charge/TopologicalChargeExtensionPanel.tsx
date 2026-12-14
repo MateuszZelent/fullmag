@@ -695,7 +695,6 @@ export function TopologicalChargeExtensionPanel({ selection }: InspectorPanelPro
       onHideInspector={() => {
         kernel.layout.setPanelVisible?.("right", false);
       }}
-      onNotify={() => undefined}
       onOpenCodePreview={() => undefined}
       onParseErrorChange={controller.setParseError}
       onPatchDraft={controller.patchDraft}

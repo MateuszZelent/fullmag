@@ -1695,9 +1695,7 @@ pub(crate) fn resolve_with_registry_for_plan(
                 None,
                 multilayer.fft.as_ref(),
             ),
-            BackendPlanIR::Fem(fem)
-                if fem.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion =>
-            {
+            BackendPlanIR::Fem(fem) if crate::solver_runtime::registry::is_nonlinear_fem_stage(fem) => {
                 resolve_fem_nonlinear_orbit_runtime(problem, Some(registry))
             }
             BackendPlanIR::Fem(fem) => resolve_fem_engine_with_registry(
@@ -1788,6 +1786,9 @@ pub(crate) fn resolve_with_registry_for_plan(
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,
                 })
+            }
+            BackendPlanIR::Fem(fem) if crate::solver_runtime::registry::is_nonlinear_fem_stage(fem) => {
+                resolve_fem_nonlinear_orbit_runtime(problem, None)
             }
             BackendPlanIR::Fem(fem) => {
                 let resolution =
@@ -1905,7 +1906,7 @@ pub(crate) fn resolve_with_registry_for_plan(
     Ok(resolved)
 }
 
-fn resolve_fem_nonlinear_orbit_runtime(
+pub(crate) fn resolve_fem_nonlinear_orbit_runtime(
     problem: &ProblemIR,
     registry: Option<&RuntimeRegistry>,
 ) -> Result<DispatchEngineResolution, RunError> {
@@ -1913,7 +1914,17 @@ fn resolve_fem_nonlinear_orbit_runtime(
         problem, registry,
     )?;
     Ok(DispatchEngineResolution {
-        engine: DispatchEngine::Fem(FemEngine::CpuNative),
+        engine: match resolved.engine {
+            crate::solver_runtime::engine::DispatchEngine::Fem(
+                crate::solver_runtime::engine::FemEngine::NativeGpu,
+            ) => DispatchEngine::Fem(FemEngine::NativeGpu),
+            crate::solver_runtime::engine::DispatchEngine::Fem(
+                crate::solver_runtime::engine::FemEngine::CpuNative,
+            ) => DispatchEngine::Fem(FemEngine::CpuNative),
+            crate::solver_runtime::engine::DispatchEngine::Fdm(_) => {
+                return Err(RunError { message: "nonlinear FEM resolved to an FDM runtime".into() });
+            }
+        },
         fallback: resolved.fallback,
         runtime_family: resolved.runtime_family,
         worker: resolved.worker,

@@ -15,6 +15,13 @@ import numpy as np
 from scipy.integrate import solve_ivp
 from scipy.optimize import brentq, root
 
+if __package__:
+    from ._fem_autonomous_2c_gpu import require_2c_gpu_autonomous_execution
+    from ._fem_execution_attestation import require_fem_execution, require_orbit_point_identity
+else:
+    from _fem_autonomous_2c_gpu import require_2c_gpu_autonomous_execution
+    from _fem_execution_attestation import require_fem_execution, require_orbit_point_identity
+
 MU0 = 4.0e-7 * math.pi
 HBAR = 1.054571817e-34
 CHARGE = 1.602176634e-19
@@ -456,15 +463,8 @@ def read_frames(store, info, index, record, mask):
     folder = store / "stages" / f"stage_{index:04d}_orbit"
     array = folder / "fields" / "m"
     require(record["field_array"] == array.relative_to(store).as_posix(), "wrong field path")
-    meta = json.loads((folder / "manifest.json").read_bytes())
-    require(
-        meta["stage_index"] == index
-        and meta["complete"] is True
-        and meta["stage_id"] == "orbit"
-        and meta["target"] == "nonlinear_auto_oscillator"
-        and meta["field_sample_count"] == 32
-        and meta["provenance"] == info,
-        "point has no complete stage with matching provenance",
+    require_orbit_point_identity(
+        store, info, index, target="nonlinear_auto_oscillator", phase_count=32
     )
     desc = json.loads((array / ".zarray").read_bytes())
     width = 3 * len(mask)
@@ -631,7 +631,7 @@ def autonomous_store(folder, run):
     return stores[0]
 
 
-def check_autonomous_2c(folder):
+def check_autonomous_2c(folder, *, expected_backend="fem", expected_device="cpu"):
     run = json.loads((folder / "fullmag-run.json").read_bytes())
     require(
         run["status"] == "completed" and not (folder / ".fullmag-active.lock").exists(),
@@ -647,12 +647,18 @@ def check_autonomous_2c(folder):
         and manifest["points"] == "points.jsonl"
         and info["regime"] == "auto_oscillator"
         and info["method"] == "hbm_s2"
-        and info["resolved_backend"] == "fem"
-        and info["resolved_device"] == "cpu"
+        and info["resolved_backend"] == expected_backend
+        and info["resolved_device"] == expected_device
         and info["resolved_precision"] == "double"
         and info["resolved_plan_descriptor"] == "resolved_fem_orbit_plan.json",
-        "expected the certified FEM CPU FP64 auto-oscillator",
+        f"expected the certified FEM {expected_device.upper()} FP64 auto-oscillator",
     )
+    if expected_device == "gpu":
+        require_2c_gpu_autonomous_execution(
+            info, demag=info["active_stage_id"] == "cpp_demag", point_count=manifest["point_count"]
+        )
+    else:
+        require_fem_execution(info, expected_backend=expected_backend, expected_device=expected_device)
     phase = info["orbital_phase_rad"]
     require(
         phase["count"] == 32
@@ -673,6 +679,11 @@ def check_autonomous_2c(folder):
         "incomplete branch",
     )
     records = [json.loads(line) for line in lines]
+    if expected_device == "gpu":
+        require(
+            all("execution" not in record for record in records),
+            "2C GPU execution belongs to the completed branch manifest, not point certificates",
+        )
     check_history(records, branch, tilted=bool(hx), demag=info["active_stage_id"] == "cpp_demag")
     require(abs(records[0]["current_density_a_per_m2"] / j0 - 1) < 1e-12, "wrong first current")
     for metric, field_name in (
@@ -751,6 +762,7 @@ def check_autonomous_2c(folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path, help="completed FEM CPU .zarr result directory")
+    parser.add_argument("folder", type=Path, help="completed FEM .zarr result directory")
+    parser.add_argument("--expected-device", choices=("cpu", "gpu"), default="cpu")
     args = parser.parse_args()
-    print(json.dumps(check_autonomous_2c(args.folder), indent=2, allow_nan=False))
+    print(json.dumps(check_autonomous_2c(args.folder, expected_device=args.expected_device), indent=2, allow_nan=False))

@@ -88,8 +88,9 @@ enum {
  * Each output buffer contains `2*num_exponents` doubles arranged as
  * [real(mu_0),imag(mu_0),...] in s^-1 and [real(rho_0),imag(rho_0),...] in
  * dimensionless units. Both arrays and the certificate are committed only
- * after orbit, Hill, K-refinement, replica-shift, and (for 2A only) Goldstone
- * checks pass. This ABI is the bounded Q=0 dense reference path. Fixed-Q
+ * after orbit, Hill, K-refinement, replica-shift, and applicable Goldstone
+ * checks pass. This entry point accepts 2A (with a phase check) and 2B
+ * (phase locked). Autonomous 2C uses the DC entry point below. Fixed-Q
  * traveling-wave stability and signed-Q periodic-cell 2B stability use their
  * separate Bloch operators and entrypoints below.
  */

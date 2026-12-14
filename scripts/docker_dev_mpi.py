@@ -8,11 +8,13 @@ receipt verification) and executes:
     mpirun --allow-run-as-root --bind-to <policy> -np <np> \
         /opt/fullmag/package/bin/fullmag-bin --headless /opt/fullmag/source/<script> ...
 
-All execution state, working directory, HOME, workspace history, output bundle,
-and temporary scratch are isolated under a writable ``/tmp/fullmag-mpi-<id>``
-root (unless explicitly overridden by caller CLI flags), so read-only
-``/opt/fullmag/source`` never hits ``EROFS`` and managed ``/build`` and
-``/opt/fullmag/runtime-control`` volumes remain untouched.
+State, workspace history, output and scratch default to ``/tmp/fullmag-mpi-<id>``.
+For a single rank, ``--output-group`` reserves a fresh user-data subdirectory
+for the exact input script, a CLI record and the sibling Zarr. The executable
+still reads the original source mount. The runner compares the script hashes
+and package hashes before and after execution. It never replaces an existing
+result. The activation attempt and the publication of a newer package after
+an in-place restart have distinct identities.
 
 This runner never mutates Compose services, control volumes, or
 ``docker_group_ledger_bootstrap.py`` ledger/lock files.
@@ -21,17 +23,20 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import time
 from typing import Any
 import uuid
 
-from docker_build_control import BuildControlError
+from docker_build_control import BuildControlError, bounded_capture
 from docker_dev_defaults import DiscoveryError, ScriptPins, _discover_pins, resolve_defaults
 from docker_dev_host import docker_argv
+from fullmag_storage import StorageError
 
 RESULT_SCHEMA = "fullmag.docker-dev-mpi-script.v1"
 CONTAINER_SOURCE_ROOT = PurePosixPath("/opt/fullmag/source")
@@ -211,6 +216,8 @@ def build_docker_exec_mpi_args(
     omp_threads: int | None = None,
     scratch_root: str | None = None,
     extra_cli_args: Sequence[str] = (),
+    output_group: str | None = None,
+    nonlinear_cuda_trace: bool = False,
 ) -> list[str]:
     """Build the ``docker`` argv executing ``mpirun`` inside the backend container."""
     if not CONTAINER_ID_RE.fullmatch(backend_container_id):
@@ -236,6 +243,16 @@ def build_docker_exec_mpi_args(
     workspace_root = str(resolved_scratch / "workspace")
     output_dir = str(resolved_scratch / "output" / f"{script_stem}.zarr")
     temp_dir = str(resolved_scratch / "temp")
+
+    if output_group is not None:
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", output_group)
+                or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", script_stem)):
+            raise ValueError("the result group and script stem must be simple names")
+        if validated_np != 1 or extra_cli_args:
+            raise ValueError("a persistent result group requires a single rank and no CLI overrides")
+        output_dir = f"/user-data/{output_group}/{script_stem}.zarr"
+    if nonlinear_cuda_trace and (validated_np != 1 or output_group is None):
+        raise ValueError("nonlinear CUDA activity capture requires one rank and a persistent result group")
 
     args: list[str] = [
         "exec",
@@ -280,6 +297,8 @@ def build_docker_exec_mpi_args(
         "--env",
         f"XDG_DATA_HOME={resolved_scratch / 'data'}",
     ]
+    if nonlinear_cuda_trace:
+        args.extend(["--env", "FULLMAG_FEM_NONLINEAR_CUDA_TRACE=1"])
     if validated_omp is not None:
         args.extend(["--env", f"OMP_NUM_THREADS={validated_omp}"])
 
@@ -292,6 +311,8 @@ def build_docker_exec_mpi_args(
         cli_storage_args.extend(["--output-dir", output_dir])
     if not _has_cli_flag(extra_cli_args, "--temp-dir"):
         cli_storage_args.extend(["--temp-dir", temp_dir])
+    if output_group is not None:
+        cli_storage_args.extend(["--existing-output", "error"])
     if validated_np > 1 and not _has_cli_flag(extra_cli_args, "--existing-output"):
         cli_storage_args.extend(["--existing-output", "timestamp"])
 
@@ -312,6 +333,84 @@ def build_docker_exec_mpi_args(
     return args
 
 
+def _verified_package(pins: ScriptPins, cli_binary: str, *, require_fem: bool) -> dict[str, str]:
+    """Bind a saved run to the actual linked iteration, even if the container ID is unchanged."""
+    runtime = pins.runtime
+    if runtime is None or (runtime.phase == "development") != (runtime.attempt == pins.attempt):
+        raise DiscoveryError("no unambiguous active package receipt for this saved session")
+    root = "/opt/fullmag/package/"
+    receipt = root + "backend-build-receipt.json"
+    if cli_binary not in CONTAINER_CLI_CANDIDATES:
+        raise DiscoveryError("unrecognized packaged CLI path")
+    prefix = ("exec", pins.backend_container_id)
+    captured = bounded_capture(docker_argv(*prefix, "cat", receipt), timeout=30)
+    if (captured.returncode or
+            hashlib.sha256(captured.stdout).hexdigest() != runtime.backend_build_receipt_sha256):
+        raise DiscoveryError("live package receipt differs from the verified runtime")
+    build = json.loads(captured.stdout)
+    if not isinstance(build, dict):
+        raise DiscoveryError("package receipt is not an object")
+    source = build.get("source")
+    if (build.get("state") != "succeeded" or not isinstance(source, dict)
+            or source.get("resolved_commit") != runtime.source_commit
+            or source.get("source_snapshot_sha256") != runtime.source_snapshot_sha256):
+        raise DiscoveryError("package sources differ from the verified runtime")
+    artifacts = build.get("artifacts")
+    if not isinstance(artifacts, list) or not all(isinstance(row, dict) for row in artifacts):
+        raise DiscoveryError("package has no artifact inventory")
+
+    result = {
+        "phase": runtime.phase,
+        "attempt": runtime.attempt,
+        "source_commit": runtime.source_commit,
+        "source_snapshot_sha256": runtime.source_snapshot_sha256,
+        "backend_build_receipt_sha256": runtime.backend_build_receipt_sha256,
+    }
+    expected = {receipt: runtime.backend_build_receipt_sha256}
+    for path, key in [(cli_binary, "cli_sha256"), (root + "lib/libfullmag_fem.so", "fem_sha256")]:
+        matches = [row.get("sha256") for row in artifacts if row.get("path") == path.removeprefix(root)]
+        if not matches and key == "fem_sha256" and not require_fem:
+            continue
+        if (len(matches) != 1 or not isinstance(matches[0], str)
+                or re.fullmatch(r"[a-f0-9]{64}", matches[0]) is None):
+            raise DiscoveryError(f"missing or ambiguous package identity for {path}")
+        expected[path] = result[key] = matches[0]
+    observed = bounded_capture(docker_argv(*prefix, "sha256sum", *expected), maximum=4096, timeout=60)
+    lines = [f"{value}  {path}" for path, value in expected.items()]
+    if observed.returncode or observed.stdout.decode("utf-8").splitlines() != lines:
+        raise DiscoveryError("live files differ from the verified package")
+    return result
+
+
+def _session_root(source_root: Path) -> Path:
+    from docker_dev import STORAGE_PROFILE, _compose_identity, _workspace_state_root
+    from fullmag_storage import resolve_layout
+
+    layout = resolve_layout(source_root, STORAGE_PROFILE)
+    return _workspace_state_root(layout, _compose_identity(layout)["project_name"])
+
+
+def _save_session_input(source_root: Path, container_script: str, group: str) -> tuple[Path, Path, str]:
+    from fullmag_storage import validate_path
+
+    relative = PurePosixPath(container_script).relative_to(CONTAINER_SOURCE_ROOT)
+    source = validate_path(source_root.joinpath(*relative.parts), source_root, "session script")
+    if source.suffix != ".py" or not source.is_file():
+        raise ValueError("a persistent CLI session requires a regular Python script")
+    snapshot = source.read_bytes()
+    root = _session_root(source_root)
+    session = validate_path(root / group, root, "CLI result group")
+    # Reserve one new directory per attempt. Never target a prior or redirected session.
+    # On Linux the group bits mask inherited ACL entries too. Keep the
+    # validated user-data grant for the backend UID without granting others
+    # access. An owner-only mode would mask the backend entry to ---.
+    session.mkdir(mode=0o770 if sys.platform.startswith("linux") else 0o700, exist_ok=False)
+    session = validate_path(session, root, "CLI result group")
+    with (session / source.name).open("xb") as handle:
+        handle.write(snapshot)
+    return session, source, hashlib.sha256(snapshot).hexdigest()
+
+
 def run_mpi_script(
     *,
     repo_root: Path | str,
@@ -323,6 +422,8 @@ def run_mpi_script(
     omp_threads: int | None = None,
     scratch_root: str | None = None,
     extra_cli_args: Sequence[str] = (),
+    output_group: str | None = None,
+    nonlinear_cuda_trace: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Discover the selected group's backend container and run the batch MPI script."""
@@ -345,6 +446,8 @@ def run_mpi_script(
         omp_threads=validated_omp,
         scratch_root=resolved_scratch,
         extra_cli_args=extra_cli_args,
+        output_group=output_group,
+        nonlinear_cuda_trace=nonlinear_cuda_trace,
     )
     command = docker_argv(*docker_args)
 
@@ -365,8 +468,14 @@ def run_mpi_script(
             "command": command,
         }
 
+    saved = None
+    if output_group is not None:
+        runtime = _verified_package(pins, cli_binary, require_fem=nonlinear_cuda_trace)
+        saved = _save_session_input(pins.source_root, container_script, output_group)
+    start = time.monotonic()
     completed = subprocess.run(command, check=False)
-    return {
+    elapsed = time.monotonic() - start
+    result = {
         "schema": RESULT_SCHEMA,
         "mode": "exec",
         "exit_code": int(completed.returncode),
@@ -381,6 +490,31 @@ def run_mpi_script(
         "scratch_root": resolved_scratch,
         "command": command,
     }
+    if saved is not None:
+        session, source, script_digest = saved
+        after = hashlib.sha256(source.read_bytes()).hexdigest()
+        try:
+            verified = _verified_package(pins, cli_binary, require_fem=nonlinear_cuda_trace) == runtime
+        except (BuildControlError, OSError, ValueError, subprocess.SubprocessError) as error:
+            verified = False
+            result["runtime_error"] = str(error)
+        result.update(
+            runtime=runtime,
+            runtime_verified_after=verified,
+            script_sha256=script_digest,
+            script_sha256_after=after,
+            output_group=output_group,
+            cli_seconds=elapsed,
+            nonlinear_cuda_trace=nonlinear_cuda_trace,
+        )
+        with (session / f"{source.stem}.cli.json").open("x", encoding="utf-8") as handle:
+            json.dump(result, handle, ensure_ascii=False, sort_keys=True, indent=2)
+            handle.write("\n")
+        if not verified:
+            raise DiscoveryError("the live package changed or could not be verified after the CLI session")
+        if after != script_digest:
+            raise ValueError("the live script changed during the CLI session")
+    return result
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -437,6 +571,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Validate group pins and emit the resolved MPI command JSON without executing",
     )
     parser.add_argument(
+        "--output-group",
+        help="Reserve a new /user-data/<group> for one script, its CLI record and single-rank Zarr",
+    )
+    parser.add_argument(
+        "--nonlinear-cuda-trace",
+        action="store_true",
+        help="Record bounded CUPTI activity for headless nonlinear FEM GPU and Floquet stages",
+    )
+    parser.add_argument(
         "extra_cli_args",
         nargs="*",
         help="Optional extra arguments passed to fullmag-cli after the script path",
@@ -458,9 +601,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             omp_threads=args.omp_threads,
             scratch_root=args.scratch_root,
             extra_cli_args=args.extra_cli_args,
+            output_group=args.output_group,
+            nonlinear_cuda_trace=args.nonlinear_cuda_trace,
             dry_run=bool(args.dry_run),
         )
-    except (BuildControlError, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (BuildControlError, StorageError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"docker-dev-mpi: {error}", file=sys.stderr)
         return 2
     if args.dry_run:

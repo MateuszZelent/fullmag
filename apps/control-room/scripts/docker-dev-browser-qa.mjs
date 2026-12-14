@@ -1433,7 +1433,7 @@ const isApiInstanceId = (value) =>
 const installComputeFieldsFeedbackObserver = async (page) => page.evaluate(() => {
   const capture = { statuses: [], messages: [], observer: null };
   const sample = () => {
-    for (const toast of document.querySelectorAll('[data-command-id="study.compute-fields"]')) {
+    for (const toast of document.querySelectorAll('.fm-toast[data-command-id="study.compute-fields"]')) {
       const status = toast.getAttribute("data-command-status");
       const message = toast.querySelector(".fm-toast__body")?.textContent?.trim() ?? "";
       if (status && capture.statuses.length < 32 && capture.statuses.at(-1) !== status) {

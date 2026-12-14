@@ -4,7 +4,7 @@ status: partial
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-source_of_truth: docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md
+source_of_truth: docs/physics/0842-conservative-nonlinear-spin-wave-eigenmodes.md, docs/physics/0853-fem-gpu-nonlinear-orbits-and-floquet.md
 ---
 
 (public-docs-numerical-methods-eigensolvers-nonlinear-orbits)=
@@ -62,12 +62,12 @@ arguments, defaults and their mapping to `ProblemIR`.
 
 | Parameter | Type | Default | SI unit | Allowed values | Purpose | Backend | ProblemIR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `seed_angle_rad` | `float` | required | $\mathrm{rad}$ | Finite and $0<\theta<\pi$ | Initial cone angle around the reference magnetization | FEM CPU FP64 | `study.seed_angle_rad` |
-| `action_target_j_s` | `float \| None` | `None` | $\mathrm{J\,s}$ | Finite and positive. use the per-length target in `waveguide` instead | Optional total spin-action target for the orbit | FEM CPU FP64 | `study.action_target_j_s` |
-| `harmonics` | `int` | `8` | $1$ | Integer $\ge1$ | Fourier harmonics retained for the orbit | FEM CPU FP64 | `study.harmonics` |
-| `phase_samples` | `int \| None` | `None` | $1$ | If set, integer $\ge4K+1$ | Phase samples used to project the orbit | FEM CPU FP64 | `study.phase_samples` |
-| `validation_samples` | `int \| None` | `None` | $1$ | If set, at least twice the projection count plus one | Independent phase samples used for residual validation | FEM CPU FP64 | `study.validation_samples` |
-| `llg_residual_rtol` | `float` | `1e-8` | $1$ | Finite and $0<r<1$ | Relative tolerance for the full LLG residual | FEM CPU FP64 | `study.llg_residual_rtol` |
+| `seed_angle_rad` | `float` | required | $\mathrm{rad}$ | Finite and $0<\theta<\pi$ | Initial cone angle around the reference magnetization | FEM CPU and supported GPU cases in FP64 | `study.seed_angle_rad` |
+| `action_target_j_s` | `float \| None` | `None` | $\mathrm{J\,s}$ | Finite and positive. use the per-length target in `waveguide` instead | Optional total spin-action target for the orbit | FEM CPU and supported GPU cases in FP64 | `study.action_target_j_s` |
+| `harmonics` | `int` | `8` | $1$ | Integer $\ge1$ | Fourier harmonics retained for the orbit | FEM CPU and supported GPU cases in FP64 | `study.harmonics` |
+| `phase_samples` | `int \| None` | `None` | $1$ | If set, integer $\ge4K+1$ | Phase samples used to project the orbit | FEM CPU and supported GPU cases in FP64 | `study.phase_samples` |
+| `validation_samples` | `int \| None` | `None` | $1$ | If set, at least twice the projection count plus one | Independent phase samples used for residual validation | FEM CPU and supported GPU cases in FP64 | `study.validation_samples` |
+| `llg_residual_rtol` | `float` | `1e-8` | $1$ | Finite and $0<r<1$ | Relative tolerance for the full LLG residual | FEM CPU and supported GPU cases in FP64 | `study.llg_residual_rtol` |
 
 ### Example
 
@@ -150,9 +150,19 @@ output phase and a residual certificate.
 | Solver | Device | Status | Scope |
 | --- | --- | --- | --- |
 | FEM | CPU | implemented | P1 elements, FP64. Harmonic balance for a conservative 3D orbit or a travelling wave. |
-| FEM | GPU | unsupported | This stage requires the FEM CPU solver. |
+| FEM | GPU | implemented | Finite P1, FP64, zero damping, static field, exchange and local anisotropy. No demagnetizing field. |
 | FDM | CPU | unsupported | This stage requires a finite-element mesh. |
 | FDM | GPU | unsupported | This stage requires a finite-element mesh. |
+
+For a finite sample use `study.engine("fem")`, `study.mode("strict")`
+and `study.device("gpu", precision="double")` in the same script. The
+[GPU Larmor example](https://github.com/MateuszZelent/fullmag/blob/3797046b465f490a5e6ccfcfce18373c0d13b3f3/examples/fem_floquet_larmor_stability_gpu.py) starts with 98% of the expected
+angular frequency. The solver corrects the orbit and frequency together
+at fixed action and phase. A second grid checks the full LLG residual.
+The analytic frequency is a check on the result.
+
+The travelling-wave cross-section method requires the CPU. With
+`device("auto")`, the planner also selects the CPU for finite orbits.
 
 (nonlinear-orbits-validation)=
 ## Checking the result
@@ -180,8 +190,11 @@ A periodic solution may be unstable. Pass the accepted orbit to
 | --- | --- | --- |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_nonlinear_dispersion` | Builds the public nonlinear-orbit stage and serializes its study model. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class NonlinearDispersion` | Validates and serializes conservative nonlinear-orbit parameters. |
-| `crates/fullmag-plan/src/lib.rs` | `plan` | Rejects unsupported nonlinear-orbit execution lanes and records the resolved FEM CPU plan. |
+| `crates/fullmag-plan/src/lib.rs` | `plan` | Checks the orbit method and records the selected FEM device. |
 | `backends/fem/cpu/frequency_domain/nonlinear/conservative_orbit.cpp` | `solve_conservative_orbit` | Solves the conservative 3D orbit and checks the LLG residual. |
+| `crates/fullmag-ir/src/study.rs` | `nonlinear_fem_gpu_stage` | Classifies the HBM and Floquet stages eligible for CUDA before mesh and source checks. |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh` | `void conservative_residual` | Projects the three-component dynamics onto the moving tangent frame and imposes the phase and action constraints. |
+| `backends/fem/gpu/cuda/frequency_domain/nonlinear/hbm_conservative.cuh` | `void conservative_certificate` | Checks the conservative orbit on a separate phase grid. |
 
 ## Related pages
 

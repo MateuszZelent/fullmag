@@ -391,6 +391,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../native/include/fullmag_fem_autonomous_orbit.h");
     println!("cargo:rerun-if-changed=../../native/include/fullmag_fem_driven_orbit.h");
     println!("cargo:rerun-if-changed=../../native/include/fullmag_fem_floquet_hill.h");
+    println!("cargo:rerun-if-changed=../../native/include/fullmag_fem_nonlinear_gpu.h");
     println!("cargo:rerun-if-changed=../../native/include/fullmag_fem_waveguide_orbit.h");
     println!("cargo:rerun-if-changed=../../native/include/fullmag_cuda_wait_mode.h");
     println!("cargo:rerun-if-changed=../../native/include/fullmag_fem_cuda_trace.h");

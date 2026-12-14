@@ -16,11 +16,33 @@ from scipy.integrate import solve_ivp
 from scipy.optimize import linear_sum_assignment
 
 if __package__:
+    from ._fem_autonomous_2c_phase import phase_directions
+    from ._fem_autonomous_2c_gpu import (
+        require_2c_floquet_engine,
+        require_2c_gpu_autonomous_execution,
+        require_2c_gpu_hill_execution,
+    )
     from ._fem_spectral_certificates import bounded, check_hill_certificates
     from . import check_fem_autonomous_2c as llgs
+    from ._fem_execution_attestation import (
+        require_fem_execution,
+        require_hill_device,
+        require_source_manifest_pin,
+    )
 else:
+    from _fem_autonomous_2c_phase import phase_directions
+    from _fem_autonomous_2c_gpu import (
+        require_2c_floquet_engine,
+        require_2c_gpu_autonomous_execution,
+        require_2c_gpu_hill_execution,
+    )
     from _fem_spectral_certificates import bounded, check_hill_certificates
     import check_fem_autonomous_2c as llgs
+    from _fem_execution_attestation import (
+        require_fem_execution,
+        require_hill_device,
+        require_source_manifest_pin,
+    )
 
 require = llgs.require
 
@@ -173,7 +195,7 @@ def reference_spectrum(j, sot, hk, exchange, hx, mz, propagate):
     return w, exact, direct_error, leak
 
 
-def check_2c_hill_certificate(spec, manifest, info, active_nodes):
+def check_2c_hill_certificate(spec, manifest, info, active_nodes, *, expected_device="cpu"):
     """Check the whole-cycle spectrum before removing the neutral phase mode."""
     try:
         analysis = spec["analysis"]
@@ -222,7 +244,14 @@ def check_2c_hill_certificate(spec, manifest, info, active_nodes):
             omega=spec["source_angular_frequency_rad_s"],
             num_exponents=params["num_exponents"],
             saved_phases=phases,
+            expected_device=expected_device,
+            execution_row=spec,
+            expected_executor="mfem_cuda_dc_fourier_hill_v1",
         )
+        if expected_device == "gpu":
+            require_2c_gpu_hill_execution(
+                spec, demag=info["active_stage_id"] == "cpp_demag"
+            )
         tolerance = bounded(params["goldstone_multiplier_tol"], "phase tolerance", 1.0e-2)
         require(
             tolerance > 0.0 and analysis["goldstone_multiplier_distance"] <= tolerance,
@@ -277,38 +306,76 @@ def compare_spectrum(record, exact, omega):
     }
 
 
-def check_2c_floquet(folder, *, check_source=True):
+def check_2c_floquet(
+    folder,
+    *,
+    check_source=True,
+    check_phase_direction=False,
+    expected_backend="fem",
+    expected_device="cpu",
+):
     """Bind the time-independent current and every saved phase to one spectrum."""
     if check_source:
-        llgs.check_autonomous_2c(folder)
+        llgs.check_autonomous_2c(
+            folder, expected_backend=expected_backend, expected_device=expected_device
+        )
     (store,) = folder.glob("stages/*/nonlinear_auto_oscillator.zarr")
-    info = json.loads((store / "auto_oscillator_manifest.json").read_bytes())["provenance"]
+    source_manifest_bytes = (store / "auto_oscillator_manifest.json").read_bytes()
+    source_manifest = json.loads(source_manifest_bytes)
+    info = source_manifest["provenance"]
+    lines = (store / "points.jsonl").read_bytes().splitlines(keepends=True)
+    if expected_device == "gpu":
+        require(
+            type(source_manifest.get("point_count")) is int
+            and source_manifest["point_count"] == len(lines),
+            "2C GPU source count differs from the point history",
+        )
+        require_2c_gpu_autonomous_execution(
+            info, demag=info["active_stage_id"] == "cpp_demag", point_count=len(lines)
+        )
     plan = json.loads((store / "resolved_fem_orbit_plan.json").read_bytes())
     mask, _, ex, hk, sot, _, _, hx = llgs.check_plan(plan, info)
-    lines = (store / "points.jsonl").read_bytes().splitlines(keepends=True)
     artifact = folder / "artifacts/floquet_stability"
     manifest = json.loads((artifact / "manifest.json").read_bytes())
+    require_2c_floquet_engine(manifest, expected_device=expected_device)
     require(
         manifest["state"] == "completed"
         and manifest["failure"] is None
-        and manifest["engine"] == "fem_cpu_llgs_fourier_hill"
+        and manifest["engine"] == (
+            "mfem_cuda_dc_fourier_hill_v1" if expected_device == "gpu" else "fem_cpu_llgs_fourier_hill"
+        )
+        and (expected_device != "gpu" or manifest.get("requested_device") == "gpu")
         and manifest["source_orbit_kind"] == "auto_oscillator"
-        and manifest["resolved_backend"] == "fem"
-        and manifest["resolved_device"] == "cpu"
+        and manifest["resolved_backend"] == expected_backend
+        and manifest["resolved_device"] == expected_device
         and manifest["resolved_precision"] == "double"
         and manifest["goldstone_policy"] == "autonomous_source_only"
         and manifest["source_physics_sha256"] == info["resolved_physics_sha256"]
         and manifest["source_orbit_stage_id"] == info["active_stage_id"]
         and manifest["source_orbit_parameters"] == info["parameters"]
         and manifest["parameters"]["modulation_q_grid"] == [[0.0, 0.0, 0.0]],
-        "inconsistent 2C FEM CPU spectral manifest",
+        f"inconsistent 2C FEM {expected_device.upper()} spectral manifest",
     )
+    if expected_device == "gpu":
+        require_source_manifest_pin(manifest, source_manifest_bytes)
     data = (artifact / "spectra.jsonl").read_bytes().splitlines(keepends=True)
     require(manifest["sample_count"] == len(lines) == len(data), "missing 2C spectrum")
     results = []
     for i, (line, payload) in enumerate(zip(lines, data, strict=True)):
         rec = json.loads(line)
         spec = json.loads(payload)
+        if expected_device == "gpu":
+            require_fem_execution(
+                spec,
+                expected_backend=expected_backend,
+                expected_device=expected_device,
+                expected_executor="mfem_cuda_dc_fourier_hill_v1",
+                expected_linear_solver="cusolverDnXgeev",
+                expected_linear_solver_execution="cuda_with_host_workspace",
+                expected_host_solver_fallback=False,
+                minimum_linear_solve_count=2,
+            )
+        require_hill_device(info, [spec], expected_device=expected_device)
         omega = rec["angular_frequency_rad_s"]
         j = rec["current_density_a_per_m2"]
         require(
@@ -327,7 +394,9 @@ def check_2c_floquet(folder, *, check_source=True):
             and spec["pump_rf_cos_a_per_m"] == spec["pump_rf_sin_a_per_m"] == [0.0, 0.0, 0.0],
             "2C spectrum belongs to another point, current, orbit or drive",
         )
-        check_2c_hill_certificate(spec, manifest, info, int(sum(mask)))
+        check_2c_hill_certificate(
+            spec, manifest, info, int(sum(mask)), expected_device=expected_device
+        )
         frames = llgs.read_frames(store, info, i, rec, mask)
         mz = float(frames[..., 2].mean())
         w, exact, direct_error, leak = reference_spectrum(
@@ -338,6 +407,10 @@ def check_2c_floquet(folder, *, check_source=True):
             "independent period differs from the accepted current",
         )
         compared = compare_spectrum(spec, exact, omega)
+        if check_phase_direction:
+            compared["phase_bands"] = phase_directions(
+                frames, omega, j, sot, hk, ex, hx, spec["analysis"]
+            )
         results.append(
             {
                 "index": i,
@@ -372,5 +445,19 @@ def check_2c_floquet(folder, *, check_source=True):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
+    parser.add_argument("--expected-device", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument(
+        "--check-phase-direction", action="store_true",
+        help="Verify the physical phase direction, reported spectrum and full Hill subspaces",
+    )
     args = parser.parse_args()
-    print(json.dumps(check_2c_floquet(args.folder), allow_nan=False, indent=2))
+    print(
+        json.dumps(
+            check_2c_floquet(
+                args.folder, expected_device=args.expected_device,
+                check_phase_direction=args.check_phase_direction,
+            ),
+            allow_nan=False,
+            indent=2,
+        )
+    )

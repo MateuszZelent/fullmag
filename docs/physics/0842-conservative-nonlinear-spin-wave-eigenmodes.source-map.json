@@ -21,7 +21,8 @@
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "planned"
+      "status": "implemented",
+      "reason": "Skończone FEM P1 FP64 HBM-S2 w ścisłym trybie GPU bez demagnetyzacji. Zasięg prób CLI i ograniczenia opisuje 0853."
     }
   ],
   "equations": [
@@ -43,7 +44,8 @@
         "native-waveguide-field",
         "native-waveguide-abi",
         "native-palc",
-        "native-small-orbit-test"
+        "native-small-orbit-test",
+        "gpu-hbm-2a"
       ]
     },
     {
@@ -55,7 +57,8 @@
         "Q"
       ],
       "sources": [
-        "chart"
+        "chart",
+        "gpu-hbm-2a"
       ]
     },
     {
@@ -78,7 +81,8 @@
         "solver",
         "native-palc",
         "native-small-orbit-test",
-        "modal-action-test"
+        "modal-action-test",
+        "gpu-hbm-2a"
       ]
     },
     {
@@ -120,7 +124,8 @@
         "local-reference",
         "fourfold-reference",
         "local-motion",
-        "fourfold-small-volume"
+        "fourfold-small-volume",
+        "gpu-check-2a"
       ]
     }
   ],
@@ -474,6 +479,18 @@
       "path": "backends/fem/tests/frequency_domain/conservative_orbit_contract.cpp",
       "symbol": "bool small_volume_cannot_hide_local_fourfold_error",
       "responsibility": "Bada odrzucenie odpowiedzi z nierozwiązaną składową od anizotropii czterokrotnej."
+    },
+    {
+      "id": "gpu-hbm-2a",
+      "path": "backends/fem/gpu/cuda/frequency_domain/nonlinear/harmonic_balance.cu",
+      "symbol": "solve_conservative_orbit",
+      "responsibility": "Korektor CUDA, warunki fazy i działania oraz niezależna weryfikacja."
+    },
+    {
+      "id": "gpu-check-2a",
+      "path": "examples/validation/check_fem_2a_larmor.py",
+      "symbol": "check_larmor_2a",
+      "responsibility": "Kontrola próbek, pola wymiany P1 i widma z krotnościami."
     }
   ],
   "public_api": {

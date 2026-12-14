@@ -720,6 +720,40 @@ def test_dc_resolved_growth_remains_visible_inside_phase_acceptance_disk(tmp_pat
     assert event.after.transverse_growth_per_s == growth
 
 
+@pytest.mark.parametrize("gpu", [False, True])
+@pytest.mark.parametrize("tolerance", [1.0e-8, 1.0e-6, 2.0e-3, 1.0e-2])
+def test_dc_resolved_decay_survives_phase_tolerance_and_a_repeated_neutral_pair(
+    tmp_path, gpu, tolerance
+):
+    if gpu:
+        manifest, rows = _write_gpu_spectra(tmp_path, dc=True)
+    else:
+        rows = _write_dc_branch(tmp_path)
+        manifest = json.loads((tmp_path / "manifest.json").read_bytes())
+    manifest["parameters"]["goldstone_multiplier_tol"] = tolerance
+    manifest["parameters"]["num_exponents"] = 3
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    # At index one both leading directions are neutral. A third, strongly
+    # damped mode cannot stand in for the unresolved amplitude direction.
+    for row in rows:
+        exponent = -1.0e8
+        omega = row["pump_angular_frequency_rad_s"]
+        row["analysis"]["exponents_per_s"].append([exponent, 0.0])
+        row["analysis"]["multipliers"].append([math.exp(exponent * math.tau / omega), 0.0])
+    before = rows[0]
+    decay = -120.0
+    rho = math.exp(decay * math.tau / before["pump_angular_frequency_rad_s"])
+    assert 0.0 < 1.0 - rho < 1e-6
+    assert decay < -before["analysis"]["growth_sign_resolution_per_s"]
+    before["analysis"]["exponents_per_s"][0][0] = decay
+    before["analysis"]["multipliers"][0][0] = rho
+    _write_rows(tmp_path, rows)
+    (event,) = floquet_stability_crossings(tmp_path)
+    assert (event.before.point_index, event.after.point_index) == (0, 2)
+    assert event.before.transverse_growth_per_s == decay
+    assert event.before.transverse_exponent_sign == "negative"
+
+
 def test_dc_growth_resolution_is_recomputed_from_spectral_error_certificates(tmp_path):
     records = _write_dc_branch(tmp_path)
     records[0]["analysis"]["growth_sign_resolution_per_s"] = 1.0
@@ -750,3 +784,208 @@ def test_dc_crossing_honors_explicit_sparse_last_and_single_selection(tmp_path):
             "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
         )
         assert len(floquet_stability_crossings(tmp_path)) == expected
+
+
+def _write_gpu_spectra(folder, *, dc):
+    if dc:
+        records = _write_dc_branch(folder)
+        engine = "mfem_cuda_dc_fourier_hill_v1"
+    else:
+        records = write_test_spectra(folder, source_orbit_kind="periodic_driven_frc_2b")
+        engine = "mfem_cuda_periodic_fourier_hill_v1"
+    manifest_path = folder / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest.update(
+        requested_device="gpu",
+        resolved_backend="fem",
+        resolved_device="gpu",
+        resolved_precision="double",
+        engine=engine,
+        source_orbit_manifest_sha256="b" * 64,
+        goldstone_policy="autonomous_source_only" if dc else "not_applicable_for_driven_2b",
+    )
+    if dc:
+        _add_dc_dimensions(manifest, records, gpu=True)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    for record in records:
+        record["execution"] = {
+            "requested_execution": {"device": "gpu", "precision": "double", "mode": "strict"},
+            "resolved_execution": {
+                "backend": "fem",
+                "device": "gpu",
+                "precision": "double",
+                "executor": engine,
+                "linear_solver": "cusolverDnXgeev",
+                "linear_solver_execution": "cuda_with_host_workspace",
+                "host_solver_fallback": False,
+                "fallback": None,
+                "device_ordinal": 0,
+                "device_uuid": "1" * 32,
+                "compute_capability": [8, 9],
+            },
+            "receipt": {
+                "abi_version": 1,
+                "struct_size": 128,
+                "device_ordinal": 0,
+                "compute_major": 8,
+                "compute_minor": 9,
+                "device_uuid": "1" * 32,
+                "precision": "double",
+                "fallback_count": 0,
+                "kernel_count": 6,
+                "linear_solve_count": 2,
+            },
+        }
+    _write_rows(folder, records)
+    return manifest, records
+
+
+@pytest.mark.parametrize("dc", [False, True])
+def test_gpu_hill_crossings_bind_the_executor_and_preserve_signed_order(tmp_path, dc):
+    _write_gpu_spectra(tmp_path, dc=dc)
+    events = floquet_stability_crossings(tmp_path)
+    assert [(e.before.point_index, e.after.point_index) for e in events] == (
+        [(0, 2)] if dc else [(2, 10), (10, 19), (2, 8)]
+    )
+    if dc:
+        assert events[0].before.transverse_growth_per_s == -2e7
+        assert events[0].after.transverse_growth_per_s == 1e7
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "cpu_manifest",
+        "cpu_row",
+        "engine",
+        "solver",
+        "uuid",
+        "second_board",
+        "fallback",
+        "cpu_request",
+        "missing_abi",
+        "boolean_abi",
+        "no_kernels",
+        "no_refinement",
+        "bad_source_pin",
+        "gpu_receipt_on_cpu",
+    ],
+)
+def test_gpu_hill_crossing_rejects_mixed_execution(tmp_path, change):
+    manifest, records = _write_gpu_spectra(tmp_path, dc=True)
+    row = records[-1]
+    execution = row["execution"]
+    receipt = execution["receipt"]
+    resolved = execution["resolved_execution"]
+    if change == "cpu_manifest":
+        manifest["resolved_device"] = "cpu"
+    elif change == "cpu_row":
+        del row["execution"]
+    elif change == "engine":
+        manifest["engine"] = resolved["executor"] = "mfem_cuda_fourier_hill_v1"
+    elif change == "solver":
+        resolved["linear_solver"] = "slepc"
+    elif change == "uuid":
+        receipt["device_uuid"] = "2" * 32
+    elif change == "second_board":
+        resolved["device_uuid"] = receipt["device_uuid"] = "2" * 32
+    elif change == "fallback":
+        receipt["fallback_count"] = 1
+    elif change == "cpu_request":
+        execution["requested_execution"]["device"] = "cpu"
+    elif change == "missing_abi":
+        del receipt["abi_version"]
+    elif change == "boolean_abi":
+        receipt["abi_version"] = True
+    elif change == "no_kernels":
+        receipt["kernel_count"] = 0
+    elif change == "no_refinement":
+        receipt["linear_solve_count"] = 1
+    elif change == "bad_source_pin":
+        manifest["source_orbit_manifest_sha256"] = "bad"
+    elif change == "gpu_receipt_on_cpu":
+        manifest.update(
+            requested_device="cpu", resolved_device="cpu", engine="fem_cpu_llgs_fourier_hill"
+        )
+    else:
+        raise AssertionError(change)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _write_rows(tmp_path, records)
+    with pytest.raises(ValueError):
+        floquet_stability_crossings(tmp_path)
+
+
+def _add_dc_dimensions(manifest: dict, rows: list[dict], *, gpu: bool) -> None:
+    manifest["parameters"]["hill_harmonics"] = 3
+    manifest["source_orbit_parameters"].update(harmonics=1, output_phase_count=32)
+    for row in rows:
+        row["analysis"].update(
+            hill_harmonics=3,
+            refinement_hill_harmonics=4,
+            operator_phase_count=33,
+            field_evaluations=33 * (1 + (4 if gpu else 8)),
+            complex_matrix_dimension=36,
+        )
+
+
+@pytest.mark.parametrize("gpu", [True, False])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "baseline",
+        "zero",
+        "dimension",
+        "bands",
+        "requested",
+        "partial",
+        "device_work",
+        "bloch",
+        "bool",
+        "phase_grid",
+        "inconsistent_mesh",
+    ],
+)
+def test_complete_dc_spectrum_binds_band_and_field_work(tmp_path, change, gpu):
+    if gpu:
+        manifest, rows = _write_gpu_spectra(tmp_path, dc=True)
+    else:
+        rows = _write_dc_branch(tmp_path)
+        manifest = json.loads((tmp_path / "manifest.json").read_bytes())
+        _add_dc_dimensions(manifest, rows, gpu=False)
+    row = rows[0]
+    a = row["analysis"]
+    if change == "zero":
+        a["operator_phase_count"] = a["field_evaluations"] = 0
+    elif change == "dimension":
+        a["complex_matrix_dimension"] = 2
+    elif change == "bands":
+        a.update(hill_harmonics=8, refinement_hill_harmonics=9)
+    elif change == "requested":
+        manifest["parameters"]["hill_harmonics"] = 4
+    elif change == "partial":
+        del a["refinement_hill_harmonics"]
+    elif change == "device_work":
+        a["field_evaluations"] = 33 * (9 if gpu else 5)
+    elif change == "bloch":
+        row["spatial_bloch_demag"] = "source_dirichlet_poisson"
+    elif change == "bool":
+        manifest["source_orbit_parameters"]["harmonics"] = True
+    elif change == "phase_grid":
+        a["operator_phase_count"] = 35
+        a["field_evaluations"] = 35 * (5 if gpu else 9)
+    elif change == "inconsistent_mesh":
+        a.update(
+            active_node_count=3,
+            complex_matrix_dimension=54,
+            field_evaluations=33 * (7 if gpu else 13),
+        )
+    elif change != "baseline":
+        raise AssertionError(change)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _write_rows(tmp_path, rows)
+    if change == "baseline":
+        (crossing,) = floquet_stability_crossings(tmp_path)
+        assert (crossing.before.point_index, crossing.after.point_index) == (0, 2)
+    else:
+        with pytest.raises(ValueError):
+            floquet_stability_crossings(tmp_path)
