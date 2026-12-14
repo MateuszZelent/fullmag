@@ -1811,6 +1811,20 @@ fn add_platform_document_paths(doc: &mut Value) {
         .expect("MicroLab workspace path must be valid OpenAPI JSON"),
     );
     paths.insert(
+        "/v2/platform/microlab/queue".to_string(),
+        serde_json::from_str(include_str!(
+            "router_v2/handlers/platform/microlab.queue.openapi.json"
+        ))
+        .expect("MicroLab queue path must be valid OpenAPI JSON"),
+    );
+    paths.insert(
+        "/v2/platform/microlab/chunk".to_string(),
+        serde_json::from_str(include_str!(
+            "router_v2/handlers/platform/microlab.chunk.openapi.json"
+        ))
+        .expect("MicroLab chunk path must be valid OpenAPI JSON"),
+    );
+    paths.insert(
         "/v2/platform/openapi.json".to_string(),
         json!({
             "get": {

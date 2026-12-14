@@ -55,7 +55,7 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
 }
 
 fn build_platform_and_fs_routes() -> Router<Arc<AppState>> {
-    let (microlab_session_routes, microlab_workspace_routes) =
+    let (microlab_session_routes, microlab_workspace_routes, microlab_queue, microlab_chunk) =
         handlers::platform::microlab::routes::<Arc<AppState>>();
 
     Router::new()
@@ -67,6 +67,8 @@ fn build_platform_and_fs_routes() -> Router<Arc<AppState>> {
             "/v2/platform/microlab/workspace",
             microlab_workspace_routes,
         )
+        .route("/v2/platform/microlab/queue", microlab_queue)
+        .route("/v2/platform/microlab/chunk", microlab_chunk)
         .route("/v2/platform/health", get(handlers::platform::get_health))
         .route(
             "/v2/platform/public-context",

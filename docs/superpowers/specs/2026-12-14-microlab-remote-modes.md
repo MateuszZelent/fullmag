@@ -1,0 +1,7 @@
+# Trzy tryby Fullmaga w MicroLabie
+
+Użytkownik uruchamia WebUI z MicroLaba w przeglądarce. Istniejący Job i sesja GUI chronią dostęp do serwera w trybie `remote`. Użytkownik lokalnego Fullmaga włącza moduł MicroLab i loguje się w Home. Może zlecić do 100 oddzielnych skryptów Python z katalogu projektu albo jedną sesję API `remote-controlled`. Skrypt dostaje `--headless` i kończy pracę po obliczeniach. Sesja API działa do zatrzymania w MicroLabie lub wyczerpania przydziału. Po uzyskaniu tunelu lokalny klient otwiera kartę Remote bez kolejnego logowania.
+
+MicroLab odpowiada za uprawnienia, projekt, prywatny profil, przypięty SIF i kolejkę. Tylko zatwierdzony obraz z kontraktem z PR #802 może obsługiwać nowe tryby. Każde uruchomienie wymaga sprawnego `workspace/scratch/fullmag_scratch`. Na węźle otwieramy bazy i checkpointy lokalnie. Podczas pracy wyniki trafiają na scratch, więc zamknięcie klienta nie przerywa obliczeń. Tryb z kopią lokalną dodatkowo przenosi ukończone wyniki do wybranego katalogu. Po błędzie lub ponownym zalogowaniu można wznowić pobieranie. Wyłączenie modułu i wylogowanie odłączają klienta.
+
+JWT MicroLaba nie opuszcza lokalnego API. Serwer przydziela czasowy dostęp do wybranej próby workera, sprawdza właściciela, członkostwo i aktywność. Token procesu Fullmaga pozostaje na węźle. Zlecenia nie mogą podawać ścieżki absolutnej, komendy, obrazu ani adresu serwera. Konto PCSS jest wspólne. Skrypty Python mogą pochodzić tylko od zaufanych członków grupy. Granice interfejsu plików nie izolują kodu Python.

@@ -1195,6 +1195,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/microlab/chunk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Read a verified block of a completed PCSS result */
+        post: operations["platform_post_platform_microlab_chunk"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Manage the signed-in user’s Fullmag queue on PCSS */
+        post: operations["platform_post_platform_microlab_queue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/microlab/session": {
         parameters: {
             query?: never;
@@ -32195,6 +32229,145 @@ export interface operations {
             };
         };
     };
+    platform_post_platform_microlab_chunk: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    offset: number;
+                    path: string;
+                    task_id: number;
+                    version: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Read a verified block of a completed PCSS result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_queue: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    operation: "catalog";
+                } | {
+                    memory_gb: number;
+                    /** @enum {string} */
+                    mode: "remote-controlled" | "headless";
+                    name: string;
+                    num_cpus: number;
+                    /** @enum {string} */
+                    operation: "enqueue";
+                    project_id: number;
+                    /** Format: uuid */
+                    request_id: string;
+                    scripts: string[];
+                    time_limit: string;
+                } | {
+                    /** @enum {string} */
+                    operation: "connect";
+                    task_id: number;
+                } | {
+                    cursor: number;
+                    /** @enum {string} */
+                    operation: "results";
+                    task_id: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Manage the signed-in user’s Fullmag queue on PCSS */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        enabled: boolean;
+                        /** @enum {string} */
+                        operation: "catalog";
+                        projects: {
+                            id: number;
+                            name: string;
+                        }[];
+                        workers: {
+                            id: number;
+                            name: string;
+                            project_id: number;
+                            status: string;
+                        }[];
+                    } | {
+                        ids: number[];
+                        /** @enum {string} */
+                        operation: "enqueue";
+                    } | {
+                        base_url: string;
+                        /** @enum {string} */
+                        operation: "connect";
+                        ready: boolean;
+                        token: string;
+                    } | {
+                        files: {
+                            path: string;
+                            size: number;
+                            version: string;
+                        }[];
+                        next_cursor: number | null;
+                        /** @enum {string} */
+                        operation: "results";
+                    };
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     platform_get_platform_microlab_session: {
         parameters: {
             query?: never;
@@ -32426,7 +32599,7 @@ export interface operations {
                             /** Format: int64 */
                             id: number;
                             /** @enum {string} */
-                            mode: "headless" | "ui";
+                            mode: "headless" | "ui" | "remote-controlled";
                             name: string;
                             progress: number | null;
                             /** Format: int64 */

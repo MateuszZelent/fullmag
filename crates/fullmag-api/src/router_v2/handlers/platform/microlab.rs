@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 
+mod queue;
 mod workspace;
 
 const MICROLAB_CLI_LOGIN_URL: &str =
@@ -628,12 +629,16 @@ fn parse_session_handle(value: &HeaderValue) -> Option<String> {
 pub(crate) fn routes<S: Clone + Send + Sync + 'static>() -> (
     axum::routing::MethodRouter<S>,
     axum::routing::MethodRouter<S>,
+    axum::routing::MethodRouter<S>,
+    axum::routing::MethodRouter<S>,
 ) {
     let sessions = Arc::new(MicroLabSessions::new());
     MicroLabSessions::start_expiry_sweeper(&sessions);
     (
         routes_with_sessions(sessions.clone()),
-        workspace::routes_with_sessions(sessions),
+        workspace::routes_with_sessions(sessions.clone()),
+        queue::routes(sessions.clone(), false),
+        queue::routes(sessions, true),
     )
 }
 
