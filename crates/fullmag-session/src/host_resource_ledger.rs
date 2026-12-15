@@ -6459,11 +6459,15 @@ fn validate_v2_snapshot_static_against_readiness(
         ) {
             bail!("CPU readiness requires positive total memory");
         }
+        // Slurm enforces a step cpuset without delegating per-worker quotas.
+        // Recheck the live allocation against the policy, leaving the measured
+        // quota status intact. Admission still requires exact whole-CPU placement.
         if cfg!(target_os = "linux")
             && snapshot.enforcement.cpu_quota
                 != crate::compute_node_snapshot::EnforcementStatus::Supported
+            && !crate::slurm_allocation::matches_host(policy, None)?
         {
-            bail!("Linux CPU readiness requires verified cgroup quota enforcement");
+            bail!("Linux CPU readiness requires verified cgroup quota enforcement or a matching Slurm allocation");
         }
         match &snapshot.gpus {
             Reported::Unavailable {
@@ -12997,6 +13001,23 @@ mod tests {
         policy.topology_sha256 = snapshot.inventory_sha256.clone();
         let mut readiness = cpu_readiness(&policy, &"1".repeat(64), &"2".repeat(64));
         readiness.capabilities_sha256 = Some(snapshot.computed_capabilities_sha256().unwrap());
+
+        #[cfg(target_os = "linux")]
+        {
+            // Neither an ordinary host nor a stale Slurm label is proof of enforcement.
+            let mut unbound = snapshot.clone();
+            unbound.schema_version = crate::compute_node_snapshot::COMPUTE_NODE_SNAPSHOT_SCHEMA_V2.into();
+            unbound.enforcement.cpu_quota = EnforcementStatus::Unavailable;
+            let mut unbound_readiness = readiness.clone();
+            unbound_readiness.capabilities_sha256 = Some(unbound.computed_capabilities_sha256().unwrap());
+            let validate = |host: &HostResourceLedgerPolicy| {
+                validate_v2_snapshot_static_against_readiness(host, &unbound_readiness, &unbound)
+            };
+            assert!(validate(&policy).unwrap_err().to_string().contains("quota enforcement"));
+            let mut stale = policy.clone();
+            stale.host_id = "slurm-job-105-stale".into();
+            assert!(validate(&stale).is_err());
+        }
 
         let ledger = HostResourceLedger::initialize_with_readiness(
             &root,

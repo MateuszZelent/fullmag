@@ -842,6 +842,7 @@ jobs:
           cargo test --locked -p fullmag-runner --lib fdm_gpu_execution_receipt_contract_tests -- --nocapture
           cargo test -p fullmag-runner --lib fem_gpu_execution_receipt_contract_tests
           cargo test -p fullmag-session --lib host_resource_ledger
+          cargo test --locked -p fullmag-session --lib slurm_allocation
           cargo test -p fullmag-runtime-control --lib compute_node_probe
           cargo test -p fullmag-runtime-control --lib nvml_gpu_partition
           cargo test -p fullmag-runtime-control --lib host_runtime
