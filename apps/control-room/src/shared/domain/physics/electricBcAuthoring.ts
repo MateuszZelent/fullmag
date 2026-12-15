@@ -1,6 +1,7 @@
 import type { JsonObject, JsonValue, SceneResource } from "@/kernel/api/apiTypes";
 import {
   parseMechanicalSurfaceSpec,
+  validateTimeEnvelope,
   type TimeEnvelopeIR,
 } from "@/shared/domain/physics/mechanicsAuthoring";
 
@@ -243,38 +244,7 @@ function validateElectricSurface(
 }
 
 function validateEnvelope(env: TimeEnvelopeIR | undefined): string | null {
-  if (!env) return null;
-  switch (env.kind) {
-    case "constant":
-      return Number.isFinite(env.value) ? null : "Envelope constant value must be finite.";
-    case "sinusoidal":
-      if (!Number.isFinite(env.amplitude)) return "Envelope amplitude must be finite.";
-      if (!Number.isFinite(env.frequency_hz) || env.frequency_hz < 0) {
-        return "Envelope frequency_hz must be finite and >= 0.";
-      }
-      if (!Number.isFinite(env.phase_rad)) return "Envelope phase_rad must be finite.";
-      if (!Number.isFinite(env.offset)) return "Envelope offset must be finite.";
-      return null;
-    case "pulse":
-      if (!Number.isFinite(env.amplitude)) return "Pulse envelope amplitude must be finite.";
-      if (!Number.isFinite(env.t_on_s) || !Number.isFinite(env.t_off_s)) {
-        return "Pulse envelope times t_on_s and t_off_s must be finite.";
-      }
-      if (env.t_off_s < env.t_on_s) {
-        return "Pulse envelope requires t_off_s >= t_on_s.";
-      }
-      return null;
-    case "sinc":
-      if (!Number.isFinite(env.amplitude)) return "Sinc envelope amplitude must be finite.";
-      if (!Number.isFinite(env.center_s)) return "Sinc envelope center_s must be finite.";
-      if (!Number.isFinite(env.bandwidth_hz) || env.bandwidth_hz <= 0) {
-        return "Sinc envelope bandwidth_hz must be finite and > 0.";
-      }
-      if (!Number.isFinite(env.offset)) return "Sinc envelope offset must be finite.";
-      return null;
-    default:
-      return null;
-  }
+  return env ? validateTimeEnvelope(env) : null;
 }
 
 export function validateElectricBc(

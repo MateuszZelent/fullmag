@@ -1,5 +1,6 @@
 "use client";
 
+import { SampleEnvelopeFields } from "./SampleEnvelopeFields";
 import { Plus, Radio, Trash2, Zap } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 
@@ -772,8 +773,18 @@ export function ElectricBoundaryConditionInspectorPanel({ selection }: Inspector
                 { value: "sinusoidal", label: "Sinusoidal carrier" },
                 { value: "pulse", label: "Rectangular pulse window" },
                 { value: "sinc", label: "Broadband sinc pulse" },
+                { value: "piecewise_linear", label: "Piecewise linear samples" },
+                { value: "tabulated", label: "Tabulated waveform" },
                 { value: "preserved", label: "Preserved custom envelope", disabled: true },
               ],
+            },
+            {
+              type: "custom",
+              label: "Envelope samples",
+              wide: true,
+              showWhen: (d) => d.envelopeKind === "piecewise_linear" || d.envelopeKind === "tabulated",
+              render: (ctx) => <SampleEnvelopeFields draft={ctx.draft}
+                onEdit={(key, next) => ctx.setField(key, next)} />,
             },
             {
               key: "envelopeValue",

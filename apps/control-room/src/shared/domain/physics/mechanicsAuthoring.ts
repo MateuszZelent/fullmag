@@ -60,7 +60,7 @@ export type TimeEnvelopeIR =
     }
   | {
       readonly kind: "piecewise_linear";
-      readonly points: readonly { readonly t_s: number; readonly value: number }[];
+      readonly points: readonly { readonly time_s: number; readonly value: number }[];
     }
   | {
       readonly kind: "tabulated";
@@ -833,13 +833,31 @@ export function validateTimeEnvelope(envelope: TimeEnvelopeIR): string | null {
       if (!Number.isFinite(envelope.offset)) return "Sinc envelope offset must be finite.";
       return null;
     case "piecewise_linear":
-      return Array.isArray(envelope.points) && envelope.points.length >= 2
-        ? null
-        : "Piecewise linear envelope requires at least 2 points.";
+      if (!Array.isArray(envelope.points) || envelope.points.length < 2) {
+        return "Piecewise linear envelope requires at least 2 time samples.";
+      }
+      for (const [index, sample] of envelope.points.entries()) {
+        if (!Number.isFinite(sample.time_s) || !Number.isFinite(sample.value)) {
+          return "Each sample requires a finite time in seconds and a finite multiplier.";
+        }
+        if (index && sample.time_s <= envelope.points[index - 1].time_s) {
+          return "Envelope sample times must be strictly increasing.";
+        }
+      }
+      return null;
     case "tabulated":
-      return envelope.artifact_ref.trim().length > 0
-        ? null
-        : "Tabulated envelope requires a non-empty artifact_ref.";
+      if (!envelope.artifact_ref?.trim()) return "Tabulated envelope requires a non-empty artifact_ref.";
+      if (!["linear", "previous"].includes(envelope.interpolation ?? "linear")) {
+        return "Choose linear or previous interpolation.";
+      }
+      if (!["error", "hold", "zero"].includes(envelope.extrapolation ?? "error")) {
+        return "Choose error, hold or zero extrapolation.";
+      }
+      if (envelope.bandwidth_hz != null &&
+          (!Number.isFinite(envelope.bandwidth_hz) || envelope.bandwidth_hz <= 0)) {
+        return "Tabulated envelope bandwidth must be finite and positive in Hz.";
+      }
+      return null;
   }
 }
 

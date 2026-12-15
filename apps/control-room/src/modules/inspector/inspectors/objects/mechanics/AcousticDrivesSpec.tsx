@@ -1,5 +1,6 @@
 "use client";
 
+import { SampleEnvelopeFields } from "./SampleEnvelopeFields";
 import { Plus, Radio, Trash2, Waves } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 
@@ -627,6 +628,8 @@ export function AcousticDriveInspectorPanel({ selection }: InspectorPanelProps) 
                 { value: "pulse", label: "Rectangular pulse (t_on .. t_off)" },
                 { value: "sinusoidal", label: "Sinusoidal modulation" },
                 { value: "sinc", label: "Broadband sinc pulse" },
+                { value: "piecewise_linear", label: "Piecewise linear samples" },
+                { value: "tabulated", label: "Tabulated waveform" },
                 ...(baseline.preservedEnvelope
                   ? [
                       {
@@ -636,6 +639,14 @@ export function AcousticDriveInspectorPanel({ selection }: InspectorPanelProps) 
                     ]
                   : []),
               ],
+            },
+            {
+              type: "custom",
+              label: "Envelope samples",
+              wide: true,
+              showWhen: (d) => d.envelopeKind === "piecewise_linear" || d.envelopeKind === "tabulated",
+              render: (ctx) => <SampleEnvelopeFields draft={ctx.draft}
+                onEdit={(key, next) => ctx.setField(key, next)} />,
             },
             {
               key: "envelopeValue",
