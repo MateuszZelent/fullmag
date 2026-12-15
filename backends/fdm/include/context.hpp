@@ -2009,11 +2009,10 @@ inline bool context_get_adaptive_execution_telemetry_v1(
     result.struct_size = sizeof(result);
     if (!ctx.adaptive_enabled) {
         result.realization = FULLMAG_FDM_ADAPTIVE_CONTROL_NOT_APPLICABLE;
-    } else if (ctx.adaptive_public_batch_call_count != 0) {
+    } else if (ctx.adaptive_public_batch_call_count != 0 && ctx.adaptive_graph_launch_count != 0) {
         result.realization =
             FULLMAG_FDM_ADAPTIVE_CONTROL_CUDA_CONDITIONAL_GRAPH_BATCHED;
-    } else if (ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
-               ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45) {
+    } else if (ctx.adaptive_graph_launch_count != 0) {
         result.realization =
             FULLMAG_FDM_ADAPTIVE_CONTROL_CUDA_CONDITIONAL_GRAPH;
     } else {

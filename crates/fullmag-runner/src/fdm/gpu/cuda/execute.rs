@@ -2822,6 +2822,11 @@ fn execute_cuda_fdm_impl(
                 dt.min(until_seconds - current_time),
                 &drive_event_schedule,
             );
+            if output_clock.is_mechanical() {
+                crate::schedules::check_mechanical_interval(
+                    plan, current_time, dt_step, dt_step == until_seconds - current_time,
+                )?;
+            }
             let interrupt_requested = live
                 .as_ref()
                 .and_then(|consumer| consumer.interrupt_requested);

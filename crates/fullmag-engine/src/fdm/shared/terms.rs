@@ -14,8 +14,8 @@ pub(crate) enum TimeEvaluationSide {
 /// Keep the physical stage time unchanged when an incoming RHS needs the
 /// value just before a pulse switches. Continuous waveforms ignore the side.
 #[derive(Clone, Copy)]
-pub(crate) struct FieldTime {
-    pub(crate) seconds: f64,
+pub struct FieldTime {
+    pub seconds: f64,
     pub(crate) side: TimeEvaluationSide,
 }
 
@@ -26,6 +26,11 @@ impl From<f64> for FieldTime {
 }
 
 impl FieldTime {
+    /// Select the incoming derivative without perturbing the physical time.
+    pub fn incoming(seconds: f64) -> Self {
+        Self { seconds, side: TimeEvaluationSide::LeftLimit }
+    }
+
     pub(crate) fn pulse(self, on: f64, off: f64) -> f64 {
         let active = match self.side {
             TimeEvaluationSide::LeftLimit => self.seconds > on && self.seconds <= off,

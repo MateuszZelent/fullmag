@@ -2331,6 +2331,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
         return super::elastodynamics_driver::execute_coupled_single_grid_fdm_cpu(
             plan,
             elasto_plan,
+            &time_events,
             problem,
             state,
             until_seconds,
@@ -2721,8 +2722,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             // Preserve the actual physical instant when the rounded interval
             // cannot reproduce it by addition. Periodic samples are not events.
             let mechanical_event = if mechanical_clock && spin_transport.is_none() {
-                let i = time_events.times_s.partition_point(|&t| t <= step_start_time_s);
-                time_events.times_s.get(i).copied()
+                time_events.next_after(step_start_time_s)
             } else {
                 None
             };
@@ -2746,15 +2746,12 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 },
                 |target| target - state.time_seconds,
             );
-            if mechanical_clock && spin_transport.is_none()
-                && plan.integrator == Some(IntegratorChoice::Rk23)
-                && plan.adaptive_timestep.as_ref().is_some_and(|policy| dt_step < policy.dt_min)
-            {
-                return Err(RunError {
-                    message: format!(
-                        "prescribed-strain RK23 interval {dt_step} s is below dt_min at {step_start_time_s} s"
-                    ),
-                });
+            if mechanical_clock && spin_transport.is_none() {
+                let at_stage_end = dt_step == remaining
+                    && mechanical_event.is_none_or(|t| t >= stage_end_time_s);
+                crate::schedules::check_mechanical_interval(
+                    plan, step_start_time_s, dt_step, at_stage_end,
+                )?;
             }
             let proposed_end = mechanical_event
                 .filter(|&t| t - step_start_time_s == dt_step)

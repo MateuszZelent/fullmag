@@ -302,6 +302,29 @@ pub(crate) fn elastic_due_through(time: f64, period: f64) -> f64 {
     time + mechanical_roundoff(time, time, period)
 }
 
+/// Only RK45 may attempt a positive subminimum interval at a physical
+/// stage end. An interior forcing event must never be crossed by rounding
+/// a clipped step back up to the controller minimum.
+pub(crate) fn check_mechanical_interval(
+    plan: &fullmag_ir::FdmPlanIR,
+    time: f64,
+    dt: f64,
+    at_stage_end: bool,
+) -> Result<(), RunError> {
+    let Some(policy) = &plan.adaptive_timestep else { return Ok(()) };
+    let rk45 = plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45);
+    if dt < policy.dt_min && !(rk45 && at_stage_end) {
+        let method = if rk45 { "RK45" } else { "RK23" };
+        return Err(RunError {
+            message: format!(
+                "mechanical {method} interval {dt} s is below dt_min {} s at {time} s",
+                policy.dt_min,
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Finite coupled stages use the same clipping as pure mechanics. An unbounded
 /// relaxation still needs a finite, strictly advancing trial at every iteration.
 pub(crate) fn next_coupled_step(

@@ -966,10 +966,18 @@ static void launch_coupled_dp45_step_fp32(
             if (!refresh_h_mel_for_current_m(context_step_end_time(ctx, step_start_time, dt))) return;
         }
 
-        if (!compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f, context_step_end_time(ctx, step_start_time, dt))) return;
-        if (abort_step_from_tmp(ctx)) return;
+        const double endpoint_time = context_step_end_time(ctx, step_start_time, dt);
+        const auto evaluate_endpoint = [&]() {
+            return compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f,
+                endpoint_time) && !abort_step_from_tmp(ctx);
+        };
+        {
+            const IncomingRegionalPulse incoming(ctx, ctx.adaptive_enabled);
+            if (!evaluate_endpoint()) return;
+        }
 
-        double dt_next = dt;
+        // A clipped fixed step must not become the next proposal.
+        double dt_next = 0.0;
         bool accepted = true;
         if (ctx.adaptive_enabled) {
             cudaMemsetAsync(&ws->d_energy_reduce[6], 0, 2u * sizeof(double), stream);
@@ -1059,6 +1067,8 @@ static void launch_coupled_dp45_step_fp32(
         }
 
         if (accepted) {
+            if (context_is_mechanical_pulse_edge(ctx, endpoint_time) &&
+                !evaluate_endpoint()) return;
             launch_project_frozen_fp32(ctx, stream);
             context_stage_fsal_accepted_step(ctx, dt);
             context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
@@ -1253,9 +1263,15 @@ void launch_dp45_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             return;
         }
 
-        if (!compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f,
-                                   context_step_end_time(ctx, step_start_time, dt))) return;
-        if (abort_step_from_tmp(ctx)) return;
+        const double endpoint_time = context_step_end_time(ctx, step_start_time, dt);
+        const auto evaluate_endpoint = [&]() {
+            return compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f,
+                endpoint_time) && !abort_step_from_tmp(ctx);
+        };
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!evaluate_endpoint()) return;
+        }
 
         dp45_error_fp32_kernel<<<grid, 256>>>(
             static_cast<const float*>(ctx.k1.x), static_cast<const float*>(ctx.k1.y), static_cast<const float*>(ctx.k1.z),
@@ -1291,6 +1307,8 @@ void launch_dp45_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         }
 
         if (policy.accepted) {
+            if (context_is_mechanical_pulse_edge(ctx, endpoint_time) &&
+                !evaluate_endpoint()) return;
             launch_project_frozen_fp32(ctx, nullptr);
             context_stage_fsal_accepted_step(ctx, dt);
             context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);

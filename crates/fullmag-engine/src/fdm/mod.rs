@@ -53,7 +53,7 @@ pub use shared::observables::{
 pub use shared::VectorFieldSoA;
 
 pub use shared::terms::{
-    CubicAnisotropyConfig, DriveTimeFunction, EffectiveFieldTerms, MagnetoelasticTermConfig,
+    CubicAnisotropyConfig, DriveTimeFunction, EffectiveFieldTerms, FieldTime, MagnetoelasticTermConfig,
     OerstedCylinderConfig, RegionalFieldDriveTerm, SlonczewskiFormula, SlonczewskiSttConfig, SotConfig, SotFormula,
     UniaxialAnisotropyConfig, ZhangLiFormula, ZhangLiSttConfig,
 };

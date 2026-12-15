@@ -215,8 +215,20 @@ inline void context_stage_pending_fsal(Context &ctx, double dt) {
     ctx.pending_fsal_precision_identity = static_cast<uint32_t>(ctx.precision) + 1;
 }
 
+inline bool context_uses_mechanical_clock(const Context &ctx) {
+    return ctx.has_magnetoelastic || ctx.has_elastodynamics_v1;
+}
+
 inline bool context_uses_mechanical_grid(const Context &ctx) {
-    return !ctx.adaptive_enabled && (ctx.has_magnetoelastic || ctx.has_elastodynamics_v1);
+    return !ctx.adaptive_enabled && context_uses_mechanical_clock(ctx);
+}
+
+// Only recompute the outgoing derivative for a switch that actually
+// coincides with this accepted adaptive endpoint.
+inline bool context_is_mechanical_pulse_edge(const Context &ctx, double end) {
+    const auto &edges = ctx.regional_pulse_edges_s;
+    return ctx.adaptive_enabled && context_uses_mechanical_clock(ctx) &&
+           !edges.empty() && std::binary_search(edges.begin(), edges.end(), end);
 }
 
 // Limit only the incoming derivative. Accepted-state fields, including
@@ -225,10 +237,10 @@ class IncomingRegionalPulse {
     Context &ctx;
     const bool previous;
 public:
-    explicit IncomingRegionalPulse(Context &context)
+    explicit IncomingRegionalPulse(Context &context, bool enabled = true)
         : ctx(context), previous(context.regional_pulse_left_limit)
     {
-        ctx.regional_pulse_left_limit = context_uses_mechanical_grid(ctx) &&
+        ctx.regional_pulse_left_limit = enabled && context_uses_mechanical_clock(ctx) &&
             ctx.regional_field_drive_has_discontinuity;
     }
     ~IncomingRegionalPulse() { ctx.regional_pulse_left_limit = previous; }
@@ -241,7 +253,7 @@ public:
 inline double context_step_end_time(
     const Context &ctx, double start, double dt, Context::MechanicalGrid *pending = nullptr)
 {
-    if (!context_uses_mechanical_grid(ctx)) {
+    if (!context_uses_mechanical_clock(ctx)) {
         return start + dt;
     }
     // Subtraction and addition need not round trip at a switch. Use the
@@ -254,6 +266,7 @@ inline double context_step_end_time(
             return *next;
         }
     }
+    if (ctx.adaptive_enabled) return start + dt;
     auto grid = ctx.mechanical_grid;
     if (dt != grid.dt || start != std::fma(static_cast<double>(grid.steps), dt, grid.origin)) {
         grid = {start, dt, 0};

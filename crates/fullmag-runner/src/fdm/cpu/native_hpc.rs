@@ -2948,7 +2948,7 @@ mod native_impl {
         let mut last_dt = 0.0_f64;
 
         let eval_coupled = |m_eval: &[Vector3],
-                            t_s: f64,
+                            field_time: fullmag_engine::fdm::FieldTime,
                             ws_in: &mut FftWorkspace,
                             hnd: &mut NativeCpuHpcHandle|
          -> Result<
@@ -2959,7 +2959,8 @@ mod native_impl {
             ),
             RunError,
         > {
-            let mut obs = problem.observe_vectors_with_workspace(m_eval, ws_in, t_s);
+            let t_s = field_time.seconds;
+            let mut obs = problem.observe_vectors_with_workspace(m_eval, ws_in, field_time);
             let mut m_mech = Vec::new();
             mapping.map_aos_to_mech(&setup_engine.grid, m_eval, &mut m_mech);
             let (h_mel_mech, mech_sum) = hnd.eval_h_mel_and_energies(&m_mech, t_s)?;
@@ -3060,7 +3061,7 @@ mod native_impl {
             if names.is_empty() {
                 return Ok(());
             }
-            let (obs, h_mel_mag, _) = eval_coupled(m_cur, time, ws_in, hnd)?;
+            let (obs, h_mel_mag, _) = eval_coupled(m_cur, time.into(), ws_in, hnd)?;
             let mut eden_mel_mag = vec![0.0_f64; m_cur.len()];
             if names.iter().any(|n| n == "eden_total") {
                 let eden_snap =
@@ -3140,7 +3141,7 @@ mod native_impl {
                 let mut m_mech = Vec::new();
                 mapping.map_aos_to_mech(&setup_engine.grid, m_ev, &mut m_mech);
                 hnd.solve_quasistatic(&m_mech, start_time)?;
-                let (obs, _, me) = eval_coupled(m_ev, start_time, ws_in, hnd)?;
+                let (obs, _, me) = eval_coupled(m_ev, start_time.into(), ws_in, hnd)?;
                 let e_red = obs.total_energy_joules
                     + if elasto_plan.has_piezoelectricity {
                         me.h_piezo
@@ -3372,7 +3373,7 @@ mod native_impl {
                 };
 
             let (init_obs, _, init_mech) =
-                eval_coupled(&m, state.time_seconds, &mut ws, &mut handle)?;
+                eval_coupled(&m, state.time_seconds.into(), &mut ws, &mut handle)?;
             let (_, init_dm) = compute_single_rhs(&handle, &m, &init_obs.effective_field)?;
             let init_stats =
                 make_stats(0, state.time_seconds, 0.0, 0, &m, &init_obs, init_mech, init_dm);
@@ -3435,8 +3436,17 @@ mod native_impl {
             let mut completion_metrics = RelaxationCompletionMetrics::default();
             let mut fsal_k1: Option<Vec<Vector3>> = None;
 
-            while let Some((mut h, mut next_time)) =
-                next_coupled_step(state.time_seconds, target_end, dt)?
+            let drive_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(
+                &plan.field_drives,
+                &plan.solved_antenna_drive_bases,
+                start_time,
+                plan.time_stage.waveform_origin_time_s(),
+                target_end,
+                &[],
+                0.0,
+            );
+            while let Some((mut h, mut next_time, boundary)) =
+                drive_events.next_coupled_interval(plan, state.time_seconds, target_end, dt)?
             {
                 check_step_budget(step_count)?;
                 let t0 = state.time_seconds;
@@ -3452,7 +3462,7 @@ mod native_impl {
                         if !is_quasistatic {
                             handle.snapshot_save()?;
                         }
-                        let (obs1, _, _) = eval_coupled(&m, t0, &mut ws, &mut handle)?;
+                        let (obs1, _, _) = eval_coupled(&m, t0.into(), &mut ws, &mut handle)?;
                         let (k1, _) = compute_single_rhs(&handle, &m, &obs1.effective_field)?;
                         let mut m_pred: Vec<Vector3> = m
                             .iter()
@@ -3461,7 +3471,9 @@ mod native_impl {
                             .collect();
                         normalize_active_spins(&problem, &mut m_pred);
                         step_sync(&mut handle, t0, h, &m, &m_pred, Some(&k1))?;
-                        let (obs2, _, _) = eval_coupled(&m_pred, t0 + h, &mut ws, &mut handle)?;
+                        let (obs2, _, _) = eval_coupled(
+                            &m_pred, fullmag_engine::fdm::FieldTime::incoming(next_time), &mut ws, &mut handle,
+                        )?;
                         let (k2, _) = compute_single_rhs(&handle, &m_pred, &obs2.effective_field)?;
                         let mut m_next: Vec<Vector3> = (0..m.len())
                             .map(|i| {
@@ -3511,7 +3523,7 @@ mod native_impl {
                         if !is_quasistatic {
                             handle.snapshot_save()?;
                         }
-                        let (obs1, _, _) = eval_coupled(&m, t0, &mut ws, &mut handle)?;
+                        let (obs1, _, _) = eval_coupled(&m, t0.into(), &mut ws, &mut handle)?;
                         let (k1, _) = compute_single_rhs(&handle, &m, &obs1.effective_field)?;
                         let mut m2: Vec<Vector3> = m
                             .iter()
@@ -3526,7 +3538,7 @@ mod native_impl {
                             .collect();
                         normalize_active_spins(&problem, &mut m2);
                         step_sync(&mut handle, t0, 0.5 * h, &m, &m2, Some(&k1))?;
-                        let (obs2, _, _) = eval_coupled(&m2, t0 + 0.5 * h, &mut ws, &mut handle)?;
+                        let (obs2, _, _) = eval_coupled(&m2, (t0 + 0.5 * h).into(), &mut ws, &mut handle)?;
                         let (k2, _) = compute_single_rhs(&handle, &m2, &obs2.effective_field)?;
                         let mut m3: Vec<Vector3> = m
                             .iter()
@@ -3540,7 +3552,7 @@ mod native_impl {
                             })
                             .collect();
                         normalize_active_spins(&problem, &mut m3);
-                        let (obs3, _, _) = eval_coupled(&m3, t0 + 0.5 * h, &mut ws, &mut handle)?;
+                        let (obs3, _, _) = eval_coupled(&m3, (t0 + 0.5 * h).into(), &mut ws, &mut handle)?;
                         let (k3, _) = compute_single_rhs(&handle, &m3, &obs3.effective_field)?;
                         let mut m4: Vec<Vector3> = m
                             .iter()
@@ -3551,7 +3563,9 @@ mod native_impl {
                             .collect();
                         normalize_active_spins(&problem, &mut m4);
                         step_sync(&mut handle, t0 + 0.5 * h, 0.5 * h, &m3, &m4, Some(&k3))?;
-                        let (obs4, _, _) = eval_coupled(&m4, t0 + h, &mut ws, &mut handle)?;
+                        let (obs4, _, _) = eval_coupled(
+                            &m4, fullmag_engine::fdm::FieldTime::incoming(next_time), &mut ws, &mut handle,
+                        )?;
                         let (k4, _) = compute_single_rhs(&handle, &m4, &obs4.effective_field)?;
                         let mut m_next: Vec<Vector3> = (0..m.len())
                             .map(|i| {
@@ -3642,7 +3656,10 @@ mod native_impl {
                                           t_eval: f64,
                                           dm_out: &mut [[f64; 3]]|
                              -> Result<(), RunError> {
-                                let (obs_s, _, _) = eval_coupled(m_in, t_eval, &mut ws, hnd)?;
+                                let field_time = crate::time_events::coupled_trial_field_time(
+                                    t_eval, t0, dt_try, next_time,
+                                );
+                                let (obs_s, _, _) = eval_coupled(m_in, field_time, &mut ws, hnd)?;
                                 let (rhs_v, _) =
                                     compute_single_rhs(hnd, m_in, &obs_s.effective_field)?;
                                 dm_out.copy_from_slice(&rhs_v);
@@ -3743,15 +3760,18 @@ mod native_impl {
                 }
 
                 state.time_seconds = if plan.adaptive_timestep.is_none() {
-                    mechanical_grid.advance(t0, h, next_time, target_end)
+                    mechanical_grid.advance(t0, h, next_time, boundary)
                 } else {
                     next_time
                 };
+                if state.time_seconds == boundary {
+                    fsal_k1 = None;
+                }
                 step_count += 1;
                 last_dt = h;
                 let wall_ns = wall_t.elapsed().as_nanos() as u64;
                 let (obs_n, _, mech_n) =
-                    eval_coupled(&m, state.time_seconds, &mut ws, &mut handle)?;
+                    eval_coupled(&m, state.time_seconds.into(), &mut ws, &mut handle)?;
                 let (_, dm_n) = compute_single_rhs(&handle, &m, &obs_n.effective_field)?;
                 let mut stats_n = make_stats(
                     step_count,

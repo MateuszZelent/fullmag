@@ -639,6 +639,28 @@ both pulse evaluators. Restore the authored time when publishing an
 accepted edge. Test a nonzero start and two internal switch times whose
 floating-point differences do not round-trip by addition.
 
+With adaptive RK23 or RK45 the embedded estimate also uses the last
+stage. Evaluate that derivative on the incoming side of a pulse,
+including stages 4 and 7 respectively. Recompute the instantaneous
+field on the outgoing side only after acceptance at a switch. Discard
+the incoming derivative before the next step. Otherwise a constant
+field on the open interval can produce a spurious rejection at
+$dt_\mathrm{min}$. For a pulse on $[h/4,3h/4)$ the required rotation
+is $\gamma_0 H_y h/2$ radians. Using the outgoing value in the weighted
+sixth stage of RK45 reduces it by the fraction $11/168$ in the
+small-angle limit. Check intermediate angles as well as the final one.
+
+The reference CPU, native CPU and CUDA paths for a moving lattice
+must split the magnetic step at the same regional drive edges.
+A fixed step resumes its nominal duration after each clip. Clear the
+multirate FSAL derivative at a switch. Internal drive boundaries cannot
+use the terminal RK45 exception. If the next switch requires a step
+shorter than the authored minimum, stop before taking that step.
+This is distinct from a request to record more samples than there
+are accepted states. Report CUDA graph execution only when the device
+actually launched a graph. A time-dependent drive requires host control
+of the CUDA steps so its waveform can follow the changing stage time.
+
 A time evolution must advance the absolute publication clock.
 For example, a stage of $10^{-22}$ s starting at one second cannot
 represent two distinct absolute times in binary64 and must be rejected.
@@ -810,7 +832,14 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_step_rk45_stage_end_v1` | Isolate a short physical RK45 endpoint from earlier accepted steps. | `source` |
 | `backends/fdm/gpu/cuda/runtime/adaptive_controller.cuh` | `evaluate_adaptive_error_policy_loop_device` | Keep the error test and proposal bounds for a single physical endpoint. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `mechanical_batch_limit` | Bound the number of advances before an observation or a terminal transaction. | `source` |
-| `backends/fdm/gpu/cuda/integrators/fsal_policy.hpp` | `context_uses_mechanical_grid` | Identify fixed mechanical steps for the committed grid and incoming pulse evaluation. | `source` |
+| `crates/fullmag-runner/src/time_events.rs` | `next_coupled_interval` | Clip a coupled interval at the next physical drive boundary. | `source` |
+| `crates/fullmag-runner/src/schedules.rs` | `check_mechanical_interval` | Enforce the adaptive lower bound before an internal drive switch. | `source` |
+| `crates/fullmag-engine/src/fdm/shared/terms.rs` | `incoming` | Sample a pulse on the approaching side of an endpoint. | `source` |
+| `backends/fdm/gpu/cuda/integrators/fsal_policy.hpp` | `context_is_mechanical_pulse_edge` | Refresh the outgoing field at an accepted adaptive switch. | `source` |
+| `backends/fdm/include/context.hpp` | `context_get_adaptive_execution_telemetry_v1` | Distinguish graph launches from host-controlled CUDA steps. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs` | `coupled_fdm_regional_pulse_delivers_the_full_spin_rotation` | Check the angular impulse with prescribed strain and a moving lattice. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `prescribed_pulse_commits_the_full_rotation_on_cuda` | Check rotation, edge fields and adaptive execution for both CUDA precisions. | `source` |
+| `backends/fdm/gpu/cuda/integrators/fsal_policy.hpp` | `context_uses_mechanical_grid` | Identify fixed mechanical steps that advance the committed grid. | `source` |
 | `backends/fdm/gpu/cuda/runtime/context.cu` | `evaluate_regional_field_drive_host_multiplier` | Apply pulse limits to host-precomputed regional multipliers. | `source` |
 | `backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh` | `regional_field_drive_multiplier` | Apply the same limits beyond the precomputed drive capacity. | `source` |
 | `crates/fullmag-engine/src/fdm/shared/problem.rs` | `step_end_time` | Restore the selected edge only for the matching accepted interval. | `source` |

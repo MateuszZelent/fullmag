@@ -214,10 +214,52 @@
       "responsibility": "Bound the number of advances before an observation or a terminal transaction."
     },
     {
+      "id": "source-fdm-cpu-coupled-split",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "next_coupled_interval",
+      "responsibility": "Clip a coupled interval at the next physical drive boundary."
+    },
+    {
+      "id": "source-fdm-interval-minimum",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "check_mechanical_interval",
+      "responsibility": "Enforce the adaptive lower bound before an internal drive switch."
+    },
+    {
+      "id": "source-fdm-incoming-stage",
+      "path": "crates/fullmag-engine/src/fdm/shared/terms.rs",
+      "symbol": "incoming",
+      "responsibility": "Sample a pulse on the approaching side of an endpoint."
+    },
+    {
+      "id": "source-fdm-gpu-adaptive-switch",
+      "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
+      "symbol": "context_is_mechanical_pulse_edge",
+      "responsibility": "Refresh the outgoing field at an accepted adaptive switch."
+    },
+    {
+      "id": "source-fdm-gpu-adaptive-path",
+      "path": "backends/fdm/include/context.hpp",
+      "symbol": "context_get_adaptive_execution_telemetry_v1",
+      "responsibility": "Distinguish graph launches from host-controlled CUDA steps."
+    },
+    {
+      "id": "source-fdm-cpu-edge-spin",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs",
+      "symbol": "coupled_fdm_regional_pulse_delivers_the_full_spin_rotation",
+      "responsibility": "Check the angular impulse with prescribed strain and a moving lattice."
+    },
+    {
+      "id": "source-fdm-gpu-edge-spin",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "prescribed_pulse_commits_the_full_rotation_on_cuda",
+      "responsibility": "Check rotation, edge fields and adaptive execution for both CUDA precisions."
+    },
+    {
       "id": "source-fdm-gpu-incoming",
       "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
       "symbol": "context_uses_mechanical_grid",
-      "responsibility": "Identify fixed mechanical steps for the committed grid and incoming pulse evaluation."
+      "responsibility": "Identify fixed mechanical steps that advance the committed grid."
     },
     {
       "id": "source-fdm-gpu-region-host",

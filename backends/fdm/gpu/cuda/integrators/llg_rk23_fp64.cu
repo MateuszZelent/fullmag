@@ -909,13 +909,16 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             return;
         }
 
-        // Stage 4 (FSAL): k4 = RHS(y3) — this becomes k1 for next step
-        if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                              context_step_end_time(ctx, step_start_time, dt), 4)) {
-            restore_elasto_on_abort();
-            return;
+        // The embedded estimate uses the incoming derivative at a pulse.
+        const double endpoint_time = context_step_end_time(ctx, step_start_time, dt);
+        const auto evaluate_endpoint = [&]() {
+            return compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
+                endpoint_time, 4) && !abort_step_from_tmp(ctx);
+        };
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!evaluate_endpoint()) { restore_elasto_on_abort(); return; }
         }
-        if (abort_step_from_tmp(ctx)) { restore_elasto_on_abort(); return; }
 
         // Error estimate: |y3 - y2|
         rk23_error_kernel<<<grid, 256>>>(
@@ -952,6 +955,8 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         // Accept or reject
         if (policy.accepted) {
+            if (context_is_mechanical_pulse_edge(ctx, endpoint_time) &&
+                !evaluate_endpoint()) { restore_elasto_on_abort(); return; }
             finish_rk23_accepted_step_fp64(
                 ctx, dt, policy.dt_candidate, stats);
             return;

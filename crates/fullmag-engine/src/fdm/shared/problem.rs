@@ -8,7 +8,7 @@ use crate::{
     RegionalFieldDriveTerm, ResolvedFdmPeriodicWorkspace, Result, StepReport, TimeIntegrator,
     Vector3,
 };
-use crate::fdm::shared::terms::{SlonczewskiTimeExpression, TimeEvaluationSide};
+use crate::fdm::shared::terms::{FieldTime, SlonczewskiTimeExpression, TimeEvaluationSide};
 use sha2::Digest;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -684,7 +684,7 @@ impl ExchangeLlgProblem {
         &self,
         magnetization: &[Vector3],
         ws: &mut FftWorkspace,
-        time_seconds: f64,
+        time_seconds: impl Into<FieldTime>,
     ) -> EffectiveFieldObservables {
         self.observe_vectors_ws_at_time(magnetization, ws, time_seconds)
     }

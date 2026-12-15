@@ -1098,10 +1098,18 @@ static void launch_coupled_dp45_step_fp64(
         }
 
         /* Stage 7 (FSAL): k7 = f(t + dt, m_next, mech_corr) */
-        if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha, context_step_end_time(ctx, step_start_time, dt), 7, true, stream)) return;
-        if (abort_step_from_tmp(ctx)) return;
+        const double endpoint_time = context_step_end_time(ctx, step_start_time, dt);
+        const auto evaluate_endpoint = [&]() {
+            return compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
+                endpoint_time, 7, true, stream) && !abort_step_from_tmp(ctx);
+        };
+        {
+            const IncomingRegionalPulse incoming(ctx, ctx.adaptive_enabled);
+            if (!evaluate_endpoint()) return;
+        }
 
-        double dt_next = dt;
+        // A clipped fixed step must not become the next proposal.
+        double dt_next = 0.0;
         bool accepted = true;
         if (ctx.adaptive_enabled) {
             cudaMemsetAsync(&ws->d_energy_reduce[6], 0, 2u * sizeof(double), stream);
@@ -1194,6 +1202,8 @@ static void launch_coupled_dp45_step_fp64(
         }
 
         if (accepted) {
+            if (context_is_mechanical_pulse_edge(ctx, endpoint_time) &&
+                !evaluate_endpoint()) return;
             if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr && !is_quasistatic) {
                 if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k_fsal, ws->d_cell_dm_dt, stream)) {
                     return;
@@ -1398,10 +1408,16 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             return;
         }
 
-        // Stage 7 (FSAL): compute k7 = RHS(y5) — this becomes k1 for next step
-        if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                              context_step_end_time(ctx, step_start_time, dt), 7)) return;
-        if (abort_step_from_tmp(ctx)) return;
+        // The embedded estimate uses the incoming derivative at a pulse.
+        const double endpoint_time = context_step_end_time(ctx, step_start_time, dt);
+        const auto evaluate_endpoint = [&]() {
+            return compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
+                endpoint_time, 7) && !abort_step_from_tmp(ctx);
+        };
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!evaluate_endpoint()) return;
+        }
 
         // Error estimate
         dp45_error_kernel<<<grid, 256>>>(
@@ -1438,6 +1454,8 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         // Accept or reject
         if (policy.accepted) {
+            if (context_is_mechanical_pulse_edge(ctx, endpoint_time) &&
+                !evaluate_endpoint()) return;
             // Accept step
             launch_project_frozen_fp64(ctx, nullptr);
             context_stage_fsal_accepted_step(ctx, dt);

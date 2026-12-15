@@ -21,7 +21,7 @@ use fullmag_ir::{
 };
 
 use crate::artifact_pipeline::ArtifactRecorder;
-use crate::schedules::{mechanical_stage_end, next_coupled_step, reduced_mechanical_step, FieldScheduleClock};
+use crate::schedules::{mechanical_stage_end, reduced_mechanical_step, FieldScheduleClock};
 use crate::relaxation::{
     llg_overdamped_uses_pure_damping, resolve_stage_completion,
     RelaxationCompletionMetrics, RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmation,
@@ -489,7 +489,7 @@ fn eval_coupled_fields_and_energies(
     mech_state: &mut StaggeredMechanicalState,
     mapping: &SingleGridMagneticMapping,
     m: &[Vector3],
-    t_s: f64,
+    field_time: impl Into<fullmag_engine::fdm::FieldTime>,
 ) -> Result<
     (
         fullmag_engine::EffectiveFieldObservables,
@@ -498,7 +498,9 @@ fn eval_coupled_fields_and_energies(
     ),
     RunError,
 > {
-    let mut obs = problem.observe_vectors_with_workspace(m, ws, t_s);
+    let field_time = field_time.into();
+    let t_s = field_time.seconds;
+    let mut obs = problem.observe_vectors_with_workspace(m, ws, field_time);
     let mut m_mech = Vec::new();
     mapping.map_aos_to_mech(&mech_engine.grid, m, &mut m_mech);
     let mut h_mel_mech = Vec::new();
@@ -871,6 +873,7 @@ fn record_coupled_field_snapshots(
 pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     plan: &FdmPlanIR,
     elasto_plan: &FdmElastodynamicsPlanIR,
+    drive_events: &crate::time_events::TimeEventSchedule,
     problem: ExchangeLlgProblem,
     mut state: ExchangeLlgState,
     until_seconds: f64,
@@ -1261,8 +1264,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         let mut dm_dt_mech = Vec::new();
         let mut fsal_k1: Option<Vec<Vector3>> = None;
 
-        while let Some((mut dt_step, mut next_time)) =
-            next_coupled_step(state.time_seconds, target_end_time, dt)?
+        while let Some((mut dt_step, mut next_time, boundary)) =
+            drive_events.next_coupled_interval(plan, state.time_seconds, target_end_time, dt)?
         {
             let wall_start = Instant::now();
             let t0 = state.time_seconds;
@@ -1334,7 +1337,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &mut mech_state,
                         &mapping,
                         &m_pred,
-                        t0 + dt_step,
+                        fullmag_engine::fdm::FieldTime::incoming(next_time),
                     )?;
                     let (k2, _) = compute_coupled_llg_rhs(
                         &problem,
@@ -1545,7 +1548,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &mut mech_work,
                         &mapping,
                         &m4,
-                        t0 + dt_step,
+                        fullmag_engine::fdm::FieldTime::incoming(next_time),
                     )?;
                     let (k4, _) = compute_coupled_llg_rhs(
                         &problem,
@@ -1647,7 +1650,10 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                                       dm_out: &mut [[f64; 3]]|
                          -> Result<(), EngineError> {
                             let (obs_s, _, _) = eval_coupled_fields_and_energies(
-                                &problem, &mut ws, eng, st, &mapping, m_in, t_eval,
+                                &problem, &mut ws, eng, st, &mapping, m_in,
+                                crate::time_events::coupled_trial_field_time(
+                                    t_eval, t0, dt_try, next_time,
+                                ),
                             )
                             .map_err(|e| EngineError::new(e.message))?;
                             let (rhs_v, _) = compute_coupled_llg_rhs(
@@ -1760,10 +1766,14 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             }
 
             state.time_seconds = if plan.adaptive_timestep.is_none() {
-                mechanical_grid.advance(t0, dt_step, next_time, target_end_time)
+                mechanical_grid.advance(t0, dt_step, next_time, boundary)
             } else {
                 next_time
             };
+            if state.time_seconds == boundary {
+                // The next k1 must see the outgoing pulse, even for equal steps.
+                fsal_k1 = None;
+            }
             state.set_magnetization(m.clone()).map_err(|e| RunError {
                 message: format!("updating magnetization at step {step_count}: {e}"),
             })?;

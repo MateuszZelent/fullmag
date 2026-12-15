@@ -176,6 +176,19 @@ fn coupled_fdm_prescribed_strain_respects_adaptive_endpoint_policy() {
         max_spin_rotation: None,
         norm_tolerance: None,
     });
+    // A drive edge is an interior event, not a physical stage endpoint.
+    // It may not borrow the RK45 exception or be extended to dt_min.
+    for method in [IntegratorChoice::Rk45, IntegratorChoice::Rk23] {
+        let mut pulse = regional_pulse_plan(h);
+        pulse.integrator = Some(method);
+        pulse.fixed_timestep = None;
+        pulse.adaptive_timestep = plan.adaptive_timestep.clone();
+        pulse.adaptive_timestep.as_mut().unwrap().dt_min = h;
+        let err = execute_reference_fdm(&pulse, h, &[], None, None)
+            .err()
+            .expect("an internal edge cannot be skipped by an adaptive minimum step");
+        assert!(err.message.contains("below dt_min"), "{}", err.message);
+    }
     let outputs = [OutputIR::Field { name: "m".into(), every_seconds: h }];
     for (end, steps) in [(0.005 * h, 1), (2.01 * h, 3)] {
         plan.integrator = Some(IntegratorChoice::Rk45);
@@ -260,6 +273,36 @@ fn assert_half_pulse_rotation(mut plan: FdmPlanIR, h_y: f64, dt: f64) {
 fn coupled_fdm_regional_pulse_delivers_the_full_spin_rotation() {
     let dt = 2.0_f64.powi(-47);
     assert_half_pulse_rotation(regional_pulse_plan(dt), 1.0e-3 / crate::MU0, dt);
+
+    // Advance the elastic lattice but decouple it for an analytic spin check.
+    let mut plan = coupled_test_plan(dt);
+    let pulse = regional_pulse_plan(dt);
+    plan.field_drives = pulse.field_drives;
+    plan.regional_field_drive_bases = pulse.regional_field_drive_bases;
+    plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+    plan.enable_exchange = false;
+    plan.enable_demag = false;
+    plan.external_field = None;
+    plan.material.damping = 0.0;
+    plan.elastodynamics.as_mut().unwrap().materials_voigt_lab[0].magnetostriction_law = None;
+    let outputs = [OutputIR::Field { name: "m".into(), every_seconds: dt / 4.0 }];
+    let angle = plan.gyromagnetic_ratio * (1.0e-3 / crate::MU0) * (dt / 2.0);
+    use fullmag_ir::IntegratorChoice::{Heun, Rk4, Rk23, Rk45};
+    for method in [Heun, Rk4, Rk23, Rk45] {
+        plan.integrator = Some(method);
+        let check = |run: crate::types::ExecutedRun| {
+            let mz = run.result.final_magnetization[0][2];
+            let times = run.field_snapshots.iter().map(|frame| frame.time).collect::<Vec<_>>();
+            assert_eq!(times, [0.0, dt / 4.0, 0.75 * dt, dt], "{method:?}");
+            assert_eq!(run.result.steps.last().unwrap().step, 3);
+            assert!((mz + angle.sin()).abs() < 1e-12, "{method:?} m_z={mz}, angle={angle}");
+        };
+        check(execute_reference_fdm(&plan, dt, &outputs, None, None).unwrap());
+        #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+        check(crate::fdm::cpu::native_hpc::execute_native_hpc_fdm(
+            &plan, dt, &outputs, None, None, None,
+        ).unwrap());
+    }
 }
 
 #[test]

@@ -6772,7 +6772,7 @@ mod tests {
     }
 
     #[test]
-    fn prescribed_fixed_pulse_commits_the_full_rotation_on_cuda() {
+    fn prescribed_pulse_commits_the_full_rotation_on_cuda() {
         if !single_layer_cuda_available() {
             eprintln!("skipping prescribed pulse test: CUDA is unavailable");
             return;
@@ -6794,11 +6794,13 @@ mod tests {
             migration: None,
         };
         for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
-            for method in [
-                IntegratorChoice::Heun,
-                IntegratorChoice::Rk4,
-                IntegratorChoice::Rk23,
-                IntegratorChoice::Rk45,
+            for (method, adaptive) in [
+                (IntegratorChoice::Heun, false),
+                (IntegratorChoice::Rk4, false),
+                (IntegratorChoice::Rk23, false),
+                (IntegratorChoice::Rk45, false),
+                (IntegratorChoice::Rk23, true),
+                (IntegratorChoice::Rk45, true),
             ] {
                 // A drive beyond slot 31 uses the on-device waveform evaluator.
                 let small = 7.0e-12 / 1024.0;
@@ -6814,8 +6816,18 @@ mod tests {
                     plan.static_external_field_xyz = None;
                     plan.mel_uniform_strain = Some([0.0; 6]);
                     plan.integrator = Some(method);
-                    plan.fixed_timestep = Some(h);
-                    plan.adaptive_timestep = None;
+                    if adaptive {
+                        let policy = plan.adaptive_timestep.as_mut().unwrap();
+                        policy.dt_initial = Some(h);
+                        policy.dt_min = h / 256.0;
+                        policy.dt_max = Some(h);
+                        // Mixing a right-limit FSAL derivative into the
+                        // embedded estimate must not trigger extra trials.
+                        policy.atol = 1.0e-8;
+                    } else {
+                        plan.fixed_timestep = Some(h);
+                        plan.adaptive_timestep = None;
+                    }
                     plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
                     plan.time_stage.start_time_s = start;
                     for i in 0..=padding {
@@ -6853,12 +6865,21 @@ mod tests {
                         for v in solver.copy_m(9).unwrap() {
                             let tol = if precision == ExecutionPrecision::Single { 1e-10 } else { 1e-13 };
                             assert!((v[2] + angle.sin()).abs() < tol,
-                                "{precision:?} {method:?} padding={padding} mz={} angle={angle}", v[2]);
+                                "{precision:?} {method:?} adaptive={adaptive} padding={padding} mz={} angle={angle}", v[2]);
                         }
                         for v in solver.copy_h_eff(9).unwrap() {
                             assert!((v[1] - field).abs() < 1e-4,
-                                "{precision:?} {method:?} padding={padding} Hy={} expected={field}", v[1]);
+                                "{precision:?} {method:?} adaptive={adaptive} padding={padding} Hy={} expected={field}", v[1]);
                         }
+                    }
+                    if adaptive {
+                        let receipt = solver
+                            .execution_receipt("gpu", fullmag_ir::ExecutionMode::Strict)
+                            .unwrap();
+                        let telemetry = receipt.adaptive_execution.as_ref().unwrap();
+                        assert!(telemetry.accounting_valid);
+                        assert_eq!(telemetry.graph_launch_count, 0);
+                        assert_eq!(telemetry.realization, "legacy_host_readback");
                     }
                 }
             }
