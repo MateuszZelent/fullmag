@@ -809,6 +809,20 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       await assert.rejects(fx.controller.triggerUpdate("admin"), { code: "HUB_UPDATE_IN_PROGRESS" });
 
       clockMs += 1; // Exactly 65 minutes from launch, even with a more recent phase change.
+      // An operator may allow a longer task. The UI must show the live owner's
+      // stage without fabricating a failed release or an interrupted-update error.
+      const lockFile = path.join(fx.dir, "data", "update.lock");
+      mkdirSync(path.dirname(lockFile), { recursive: true });
+      writeFileSync(lockFile, JSON.stringify({ operation: "update", pid: process.pid }));
+      const live = fx.controller.getStatus();
+      assert.equal(live.in_progress, true);
+      assert.equal(live.updater_state, "backing_up");
+      assert.equal(live.last_failed_target_sha, null);
+      assert.equal(live.last_error, null);
+      assert.deepEqual(await fx.controller.maybeAutoUpdate(), { triggered: false, reason: "in_progress" });
+      await assert.rejects(fx.controller.triggerUpdate("admin"), { code: "HUB_UPDATE_IN_PROGRESS" });
+      rmSync(lockFile);
+
       const staleSnap = fx.controller.getStatus();
       assert.equal(staleSnap.in_progress, false);
       assert.equal(staleSnap.updater_state, "failed");

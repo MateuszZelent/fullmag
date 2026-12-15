@@ -98,7 +98,7 @@ Na przywrócenie SQLite aktualizator rezerwuje kolejne 10 minut lub trzykrotnoś
 
 Na starszym hoście sprawdź limit poleceniem `(Get-ScheduledTask -TaskName 'FullMagValid-Updater' -TaskPath '\').Settings.ExecutionTimeLimit`. Jeśli wynosi 30 minut (`PT30M`), administrator Windows może po zakończeniu bieżącej próby ustawić 1 godzinę w ustawieniach tego zadania i ponowić aktualizację ręcznie przy pustej kolejce.
 
-Hub uznaje niedokończoną próbę za przerwaną po **65 minutach** od jej rozpoczęcia. Zmiana etapu nie zeruje tego czasu. Ten sam próg chroni oczekującą aktualizację przed równoległą instalacją.
+Dopóki proces aktualizacji trzyma blokadę, panel pokazuje bieżący etap. Gdy nie ma już działającego właściciela blokady, Hub uznaje niedokończoną próbę za przerwaną po **65 minutach** od jej rozpoczęcia. Zmiana etapu nie zeruje tego czasu. Ten sam próg chroni oczekującą aktualizację przed równoległą instalacją.
 
 ### Czas sprawdzania kopii SQLite
 
