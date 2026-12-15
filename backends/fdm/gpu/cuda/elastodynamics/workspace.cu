@@ -2917,9 +2917,14 @@ bool elasto_reconstruct_and_copy_field_f64(
     if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
         if (!elasto_sync_fp64_from_fp32(ctx, stream)) return false;
     }
-    /* Non-mutating recomputation of cell observables (strict P0.1 save-list invariance!) */
-    if (!elasto_compute_h_mel_and_energies(ctx, ctx.current_time, field_id == kMechFieldHMel, stream)) {
-        return false;
+    /* U and V are already solver state. Avoid recomputing all cell stresses,
+       magnetoelastic fields and energies for these kinematic-only snapshots. */
+    const bool is_kinematic_readback = field_id == kMechFieldU || field_id == kMechFieldUDot;
+    if (!is_kinematic_readback) {
+        /* Non-mutating recomputation of cell observables (strict P0.1 save-list invariance!) */
+        if (!elasto_compute_h_mel_and_energies(ctx, ctx.current_time, field_id == kMechFieldHMel, stream)) {
+            return false;
+        }
     }
     cudaStreamSynchronize(stream);
 

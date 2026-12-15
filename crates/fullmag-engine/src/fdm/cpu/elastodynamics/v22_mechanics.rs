@@ -4408,7 +4408,20 @@ pub fn reconstruct_v22_cell_observables(
                 let s_v = cache.s_voigt[c];
                 pk2_stress_voigt[c] = s_v;
                 sigma_tensor[c] = s_v;
-                let p = &cache.p_mat[c];
+                // Snapshot PK1 is the elastic pair P = F S_el. Keep the total
+                // stress cache above for Newton/residual calculations only.
+                let mid_idx = (grid.material_id_mask[c] - 1) as usize;
+                let mat_kin = grid
+                    .v22
+                    .mat_kinematics
+                    .get(mid_idx)
+                    .copied()
+                    .unwrap_or(grid.v22.kinematics);
+                let p = if mat_kin == ElasticKinematicsIR::GreenLagrange {
+                    mul_3x3(&cache.f_mat[c], &voigt6_to_sym3(&s_v))
+                } else {
+                    cache.p_mat[c]
+                };
                 pk1_stress_9[c] = [
                     p[0][0], p[0][1], p[0][2],
                     p[1][0], p[1][1], p[1][2],

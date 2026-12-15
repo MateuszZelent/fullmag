@@ -3586,3 +3586,106 @@ mod plane_stress_relaxation_tests {
     }
 
 }
+
+#[cfg(test)]
+mod elastic_pk1_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn green_lagrange_pk1_snapshot_uses_elastic_stress_under_magnetoelastic_load() {
+        let c = cubic_mat6(200.0e9, 100.0e9, 50.0e9);
+        let mut mat = make_material_plan(
+            1,
+            "loaded_fm",
+            true,
+            7800.0,
+            &c,
+            MechanicalDampingIR::None,
+            Some(MagnetostrictionLawIR::Cubic {
+                name: "pk1-regression".into(),
+                b1: 2.0e8,
+                b2: 0.0,
+            }),
+            false,
+            false,
+        );
+        mat.kinematics = fullmag_ir::ElasticKinematicsIR::GreenLagrange;
+        let mut plan = make_base_plan(
+            [2, 2, 4],
+            [1.0e-8; 3],
+            FdmMechanicalLayoutIR::VirieuxSplitAnis,
+            FdmMechanicalModeIR::Quasistatic,
+            vec![mat],
+            vec![1; 16],
+        );
+        plan.kinematics = fullmag_ir::ElasticKinematicsIR::GreenLagrange;
+        plan.nonlinear_solver = Some(fullmag_ir::NonlinearMechanicsSolverConfigIR {
+            newton_max_iterations: 25,
+            newton_rtol: 1.0e-11,
+            newton_atol: 1.0e-14,
+            load_steps: 2,
+        });
+        // Pin normal motion on three orthogonal faces to remove rigid rotations
+        // while allowing a diagonal stretch and transverse contraction.
+        for face in ["x-", "y-", "z-"] {
+            plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+                surface: face.into(),
+                object_id: None,
+                bc: MechanicalBoundaryConditionIR::RollerSymmetry { surface: face.into() },
+            });
+        }
+        plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+            surface: "z+".into(),
+            object_id: None,
+            bc: MechanicalBoundaryConditionIR::PrescribedTraction {
+                surface: "z+".into(),
+                t: [0.0, 0.0, 1.0e9],
+            },
+        });
+
+        let nc = plan.material_id_mask.len();
+        let m = vec![[1.0, 0.0, 0.0]; nc];
+        let ani = vec![CellMagneticAnisotropy { ms: 8.0e5, ..Default::default() }; nc];
+        let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [false; 3]).unwrap();
+        let mut state = engine.initial_state();
+        engine.solve_quasistatic(&mut state, Some(&m), Some(&ani), 0.0).unwrap();
+        let rec = engine.reconstruct_cell_observables(&mut state, Some(&m), Some(&ani), 0.0).unwrap();
+
+        let c = nc / 2;
+        let e = rec.gl_strain_voigt[c];
+        assert!(e[3..].iter().all(|v| v.abs() < 1.0e-10));
+        // A symmetric strain does not determine the rotation of the reference
+        // basis. Recover F from displacements and the closed boundary equations.
+        use super::super::v22_mechanics::{solve_v22_auxiliary_closure, V22CellStateCache};
+        let mut cache = V22CellStateCache::default();
+        solve_v22_auxiliary_closure(
+            &engine.grid, &state.ux, &state.uy, &state.uz, &state.v22.u_split_plus,
+            None, MechanicalMagneticSource::SingleGrid { m_mech: &m, ani_mech: &ani },
+            None, None, 1.0, true, true, &mut state.v22.edge_slip_w,
+            &mut state.v22.gl_ghost_g, &mut cache,
+        ).unwrap();
+        let f = cache.f_mat[c];
+        let s = rec.pk2_stress_voigt[c];
+        let s_mat = [
+            [s[0], s[5], s[4]],
+            [s[5], s[1], s[3]],
+            [s[4], s[3], s[2]],
+        ];
+        let actual = rec.pk1_stress_9[c];
+        for i in 0..3 {
+            for j in 0..3 {
+                let expected: f64 = (0..3).map(|k| f[i][k] * s_mat[k][j]).sum();
+                assert!(
+                    (actual[3 * i + j] - expected).abs() <= 1.0e-9 * expected.abs().max(1.0),
+                    "PK1[{i},{j}]={} expected F*S_el={expected}", actual[3 * i + j]
+                );
+            }
+        }
+
+        let mat = ElasticMaterialData::from_plan(&plan.materials_voigt_lab[0], false).unwrap();
+        let (_, s_mel, _) = mat.eval_symmetric_mel(m[c], e);
+        assert!(s_mel[2].abs() > 1.0e6, "test needs a nonzero magnetoelastic load");
+        let total_pk1_zz = f[2][2] * (s[2] + s_mel[2]);
+        assert!((actual[8] - total_pk1_zz).abs() > 0.5 * (f[2][2] * s_mel[2]).abs());
+    }
+}

@@ -620,7 +620,7 @@ struct CpuV22State {
     /* Reconstructed cell fields for C ABI IDs 14/15/16 */
     std::vector<double> cell_gl_strain_voigt; /* 6 * n_cells */
     std::vector<double> cell_pk2_stress_voigt; /* 6 * n_cells */
-    std::vector<double> cell_pk1_stress_9; /* 9 * n_cells */
+    std::vector<double> cell_export_f_or_pk1_9; /* GL: F for PK1 readback; otherwise legacy PK1 */
 
     /* Telemetry matching fullmag_fdm_elastodynamics_v22_telemetry_v1 */
     uint32_t last_newton_iterations = 0u;

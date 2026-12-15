@@ -2160,7 +2160,7 @@ void commit_reconstructed_fields_cpu(
     ws.cell_eden_kin.assign(nc, 0.0);
     ws.v22.cell_gl_strain_voigt.assign(6u * nc, 0.0);
     ws.v22.cell_pk2_stress_voigt.assign(6u * nc, 0.0);
-    ws.v22.cell_pk1_stress_9.assign(9u * nc, 0.0);
+    ws.v22.cell_export_f_or_pk1_9.assign(9u * nc, 0.0);
 
     double max_disp = 0.0;
     double e_kin = 0.0;
@@ -2190,7 +2190,12 @@ void commit_reconstructed_fields_cpu(
                     ws.cell_sigma_voigt[6u * c + k] = cache.s_voigt[6u * c + k];
                     ws.v22.cell_pk2_stress_voigt[6u * c + k] = cache.s_voigt[6u * c + k];
                 }
-                for (int k = 0; k < 9; ++k) ws.v22.cell_pk1_stress_9[9u * c + k] = cache.p_mat[9u * c + k];
+                const uint32_t mat_kin = (mid < ws.v22.mat_kinematics.size())
+                    ? ws.v22.mat_kinematics[mid] : ws.v22.kinematics;
+                const double *export_mat = (mat_kin == FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE)
+                    ? cache.f_mat.data() : cache.p_mat.data();
+                for (int k = 0; k < 9; ++k)
+                    ws.v22.cell_export_f_or_pk1_9[9u * c + k] = export_mat[9u * c + k];
                 for (int k = 0; k < 3; ++k) ws.cell_omega[3u * c + k] = cache.cell_omega[3u * c + k];
                 ws.cell_eden_el[c] = cache.psi_cell[c];
             }
@@ -2494,7 +2499,7 @@ bool cpu_hpc_set_v22(
     st.gl_ghost_g_dot.assign(ws.n_ghost, 0.0);
     st.cell_gl_strain_voigt.assign(6u * ws.n_cells, 0.0);
     st.cell_pk2_stress_voigt.assign(6u * ws.n_cells, 0.0);
-    st.cell_pk1_stress_9.assign(9u * ws.n_cells, 0.0);
+    st.cell_export_f_or_pk1_9.assign(9u * ws.n_cells, 0.0);
     st.min_deformation_jacobian = 1.0;
 
     ws.v22 = std::move(st);
@@ -3274,10 +3279,31 @@ bool cpu_hpc_v22_reconstruct_and_copy_field_f64(
     }
     if (field_id == FULLMAG_FDM_MECH_FIELD_PK1_STRESS) {
         if (out_len != 9u * nc) return false;
-        if (ws.v22.cell_pk1_stress_9.size() == 9u * nc) {
-            std::copy(ws.v22.cell_pk1_stress_9.begin(), ws.v22.cell_pk1_stress_9.end(), out_host);
-        } else {
+        if (ws.v22.cell_export_f_or_pk1_9.size() != 9u * nc || ws.v22.cell_pk2_stress_voigt.size() != 6u * nc) {
             std::fill(out_host, out_host + out_len, 0.0);
+            return true;
+        }
+        for (uint64_t c = 0; c < nc; ++c) {
+            const uint16_t mid = ws.material_id_mask[c];
+            if (mid == 0u) {
+                std::fill(out_host + 9u * c, out_host + 9u * c + 9u, 0.0);
+                continue;
+            }
+            const uint32_t mat_kin = (mid < ws.v22.mat_kinematics.size())
+                ? ws.v22.mat_kinematics[mid] : ws.v22.kinematics;
+            if (mat_kin != FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE) {
+                std::copy_n(ws.v22.cell_export_f_or_pk1_9.data() + 9u * c, 9u, out_host + 9u * c);
+                continue;
+            }
+            double s_mat[3][3];
+            voigt6_to_sym3(ws.v22.cell_pk2_stress_voigt.data() + 6u * c, s_mat);
+            const double *f = ws.v22.cell_export_f_or_pk1_9.data() + 9u * c;
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) {
+                    out_host[9u * c + 3u * i + j] =
+                        f[3u * i] * s_mat[0][j] + f[3u * i + 1u] * s_mat[1][j] + f[3u * i + 2u] * s_mat[2][j];
+                }
+            }
         }
         return true;
     }
