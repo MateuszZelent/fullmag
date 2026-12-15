@@ -161,6 +161,16 @@ $s_n=2(-1)^n\mu_{\mathrm{ref}}/(\rho L+2\mu_s)$. Sprzężenie $g$ ma jednostkę
 $\mathrm{s^{-2}}$. Ołówek służy wyłącznie do niezależnego sprawdzenia solvera;
 nie jest montowany z bloków FEM ani przyjmowany przez aktualne DSL.
 
+Znak nachylenia transferu zmienia się między kolejnymi nadtonami. Przy
+$g\ne0$ stały $s_n$ obowiązuje tylko w otwartym paśmie wybranego modu.
+Granicami dla $|\operatorname{Re}\omega|$ są dwie sąsiednie częstości
+zer przemieszczenia warstwy bez strat,
+$c_s\sqrt{k_{\parallel}^2+((n\pm 1/2)\pi/L)^2}$.
+Cały kontur musi leżeć w jednym takim paśmie. To ograniczenie dziedziny
+modelu zachowuje holomorficzność wewnątrz pasma. Użycie $s_n$ na sąsiedniej
+gałęzi może wytworzyć pozorny wzrost nawet w układzie bez strat.
+Dla $g=0$ stały mnożnik nie zmienia zer transferu i ograniczenie nie obowiązuje.
+
 Dla ogólnego holomorficznego macierzowego $F(z)$ referencyjny solver CPU
 wylicza momenty Beyna po zamkniętym konturze $\mathcal C$ i rzutuje problem
 na podprzestrzeń momentu zerowego:
@@ -320,7 +330,8 @@ prędkość SH i grubość jako wymagane skończone liczby dodatnie; opcjonalny
 magnetycznej, warstwy z dnem `free`, indeksu akustycznego co najmniej 1 oraz
 skończonego sprzężenia `coupling_rad2_s2`; wariant `clamped` jest dostępny
 tylko w providerze transferowym, bez tego sprzężenia. `magnetic_decay_rate_s=0`
-jest nieujemną szybkością zaniku.
+jest nieujemną szybkością zaniku. Przy niezerowym sprzężeniu `matrix`
+zgłasza `ValueError` poza otwartym pasmem `acoustic_mode_index`.
 
 `ComplexRectangle` przyjmuje cztery skończone, uporządkowane granice
 częstotliwości. `solve_beyn_contour(matrix_function, contour)` wymaga callbacku o stałym, niepustym kształcie kwadratowym, analitycznego na całym konturze i wewnątrz niego, oraz nieosobliwych próbek na brzegu. `quadrature_points=64` (całkowite ≥ 8 i podzielne przez 4), `probe_count=None` (domyślnie `min(size, 16)`; albo 1..rozmiaru macierzy), `rank_tolerance=1e-8`, `residual_tolerance=1e-9` (obie wartości z (0,1)) oraz `max_refinement_iterations=24` (dodatnia liczba całkowita) sterują momentami i poprawą Newtona. Domyślne 16 prób ogranicza odzyskiwalny rząd i liczbę korzeni; większy jawny `probe_count` może podnieść ten limit do rozmiaru macierzy, ale nie certyfikuje kompletności. Wszystkie te pomocnicze parametry są CPU-only, wymagają NumPy i nie mają odwzorowania do `ProblemIR`.
@@ -533,7 +544,11 @@ akustyczne, odstęp nieobciążonych modów $c_s/(2L)$, dodatni znak
 $\operatorname{Im}\omega$ dla pasywnego tłumienia Kelvina–Voigta, znak i skalę
 bezwładności masy powierzchniowej, brak
 artefaktu korzenia na biegunie ilorazu DtN oraz rozszczepienie hybrydowe
-względem niezależnej macierzy dwóch oscylatorów. Polecenia:
+względem niezależnej macierzy dwóch oscylatorów. Dla dna utwierdzonego
+test kontroluje też równanie $\cot(qL)=\mu_s q/\rho$ przy $k_{\parallel}=0$
+i braku strat. Dla dna swobodnego test sprawdza odmowę użycia sprzężenia
+na sąsiednim nadtonie przy obu znakach częstości i niezerowym $k_{\parallel}$.
+Testy i przykład można uruchomić poniższymi poleceniami.
 
 ```bash
 PYTHONPATH=packages/fullmag-py/src /usr/bin/python3 -B -m unittest discover -s packages/fullmag-py/tests -p 'test_hbar_nep.py' -v
@@ -625,5 +640,6 @@ przeznaczona do małych przypadków referencyjnych, nie do pełnej siatki FEM.
 | `packages/fullmag-py/tests/test_hbar_nep.py` | `test_refiner_rejects_matrix_shape_change` | Weryfikuje niezmienny rozmiar callbacku solvera. |
 | `packages/fullmag-py/tests/test_dispersive_self_energies.py` | `test_port_contour_newton_stays_on_analytic_side_of_cutoff` | Sprawdza pochodną i korektę Newtona w dziedzinie portu. |
 | `packages/fullmag-py/tests/test_hbar_nep.py` | `test_holomorphic_root_is_invariant_to_global_matrix_scale` | Testuje identyczny biegun dla trzech skal macierzy od $10^{-16}$ do $10^{16}$. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `test_coupling_rejects_the_neighboring_acoustic_branch` | Weryfikuje zakres lokalnego sprzężenia i transfer bez sprzężenia. |
 | `packages/fullmag-py/tests/test_hbar_nep.py` | `class HBARSHLayerTests` | Oracle analitycznego transferu, comb-spacing, tłumienia, masy powierzchniowej, antykrzyżowania i kontroli bieguna. |
 | `examples/validation/fem_dispersive_nep_hbar_cpu_reference.py` | `main` | Wykonywalny CPU-only przykład NEP HBAR, jawnie niezwiązany z natywnym FEM. |

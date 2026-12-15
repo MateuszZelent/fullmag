@@ -205,8 +205,18 @@ class HBARHybridOscillatorPencil:
         return 2.0 * ((-1.0) ** index) * reference_mass / modal_slope_mass
 
     def matrix(self, omega_rad_s: complex) -> np.ndarray:
-        """Evaluate the exact 2x2 holomorphic reference matrix at complex omega."""
+        """Evaluate the pencil in the selected acoustic branch for nonzero coupling."""
         omega = _finite_complex(omega_rad_s, "omega_rad_s")
+        if self.coupling_rad2_s2 != 0.0:
+            # The transfer slope alternates sign between overtones. The fixed
+            # coupling normalization is local to the two adjacent lossless DtN poles.
+            n = self.acoustic_mode_index
+            k = self.layer.parallel_wave_number_rad_m
+            spacing = pi / self.layer.thickness_m
+            lower = self.layer.shear_speed_m_s * np.hypot(k, (n - 0.5) * spacing)
+            upper = self.layer.shear_speed_m_s * np.hypot(k, (n + 0.5) * spacing)
+            if not lower < abs(omega.real) < upper:
+                raise ValueError("coupled HBAR frequency lies outside the selected acoustic branch")
         magnetic = (
             self.magnetic_frequency_rad_s**2
             - omega * omega

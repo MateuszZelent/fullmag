@@ -120,6 +120,23 @@ class HBARSHLayerTests(unittest.TestCase):
             self.assertLess(root.scaled_residual, 1.0e-9)
             self.assertAlmostEqual(root.value.imag, 0.0, delta=acoustic * 1.0e-9)
 
+    def test_coupling_rejects_the_neighboring_acoustic_branch(self) -> None:
+        for k_parallel in (0.0, 7.0e3):
+            layer = HBARSHLayer(5170.0, 3500.0, 500.0e-6, parallel_wave_number_rad_m=k_parallel)
+            first = layer.unloaded_acoustic_frequency_rad_s(1)
+            second = layer.unloaded_acoustic_frequency_rad_s(2)
+            coupled = HBARHybridOscillatorPencil(layer, second, 1, 2.0e-3 * first**2)
+            uncoupled = HBARHybridOscillatorPencil(layer, second, 1, 0.0)
+            for sign in (-1, 1):
+                with self.subTest(k_parallel=k_parallel, sign=sign):
+                    self.assertTrue(np.all(np.isfinite(coupled.matrix(sign * first))))
+                    self.assertTrue(np.all(np.isfinite(uncoupled.matrix(sign * second))))
+                    center = sign * second
+                    width = 0.01 * second
+                    window = ComplexRectangle(center - width, center + width, -width, width)
+                    with self.assertRaisesRegex(ValueError, "acoustic branch"):
+                        solve_beyn_contour(coupled.matrix, window)
+
     def test_hybrid_acoustic_slope_normalization_includes_sheet_mass(self) -> None:
         layer = HBARSHLayer(5170.0, 3500.0, 500.0e-6, surface_mass_kg_m2=0.03)
         acoustic = layer.unloaded_acoustic_frequency_rad_s(1)
@@ -247,7 +264,8 @@ class HBARSHLayerTests(unittest.TestCase):
         thickness = 500.0e-6
         unloaded = HBARSHLayer(density, speed, thickness, bottom_boundary="clamped")
         unloaded_frequency = unloaded.unloaded_acoustic_frequency_rad_s(0)
-        self.assertGreater(unloaded.dynamic_stiffness_pa_per_m(0.0).real, 0.0)
+        static = density * speed**2 / thickness
+        self.assertAlmostEqual(unloaded.impedance_pa_per_m(0.0).real / static, 1.0, delta=1.0e-14)
 
         mass = 0.03
         loaded = HBARSHLayer(
@@ -265,7 +283,11 @@ class HBARSHLayerTests(unittest.TestCase):
             quadrature_points=96,
         )
         self.assertEqual(len(result.roots), 1, result)
-        self.assertLess(result.roots[0].value.real, unloaded_frequency)
+        root = result.roots[0].value
+        self.assertLess(root.real, unloaded_frequency)
+        # Exact fixed-free rod loaded by a sheet mass, independent of the transfer code.
+        q = root / speed
+        self.assertLess(abs(1.0 / cmath.tan(q * thickness) - mass * q / density), 2.0e-9)
 
         lossy = HBARSHLayer(
             density, speed, thickness, kelvin_voigt_time_s=1.0e-10,

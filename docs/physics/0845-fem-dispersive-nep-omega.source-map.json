@@ -213,7 +213,8 @@
         "hbar-mass"
       ],
       "sources": [
-        "hbar-hybrid-pencil"
+        "hbar-hybrid-pencil",
+        "hbar-local-coupling-test"
       ]
     },
     {
@@ -964,6 +965,12 @@
       "path": "examples/validation/fem_dispersive_nep_hbar_cpu_reference.py",
       "symbol": "main",
       "responsibility": "Uruchamialny CPU-only przykład dokładnego HBAR reference NEP, poza native FEM."
+    },
+    {
+      "id": "hbar-local-coupling-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_coupling_rejects_the_neighboring_acoustic_branch",
+      "responsibility": "Sprawdza granice pasma znormalizowanej gałęzi HBAR oraz zachowanie transferu bez sprzężenia."
     },
     {
       "id": "hbar-refinement-scale-test",
