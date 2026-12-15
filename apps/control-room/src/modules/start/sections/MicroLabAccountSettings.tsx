@@ -1,7 +1,7 @@
 "use client";
 
 import { CircleCheck, ExternalLink, KeyRound, LogOut, RefreshCw } from "lucide-react";
-import { useLayoutEffect, useRef, type FormEvent } from "react";
+import { useId, useLayoutEffect, useRef, type FormEvent } from "react";
 
 import { microLabModule, useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import { useMicroLabSession, type MicroLabClient } from "@/kernel/resources/useMicroLabSession";
@@ -27,7 +27,7 @@ export function MicroLabAccountSettings({ client }: { readonly client?: MicroLab
         />
       </div>
       {enabled && (client?.available() ? (
-        <AccountPanel client={client} />
+        <MicroLabAccountPanel client={client} />
       ) : (
         <p className="fm-start-account__note">Open the local Fullmag workspace to sign in to MicroLab.</p>
       ))}
@@ -35,8 +35,9 @@ export function MicroLabAccountSettings({ client }: { readonly client?: MicroLab
   );
 }
 
-function AccountPanel({ client }: { readonly client: MicroLabClient }) {
+export function MicroLabAccountPanel({ client }: { readonly client: MicroLabClient }) {
   const { account, pending, error, signIn, check, signOut } = useMicroLabSession(client);
+  const id = useId();
   const input = useRef<HTMLInputElement>(null);
 
   // React can reuse the password field across two different API clients.
@@ -65,7 +66,7 @@ function AccountPanel({ client }: { readonly client: MicroLabClient }) {
       ) : (
         <form autoComplete="off" className="fm-start-account__form" onSubmit={submit}>
           <div className="fm-start-account__row">
-            <label className="fm-start-account__label" htmlFor="fm-microlab-token">
+            <label className="fm-start-account__label" htmlFor={`${id}-token`}>
               <KeyRound aria-hidden="true" />
               MicroLab CLI token
             </label>
@@ -75,11 +76,11 @@ function AccountPanel({ client }: { readonly client: MicroLabClient }) {
           </div>
           <div className="fm-start-account__fields">
             <Input
-              aria-describedby={error ? "fm-microlab-help fm-microlab-error" : "fm-microlab-help"}
+              aria-describedby={error ? `${id}-help ${id}-error` : `${id}-help`}
               autoCapitalize="none"
               autoComplete="off"
               disabled={pending !== null}
-              id="fm-microlab-token"
+              id={`${id}-token`}
               placeholder="Paste your CLI token"
               ref={input}
               required
@@ -90,12 +91,12 @@ function AccountPanel({ client }: { readonly client: MicroLabClient }) {
               {pending === "login" ? "Signing in…" : pending === "logout" ? "Signing out…" : "Sign in"}
             </Button>
           </div>
-          <p className="fm-start-account__note" id="fm-microlab-help">
-            Use a token from amucontainers.orion.zfns.eu.org. Reloading this tab signs you out.
+          <p className="fm-start-account__note" id={`${id}-help`}>
+            Use a token from amucontainers.orion.zfns.eu.org. On this device, Remote tabs can reopen while your sign-in is valid. Sign out on shared computers.
           </p>
         </form>
       )}
-      {error && <p id="fm-microlab-error" role="alert">{error}</p>}
+      {error && <p id={`${id}-error`} role="alert">{error}</p>}
     </div>
   );
 }

@@ -149,7 +149,7 @@ describe("SettingsSection", () => {
   };
 
   it("shows only the MicroLab opt-in before compute preferences during server rendering", () => {
-    const microLab = { available: () => true, workspace: vi.fn(), check: vi.fn(), signIn: vi.fn(), signOut: vi.fn() };
+    const microLab = { resumeTarget: () => null, queue: vi.fn(), chunk: vi.fn(), available: () => true, workspace: vi.fn(), check: vi.fn(), signIn: vi.fn(), signOut: vi.fn() };
     const html = renderToStaticMarkup(<SettingsSection recent={recent} microLab={microLab} />);
     expect(html).toContain("Enable MicroLab");
     expect(html).not.toContain("MicroLab CLI token");

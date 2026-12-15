@@ -2106,6 +2106,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
   // Credentials belong to the app's own API, never a user-selected remote workspace.
   // Keep them out of model mutation hooks, resource caches and session-scope headers.
   readonly microLab = {
+    resumeTarget: () => this.allowLocalAuthoringPin && isLoopbackApiBase(this.baseUrl) ? this.baseUrl : null,
     available: () => this.allowLocalAuthoringPin && (
       isLoopbackApiBase(this.baseUrl) ||
       (typeof window !== "undefined" && window.location.protocol === "https:" &&

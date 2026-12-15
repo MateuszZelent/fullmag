@@ -4,6 +4,8 @@ import { cva } from "class-variance-authority";
 
 import type { Ref } from "react";
 
+import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
+
 import { SectionHeader } from "../ui/SectionHeader";
 import { LAUNCH_TILES } from "./LaunchTiles.model";
 
@@ -35,6 +37,7 @@ export interface LaunchTilesProps {
  * opening a project.
  */
 export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: LaunchTilesProps) {
+  const microLab = useMicroLabEnabled();
   const focusIndex = LAUNCH_TILES.findIndex(
     (tile) => (disabledReasons[tile.commandId] ?? null) === null,
   );
@@ -44,6 +47,7 @@ export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: 
       <div className="fm-start-tiles">
         {LAUNCH_TILES.map((tile, index) => {
           const Icon = tile.icon;
+          const remote = microLab && tile.id === "remote";
           const reason = disabledReasons[tile.commandId] ?? null;
           const nameId = `fm-start-tile-${tile.id}-name`;
           const descriptionId = `fm-start-tile-${tile.id}-desc`;
@@ -68,11 +72,11 @@ export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: 
                   <Icon size={18} />
                 </span>
                 <span className="fm-start-tile__name" id={nameId}>
-                  {tile.name}
+                  {remote ? "Remote" : tile.name}
                 </span>
               </span>
               <span className="fm-start-tile__desc" id={descriptionId}>
-                {tile.description}
+                {remote ? "Queue a PCSS session or connect to a Fullmag server." : tile.description}
               </span>
               {/* The shortcut sits in the foot so the title keeps the full row. */}
               <span className="fm-start-tile__foot">
@@ -81,7 +85,7 @@ export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: 
                   data-reason={reason !== null ? "true" : undefined}
                   id={footId}
                 >
-                  {reason ?? tile.foot}
+                  {reason ?? (remote ? "MicroLab · CPU · GPU" : tile.foot)}
                 </span>
                 {tile.shortcut ? (
                   <kbd aria-hidden="true" className="fm-start-kbd">

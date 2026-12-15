@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { microLabModule } from "../remote/microLabModule";
 import { ConnectRemoteBackendDialog } from "./ConnectRemoteBackendDialog";
@@ -41,8 +41,11 @@ describe("ConnectRemoteBackendDialog MicroLab opt-in", () => {
   let root: ReturnType<typeof createRoot> | null = null;
   let mount: HTMLDivElement | null = null;
 
+  beforeEach(() => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  });
+
   afterEach(() => {
-    vi.unstubAllGlobals();
     if (root) {
       act(() => root?.unmount());
       root = null;
@@ -50,6 +53,33 @@ describe("ConnectRemoteBackendDialog MicroLab opt-in", () => {
     mount?.remove();
     mount = null;
     microLabModule.setEnabled(false);
+    vi.unstubAllGlobals();
+  });
+
+  it("offers a local MicroLab sign-in and keeps the manual server route accessible", async () => {
+    microLabModule.setEnabled(true);
+    const client = {
+      available: () => true,
+      resumeTarget: () => null,
+      signIn: vi.fn(), signOut: vi.fn(), check: vi.fn(),
+      workspace: vi.fn(), queue: vi.fn(), chunk: vi.fn(),
+    };
+    mount = document.createElement("div");
+    document.body.appendChild(mount);
+    root = createRoot(mount);
+    await act(async () => {
+      root?.render(<ConnectRemoteBackendDialog microLab={client} open onOpenChange={vi.fn()} />);
+    });
+    expect(mount.textContent).toContain("Remote · MicroLab");
+    expect(mount.querySelector('input[type="password"]')).not.toBeNull();
+    expect(client.signIn).not.toHaveBeenCalled();
+    const manual = [...mount.querySelectorAll("button")].find(
+      (button) => button.textContent === "Connect to an existing server",
+    );
+    await act(async () => manual!.click());
+    expect(mount.textContent).not.toContain("MicroLab CLI token");
+    expect(mount.querySelector('[data-slot="segmented-control"]')).not.toBeNull();
+    expect(client.queue).not.toHaveBeenCalled();
   });
 
   it("keeps MicroLab copy and the mode selector out of the disabled dialog", async () => {
@@ -88,7 +118,7 @@ describe("ConnectRemoteBackendDialog MicroLab opt-in", () => {
     if (!microlabMode) throw new Error("MicroLab mode button was not rendered");
     await act(async () => microlabMode.click());
     expect(mount.textContent).toContain("existing Fullmag server");
-    expect(mount.textContent).toContain("CLI token only in Settings");
+    expect(mount.textContent).toContain("Use a Fullmag API token here.");
     await act(async () => {
       setInputValue(inputById("fm-remote-backend-url"), "https://example.org/backend");
       setInputValue(inputById("fm-remote-backend-token"), "secret-test-token");

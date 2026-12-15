@@ -286,6 +286,13 @@ describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
       await settleAsyncEffects();
 
       expect(shellProbeState.capturedKernel).not.toBeNull();
+      // A flex utility overrides the shell grid and collapses the viewport to zero height.
+      const shell = findElement(
+        container,
+        (el) => el.getAttribute("class")?.includes("fm-workspace-shell") === true,
+        "Remote workspace grid",
+      );
+      expect(shell.getAttribute("class")?.split(/\s+/)).not.toContain("flex");
       expect(
         remoteBackends.getSnapshot().connections.find((c) => c.id === conn.id)?.activeSessionId,
       ).toBe("sess-old");

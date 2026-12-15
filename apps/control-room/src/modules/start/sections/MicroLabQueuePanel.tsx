@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { ExternalLink, FolderDown, Monitor, Play } from "lucide-react";
 import { localCopyAvailable, selectCopyFolder } from "@/kernel/resources/microLabCopy";
+import { useMicroLabWorkspace, type MicroLabClient } from "@/kernel/resources/useMicroLabSession";
+import { MicroLabAccountPanel } from "./MicroLabAccountSettings";
 import type { Enqueue, MicroLabQueue } from "@/kernel/resources/microLabQueue";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
@@ -35,6 +37,20 @@ function validScripts(paths: string[]) {
   );
 }
 
+export function MicroLabRemoteLauncher({ client }: { client: MicroLabClient }) {
+  const { account, pending, queue, refresh, error } = useMicroLabWorkspace(client);
+  if (!account || !queue) {
+    if (pending === "check") return <p role="status">Checking MicroLab access…</p>;
+    return <MicroLabAccountPanel client={client} />;
+  }
+  return (
+    <>
+      {error && <p role="alert">{error}</p>}
+      <MicroLabQueuePanel queue={queue} refresh={refresh} />
+    </>
+  );
+}
+
 export function MicroLabQueuePanel({ queue, refresh }: Props) {
   const { catalog, pending, status, copying } = useSyncExternalStore(
     queue.subscribe,
@@ -44,6 +60,7 @@ export function MicroLabQueuePanel({ queue, refresh }: Props) {
   const { canCopy, folder, setFolder, pickerError, pick } = useCopyFolder(queue);
   const [mode, setMode] = useState<Enqueue["mode"]>("remote-controlled");
   const [project, setProject] = useState("");
+  const [attempted, setAttempted] = useState(false);
   const [selection, setSelection] = useState<Partition | null>(null);
   const partitions: Partition[] = catalog?.partitions ?? ["proxima"];
   const partition = selection ?? partitions[0];
@@ -60,12 +77,21 @@ export function MicroLabQueuePanel({ queue, refresh }: Props) {
         .map((line) => line.trim())
         .filter(Boolean);
   const projectId = project || (catalog?.projects.length === 1 ? String(catalog.projects[0]!.id) : "");
-  const valid =
-    validPartition(partition, partitions) &&
-    Boolean(catalog?.projects.some((p) => String(p.id) === projectId)) && (remote || validScripts(paths));
+  const error = !validPartition(partition, partitions)
+    ? "Choose an available PCSS partition."
+    : !catalog?.projects.some((item) => String(item.id) === projectId)
+      ? "Choose a project with available scratch storage."
+      : !remote && !validScripts(paths)
+        ? "Enter 1–100 relative .py paths under fullmag_scratch, one per line."
+        : null;
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!valid || pending) return;
+    if (pending) return;
+    if (error) {
+      setAttempted(true);
+      return;
+    }
+    setAttempted(false);
     const fields = new FormData(event.currentTarget);
     const command = {
       operation: "enqueue" as const,
@@ -86,12 +112,20 @@ export function MicroLabQueuePanel({ queue, refresh }: Props) {
       void queue.refresh();
     }
   }
-  if (!catalog) return status ? <p role="status">{status}</p> : null;
+  if (!catalog) return (
+    <div className="fm-queue-actions">
+      <p role="status">{status || "Loading projects and partitions…"}</p>
+      {status && <Button onClick={() => void queue.refresh()} type="button">Refresh</Button>}
+    </div>
+  );
   const recent = catalog.workers;
   return (
     <section className="fm-start-section fm-start-microlab" aria-label="Fullmag queue">
       {catalog.enabled && partitions.length > 0 ? (
-        <form className="fm-queue-form" onSubmit={submit}>
+        <form className="fm-queue-form" onSubmit={submit} aria-busy={pending}>
+          {!catalog.projects.length && (
+            <p role="status">No projects with accessible scratch storage are available for this account.</p>
+          )}
           <LaunchMode remote={remote} projectId={projectId} setMode={setMode}
             partition={catalog.partitions && validPartition(partition, partitions) ? partition : undefined} />
           <label>
@@ -168,7 +202,8 @@ export function MicroLabQueuePanel({ queue, refresh }: Props) {
               />
             </label>
           )}
-          <SubmitJob remote={remote} valid={valid} pending={pending} />
+          {attempted && error && <p role="alert">{error}</p>}
+          <SubmitJob remote={remote} pending={pending} />
         </form>
       ) : (
         <p className="fm-start-list-empty">
@@ -313,7 +348,7 @@ function LaunchMode({
       </div>
       <p>
         {remote
-          ? "A Remote tab will open here when the session is ready. Stop the worker in MicroLab to release it early."
+          ? "Your Remote tab opens when PCSS is ready. Closing the window keeps the job running. Stop it in MicroLab to release resources early."
           : "One Python script per task. The allocation ends with the calculation, even when the script requests Wait for Compute."}
       </p>
     </>
@@ -350,11 +385,7 @@ function QueueMessages({
     <>
       {" "}
       {pickerError && <p role="alert">Folder access was denied. Select a writable local folder.</p>}
-      {status && (
-        <p className="fm-queue-status" role="status">
-          {status}
-        </p>
-      )}
+      <p className="fm-queue-status" role="status" aria-atomic="true">{status}</p>
       {copying && (
         <p className="fm-queue-status" role="status">
           {copying}
@@ -364,10 +395,10 @@ function QueueMessages({
   );
 }
 
-function SubmitJob({ remote, valid, pending }: { remote: boolean; valid: boolean; pending: boolean }) {
+function SubmitJob({ remote, pending }: { remote: boolean; pending: boolean }) {
   return (
     <div>
-      <Button variant="primary" type="submit" disabled={!valid || pending}>
+      <Button variant="primary" type="submit" disabled={pending}>
         {pending ? "Submitting…" : remote ? "Queue Remote session" : "Queue tasks"}
       </Button>
     </div>

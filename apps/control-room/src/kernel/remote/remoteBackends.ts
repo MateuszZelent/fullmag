@@ -482,11 +482,17 @@ export const remoteBackends = {
 };
 
 function handleMicroLabSettingChange(): void {
-  if (!microLabModule.getSnapshot() && snapshot.activeRemoteId !== null) {
+  if (!microLabModule.getSnapshot()) {
+    // Drop ephemeral grants even when another tab has focus. Manual connections
+    // are still hidden until the module is enabled again.
+    snapshot = {
+      ...snapshot,
+      connections: snapshot.connections.filter((connection) => !connection.microLabWorker),
+    };
     const active = snapshot.connections.find(
       (connection) => connection.id === snapshot.activeRemoteId,
     );
-    if (active?.kind === "microlab") {
+    if (snapshot.activeRemoteId !== null && (!active || active.kind === "microlab")) {
       snapshot = {
         ...snapshot,
         activeRemoteId: null,

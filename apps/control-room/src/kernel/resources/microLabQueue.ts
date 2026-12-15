@@ -1,4 +1,5 @@
 import type { MicroLabCommand, MicroLabQueueReply } from "../api/apiTypes";
+import type { RemoteTab } from "./microLabResume";
 import { remoteBackends } from "../remote/remoteBackends";
 import { copyFile } from "./microLabCopy";
 import type { MicroLabClient } from "./useMicroLabSession";
@@ -24,6 +25,9 @@ const initial: Snapshot = { catalog: null, pending: false, status: null, copying
 export class MicroLabQueue {
   #state = initial;
   #waiting = new Set<number>();
+  #tabs = new Map<number, string | null>();
+  #restored = new Set<number>();
+  #unsubscribe?: () => void;
   #active = new Map<number, string>();
   #transfers = new Map<number, Transfer>();
   #timer?: ReturnType<typeof setTimeout>;
@@ -35,8 +39,45 @@ export class MicroLabQueue {
   constructor(
     private client: MicroLabClient,
     handle: string,
+    private remember?: (tabs: RemoteTab[]) => void | Promise<void>,
+    private onRequestError?: (error: unknown) => void,
   ) {
     this.#handle = handle;
+    this.#unsubscribe = remoteBackends.subscribe(this.#onTabsChanged);
+  }
+
+  #save() {
+    return this.remember?.(Array.from(this.#tabs, ([taskId, sessionId]) => ({ taskId, sessionId })));
+  }
+
+  #onTabsChanged = () => {
+    if (this.#closed) return;
+    const { connections } = remoteBackends.getSnapshot();
+    let changed = false;
+    for (const [taskId, id] of this.#active) {
+      const tab = connections.find((item) => item.id === id);
+      if (!tab) {
+        this.#active.delete(taskId);
+        this.#waiting.delete(taskId);
+        this.#tabs.delete(taskId);
+        changed = true;
+      } else if (this.#tabs.get(taskId) !== (tab.activeSessionId ?? null)) {
+        this.#tabs.set(taskId, tab.activeSessionId ?? null);
+        changed = true;
+      }
+    }
+    if (changed) this.#save();
+  };
+
+  restore(tabs: RemoteTab[]) {
+    if (this.#closed || !tabs.length) return;
+    for (const { taskId, sessionId } of tabs) {
+      this.#tabs.set(taskId, sessionId);
+      this.#waiting.add(taskId);
+      this.#restored.add(taskId);
+    }
+    this.#patch({ status: "Reconnecting to Remote…" });
+    void this.refresh();
   }
 
   subscribe = (listener: () => void) => {
@@ -52,7 +93,10 @@ export class MicroLabQueue {
     for (const listener of this.#listeners) listener();
   }
   async #command(command: MicroLabCommand) {
-    const reply = await this.client.queue(this.#handle, command, this.#controller.signal);
+    const reply = await this.client.queue(this.#handle, command, this.#controller.signal).catch((error: unknown) => {
+      if (!this.#closed) this.onRequestError?.(error);
+      throw error;
+    });
     this.#controller.signal.throwIfAborted();
     if (reply?.operation !== command.operation) throw new Error("Incorrect MicroLab reply");
     return reply;
@@ -68,8 +112,9 @@ export class MicroLabQueue {
         result.ids.some((id) => !Number.isSafeInteger(id) || id < 1)
       )
         throw new Error("Invalid task count");
-      if (command.mode === "remote-controlled") this.attach(result.ids[0]!, folder);
-      else
+      if (command.mode === "remote-controlled") {
+        await this.attach(result.ids[0]!, folder);
+      } else
         this.#patch({
           status: `Queued ${result.ids.length} independent tasks. MicroLab IDs: ${result.ids.join(", ")}`,
         });
@@ -92,11 +137,17 @@ export class MicroLabQueue {
       this.#transfers.set(taskId, { folder, copied: new Map(), controller: new AbortController() });
       this.#patch({ copying: `Watching #${taskId} for completed results → ${folder.name}` });
     }
+    let saved: Promise<void> | void = undefined;
     if (!onlyCopy) {
       this.#waiting.add(taskId);
+      if (!this.#tabs.has(taskId)) {
+        this.#tabs.set(taskId, null);
+        saved = this.#save();
+      }
       this.#patch({ status: `Queued Remote #${taskId}. The tab will open when the worker is ready.` });
     }
     void this.refresh();
+    return saved;
   };
 
   async #connect(worker: Catalog["workers"][number]) {
@@ -107,10 +158,14 @@ export class MicroLabQueue {
       return;
     }
     const result = await this.#command({ operation: "connect", task_id: worker.id });
-    if (result.operation !== "connect" || !result.ready || !result.token) return;
+    if (result.operation !== "connect" || !result.ready || !result.token) {
+      this.#patch({ status: `Remote #${worker.id} is running. Waiting for the connection…` });
+      return;
+    }
     const connection = remoteBackends.connect({
       kind: "microlab",
       microLabWorker: true,
+      activeSessionId: this.#tabs.get(worker.id) ?? null,
       label: "Remote · " + worker.name,
       baseUrl: result.base_url,
       authToken: result.token,
@@ -177,6 +232,15 @@ export class MicroLabQueue {
         catalog: result,
         status: this.#state.status === unavailable ? null : this.#state.status,
       });
+      for (const taskId of this.#restored) {
+        if (!result.workers.some((worker) => worker.id === taskId)) {
+          this.#waiting.delete(taskId);
+          this.#tabs.delete(taskId);
+          this.#save();
+          this.#patch({ status: `Remote #${taskId} is no longer available to this account.` });
+        }
+      }
+      this.#restored.clear();
       const connecting: Promise<void>[] = [];
       for (const worker of result.workers) {
         const terminal = [
@@ -197,8 +261,9 @@ export class MicroLabQueue {
         }
         if (terminal) {
           const tab = this.#active.get(worker.id);
-          if (tab) remoteBackends.remove(tab);
           this.#active.delete(worker.id);
+          if (this.#tabs.delete(worker.id)) this.#save();
+          if (tab) remoteBackends.remove(tab);
         }
         const transfer = this.#transfers.get(worker.id);
         if (!transfer || !(terminal || worker.status === "RUNNING")) continue;
@@ -219,6 +284,9 @@ export class MicroLabQueue {
 
   close() {
     this.#closed = true;
+    this.#unsubscribe?.();
+    this.#tabs.clear();
+    this.#restored.clear();
     this.#controller.abort();
     this.#handle = "";
     clearTimeout(this.#timer);

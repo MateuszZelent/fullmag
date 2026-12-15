@@ -3388,6 +3388,20 @@
 .fm-saved-run-open [role="alert"] { color: var(--fm-danger-text); }
 .fm-saved-run-open button { justify-self: start; }
 
+.fm-dialog.fm-remote-launcher {
+  width: min(46rem, calc(100vw - var(--fm-space-8)));
+}
+.fm-remote-launcher .fm-start-section { margin: 0; }
+.fm-remote-launcher .fm-queue-fields {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+.fm-remote-launcher .fm-queue-fields label { grid-column: span 2; }
+.fm-remote-launcher .fm-queue-fields label:nth-child(-n + 2) { grid-column: span 3; }
+@container fm-microlab (width < 25rem) {
+  .fm-remote-launcher .fm-queue-fields { display: flex; flex-direction: column; }
+}
+.fm-remote-launcher .fm-dialog__footer { flex-wrap: wrap; justify-content: space-between; }
+.fm-queue-status:empty { margin: 0; }
 .fm-queue-form {
   display: grid;
   gap: var(--fm-space-3);

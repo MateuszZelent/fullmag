@@ -411,7 +411,7 @@ export function InstanceTabStrip() {
           data-action="connect-remote"
           onClick={() => remoteBackends.openDialog()}
           size="sm"
-          title="Connect to a remote Fullmag API backend (Direct HTTP/HTTPS)"
+          title="Open a Remote session or connect to a Fullmag server"
           type="button"
           variant="ghost"
         >

@@ -239,21 +239,21 @@ export function RemoteBackendWorkspaceHost({
     >
       <header
         aria-label="Remote backend connection"
-        className="flex flex-wrap items-center justify-between gap-2 border-b border-teal-500/40 bg-teal-950/60 px-3 py-1.5 text-fm-xs text-teal-100"
+        className="flex flex-wrap items-center justify-between gap-2 border-b border-fm-border bg-fm-surface px-3 py-1.5 text-fm-xs text-fm-primary"
         data-remote-banner="true"
       >
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <span className="inline-flex items-center gap-1 rounded bg-teal-500/20 px-1.5 py-0.5 font-semibold tracking-wide text-teal-300">
+          <span className="inline-flex items-center gap-1 rounded bg-teal-500/20 px-1.5 py-0.5 font-semibold tracking-wide text-[var(--fm-teal-text)]">
             <Globe aria-hidden="true" size={12} />
             REMOTE API
           </span>
-          <strong className="truncate font-semibold text-teal-50">
+          <strong className="truncate font-semibold text-fm-primary">
             {connection.label}
           </strong>
-          <span className="truncate font-mono text-[11px] text-teal-200/80" title={connection.baseUrl}>
+          <span className="truncate font-mono text-[11px] text-fm-muted" title={connection.baseUrl}>
             {connection.baseUrl}
           </span>
-          <span className="rounded border border-teal-500/30 px-1.5 py-0.5 text-[10px] text-teal-200">
+          <span className="rounded border border-teal-500/30 px-1.5 py-0.5 text-[10px] text-[var(--fm-teal-text)]">
             {authSummary}
           </span>
         </div>
@@ -391,7 +391,7 @@ function RemoteBackendBody({
   }
 
   return (
-    <div className="fm-workspace-shell flex min-h-0 flex-1 flex-col">
+    <div className="fm-workspace-shell">
       <ActiveWorkspaceShell key={connection.activeSessionId} />
     </div>
   );
@@ -512,7 +512,7 @@ function RemoteProjectWorkspaceView({
 
   return (
     <div
-      className="fm-workspace-shell flex min-h-0 flex-1 flex-col"
+      className="fm-workspace-shell"
       data-remote-project-workspace="ready"
     >
       <ActiveWorkspaceShell

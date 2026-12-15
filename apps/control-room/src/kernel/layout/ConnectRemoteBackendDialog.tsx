@@ -12,6 +12,8 @@ import {
 import { homeView } from "@/kernel/layout/homeView";
 import { instanceTabs } from "@/kernel/layout/instanceTabs";
 import { sessionPreviewSelection } from "@/kernel/layout/sessionPreviewSelection";
+import type { MicroLabClient } from "@/kernel/resources/useMicroLabSession";
+import { MicroLabRemoteLauncher } from "@/modules/start/public";
 import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import {
   deriveRemoteBackendLabel,
@@ -35,18 +37,49 @@ import { Input } from "@/shared/ui/Input";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 
 export interface ConnectRemoteBackendDialogProps {
+  readonly microLab?: MicroLabClient;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }
 
 export function ConnectRemoteBackendDialog(props: ConnectRemoteBackendDialogProps) {
   const microLabEnabled = useMicroLabEnabled();
+  if (props.open && microLabEnabled && props.microLab?.available()) {
+    return <RemoteLauncher client={props.microLab} onOpenChange={props.onOpenChange} />;
+  }
   return (
     <ConnectRemoteBackendDialogForm
       key={microLabEnabled ? "enabled" : "disabled"}
       {...props}
       microLabEnabled={microLabEnabled}
     />
+  );
+}
+
+function RemoteLauncher({ client, onOpenChange }: {
+  client: MicroLabClient;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [manual, setManual] = useState(false);
+  if (manual) return <ConnectRemoteBackendDialogForm open microLabEnabled onOpenChange={onOpenChange} />;
+  return (
+    <Dialog open onOpenChange={onOpenChange}>
+      <DialogContent className="fm-remote-launcher">
+        <DialogHeader>
+          <DialogTitle>Remote · MicroLab</DialogTitle>
+          <DialogDescription>Start a job on PCSS or reconnect to an existing session.</DialogDescription>
+        </DialogHeader>
+        <div className="fm-dialog__body">
+          <MicroLabRemoteLauncher client={client} />
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="ghost" onClick={() => setManual(true)}>
+            Connect to an existing server
+          </Button>
+          <DialogClose asChild><Button type="button">Close</Button></DialogClose>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -233,7 +266,7 @@ function ConnectRemoteBackendDialogForm({
           </div>
           <DialogDescription>
             {effectiveKind === "microlab"
-              ? "Connect to an existing Fullmag server in MicroLab. Use your MicroLab CLI token only in Settings."
+              ? "Connect to an existing Fullmag server in MicroLab. Use a Fullmag API token here. Sign in to MicroLab separately."
               : "Connect to a Fullmag API server over HTTP or HTTPS and WebSocket."}
           </DialogDescription>
         </DialogHeader>

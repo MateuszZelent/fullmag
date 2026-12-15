@@ -4,8 +4,9 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { ControlRoomApiError, type ControlRoomApi } from "../api/ControlRoomApi";
 import type { MicroLabIdentityResource, MicroLabWorkspaceResource } from "../api/apiTypes";
+import { MicroLabResume, type RemoteTab } from "./microLabResume";
 import { MicroLabQueue } from "./microLabQueue";
-import { microLabModule } from "../remote/microLabModule";
+import { microLabModule, useMicroLabEnabled } from "../remote/microLabModule";
 
 export type MicroLabClient = ControlRoomApi["microLab"];
 
@@ -49,12 +50,16 @@ class AccountSession {
   #handle: string | null = null;
   queue: MicroLabQueue | null = null;
   #revision = 0;
+  #resume: MicroLabResume;
+  #attempted = false;
   #unsubscribe?: () => void;
   #state = signedOut;
   #listeners = new Set<() => void>();
   #expiryTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(private readonly client: MicroLabClient) {}
+  constructor(private readonly client: MicroLabClient) {
+    this.#resume = new MicroLabResume(client.resumeTarget?.());
+  }
 
   subscribe = (notify: () => void) => {
     this.#listeners.add(notify);
@@ -65,7 +70,7 @@ class AccountSession {
 
   #publish(state: AccountState) {
     this.#state = state;
-    if (state.pending || state.account) {
+    if (state.pending || state.account || state.error) {
       this.#unsubscribe ??= microLabModule.subscribe(this.#onModuleChange);
     } else {
       this.#unsubscribe?.();
@@ -78,12 +83,14 @@ class AccountSession {
   #onModuleChange = () => {
     if (microLabModule.getSnapshot()) return;
     const handle = this.#handle;
-    this.#clear(null);
+    this.#clear(null, null, true);
     if (handle) void this.client.signOut(handle).catch(() => undefined);
   };
 
-  #clear(error: string | null, pending: AccountState["pending"] = null) {
+  #clear(error: string | null, pending: AccountState["pending"] = null, all = false) {
     this.#revision++;
+    void this.#resume.forget(all);
+    this.#resume = new MicroLabResume(this.client.resumeTarget?.());
     clearTimeout(this.#expiryTimer);
     this.#handle = null;
     this.queue?.close();
@@ -102,7 +109,7 @@ class AccountSession {
     this.#expiryTimer = setTimeout(this.#scheduleExpiry, Math.min(remaining, 2_147_483_647));
   };
 
-  #accept(handle: string, { user_id, username, expires_at_ms }: MicroLabIdentityResource) {
+  #accept(handle: string, { user_id, username, expires_at_ms }: MicroLabIdentityResource, tabs: RemoteTab[] = []) {
     if (typeof handle !== "string" || !handle || typeof username !== "string" || !username.trim() ||
         !Number.isSafeInteger(user_id) || user_id <= 0 || !Number.isSafeInteger(expires_at_ms) ||
         !Number.isFinite(new Date(expires_at_ms).getTime()) || expires_at_ms <= Date.now()) {
@@ -111,7 +118,26 @@ class AccountSession {
     }
     if (this.#handle !== handle) {
       this.queue?.close();
-      this.queue = new MicroLabQueue(this.client, handle);
+      this.queue = new MicroLabQueue(
+        this.client,
+        handle,
+        (next) => this.#resume.save({ handle, userId: user_id, expires: expires_at_ms, tabs: next }, () => {
+          if (this.#handle !== handle) return;
+          this.#publish({
+            ...this.#state,
+            error: "Automatic reconnect is unavailable. Reopen this session from MicroLab after signing in.",
+          });
+        }),
+        (error) => {
+          if (this.#handle !== handle || !(error instanceof ControlRoomApiError)) return;
+          // A denied project operation does not invalidate the user's other jobs.
+          if ((error.status === 401 && error.code !== "unauthorized") ||
+              error.code === "API_INSTANCE_MISMATCH" ||
+              (error.status === 403 && error.code !== "microlab_queue_error")) {
+            this.#clear(failureMessage(error, "check"));
+          }
+        },
+      );
     }
     this.#handle = handle;
     const expiryLabel = new Date(expires_at_ms).toLocaleString(undefined, {
@@ -120,7 +146,44 @@ class AccountSession {
     });
     this.#publish({ account: { user_id, username, expires_at_ms, expiryLabel }, pending: null, error: null });
     this.#scheduleExpiry();
+    this.queue?.restore(tabs);
   }
+
+  restore = async () => {
+    if (this.#attempted || this.#handle || this.#state.pending || !microLabModule.getSnapshot()) return;
+    this.#attempted = true;
+    const revision = ++this.#revision;
+    const resume = this.#resume;
+    this.#publish({ ...signedOut, pending: "check" });
+    const saved = await resume.read();
+    if (revision !== this.#revision) return;
+    if (!saved) {
+      this.#publish(signedOut);
+      return;
+    }
+    if (!microLabModule.getSnapshot()) {
+      await resume.forget();
+      return;
+    }
+    try {
+      const account = await this.client.check(saved.handle);
+      if (revision !== this.#revision) return;
+      if (account.user_id !== saved.userId || saved.expires <= Date.now()) {
+        this.#clear(expired);
+        return;
+      }
+      this.#accept(saved.handle, account, saved.tabs);
+    } catch (error) {
+      if (revision !== this.#revision) return;
+      const message = failureMessage(error, "check");
+      if (error instanceof ControlRoomApiError && error.code !== "unauthorized" && [401, 403, 409].includes(error.status)) {
+        this.#clear(message);
+      } else {
+        this.#attempted = false;
+        this.#publish({ ...signedOut, error: message });
+      }
+    }
+  };
 
   signIn = async (value: string) => {
     if (!microLabModule.getSnapshot() || this.#state.pending || this.#handle) return;
@@ -137,6 +200,13 @@ class AccountSession {
         void this.client.signOut(result.session_handle).catch(() => undefined);
         return;
       }
+      // An explicit switch of account supersedes the last window's login.
+      await this.#resume.forget(true);
+      if (revision !== this.#revision) {
+        void this.client.signOut(result.session_handle).catch(() => undefined);
+        return;
+      }
+      this.#resume = new MicroLabResume(this.client.resumeTarget?.());
       this.#accept(result.session_handle, result);
     } catch (error) {
       if (revision === this.#revision) this.#clear(failureMessage(error));
@@ -231,4 +301,17 @@ export function useMicroLabWorkspace(client: MicroLabClient) {
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   }, [ready, session]);
   return { ...state, refresh: session.refreshWorkspace, queue: session.queue };
+}
+
+// The outer shell survives Home, local sessions and remote tab switches.
+// Revalidate the handle on this local API before restoring any workers.
+export function useRestoreMicroLab(client: MicroLabClient | undefined) {
+  const enabled = useMicroLabEnabled();
+  useEffect(() => {
+    if (!enabled || !client?.resumeTarget?.()) return;
+    const session = forClient(client);
+    void session.restore();
+    window.addEventListener("online", session.restore);
+    return () => window.removeEventListener("online", session.restore);
+  }, [enabled, client]);
 }

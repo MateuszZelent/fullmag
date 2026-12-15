@@ -25,7 +25,7 @@ const workspace: MicroLabWorkspaceResource = {
 };
 function client() {
   return {
-    queue: vi.fn(), chunk: vi.fn(),
+    resumeTarget: () => null, queue: vi.fn(), chunk: vi.fn(),
     available: () => true, signIn: vi.fn(async () => ({ ...identity(), session_handle: handle })),
     signOut: vi.fn(async () => undefined), check: vi.fn(async () => identity()),
     workspace: vi.fn(async () => workspace),
@@ -196,4 +196,18 @@ it("keeps Proxima CPU in the WebUI link and the Remote submission", async () => 
   expect(api.queue.mock.calls.flat()).toContainEqual(
     expect.objectContaining({ operation: "enqueue", partition: "proxima-cpu", mode: "remote-controlled" }),
   );
+});
+
+it("explains a missing project without submitting an incomplete Remote request", async () => {
+  await signIn();
+  api.queue.mockResolvedValue({
+    operation: "catalog", enabled: true, workers: [], partitions: ["standard"],
+    projects: [{ id: 8, name: "Thin films" }, { id: 9, name: "Coils" }],
+  });
+  await show();
+  const button = host.querySelector<HTMLButtonElement>('.fm-queue-form button[type="submit"]')!;
+  expect(button.disabled).toBe(false);
+  await act(async () => button.click());
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("Choose a project");
+  expect(api.queue.mock.calls.map((call) => call[1].operation)).toEqual(["catalog"]);
 });
