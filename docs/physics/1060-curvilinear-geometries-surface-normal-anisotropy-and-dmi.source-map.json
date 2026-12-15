@@ -3,32 +3,32 @@
     "path": "docs/physics/1060-curvilinear-geometries-surface-normal-anisotropy-and-dmi.md",
     "title": "Curvilinear geometries: surface-normal anisotropy, curvilinear interfacial DMI, and FDM/FEM discretization",
     "interaction": "curvilinear surface-normal uniaxial/interfacial anisotropy and spatially varying C_nv interfacial DMI",
-    "audited_source_revision": "49b89a53bf2c83117b995550f038056f8c33d3f0"
+    "audited_source_revision": "244d4ac1c161300572bf958f9a4bcfa3c4d38341"
   },
   "backend_matrix": [
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "planned",
-      "reason": "Per-cell spatially varying uniaxial anisotropy_axis_field is implemented; curvilinear InterfacialDMI Bond-Moriya operator and SDF cut-cell normals are specified as planned_contract and verified in Python prototype tests."
+      "status": "implemented",
+      "reason": "Per-cell uniaxial anisotropy_axis_field, 4-tier surface_normal/vector_function planner lowering, vacuum-masked SDF cut-cell apertures, and conservative Bond-Moriya curvilinear InterfacialDMI (dmi_vector_field) are implemented and verified in Rust unit/planner tests."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "planned",
-      "reason": "FP64 per-cell uniaxial anisotropy_axis_field and T0 cylinder exchange/demag are implemented; FP64 Bond-Moriya curvilinear InterfacialDMI and general SDF normals are planned_contract (FP32 rejected fail-closed)."
+      "status": "implemented",
+      "reason": "FP64 per-cell uniaxial anisotropy_axis_field, vacuum-masked T0+ cut-cell exchange, and FP64 CUDA Bond-Moriya curvilinear InterfacialDMI (dmi_bond_moriya.cuh + SoA dmi_d{x,y,z}) are implemented and verified on RTX 4080 SUPER with compute-sanitizer memcheck (0 errors); FP32 curvilinear/non-+z DMI fails closed with spatial_material_requires_fp64."
     },
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "planned",
-      "reason": "P1 nodal uniaxial anisotropy_axis_field, arbitrary uniform interface_normal, and nodal Dind_field are implemented; quadrature-assembled spatially varying n_hat(x_q) in CSR d_ij is planned_contract and verified in 3D Python FEM tests."
+      "status": "implemented",
+      "reason": "P1 nodal uniaxial anisotropy_axis_field, 4-tier surface_normal/vector_function planner lowering, and quadrature-assembled spatially varying n_hat(x_q) in CSR d_ij (order 2 on tet4, order 3 on multilinear prism6/pyramid5/hex8) are implemented and verified on tet4 and 964-node prism6 spherical shells."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "planned",
-      "reason": "FP64 P1 nodal uniaxial anisotropy_axis_field and unified skew-symmetric CSR DMI SpMV kernels are implemented; assembling spatially varying d(x_q) into CSR edge vectors d_ij is planned_contract and requires zero runtime GPU kernel changes."
+      "status": "implemented",
+      "reason": "FP64 P1 nodal uniaxial anisotropy_axis_field and quadrature-assembled curvilinear skew-symmetric CSR DMI (zero changes to runtime CUDA SpMV kernels) are implemented and verified for CPU/GPU parity (<1e-12) on RTX 4080 SUPER with compute-sanitizer memcheck (0 errors)."
     }
   ],
   "sources": [
@@ -50,7 +50,21 @@
       "id": "py-fields-sampled",
       "path": "packages/fullmag-py/src/fullmag/fields.py",
       "symbol": "sampled",
-      "responsibility": "Construct 3-component sampled vector parameter assets for spatially varying anisotropy axes.",
+      "responsibility": "Construct 3-component sampled vector parameter assets for spatially varying anisotropy axes and DMI normals.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-fields-surface-normal",
+      "path": "packages/fullmag-py/src/fullmag/fields.py",
+      "symbol": "surface_normal",
+      "responsibility": "Construct geometry-driven surface_normal vector field descriptors with polarity and 4-tier source selection.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-fields-vector-function",
+      "path": "packages/fullmag-py/src/fullmag/model/field_function.py",
+      "symbol": "vector_function",
+      "responsibility": "Construct 3-component analytic vector_function field_expr.v1 descriptors for anisotropy axes and DMI normals.",
       "evidence_status": "implemented_source_test"
     },
     {
@@ -92,7 +106,21 @@
       "id": "plan-fdm-dmi-normal",
       "path": "crates/fullmag-plan/src/fdm.rs",
       "symbol": "fdm_supports_interfacial_dmi_normal",
-      "responsibility": "Enforce fail-closed +z interface_normal validation on current FDM plans.",
+      "responsibility": "Distinguish legacy +z uniform normal fast path from general/curvilinear FDM Bond-Moriya dmi_vector_field lowering and FP32 fail-closed gating.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-surface-normal",
+      "path": "crates/fullmag-plan/src/surface_normal.rs",
+      "symbol": "resolve_surface_normal_points",
+      "responsibility": "Execute the 4-tier surface normal pipeline (analytic_sdf, cad_brep, mesh_harmonic, explicit vector fields) with fail-closed degenerate_normal_field guard.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-curved-sdf",
+      "path": "crates/fullmag-plan/src/surface_normal.rs",
+      "symbol": "build_curved_sdf_for_shape",
+      "responsibility": "Construct analytic signed-distance closures for curved primitives and CSG shells feeding T0+ cut-cell geometry.",
       "evidence_status": "implemented_source_test"
     },
     {
@@ -120,8 +148,22 @@
       "id": "fdm-cpu-dmi",
       "path": "crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs",
       "symbol": "interfacial_dmi_field",
-      "responsibility": "Reference FDM CPU +z interfacial DMI stencil and Rohart-Thiaville boundary closure.",
+      "responsibility": "Reference FDM CPU +z stencil and conservative arithmetic-averaged Bond-Moriya curvilinear interfacial DMI with cut-cell apertures.",
       "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fdm-gpu-bond-moriya",
+      "path": "backends/fdm/gpu/cuda/interactions/dmi_bond_moriya.cuh",
+      "symbol": "bond_moriya_dmi_residual_fp64",
+      "responsibility": "FP64 CUDA conservative Bond-Moriya curvilinear interfacial DMI device kernel across single-grid, multilayer, energy-density, and PGBB paths.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fdm-gpu-curvilinear-test",
+      "path": "backends/fdm/tests/curvilinear_dmi_cuda_runtime.cpp",
+      "symbol": "main",
+      "responsibility": "RTX 4080 SUPER runtime test verifying FP64 Bond-Moriya parity, EDEN_DMI consistency, variational derivative, FP32 fail-closed, and compute-sanitizer memcheck (0 errors).",
+      "evidence_status": "verified_gpu_runtime"
     },
     {
       "id": "fdm-cpu-anisotropy",
@@ -187,17 +229,38 @@
       "evidence_status": "implemented_source_contract"
     },
     {
+      "id": "fem-dmi-normal-setter",
+      "path": "backends/fem/cpu/mfem/interactions/dmi.cpp",
+      "symbol": "set_dmi_interface_normal_field",
+      "responsibility": "Validate, normalize, and store nodal dmi_normal_field with degenerate_normal_field fail-closed checks and CSR cache invalidation.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
       "id": "fem-csr-dmi-builder",
       "path": "backends/fem/gpu/cuda/interactions/dmi/dmi_csr_operator.cpp",
       "symbol": "build_gpu_dmi_csr_from_mfem",
-      "responsibility": "Preassemble skew-symmetric CSR DMI edge vectors d_ij across tet4, prism6, and mixed P1 meshes.",
-      "evidence_status": "implemented_source_test"
+      "responsibility": "Preassemble skew-symmetric CSR DMI edge vectors d_ij with quadrature-level P1 curvilinear d_e(q) interpolation across tet4, prism6, and mixed P1 meshes.",
+      "evidence_status": "verified_gpu_runtime"
     },
     {
       "id": "fem-csr-dmi-kernel",
       "path": "backends/fem/gpu/cuda/interactions/dmi/dmi_csr_kernels.cu",
       "symbol": "dmi_csr_field_energy_kernel",
-      "responsibility": "Evaluate device CSR DMI residual R_i = sum_j d_ij x m_j, lumped field, and quadratic energy.",
+      "responsibility": "Evaluate device CSR DMI residual R_i = sum_j d_ij x m_j, lumped field, and quadratic energy (unchanged kernel for curvilinear CSR).",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fem-curvilinear-test",
+      "path": "backends/fem/tests/curvilinear_dmi_contract.cpp",
+      "symbol": "make_prism6_spherical_shell",
+      "responsibility": "MFEM CPU + RTX 4080 SUPER GPU contract test verifying validation, variational derivative, 964-node prism6 spherical shell hedgehog (8*pi*R*h*D), CPU/GPU parity (<1e-12), and compute-sanitizer memcheck (0 errors).",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "ui-curvilinear-normal-field",
+      "path": "apps/control-room/src/modules/inspector/inspectors/objects/curvilinearNormalField.ts",
+      "symbol": "function parseCurvilinearVectorField",
+      "responsibility": "Canonical Control Room UI draft parser/serializer/validator for Uniform, Surface normal, Vector fn, and Sampled curvilinear fields across Material, Physics, and Region Inspectors.",
       "evidence_status": "implemented_source_test"
     },
     {
@@ -305,20 +368,20 @@
     {"id": "eq-curv-uniaxial-energy", "symbols": ["E_uni", "Omega_m", "K_u1", "K_u2", "m_vec", "u_vec", "r_vec"], "sources": ["py-material", "fdm-cpu-anisotropy", "fem-cpu-anisotropy", "fem-gpu-anisotropy"]},
     {"id": "eq-curv-uniaxial-field", "symbols": ["H_uni", "K_u1", "K_u2", "m_vec", "u_vec", "mu_0", "M_s", "r_vec"], "sources": ["fdm-cpu-anisotropy", "fdm-gpu-single-anisotropy", "fdm-gpu-anisotropy", "fem-cpu-anisotropy", "fem-gpu-anisotropy"]},
     {"id": "eq-curv-surface-ipma-energy", "symbols": ["E_ipma", "Gamma_int", "K_i", "m_vec", "n_Gamma", "r_vec"], "sources": ["fem-surface-normals", "planned-curvilinear-contract"]},
-    {"id": "eq-curv-dmi-vector-def", "symbols": ["d_vec", "D_dmi", "n_hat", "r_vec"], "sources": ["py-interfacial-dmi", "plan-fem-dmi-normal", "planned-curvilinear-contract"]},
-    {"id": "eq-curv-idmi-lifshitz-energy", "symbols": ["E_i", "Omega_m", "w_i", "m_vec", "d_vec", "r_vec"], "sources": ["fem-dmi-weak", "test-fdm-bond-moriya", "test-fem-curv-csr"]},
+    {"id": "eq-curv-dmi-vector-def", "symbols": ["d_vec", "D_dmi", "n_hat", "r_vec"], "sources": ["py-interfacial-dmi", "py-fields-surface-normal", "py-fields-vector-function", "plan-surface-normal", "plan-fem-dmi-normal"]},
+    {"id": "eq-curv-idmi-lifshitz-energy", "symbols": ["E_i", "Omega_m", "w_i", "m_vec", "d_vec", "r_vec"], "sources": ["fem-dmi-weak", "fdm-cpu-dmi", "fdm-gpu-bond-moriya", "test-fdm-bond-moriya", "test-fem-curv-csr"]},
     {"id": "eq-curv-form-b-spurious-anisotropy", "symbols": ["w_i_B", "w_i", "D_dmi", "m_vec", "n_hat", "r_vec"], "sources": ["test-fdm-bond-moriya"]},
-    {"id": "eq-curv-idmi-first-variation", "symbols": ["E_i", "Omega_m", "m_vec", "v_vec", "d_vec", "I_ten", "r_vec"], "sources": ["fem-dmi-weak", "fem-csr-dmi-builder", "test-fem-curv-csr"]},
+    {"id": "eq-curv-idmi-first-variation", "symbols": ["E_i", "Omega_m", "m_vec", "v_vec", "d_vec", "I_ten", "r_vec"], "sources": ["fem-dmi-weak", "fem-csr-dmi-builder", "fem-curvilinear-test", "test-fem-curv-csr"]},
     {"id": "eq-curv-idmi-ibp", "symbols": ["E_i", "Omega_m", "dOmega_m", "m_vec", "v_vec", "d_vec", "nu_vec"], "sources": ["test-fdm-bond-moriya", "test-fem-curv-csr"]},
-    {"id": "eq-curv-idmi-strong-field", "symbols": ["H_i", "mu_0", "M_s", "m_vec", "d_vec", "r_vec"], "sources": ["test-fdm-bond-moriya", "planned-curvilinear-contract"]},
+    {"id": "eq-curv-idmi-strong-field", "symbols": ["H_i", "mu_0", "M_s", "m_vec", "d_vec", "r_vec"], "sources": ["fdm-cpu-dmi", "fdm-gpu-bond-moriya", "test-fdm-bond-moriya"]},
     {"id": "eq-curv-idmi-natural-bc", "symbols": ["A_ex", "d_vec", "nu_vec", "m_vec", "dOmega_m", "r_vec"], "sources": ["fdm-cpu-dmi", "fem-dmi-weak", "test-fem-curv-csr"]},
-    {"id": "eq-curv-sphere-hedgehog-energies", "symbols": ["E_ex", "E_uni", "E_i", "e_r", "A_ex", "h_thick", "K_u1", "K_u2", "V_shell", "R_rad", "D_dmi"], "sources": ["test-fem-curv-csr"]},
+    {"id": "eq-curv-sphere-hedgehog-energies", "symbols": ["E_ex", "E_uni", "E_i", "e_r", "A_ex", "h_thick", "K_u1", "K_u2", "V_shell", "R_rad", "D_dmi"], "sources": ["fem-curvilinear-test", "test-fem-curv-csr"]},
     {"id": "eq-curv-nanotube-dispersion-splitting", "symbols": ["omega", "Delta_omega", "gamma_0", "mu_0", "M_s", "h_stiff", "m_az", "k_z", "A_ex", "R_rad", "D_dmi"], "sources": ["test-fdm-bond-moriya"]},
     {"id": "eq-curv-arc-bvp", "symbols": ["Theta_ang", "phi_az", "K_u1", "R_rad", "A_ex", "Phi_0", "D_dmi"], "sources": ["test-fdm-bond-moriya", "test-fem-curv-csr"]},
-    {"id": "eq-curv-fdm-bond-moriya-vector", "symbols": ["D_bond", "f_ij", "A_face", "e_ij", "d_ij_fdm", "d_cell"], "sources": ["test-fdm-bond-moriya", "ir-boundary-geom", "planned-curvilinear-contract"]},
-    {"id": "eq-curv-fdm-energy-field", "symbols": ["E_i_fdm", "N_act", "D_bond", "m_ij", "R_i", "H_i_fdm", "mu_0", "M_si", "V_i"], "sources": ["fdm-cpu-dmi", "test-fdm-bond-moriya", "planned-curvilinear-contract"]},
-    {"id": "eq-curv-fem-csr-edge-vector", "symbols": ["d_ij_fem", "E_m_set", "Q_e", "w_q", "J_e", "phi_basis", "d_elem"], "sources": ["fem-csr-dmi-builder", "test-fem-curv-csr", "planned-curvilinear-contract"]},
-    {"id": "eq-curv-fem-csr-runtime", "symbols": ["R_i", "N_csr", "N_nodes", "d_ij_fem", "m_ij", "m_h", "H_i_fem", "mu_0", "M_si", "M_lump", "E_i"], "sources": ["fem-cpu-dmi", "fem-csr-dmi-kernel", "test-fem-curv-csr"]}
+    {"id": "eq-curv-fdm-bond-moriya-vector", "symbols": ["D_bond", "f_ij", "A_face", "e_ij", "d_ij_fdm", "d_cell"], "sources": ["fdm-cpu-dmi", "fdm-gpu-bond-moriya", "plan-curved-sdf", "ir-boundary-geom", "test-fdm-bond-moriya"]},
+    {"id": "eq-curv-fdm-energy-field", "symbols": ["E_i_fdm", "N_act", "D_bond", "m_ij", "R_i", "H_i_fdm", "mu_0", "M_si", "V_i"], "sources": ["fdm-cpu-dmi", "fdm-gpu-bond-moriya", "fdm-gpu-curvilinear-test", "test-fdm-bond-moriya"]},
+    {"id": "eq-curv-fem-csr-edge-vector", "symbols": ["d_ij_fem", "E_m_set", "Q_e", "w_q", "J_e", "phi_basis", "d_elem"], "sources": ["fem-dmi-normal-setter", "fem-csr-dmi-builder", "fem-curvilinear-test", "test-fem-curv-csr"]},
+    {"id": "eq-curv-fem-csr-runtime", "symbols": ["R_i", "N_csr", "N_nodes", "d_ij_fem", "m_ij", "m_h", "H_i_fem", "mu_0", "M_si", "M_lump", "E_i"], "sources": ["fem-cpu-dmi", "fem-csr-dmi-kernel", "fem-curvilinear-test", "test-fem-curv-csr"]}
   ],
   "public_api": {
     "parameters": [
@@ -339,8 +402,8 @@
         "si_unit": "$1$",
         "validation": "None oznacza (0,0,1); 3-krotka wymaga skończonych składowych i normy $>0$; pole wektorowe wymaga component_count == 3 i nieosobliwej normy $>10^{-8}$ w każdym punkcie aktywnym",
         "meaning": "jednostkowa normalna symetrii $C_{nv}$ (stała lub krzywoliniowa)",
-        "backend_support": "FEM CPU/GPU (stały wektor implemented; pole planned_contract), FDM CPU/GPU (+z implemented; pole planned_contract)",
-        "problem_ir": "energy_terms[].interface_normal"
+        "backend_support": "FDM CPU/GPU FP64 i FEM CPU/GPU FP64 implemented (FP32 krzywoliniowe/nie-+z na FDM GPU odrzucane fail-closed)",
+        "problem_ir": "energy_terms[].interface_normal / interface_normal_field"
       },
       {
         "python": "fm.fields.sampled",
@@ -349,7 +412,7 @@
         "si_unit": "$1$",
         "validation": "niepusty asset_id, component_count == 3 dla osi/normalnej, location równe \"cell\" (FDM) lub \"node\" (FEM), skończone trójki o normie $>10^{-12}$",
         "meaning": "jawnie spróbkowane na siatce pole wektorowe osi anizotropii lub normalnej",
-        "backend_support": "anisotropy_axis: FDM CPU, FDM GPU (FP64), FEM CPU, FEM GPU (FP64) implemented; interface_normal: planned_contract",
+        "backend_support": "anisotropy_axis i dmi_interface_normal: FDM CPU, FDM GPU (FP64), FEM CPU, FEM GPU (FP64) implemented",
         "problem_ir": "material_field_assets[]"
       },
       {
@@ -359,8 +422,18 @@
         "si_unit": "$1$",
         "validation": "polarity w {\"outward\", \"inward\"}, source w {\"auto\", \"analytic_sdf\", \"cad_brep\", \"mesh_harmonic\"}, odrzucenie osi/centrum osobliwości",
         "meaning": "automatyczne geometryczne pole jednostkowej normalnej zakrzywionej powłoki",
-        "backend_support": "planned_contract dla FDM/FEM CPU/GPU (FP64)",
-        "problem_ir": "material_parameter_fields[].value"
+        "backend_support": "FDM CPU, FDM GPU (FP64), FEM CPU, FEM GPU (FP64) implemented",
+        "problem_ir": "material_parameter_fields[].value / energy_terms[].interface_normal_field"
+      },
+      {
+        "python": "fm.fields.vector_function",
+        "type": "VectorFunctionParameterField",
+        "default": "frame=\"object\"",
+        "si_unit": "$1$",
+        "validation": "3-krotka wyrażeń field_expr.v1 (x, y, z), frame w {\"object\", \"world\"}, nieosobliwa norma $>10^{-8}$ w każdym punkcie aktywnym",
+        "meaning": "analityczne trójkomponentowe pole wektorowe osi anizotropii lub normalnej interfejsu",
+        "backend_support": "FDM CPU, FDM GPU (FP64), FEM CPU, FEM GPU (FP64) implemented",
+        "problem_ir": "material_parameter_fields[].value / energy_terms[].interface_normal_field"
       }
     ]
   }
