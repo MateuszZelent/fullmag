@@ -182,24 +182,43 @@ A_1=\frac{1}{2\pi\mathrm{i}}\oint_{\mathcal C}zF(z)^{-1}V\,dz,\qquad
 B=U^*A_1W\Sigma^{-1},\quad A_0=U\Sigma W^*.
 ```
 
-Węzły trapezowe leżą po równo na czterech bokach prostokątnego konturu.
+Na każdym boku stosujemy taką samą liczbę węzłów Gaussa–Legendre’a.
+W pierwszym momencie odejmujemy od $z$ środek prostokąta. Przywracamy
+go po diagonalizacji, co ogranicza stratę cyfr dla małego rozszczepienia
+wokół dużej częstości nośnej.
+
+Wzory powyżej dotyczą macierzy fizycznej. W obliczeniach numerycznych
+jednostki poszczególnych równań i współrzędnych mogą się różnić.
+Przed całkowaniem dzielimy wiersze przez ich maksymalne moduły
+na środkach czterech boków, a następnie tak samo skalujemy kolumny
+macierzy z przeskalowanymi wierszami. Zerowa skala oznacza osobliwość
+na konturze. Te same dodatnie dzielniki stosujemy na całym konturze
+i w korektorze. Stałe skalowanie zachowuje holomorficzność i położenie
+zer wyznacznika. Rząd, wektory osobliwe i `scaled_residual` odnoszą się
+do tak zrównoważonej macierzy.
+
 Każdy kandydat jest poprawiany rzutowanym
 Newtonem i zwracany wyłącznie po przejściu skalowanego residuum
 wartości osobliwej. Używany wskaźnik jest zdefiniowany jako
 
 ```{math}
 :label: hbar-scaled-residual
+\begin{aligned}
+s_z&=\max\!\left(|z|,\Delta_R,\Delta_I,1\,\mathrm{s^{-1}}\right),\\
 \eta_{\mathrm{scaled}}(z)
-=\frac{\sigma_{\min}(F(z))}
-{\max\!\left(
-\lVert F(z)\rVert_2,
-\left|{\mathbf{u}}_{\min}^{\dagger}F'(z){\mathbf{v}}_{\min}\right|s_z\right)},
-\qquad s_z=\max\!\left(|z|,\Delta_R,\Delta_I,1\mathrm{s^{-1}}\right),
-\delta z_{\mathrm{est}}=\frac{\sigma_{\min}(F(z))}{\left|{\mathbf{u}}_{\min}^{\dagger}F'(z){\mathbf{v}}_{\min}\right|}\le \min\!\left(\varepsilon_{\mathrm{res}}s_z,d_{\partial\mathcal C}/4\right),
-\frac{\left|{\mathbf{u}}_{\min}^{\dagger}F'(z){\mathbf{v}}_{\min}\right|}{\lVert F'(z)\rVert_2}>100\varepsilon_{\mathrm{fp}}.
+&=\frac{\sigma_{\min}(F(z))}
+{\max\!\left(\lVert F(z)\rVert_2,
+\left|\mathbf{u}_{\min}^{\dagger}F'(z)\mathbf{v}_{\min}\right|s_z\right)},\\
+\delta z_{\mathrm{est}}
+&=\frac{\sigma_{\min}(F(z))}{\left|\mathbf{u}_{\min}^{\dagger}F'(z)\mathbf{v}_{\min}\right|}\\
+&\le \min\!\left(\max\!\left(\varepsilon_{\mathrm{res}}\min(\Delta_R,\Delta_I),
+8\varepsilon_{\mathrm{fp}}s_z\right),d_{\partial\mathcal C}/4\right),\\
+\frac{\left|\mathbf{u}_{\min}^{\dagger}F'(z)\mathbf{v}_{\min}\right|}
+{\lVert F'(z)\rVert_2}&>100\varepsilon_{\mathrm{fp}}.
+\end{aligned}
 ```
 
-Wielkości $\mathbf{u}_{\min}$ i $\mathbf{v}_{\min}$ są lewym i prawym wektorem osobliwym odpowiadającym $\sigma_{\min}$. Akceptacja wymaga zarówno skierowanej pochodnej względem normy $F'$, jak i oszacowania $\delta z_{\mathrm{est}}=\sigma_{\min}/|\mathbf{u}_{\min}^\dagger F'\mathbf{v}_{\min}|$. To oszacowanie pierwszego rzędu musi być mniejsze od tolerancji częstotliwościowej i od jednej czwartej odległości od brzegu konturu. Pochodna centralna używa kroku nominalnego $10^{-6}s_z$, ograniczonego do $10^{-2}$ odległości od najbliższej pionowej krawędzi; mianownik uwzględnia rzeczywistą różnicę zaokrąglonych punktów. Próby Newtona przyjmuje się tylko wewnątrz prostokąta. Zmiana rozmiaru macierzy przez callback jest błędem. Kandydaty scala się jedynie przy nakładających się oszacowaniach niepewności i równoległych lewych oraz prawych wektorach osobliwych do dokładności FP64.
+Wielkości $\mathbf{u}_{\min}$ i $\mathbf{v}_{\min}$ są lewym i prawym wektorem osobliwym odpowiadającym $\sigma_{\min}$. Akceptacja wymaga zarówno skierowanej pochodnej względem normy $F'$, jak i oszacowania $\delta z_{\mathrm{est}}=\sigma_{\min}/|\mathbf{u}_{\min}^\dagger F'\mathbf{v}_{\min}|$. Tolerancję lokalizacji wyznacza krótszy bok konturu z uwzględnieniem dokładności FP64. Duża częstość nośna sama w sobie nie uzasadnia przyjęcia niepewności porównywalnej z szerokością badanego okna. Dodatkowo niepewność nie może przekraczać jednej czwartej odległości od brzegu konturu. Pochodna centralna używa kroku nominalnego $10^{-6}s_z$, ograniczonego do $10^{-2}$ odległości od najbliższej pionowej krawędzi; mianownik uwzględnia rzeczywistą różnicę zaokrąglonych punktów. Próby Newtona przyjmuje się tylko wewnątrz prostokąta. Zmiana rozmiaru macierzy przez callback jest błędem. Kandydaty scala się jedynie przy nakładających się oszacowaniach niepewności i równoległych lewych oraz prawych wektorach osobliwych do dokładności FP64.
 
 Jest to lokalne residuum i oszacowanie błędu częstotliwości, a nie formalny błąd wsteczny względem rozkładu składników NEP ani dowód kompletności widma. Kontur musi pozostawać w jednej dziedzinie analityczności, z nieosobliwymi próbkami na brzegu i pierwiastkami ściśle wewnątrz. Przestrzeń próbna i kwadratura nadal mogą pominąć korzenie.
 
@@ -334,7 +353,21 @@ jest nieujemną szybkością zaniku. Przy niezerowym sprzężeniu `matrix`
 zgłasza `ValueError` poza otwartym pasmem `acoustic_mode_index`.
 
 `ComplexRectangle` przyjmuje cztery skończone, uporządkowane granice
-częstotliwości. `solve_beyn_contour(matrix_function, contour)` wymaga callbacku o stałym, niepustym kształcie kwadratowym, analitycznego na całym konturze i wewnątrz niego, oraz nieosobliwych próbek na brzegu. `quadrature_points=64` (całkowite ≥ 8 i podzielne przez 4), `probe_count=None` (domyślnie `min(size, 16)`; albo 1..rozmiaru macierzy), `rank_tolerance=1e-8`, `residual_tolerance=1e-9` (obie wartości z (0,1)) oraz `max_refinement_iterations=24` (dodatnia liczba całkowita) sterują momentami i poprawą Newtona. Domyślne 16 prób ogranicza odzyskiwalny rząd i liczbę korzeni; większy jawny `probe_count` może podnieść ten limit do rozmiaru macierzy, ale nie certyfikuje kompletności. Wszystkie te pomocnicze parametry są CPU-only, wymagają NumPy i nie mają odwzorowania do `ProblemIR`.
+częstotliwości. `solve_beyn_contour(matrix_function, contour)` wymaga
+analitycznego callbacku o stałym, niepustym kształcie kwadratowym
+wewnątrz i na brzegu konturu. Macierz ma być nieosobliwa na brzegu.
+Parametry dotyczą wyłącznie referencji NumPy na CPU i nie mają
+odwzorowania do `ProblemIR`.
+
+- `quadrature_points=64` oznacza łączną liczbę węzłów na czterech bokach.
+  Musi być liczbą całkowitą co najmniej 8, podzielną przez 4.
+- `probe_count=None` wybiera pełną bazę jednostkową małej macierzy.
+  Jawna liczba całkowita od 1 do rozmiaru macierzy ogranicza rząd
+  przestrzeni próbnej i liczbę odzyskiwanych pierwiastków.
+- `rank_tolerance=1e-8` i `residual_tolerance=1e-9` muszą leżeć w (0,1).
+  Pierwsza steruje obcięciem SVD, druga akceptacją residuum i lokalizacji.
+- `max_refinement_iterations=24` jest dodatnią całkowitą granicą liczby
+  iteracji Newtona.
 
 Krótki etap wywołania prototypu:
 
@@ -548,7 +581,12 @@ względem niezależnej macierzy dwóch oscylatorów. Dla dna utwierdzonego
 test kontroluje też równanie $\cot(qL)=\mu_s q/\rho$ przy $k_{\parallel}=0$
 i braku strat. Dla dna swobodnego test sprawdza odmowę użycia sprzężenia
 na sąsiednim nadtonie przy obu znakach częstości i niezerowym $k_{\parallel}$.
-Testy i przykład można uruchomić poniższymi poleceniami.
+Regresje solvera Beyna obejmują pusty kontur przesunięty o dużą częstość,
+zmianę skali wiersza lub kolumny o szesnaście rzędów wielkości
+i macierz diagonalną o 17 różnych zerach wyznacznika. Dla słabego
+sprzężenia HBAR kontrolują obie gałęzie po zmianie rozmiaru okna
+i podwojeniu rzędu kwadratury. Testy i przykład można uruchomić
+poniższymi poleceniami.
 
 ```bash
 PYTHONPATH=packages/fullmag-py/src /usr/bin/python3 -B -m unittest discover -s packages/fullmag-py/tests -p 'test_hbar_nep.py' -v
@@ -582,9 +620,10 @@ Dokładny SH HBAR i solver Beyna opisane wyżej są oddzielnym referencyjnym
 prototypem CPU. Nie rozszerzają aktualnego zestawu providerów DSL/IR ani
 wyników wykonania natywnego FEM. W szczególności nie obsługują anizotropii,
 konwersji polaryzacji, wielu warstw, sprzężenia wektorowego z blokami FEM
-ani dowodu kompletności korzeni. Domyślny limit 16 prób może pominąć więcej
-korzeni; również pełny wymiar prób i zwiększona kwadratura nie stanowią
-ogólnego certyfikatu kompletności. Normalizacja HBAR pozostaje lokalnym testem
+ani dowodu kompletności korzeni. Nawet przy pełnym wymiarze prób rząd
+momentu zerowego jest ograniczony rozmiarem macierzy. Kilka zer w tym
+samym kierunku może wymagać osobnych konturów lub wyższych momentów.
+Normalizacja HBAR pozostaje lokalnym testem
 wybranej gałęzi akustycznej i nie kwalifikuje wielomodowego grzebienia. Okno
 konturu musi leżeć w jednej dziedzinie analityczności i nie przecinać
 osobliwości funkcji macierzowej. Realizacja macierzowa jest gęsta i
@@ -640,6 +679,10 @@ przeznaczona do małych przypadków referencyjnych, nie do pełnej siatki FEM.
 | `packages/fullmag-py/tests/test_hbar_nep.py` | `test_refiner_rejects_matrix_shape_change` | Weryfikuje niezmienny rozmiar callbacku solvera. |
 | `packages/fullmag-py/tests/test_dispersive_self_energies.py` | `test_port_contour_newton_stays_on_analytic_side_of_cutoff` | Sprawdza pochodną i korektę Newtona w dziedzinie portu. |
 | `packages/fullmag-py/tests/test_hbar_nep.py` | `test_holomorphic_root_is_invariant_to_global_matrix_scale` | Testuje identyczny biegun dla trzech skal macierzy od $10^{-16}$ do $10^{16}$. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `test_shifted_exponential_has_no_contour_root` | Odrzuca pozorne zero funkcji wykładniczej w wąskim oknie daleko od początku układu. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `test_default_probes_recover_more_than_sixteen_independent_roots` | Odzyskuje 17 niezależnych pierwiastków przy domyślnej bazie. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `test_independent_equation_scaling_preserves_both_modes` | Kontroluje rząd i wartości własne po zmianie skali wiersza lub kolumny. |
+| `packages/fullmag-py/tests/test_hbar_nep.py` | `test_weak_hbar_doublet_survives_window_and_quadrature_changes` | Porównuje rozszczepienie słabego sprzężenia przy zmianie okna i kwadratury. |
 | `packages/fullmag-py/tests/test_hbar_nep.py` | `test_coupling_rejects_the_neighboring_acoustic_branch` | Weryfikuje zakres lokalnego sprzężenia i transfer bez sprzężenia. |
 | `packages/fullmag-py/tests/test_hbar_nep.py` | `class HBARSHLayerTests` | Oracle analitycznego transferu, comb-spacing, tłumienia, masy powierzchniowej, antykrzyżowania i kontroli bieguna. |
 | `examples/validation/fem_dispersive_nep_hbar_cpu_reference.py` | `main` | Wykonywalny CPU-only przykład NEP HBAR, jawnie niezwiązany z natywnym FEM. |

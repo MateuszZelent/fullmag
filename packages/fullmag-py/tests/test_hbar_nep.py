@@ -332,6 +332,61 @@ class HBARSHLayerTests(unittest.TestCase):
                     rtol=0.0, atol=1.0e-3,
                 )
 
+    def test_shifted_exponential_has_no_contour_root(self) -> None:
+        for center in (0.0, 1.0e9):
+            with self.subTest(center=center):
+                window = ComplexRectangle(center - 1.0, center + 1.0, -1.0, 1.0)
+                result = solve_beyn_contour(
+                    lambda z: np.array([[np.exp(12.0 * (z - center))]]),
+                    window,
+                    residual_tolerance=1.0e-10,
+                )
+                self.assertEqual(result.roots, ())
+
+    def test_default_probes_recover_more_than_sixteen_independent_roots(self) -> None:
+        expected = np.linspace(-0.8, 0.8, 17)
+        window = ComplexRectangle(-1.0, 1.0, -1.0, 1.0)
+        result = solve_beyn_contour(lambda z: np.diag(z - expected), window)
+        self.assertEqual(result.contour_rank, len(expected))
+        np.testing.assert_allclose([r.value for r in result.roots], expected, rtol=0.0, atol=1e-9)
+
+    def test_independent_equation_scaling_preserves_both_modes(self) -> None:
+        window = ComplexRectangle(-1.0, 1.0, -1.0, 1.0)
+        mix = np.array([[1.0, -1.0], [1.0, 1.0]])
+        for scale in (1.0e-16, 1.0e16):
+            units = np.diag([scale, 1.0])
+            for side in ("rows", "columns"):
+                with self.subTest(scale=scale, side=side):
+                    def pencil(z):
+                        diagonal = np.diag([z - 0.2, z + 0.2])
+                        if side == "rows":
+                            return units @ mix @ diagonal
+                        return diagonal @ mix @ units
+
+                    result = solve_beyn_contour(pencil, window)
+                    self.assertEqual(result.contour_rank, 2)
+                    np.testing.assert_allclose(
+                        [r.value for r in result.roots], [-0.2, 0.2], rtol=0.0, atol=1.0e-10,
+                    )
+
+    def test_weak_hbar_doublet_survives_window_and_quadrature_changes(self) -> None:
+        layer = HBARSHLayer(5170.0, 3500.0, 500.0e-6)
+        omega = layer.unloaded_acoustic_frequency_rad_s(1)
+        coupling = 1.0e-9 * omega**2
+        pencil = HBARHybridOscillatorPencil(layer, omega, 1, coupling)
+        # Both diagonals have slope -2 omega at degeneracy. Check the
+        # splitting itself, not just the frequencies relative to the carrier.
+        expected = coupling / (2.0 * omega)
+        for width in (0.01 * omega, 0.1 * omega):
+            window = ComplexRectangle(omega - width, omega + width, -width, width)
+            for points in (64, 128):
+                with self.subTest(width=width, points=points):
+                    result = solve_beyn_contour(pencil.matrix, window, quadrature_points=points)
+                    self.assertEqual(len(result.roots), 2)
+                    np.testing.assert_allclose(
+                        [r.value - omega for r in result.roots], [-expected, expected],
+                        rtol=0.0, atol=16 * np.spacing(omega),
+                    )
 
     def test_refiner_rejects_matrix_shape_change(self) -> None:
         contour = ComplexRectangle(-1.0, 1.0, -1.0, 1.0)
