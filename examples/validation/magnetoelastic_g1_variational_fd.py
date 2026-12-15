@@ -121,10 +121,52 @@ def extract_lane_and_receipt(
             or any(res_exec.get(k) != v for k, v in expected.items())):
         raise AssertionError(f"{out_dir}: expected {expected} without fallback, got {lane!r} and {resolution}")
     if expected_device == "gpu":
-        gpu = prov.get(f"{expected_engine}_gpu_execution_receipt") or {}
-        mask = gpu.get("executed_device_operator_mask")
-        if (type(mask) is not int or mask <= 0 or gpu.get("fallback_count") != 0
-                or not gpu.get("executed") or gpu.get("accounting_valid") is False):
+        gpu = prov.get(f"{expected_engine}_gpu_execution_receipt")
+        minimizer = prov.get("fem_gpu_minimizer_execution_receipt")
+        use_minimizer = expected_engine == "fem" and gpu is None and isinstance(minimizer, dict)
+        if use_minimizer:
+            if (minimizer.get("schema_version") != "fullmag.fem.gpu.minimizer-execution-receipt.v1"
+                    or minimizer.get("algorithm") != "projected_gradient_bb"):
+                raise AssertionError(f"{out_dir}: unexpected FEM minimizer identity")
+            gpu = minimizer.get("accounting")
+        if not isinstance(gpu, dict):
+            raise AssertionError(f"{out_dir}: missing GPU operator receipt for {lane}")
+        required = gpu.get("required_operator_mask")
+        executed = gpu.get("executed_device_operator_mask")
+        if (type(required) is not int or required <= 0 or type(executed) is not int
+                or gpu.get("precision") != "double" or gpu.get("resolved") != "device_resident"
+                or gpu.get("resolved_device_operator_mask") != required
+                or gpu.get("accounting_valid") is not True
+                or any(gpu.get(key) != 0 for key in (
+                    "fallback_count", "resolved_host_operator_mask", "resolved_unknown_operator_mask",
+                    "executed_host_operator_mask", "executed_unknown_operator_mask",
+                ))):
+            raise AssertionError(f"{out_dir}: invalid GPU operator accounting for {lane}")
+
+        # Match the operator bits defined in fullmag-{fdm,fem}-sys, including
+        # the distinct zero-step equilibrium observation in the FEM minimizer.
+        expected_mask = required
+        if expected_engine == "fdm":
+            expected_execution = "cuda_fdm"
+            coupling_bit, solve_bits = 1 << 8, (1 << 21) | (1 << 22)
+        else:
+            expected_execution = "cuda_fem"
+            coupling_bit, solve_bits = 1 << 13, (1 << 14) | (1 << 15) | (1 << 16)
+            if gpu.get("requested") != "strict_device" or gpu.get("execution_class") != "device_resident":
+                raise AssertionError(f"{out_dir}: non-device FEM execution")
+            if use_minimizer:
+                bb = 1 << 10
+                if (gpu.get("integrator") != "not_used" or not required & bb
+                        or required & ((1 << 11) | (7 << 5)) or not required & (1 << 8)
+                        or gpu.get("failed_attempt_count") != 0):
+                    raise AssertionError(f"{out_dir}: invalid FEM minimizer accounting")
+                if gpu.get("accepted_step_count") == 0:
+                    expected_execution = "cuda_fem_initial_equilibrium"
+                    expected_mask &= ~bb
+                elif not isinstance(gpu.get("accepted_step_count"), int) or gpu["accepted_step_count"] < 1:
+                    raise AssertionError(f"{out_dir}: invalid FEM minimizer step count")
+        if (gpu.get("executed") != expected_execution or executed != expected_mask
+                or not executed & coupling_bit or not executed & solve_bits):
             raise AssertionError(f"{out_dir}: missing or invalid executed GPU operator evidence for {lane}")
 
     receipt: dict[str, Any] = {
