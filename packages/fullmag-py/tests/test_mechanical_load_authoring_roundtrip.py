@@ -76,6 +76,7 @@ study.add(fm.MechanicalLoad(kind="prescribed_stress", stress=(1e6, 2e6, 3e6, 4e6
     assert draft["mechanical_loads"] == expected
     scene = json.loads(json.dumps(build_scene_document_from_builder(draft)))
     assert scene["mechanical_loads"] == expected
+    scene["mechanical_loads"][0].update(source="catalog", metadata={"units": "N/m3"})
     scene_ir = scene_document_to_problem_ir(
         scene,
         requested_backend="fdm",

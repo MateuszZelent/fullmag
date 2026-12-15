@@ -4965,7 +4965,7 @@ def materialize_loaded_problem(
             if isinstance(iface, Mapping):
                 study.add_mechanical_interface(SchoenbergInterface.from_ir(iface))
         for load in builder.get("mechanical_loads") or []:
-            study.add(MechanicalLoad.from_ir(load))
+            study.add(MechanicalLoad.from_scene(load))
         for mod in builder.get("piezoelectric_modules") or []:
             if not isinstance(mod, Mapping):
                 continue

@@ -4070,6 +4070,13 @@ class MechanicalLoad:
         object.__setattr__(self, selected_field, normalized)
 
     @classmethod
+    def from_scene(cls, raw: Mapping[str, object]) -> MechanicalLoad:
+        """Strip scene annotations while retaining strict payload validation."""
+        if not isinstance(raw, Mapping):
+            raise TypeError("mechanical_load payload must be a mapping")
+        return cls.from_ir({key: value for key, value in raw.items() if key not in {"source", "metadata"}})
+
+    @classmethod
     def from_ir(cls, raw: Mapping[str, object]) -> MechanicalLoad:
         if not isinstance(raw, Mapping):
             raise TypeError("mechanical_load payload must be a mapping")

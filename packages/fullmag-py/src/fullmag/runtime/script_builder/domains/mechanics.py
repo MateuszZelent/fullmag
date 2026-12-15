@@ -436,7 +436,7 @@ def _render_schoenberg_interface_expr(payload: Mapping[str, object]) -> str:
 def _render_mechanical_load_expr(payload: Mapping[str, object]) -> str:
     from fullmag.model.mechanics import MechanicalLoad
 
-    load = MechanicalLoad.from_ir(payload)
+    load = MechanicalLoad.from_scene(payload)
     ir = load.to_ir()
     kind = str(ir["kind"])
     field = {"body_force": "f", "prescribed_strain": "strain", "prescribed_stress": "stress"}[kind]
