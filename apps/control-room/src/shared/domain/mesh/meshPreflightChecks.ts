@@ -22,12 +22,42 @@ function hasFinitePositiveVector(
     : values.some((component) => (component as number) > 0);
 }
 
+export interface SceneAutomaticMeshSummary {
+  active: boolean;
+  airbox: boolean;
+  bodyObjectIds: ReadonlySet<string>;
+}
+
+export function extractSceneAutomaticMesh(scene: unknown): SceneAutomaticMeshSummary {
+  const automaticMesh = asRecord(asRecord(asRecord(scene)?.study)?.automatic_mesh);
+  const airbox = Boolean(asRecord(automaticMesh?.airbox));
+  const rawBodyIds = automaticMesh?.body_object_ids;
+  const bodyObjectIds = new Set(
+    Array.isArray(rawBodyIds)
+      ? rawBodyIds.filter(
+          (value): value is string => typeof value === "string" && value.trim().length > 0,
+        )
+      : [],
+  );
+  return {
+    active: airbox || bodyObjectIds.size > 0,
+    airbox,
+    bodyObjectIds,
+  };
+}
+
 export function femMeshAirboxBlockReason(
   scene: unknown,
   universePolicy: unknown,
 ): string | null {
   const study = asRecord(asRecord(scene)?.study);
-  if (study?.demag_enabled !== true) return null;
+  const automatic = extractSceneAutomaticMesh(scene);
+  if (study?.demag_enabled !== true) {
+    if (automatic.airbox) {
+      return "Automatic Airbox FEM sizing requires Demagnetization (Hdemag) to be enabled in Global Physics.";
+    }
+    return null;
+  }
   const policy = asRecord(universePolicy);
   const config = asRecord(policy?.config) ?? {};
   const effective = asRecord(policy?.effective_config) ?? {};
@@ -37,6 +67,7 @@ export function femMeshAirboxBlockReason(
       : typeof effective.mode === "string"
         ? effective.mode
         : "auto";
+  if (mode === "auto" && automatic.airbox) return null;
   const padding = config.padding ?? effective.padding;
   const size = config.size ?? effective.size;
   if (mode === "manual" && hasFinitePositiveVector(size, true)) return null;

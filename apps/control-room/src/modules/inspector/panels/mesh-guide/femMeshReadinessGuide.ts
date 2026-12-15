@@ -1,5 +1,8 @@
 import type { Selection } from "@/kernel/selection/selectionTypes";
-import { femMeshAirboxBlockReason } from "@/shared/domain/mesh/meshPreflightChecks";
+import {
+  extractSceneAutomaticMesh,
+  femMeshAirboxBlockReason,
+} from "@/shared/domain/mesh/meshPreflightChecks";
 import {
   resolveArtifactAssessment,
   type ArtifactAssessmentState,
@@ -808,6 +811,7 @@ export function evaluateFemMeshReadinessGuide(
     formatVectorSi(universeConfig?.size) ??
     formatVectorSi(universeEffective?.size);
 
+  const automaticMesh = extractSceneAutomaticMesh(input.scene);
   const airboxChips: FemMeshGuideParameterChip[] = [
     {
       label: "mode",
@@ -815,7 +819,13 @@ export function evaluateFemMeshReadinessGuide(
       value: airboxMode,
     },
   ];
-  if (airboxHmax) {
+  if (automaticMesh.airbox) {
+    airboxChips.push({
+      label: "sizing",
+      source: "authored",
+      value: "automatic",
+    });
+  } else if (airboxHmax) {
     airboxChips.push({
       label: "airbox_hmax",
       source:
@@ -896,6 +906,26 @@ export function evaluateFemMeshReadinessGuide(
         status: "blocked",
         statusLabel: "Required",
         summary: "Positive Airbox padding required for demagnetization",
+        title: "3. Airbox & Exterior Domain Policy",
+      };
+    }
+
+    if (automaticMesh.airbox) {
+      return {
+        actionLabel: "Edit Airbox Policy",
+        actionTarget: {
+          kind: "select-node",
+          selection: buildAirboxMeshParametersSelection(),
+          tab: "mesh",
+        },
+        detail:
+          "Automatic Airbox FEM sizing is enabled. Build the shared-domain mesh to compute field-guided exterior sizing and inspect resolved parameters.",
+        id: "airbox-domain",
+        optional: true,
+        parameterChips: airboxChips,
+        status: "ready",
+        statusLabel: "Automatic",
+        summary: `Automatic exterior sizing (mode: ${airboxMode})`,
         title: "3. Airbox & Exterior Domain Policy",
       };
     }
@@ -981,17 +1011,32 @@ export function evaluateFemMeshReadinessGuide(
 
     const focusObj = selectedObject!;
     const focusInfo = objectPolicySummary.byObjectId.get(focusObj.id);
+    const autoObjectCount = sceneObjects.filter((obj) =>
+      automaticMesh.bodyObjectIds.has(obj.id),
+    ).length;
+    const focusAuto = automaticMesh.bodyObjectIds.has(focusObj.id);
     const chips: FemMeshGuideParameterChip[] = [
       {
-        label: "overrides",
+        label: autoObjectCount > 0 ? "automatic" : "overrides",
         source:
-          objectPolicySummary.authoredCount > 0 ? "authored" : "effective",
-        value: `${objectPolicySummary.authoredCount}/${sceneObjects.length} objects`,
+          autoObjectCount > 0 || objectPolicySummary.authoredCount > 0
+            ? "authored"
+            : "effective",
+        value:
+          autoObjectCount > 0
+            ? `${autoObjectCount}/${sceneObjects.length} objects`
+            : `${objectPolicySummary.authoredCount}/${sceneObjects.length} objects`,
       },
     ];
     const displayedHmax = focusInfo?.hmax ?? fallbackHmax;
     const displayedHmin = focusInfo?.hmin ?? fallbackHmin;
-    if (displayedHmax) {
+    if (focusAuto) {
+      chips.push({
+        label: `${focusObj.name} sizing`,
+        source: "authored",
+        value: "automatic",
+      });
+    } else if (displayedHmax) {
       chips.push({
         label: `${focusObj.name} h_max`,
         source: focusInfo?.authored ? "authored" : "effective",
@@ -1011,6 +1056,25 @@ export function evaluateFemMeshReadinessGuide(
         source: focusInfo.authored ? "authored" : "effective",
         value: focusInfo.strategy,
       });
+    }
+
+    if (autoObjectCount > 0) {
+      return {
+        actionLabel: `Inspect ${focusObj.name} Mesh`,
+        actionTarget: {
+          kind: "select-node",
+          selection: buildObjectMeshSelection(focusObj),
+          tab: "mesh",
+        },
+        detail: `Automatic body sizing is enabled for ${autoObjectCount} of ${sceneObjects.length} object(s). Build the shared-domain mesh to realize physics-calibrated element targets.`,
+        id: "object-sizing",
+        optional: true,
+        parameterChips: chips,
+        status: "ready",
+        statusLabel: "Automatic",
+        summary: `Automatic body sizing (${autoObjectCount}/${sceneObjects.length} objects)`,
+        title: "4. Per-Object Mesh Sizing & Strategy",
+      };
     }
 
     if (objectPolicySummary.authoredCount === 0) {

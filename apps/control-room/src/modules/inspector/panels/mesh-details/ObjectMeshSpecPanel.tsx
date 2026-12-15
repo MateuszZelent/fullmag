@@ -576,49 +576,50 @@ export function ObjectMeshInspectorSpecPanel({
           kernel.api.resourceCacheScope,
         );
       }
+      const policyMutationToken = `mesh-policy:object:${objectId}:${String(nextRev)}:${Date.now()}`;
       kernel.resources.invalidate(
         geometryLifecycleResources.resolveObjectMeshPolicyResourceKey(objectId),
-        nextRev,
+        policyMutationToken,
       );
       const resolveReportKey = safeModField(
         geometryLifecycleResources,
         "resolveObjectMeshReportResourceKey",
       );
       if (resolveReportKey) {
-        kernel.resources.invalidate(resolveReportKey(objectId), nextRev);
+        kernel.resources.invalidate(resolveReportKey(objectId), policyMutationToken);
       }
       const resolveQualityKey = safeModField(
         geometryLifecycleResources,
         "resolveObjectMeshQualityResourceKey",
       );
       if (resolveQualityKey) {
-        kernel.resources.invalidate(resolveQualityKey(objectId), nextRev);
+        kernel.resources.invalidate(resolveQualityKey(objectId), policyMutationToken);
       }
       const buildCurrentKey = safeModField(
         geometryLifecycleResources,
         "MESH_BUILD_CURRENT_RESOURCE_KEY",
       );
       if (buildCurrentKey) {
-        kernel.resources.invalidate(buildCurrentKey, nextRev);
+        kernel.resources.invalidate(buildCurrentKey, policyMutationToken);
       }
       const buildLatestKey = safeModField(
         geometryLifecycleResources,
         "MESH_BUILD_LATEST_SUCCESSFUL_RESOURCE_KEY",
       );
       if (buildLatestKey) {
-        kernel.resources.invalidate(buildLatestKey, nextRev);
+        kernel.resources.invalidate(buildLatestKey, policyMutationToken);
       }
       kernel.resources.invalidate(
         geometryLifecycleResources.MESH_SEMANTICS_RESOURCE_KEY,
-        nextRev,
+        policyMutationToken,
       );
       kernel.resources.invalidate(
         geometryLifecycleResources.SCENE_RESOURCE_KEY,
-        nextRev,
+        policyMutationToken,
       );
       kernel.resources.invalidate(
         SESSION_STATUS_KEY,
-        `mesh-policy:object:${objectId}:${String(nextRev)}`,
+        policyMutationToken,
       );
       setRestoredOverrides(undefined);
       return true;
@@ -759,7 +760,12 @@ export function ObjectMeshInspectorSpecPanel({
       manualLabel: string,
     ) => {
       if (!automaticBodyActive) return manualLabel;
-      return automaticBodyReport && Object.hasOwn(automaticBodyReport, field) && automaticBodyReport[field] !== ""
+      const reportedValue = automaticBodyReport?.[field];
+      return automaticBodyReport &&
+        Object.hasOwn(automaticBodyReport, field) &&
+        reportedValue !== "" &&
+        reportedValue !== null &&
+        reportedValue !== undefined
         ? preparedLabel
         : automaticLabel;
     };
@@ -1131,7 +1137,14 @@ export function ObjectMeshInspectorSpecPanel({
                 ...(femMode && sceneObject?.role === "magnet" ? [{
                   type: "custom" as const,
                   wide: true,
-                  render: () => <AutomaticMeshPreparationControl bodyId={objectId} scene={scene.data} sessionScopeKey={sessionScopeKey} />,
+                  render: (context: { baseline: ObjectMeshSpecDraft; draft: ObjectMeshSpecDraft }) => (
+                    <AutomaticMeshPreparationControl
+                      bodyId={objectId}
+                      disabled={JSON.stringify(context.draft) !== JSON.stringify(context.baseline)}
+                      scene={scene.data}
+                      sessionScopeKey={sessionScopeKey}
+                    />
+                  ),
                 }] : []),
                 ...(automaticBodySummary ? [{
                   type: "custom" as const,
