@@ -221,7 +221,7 @@ pub(crate) fn next_elastic_step(
     if remaining <= 0.0 {
         return Ok(None);
     }
-    let rounding = (64.0 * f64::EPSILON * end.abs().max(time.abs())).min(1e-9 * nominal);
+    let rounding = mechanical_roundoff(time, end, nominal);
     // Keep an exact nominal step below the subcycling cap even when subtracting
     // two timestamps yields an interval one ulp larger than the cap.
     let dt = remaining.min(nominal);
@@ -234,8 +234,40 @@ pub(crate) fn next_elastic_step(
     Ok(Some((dt, next_time)))
 }
 
+fn mechanical_roundoff(time: f64, end: f64, interval: f64) -> f64 {
+    (64.0 * f64::EPSILON * time.abs().max(end.abs())).min(1e-9 * interval)
+}
+
+/// An integrator can return its own accepted timestamp. Check for progress
+/// before rounding its endpoint, even for durations far below the initial dt.
+pub(crate) fn accepted_mechanical_time(
+    previous: f64,
+    reported: f64,
+    accepted_dt: f64,
+    end: f64,
+) -> Result<f64, RunError> {
+    if !previous.is_finite() || !reported.is_finite() || reported <= previous
+        || !accepted_dt.is_finite() || accepted_dt <= 0.0 || end.is_nan() || end <= previous
+    {
+        return Err(RunError {
+            message: format!(
+                "invalid accepted mechanical clock {previous} -> {reported} s (dt {accepted_dt} s, end {end} s)"
+            ),
+        });
+    }
+    if (reported - end).abs() <= mechanical_roundoff(reported, end, accepted_dt) {
+        return Ok(end);
+    }
+    if reported > end {
+        return Err(RunError {
+            message: format!("accepted mechanical time {reported} s exceeds the requested end {end} s"),
+        });
+    }
+    Ok(reported)
+}
+
 pub(crate) fn elastic_due_through(time: f64, period: f64) -> f64 {
-    time + (64.0 * f64::EPSILON * time.abs()).min(1e-9 * period)
+    time + mechanical_roundoff(time, time, period)
 }
 
 /// Finite coupled stages use the same clipping as pure mechanics. An unbounded
@@ -478,6 +510,21 @@ mod tests {
         let through = 1.0e-7;
         let next = deadline_after(0.0, dt, through);
         assert!(next > through && next - through <= 1.25 * dt);
+    }
+
+    #[test]
+    fn coupled_fdm_roundoff_applies_only_to_an_accepted_advance() {
+        let dt = 1.0e-22_f64;
+        assert_eq!(accepted_mechanical_time(0.0, dt, dt, dt.next_up()).unwrap(), dt.next_up());
+        assert_eq!(accepted_mechanical_time(0.0, dt, dt, dt.next_down()).unwrap(), dt.next_down());
+        assert!(accepted_mechanical_time(0.0, 0.0, dt, dt).is_err());
+        assert!(accepted_mechanical_time(0.0, dt, 0.0, dt).is_err());
+        assert!(accepted_mechanical_time(0.0, 2.0 * dt, dt, dt).is_err());
+        assert_eq!(accepted_mechanical_time(0.0, dt, dt, f64::INFINITY).unwrap(), dt);
+        // Being just one ulp shy of the end is significant on a large clock.
+        let t = 1.0_f64;
+        let h = t.next_up() - t;
+        assert_eq!(accepted_mechanical_time(t, t + h, h, t + 2.0 * h).unwrap(), t + h);
     }
 
     #[test]

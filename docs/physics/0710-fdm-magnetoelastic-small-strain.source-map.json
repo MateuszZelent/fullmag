@@ -43,6 +43,7 @@
       "sources": [
         "source-fdm-clock",
         "source-fdm-prescribed-clock",
+        "source-fdm-accepted-time",
         "source-fdm-deadline",
         "source-fdm-coupled",
         "source-fdm-hpc-single",
@@ -50,6 +51,8 @@
         "source-fdm-stage-duration",
         "source-fdm-solver-step",
         "source-fdm-multi-cpu",
+        "source-fdm-cpu-stage",
+        "source-fdm-gpu-stage",
         "source-fdm-cuda-sampling",
         "source-fdm-elastic-cpu",
         "source-fdm-elastic-gpu",
@@ -161,6 +164,18 @@
       "responsibility": "Schedule the reference multilayer magnetic and mechanical outputs."
     },
     {
+      "id": "source-fdm-cpu-stage",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "execute_reference_fdm_with_terminal_context_and_vortex",
+      "responsibility": "Split prescribed-strain steps at forcing events and enforce the accepted clock."
+    },
+    {
+      "id": "source-fdm-gpu-stage",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
+      "symbol": "execute_cuda_fdm_impl",
+      "responsibility": "Check accepted CUDA times against the endpoint and advance sampling from the actual batch time."
+    },
+    {
       "id": "source-fdm-cuda-sampling",
       "path": "crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs",
       "symbol": "record_cuda_due_outputs",
@@ -195,6 +210,12 @@
       "path": "crates/fullmag-runner/src/schedules.rs",
       "symbol": "next_elastic_step",
       "responsibility": "Clip a mechanical trial to the remaining stage duration and bound endpoint rounding."
+    },
+    {
+      "id": "source-fdm-accepted-time",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "accepted_mechanical_time",
+      "responsibility": "Check solver advancement before rounding an accepted endpoint."
     },
     {
       "id": "source-fdm-deadline",

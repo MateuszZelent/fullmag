@@ -567,7 +567,34 @@ endpoint as $T$ and keep the integrator step at most $h_n$. This avoids a spurio
 extra subcycle. Rejection leaves the clock unchanged. A retry can only shorten
 the proposed interval. Failure to advance the floating-point clock is an error.
 The cap limits endpoint adjustment to one billionth of a local step, even for
-a resumed run with a large time origin.
+a resumed run with a large time origin. For solvers that return their own
+time, check advancement before applying this bound. Use the accepted step
+length, never a controller suggestion for the next step. A positive duration
+much shorter than the initial step still needs a clipped first step.
+For example, a fixed step of $10^{-13}$ s over $10^{-29}$ s must report one
+advance. An end one floating-point spacing beyond $10^{-22}$ s rounds to
+the requested endpoint after one nominal step. A further interval of
+$10^{-32}$ s is resolvable at this time and needs a second step under
+fixed stepping. The [adaptive LLG contract](0960-canonical-llg-time-domain-solver-and-qualification-contract.md)
+still governs attempts below `dt_min`. A prescribed-strain RK23 run must
+reject a remaining interval below that bound instead of extending the run.
+For RK45 the CPU solver can use a single bounded terminal attempt with
+the original error test. Intermediate CUDA observation deadlines use the
+accepted device time when advancing the schedule.
+
+In a fixed-step prescribed-strain run, coalesce requests for intermediate
+output onto accepted states. A sampling period does not create physical
+substeps. Form the event list from physical forcing times, keeping distinct
+pulse edges even below one attosecond. Advance periodic output deadlines
+directly after each accepted step. This avoids allocating one event per
+requested sample before integration begins.
+
+For a prescribed strain in an adaptive CUDA batch, limit the number of
+graph launches to the estimated steps to the next boundary, up to 64.
+Estimate from the current proposal and count a last partial step unless
+the difference is within the endpoint bound. This estimate only limits
+work submitted at once. If a smaller step is accepted, continue from its
+native time. Wait for the observation deadline before sampling.
 
 For output, use the same scale bound with the current time and period $p$.
 Save the initial state, advance periodic deadlines only through the accepted
@@ -697,12 +724,15 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 |---|---|---|---|
 | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `record_due_outputs_with_extra_fields_and_vortex` | Use the accepted magnetic time when sampling prescribed strain and stress. | `implemented` |
 | `crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs` | `execute_reference_fdm_multilayer_with_checkpoint` | Schedule the reference multilayer magnetic and mechanical outputs. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `execute_reference_fdm_with_terminal_context_and_vortex` | Split prescribed-strain steps at forcing events and enforce the accepted clock. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `execute_cuda_fdm_impl` | Check accepted CUDA times against the endpoint and advance sampling from the actual batch time. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_outputs` | Sample coupled CUDA fields and scalars on the local solver clock. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_pure_elastic_fdm_cpu` | Apply the declared mechanical step on FDM CPU. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `execute_pure_elastic_fdm_gpu` | Apply the declared mechanical step on FDM GPU. | `source` |
 | `crates/fullmag-runner/src/dispatch.rs` | `execute_pure_elastic_native_fem` | Use the same clipping rule for pure elastic native FEM. | `source` |
 | `examples/validation/_mechanical_run_evidence.py` | `require_single_coupled_step` | Check the accepted index and the times of the final scalar row and field frame. | `source` |
 | `crates/fullmag-runner/src/schedules.rs` | `next_elastic_step` | Clip a mechanical trial to the remaining stage duration and bound endpoint rounding. | `source` |
+| `crates/fullmag-runner/src/schedules.rs` | `accepted_mechanical_time` | Check solver advancement before rounding an accepted endpoint. | `source` |
 | `crates/fullmag-runner/src/schedules.rs` | `elastic_due_through` | Bound sampling tolerance by the period and current clock scale. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_coupled_single_grid_fdm_cpu` | Advance coupled reference FDM CPU from accepted steps. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs` | `execute_single_grid` | Advance coupled native CPU single-grid states. | `source` |

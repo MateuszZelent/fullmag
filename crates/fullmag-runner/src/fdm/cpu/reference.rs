@@ -1778,7 +1778,15 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
     }
 
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
-    let stage_end_time_s = plan.time_stage.start_time_s + until_seconds;
+    let output_clock = FieldScheduleClock::for_fdm(plan);
+    let mechanical_clock = output_clock == FieldScheduleClock::Mechanics;
+    let stage_end_time_s = if mechanical_clock {
+        crate::schedules::mechanical_stage_end(
+            plan.time_stage.start_time_s, until_seconds, plan.relaxation.is_some(),
+        )?
+    } else {
+        plan.time_stage.start_time_s + until_seconds
+    };
     let step_recovery_identity = step_recovery
         .as_ref()
         .map(|_| {
@@ -2172,14 +2180,13 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
 
     let mut scalar_schedules = collect_scalar_schedules(outputs)?;
     let mut field_schedules = collect_field_schedules(outputs)?;
-    if spin_transport.is_some() || problem.terms.magnetoelastic.is_some() {
-        let clock = FieldScheduleClock::for_fdm(plan);
+    if spin_transport.is_some() || mechanical_clock {
         let origin = plan.time_stage.start_time_s;
         for schedule in scalar_schedules.iter_mut().chain(field_schedules.iter_mut()) {
             schedule.next_time = origin;
         }
-        if clock == FieldScheduleClock::Mechanics || (origin != 0.0 && !field_schedules.is_empty()) {
-            artifacts.start_field_schedule(origin, clock)?;
+        if mechanical_clock || (origin != 0.0 && !field_schedules.is_empty()) {
+            artifacts.start_field_schedule(origin, output_clock)?;
         }
     }
     let mut time_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(
@@ -2188,8 +2195,10 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
         plan.time_stage.start_time_s,
         plan.time_stage.waveform_origin_time_s(),
         stage_end_time_s,
-        outputs,
-        if spin_transport.is_some() {
+        // Periodic sampling already has a streaming clock. Materializing all
+        // deadlines here would make fix_dt depend on the sampling period.
+        if mechanical_clock && spin_transport.is_none() { &[] } else { outputs },
+        if spin_transport.is_some() || mechanical_clock {
             0.0
         } else {
             crate::schedules::OUTPUT_TIME_TOLERANCE
@@ -2550,7 +2559,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             .unwrap_or_default();
         while !skip_frozen_dynamics
             && !recovery_stop_after_step
-            && if spin_transport.is_some() {
+            && if spin_transport.is_some() || mechanical_clock {
                 state.time_seconds < stage_end_time_s
             } else {
                 !stage_endpoint_reached(state.time_seconds, stage_end_time_s, dt)
@@ -2705,7 +2714,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                         state.time_seconds,
                         dt.min(remaining),
                         &time_events.times_s,
-                        if plan.slonczewski_time_expression.is_some() {
+                        if mechanical_clock || plan.slonczewski_time_expression.is_some() {
                             0.0
                         } else {
                             crate::schedules::OUTPUT_TIME_TOLERANCE
@@ -2714,6 +2723,16 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 },
                 |target| target - state.time_seconds,
             );
+            if mechanical_clock && spin_transport.is_none()
+                && plan.integrator == Some(IntegratorChoice::Rk23)
+                && plan.adaptive_timestep.as_ref().is_some_and(|policy| dt_step < policy.dt_min)
+            {
+                return Err(RunError {
+                    message: format!(
+                        "prescribed-strain RK23 interval {dt_step} s is below dt_min at {step_start_time_s} s"
+                    ),
+                });
+            }
             // The final scalar row also needs the energy when only fields were requested.
             let step_evaluation = if stage_endpoint_reached(
                 state.time_seconds + dt_step, stage_end_time_s, dt_step,
@@ -2924,7 +2943,22 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                     )
                 };
                 match result {
-                    Ok((report, state_copy)) => {
+                    Ok((mut report, state_copy)) => {
+                        if mechanical_clock {
+                            if report.time_seconds != state.time_seconds {
+                                return Err(RunError {
+                                    message: "prescribed-strain report and accepted state disagree on time".into(),
+                                });
+                            }
+                            let endpoint = crate::schedules::accepted_mechanical_time(
+                                step_start_time_s, report.time_seconds, report.dt_used, stage_end_time_s,
+                            )?;
+                            report.time_seconds = endpoint;
+                            state.time_seconds = endpoint;
+                            if let Some(soa) = state_soa.as_mut() {
+                                soa.time_seconds = endpoint;
+                            }
+                        }
                         if state_copy.full_field_copy_count > 0 {
                             accepted_state_publication_count =
                                 accepted_state_publication_count.saturating_add(1);
@@ -4653,7 +4687,10 @@ fn record_due_outputs_with_extra_fields_and_vortex(
             schedule.name == *name
                 && schedule
                     .last_sampled_time
-                    .is_some_and(|sampled_time| same_time(sampled_time, state.time_seconds))
+                    .is_some_and(|sampled_time| match clock {
+                        FieldScheduleClock::Mechanics => sampled_time == state.time_seconds,
+                        FieldScheduleClock::Solver => same_time(sampled_time, state.time_seconds),
+                    })
         });
         if !already_sampled && !due_field_names.iter().any(|(_, due_name)| due_name == name) {
             due_field_names.push((None, name.clone()));

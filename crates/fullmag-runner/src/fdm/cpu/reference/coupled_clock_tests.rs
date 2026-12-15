@@ -135,6 +135,111 @@ fn coupled_fdm_prescribed_strain_keeps_the_first_deadline_and_the_terminal_state
 }
 
 #[test]
+fn coupled_fdm_prescribed_strain_checks_progress_before_rounding_the_last_step() {
+    let h = 1.0e-22_f64;
+    let mut plan = fixed_strain_plan(h);
+    let outputs = [OutputIR::Field { name: "m".into(), every_seconds: h }];
+    for (nominal, end, steps) in [
+        (1.0e-13, 1.0e-29, 1),
+        (h, h.next_down(), 1),
+        (h, h.next_up(), 1),
+        (h, h * (1.0 + 1.0e-10), 2),
+    ] {
+        plan.fixed_timestep = Some(nominal);
+        let run = execute_reference_fdm(&plan, end, &outputs, None, None).expect("fixed strain");
+        let last = run.result.steps.last().unwrap();
+        assert_eq!((last.step, last.time), (steps, end));
+        assert_eq!(last.dt, (end - (steps - 1) as f64 * nominal).min(nominal));
+        let field = run.field_snapshots.last().unwrap();
+        assert_eq!((field.step, field.time), (steps, end));
+    }
+    plan.time_stage.start_time_s = 1.0;
+    assert!(execute_reference_fdm(&plan, h, &outputs, None, None).is_err());
+}
+
+#[test]
+fn coupled_fdm_prescribed_strain_respects_adaptive_endpoint_policy() {
+    use fullmag_ir::{AdaptiveTimeStepIR, AdaptiveToleranceModeIR, IntegratorChoice};
+    let h = 1.0e-22;
+    let mut plan = fixed_strain_plan(h);
+    plan.fixed_timestep = None;
+    plan.adaptive_timestep = Some(AdaptiveTimeStepIR {
+        tolerance_mode: AdaptiveToleranceModeIR::MaxError,
+        atol: 1.0e-6,
+        rtol: 0.0,
+        dt_initial: Some(h),
+        dt_min: h / 50.0,
+        dt_max: Some(h),
+        safety: 0.9,
+        growth_limit: 2.0,
+        shrink_limit: 0.25,
+        max_spin_rotation: None,
+        norm_tolerance: None,
+    });
+    let outputs = [OutputIR::Field { name: "m".into(), every_seconds: h }];
+    for (end, steps) in [(0.005 * h, 1), (2.01 * h, 3)] {
+        plan.integrator = Some(IntegratorChoice::Rk45);
+        let run = execute_reference_fdm(&plan, end, &outputs, None, None).expect("RK45 endpoint");
+        let last = run.result.steps.last().unwrap();
+        assert_eq!((last.step, last.time), (steps, end));
+        assert_eq!(last.dt, end - (steps - 1) as f64 * h);
+        plan.integrator = Some(IntegratorChoice::Rk23);
+        let err = execute_reference_fdm(&plan, end, &outputs, None, None)
+            .err()
+            .expect("RK23 cannot extend a stage up to dt_min");
+        assert!(err.message.contains("dt_min"), "{}", err.message);
+    }
+}
+
+fn fixed_strain_plan(dt: f64) -> FdmPlanIR {
+    let mut plan = coupled_test_plan(dt);
+    plan.elastodynamics = None;
+    plan.mel_uniform_strain = Some([1.0e-6; 6]);
+    plan.mel_b1 = Some(1.0e6);
+    plan.mel_b2 = Some(1.0e6);
+    plan
+}
+
+#[test]
+fn coupled_fdm_prescribed_strain_separates_drive_edges_from_sampling_periods() {
+    // Requesting more samples than accepted states is a coalescing operation.
+    let h = 1.0e-14;
+    let outputs = [OutputIR::Field { name: "m".into(), every_seconds: 0.25 * h }];
+    let run = execute_reference_fdm(&fixed_strain_plan(h), h, &outputs, None, None).unwrap();
+    assert_eq!(run.result.steps.last().unwrap().step, 1);
+    assert_eq!(run.field_snapshots.len(), 2);
+
+    // Drive edges are physical events even if they are separated by less than 1 as.
+    let dt = 1.0e-22;
+    let mut plan = fixed_strain_plan(dt);
+    plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+    let drive = fullmag_ir::RegionalFieldDriveIR {
+        id: "pulse".into(),
+        name: "Pulse".into(),
+        kind: fullmag_ir::FieldDriveKindIR::Regional,
+        enabled: true,
+        target: fullmag_ir::FieldTargetIR::Global {},
+        amplitude_b_t: 1.0e-3,
+        direction: [0.0, 1.0, 0.0],
+        spatial_profile: fullmag_ir::FieldSpatialProfileIR::Uniform {},
+        waveform: fullmag_ir::TimeDependenceIR::Pulse { t_on: 0.25 * dt, t_off: 0.75 * dt },
+        time_origin: fullmag_ir::FieldTimeOriginIR::StageLocal,
+        activation: fullmag_ir::DriveActivationIR::AllTimeEvolution {},
+        migration: None,
+    };
+    plan.regional_field_drive_bases = vec![fullmag_ir::ResolvedRegionalFieldDriveBasisIR {
+        drive: drive.clone(),
+        field_xyz: vec![[0.0, 1.0e-3 / crate::MU0, 0.0]],
+        projection_signature: "pulse".into(),
+    }];
+    plan.field_drives = vec![drive];
+    let outputs = [OutputIR::Field { name: "m".into(), every_seconds: 0.25 * dt }];
+    let run = execute_reference_fdm(&plan, dt, &outputs, None, None).unwrap();
+    let times = run.field_snapshots.iter().map(|frame| frame.time).collect::<Vec<_>>();
+    assert_eq!(times, [0.0, 0.25 * dt, 0.75 * dt, dt]);
+}
+
+#[test]
 fn coupled_fdm_clock_also_preserves_the_pure_elastic_step_and_terminal_snapshot() {
     let dt = 1.0e-22;
     let mut plan = coupled_test_plan(dt);
