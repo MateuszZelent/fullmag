@@ -1667,7 +1667,7 @@ bool GeneralizedAlphaStepper::advance_step_green_lagrange(
     const double rtol = (nonlinear_cfg_.rtol > 0.0 && std::isfinite(nonlinear_cfg_.rtol))
         ? nonlinear_cfg_.rtol
         : 1.0e-10;
-    const double atol = (nonlinear_cfg_.atol > 0.0 && std::isfinite(nonlinear_cfg_.atol))
+    const double atol = (nonlinear_cfg_.atol >= 0.0 && std::isfinite(nonlinear_cfg_.atol))
         ? nonlinear_cfg_.atol
         : 1.0e-12;
 

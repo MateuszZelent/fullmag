@@ -2830,7 +2830,7 @@ bool runtime_quasistatic_solve_green_lagrange_gpu(
     const uint32_t max_iters = std::max(1u, rt.nl_max_iterations);
     const uint32_t load_steps = std::max(1u, rt.nl_load_steps);
     const double rtol = (rt.nl_rtol > 0.0 && std::isfinite(rt.nl_rtol)) ? rt.nl_rtol : 1.0e-10;
-    const double atol = (rt.nl_atol > 0.0 && std::isfinite(rt.nl_atol)) ? rt.nl_atol : 1.0e-12;
+    const double atol = (rt.nl_atol >= 0.0 && std::isfinite(rt.nl_atol)) ? rt.nl_atol : 1.0e-12;
 
     double *d_u_curr = rt.d_u_pred; // isolated working displacement vector (does not alias d_f_lab)
     if (!check_cuda(cudaMemsetAsync(d_u_curr, 0, vec_bytes, stream), "zero nl u_curr", error)) {
@@ -3729,7 +3729,7 @@ bool configure_gpu_mechanics_from_abi(
         if (v22->newton_max_iterations > 0u) nl_max_iters = v22->newton_max_iterations;
         if (v22->load_steps > 0u) nl_load_steps = v22->load_steps;
         if (std::isfinite(v22->newton_rtol) && v22->newton_rtol > 0.0) nl_rtol = v22->newton_rtol;
-        if (std::isfinite(v22->newton_atol) && v22->newton_atol > 0.0) nl_atol = v22->newton_atol;
+        if (std::isfinite(v22->newton_atol) && v22->newton_atol >= 0.0) nl_atol = v22->newton_atol;
         for (uint64_t i = 0; i < v22->region_kinematics_count; ++i) {
             const auto &rk = v22->region_kinematics[i];
             if (rk.kinematics > FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE ||
@@ -5581,7 +5581,7 @@ bool advance_gpu_mechanics_elastodynamics(
             const int nv = rt.n_vdofs;
             const uint32_t max_iters = std::max(1u, rt.nl_max_iterations);
             const double rtol = (rt.nl_rtol > 0.0 && std::isfinite(rt.nl_rtol)) ? rt.nl_rtol : 1.0e-10;
-            const double atol = (rt.nl_atol > 0.0 && std::isfinite(rt.nl_atol)) ? rt.nl_atol : 1.0e-12;
+            const double atol = (rt.nl_atol >= 0.0 && std::isfinite(rt.nl_atol)) ? rt.nl_atol : 1.0e-12;
             const double inv_beta_dt2 = 1.0 / (beta * dt_s * dt_s);
             const size_t psi_bytes = rt.pml.enabled
                                          ? (static_cast<size_t>(rt.pml.n_total_qpts) * 9u * sizeof(double))

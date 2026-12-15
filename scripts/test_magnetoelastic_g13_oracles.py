@@ -542,6 +542,16 @@ class TestG13Pillar3GreenLagrangeOracles(unittest.TestCase):
 
 
 class TestG13IrBuildersAndSelfCheck(unittest.TestCase):
+    def test_subpiconewton_traction_keeps_zero_absolute_cutoff(self):
+        for engine, device in g13.ALL_FOUR_LANES:
+            with self.subTest(engine=engine, device=device):
+                ir = g13.build_zero_atol_probe_ir(engine, device)
+                pol = ir["problem_meta"]["runtime_metadata"]["mechanical_policy"]
+                self.assertEqual(pol["newton_atol"], 0.0)
+                self.assertGreater(pol["newton_rtol"], 0.0)
+                self.assertLess(g13.WEAK_TRACTION_PA * g13.WEAK_CUBE_M**2, 1.0e-12)
+
+
     def test_all_g13_ir_builders_produce_valid_serialized_ir(self) -> None:
         # G13.1a & G13.1b
         ir_1a = g13.build_g13_1a_elastomer_plate_eigen_ir(device="cpu")

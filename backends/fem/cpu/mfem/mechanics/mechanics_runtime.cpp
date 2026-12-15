@@ -2735,7 +2735,7 @@ bool configure_cpu_mechanics_from_abi(
         if (std::isfinite(v22_opt->newton_rtol) && v22_opt->newton_rtol > 0.0) {
             nonlinear_cfg.rtol = v22_opt->newton_rtol;
         }
-        if (std::isfinite(v22_opt->newton_atol) && v22_opt->newton_atol > 0.0) {
+        if (std::isfinite(v22_opt->newton_atol) && v22_opt->newton_atol >= 0.0) {
             nonlinear_cfg.atol = v22_opt->newton_atol;
         }
         for (uint64_t i = 0; i < v22_opt->region_kinematics_count; ++i) {

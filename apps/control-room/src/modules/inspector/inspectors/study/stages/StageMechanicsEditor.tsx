@@ -346,7 +346,12 @@ function NewtonMechanicsFields({ values, onChange }: { values: JsonObject; onCha
       <MechanicalValueField values={values} keyName="newton_rtol"
         label="Newton relative tolerance" onChange={onChange} />
       <MechanicalValueField values={values} keyName="newton_atol"
-        label="Newton absolute tolerance" onChange={onChange} />
+        label="Newton absolute tolerance" placeholder="Default 1e-12" onChange={onChange} />
+      <p className="text-fm-muted">
+        FEM checks the free force residual in N. FDM scales the cutoff by the smallest cell face area
+        in m² (in-plane cell area for plane stress), capped at 1. Set 0 to use the relative tolerance
+        unless the residual vanishes exactly.
+      </p>
       <MechanicalValueField values={values} keyName="load_steps"
         label="Load increments" onChange={onChange} />
     </>

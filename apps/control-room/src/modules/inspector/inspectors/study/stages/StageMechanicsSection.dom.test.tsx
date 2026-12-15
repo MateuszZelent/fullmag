@@ -80,6 +80,18 @@ describe("Mechanics section", () => {
     expect(output().mechanical_dt).toBeNull();
   });
 
+  it("distinguishes an explicit zero Newton tolerance from the default", () => {
+    const initial = { mechanics: "quasistatic", kinematics: "green_lagrange" };
+    act(() => root.render(<Fixture kind="relax" initial={initial} />));
+    change("Newton absolute tolerance", "0");
+    expect(output().newton_atol).toBe(0);
+    expect(host.textContent).toContain("relative tolerance");
+    expect(host.textContent).toContain("force residual in N");
+    expect(host.textContent).toContain("cell area");
+    change("Newton absolute tolerance", "");
+    expect(output().newton_atol).toBeNull();
+  });
+
   it("shows a dimensionless elastic tolerance without a dynamical step on Relax", () => {
     act(() => root.render(<Fixture kind="relax" initial={{ mechanics: "quasistatic" }} />));
     change("Elastic relative tolerance", "3e-12");

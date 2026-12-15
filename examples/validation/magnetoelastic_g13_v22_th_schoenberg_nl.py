@@ -2691,6 +2691,38 @@ def build_g13_3b_uniaxial_stretch_ir(
     return ir, nodes_arr
 
 
+WEAK_CUBE_M = 4.0e-9
+WEAK_TRACTION_PA = 5.0e4
+
+
+def build_zero_atol_probe_ir(engine: str, device: str) -> dict[str, Any]:
+    """The total applied force is below the default absolute tolerance."""
+    ir, _ = build_g13_3b_uniaxial_stretch_ir(
+        engine=engine, device=device, constitutive_model="saint_venant_kirchhoff",
+        p_traction_pa=WEAK_TRACTION_PA, l_cube=WEAK_CUBE_M, tag="zero_atol",
+    )
+    policy = ir["problem_meta"]["runtime_metadata"]["mechanical_policy"]
+    policy.update(newton_atol=0.0, newton_rtol=1.0e-8)
+    return ir
+
+
+def check_zero_atol(work_dir: Path, engine: str, device: str) -> dict[str, Any]:
+    name = f"g13_3b_zero_atol_{engine}_{device}"
+    summary, output = run_problem_direct(
+        build_zero_atol_probe_ir(engine, device), until_s=1.0e-11, out_dir=work_dir / f"{name}.zarr"
+    )
+    _, proof = extract_lane_and_receipt(output, summary, expected_engine=engine, expected_device=device)
+    stress = load_field(output, "pk1_stress")[:, 8]
+    error = float(np.max(np.abs(stress / WEAK_TRACTION_PA - 1.0)))
+    if not error < 1.0e-6:
+        raise AssertionError(f"{name}: nominal traction error {error:.3e} with newton_atol=0")
+    return {
+        "name": name, "sha256": zarr_tree_sha256(output), "execution_receipt": proof,
+        "max_relative_error": error, "applied_P33_Pa": WEAK_TRACTION_PA,
+        "total_force_N": WEAK_TRACTION_PA * WEAK_CUBE_M**2,
+    }
+
+
 def build_g13_3c_lossless_nl_dynamics_ir(
     *,
     engine: str,
@@ -4619,6 +4651,8 @@ def run_g13_3(
                 assert p_res <= 1.0e-10, f"[G13.3b:{lane_key}] Probe Newton rel_res={p_res:.3e} > 1e-10"
                 max_newton_rel_res_seen = max(max_newton_rel_res_seen, p_res)
 
+        weak_load = check_zero_atol(work_dir, engine, device)
+        archives[weak_load["name"]] = weak_load["sha256"]
         lane_stretch_summary[lane_key] = lane_e_map
         cases.append(
             {
@@ -4631,6 +4665,7 @@ def run_g13_3(
                 "reference_oracle": {"models": ["svk_1d", "neohookean_1d", "svk_3d_free", "neohookean_3d_free"]},
                 "measured_value": {
                     "curves": measured_curves,
+                    "zero_absolute_tolerance": weak_load,
                     "max_newton_iterations": max_newton_iters_seen,
                     "max_newton_rel_residual": max_newton_rel_res_seen,
                 },

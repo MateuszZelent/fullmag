@@ -412,6 +412,22 @@ requires a single cubic coupling and one prescribed strain. One-way modular
 FDM superposes strains and stresses using the local positive-definite stiffness.
 The legacy coupling has a single strain slot.
 
+A nonlinear stage accepts a nonnegative absolute residual tolerance
+`newton_atol` through the Run or Relax stage and
+`problem_meta.runtime_metadata.mechanical_policy.newton_atol`. Omitting the
+parameter selects the IR default of 1e-12. Zero means that only an exactly
+zero norm satisfies the absolute test. The relative test remains active.
+For FEM, the threshold is applied to the norm of the residual force on free
+degrees of freedom in N. FDM uses a scaled residual criterion, multiplying
+the specified tolerance by the smaller of one and the numerical minimum
+cell face area in square metres (the in-plane cell area for plane stress).
+This scaling tightens the force threshold on fine meshes. A positive value
+does not impose the same absolute force cutoff in the two discretizations.
+For a clamped, laterally constrained cube of side 4 nm, the prescribed
+nominal traction of 50 kPa gives a total force of 8e-13 N. With zero
+absolute tolerance, the measured axial PK1 must recover that traction,
+including when the initial unbalanced force falls below the default.
+
 A positive duration in a pure elastic stage must advance the physical clock,
 including durations below 1 fs. Clip the last step to the remaining interval
 and account for floating-point roundoff relative to the physical time scale.

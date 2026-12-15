@@ -865,7 +865,7 @@ bool elasto_set_v22_c(
     v.newton_max_iterations = (desc.newton_max_iterations > 0u) ? desc.newton_max_iterations : 25u;
     v.load_steps = (desc.load_steps > 0u) ? desc.load_steps : 1u;
     v.newton_rtol = (desc.newton_rtol > 0.0) ? desc.newton_rtol : 1.0e-10;
-    v.newton_atol = (desc.newton_atol > 0.0) ? desc.newton_atol : 1.0e-12;
+    v.newton_atol = desc.newton_atol;
     v.h_mat_kinematics = std::move(h_mat_kin);
     v.h_mat_constitutive = std::move(h_mat_con);
     v.h_interfaces = std::move(h_ifaces);
