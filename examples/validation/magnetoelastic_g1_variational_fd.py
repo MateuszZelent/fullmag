@@ -47,6 +47,11 @@ from fullmag.runtime.script_builder import (  # noqa: E402
     render_scene_document_as_script,
 )
 
+if __package__:
+    from ._mechanical_run_evidence import require_single_coupled_step
+else:
+    from _mechanical_run_evidence import require_single_coupled_step
+
 GATE_ID = "G1"
 MU0 = 4.0 * math.pi * 1.0e-7
 
@@ -636,6 +641,7 @@ def _run_quasistatic_state(
     )
     out_dir = work_dir / f"g1_{tag}_{engine}_{device}.zarr"
     summary, out_dir = run_problem_direct(ir, until_s=dt, out_dir=out_dir)
+    require_single_coupled_step(out_dir, summary, dt)
     execution = extract_lane_and_receipt(out_dir, summary, expected_engine=engine, expected_device=device)
     return execution, out_dir, nodes_arr, tets_list
 

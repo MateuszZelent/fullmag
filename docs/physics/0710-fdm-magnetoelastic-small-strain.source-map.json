@@ -30,6 +30,34 @@
   ],
   "equations": [
     {
+      "id": "eq-fdm-coupled-clock",
+      "symbols": [
+        "stage_time",
+        "stage_end",
+        "proposal",
+        "clipped_trial",
+        "clock_slack",
+        "sample_period",
+        "epsilon64"
+      ],
+      "sources": [
+        "source-fdm-clock",
+        "source-fdm-deadline",
+        "source-fdm-coupled",
+        "source-fdm-hpc-single",
+        "source-fdm-hpc-multi",
+        "source-fdm-stage-duration",
+        "source-fdm-solver-step",
+        "source-fdm-multi-cpu",
+        "source-fdm-cuda-sampling",
+        "source-fdm-elastic-cpu",
+        "source-fdm-elastic-gpu",
+        "source-fem-elastic-step",
+        "source-fdm-result-time",
+        "source-fdm-g1"
+      ]
+    },
+    {
       "id": "eq-fdm-transient-plane-stress",
       "symbols": ["e_membrane", "p_membrane", "eta_membrane"],
       "sources": ["source-fdm-membrane-admission", "source-fdm-membrane-native", "source-fdm-virieux-grid"]
@@ -88,6 +116,13 @@
     }
   ],
   "symbols": [
+    {"id": "stage_time", "latex": "$t_n$", "meaning": "time of the last accepted state", "si_unit": "$\\mathrm{s}$"},
+    {"id": "stage_end", "latex": "$T$", "meaning": "requested stage end on the same clock", "si_unit": "$\\mathrm{s}$"},
+    {"id": "proposal", "latex": "$h_n$", "meaning": "positive proposed macro step before clipping", "si_unit": "$\\mathrm{s}$"},
+    {"id": "clipped_trial", "latex": "$d_n$", "meaning": "duration supplied to the trial integrator", "si_unit": "$\\mathrm{s}$"},
+    {"id": "clock_slack", "latex": "$b_n$", "meaning": "maximum endpoint rounding allowance", "si_unit": "$\\mathrm{s}$"},
+    {"id": "sample_period", "latex": "$p$", "meaning": "positive periodic observation interval", "si_unit": "$\\mathrm{s}$"},
+    {"id": "epsilon64", "latex": "$\\varepsilon_{64}$", "meaning": "binary64 distance from one to the next greater number", "si_unit": "$1$"},
     {"id": "e_membrane", "latex": "$e_a,e_b$", "meaning": "retained and eliminated engineering strains", "si_unit": "$1$"},
     {"id": "p_membrane", "latex": "$p_b$", "meaning": "transverse eigenstress supplied by each cell source", "si_unit": "$\\mathrm{Pa}$"},
     {"id": "eta_membrane", "latex": "$\\eta$", "meaning": "laboratory-frame Kelvin–Voigt viscosity tensor", "si_unit": "$\\mathrm{Pa\\,s}$"},
@@ -112,6 +147,90 @@
     {"id": "C_pp_fdm", "latex": "$\\mathbf{C}_{pp}$", "meaning": "diagonal pressure compliance matrix $V_c / \\lambda_{\\text{split},c}$", "si_unit": "$\\mathrm{m^3\\,Pa^{-1}}$"}
   ],
   "sources": [
+    {
+      "id": "source-fdm-multi-cpu",
+      "path": "crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs",
+      "symbol": "execute_reference_fdm_multilayer_with_checkpoint",
+      "responsibility": "Schedule the reference multilayer magnetic and mechanical outputs."
+    },
+    {
+      "id": "source-fdm-cuda-sampling",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs",
+      "symbol": "record_cuda_due_outputs",
+      "responsibility": "Sample coupled CUDA fields and scalars on the local solver clock."
+    },
+    {
+      "id": "source-fdm-elastic-cpu",
+      "path": "crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs",
+      "symbol": "execute_pure_elastic_fdm_cpu",
+      "responsibility": "Apply the declared mechanical step on FDM CPU."
+    },
+    {
+      "id": "source-fdm-elastic-gpu",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
+      "symbol": "execute_pure_elastic_fdm_gpu",
+      "responsibility": "Apply the declared mechanical step on FDM GPU."
+    },
+    {
+      "id": "source-fem-elastic-step",
+      "path": "crates/fullmag-runner/src/dispatch.rs",
+      "symbol": "execute_pure_elastic_native_fem",
+      "responsibility": "Use the same clipping rule for pure elastic native FEM."
+    },
+    {
+      "id": "source-fdm-result-time",
+      "path": "examples/validation/_mechanical_run_evidence.py",
+      "symbol": "require_single_coupled_step",
+      "responsibility": "Check the accepted index and the times of the final scalar row and field frame."
+    },
+    {
+      "id": "source-fdm-clock",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "next_elastic_step",
+      "responsibility": "Clip a mechanical trial to the remaining stage duration and bound endpoint rounding."
+    },
+    {
+      "id": "source-fdm-deadline",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "elastic_due_through",
+      "responsibility": "Bound sampling tolerance by the period and current clock scale."
+    },
+    {
+      "id": "source-fdm-coupled",
+      "path": "crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs",
+      "symbol": "execute_coupled_single_grid_fdm_cpu",
+      "responsibility": "Advance coupled reference FDM CPU from accepted steps."
+    },
+    {
+      "id": "source-fdm-hpc-single",
+      "path": "crates/fullmag-runner/src/fdm/cpu/native_hpc.rs",
+      "symbol": "execute_single_grid",
+      "responsibility": "Advance coupled native CPU single-grid states."
+    },
+    {
+      "id": "source-fdm-hpc-multi",
+      "path": "crates/fullmag-runner/src/fdm/cpu/native_hpc.rs",
+      "symbol": "execute_multilayer",
+      "responsibility": "Advance coupled native CPU multilayer states."
+    },
+    {
+      "id": "source-fdm-stage-duration",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_run",
+      "responsibility": "Author the run duration in seconds."
+    },
+    {
+      "id": "source-fdm-solver-step",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyBuilder",
+      "responsibility": "StudyBuilder.solver selects fixed or adaptive dynamics."
+    },
+    {
+      "id": "source-fdm-g1",
+      "path": "examples/validation/magnetoelastic_g1_variational_fd.py",
+      "symbol": "_run_quasistatic_state",
+      "responsibility": "Check the one-step coupled trajectory before evaluating energy derivatives."
+    },
     {
       "id": "source-fdm-membrane-admission",
       "path": "crates/fullmag-ir/src/fdm_plane_stress.rs",
@@ -349,6 +468,26 @@
   ],
   "public_api": {
     "parameters": [
+      {
+        "python": "study.solver.fix_dt",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "positive finite value for fixed stepping",
+        "meaning": "proposed magnetic macro step",
+        "backend_support": "FDM CPU/GPU",
+        "problem_ir": "study.dynamics.fixed_timestep"
+      },
+      {
+        "python": "study.stages.add_run.until",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "positive finite duration",
+        "meaning": "duration from the stage start",
+        "backend_support": "FDM CPU/GPU",
+        "problem_ir": "stage duration passed separately to the direct runner"
+      },
       {
         "python": "study.stages.add_run.mechanics",
         "type": "str",

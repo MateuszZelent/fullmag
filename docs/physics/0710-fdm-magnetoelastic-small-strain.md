@@ -310,6 +310,13 @@ e_{\text{el},c} = \frac{1}{2}\boldsymbol{\varepsilon}_{V,c}^{\mathsf{T}}\mathbf{
 
 | Token | Meaning | SI unit |
 |---|---|---|
+| $t_n$ | time of the last accepted state | $\mathrm{s}$ |
+| $T$ | requested stage end on the same clock | $\mathrm{s}$ |
+| $h_n$ | positive proposed macro step before clipping | $\mathrm{s}$ |
+| $d_n$ | duration supplied to the trial integrator | $\mathrm{s}$ |
+| $b_n$ | maximum endpoint rounding allowance | $\mathrm{s}$ |
+| $p$ | positive periodic observation interval | $\mathrm{s}$ |
+| $\varepsilon_{64}$ | binary64 distance from one to the next greater number | $1$ |
 | $e_a,e_b$ | retained and eliminated engineering strains | $1$ |
 | $p_b$ | transverse eigenstress supplied by each cell source | $\mathrm{Pa}$ |
 | $\eta$ | laboratory-frame Kelvin–Voigt viscosity tensor | $\mathrm{Pa\,s}$ |
@@ -398,6 +405,8 @@ e_{\text{el},c} = \frac{1}{2}\boldsymbol{\varepsilon}_{V,c}^{\mathsf{T}}\mathbf{
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
+| `study.solver.fix_dt` | `float \| None` | `None` | $\mathrm{s}$ | positive finite value for fixed stepping | proposed magnetic macro step | FDM CPU/GPU | `study.dynamics.fixed_timestep` |
+| `study.stages.add_run.until` | `float` | `required` | $\mathrm{s}$ | positive finite duration | duration from the stage start | FDM CPU/GPU | stage duration passed separately to the direct runner |
 | `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `none, prescribed_strain, quasistatic, or elastodynamics` | mechanical execution mode for the FDM run stage | FDM CPU/GPU (validated) | `FdmPlanIR.elastodynamics.mode` |
 | `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `auto, verlet, imex_z, or implicit_hht` | FDM elastodynamics time-integration scheme | FDM CPU/GPU (validated) | `FdmPlanIR.elastodynamics.mode` |
 | `study.stages.add_run.mechanical_solver` | `str` | `"auto"` | $1$ | `auto, direct, or iterative` | requested mechanical linear solver policy for quasistatic/implicit FDM | FDM CPU/GPU (validated) | `FdmPlanIR.elastodynamics.requested_linear_solver` |
@@ -538,6 +547,51 @@ The partial-fill test uses two antiparallel spins occupying one quarter of a
 mechanical cell each and differentiates the energy with respect to the six
 native spin components.
 
+### Timing a coupled FDM run
+
+Quasistatic mechanics in a time-evolution stage equilibrates the lattice at magnetic
+stage times. The magnetization still advances. A minimization may
+already satisfy the equilibrium condition in its initial state.
+
+```{math}
+:label: eq-fdm-coupled-clock
+\begin{aligned}
+d_n &= \min(h_n,T-t_n), \qquad t_n<T,\\
+b_n &= \min\left(64\varepsilon_{64}\max(|t_n|,|T|),10^{-9}h_n\right).
+\end{aligned}
+```
+
+A positive final interval requires an integration step. When the remaining interval
+exceeds the nominal step only by roundoff bounded by $b_n$, report the accepted
+endpoint as $T$ and keep the integrator step at most $h_n$. This avoids a spurious
+extra subcycle. Rejection leaves the clock unchanged. A retry can only shorten
+the proposed interval. Failure to advance the floating-point clock is an error.
+The cap limits endpoint adjustment to one billionth of a local step, even for
+a resumed run with a large time origin.
+
+For output, use the same scale bound with the current time and period $p$.
+Save the initial state, advance periodic deadlines only through the accepted
+time plus that bound, and retain the terminal field even between deadlines.
+The terminal step index counts accepted advances even with sparse scalar output.
+An initialized state at step zero contributes no advance. A periodic table can
+end earlier than the terminal snapshot. When recovering an accepted clock, report
+only advances after the checkpoint.
+
+The same clipping rule applies to pure elastic time evolution. Use the fixed
+step or the selected mechanical step in seconds without an absolute lower
+cutoff. A numerical floor could merge several requested steps into one.
+The integration clock and the periodic sampling clock must both advance,
+including for periods below a femtosecond. CUDA FDM keeps stage-local time
+during integration and transforms published observations to the study clock.
+
+The Python argument `study.solver(fix_dt=...)` supplies the positive step in seconds
+to `study.dynamics.fixed_timestep` when fixed stepping is selected.
+The required `study.stages.add_run(until=...)` supplies the stage duration in seconds.
+In a direct ProblemIR replay the runner receives that duration separately via
+`--until`. A reproducible replay therefore needs both the ProblemIR and the
+requested duration. The clock correction introduces no new solver mode, material
+parameter, backend selection, or fallback.
+
 (fdm-mel-implementation-mapping)=
 ## 9. Implementation mapping
 
@@ -567,6 +621,11 @@ wired into `demag_fp64.cu`, `demag_fp32.cu`, `single_layer_bb.cu`, `multilayer_b
 
 (fdm-mel-validation)=
 ## 10. Validation
+
+- **Coupled clock:** In G1, G2, G4, G7, G8 and G10 check the final step, time and Zarr fields for
+  a fixed $10^{-22}\,\mathrm{s}$ Heun step of equal duration before interpreting
+  the fields. Also check a partial final interval, an intervening sample deadline,
+  and a rejected adaptive trial. A completed process alone cannot verify these.
 
 - **Interface coercivity check:** On the 4-cell periodic A/B/A/B test ($C_{11}=1$, $(C_{66}, C_{16})_A=(100, 9)$,
   $(C_{66}, C_{16})_B=(1, 0)$), the interface stabilizer yields $\theta_A = 0.150460$ and strictly
@@ -628,6 +687,20 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs` | `execute_reference_fdm_multilayer_with_checkpoint` | Schedule the reference multilayer magnetic and mechanical outputs. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_outputs` | Sample coupled CUDA fields and scalars on the local solver clock. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_pure_elastic_fdm_cpu` | Apply the declared mechanical step on FDM CPU. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `execute_pure_elastic_fdm_gpu` | Apply the declared mechanical step on FDM GPU. | `source` |
+| `crates/fullmag-runner/src/dispatch.rs` | `execute_pure_elastic_native_fem` | Use the same clipping rule for pure elastic native FEM. | `source` |
+| `examples/validation/_mechanical_run_evidence.py` | `require_single_coupled_step` | Check the accepted index and the times of the final scalar row and field frame. | `source` |
+| `crates/fullmag-runner/src/schedules.rs` | `next_elastic_step` | Clip a mechanical trial to the remaining stage duration and bound endpoint rounding. | `source` |
+| `crates/fullmag-runner/src/schedules.rs` | `elastic_due_through` | Bound sampling tolerance by the period and current clock scale. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_coupled_single_grid_fdm_cpu` | Advance coupled reference FDM CPU from accepted steps. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs` | `execute_single_grid` | Advance coupled native CPU single-grid states. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs` | `execute_multilayer` | Advance coupled native CPU multilayer states. | `source` |
+| `packages/fullmag-py/src/fullmag/world.py` | `add_run` | Author the run duration in seconds. | `source` |
+| `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | `StudyBuilder.solver` selects fixed or adaptive dynamics. | `source` |
+| `examples/validation/magnetoelastic_g1_variational_fd.py` | `_run_quasistatic_state` | Check the one-step coupled trajectory before evaluating energy derivatives. | `source` |
 | `crates/fullmag-engine/src/magnetoelastic.rs` | `h_mel_single_with_ms` | Mode 1 prescribed-strain single-cell effective field evaluator (FDM CPU). | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/fields/magnetoelastic.rs` | `magnetoelastic_field_add_into_soa` | Mode 1 FDM CPU SoA hot-path field accumulator. | `implemented` |
 | `crates/fullmag-ir/src/fdm_plane_stress.rs` | `validate_plane_stress_viscosity` | Tests the transverse viscous traction and time-dependent eigenstress directions in each active membrane material. | `implemented` |

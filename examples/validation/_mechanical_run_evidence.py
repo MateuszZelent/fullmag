@@ -1,11 +1,70 @@
 """Validation of direct mechanical runs and decoding of archived field frames."""
 from __future__ import annotations
 
+import csv
 import json
+import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+
+def require_single_coupled_step(out_dir: Path, summary: dict[str, Any], dt_s: float) -> None:
+    """Reject an initial observation masquerading as an ultrashort Heun step."""
+    if not math.isfinite(dt_s) or dt_s <= 0.0:
+        raise ValueError(f"{out_dir}: invalid requested step {dt_s!r} s")
+
+    def require_one(value: Any, source: str) -> None:
+        if type(value) is not int or value != 1:
+            raise ValueError(f"{out_dir}: expected one step in {source}, got {value!r}")
+
+    def require_dt(value: Any, source: str) -> None:
+        if value is None or not math.isclose(float(value), dt_s, rel_tol=2e-12, abs_tol=0.0):
+            raise ValueError(f"{out_dir}: expected {dt_s!r} s in {source}, got {value!r}")
+
+    meta = json.loads((out_dir / "metadata.json").read_text(encoding="utf-8"))
+    if summary.get("status") != "completed" or meta.get("status") != "completed":
+        raise ValueError(f"{out_dir}: coupled run did not complete")
+    require_one(summary.get("final_step"), "CLI final_step")
+    require_one(meta.get("accepted_solver_steps"), "metadata accepted_solver_steps")
+    with (out_dir / "scalars.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    if not rows or rows[-1].get("step") != "1":
+        raise ValueError(f"{out_dir}: missing terminal scalar row for step 1")
+    require_dt(rows[-1].get("time"), "scalar time")
+    require_dt(rows[-1].get("solver_dt"), "scalar solver_dt")
+
+    frames = json.loads((out_dir / "frames.json").read_text(encoding="utf-8")).get("frames")
+    if not frames:
+        raise ValueError(f"{out_dir}: missing terminal field frame")
+    require_one(frames[-1].get("step"), "field frame step")
+    require_dt(frames[-1].get("time_s"), "field frame time")
+
+    # These one-step recipes request every field at both endpoints. Their
+    # readers consume the final, uncompressed FP64 row of a single Zarr stage.
+    stages = list((out_dir / "state.zarr" / "stages").glob("*/manifest.json"))
+    if len(stages) != 1:
+        raise ValueError(f"{out_dir}: expected a single Zarr stage")
+    manifest = json.loads(stages[0].read_text(encoding="utf-8"))
+    quantities = set(manifest.get("field_quantities", []))
+    if (manifest.get("complete") is not True or not quantities
+            or not quantities.issubset(frames[-1].get("quantity_ids", []))):
+        raise ValueError(f"{out_dir}: incomplete terminal field index")
+    fields = {p.name: p for p in (stages[0].parent / "fields").iterdir() if p.is_dir()}
+    if not quantities.issubset(fields):
+        raise ValueError(f"{out_dir}: missing terminal field array")
+    for name in quantities:
+        field = fields[name]
+        spec = json.loads((field / ".zarray").read_text(encoding="utf-8"))
+        shape = spec.get("shape", [])
+        if (len(shape) != 2 or shape[0] != 2 or shape[1] <= 0 or spec.get("dtype") != "<f8"
+                or spec.get("chunks") != [1, shape[1]] or spec.get("compressor") is not None):
+            raise ValueError(f"{field}: invalid terminal field layout")
+        chunk = field / "1.0"
+        if (not chunk.is_file() or chunk.stat().st_size != 8 * shape[1]
+                or not np.isfinite(np.fromfile(chunk, dtype="<f8")).all()):
+            raise ValueError(f"{field}: missing or invalid terminal field values")
 
 
 def extract_lane_and_receipt(

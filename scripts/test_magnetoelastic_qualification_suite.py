@@ -309,6 +309,65 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                     f"{rel_path} missing structured JSON record field `{key}` (Chapter 06 §4)",
                 )
 
+    def test_ultrashort_coupled_step_requires_terminal_scalar_and_frame(self) -> None:
+        from examples.validation._mechanical_run_evidence import require_single_coupled_step
+
+        dt = 1.0e-22
+        completed = {"status": "completed", "final_step": 1}
+        with TemporaryDirectory() as work:
+            out = Path(work)
+            metadata = {"status": "completed", "accepted_solver_steps": 1}
+            (out / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+            stage = out / "state.zarr" / "stages" / "stage_0000_run"
+            field = stage / "fields" / "m"
+            field.mkdir(parents=True)
+            (stage / "manifest.json").write_text(
+                '{"complete":true,"field_quantities":["m"]}', encoding="utf-8"
+            )
+            (field / ".zarray").write_text('{"shape":[2,3],"chunks":[1,3],"dtype":"<f8"}', encoding="utf-8")
+            np.array([1., 0., 0.], dtype="<f8").tofile(field / "0.0")
+            np.array([1., 2e-12, 0.], dtype="<f8").tofile(field / "1.0")
+            # FDM includes the initial row. FEM may publish only the final scalar.
+            for initial in ("", "0,0,0\n"):
+                for time_s, solver_dt, frame_time in (
+                    (dt, dt, dt), (0.0, dt, dt), (dt, 0.0, dt), (dt, dt, 0.0),
+                    (dt, dt, 2 * dt), (dt, dt, float("nan")),
+                ):
+                    (out / "scalars.csv").write_text(
+                        f"step,time,solver_dt\n{initial}1,{time_s},{solver_dt}\n", encoding="utf-8"
+                    )
+                    frames = [
+                        {"step": 0, "time_s": 0, "quantity_ids": ["m"]},
+                        {"step": 1, "time_s": frame_time, "quantity_ids": ["m"]},
+                    ]
+                    (out / "frames.json").write_text(json.dumps({"frames": frames}), encoding="utf-8")
+                    if (time_s, solver_dt, frame_time) == (dt, dt, dt):
+                        require_single_coupled_step(out, completed, dt)
+                    else:
+                        with self.assertRaises(ValueError):
+                            require_single_coupled_step(out, completed, dt)
+
+            frames[-1]["time_s"] = dt
+            (out / "frames.json").write_text(json.dumps({"frames": frames}), encoding="utf-8")
+            # A complete time index alone must not qualify a missing or invalid final field.
+            for content in ([], [1., 2.], [1., float("nan"), 0.]):
+                np.array(content, dtype="<f8").tofile(field / "1.0")
+                with self.assertRaisesRegex(ValueError, "terminal field"):
+                    require_single_coupled_step(out, completed, dt)
+
+    def test_ultrashort_coupled_step_rejects_success_at_step_zero_and_row_counts(self) -> None:
+        from examples.validation._mechanical_run_evidence import require_single_coupled_step
+
+        with TemporaryDirectory() as work:
+            out = Path(work)
+            (out / "scalars.csv").write_text("step,time,solver_dt\n0,0,0\n1,1e-22,1e-22\n", encoding="utf-8")
+            (out / "frames.json").write_text('{"frames":[{"step":1,"time_s":1e-22}]}', encoding="utf-8")
+            for final, accepted in ((0, 1), (True, 1), (1, 0), (1, 2), (1, True)):
+                metadata = {"status": "completed", "accepted_solver_steps": accepted}
+                (out / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    require_single_coupled_step(out, {"status": "completed", "final_step": final}, 1e-22)
+
     def test_g1_binds_requested_lane_to_completed_device_execution(self) -> None:
         from examples.validation.magnetoelastic_g1_variational_fd import extract_lane_and_receipt
 
@@ -426,6 +485,23 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_measurement_archive(out, {}, {"gap_MHz": float("nan")})
 
+    @staticmethod
+    def _write_g7_shear(out: Path, field: float) -> Path:
+        stage = out / "state.zarr" / "stages" / out.stem
+        dataset = stage / "fields" / "H_eff"
+        dataset.mkdir(parents=True)
+        (out / "state.zarr" / ".zgroup").write_text('{"zarr_format":2}')
+        (stage / "manifest.json").write_text('{"complete":true,"field_quantities":["H_eff"]}')
+        (dataset / ".zarray").write_text('{"shape":[2,3],"chunks":[1,3],"dtype":"<f8"}')
+        (dataset / ".zattrs").write_text('{"quantity":"H_eff"}')
+        np.array([0., 0., 0.], dtype="<f8").tofile(dataset / "0.0")
+        np.array([field, 0., 0.], dtype="<f8").tofile(dataset / "1.0")
+        (out / "scalars.csv").write_text("step,time,solver_dt\n0,0,0\n1,1e-22,1e-22\n")
+        (out / "frames.json").write_text(json.dumps({"frames": [
+            {"step": i, "time_s": i * 1e-22, "quantity_ids": ["H_eff"]} for i in (0, 1)
+        ]}))
+        return dataset / "1.0"
+
     def test_g7_matrix_ratio_indexes_both_measured_fields(self) -> None:
         import struct
         from examples.validation import magnetoelastic_g7_melcher_rotational_birefringence as g7
@@ -438,18 +514,14 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             def write_metadata(axis, engine):
                 out = work / f"g7_matel_{axis}.zarr"
                 (out / "metadata.json").write_text(json.dumps({
+                    "status": "completed", "accepted_solver_steps": 1,
                     "execution_provenance": {"execution_engine": engine, "precision": "double", **provenance},
                 }))
                 metrics["shear_summaries"][axis] = {"status": "completed", "final_step": 1, "output_dir": str(out)}
 
             paths = {}
             for axis, field in (("z", 2.0), ("x", 4.0)):
-                group = work / f"g7_matel_{axis}.zarr" / "state.zarr"
-                dataset = group / "stages" / f"g7_matel_{axis}" / "fields" / "H_eff"
-                dataset.mkdir(parents=True)
-                (group / ".zgroup").write_text('{"zarr_format":2}')
-                paths[axis] = dataset / "0.0.0"
-                paths[axis].write_bytes(struct.pack("<3d", field, 0.0, 0.0))
+                paths[axis] = self._write_g7_shear(work / f"g7_matel_{axis}.zarr", field)
 
             write_metadata("z", "cpu_reference")
             write_metadata("x", "fdm_cpu_reference")
@@ -462,6 +534,13 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             runs = case["execution_receipt"]["runs"]
             self.assertEqual((runs["numerator"]["archive_key"], runs["numerator"]["execution_engine"]), ("g7_matel_z", "cpu_reference"))
             self.assertEqual((runs["denominator"]["archive_key"], runs["denominator"]["execution_engine"]), ("g7_matel_x", "fdm_cpu_reference"))
+            metrics["shear_summaries"]["x"]["final_step"] = 0
+            with self.assertRaises(ValueError):
+                g7._matrix_element_case(work, metrics, {})
+            metrics["shear_summaries"]["x"]["final_step"] = 1
+            paths["x"].write_bytes(struct.pack("<3d", 3.0, 0.0, 0.0))
+            with self.assertRaisesRegex(ValueError, "ratio"):
+                g7._matrix_element_case(work, metrics, {})
             paths["x"].write_bytes(struct.pack("<3d", -4.0, 0.0, 0.0))
             g7._matrix_element_case(work, metrics, archives)
             self.assertNotEqual(archives["g7_matel_x"], expected["g7_matel_x"])
@@ -507,7 +586,11 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                 model = "fdm_virieux_floquet_1d_" + ("gpu_cusolver_xgeev" if device == "gpu" else "cpu_mkl_zgeev")
                 provenance = dict(execution_engine=engine, precision="double", resolved_linear_solver=model if spectrum else None,
                                   execution_resolution=dict(resolved_execution=resolved, fallback_occurred=False))
-                (out / "metadata.json").write_text(json.dumps({"execution_provenance": provenance}))
+                if key.startswith("g7_matel_"):
+                    self._write_g7_shear(out, 2.0 if role == "z" else 4.0)
+                (out / "metadata.json").write_text(json.dumps({
+                    "status": "completed", "accepted_solver_steps": 1, "execution_provenance": provenance,
+                }))
                 summary = dict(status="completed", final_step=1, output_dir=str(out))
                 run = g7._direct_evidence(out, summary, device, role, spectral=spectrum)
                 if spectrum:
