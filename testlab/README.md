@@ -16,6 +16,14 @@ Hub sprawdzi właściciela środowiska, commit i stan wykonania. Gdy obliczenia
 nie ruszyły i zwolniono rezerwacje, Hub zleci provisionerowi sprzątanie
 tej próby. Status i historia próby pozostaną bez zmian.
 
+Przed podłączeniem wykonawcy do środowiska provisioner ponownie potwierdza
+dzierżawę w Hubie. Jeżeli Hub odrzuci przekazanie, provisioner zwalnia
+zasoby tej próby i zachowuje połączenia pozostałych prób. Gdy odpowiedź
+na przekazanie zaginie, pozostawia środowisko do uzgodnienia, ponieważ
+wykonawca mógł już zacząć obliczenia. Odczyty Git podczas sprawdzania
+środowisk i pobierania listy zmian odbywają się asynchronicznie, aby
+provisioner mógł w tym czasie odnawiać dzierżawy.
+
 ## Tryby wdrożenia
 
 1. **Centralny Hub natywnie na Windows (zalecane dla zespołu)**:

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { SlotPoolManager } from "../../../adapters/fullmag-provisioner/slot-pool.mjs";
+import { RefcountedNetworkRegistry } from "../../../adapters/fullmag-provisioner/network-attachments.mjs";
+import { executeBuildUpOrExecJob } from "../../../adapters/fullmag-provisioner/server.mjs";
 
 const sha = "a".repeat(40);
 const slotId = "valid-slot-1";
@@ -42,6 +44,125 @@ function fixture(t: TestContext, override: Record<string, unknown> = {}) {
   });
   return { pool, worktreePath, calls };
 }
+
+function handoff(t: TestContext, rejectAt: "heartbeat" | "complete" | "after-accept" | "lost-reply", peer = false) {
+  const { pool, worktreePath } = fixture(t);
+  const attempt = "att_late";
+  const worker = "runner-solver-1";
+  const network = project + "_fullmag";
+  const events: string[] = [];
+  const attemptToSlot = new Map<string, string>();
+  const networkRegistry = new RefcountedNetworkRegistry({
+    stateFile: path.join(path.dirname(path.dirname(worktreePath)), "networks.json"),
+    dockerExec: async (args: string[]) => {
+      events.push(args[1]!);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const start = () => executeBuildUpOrExecJob({
+    job_id: "prov_late", attempt_id: attempt, claimed_by: "prov-eos",
+    payload: { mode: "reuse_or_build", worker_id: worker, target_commit: sha, needs_frontend: false },
+  }, {
+    slotPool: pool, networkRegistry, attemptToSlot, jobHeartbeatMs: 60_000, runnerSolverContainer: worker,
+    execCmd: async (_bin: string, args: string[]) => {
+      const stdout = args[0] === "ps"
+        ? [project + "-backend-1", "Up (healthy)", "", project, network].join("\t")
+        : "";
+      if (args[0] === "exec") events.push(args.slice(2).join(" "));
+      return { exitCode: 0, stdout, stderr: "" };
+    },
+    portalRequest: async (route: string, body: { status?: string }) => {
+      const action = route.split("/").at(-1)!;
+      if (action !== "logs") events.push(body.status ?? action);
+      if (rejectAt === "lost-reply" && action === "complete") throw new Error("Connection reset");
+      if (action === rejectAt) {
+        if (peer) await networkRegistry.attach(worker, network, "att_other");
+        return { status: 409, data: { error: "Expired job" } };
+      }
+      return { status: 200, data: { ok: true } };
+    },
+    onBuildSettled: async () => {
+      events.push("settled");
+      if (rejectAt === "after-accept") throw new Error("Heartbeat unavailable after acceptance");
+    },
+  });
+  const refs = () => networkRegistry.getActiveAttempts(worker, network);
+  return { start, events, refs, pool, attemptToSlot };
+}
+
+test("startup preserves network owners when Docker cannot establish membership", async (t) => {
+  const { worktreePath } = fixture(t);
+  const stateFile = path.join(path.dirname(path.dirname(worktreePath)), "attachments.json");
+  const runner = "runner-solver-1", network = project + "_fullmag";
+  let reply = { exitCode: 0, stdout: "", stderr: "" };
+  const registry = () => new RefcountedNetworkRegistry({ stateFile, dockerExec: async () => reply });
+  const first = registry();
+  await first.attach(runner, network, "att_still_active");
+  const before = readFileSync(stateFile);
+  for (const result of [
+    { exitCode: 124, stdout: "", stderr: "timeout" },
+    { exitCode: 1, stdout: "", stderr: "Cannot connect to Docker" },
+    ...["not-json", "[]", "[{}]", '[{"Containers":null}]', '[{"Containers":{"id":{}}}]',
+      '[{"Name":"other","Containers":{}}]'].map(stdout => ({ exitCode: 0, stdout, stderr: "" })),
+  ]) {
+    reply = result;
+    const restarted = registry();
+    await restarted.reconcileOnStartup();
+    assert.deepEqual(restarted.getActiveAttempts(runner, network), ["att_still_active"]);
+    assert.deepEqual(readFileSync(stateFile), before);
+  }
+  reply = { exitCode: 0, stdout: JSON.stringify([{ Name: network, Containers: {} }]), stderr: "" };
+  await registry().reconcileOnStartup();
+  assert.deepEqual(registry().getActiveAttempts(runner, network), []);
+  await registry().attach(runner, network, "att_other");
+  reply = { exitCode: 1, stdout: "", stderr: "Error: No such network: " + network };
+  await registry().reconcileOnStartup();
+  assert.deepEqual(registry().getActiveAttempts(runner, network), []);
+});
+
+test("a lease rejected after building never attaches the runner or creates an execution directory", async (t) => {
+  const ctx = handoff(t, "heartbeat");
+  await assert.rejects(ctx.start(), /409/);
+  assert.deepEqual(ctx.events, ["heartbeat"]);
+  assert.deepEqual(ctx.refs(), []);
+  assert.equal(ctx.attemptToSlot.size, 0);
+  assert.equal(ctx.pool.getSlot(slotId)?.state, "warm_idle");
+});
+
+test("a rejected completion removes only the unaccepted checkout and its attachment", async (t) => {
+  for (const peer of [false, true]) {
+    const ctx = handoff(t, "complete", peer);
+    await assert.rejects(ctx.start(), /409/);
+    assert.ok(ctx.events.includes("connect"));
+    assert.ok(ctx.events.includes("rm -rf /tmp/testlab-ephemeral-att_late"));
+    assert.equal(ctx.events.includes("disconnect"), !peer);
+    assert.ok(!ctx.events.includes("settled") && !ctx.events.includes("failed"));
+    assert.deepEqual(ctx.refs(), peer ? ["att_other"] : []);
+    assert.equal(ctx.attemptToSlot.size, 0);
+    assert.equal(ctx.pool.getSlot(slotId)?.state, peer ? "leased" : "warm_idle");
+  }
+});
+
+test("an ambiguous reply preserves the lease for normal cleanup or reconciliation", async (t) => {
+  const ctx = handoff(t, "lost-reply");
+  await assert.rejects(ctx.start(), { code: "CHECKOUT_HANDOFF_UNKNOWN" });
+  assert.equal(ctx.pool.getSlot(slotId)?.state, "leased");
+  assert.equal(ctx.attemptToSlot.get("att_late"), slotId);
+  assert.deepEqual(ctx.refs(), ["att_late"]);
+  assert.ok(!ctx.events.includes("failed") && !ctx.events.includes("settled"));
+  assert.ok(!ctx.events.some(event => event.startsWith("rm ")));
+});
+
+test("a failed inventory refresh cannot roll back a checkout accepted by the Hub", async (t) => {
+  const ctx = handoff(t, "after-accept");
+  const result = await ctx.start();
+  assert.equal(result.slot_id, slotId);
+  assert.ok(ctx.events.includes("ready") && ctx.events.includes("settled"));
+  assert.ok(!ctx.events.includes("failed"));
+  assert.deepEqual(ctx.refs(), ["att_late"]);
+  assert.equal(ctx.attemptToSlot.get("att_late"), slotId);
+  assert.equal(ctx.pool.getSlot(slotId)?.state, "leased");
+});
 
 test("pinned FDM GPU uses the registered Compose project and the same SHA for a warm CPU run", async (t) => {
   const { pool, calls } = fixture(t);

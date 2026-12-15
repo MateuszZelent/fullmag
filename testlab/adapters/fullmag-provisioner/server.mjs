@@ -384,30 +384,33 @@ export function detectHostGpus() {
   return { gpu_available: devices.length > 0, gpu_label: formatGpuDevicesLabel(devices), gpu_devices: devices };
 }
 
-function inspectCheckoutGitState(wtPath, headSha) {
+// Inventory can scan many checkouts while a build holds a time-limited Hub lease.
+// Keep the reads serial, but let the event loop deliver heartbeats between them.
+function readInventoryCommand(bin, args, timeout, maxBuffer = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, {
+      encoding: "utf8", timeout, maxBuffer,
+      ...(bin === "git" ? { env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } } : {}),
+    }, (error, stdout) => error ? reject(error) : resolve(stdout));
+  });
+}
+
+async function inspectCheckoutGitState(wtPath, headSha) {
   let commitDate = null;
   let dirty = false;
   let snapshotSha = null;
   try {
-    commitDate = execFileSync("git", ["-C", wtPath, "show", "-s", "--format=%cI", "HEAD"], {
-      encoding: "utf8",
-      timeout: 5000,
-    }).trim() || null;
+    commitDate = (await readInventoryCommand(
+      "git", ["-C", wtPath, "show", "-s", "--format=%cI", "HEAD"], 5000,
+    )).trim() || null;
   } catch {
     // Ignore
   }
   try {
-    const statusOut = execFileSync("git", ["-C", wtPath, "status", "--porcelain"], {
-      encoding: "utf8",
-      timeout: 6000,
-    });
+    const statusOut = await readInventoryCommand("git", ["-C", wtPath, "status", "--porcelain"], 6000);
     dirty = statusOut.trim().length > 0;
     if (dirty) {
-      const diffOut = execFileSync("git", ["-C", wtPath, "diff", "HEAD"], {
-        encoding: "utf8",
-        timeout: 8000,
-        maxBuffer: 8 * 1024 * 1024,
-      });
+      const diffOut = await readInventoryCommand("git", ["-C", wtPath, "diff", "HEAD"], 8000, 8 * 1024 * 1024);
       snapshotSha = createHash("sha256")
         .update(`${headSha}\0${statusOut}\0${diffOut}`, "utf8")
         .digest("hex");
@@ -522,14 +525,13 @@ async function removeCleanEvalWorktree(evalDir, { repoDir, execCmd, withGitLock,
   });
 }
 
-function discoverRegisteredCheckouts(repoDir = mainRepo, nodeId = NODE_ID) {
-  const containers = listDockerContainers();
+async function discoverRegisteredCheckouts(repoDir = mainRepo, nodeId = NODE_ID) {
+  const containers = parseDockerPsOutput(
+    await readInventoryCommand("docker", DOCKER_PS_FORMAT_ARGS, 8000).catch(() => ""),
+  );
   let raw = "";
   try {
-    raw = execFileSync("git", ["-C", repoDir, "worktree", "list", "--porcelain"], {
-      encoding: "utf8",
-      timeout: 8000,
-    });
+    raw = await readInventoryCommand("git", ["-C", repoDir, "worktree", "list", "--porcelain"], 8000);
   } catch {
     return [];
   }
@@ -575,7 +577,7 @@ function discoverRegisteredCheckouts(repoDir = mainRepo, nodeId = NODE_ID) {
           c.name.startsWith(`${expectedPrefix}-`)),
     );
 
-    const gitState = inspectCheckoutGitState(wtPath, headSha);
+    const gitState = await inspectCheckoutGitState(wtPath, headSha);
     checkouts.push({
       checkout_id: checkoutId,
       label: isMain ? `master (${branch})` : `${checkoutId} (${branch})`,
@@ -1487,6 +1489,26 @@ async function executeReconcileJob(job, ctx) {
   }
 }
 
+// A transport failure after POST /complete can mean that the worker already
+// owns this slot. Only an explicit refusal permits local rollback at that point.
+async function confirmCheckout(ctx, jobId, action, body) {
+  let response;
+  try {
+    response = await ctx.portalRequest(
+      `/api/provisioner/jobs/${encodeURIComponent(jobId)}/${action}`, body,
+      { signal: AbortSignal.timeout(30_000) },
+    );
+  } catch (error) {
+    if (action !== "complete") throw error;
+  }
+  if (response?.status === 200 && response.data?.ok === true) return;
+  const refused = response?.status === 409 || response?.status === 404;
+  const code = refused ? "CHECKOUT_LEASE_REJECTED"
+    : action === "complete" ? "CHECKOUT_HANDOFF_UNKNOWN" : "CHECKOUT_LEASE_UNCONFIRMED";
+  const reason = response ? `HTTP ${response.status}` : "brak odpowiedzi";
+  throw Object.assign(new Error(`Hub nie potwierdził operacji ${action} dla zadania ${jobId} (${reason}).`), { code });
+}
+
 export async function executeBuildUpOrExecJob(job, ctx) {
   const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
   const mode = String(job.mode ?? payload.mode ?? "reuse_or_build").trim();
@@ -1698,7 +1720,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         throw new Error(`Nieprawidłowa konfiguracja repo_suite (image='${image}', cmd_len=${cmd.length}).`);
       }
 
-      const checkouts = discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId);
+      const checkouts = await discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId);
       let target = checkouts.find((c) => c.checkout_id === checkoutId);
       let createdEvalDir = null;
 
@@ -1723,7 +1745,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
             path: createdEvalDir,
             branch: "detached",
             commit_sha: targetCommit,
-            ...inspectCheckoutGitState(createdEvalDir, targetCommit),
+            ...(await inspectCheckoutGitState(createdEvalDir, targetCommit)),
           };
         }
       }
@@ -1862,10 +1884,14 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         forceRebuild: mode === "rebuild",
       });
       ctx.attemptToSlot.set(attemptKey, lease.slotId);
+      const backendContainer = `${lease.composeProject}-backend-1`;
+      const ephemeralDir = buildEphemeralDir(attemptKey);
+      let workspaceCreated = false;
 
       try {
+        // The build may have outlived its job. Check ownership before attaching a runner.
+        await confirmCheckout(ctx, job.job_id, "heartbeat", { claimed_by: claimedBy, lease_ttl_s: 120 });
         const containers = await listDockerContainersAsync(ctx.execCmd);
-        const backendContainer = `${lease.composeProject}-backend-1`;
         const frontendName = `${lease.composeProject}-frontend-1`;
         const matchedBackend = containers.find(c => c.project === lease.composeProject && c.name === backendContainer);
         const matchedFrontend = containers.find(c => c.project === lease.composeProject && c.name === frontendName);
@@ -1879,8 +1905,8 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         }
         const frontendPort = matchedFrontend?.frontendPort ?? null;
 
-        const ephemeralDir = buildEphemeralDir(attemptKey);
         await createEphemeralWorkspaceInContainerAsync(backendContainer, ephemeralDir, ctx.execCmd);
+        workspaceCreated = true;
         pushLog(
           `[PROVISIONER] Przygotowano katalog efemeryczny ${ephemeralDir} na slocie ${lease.slotId} (${backendContainer}).`,
           "system",
@@ -1899,7 +1925,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
           : backendApiUrl;
 
         const gitState = existsSync(lease.worktreePath)
-          ? inspectCheckoutGitState(lease.worktreePath, targetCommit)
+          ? await inspectCheckoutGitState(lease.worktreePath, targetCommit)
           : {
               commit_date: null,
               dirty: false,
@@ -1928,14 +1954,21 @@ export async function executeBuildUpOrExecJob(job, ctx) {
           attached_network: frontendNetwork,
           attached_container: runnerContainer,
         };
-        await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
-          claimed_by: claimedBy,
-          status: "ready",
-          result,
-        });
-        await ctx.onBuildSettled?.();
+        await confirmCheckout(ctx, job.job_id, "complete", { claimed_by: claimedBy, status: "ready", result });
+        // The Hub has acknowledged ownership. A refresh failure cannot undo that transfer.
+        try {
+          await ctx.onBuildSettled?.();
+        } catch {
+          console.warn(JSON.stringify({ event: "testlab.fullmag_provisioner.refresh_failed", job_id: job.job_id }));
+        }
         return result;
       } catch (postAcquireErr) {
+        if (postAcquireErr?.code === "CHECKOUT_HANDOFF_UNKNOWN") throw postAcquireErr;
+        if (workspaceCreated && postAcquireErr?.code === "CHECKOUT_LEASE_REJECTED") {
+          await cleanupEphemeralWorkspaceInContainerAsync(backendContainer, ephemeralDir, ctx.execCmd).catch(() => {
+            console.warn(JSON.stringify({ event: "testlab.fullmag_provisioner.workspace_cleanup_failed", job_id: job.job_id }));
+          });
+        }
         if (ctx.attemptToSlot.get(attemptKey) === lease.slotId) {
           ctx.attemptToSlot.delete(attemptKey);
         }
@@ -1961,7 +1994,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
     }
 
     // Explicit registered developer checkout (`active_worktree` / `master` without pinned `target_commit`)
-    const checkouts = discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId);
+    const checkouts = await discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId);
     const target = checkouts.find((c) => c.checkout_id === checkoutId);
     if (!target) {
       throw new Error(
@@ -2078,7 +2111,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         throw new Error(`Launcher Fullmag docker_dev.py zakończył się kodem ${exitCode}.`);
       }
 
-      const refreshed = discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId).find(
+      const refreshed = (await discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId)).find(
         (c) => c.checkout_id === target.checkout_id,
       );
       frontendPort = refreshed?.frontend_port ?? frontendPort;
@@ -2162,6 +2195,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const code = typeof err?.code === "string" ? err.code : "PROVISIONER_BUILD_FAILED";
+    if (code === "CHECKOUT_HANDOFF_UNKNOWN" || code === "CHECKOUT_LEASE_REJECTED") throw err;
     pushLog(`[PROVISIONER] BŁĄD: ${message}`, "stderr");
     await flushLogs();
     await ctx
@@ -2406,10 +2440,7 @@ let lastPublishedRefsHash = null;
 
 async function publishLocalRemoteSnapshot(portalRequest, repoDir = mainRepo) {
   try {
-    const lsRaw = execFileSync("git", ["-C", repoDir, "ls-remote", "--heads", "origin"], {
-      encoding: "utf8",
-      timeout: 15_000,
-    });
+    const lsRaw = await readInventoryCommand("git", ["-C", repoDir, "ls-remote", "--heads", "origin"], 15_000);
     const refs = [];
     for (const line of lsRaw.split(/\r?\n/)) {
       const m = line.trim().match(/^([0-9a-f]{40})\s+refs\/heads\/(.+)$/i);
@@ -2438,19 +2469,14 @@ async function publishLocalRemoteSnapshot(portalRequest, repoDir = mainRepo) {
         continue;
       }
       try {
-        const counts = execFileSync(
-          "git",
-          ["-C", repoDir, "rev-list", "--left-right", "--count", `${pair.base_sha}...${pair.head_sha}`],
-          { encoding: "utf8", timeout: 8000 },
-        ).trim();
+        const range = `${pair.base_sha}...${pair.head_sha}`;
+        const counts = (await readInventoryCommand(
+          "git", ["-C", repoDir, "rev-list", "--left-right", "--count", range], 8000,
+        )).trim();
         const [behindRaw, aheadRaw] = counts.split(/\s+/);
         const behindBy = Number(behindRaw || 0);
         const aheadBy = Number(aheadRaw || 0);
-        const filesRaw = execFileSync(
-          "git",
-          ["-C", repoDir, "diff", "--name-only", `${pair.base_sha}...${pair.head_sha}`],
-          { encoding: "utf8", timeout: 8000 },
-        );
+        const filesRaw = await readInventoryCommand("git", ["-C", repoDir, "diff", "--name-only", range], 8000);
         const changedFiles = filesRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         const status =
           aheadBy === 0 && behindBy === 0
@@ -2490,6 +2516,7 @@ export async function runProvisioner() {
       ? Math.min(6, Math.max(2, Math.trunc(rawMaxSlots)))
       : Math.min(6, Math.max(2, gpuInfo.gpu_devices.length));
 
+  let startupCheckouts = await discoverRegisteredCheckouts(mainRepo, NODE_ID);
   console.log(
     JSON.stringify({
       event: "testlab.fullmag_provisioner.started",
@@ -2503,7 +2530,7 @@ export async function runProvisioner() {
       gpu_label: gpuInfo.gpu_label,
       gpu_count: gpuInfo.gpu_devices.length,
       gpu_devices: gpuInfo.gpu_devices,
-      checkouts_found: discoverRegisteredCheckouts(mainRepo, NODE_ID).length,
+      checkouts_found: startupCheckouts.length,
     }),
   );
 
@@ -2514,6 +2541,8 @@ export async function runProvisioner() {
     if (heartbeatPromise) {
       if (!force) return;
       await heartbeatPromise.catch(() => {});
+      // Another build settling at the same time may already have started a fresh scan.
+      if (heartbeatPromise) return heartbeatPromise;
     }
     const run = (async () => {
       const now = Date.now();
@@ -2521,7 +2550,9 @@ export async function runProvisioner() {
         gpuInfo = detectHostGpus();
         lastGpuProbe = now;
       }
-      const checkouts = discoverRegisteredCheckouts(mainRepo, NODE_ID).map(
+      const inventory = startupCheckouts ?? await discoverRegisteredCheckouts(mainRepo, NODE_ID);
+      startupCheckouts = null;
+      const checkouts = inventory.map(
         ({
           frontend_container: _fc,
           backend_container: _bc,
@@ -2585,10 +2616,18 @@ export async function runProvisioner() {
     );
   });
 
-  await publishLocalRemoteSnapshot(portalRequest, mainRepo);
-  const remoteSnapshotTimer = setInterval(() => {
-    publishLocalRemoteSnapshot(portalRequest, mainRepo).catch(() => {});
-  }, 60_000);
+  let publishingSnapshot = false;
+  async function refreshRemoteSnapshot() {
+    if (publishingSnapshot) return;
+    publishingSnapshot = true;
+    try {
+      await publishLocalRemoteSnapshot(portalRequest, mainRepo);
+    } finally {
+      publishingSnapshot = false;
+    }
+  }
+  void refreshRemoteSnapshot();
+  const remoteSnapshotTimer = setInterval(refreshRemoteSnapshot, 60_000);
   remoteSnapshotTimer.unref?.();
 
   try {
