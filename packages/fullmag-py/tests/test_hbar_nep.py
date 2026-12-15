@@ -120,6 +120,23 @@ class HBARSHLayerTests(unittest.TestCase):
             self.assertLess(root.scaled_residual, 1.0e-9)
             self.assertAlmostEqual(root.value.imag, 0.0, delta=acoustic * 1.0e-9)
 
+    def test_coupling_rejects_the_neighboring_acoustic_branch(self) -> None:
+        for k_parallel in (0.0, 7.0e3):
+            layer = HBARSHLayer(5170.0, 3500.0, 500.0e-6, parallel_wave_number_rad_m=k_parallel)
+            first = layer.unloaded_acoustic_frequency_rad_s(1)
+            second = layer.unloaded_acoustic_frequency_rad_s(2)
+            coupled = HBARHybridOscillatorPencil(layer, second, 1, 2.0e-3 * first**2)
+            uncoupled = HBARHybridOscillatorPencil(layer, second, 1, 0.0)
+            for sign in (-1, 1):
+                with self.subTest(k_parallel=k_parallel, sign=sign):
+                    self.assertTrue(np.all(np.isfinite(coupled.matrix(sign * first))))
+                    self.assertTrue(np.all(np.isfinite(uncoupled.matrix(sign * second))))
+                    center = sign * second
+                    width = 0.01 * second
+                    window = ComplexRectangle(center - width, center + width, -width, width)
+                    with self.assertRaisesRegex(ValueError, "acoustic branch"):
+                        solve_beyn_contour(coupled.matrix, window)
+
     def test_hybrid_acoustic_slope_normalization_includes_sheet_mass(self) -> None:
         layer = HBARSHLayer(5170.0, 3500.0, 500.0e-6, surface_mass_kg_m2=0.03)
         acoustic = layer.unloaded_acoustic_frequency_rad_s(1)
@@ -247,7 +264,8 @@ class HBARSHLayerTests(unittest.TestCase):
         thickness = 500.0e-6
         unloaded = HBARSHLayer(density, speed, thickness, bottom_boundary="clamped")
         unloaded_frequency = unloaded.unloaded_acoustic_frequency_rad_s(0)
-        self.assertGreater(unloaded.dynamic_stiffness_pa_per_m(0.0).real, 0.0)
+        static = density * speed**2 / thickness
+        self.assertAlmostEqual(unloaded.impedance_pa_per_m(0.0).real / static, 1.0, delta=1.0e-14)
 
         mass = 0.03
         loaded = HBARSHLayer(
@@ -265,7 +283,11 @@ class HBARSHLayerTests(unittest.TestCase):
             quadrature_points=96,
         )
         self.assertEqual(len(result.roots), 1, result)
-        self.assertLess(result.roots[0].value.real, unloaded_frequency)
+        root = result.roots[0].value
+        self.assertLess(root.real, unloaded_frequency)
+        # Exact fixed-free rod loaded by a sheet mass, independent of the transfer code.
+        q = root / speed
+        self.assertLess(abs(1.0 / cmath.tan(q * thickness) - mass * q / density), 2.0e-9)
 
         lossy = HBARSHLayer(
             density, speed, thickness, kelvin_voigt_time_s=1.0e-10,
@@ -310,6 +332,61 @@ class HBARSHLayerTests(unittest.TestCase):
                     rtol=0.0, atol=1.0e-3,
                 )
 
+    def test_shifted_exponential_has_no_contour_root(self) -> None:
+        for center in (0.0, 1.0e9):
+            with self.subTest(center=center):
+                window = ComplexRectangle(center - 1.0, center + 1.0, -1.0, 1.0)
+                result = solve_beyn_contour(
+                    lambda z: np.array([[np.exp(12.0 * (z - center))]]),
+                    window,
+                    residual_tolerance=1.0e-10,
+                )
+                self.assertEqual(result.roots, ())
+
+    def test_default_probes_recover_more_than_sixteen_independent_roots(self) -> None:
+        expected = np.linspace(-0.8, 0.8, 17)
+        window = ComplexRectangle(-1.0, 1.0, -1.0, 1.0)
+        result = solve_beyn_contour(lambda z: np.diag(z - expected), window)
+        self.assertEqual(result.contour_rank, len(expected))
+        np.testing.assert_allclose([r.value for r in result.roots], expected, rtol=0.0, atol=1e-9)
+
+    def test_independent_equation_scaling_preserves_both_modes(self) -> None:
+        window = ComplexRectangle(-1.0, 1.0, -1.0, 1.0)
+        mix = np.array([[1.0, -1.0], [1.0, 1.0]])
+        for scale in (1.0e-16, 1.0e16):
+            units = np.diag([scale, 1.0])
+            for side in ("rows", "columns"):
+                with self.subTest(scale=scale, side=side):
+                    def pencil(z):
+                        diagonal = np.diag([z - 0.2, z + 0.2])
+                        if side == "rows":
+                            return units @ mix @ diagonal
+                        return diagonal @ mix @ units
+
+                    result = solve_beyn_contour(pencil, window)
+                    self.assertEqual(result.contour_rank, 2)
+                    np.testing.assert_allclose(
+                        [r.value for r in result.roots], [-0.2, 0.2], rtol=0.0, atol=1.0e-10,
+                    )
+
+    def test_weak_hbar_doublet_survives_window_and_quadrature_changes(self) -> None:
+        layer = HBARSHLayer(5170.0, 3500.0, 500.0e-6)
+        omega = layer.unloaded_acoustic_frequency_rad_s(1)
+        coupling = 1.0e-9 * omega**2
+        pencil = HBARHybridOscillatorPencil(layer, omega, 1, coupling)
+        # Both diagonals have slope -2 omega at degeneracy. Check the
+        # splitting itself, not just the frequencies relative to the carrier.
+        expected = coupling / (2.0 * omega)
+        for width in (0.01 * omega, 0.1 * omega):
+            window = ComplexRectangle(omega - width, omega + width, -width, width)
+            for points in (64, 128):
+                with self.subTest(width=width, points=points):
+                    result = solve_beyn_contour(pencil.matrix, window, quadrature_points=points)
+                    self.assertEqual(len(result.roots), 2)
+                    np.testing.assert_allclose(
+                        [r.value - omega for r in result.roots], [-expected, expected],
+                        rtol=0.0, atol=16 * np.spacing(omega),
+                    )
 
     def test_refiner_rejects_matrix_shape_change(self) -> None:
         contour = ComplexRectangle(-1.0, 1.0, -1.0, 1.0)

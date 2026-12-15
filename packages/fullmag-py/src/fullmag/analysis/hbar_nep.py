@@ -205,8 +205,18 @@ class HBARHybridOscillatorPencil:
         return 2.0 * ((-1.0) ** index) * reference_mass / modal_slope_mass
 
     def matrix(self, omega_rad_s: complex) -> np.ndarray:
-        """Evaluate the exact 2x2 holomorphic reference matrix at complex omega."""
+        """Evaluate the pencil in the selected acoustic branch for nonzero coupling."""
         omega = _finite_complex(omega_rad_s, "omega_rad_s")
+        if self.coupling_rad2_s2 != 0.0:
+            # The transfer slope alternates sign between overtones. The fixed
+            # coupling normalization is local to the two adjacent lossless DtN poles.
+            n = self.acoustic_mode_index
+            k = self.layer.parallel_wave_number_rad_m
+            spacing = pi / self.layer.thickness_m
+            lower = self.layer.shear_speed_m_s * np.hypot(k, (n - 0.5) * spacing)
+            upper = self.layer.shear_speed_m_s * np.hypot(k, (n + 0.5) * spacing)
+            if not lower < abs(omega.real) < upper:
+                raise ValueError("coupled HBAR frequency lies outside the selected acoustic branch")
         magnetic = (
             self.magnetic_frequency_rad_s**2
             - omega * omega
@@ -262,7 +272,14 @@ class ComplexRectangle:
         """Return midpoint-trapezoid nodes and normalized dz/(2*pi*i) weights."""
         if not isinstance(points, int) or isinstance(points, bool) or points < 8 or points % 4:
             raise ValueError("quadrature_points must be an integer >= 8 and divisible by 4")
-        points_per_edge = points // 4
+        count = points // 4
+        fractions = (np.arange(count, dtype=np.float64) + 0.5) / count
+        return self._edge_quadrature(fractions, np.full(count, 1.0 / count))
+
+    def _edge_quadrature(
+        self, fractions: np.ndarray, weights: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Map one rule on [0, 1] to the four counterclockwise edges."""
         corners = (
             complex(self.real_min, self.imag_min),
             complex(self.real_max, self.imag_min),
@@ -270,15 +287,10 @@ class ComplexRectangle:
             complex(self.real_min, self.imag_max),
             complex(self.real_min, self.imag_min),
         )
-        nodes: list[complex] = []
-        weights: list[complex] = []
-        fractions = (np.arange(points_per_edge, dtype=np.float64) + 0.5) / points_per_edge
-        for start, end in zip(corners, corners[1:]):
-            edge = end - start
-            nodes.extend(start + edge * fraction for fraction in fractions)
-            weight = edge / (2.0j * pi * points_per_edge)
-            weights.extend(weight for _ in range(points_per_edge))
-        return np.asarray(nodes, dtype=np.complex128), np.asarray(weights, dtype=np.complex128)
+        edges = np.diff(corners)[:, None]
+        nodes = np.asarray(corners[:-1])[:, None] + edges * fractions
+        contour_weights = edges * weights / (2.0j * pi)
+        return nodes.ravel(), contour_weights.ravel()
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +318,37 @@ def _matrix_value(matrix_function: MatrixFunction, value: complex, expected_size
     return matrix
 
 
+def _equilibrate(
+    matrix_function: MatrixFunction, contour: ComplexRectangle,
+) -> tuple[MatrixFunction, int]:
+    """Choose constant row and column scales so the pencil stays holomorphic."""
+    midpoints, _ = contour._edge_quadrature(np.array([0.5]), np.array([1.0]))
+    envelope = np.abs(_matrix_value(matrix_function, midpoints[0]))
+    size = envelope.shape[0]
+    for point in midpoints[1:]:
+        np.maximum(envelope, np.abs(_matrix_value(matrix_function, point, size)), out=envelope)
+    rows = np.max(envelope, axis=1, keepdims=True)
+    if not np.all(np.isfinite(rows)):
+        raise ValueError("matrix magnitude overflowed during contour equilibration")
+    if np.any(rows == 0.0):
+        raise ValueError("contour intersects a singular matrix value")
+    columns = np.max(envelope / rows, axis=0)
+    if np.any(columns == 0.0):
+        raise ValueError("contour intersects a singular matrix value")
+
+    def balanced(value: complex) -> np.ndarray:
+        # Validate before broadcasting: an invalid 1x1 callback must not
+        # silently expand to the expected dimension.
+        matrix = _matrix_value(matrix_function, value, size)
+        with np.errstate(over="raise", divide="raise", invalid="raise"):
+            try:
+                return matrix / rows / columns
+            except FloatingPointError as error:
+                raise ValueError("matrix scaling failed during contour equilibration") from error
+
+    return balanced, size
+
+
 @dataclass(frozen=True, slots=True)
 class _RefinedCandidate:
     root: BeynRoot
@@ -330,7 +373,6 @@ def _refine_root(
     contour: ComplexRectangle,
     residual_tolerance: float,
     max_iterations: int,
-    expected_size: int,
 ) -> _RefinedCandidate:
     value = complex(initial)
     frequency_scale = max(contour.real_span, contour.imag_span, 1.0)
@@ -340,7 +382,7 @@ def _refine_root(
     def evaluate(candidate: complex):
         if not _strictly_inside(contour, candidate):
             return None
-        matrix_value = _matrix_value(matrix_function, candidate, expected_size)
+        matrix_value = matrix_function(candidate)
         real_margin = min(
             candidate.real - contour.real_min,
             contour.real_max - candidate.real,
@@ -352,10 +394,7 @@ def _refine_root(
         actual_step = (plus_point - minus_point).real
         if step <= 0.0 or actual_step <= 0.0:
             return None
-        derivative_value = (
-            _matrix_value(matrix_function, plus_point, expected_size)
-            - _matrix_value(matrix_function, minus_point, expected_size)
-        ) / actual_step
+        derivative_value = (matrix_function(plus_point) - matrix_function(minus_point)) / actual_step
         left_vectors, singular_values, right_adjoint = np.linalg.svd(matrix_value, full_matrices=False)
         left = left_vectors[:, -1]
         right = right_adjoint.conj().T[:, -1]
@@ -379,10 +418,11 @@ def _refine_root(
             candidate.imag - contour.imag_min,
             contour.imag_max - candidate.imag,
         )
-        uncertainty_limit = min(
-            residual_tolerance * max(abs(candidate), frequency_scale),
-            0.25 * boundary_distance,
-        )
+        # A large carrier frequency must not make an appreciable fraction
+        # of a narrow window acceptable as an absolute Newton correction.
+        location_tolerance = residual_tolerance * min(contour.real_span, contour.imag_span)
+        roundoff = 8.0 * np.finfo(float).eps * max(abs(candidate), frequency_scale)
+        uncertainty_limit = min(max(location_tolerance, roundoff), 0.25 * boundary_distance)
         derivative_conditioned = directional_condition > derivative_condition_tolerance
         localized = uncertainty <= uncertainty_limit
         return (
@@ -513,7 +553,10 @@ def solve_beyn_contour(
     """Find simple nonlinear eigenvalues inside a contour using Beyn moments.
 
     The solver evaluates the exact supplied matrix function; it does not fit a
-    rational model. The probe dimension bounds the recoverable root count.
+    rational model. By default the small dense problem uses a full probe
+    basis. Even then the zeroth moment need not span every root direction.
+    The Gauss-Legendre rule is applied on each edge. Constant row and column
+    scaling is shared by the moments, Newton steps and reported residuals.
     Candidates are refined by a projected Newton step and returned only when
     the scaled singular-value residual, directional derivative, and estimated
     root-location uncertainty pass their checks. Finite-difference probes and
@@ -533,11 +576,9 @@ def solve_beyn_contour(
     if not isinstance(max_refinement_iterations, int) or isinstance(max_refinement_iterations, bool) or max_refinement_iterations < 1:
         raise ValueError("max_refinement_iterations must be a positive integer")
 
-    nodes, weights = contour.midpoint_contour(quadrature_points)
-    first_matrix = _matrix_value(matrix_function, complex(nodes[0]))
-    size = first_matrix.shape[0]
+    balanced, size = _equilibrate(matrix_function, contour)
     if probe_count is None:
-        probes = min(size, 16)
+        probes = size
     else:
         if not isinstance(probe_count, int) or isinstance(probe_count, bool) or not 1 <= probe_count <= size:
             raise ValueError("probe_count must be an integer between 1 and matrix size")
@@ -551,18 +592,24 @@ def solve_beyn_contour(
             + 1j * generator.standard_normal((size, probes))
         ) / np.sqrt(2.0)
 
+    abscissae, weights = np.polynomial.legendre.leggauss(quadrature_points // 4)
+    nodes, weights = contour._edge_quadrature(0.5 * (1.0 + abscissae), 0.5 * weights)
+    center = complex(
+        contour.real_min + 0.5 * contour.real_span,
+        contour.imag_min + 0.5 * contour.imag_span,
+    )
     moment_zero = np.zeros((size, probes), dtype=np.complex128)
     moment_one = np.zeros_like(moment_zero)
     cancellation_scale = 0.0
     for value, weight in zip(nodes, weights):
-        matrix = _matrix_value(matrix_function, complex(value), size)
+        matrix = balanced(complex(value))
         try:
             response = np.linalg.solve(matrix, probe)
         except np.linalg.LinAlgError as error:
             raise ValueError("contour intersects a singular matrix value") from error
         weighted_response = weight * response
         moment_zero += weighted_response
-        moment_one += value * weighted_response
+        moment_one += (value - center) * weighted_response
         cancellation_scale += abs(weight) * float(np.linalg.norm(response, ord=2))
 
     left_vectors, singular_values, right_adjoint = np.linalg.svd(moment_zero, full_matrices=False)
@@ -576,19 +623,18 @@ def solve_beyn_contour(
     left = left_vectors[:, :rank]
     right = right_adjoint.conj().T[:, :rank]
     reduced = left.conj().T @ moment_one @ right @ np.diag(1.0 / singular_values[:rank])
-    projected_values = np.linalg.eigvals(reduced)
+    projected_values = center + np.linalg.eigvals(reduced)
     refined: list[_RefinedCandidate] = []
     frequency_scale = max(contour.real_span, contour.imag_span, 1.0)
     for candidate in projected_values:
         if not _strictly_inside(contour, complex(candidate)):
             continue
         refined_candidate = _refine_root(
-            matrix_function,
+            balanced,
             complex(candidate),
             contour=contour,
             residual_tolerance=residual_tolerance,
             max_iterations=max_refinement_iterations,
-            expected_size=size,
         )
         if not refined_candidate.certified:
             continue

@@ -213,7 +213,8 @@
         "hbar-mass"
       ],
       "sources": [
-        "hbar-hybrid-pencil"
+        "hbar-hybrid-pencil",
+        "hbar-local-coupling-test"
       ]
     },
     {
@@ -230,7 +231,10 @@
         "hbar-Sigma"
       ],
       "sources": [
-        "hbar-beyn"
+        "hbar-beyn",
+        "hbar-probe-test",
+        "hbar-balance-test",
+        "hbar-doublet-test"
       ]
     },
     {
@@ -252,6 +256,7 @@
       ],
       "sources": [
         "hbar-beyn",
+        "hbar-window-test",
         "hbar-refinement-scale-test",
         "hbar-directional-certification-test",
         "hbar-close-root-test",
@@ -964,6 +969,36 @@
       "path": "examples/validation/fem_dispersive_nep_hbar_cpu_reference.py",
       "symbol": "main",
       "responsibility": "Uruchamialny CPU-only przykład dokładnego HBAR reference NEP, poza native FEM."
+    },
+    {
+      "id": "hbar-window-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_shifted_exponential_has_no_contour_root",
+      "responsibility": "Odrzuca pozorne zero funkcji wykładniczej w wąskim oknie daleko od początku układu."
+    },
+    {
+      "id": "hbar-probe-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_default_probes_recover_more_than_sixteen_independent_roots",
+      "responsibility": "Odzyskuje 17 niezależnych pierwiastków przy domyślnej bazie."
+    },
+    {
+      "id": "hbar-balance-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_independent_equation_scaling_preserves_both_modes",
+      "responsibility": "Kontroluje rząd i wartości własne po zmianie skali wiersza lub kolumny."
+    },
+    {
+      "id": "hbar-doublet-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_weak_hbar_doublet_survives_window_and_quadrature_changes",
+      "responsibility": "Porównuje rozszczepienie słabego sprzężenia przy zmianie okna i kwadratury."
+    },
+    {
+      "id": "hbar-local-coupling-test",
+      "path": "packages/fullmag-py/tests/test_hbar_nep.py",
+      "symbol": "test_coupling_rejects_the_neighboring_acoustic_branch",
+      "responsibility": "Sprawdza granice pasma znormalizowanej gałęzi HBAR oraz zachowanie transferu bez sprzężenia."
     },
     {
       "id": "hbar-refinement-scale-test",

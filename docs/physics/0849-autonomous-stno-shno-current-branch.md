@@ -43,16 +43,25 @@ Przykładowy model Slonczewskiego v2 używany przez callback ma postać
 \boldsymbol\tau_{\rm CPP} &=
 D\,\mathbf m\times(\mathbf m\times\mathbf p)
 +F\,\mathbf m\times\mathbf p,\\
-D&=\frac{J_{\rm dc}\hbar\gamma_0}{e\mu_0 M_s t_{\rm F}}
+D&=\frac{J_{\rm dc}w_J\hbar\gamma_0}{e\mu_0 M_s t_{\rm F}}
   \frac{g+\alpha\epsilon'}{1+\alpha^2},
 \qquad
-F=\frac{J_{\rm dc}\hbar\gamma_0}{e\mu_0 M_s t_{\rm F}}
+F=\frac{J_{\rm dc}w_J\hbar\gamma_0}{e\mu_0 M_s t_{\rm F}}
   \frac{\epsilon'-\alpha g}{1+\alpha^2},\\
 g&=\frac{P\lambda^2}{(\lambda^2+1)+(\lambda^2-1)\mathbf m\cdot\mathbf p}.
 \end{aligned}
 ```
 
-$J_{\rm dc}$ jest podpisany zgodnie z konwencją osi stosowaną przez wywołującego; callback nie bierze wartości bezwzględnej i nie odwraca jej po cichu. Helper <code>SlonczewskiCPP</code> realizuje tę postać v2 z jednolitym albo lokalnym $M_s$, parametrami $t_{\rm F},\mathbf p,P,\lambda,\epsilon'$ oraz profilem <code>drive_weights</code>, który mnoży $J_{\rm dc}$ element po elemencie bez renormalizacji. Wagi są bezwymiarowe, należą do $[0,1]$ i co najmniej jedna jest aktywna. Dla SHNO callback <code>SpinHallSOT</code> stosuje jawny moment
+W referencji <code>SlonczewskiCPP</code> parametr $P$ to iloczyn
+<code>degree</code> i <code>polarization_efficiency</code>. W natywnym
+kernelu FEM v2 jego odpowiednikiem jest jedna wartość <code>ctx.stt.degree</code>.
+Ten czynnik wchodzi tylko do $g$. Nie mnoży niezależnego $\epsilon'$.
+Profil <code>drive_weights</code> skaluje lokalnie oba człony przez
+$J_{\rm dc}w_J$ z zachowaniem znaku prądu. Wagi są bezwymiarowe,
+należą do $[0,1]$ i co najmniej jedna jest aktywna. Solver nie normalizuje
+ich sumy. Wartość $M_s$ może być wspólna lub lokalna.
+
+Dla SHNO callback <code>SpinHallSOT</code> stosuje jawny moment
 damping-like i field-like według konwencji FEM v1. Dla podpisanego
 prądu $J_{\rm dc}$, jednostkowej polaryzacji $\boldsymbol\sigma$
 i lokalnej wagi $w_J\in[0,1]$ otrzymujemy
@@ -325,7 +334,7 @@ różniczkowaniem pełnego residuum oraz liczy rzeczywiste wywołania pola.
 | $\epsilon_P$ | Względna niezgodność średniego bilansu mocy | $1$ |
 | $\hbar$ | Zredukowana stała Plancka | $\mathrm{J\,s}$ |
 | $e$ | Dodatnia wartość ładunku elementarnego | $\mathrm C$ |
-| $P$ | Efektywność polaryzacji CPP | $1$ |
+| $P$ | Efektywna polaryzacja CPP, iloczyn obu współczynników referencji | $1$ |
 | $\lambda$ | Bezwymiarowy parametr asymetrii Slonczewskiego | $1$ |
 | $\epsilon'$ | Parametr składowej momentu field-like | $1$ |
 | $t_{\rm F}$ | Grubość swobodnej warstwy CPP | $\mathrm m$ |
@@ -400,10 +409,10 @@ Argumenty helpera <code>SlonczewskiCPP</code>:
 | <code>SlonczewskiCPP.saturation_magnetization_a_per_m</code> | float or FloatArray | required | $\mathrm{A\,m^{-1}}$ | Dodatni, skończony skalar albo wektor spinów; zgodny z parametrem solvera po rozwinięciu. | Lokalna magnetyzacja nasycenia we współczynniku prądowym. | NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported. | None: offline analysis API, no simulation IR. |
 | <code>SlonczewskiCPP.free_layer_thickness_m</code> | float | required | $\mathrm m$ | Dodatnia, skończona wartość. | Grubość swobodnej warstwy CPP. | NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported. | None: offline analysis API, no simulation IR. |
 | <code>SlonczewskiCPP.spin_polarization</code> | ArrayLike | required | $1$ | Jednostkowy, skończony wektor długości 3. | Kierunek polaryzacji spinu $\mathbf p$. | NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported. | None: offline analysis API, no simulation IR. |
-| <code>SlonczewskiCPP.polarization_efficiency</code> | float | required | $1$ | Dodatnia, skończona wartość. | Efektywność $P$ w kątkowej funkcji Slonczewskiego. | NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported. | None: offline analysis API, no simulation IR. |
+| <code>SlonczewskiCPP.polarization_efficiency</code> | float | required | $1$ | Dodatnia, skończona wartość. | Efektywność mnożona przez parametr degree w celu wyznaczenia $P$. | NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported. | None: offline analysis API, no simulation IR. |
 | <code>SlonczewskiCPP.lambda_</code> | float | required | $1$ | Dodatnia, skończona wartość. | Parametr asymetrii $\lambda$. | NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported. | None: offline analysis API, no simulation IR. |
 | <code>SlonczewskiCPP.epsilon_prime</code> | float | 0.0 | $1$ | Skończona wartość. | Składnik field-like $\epsilon'$. | NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported. | None: offline analysis API, no simulation IR. |
-| <code>SlonczewskiCPP.degree</code> | float | 1.0 | $1$ | Dodatnia, skończona wartość. | Mnożnik stopnia sprawności Slonczewskiego. | NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported. | None: offline analysis API, no simulation IR. |
+| <code>SlonczewskiCPP.degree</code> | float | 1.0 | $1$ | Dodatnia, skończona wartość. | Mnożnik efektywności polaryzacji w $P$, niezależny od składowej polowej. | NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported. | None: offline analysis API, no simulation IR. |
 | <code>SlonczewskiCPP.drive_weights</code> | float or FloatArray | 1.0 | $1$ | Skończone wartości z zakresu $[0,1]$, co najmniej jedna aktywna; bez normalizacji. | Elementowy profil mnożący podpisany prąd. | NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported. | None: offline analysis API, no simulation IR. |
 
 Argumenty helpera <code>SpinHallSOT</code>
@@ -563,9 +572,22 @@ Sąsiedni plik <code>0849-autonomous-stno-shno-current-branch.source-map.json</c
 
 Dla $\mathbf H_{\rm eff}=(H_0+H_2m_z)\hat{\mathbf z}$, $\alpha=0.018$, CPP z $\mathbf p=-\hat{\mathbf z}$, $P=0.4$, $\lambda=2$, $\epsilon'=0$, $t_{\rm F}=2\,\mathrm{nm}$, $M_s=800\,\mathrm{kA\,m^{-1}}$ i $\theta=30^\circ$ prąd przeciwdziałający tłumieniu wynika bezpośrednio z zerowego średniego dryfu promieniowego. Spodziewana częstość jest $\omega=\gamma_0(H_0+H_2\cos\theta)$. Test sprawdza znak i wartość $J$, częstość, jednostkowość magnetyzacji, pełne residuum poza siatką projekcji i $P_G+P_J=0$.
 
-### 8.2. Kontynuacja i fold prądu
+Niezależna kontrola CPP i SOT odwraca lokalnie macierz Gilberta
+dla dwóch znaków prądu, niejednorodnych $M_s$, $\alpha$ i $w_J$
+oraz niezerowych składników polowych. Dla CPP test obejmuje
+<code>degree</code> różne od jedności.
 
-Pierwszy przebieg kontynuuje kilka punktów w obszarze, w którym prąd i amplituda rosną monotonicznie. W drugim przypadku przyjmujemy osiowe zachowawcze pole $\mathbf H=(H_0+H_2m_z+H_4m_z^2)\hat{\mathbf z}$ z CPP oraz dwie osobne kotwice po przeciwnych stronach ekstremum relacji $J_{\rm dc}(\theta)$. Zmiana znaku lokalnego przyrostu podpisanego prądu przy zachowanej kolejności PALC demonstruje przejście przez fold bez narzucania amplitudy.
+### 8.2. Kontynuacja przez minimum prądu
+
+Pierwszy przebieg sprawdza monotoniczną zmianę kąta stożka po wyrównaniu
+faz dwóch orbit. W drugim przypadku pole zachowawcze ma postać
+$\mathbf H=(H_0+H_2m_z+H_4m_z^2)\hat{\mathbf z}$. Obie kotwice,
+$60^\circ$ i $80^\circ$, leżą przed minimum podpisanej gęstości prądu
+przy około $82{,}43^\circ$. Dopiero kolejne kroki PALC przechodzą przez
+minimum. Test wymaga monotonicznego spadku $m_z$ i zgodności każdego
+punktu z analitycznym $J_{\rm dc}(m_z)$. Po zmniejszeniu kroku
+z $0{,}04$ do $0{,}02$ błąd położenia minimum musi zmaleć ponad
+czterokrotnie zarówno dla $m_z$, jak i dla $J_{\rm dc}$.
 
 ### 8.3. Przykład P1 z wymianą i niezależnym domknięciem
 
@@ -807,6 +829,7 @@ po pełnej korekcie natywnej.
 | Żądana tolerancja bilansu mocy | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_power_tolerance_drives_the_cpp_corrector_to_requested_1e_10 | Sprawdza korektor przy żądanym względnym progu mocy $10^{-10}$. | NumPy/SciPy CPU | perturbowany seed CPP |
 | Kotwica przy stałym podpisanym prądzie | packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py + solve_autonomous_current_orbit | Waliduje wejście, mapuje seed Fouriera i certyfikuje pojedynczy cykl. | Referencja Python CPU | oracle CPP |
 | Dwa niezależne anchory i przejście przez fold w prądzie | packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py + continue_autonomous_current_branch | Rozwiązuje anchory przy stałym signed $J$, wyrównuje fazy, rozwiązuje PALC dla $(\mathbf U,\omega,J)$. | Referencja Python CPU | monotonic sweep i fold |
+| Konwersja Gilberta CPP i SOT | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_signed_torques_match_implicit_gilbert_solve | Porównuje oba momenty z rozwiązaniem układu liniowego dla każdego spinu. | NumPy/SciPy CPU | oba znaki prądu i lokalne parametry |
 | CPP Slonczewski v2 torque | packages/fullmag-py/src/fullmag/analysis/nonlinear_autonomous_oscillators.py + class SlonczewskiCPP | Odtwarza lokalne coefficienty damping-like i field-like z kernelu FEM CPU v2. | Callback / FEM algebra | porównanie wzorca analitycznego |
 | Zgodność z istniejącą konwencją CPP v2 | backends/fem/cpu/mfem/interactions/stt_slonczewski.cpp + add_slonczewski_stt_rhs_aos | Native signed-current CPP coefficienty; nie stanowi dowodu runtime solvera. | FEM CPU kernel | source-visible |
 | Referencyjne oracle i kontynuacja | packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py + test_cpp_stno_oracle_has_expected_signed_current_frequency_and_power | Testuje podpisany prąd, częstość i bilans mocy. | NumPy/SciPy CPU | test source |
