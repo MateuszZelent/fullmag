@@ -550,6 +550,7 @@ async function createBackup(src, dst) {
   const temp = mkdtempSync(dst + '.partial-');
   const file = join(temp, 'snapshot.db');
   try {
+    const start = performance.now();
     const db = new DatabaseSync(src, { readOnly: true, timeout: 10000 });
     try {
       // Pin the WAL read snapshot. Copy pages in one step so writes from the
@@ -563,12 +564,19 @@ async function createBackup(src, dst) {
       db.close();
     }
 
+    const copiedAt = performance.now();
     const snapshot = new DatabaseSync(file);
     try {
       const mode = snapshot.prepare('PRAGMA journal_mode=DELETE').get();
-      if (mode.journal_mode !== 'delete' || snapshot.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') {
+      if (mode.journal_mode !== 'delete') throw new Error('SQLite snapshot still needs a journal');
+      // Only map the offline file after changing its journal mode. The live WAL
+      // source retains its normal pager. Unsupported VFSes keep ordinary reads.
+      const limit = snapshot.prepare('PRAGMA mmap_size=1073741824').get()?.mmap_size ?? 0;
+      if (snapshot.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') {
         throw new Error('SQLite snapshot validation failed');
       }
+      console.log('SQLite copy=' + Math.round(copiedAt - start) + ' ms, quick_check=' +
+        Math.round(performance.now() - copiedAt) + ' ms, mmap_size=' + limit + ' B');
     } finally {
       snapshot.close();
     }
@@ -590,7 +598,7 @@ createBackup(...process.argv.slice(2)).catch((error) => {
         Write-UpdaterLog "Creating online SQLite backup: $Destination"
         Invoke-NativeChecked {
             & $nodeExe --no-warnings $backupScriptPath $Source $Destination
-        } "Online SQLite backup failed" | Out-Null
+        } "Online SQLite backup failed" | ForEach-Object { Write-UpdaterLog "$_" }
         if (-not (Test-Path -LiteralPath $Destination -PathType Leaf) -or
             (Get-Item -LiteralPath $Destination).Length -eq 0) {
             throw "Online SQLite backup did not publish a non-empty snapshot."
@@ -612,12 +620,31 @@ function Restore-PreUpdateSqliteDatabase([string]$BackupPath, [string]$DbPath) {
     $verifyRestoreScript = @'
 'use strict';
 const { DatabaseSync } = require('node:sqlite');
-const db = new DatabaseSync(process.argv[1], { readOnly: true, timeout: 5000 });
+const file = process.argv[1];
+const staged = process.argv[2] === 'staged';
+if (staged) {
+  const { lstatSync, accessSync, constants } = require('node:fs');
+  const copy = lstatSync(file);
+  if (!/\.rollback-tmp-\d+$/.test(file) || !copy.isFile() || copy.nlink !== 1 || !copy.size) {
+    throw new Error('Expected an isolated rollback copy');
+  }
+  accessSync(file, constants.W_OK);
+}
+// SQLite omits CHECK expressions when loading a read-only schema. Use the
+// private staging copy for the full check, with SQL writes disabled. The
+// backup and installed database always keep read-only file handles.
+const db = new DatabaseSync(file, { readOnly: !staged, timeout: 5000 });
 try {
+  db.exec('PRAGMA query_only=ON');
+  if (!db.prepare('PRAGMA page_count').get().page_count) throw new Error('Empty rollback database');
+  // The Hub is stopped. Release the mapping before every copy or move on NTFS.
+  const start = performance.now();
+  const limit = db.prepare('PRAGMA mmap_size=1073741824').get()?.mmap_size ?? 0;
   const res = db.prepare('PRAGMA integrity_check;').get();
   if (!res || res.integrity_check !== 'ok') {
     throw new Error('PRAGMA integrity_check failed: ' + JSON.stringify(res));
   }
+  console.log('SQLite integrity_check=' + Math.round(performance.now() - start) + ' ms, mmap_size=' + limit + ' B');
 } finally {
   db.close();
 }
@@ -631,14 +658,20 @@ try {
 
     Invoke-NativeChecked {
         & $nodeExe --no-warnings -e $verifyRestoreScript $BackupPath
-    } "Pre-update SQLite backup failed integrity_check before restore" | Out-Null
+    } "Pre-update SQLite backup failed integrity_check before restore" | ForEach-Object { Write-UpdaterLog "$_" }
 
     $tmpRestore = "$DbPath.rollback-tmp-$PID"
+    foreach ($suffix in @("", "-wal", "-shm", "-journal")) {
+        if (Test-Path -LiteralPath "$tmpRestore$suffix") {
+            throw "Cannot reuse an occupied rollback path: $tmpRestore$suffix"
+        }
+    }
+    # Only clean up a copy that this process created, even if a PID was reused.
+    [IO.File]::Copy($BackupPath, $tmpRestore, $false)
     try {
-        Copy-Item -Force -LiteralPath $BackupPath -Destination $tmpRestore
         Invoke-NativeChecked {
-            & $nodeExe --no-warnings -e $verifyRestoreScript $tmpRestore
-        } "Staged rollback SQLite database failed PRAGMA integrity_check" | Out-Null
+            & $nodeExe --no-warnings -e $verifyRestoreScript $tmpRestore staged
+        } "Staged rollback SQLite database failed PRAGMA integrity_check" | ForEach-Object { Write-UpdaterLog "$_" }
 
         foreach ($suffix in @("-wal", "-shm", "-journal", ".server.lock")) {
             $sidecar = "$DbPath$suffix"
@@ -656,7 +689,7 @@ try {
 
         Invoke-NativeChecked {
             & $nodeExe --no-warnings -e $verifyRestoreScript $DbPath
-        } "Restored SQLite database failed PRAGMA integrity_check" | Out-Null
+        } "Restored SQLite database failed PRAGMA integrity_check" | ForEach-Object { Write-UpdaterLog "$_" }
         Write-UpdaterLog "Verified restored SQLite snapshot at '$DbPath' (PRAGMA integrity_check = ok)."
     } finally {
         if (Test-Path -LiteralPath $tmpRestore) {
