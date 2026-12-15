@@ -153,6 +153,14 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-application', '--lib', 'script_imported_run'),
         ),
+        "magnetoelastic-native-contracts": (
+            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', '-p',
+             'fullmag-runner', '--features', 'cuda,fem-gpu', '--lib', '--', '--test-threads=1',
+             '--exact', '--nocapture',
+             'native_fem::magnetoelastic_abl_contract_tests::magnetoelastic_abl_preserves_profile_ramp_frame_owner_and_rejects_unsupported_masks'),
+        ),
         "magnetoelastic-contracts": tuple(
             ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
@@ -160,8 +168,10 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             for package, filters in (
                 ('fullmag-authoring', ('mechanical_constraints_drives_and_interfaces',
                                        'scene_mechanics_survive_builder', 'magnetoelastic')),
-                ('fullmag-engine', ('elastic_pk1_snapshot_tests', 'magnetoelastic::tests')),
+                ('fullmag-engine', ('elastic_pk1_snapshot_tests', 'magnetoelastic::tests', 'magnetoelastic_abl')),
                 ('fullmag-plan', ('magnetoelastic', 'explicit_stage_mechanics_none')),
+                ('fullmag-quantities', ('magnetoelastic',)),
+                ('fullmag-runner', ('finite_strain', 'green_lagrange')),
             )
         ),
         "time-expression-contracts": (
@@ -350,13 +360,15 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
               'image_id': document['Image'], 'source_hashes': before,
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
-    native_checks = probes or scope == 'fdm-cuda-single-layer'
+    requires_fem = probes or scope == 'magnetoelastic-native-contracts'
+    native_checks = requires_fem or scope == 'fdm-cuda-single-layer'
     if native_checks:
-        inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected, include_fem=probes)
+        inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected, include_fem=requires_fem)
     with control.operation('verification', inputs) as operation:
         root = operation['root']
         qualification = {
             'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
+            'magnetoelastic-native-contracts': 'FEM absorber descriptor tests with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
         }.get(scope, 'source tests only')
         operation['receipt'].update(inputs, state='running', qualification=qualification)
@@ -401,7 +413,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Backend identity changed during authoring tests')
         if diagnostic is not None and admit_diagnostic_source_checks(backend, after, control.volume) != diagnostic:
             raise BuildControlError('Diagnostic source-check authority changed during tests')
-        if native_checks and _fdm_cuda_build(backend, selected, include_fem=probes) != inputs['fdm_cuda_package']:
+        if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem) != inputs['fdm_cuda_package']:
             raise BuildControlError('Native solver package changed during the device regressions')
         if _source_hashes(selected, static_probes=probes) != before:
             raise BuildControlError('Authoring inputs changed during tests')
