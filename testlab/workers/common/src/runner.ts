@@ -83,7 +83,7 @@ export interface RepoSuiteExecutionResult {
 
 export interface BackendPythonExecResult {
   readonly exitCode: number;
-  readonly durationMs: number;
+  readonly durationMs: number | null;
   readonly stdout: string;
   readonly stderr: string;
   readonly targetConfirmedStopped?: boolean;
@@ -949,7 +949,8 @@ export class WorkerRunnerLoop {
             }
             return {
               exitCode: Number(evt.exit_code ?? 1),
-              durationMs: Math.max(1, Number(evt.duration_ms ?? 1)),
+              durationMs: typeof evt.duration_ms === "number" &&
+                Number.isSafeInteger(evt.duration_ms) && evt.duration_ms > 0 ? evt.duration_ms : null,
               stdout: typeof evt.stdout === "string" ? evt.stdout : "",
               stderr: typeof evt.stderr === "string" ? evt.stderr : "",
               targetConfirmedStopped:
