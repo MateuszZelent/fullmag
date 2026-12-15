@@ -19,16 +19,37 @@ from fullmag.client.fmvp import FieldVector
 
 from . import _hooks
 from ._session import LiveCommandResult, LiveSession
+from .microlab_pool import (
+    ExecutionLaneViolationError,
+    MicroLabAuthenticationError,
+    MicroLabDisabledError,
+    MicroLabPool,
+    MicroLabPoolError,
+    MicroLabWorkerTerminatedError,
+    microlab_pool,
+)
+from .sweep import ArtifactIntegrityError, SweepError, SweepResult, SweepTarget
 
 __all__ = [
+    "ArtifactIntegrityError",
+    "ExecutionLaneViolationError",
     "LiveCommandResult",
     "LiveModeError",
     "LiveSession",
+    "MicroLabAuthenticationError",
+    "MicroLabDisabledError",
+    "MicroLabPool",
+    "MicroLabPoolError",
+    "MicroLabWorkerTerminatedError",
+    "SweepError",
+    "SweepResult",
+    "SweepTarget",
     "active_session",
     "connect",
     "disconnect",
     "export_script",
     "field",
+    "microlab_pool",
     "on",
     "pause",
     "paused",
