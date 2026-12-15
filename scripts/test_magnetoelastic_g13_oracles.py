@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -93,6 +94,51 @@ def _synthetic_1d_schoenberg_slab_field(
 
 
 class TestGateG13CliAndMeshes(unittest.TestCase):
+    def test_execution_evidence_cannot_be_filled_from_expected_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as path:
+            out = Path(path)
+            run = {"status": "completed"}
+
+            def check():
+                return g13.extract_lane_and_receipt(
+                    out, run, expected_engine="fdm", expected_device="gpu"
+                )
+
+            with self.assertRaises(AssertionError):
+                check()
+            resolution = {
+                "fallback_occurred": False,
+                "resolved_execution": {"backend": "fdm", "device": "gpu", "precision": "double", "mode": "strict"},
+            }
+            prov = {"execution_resolution": resolution, "execution_engine": "cuda_fdm"}
+            metadata = out / "metadata.json"
+            metadata.write_text(json.dumps({"execution_provenance": prov}))
+            with self.assertRaises(AssertionError):
+                check()
+            prov["fdm_gpu_execution_receipt"] = {
+                "accounting_valid": True, "fallback_count": 0, "required_operator_mask": 12,
+                "executed_device_operator_mask": 12, "executed_host_operator_mask": 0,
+                "executed_unknown_operator_mask": 0, "resolved_device_operator_mask": 12,
+                "resolved_host_operator_mask": 0, "resolved_unknown_operator_mask": 0,
+                "precision": "double", "resolved": "device_resident", "executed": "cuda_fdm",
+            }
+            metadata.write_text(json.dumps({"execution_provenance": prov}))
+            self.assertEqual(check()[0], "fdm_gpu_cuda")
+            for key, invalid in (("fallback_count", 1), ("executed_device_operator_mask", 8),
+                                 ("executed_host_operator_mask", 4), ("accounting_valid", False)):
+                with self.subTest(key=key):
+                    gpu = prov["fdm_gpu_execution_receipt"]
+                    good = gpu[key]
+                    gpu[key] = invalid
+                    metadata.write_text(json.dumps({"execution_provenance": prov}))
+                    with self.assertRaises(AssertionError):
+                        check()
+                    gpu[key] = good
+            prov["execution_engine"] = "cpu_reference"
+            metadata.write_text(json.dumps({"execution_provenance": prov}))
+            with self.assertRaises(AssertionError):
+                check()
+
     def test_cli_lane_and_pillar_parsers(self) -> None:
         self.assertEqual(g13.parse_lanes("all"), g13.ALL_FOUR_LANES)
         self.assertEqual(g13.parse_lanes("fem"), (("fem", "cpu"), ("fem", "gpu")))
@@ -531,6 +577,8 @@ class TestG13IrBuildersAndSelfCheck(unittest.TestCase):
             mpol = ir_3b["problem_meta"]["runtime_metadata"]["mechanical_policy"]
             self.assertEqual(mpol["kinematics"], "green_lagrange")
             self.assertEqual(mpol["newton_max_iterations"], 25)
+            fields = {item["name"] for item in ir_3b["study"]["sampling"]["outputs"]}
+            self.assertTrue({"gl_strain", "pk1_stress", "pk2_stress"} <= fields)
 
             ir_3c, t_p3, t_e3 = g13.build_g13_3c_lossless_nl_dynamics_ir(engine=eng, device="cpu")
             self.assertGreater(t_e3, t_p3)

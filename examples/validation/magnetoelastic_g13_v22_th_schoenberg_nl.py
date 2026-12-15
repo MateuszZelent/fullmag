@@ -308,53 +308,43 @@ def extract_lane_and_receipt(
     expected_device: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     meta_path = out_dir / "metadata.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-    prov = meta.get("execution_provenance") or (summary or {}).get("execution_provenance") or {}
-    res_exec = (prov.get("execution_resolution") or {}).get("resolved_execution") or {}
-    backend = str(res_exec.get("backend") or meta.get("backend") or "")
-    device = str(res_exec.get("device") or prov.get("resolved_device") or meta.get("device") or "")
-    engine_tok = str(
-        prov.get("resolved_realization")
-        or prov.get("resolved_engine_id")
-        or prov.get("execution_engine")
-        or (summary or {}).get("resolved_engine_id")
-        or ""
-    )
-    if engine_tok in ("cpu_reference", "fdm_cpu_reference"):
-        lane = "fdm_cpu_reference"
-    elif engine_tok == "fdm_cpu_native_hpc":
-        lane = "fdm_cpu_native_hpc"
-    elif engine_tok in ("cuda_fdm", "fdm_gpu_cuda", "fdm_cuda") or (
-        backend == "fdm" and device in ("gpu", "cuda")
-    ):
-        lane = "fdm_gpu_cuda"
-    elif engine_tok in ("fem_cpu_native", "mfem_cpu") or (backend == "fem" and device == "cpu"):
-        lane = "fem_cpu_native"
-    elif engine_tok in ("fem_native_gpu", "mfem_gpu") or (
-        backend == "fem" and device in ("gpu", "cuda")
-    ):
-        lane = "fem_native_gpu"
-    else:
-        if expected_engine == "fem" and expected_device == "cpu":
-            lane = "fem_cpu_native"
-        elif expected_engine == "fem" and expected_device == "gpu":
-            lane = "fem_native_gpu"
-        elif expected_engine == "fdm" and expected_device == "cpu":
-            lane = "fdm_cpu_reference"
-        elif expected_engine == "fdm" and expected_device == "gpu":
-            lane = "fdm_gpu_cuda"
-        else:
-            lane = str(engine_tok or f"{backend}_{device}" or "unknown")
-
-    fallback = (prov.get("execution_resolution") or {}).get("fallback_occurred")
-    if fallback is True:
-        raise AssertionError(f"Silent fallback occurred in {out_dir}: {prov}")
-    if expected_engine is not None and backend and backend != expected_engine:
-        raise AssertionError(f"Expected backend {expected_engine!r}, got {backend!r} in {out_dir}")
-    if expected_device is not None and device:
-        expected_devs = ("gpu", "cuda") if expected_device == "gpu" else ("cpu",)
-        if device not in expected_devs:
-            raise AssertionError(f"Expected device {expected_device!r}, got {device!r} in {out_dir}")
+    if not meta_path.is_file() or (summary or {}).get("status") != "completed":
+        raise AssertionError(f"Missing completed run or metadata for {out_dir}")
+    prov = json.loads(meta_path.read_text(encoding="utf-8")).get("execution_provenance") or {}
+    resolution = prov.get("execution_resolution") or {}
+    res_exec = resolution.get("resolved_execution") or {}
+    fallback = resolution.get("fallback_occurred")
+    backend, device = res_exec.get("backend"), res_exec.get("device")
+    expected = {"backend": expected_engine, "device": expected_device, "precision": "double", "mode": "strict"}
+    observed = prov.get("execution_engine")
+    lane = {
+        "cpu_reference": "fdm_cpu_reference", "cuda_fdm": "fdm_gpu_cuda", "fdm_cuda": "fdm_gpu_cuda",
+        "mfem_cpu": "fem_cpu_native", "mfem_gpu": "fem_native_gpu",
+    }.get(observed, observed)
+    allowed = {
+        ("fdm", "cpu"): ("fdm_cpu_reference", "fdm_cpu_native_hpc"),
+        ("fdm", "gpu"): ("fdm_gpu_cuda",),
+        ("fem", "cpu"): ("fem_cpu_native",),
+        ("fem", "gpu"): ("fem_native_gpu",),
+    }.get((backend, device), ())
+    if (lane not in allowed or fallback is not False
+            or any(v is not None and res_exec.get(k) != v for k, v in expected.items())):
+        raise AssertionError(f"{out_dir}: expected {expected} without fallback, got {lane!r} and {resolution}")
+    if device == "gpu":
+        gpu = prov.get(f"{backend}_gpu_execution_receipt")
+        if not isinstance(gpu, dict):
+            raise AssertionError(f"Missing {backend} GPU execution receipt for {out_dir}")
+        required = gpu.get("required_operator_mask")
+        executed = gpu.get("executed_device_operator_mask")
+        if (type(required) is not int or required <= 0 or type(executed) is not int
+                or gpu.get("precision") != "double" or gpu.get("resolved") != "device_resident"
+                or gpu.get("executed") != f"cuda_{backend}" or gpu.get("accounting_valid") is not True
+                or gpu.get("resolved_device_operator_mask") != required or executed != required
+                or any(gpu.get(key) != 0 for key in (
+                    "fallback_count", "resolved_host_operator_mask", "resolved_unknown_operator_mask",
+                    "executed_host_operator_mask", "executed_unknown_operator_mask",
+                ))):
+            raise AssertionError(f"Missing or inconsistent {backend} GPU operator accounting for {out_dir}")
 
     receipt: dict[str, Any] = {
         "execution_engine": prov.get("execution_engine"),
@@ -695,8 +685,8 @@ def load_field(out_dir: Path, name: str, *, index: int = -1) -> np.ndarray:
             fidx = index if index >= 0 else n_frames + index
             default_cc = (
                 6
-                if name in ("eps", "sigma")
-                else (1 if (name == "pressure" or name.startswith("eden_")) else 3)
+                if name in ("eps", "sigma", "gl_strain", "pk2_stress")
+                else (9 if name == "pk1_stress" else 1 if name == "pressure" or name.startswith("eden_") else 3)
             )
             cc = int(zattrs.get("component_count", default_cc))
             arr = np.frombuffer((fdir / f"{fidx}.0").read_bytes(), dtype="<f8")
@@ -717,8 +707,8 @@ def load_all_frames(out_dir: Path, name: str) -> list[np.ndarray]:
     n_frames = int(zarray["shape"][0])
     default_cc = (
         6
-        if name in ("eps", "sigma")
-        else (1 if (name == "pressure" or name.startswith("eden_")) else 3)
+        if name in ("eps", "sigma", "gl_strain", "pk2_stress")
+        else (9 if name == "pk1_stress" else 1 if name == "pressure" or name.startswith("eden_") else 3)
     )
     cc = int(zattrs.get("component_count", default_cc))
     node_idx = _extract_submesh_node_indices(name, zattrs)
@@ -2676,7 +2666,7 @@ def build_g13_3b_uniaxial_stretch_ir(
     ir = _attach_zarr_stage_autosave(
         ir,
         stage_id=f"g13_3b_{tag}_{engine}_{device}",
-        fields=("u", "eps", "sigma"),
+        fields=("u", "gl_strain", "pk1_stress", "pk2_stress"),
         scalars=("E_el",),
         every_s=1.0e-12,
     )
@@ -2798,7 +2788,7 @@ def build_g13_3c_lossless_nl_dynamics_ir(
     ir = _attach_zarr_stage_autosave(
         ir,
         stage_id=f"g13_3c_nldyn_{constitutive_model}_{engine}_{device}",
-        fields=("u", "eps"),
+        fields=("u", "gl_strain"),
         scalars=("E_el", "E_kin_el", "E_total"),
         every_s=save_dt,
     )
@@ -4403,7 +4393,9 @@ def run_g13_3(
             ir_x, stage_id=f"g13_3a_so3_x_{lane_key}", fields=("u", "eps", "sigma"), scalars=("E_el",), every_s=1.0e-12
         )
         out_x = work_dir / f"g13_3a_so3_x_{lane_key}.zarr"
-        run_problem_direct(ir_x, until_s=1.0e-11, out_dir=out_x)
+        s_x, out_x = run_problem_direct(ir_x, until_s=1.0e-11, out_dir=out_x)
+        _, rec_x = extract_lane_and_receipt(out_x, s_x, expected_engine=engine, expected_device=device)
+        archives[f"g13_3a_so3_x_{lane_key}"] = zarr_tree_sha256(out_x)
         e_x = float(load_table_rows(out_x)[-1]["e_el"])
         rot90_e_diff = abs(e_x - e_z) / max(abs(e_z), 1.0e-30)
         assert rot90_e_diff < 1.0e-10, f"[G13.3a:{lane_key}] 90-deg axis-rotation Psi mismatch: {rot90_e_diff:.3e}"
@@ -4433,7 +4425,7 @@ def run_g13_3(
                 "tolerance": {"gl_E": 1.0e-13, "gl_S_pa": 1.0e-10, "gl_Psi_j": 1.0e-20, "e2e_90deg": 1.0e-10},
                 "passed": True,
                 "resolved_execution_lane": lane_name,
-                "execution_receipt": rec_z,
+                "execution_receipt": {**rec_z, "rotated_x": rec_x},
                 "zarr_archive_sha256": sha_z,
             }
         )
@@ -4507,8 +4499,9 @@ def run_g13_3(
                 last_sha = sha
 
                 u_arr = load_field(out_dir, "u")
-                eps_arr = load_field(out_dir, "eps")
-                sig_arr = load_field(out_dir, "sigma")
+                eps_arr = load_field(out_dir, "gl_strain")
+                sig_arr = load_field(out_dir, "pk2_stress")
+                pk1_arr = load_field(out_dir, "pk1_stress")
                 e_el_meas = float(load_table_rows(out_dir)[-1]["e_el"])
 
                 # Recover exact uniaxial stretch lambda = 1 + du_z/dz (and lateral lambda_perp for 3D free-lateral)
@@ -4519,7 +4512,11 @@ def run_g13_3(
                 lam_meas = 1.0 + float(slope_z)
                 e33_meas = float(np.mean(eps_arr[:, 2]))
                 s33_meas = float(np.mean(sig_arr[:, 2]))
-                p33_meas = lam_meas * s33_meas
+                p33_meas = float(np.mean(pk1_arr[:, 8]))
+                pk_pair_error = abs(p33_meas - lam_meas * s33_meas) / max(abs(p_target), 1.0e-30)
+                assert pk_pair_error < 1.0e-8, (
+                    f"[G13.3b:{lam_tag}:{lane_key}] exported PK1 and F*PK2 disagree by {pk_pair_error:.3e}"
+                )
 
                 lam_err = abs(lam_meas - lam_target) / lam_target
                 if not is_1d:
@@ -4579,6 +4576,8 @@ def run_g13_3(
                 measured_curves[lam_tag] = {
                     "lambda_meas": lam_meas,
                     "P33_meas_pa": p33_meas,
+                    "S33_meas_pa": s33_meas,
+                    "P33_vs_lambda_S33_rel_err": pk_pair_error,
                     "P33_exact_pa": p_target,
                     "Psi_meas_j": e_el_meas,
                     "Psi_exact_j": psi_exact_j,
@@ -4709,7 +4708,7 @@ def run_g13_3(
         ts = np.array([r["t"] for r in rows], dtype=np.float64)
         e_mech = np.array([r["e_el"] + r["e_kin_el"] for r in rows], dtype=np.float64)
         e_kin = np.array([r["e_kin_el"] for r in rows], dtype=np.float64)
-        eps_frames = load_all_frames(out_dyn, "eps")
+        eps_frames = load_all_frames(out_dyn, "gl_strain")
         peak_gl_strain = max(float(np.max(np.abs(f))) for f in eps_frames)
 
         # Evaluate strict energy conservation over free-coasting window t > 1.1 * t_pulse
@@ -4810,7 +4809,7 @@ def run_g13_3(
             ir_inv,
             until_s=1.0e-11,
             out_dir=work_dir / f"g13_3d_neg_inv_{lane_key}.zarr",
-            expected_tokens=("jacobian", "invert", "det", "j <=", "non-positive", "newton", "failed", "error"),
+            expected_tokens=("jacobian", "inverted", "inversion", "det(f)", "det_f", "j <=", "non-positive", "newton"),
             label=f"G13.3d:element_inversion:{lane_key}",
         )
 
