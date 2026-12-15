@@ -189,6 +189,35 @@ pub(crate) fn extract_mechanical_policy(problem: &ProblemIR) -> MechanicalRuntim
     policy
 }
 
+fn checked_mechanical_policy(problem: &ProblemIR) -> Result<MechanicalRuntimePolicy, PlanError> {
+    let policy = extract_mechanical_policy(problem);
+    if let Some(raw) = problem.problem_meta.runtime_metadata.get("mechanical_policy")
+        .filter(|value| !value.is_null())
+    {
+        let obj = raw.as_object().ok_or_else(|| PlanError {
+            reasons: vec!["mechanical_policy must be an object".into()],
+        })?;
+        for (key, valid) in [
+            ("mechanical_layout", policy.mechanical_layout.is_some()),
+            ("rho_inf", policy.rho_inf.is_some()),
+            ("mechanical_scheme", policy.mechanical_scheme.is_some()),
+            ("mechanical_solver", policy.mechanical_solver.is_some()),
+            ("kinematics", policy.kinematics.is_some()),
+            ("newton_max_iterations", policy.newton_max_iterations.is_some()),
+            ("newton_rtol", policy.newton_rtol.is_some()),
+            ("newton_atol", policy.newton_atol.is_some()),
+            ("load_steps", policy.load_steps.is_some()),
+        ] {
+            if !valid && obj.get(key).is_some_and(|value| !value.is_null()) {
+                return Err(PlanError {
+                    reasons: vec![format!("invalid type or range for mechanical_policy.{key}")],
+                });
+            }
+        }
+    }
+    Ok(policy)
+}
+
 pub(crate) fn problem_uses_green_lagrange(problem: &ProblemIR) -> bool {
     problem
         .elasticity_modules
@@ -5777,7 +5806,19 @@ pub(crate) fn lower_fdm_mechanics(
     )?;
 
     // Layout selection: N_z == 1 -> automatic PlaneStress2D!
-    let policy = extract_mechanical_policy(problem);
+    let policy = checked_mechanical_policy(problem)?;
+    if policy.rho_inf.is_some() {
+        return Err(PlanError {
+            reasons: vec!["rho_inf requires FEM generalized_alpha elastodynamics".into()],
+        });
+    }
+    let use_lebedev = match policy.mechanical_layout.as_deref() {
+        None | Some("auto") => false,
+        Some("lebedev" | "lebedev_4grid" | "lebedev4_grid") => true,
+        Some(other) => return Err(PlanError {
+            reasons: vec![format!("unsupported FDM mechanical_layout '{other}'")],
+        }),
+    };
     let (kinematics, nonlinear_solver) = resolve_v22_kinematics_and_nonlinear_solver(
         problem,
         &policy,
@@ -5793,6 +5834,12 @@ pub(crate) fn lower_fdm_mechanics(
         &material_id_mask,
     )?;
     let any_shear_coupling = rows.iter().any(|r| has_shear_coupling_entries(&r.c_lab));
+    if use_lebedev && (mech_cells[2] == 1 || problem_has_v22_mechanics(problem)
+        || kinematics == ElasticKinematicsIR::GreenLagrange) {
+        return Err(PlanError {
+            reasons: vec!["mechanical_layout='lebedev_4grid' requires a 3D small-strain grid without slip interfaces".into()],
+        });
+    }
     let layout = if mech_cells[2] == 1 {
         if kinematics == ElasticKinematicsIR::GreenLagrange {
             return Err(PlanError {
@@ -5803,10 +5850,7 @@ pub(crate) fn lower_fdm_mechanics(
             });
         }
         FdmMechanicalLayoutIR::PlaneStress2D
-    } else if matches!(
-        policy.mechanical_layout.as_deref(),
-        Some("lebedev" | "lebedev_4grid")
-    ) {
+    } else if use_lebedev {
         FdmMechanicalLayoutIR::Lebedev4Grid
     } else if any_shear_coupling {
         FdmMechanicalLayoutIR::VirieuxSplitAnis
@@ -5925,7 +5969,8 @@ pub(crate) fn lower_fdm_mechanics(
                     Some("imex_z" | "imex_z_hevi") => FdmMechanicalModeIR::ImexZHevi,
                     Some("hht" | "implicit_hht") => FdmMechanicalModeIR::ImplicitHht,
                     Some("auto") | None => {
-                        if kinematics != ElasticKinematicsIR::GreenLagrange
+                        if !use_lebedev
+                            && kinematics != ElasticKinematicsIR::GreenLagrange
                             && layout != FdmMechanicalLayoutIR::PlaneStress2D
                             && dt_imex_z_cfl_s > 1.5 * dt_explicit_cfl_s
                         {
@@ -5947,6 +5992,12 @@ pub(crate) fn lower_fdm_mechanics(
             None => (FdmMechanicalModeIR::Quasistatic, Some(50), Some(1e-10), None),
         }
     };
+
+    if use_lebedev && !matches!(mode, FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::VerletSubcycled) {
+        return Err(PlanError {
+            reasons: vec!["mechanical_layout='lebedev_4grid' requires quasistatic mechanics or Verlet dynamics".into()],
+        });
+    }
 
     validate_module_loads(
         &problem.mechanical_loads,
@@ -6514,7 +6565,12 @@ pub(crate) fn lower_fem_v2_mechanics(
     let rows = build_resolved_materials(problem)?;
     let mut materials: Vec<ResolvedElasticMaterialPlanIR> =
         rows.iter().map(|r| r.resolved.clone()).collect();
-    let policy = extract_mechanical_policy(problem);
+    let policy = checked_mechanical_policy(problem)?;
+    if !matches!(policy.mechanical_layout.as_deref(), None | Some("auto")) {
+        return Err(PlanError {
+            reasons: vec!["mechanical_layout selects an FDM grid and is unavailable for FEM".into()],
+        });
+    }
     let (kinematics, nonlinear_solver) = resolve_v22_kinematics_and_nonlinear_solver(
         problem,
         &policy,
@@ -7146,6 +7202,12 @@ pub(crate) fn lower_fem_v2_mechanics(
                 ),
             }
         };
+
+    if policy.rho_inf.is_some() && time_scheme != FemMechanicalTimeSchemeIR::GeneralizedAlpha {
+        return Err(PlanError {
+            reasons: vec!["rho_inf requires FEM generalized_alpha elastodynamics".into()],
+        });
+    }
 
     validate_module_loads(
         &problem.mechanical_loads,

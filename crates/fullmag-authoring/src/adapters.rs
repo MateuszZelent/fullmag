@@ -997,6 +997,8 @@ pub fn scene_document_to_script_builder_overrides(
                 "mechanical_solver",
                 "mechanical_scheme",
                 "mechanical_dt",
+                "rho_inf",
+                "mechanical_layout",
                 "kinematics",
                 "newton_max_iterations",
                 "newton_rtol",
@@ -3921,6 +3923,7 @@ mod tests {
         let mut raw = serde_json::to_value(&scene).unwrap();
         let params = serde_json::json!({
             "mechanics": "elastodynamics", "mechanical_scheme": "verlet",
+            "rho_inf": 0.0, "mechanical_layout": "lebedev_4grid",
             "mechanical_dt": 1e-14, "kinematics": "small_strain",
             "eigen_include_mechanics": false, "frequency_include_mechanics": true,
             "frequency_mechanical_damping_policy": "include",

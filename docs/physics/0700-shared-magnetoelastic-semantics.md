@@ -412,6 +412,23 @@ requires a single cubic coupling and one prescribed strain. One-way modular
 FDM superposes strains and stresses using the local positive-definite stiffness.
 The legacy coupling has a single strain slot.
 
+For Run with FEM generalized-alpha elastodynamics, the dimensionless
+`rho_inf` in [0, 1] sets the high-frequency spectral radius of the time
+integrator. The default is 0.8. The limit 1 retains high-frequency response,
+whereas 0 imposes maximum algorithmic damping. It is independent of material
+losses, and is inapplicable to central differences. The planner consumes
+`problem_meta.runtime_metadata.mechanical_policy.rho_inf`.
+
+For 3D small-strain elasticity, the optional Run or Relax parameter
+`mechanical_layout="lebedev_4grid"` requests four staggered grids on the
+reference CPU FDM backend. It is carried in the same mechanical policy.
+Only quasistatic and Verlet dynamics are eligible. A monolayer uses plane
+stress and cannot implement that request. GPU and native HPC, finite strain,
+slip interfaces, thermal noise, absorbing boundaries and piezoelectric
+coupling are outside this layout's domain. Omitting the override preserves
+the normal automatic grid choice. Validation must check both accepted
+values (including a zero spectral radius) and incompatible schemes.
+
 A nonlinear stage accepts a nonnegative absolute residual tolerance
 `newton_atol` through the Run or Relax stage and
 `problem_meta.runtime_metadata.mechanical_policy.newton_atol`. Omitting the

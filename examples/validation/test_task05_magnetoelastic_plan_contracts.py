@@ -1150,6 +1150,52 @@ def _build_fem_single_body_ir(
     return ir
 
 
+def test_layout_and_high_frequency_damping_admission() -> None:
+    ir = _build_fem_single_body_ir(include_rotation=False, mechanics="elastodynamics")
+    policy = ir["problem_meta"]["runtime_metadata"]["mechanical_policy"]
+    for rho in (0.0, 0.8, 1.0):
+        policy["rho_inf"] = rho
+        plan = expect_plan_ok(f"Generalized alpha rho_inf={rho}", ir)
+        assert plan["backend_plan"]["mechanics"]["rho_inf"] == rho
+    for bad in (False, "0.5", -0.1, 1.01):
+        policy["rho_inf"] = bad
+        expect_plan_err(f"Invalid FEM rho_inf={bad!r}", ir, "rho_inf")
+    policy.update(rho_inf=0.0, mechanical_scheme="central_difference")
+    expect_plan_err("No numerical damping knob on central difference", ir, "rho_inf")
+    policy.pop("rho_inf")
+    policy["mechanical_layout"] = "lebedev_4grid"
+    expect_plan_err("No FDM grid on FEM", ir, "mechanical_layout")
+
+    fm.reset()
+    study = fm.study("lebedev_grid_contract")
+    study.engine("fdm")
+    study.device("cpu", precision="double")
+    study.cell(10e-9, 10e-9, 10e-9)
+    body = study.geometry(fm.Box(40e-9, 40e-9, 40e-9), name="wire", object_id="wire-id")
+    body.Ms = 140e3
+    body.Aex = 3.7e-12
+    body.alpha = 0.01
+    body.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    body.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    body.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5, include_rotation=False)
+    study.exchange()
+    study.disable_demag()
+    study.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="auto")
+    ir = study.to_ir(stage_index=0, include_geometry_assets=False)
+    policy = ir["problem_meta"].setdefault("runtime_metadata", {}).setdefault("mechanical_policy", {})
+    policy["rho_inf"] = 0.8
+    expect_plan_err("FEM numerical damping on FDM", ir, "rho_inf")
+    policy.pop("rho_inf")
+    policy["mechanical_layout"] = "mistyped"
+    expect_plan_err("Unknown staggered grid", ir, "mechanical_layout")
+    for layout in ("lebedev", "lebedev_4grid"):
+        policy["mechanical_layout"] = layout
+        plan = expect_plan_ok("Lebedev staggered grid", ir)
+        assert plan["backend_plan"]["elastodynamics"]["layout"] == "lebedev_4grid"
+    policy["mechanical_scheme"] = "imex_z"
+    expect_plan_err("Lebedev only supports explicit dynamics", ir, "lebedev")
+
+
 def test_uniform_mechanical_load_admission() -> None:
     strain = {"kind": "prescribed_strain", "strain": [1e-4, 0, 0, 0, 0, 0]}
     stress = {"kind": "prescribed_stress", "stress": [1e6, 0, 0, 0, 0, 0]}
@@ -3336,6 +3382,7 @@ def test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm() -> None:
 def main() -> int:
     test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer()
     test_2_monolayer_plane_stress_and_spectral_solver_guards()
+    test_layout_and_high_frequency_damping_admission()
     test_uniform_mechanical_load_admission()
     test_fem_green_lagrange_magnetostriction_admission()
     test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu()
