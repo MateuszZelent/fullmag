@@ -585,7 +585,10 @@ transaction. A failed attempt restores the preceding accepted state and
 retains a single diagnostic record with the attempted interval, normalized
 error, reason and next proposal. An error above one returns
 `dt_min_exhausted`. The proposed next step stays within the original
-bounds. A request to sample earlier has no such privilege. The CUDA clock
+bounds. The independent host decision uses the same bounded interval
+only for the first RK45 attempt of this endpoint transaction. The final
+GPU execution receipt must report zero decision divergences. A request
+to sample earlier has no such privilege. The CUDA clock
 is double precision. A single-precision state update uses the same rounded
 FP32 timestep as an ordinary step and rejects a terminal interval outside
 the normal FP32 range. Test the final state against an ordinary step of
@@ -784,6 +787,7 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `record_due_outputs_with_extra_fields_and_vortex` | Use the accepted magnetic time when sampling prescribed strain and stress. | `implemented` |
 | `crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs` | `execute_reference_fdm_multilayer_with_checkpoint` | Schedule the reference multilayer magnetic and mechanical outputs. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `execute_reference_fdm_with_terminal_context_and_vortex` | Split prescribed-strain steps at forcing events and enforce the accepted clock. | `source` |
+| `native/include/fullmag_adaptive_step_decision.hpp` | `decide` | Validate the bounded RK45 interval against unchanged controller limits. | `source` |
 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_step_rk45_stage_end_v1` | Isolate a short physical RK45 endpoint from earlier accepted steps. | `source` |
 | `backends/fdm/gpu/cuda/runtime/adaptive_controller.cuh` | `evaluate_adaptive_error_policy_loop_device` | Keep the error test and proposal bounds for a single physical endpoint. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `mechanical_batch_limit` | Bound the number of advances before an observation or a terminal transaction. | `source` |

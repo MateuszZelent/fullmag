@@ -297,6 +297,13 @@ endpoint or change a checkpoint time without solving the corresponding
 interval. This exception does not change ordinary attempt bounds or the
 resolved first-step policy.
 
+The host comparison of an accepted CUDA decision must use the same
+interval classification as the solver. The ordinary comparison rejects
+steps below the configured lower bound. Only a verified first attempt of
+a bounded RK45 endpoint may take the short interval. Both comparisons use
+the original bounds for the next controller proposal. A nonzero count of
+decision divergences invalidates strict execution.
+
 The bounded decision vocabulary is `accepted`, `retry`, and `failed`. The
 bounded reason vocabulary is `within_tolerance`, `error_above_tolerance`,
 `dt_min_exhausted`, `invalid_order`, `invalid_bounds`,

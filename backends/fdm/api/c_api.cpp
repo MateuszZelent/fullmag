@@ -148,7 +148,8 @@ namespace fullmag { namespace fdm {
 void context_record_adaptive_numerics_terminal(
     Context &ctx,
     const AdaptiveDeviceControl &control,
-    int order_estimate)
+    int order_estimate,
+    bool bounded_rk45_endpoint)
 {
     const auto checked_increment = [&ctx](uint64_t &counter) {
         if (counter == std::numeric_limits<uint64_t>::max()) {
@@ -189,7 +190,10 @@ void context_record_adaptive_numerics_terminal(
         control.error,
         control.decision_input_previous_error,
         control.decision_input_has_previous_error != 0};
-    const auto expected = adaptive::decide(policy, input);
+    const auto interval = bounded_rk45_endpoint && control.attempt_index == 0
+        ? adaptive::AttemptInterval::bounded_rk45_stage_end
+        : adaptive::AttemptInterval::ordinary;
+    const auto expected = adaptive::decide(policy, input, interval);
     checked_increment(ctx.adaptive_numerics_decision_comparison_count);
 
     const uint32_t expected_decision =
@@ -219,8 +223,8 @@ void context_record_adaptive_numerics_terminal(
             expected_reason = ADAPTIVE_DEVICE_REASON_INVALID_CURRENT_ERROR;
             break;
     }
-    if (control.decision != expected_decision ||
-        control.reason != expected_reason) {
+    if (control.bounded_rk45_endpoint != static_cast<uint32_t>(bounded_rk45_endpoint) ||
+        control.decision != expected_decision || control.reason != expected_reason) {
         checked_increment(ctx.adaptive_numerics_decision_divergence_count);
     }
 }
@@ -3959,7 +3963,8 @@ static int step_adaptive_batch_impl(
         context_record_adaptive_numerics_terminal(
             *ctx,
             control,
-            ctx->integrator == FULLMAG_FDM_INTEGRATOR_DP45 ? 4 : 2);
+            ctx->integrator == FULLMAG_FDM_INTEGRATOR_DP45 ? 4 : 2,
+            bounded_rk45_endpoint);
         if (index + 1 == accepted_count) {
             context_stage_fsal_accepted_step(*ctx, control.dt_attempt);
         } else {

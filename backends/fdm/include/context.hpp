@@ -2048,7 +2048,8 @@ inline bool context_record_adaptive_execution_counter(
 void context_record_adaptive_numerics_terminal(
     Context &ctx,
     const AdaptiveDeviceControl &control,
-    int order_estimate);
+    int order_estimate,
+    bool bounded_rk45_endpoint = false);
 bool context_capture_pre_step_state(Context &ctx);
 bool context_rollback_pre_step_state(Context &ctx);
 void context_discard_pre_step_state(Context &ctx);

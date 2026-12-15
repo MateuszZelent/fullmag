@@ -6775,6 +6775,14 @@ mod tests {
             assert_eq!((step.step, step.time, step.dt), (1, short, short));
             assert_eq!((step.rejected_attempts, step.suggested_next_dt), (0, h));
             assert!(step.normalized_error <= 1.0);
+            let receipt = solver
+                .execution_receipt("gpu", fullmag_ir::ExecutionMode::Strict)
+                .unwrap();
+            let numerics = receipt.adaptive_numerics.as_ref().unwrap();
+            assert_eq!(numerics.terminal_observation_count, 1);
+            assert_eq!(numerics.decision_comparison_count, 1);
+            assert_eq!(numerics.decision_divergence_count, 0);
+            assert!(numerics.accounting_valid && receipt.accounting_valid);
             let mut ordinary = NativeFdmBackend::create_for_adaptive_batch(
                 &prescribed_adaptive_plan(precision, short),
             ).unwrap();

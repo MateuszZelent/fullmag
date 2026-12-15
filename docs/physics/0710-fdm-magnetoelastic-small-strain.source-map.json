@@ -55,6 +55,7 @@
         "source-fdm-multi-cpu",
         "source-fdm-cpu-stage",
         "source-fdm-gpu-endpoint",
+        "source-fdm-bounded-decision",
         "source-fdm-gpu-policy",
         "source-fdm-gpu-budget",
         "source-fdm-pulse-time",
@@ -180,6 +181,12 @@
       "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
       "symbol": "execute_reference_fdm_with_terminal_context_and_vortex",
       "responsibility": "Split prescribed-strain steps at forcing events and enforce the accepted clock."
+    },
+    {
+      "id": "source-fdm-bounded-decision",
+      "path": "native/include/fullmag_adaptive_step_decision.hpp",
+      "symbol": "decide",
+      "responsibility": "Validate the bounded RK45 interval against unchanged controller limits."
     },
     {
       "id": "source-fdm-gpu-endpoint",
