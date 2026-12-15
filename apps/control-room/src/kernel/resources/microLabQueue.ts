@@ -51,11 +51,12 @@ export class MicroLabQueue {
   }
 
   #onTabsChanged = () => {
-    if (this.#closed) return;
+    if (this.#closed || !this.#active.size) return;
     const { connections } = remoteBackends.getSnapshot();
+    const byId = new Map(connections.map((tab) => [tab.id, tab]));
     let changed = false;
     for (const [taskId, id] of this.#active) {
-      const tab = connections.find((item) => item.id === id);
+      const tab = byId.get(id);
       if (!tab) {
         this.#active.delete(taskId);
         this.#waiting.delete(taskId);
@@ -232,17 +233,10 @@ export class MicroLabQueue {
         catalog: result,
         status: this.#state.status === unavailable ? null : this.#state.status,
       });
-      for (const taskId of this.#restored) {
-        if (!result.workers.some((worker) => worker.id === taskId)) {
-          this.#waiting.delete(taskId);
-          this.#tabs.delete(taskId);
-          this.#save();
-          this.#patch({ status: `Remote #${taskId} is no longer available to this account.` });
-        }
-      }
-      this.#restored.clear();
+      let tabsChanged = false;
       const connecting: Promise<void>[] = [];
       for (const worker of result.workers) {
+        this.#restored.delete(worker.id);
         const terminal = [
           "COMPLETED",
           "CANCELLED",
@@ -262,13 +256,20 @@ export class MicroLabQueue {
         if (terminal) {
           const tab = this.#active.get(worker.id);
           this.#active.delete(worker.id);
-          if (this.#tabs.delete(worker.id)) this.#save();
+          if (this.#tabs.delete(worker.id)) tabsChanged = true;
           if (tab) remoteBackends.remove(tab);
         }
         const transfer = this.#transfers.get(worker.id);
         if (!transfer || !(terminal || worker.status === "RUNNING")) continue;
         void this.#syncResults(worker.id, transfer, terminal);
       }
+      for (const taskId of this.#restored) {
+        this.#waiting.delete(taskId);
+        if (this.#tabs.delete(taskId)) tabsChanged = true;
+        this.#patch({ status: `Remote #${taskId} is no longer available to this account.` });
+      }
+      this.#restored.clear();
+      if (tabsChanged) this.#save();
       const connections = await Promise.allSettled(connecting);
       if (connections.some((c) => c.status === "rejected"))
         this.#patch({ status: "Could not connect to a worker. Retrying…" });

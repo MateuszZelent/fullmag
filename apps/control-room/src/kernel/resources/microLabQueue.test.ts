@@ -181,3 +181,21 @@ it("remembers a submitted worker before it has a running allocation", async () =
   queue.close();
   expect(save).toHaveBeenLastCalledWith([{ taskId: 42, sessionId: null }]);
 });
+
+it("drops unavailable tabs in one update and preserves a pending worker", async () => {
+  const save = vi.fn();
+  queue.close();
+  queue = new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  request.mockResolvedValueOnce({
+    ...catalog("PENDING"),
+    workers: [
+      ...catalog("PENDING").workers,
+      { id: 43, name: "Other", status: "COMPLETED", project_id: 7 },
+    ],
+  });
+  const pending = { taskId: 42, sessionId: null };
+  queue.restore([pending, { taskId: 43, sessionId: null }, { taskId: 44, sessionId: null }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(save).toHaveBeenCalledExactlyOnceWith([pending]);
+  expect(request).toHaveBeenCalledTimes(1);
+});
