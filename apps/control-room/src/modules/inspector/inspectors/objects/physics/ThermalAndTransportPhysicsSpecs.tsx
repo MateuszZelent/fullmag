@@ -287,7 +287,7 @@ export function buildObjectTransportAndSpinLinks(
 
 export function buildThermalElasticAndPbcRows(
   sceneStudy: unknown,
-  interactionDiscretization: InteractionDiscretization = "unknown",
+  interactionDiscretization: InteractionDiscretization,
   sceneResource?: SceneResource | null,
 ): InspectorRowSpec<PhysicsModuleDraft>[] {
   return [

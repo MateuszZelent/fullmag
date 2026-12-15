@@ -343,12 +343,14 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     const melDraft = hydrateMechanics("magnetoelastic", {
       law: { kind: "cubic", name: "yig_mel", b1: 3.48e5, b2: 6.96e5 },
     });
-    const rows = buildThermalElasticAndPbcRows({});
-    const visibleForMel = rows.filter((row) =>
-      row.showWhen ? row.showWhen(melDraft) : true,
-    );
-    expect(visibleForMel).toHaveLength(1);
-    expect(visibleForMel[0]?.type).toBe("custom");
+    for (const discretization of ["fdm", "fem", "unknown"] as const) {
+      const rows = buildThermalElasticAndPbcRows({}, discretization);
+      const visibleForMel = rows.filter((row) =>
+        row.showWhen ? row.showWhen(melDraft) : true,
+      );
+      expect(visibleForMel).toHaveLength(1);
+      expect(visibleForMel[0]?.type).toBe("custom");
+    }
   });
 
   it("maps elasticity to interaction.elasticity and reads DSL scene.{elasticity,magnetoelastic}_modules fallback (I4)", () => {
