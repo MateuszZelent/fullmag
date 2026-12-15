@@ -85,6 +85,9 @@ test("provisioner keeps sending heartbeats while a long docker_dev.py build is r
         }
         return "";
       };
+      childProcess.execFile = (cmd, args, _opts, done) => {
+        setImmediate(() => done(null, childProcess.execFileSync(cmd, args), ""));
+      };
       childProcess.spawn = () => {
         buildActive = true;
         const child = new EventEmitter();
@@ -145,6 +148,121 @@ test("provisioner keeps sending heartbeats while a long docker_dev.py build is r
     });
     const parsed = JSON.parse(stdout.trim().split("\n").at(-1) || "null");
     assert.ok(parsed && parsed.heartbeatsDuringBuild >= 2, `Expected >=2 heartbeats during build, got: ${stdout}`);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("a delayed Git status cannot block renewal of a provisioner job", () => {
+  const script = `
+    import childProcess from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    import { writeSync } from "node:fs";
+    const sha = "1".repeat(40);
+    let releaseStatus, renewals = 0;
+    const syncGit = [];
+    function inventory(cmd, args) {
+      if (cmd === "git" && args.includes("worktree")) {
+        return "worktree " + process.cwd() + "\\nHEAD " + sha + "\\nbranch refs/heads/master\\n";
+      }
+      return "";
+    }
+    childProcess.execFileSync = (cmd, args) => {
+      if (cmd === "git") syncGit.push(args[2]);
+      return inventory(cmd, args);
+    };
+    childProcess.execFile = (cmd, args, opts, done) => {
+      const finish = () => done(null, inventory(cmd, args), "");
+      if (cmd === "git" && args.includes("status")) releaseStatus = finish;
+      else setImmediate(finish);
+    };
+    syncBuiltinESMExports();
+    const { executeBuildUpOrExecJob } = await import(${JSON.stringify(server.href)});
+    const safety = setTimeout(() => process.exit(91), 2500);
+    try {
+      await executeBuildUpOrExecJob({
+        job_id: "prov_inventory", checkout_id: "unknown", claimed_by: "prov-eos",
+      }, {
+        repoDir: process.cwd(), nodeId: "eos", jobHeartbeatMs: 20,
+        portalRequest: async (route, body) => {
+          if (route === "/api/provisioner/jobs/prov_inventory/heartbeat" &&
+              body.claimed_by === "prov-eos" && body.lease_ttl_s === 120 && releaseStatus) {
+            renewals++;
+            releaseStatus();
+            releaseStatus = null;
+          }
+          return { status: 200, data: { ok: true } };
+        },
+      });
+    } catch (error) {
+      if (!error.message.includes("unknown")) throw error;
+    } finally {
+      clearTimeout(safety);
+    }
+    writeSync(1, JSON.stringify({ renewals, syncGit }));
+  `;
+  const result = execFileSync(process.execPath, ["--input-type=module", "--eval", script], {
+    env: { PATH: "" }, encoding: "utf8", timeout: 5000,
+  });
+  assert.deepEqual(JSON.parse(result), { renewals: 1, syncGit: [] });
+});
+
+test("snapshot refresh never holds up claims and coalesces overlapping scans", () => {
+  const temp = mkdtempSync(path.join(os.tmpdir(), "provisioner-remote-"));
+  try {
+    const script = `
+      import childProcess from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      import { writeSync } from "node:fs";
+      const head = "b".repeat(40), base = "a".repeat(40);
+      let scans = 0, pending, claim = false, tick, worktrees = 0, startupScans;
+      const interval = globalThis.setInterval;
+      globalThis.setInterval = (fn, delay, ...args) => {
+        if (delay === 60000) tick ??= fn;
+        return interval(fn, delay, ...args);
+      };
+      childProcess.execFileSync = () => "";
+      childProcess.execFile = (cmd, args, _opts, done) => {
+        if (args.includes("worktree")) worktrees++;
+        if (args.includes("ls-remote")) {
+          scans++;
+          pending = () => done(null, head + " refs/heads/master\\n", "");
+          return;
+        }
+        const stdout = args.includes("rev-list") ? "0 2" : args.includes("diff") ? "testlab/README.md\\n" : "";
+        setImmediate(() => done(null, stdout, ""));
+      };
+      syncBuiltinESMExports();
+      globalThis.fetch = async (url, init) => {
+        const input = JSON.parse(init.body);
+        if (url.endsWith("/heartbeat")) startupScans ??= worktrees;
+        if (url.endsWith("/claim") && pending) {
+          claim = true;
+          tick();
+          pending();
+          pending = null;
+        }
+        if (url.endsWith("/remote-snapshot")) {
+          if (input.refs) return Response.json({ missing_diffs: [{ base_sha: base, head_sha: head }] });
+          writeSync(1, JSON.stringify({ startupScans, claim, scans, diff: input.diffs[0] }) + "\\n");
+          process.exit(0);
+        }
+        return Response.json({ ok: true });
+      };
+      const { runProvisioner } = await import(${JSON.stringify(server.href)});
+      await runProvisioner();
+    `;
+    const output = execFileSync(process.execPath, ["--input-type=module", "--eval", script], {
+      env: {
+        PATH: "", FULLMAG_MAIN_REPO: temp, FULLMAGVALID_HUB_URL: "https://hub.invalid",
+        FULLMAGVALID_NETWORK_STATE_FILE: path.join(temp, "attachments.json"),
+      }, encoding: "utf8", timeout: 5000,
+    });
+    assert.deepEqual(JSON.parse(output.trim().split("\n").at(-1)!), {
+      startupScans: 1, claim: true, scans: 1,
+      diff: { base_sha: "a".repeat(40), head_sha: "b".repeat(40), status: "ahead",
+        ahead_by: 2, behind_by: 0, changed_files: ["testlab/README.md"] },
+    });
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

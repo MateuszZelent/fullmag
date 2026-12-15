@@ -384,30 +384,33 @@ export function detectHostGpus() {
   return { gpu_available: devices.length > 0, gpu_label: formatGpuDevicesLabel(devices), gpu_devices: devices };
 }
 
-function inspectCheckoutGitState(wtPath, headSha) {
+// Inventory can scan many checkouts while a build holds a time-limited Hub lease.
+// Keep the reads serial, but let the event loop deliver heartbeats between them.
+function readInventoryCommand(bin, args, timeout, maxBuffer = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, {
+      encoding: "utf8", timeout, maxBuffer,
+      ...(bin === "git" ? { env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } } : {}),
+    }, (error, stdout) => error ? reject(error) : resolve(stdout));
+  });
+}
+
+async function inspectCheckoutGitState(wtPath, headSha) {
   let commitDate = null;
   let dirty = false;
   let snapshotSha = null;
   try {
-    commitDate = execFileSync("git", ["-C", wtPath, "show", "-s", "--format=%cI", "HEAD"], {
-      encoding: "utf8",
-      timeout: 5000,
-    }).trim() || null;
+    commitDate = (await readInventoryCommand(
+      "git", ["-C", wtPath, "show", "-s", "--format=%cI", "HEAD"], 5000,
+    )).trim() || null;
   } catch {
     // Ignore
   }
   try {
-    const statusOut = execFileSync("git", ["-C", wtPath, "status", "--porcelain"], {
-      encoding: "utf8",
-      timeout: 6000,
-    });
+    const statusOut = await readInventoryCommand("git", ["-C", wtPath, "status", "--porcelain"], 6000);
     dirty = statusOut.trim().length > 0;
     if (dirty) {
-      const diffOut = execFileSync("git", ["-C", wtPath, "diff", "HEAD"], {
-        encoding: "utf8",
-        timeout: 8000,
-        maxBuffer: 8 * 1024 * 1024,
-      });
+      const diffOut = await readInventoryCommand("git", ["-C", wtPath, "diff", "HEAD"], 8000, 8 * 1024 * 1024);
       snapshotSha = createHash("sha256")
         .update(`${headSha}\0${statusOut}\0${diffOut}`, "utf8")
         .digest("hex");
@@ -522,14 +525,13 @@ async function removeCleanEvalWorktree(evalDir, { repoDir, execCmd, withGitLock,
   });
 }
 
-function discoverRegisteredCheckouts(repoDir = mainRepo, nodeId = NODE_ID) {
-  const containers = listDockerContainers();
+async function discoverRegisteredCheckouts(repoDir = mainRepo, nodeId = NODE_ID) {
+  const containers = parseDockerPsOutput(
+    await readInventoryCommand("docker", DOCKER_PS_FORMAT_ARGS, 8000).catch(() => ""),
+  );
   let raw = "";
   try {
-    raw = execFileSync("git", ["-C", repoDir, "worktree", "list", "--porcelain"], {
-      encoding: "utf8",
-      timeout: 8000,
-    });
+    raw = await readInventoryCommand("git", ["-C", repoDir, "worktree", "list", "--porcelain"], 8000);
   } catch {
     return [];
   }
@@ -575,7 +577,7 @@ function discoverRegisteredCheckouts(repoDir = mainRepo, nodeId = NODE_ID) {
           c.name.startsWith(`${expectedPrefix}-`)),
     );
 
-    const gitState = inspectCheckoutGitState(wtPath, headSha);
+    const gitState = await inspectCheckoutGitState(wtPath, headSha);
     checkouts.push({
       checkout_id: checkoutId,
       label: isMain ? `master (${branch})` : `${checkoutId} (${branch})`,
@@ -1718,7 +1720,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         throw new Error(`Nieprawidłowa konfiguracja repo_suite (image='${image}', cmd_len=${cmd.length}).`);
       }
 
-      const checkouts = discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId);
+      const checkouts = await discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId);
       let target = checkouts.find((c) => c.checkout_id === checkoutId);
       let createdEvalDir = null;
 
@@ -1743,7 +1745,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
             path: createdEvalDir,
             branch: "detached",
             commit_sha: targetCommit,
-            ...inspectCheckoutGitState(createdEvalDir, targetCommit),
+            ...(await inspectCheckoutGitState(createdEvalDir, targetCommit)),
           };
         }
       }
@@ -1923,7 +1925,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
           : backendApiUrl;
 
         const gitState = existsSync(lease.worktreePath)
-          ? inspectCheckoutGitState(lease.worktreePath, targetCommit)
+          ? await inspectCheckoutGitState(lease.worktreePath, targetCommit)
           : {
               commit_date: null,
               dirty: false,
@@ -1992,7 +1994,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
     }
 
     // Explicit registered developer checkout (`active_worktree` / `master` without pinned `target_commit`)
-    const checkouts = discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId);
+    const checkouts = await discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId);
     const target = checkouts.find((c) => c.checkout_id === checkoutId);
     if (!target) {
       throw new Error(
@@ -2109,7 +2111,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         throw new Error(`Launcher Fullmag docker_dev.py zakończył się kodem ${exitCode}.`);
       }
 
-      const refreshed = discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId).find(
+      const refreshed = (await discoverRegisteredCheckouts(ctx.repoDir, ctx.nodeId)).find(
         (c) => c.checkout_id === target.checkout_id,
       );
       frontendPort = refreshed?.frontend_port ?? frontendPort;
@@ -2438,10 +2440,7 @@ let lastPublishedRefsHash = null;
 
 async function publishLocalRemoteSnapshot(portalRequest, repoDir = mainRepo) {
   try {
-    const lsRaw = execFileSync("git", ["-C", repoDir, "ls-remote", "--heads", "origin"], {
-      encoding: "utf8",
-      timeout: 15_000,
-    });
+    const lsRaw = await readInventoryCommand("git", ["-C", repoDir, "ls-remote", "--heads", "origin"], 15_000);
     const refs = [];
     for (const line of lsRaw.split(/\r?\n/)) {
       const m = line.trim().match(/^([0-9a-f]{40})\s+refs\/heads\/(.+)$/i);
@@ -2470,19 +2469,14 @@ async function publishLocalRemoteSnapshot(portalRequest, repoDir = mainRepo) {
         continue;
       }
       try {
-        const counts = execFileSync(
-          "git",
-          ["-C", repoDir, "rev-list", "--left-right", "--count", `${pair.base_sha}...${pair.head_sha}`],
-          { encoding: "utf8", timeout: 8000 },
-        ).trim();
+        const range = `${pair.base_sha}...${pair.head_sha}`;
+        const counts = (await readInventoryCommand(
+          "git", ["-C", repoDir, "rev-list", "--left-right", "--count", range], 8000,
+        )).trim();
         const [behindRaw, aheadRaw] = counts.split(/\s+/);
         const behindBy = Number(behindRaw || 0);
         const aheadBy = Number(aheadRaw || 0);
-        const filesRaw = execFileSync(
-          "git",
-          ["-C", repoDir, "diff", "--name-only", `${pair.base_sha}...${pair.head_sha}`],
-          { encoding: "utf8", timeout: 8000 },
-        );
+        const filesRaw = await readInventoryCommand("git", ["-C", repoDir, "diff", "--name-only", range], 8000);
         const changedFiles = filesRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         const status =
           aheadBy === 0 && behindBy === 0
@@ -2522,6 +2516,7 @@ export async function runProvisioner() {
       ? Math.min(6, Math.max(2, Math.trunc(rawMaxSlots)))
       : Math.min(6, Math.max(2, gpuInfo.gpu_devices.length));
 
+  let startupCheckouts = await discoverRegisteredCheckouts(mainRepo, NODE_ID);
   console.log(
     JSON.stringify({
       event: "testlab.fullmag_provisioner.started",
@@ -2535,7 +2530,7 @@ export async function runProvisioner() {
       gpu_label: gpuInfo.gpu_label,
       gpu_count: gpuInfo.gpu_devices.length,
       gpu_devices: gpuInfo.gpu_devices,
-      checkouts_found: discoverRegisteredCheckouts(mainRepo, NODE_ID).length,
+      checkouts_found: startupCheckouts.length,
     }),
   );
 
@@ -2546,6 +2541,8 @@ export async function runProvisioner() {
     if (heartbeatPromise) {
       if (!force) return;
       await heartbeatPromise.catch(() => {});
+      // Another build settling at the same time may already have started a fresh scan.
+      if (heartbeatPromise) return heartbeatPromise;
     }
     const run = (async () => {
       const now = Date.now();
@@ -2553,7 +2550,9 @@ export async function runProvisioner() {
         gpuInfo = detectHostGpus();
         lastGpuProbe = now;
       }
-      const checkouts = discoverRegisteredCheckouts(mainRepo, NODE_ID).map(
+      const inventory = startupCheckouts ?? await discoverRegisteredCheckouts(mainRepo, NODE_ID);
+      startupCheckouts = null;
+      const checkouts = inventory.map(
         ({
           frontend_container: _fc,
           backend_container: _bc,
@@ -2617,10 +2616,18 @@ export async function runProvisioner() {
     );
   });
 
-  await publishLocalRemoteSnapshot(portalRequest, mainRepo);
-  const remoteSnapshotTimer = setInterval(() => {
-    publishLocalRemoteSnapshot(portalRequest, mainRepo).catch(() => {});
-  }, 60_000);
+  let publishingSnapshot = false;
+  async function refreshRemoteSnapshot() {
+    if (publishingSnapshot) return;
+    publishingSnapshot = true;
+    try {
+      await publishLocalRemoteSnapshot(portalRequest, mainRepo);
+    } finally {
+      publishingSnapshot = false;
+    }
+  }
+  void refreshRemoteSnapshot();
+  const remoteSnapshotTimer = setInterval(refreshRemoteSnapshot, 60_000);
   remoteSnapshotTimer.unref?.();
 
   try {
