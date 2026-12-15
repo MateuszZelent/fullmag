@@ -498,8 +498,9 @@ pub(crate) fn bind_elastodynamics_to_handle(
         for c in 0..n_cells {
             if engine.grid.material_id_mask[c] > 0 {
                 for comp in 0..6 {
+                    // The kernel adds this term. External traction enters the residual as -T.
                     static_cell_stress_voigt[6 * c + comp] =
-                        engine.grid.prescribed_stress_load[comp];
+                        -engine.grid.prescribed_stress_load[comp];
                 }
             }
         }

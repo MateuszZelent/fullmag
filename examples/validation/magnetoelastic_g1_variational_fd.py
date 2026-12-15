@@ -1250,6 +1250,30 @@ def run_g1(work_dir: Path) -> dict[str, Any]:
             f"excess_ratio={excess_ratio:.3e}"
         )
 
+    if __package__:
+        from .magnetoelastic_uniform_loads import check as check_uniform_loads
+    else:
+        from magnetoelastic_uniform_loads import check as check_uniform_loads
+    for result in check_uniform_loads(work_dir / "signed_loads"):
+        case = "g1_" + Path(result["archive"]).stem
+        archives[case] = result["sha256"]
+        cases.append({
+            "case_id": case,
+            "geometry": "40 nm free cubic magnet",
+            "boundary_conditions": "uniform external stress with projected rigid modes",
+            "si_parameters": {"stress_pa": result["stress_pa"], "lambda_100": 20e-6,
+                              "C11_pa": 269e9, "C12_pa": 107.7e9, "C44_pa": 76.4e9},
+            "observable_definition": "eps_xx = lambda_100 + T_xx / (C11 - C12) for traceless axial stress",
+            "reference_oracle": {"eps_xx": result["expected"]},
+            "measured_value": {"eps_xx": result["measured"]},
+            "error_norm": {"eps_xx_linf": result["max_abs_error"]},
+            "tolerance": 1.0e-12,
+            "passed": result["passed"],
+            "resolved_execution_lane": result["lane"],
+            "execution_receipt": result["receipt"],
+            "zarr_archive_sha256": result["sha256"],
+        })
+
     return {
         "gate_id": GATE_ID,
         "script": "examples/validation/magnetoelastic_g1_variational_fd.py",

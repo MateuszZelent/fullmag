@@ -59,6 +59,58 @@ pub(crate) fn problem_has_any_mechanics(problem: &ProblemIR) -> bool {
             .any(|term| matches!(term, EnergyTermIR::Magnetoelastic { .. }))
 }
 
+/// Legacy coupling has one strain slot. Never pick the first of several loads.
+pub(crate) fn validate_legacy_loads(problem: &ProblemIR) -> Result<(), PlanError> {
+    if problem.study.disables_mechanics() || problem_has_v2_mechanics(problem) {
+        return Ok(());
+    }
+    if !problem.mechanical_loads.is_empty() && !problem_has_any_mechanics(problem) {
+        return Err(PlanError {
+            reasons: vec!["mechanical_loads[0] requires an active mechanical model".into()],
+        });
+    }
+    if !problem.mechanical_loads.is_empty() {
+        validate_single_strain(&problem.mechanical_loads)?;
+    }
+    Ok(())
+}
+
+fn validate_single_strain(loads: &[MechanicalLoadIR]) -> Result<(), PlanError> {
+    let bad_index = match loads {
+        [MechanicalLoadIR::PrescribedStrain { .. }] => return Ok(()),
+        [MechanicalLoadIR::PrescribedStrain { .. }, ..] => 1,
+        _ => 0,
+    };
+    Err(PlanError {
+        reasons: vec![format!(
+            "mechanical_loads[{bad_index}]: this one-way solver requires exactly one prescribed_strain"
+        )],
+    })
+}
+
+pub(crate) fn validate_module_loads(
+    loads: &[MechanicalLoadIR],
+    prescribed: bool,
+    backend: fullmag_ir::BackendTarget,
+) -> Result<(), PlanError> {
+    if prescribed && backend == fullmag_ir::BackendTarget::Fem {
+        return validate_single_strain(loads);
+    }
+    for (index, load) in loads.iter().enumerate() {
+        let reason = match (prescribed, load) {
+            (true, MechanicalLoadIR::BodyForce { .. }) => "body_force requires a displacement solve",
+            (false, MechanicalLoadIR::PrescribedStrain { .. }) => {
+                "prescribed_strain is only valid with one-way mechanics"
+            }
+            _ => continue,
+        };
+        return Err(PlanError {
+            reasons: vec![format!("mechanical_loads[{index}]: {reason}")],
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn problem_has_bidirectional_mechanics(problem: &ProblemIR) -> bool {
     match problem.study.mechanics() {
         Some(MechanicsIR::QuasistaticElasticity { .. } | MechanicsIR::Elastodynamics { .. }) => {
@@ -5896,6 +5948,12 @@ pub(crate) fn lower_fdm_mechanics(
         }
     };
 
+    validate_module_loads(
+        &problem.mechanical_loads,
+        mode == FdmMechanicalModeIR::PrescribedStrain,
+        fullmag_ir::BackendTarget::Fdm,
+    )?;
+
     if kinematics == ElasticKinematicsIR::GreenLagrange {
         if mode == FdmMechanicalModeIR::PrescribedStrain {
             return Err(PlanError {
@@ -7089,6 +7147,24 @@ pub(crate) fn lower_fem_v2_mechanics(
             }
         };
 
+    validate_module_loads(
+        &problem.mechanical_loads,
+        mode == FemMechanicalModeIR::PrescribedStrain,
+        fullmag_ir::BackendTarget::Fem,
+    )?;
+
+    if kinematics == ElasticKinematicsIR::GreenLagrange {
+        if let Some(index) = problem.mechanical_loads.iter().position(|load| {
+            matches!(load, MechanicalLoadIR::PrescribedStress { .. })
+        }) {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "mechanical_loads[{index}]: FEM Green-Lagrange prescribed_stress requires the PK2 load tangent"
+                )],
+            });
+        }
+    }
+
     if kinematics == ElasticKinematicsIR::GreenLagrange
         && mode == FemMechanicalModeIR::PrescribedStrain
     {
@@ -7219,6 +7295,14 @@ pub(crate) fn lower_fem_v2_mechanics(
         .or_else(|| materials.iter().position(|m| m.is_ferromagnet))
         .unwrap_or(0);
     let primary = &materials[primary_idx];
+    if mode == FemMechanicalModeIR::PrescribedStrain
+        && (!matches!(primary.magnetostriction_law.as_ref(), Some(MagnetostrictionLawIR::Cubic { .. }))
+            || problem.magnetoelastic_modules.len() != 1)
+    {
+        return Err(PlanError {
+            reasons: vec!["one-way FEM requires one cubic magnetoelastic module".into()],
+        });
+    }
     let primary_cryst = &rows[primary_idx].c_cryst;
     let primary_body = ElasticBodyIR {
         name: primary.object_id.clone(),

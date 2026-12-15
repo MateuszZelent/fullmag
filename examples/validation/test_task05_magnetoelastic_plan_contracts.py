@@ -1150,6 +1150,33 @@ def _build_fem_single_body_ir(
     return ir
 
 
+def test_uniform_mechanical_load_admission() -> None:
+    strain = {"kind": "prescribed_strain", "strain": [1e-4, 0, 0, 0, 0, 0]}
+    stress = {"kind": "prescribed_stress", "stress": [1e6, 0, 0, 0, 0, 0]}
+    body = {"kind": "body_force", "f": [1e7, 0, 0]}
+    for mode in ("quasistatic", "elastodynamics"):
+        ir = _build_fem_single_body_ir(include_rotation=False, mechanics=mode)
+        ir["mechanical_loads"] = [stress, body]
+        expect_plan_ok(f"FEM {mode} force and stress", ir)
+        ir["mechanical_loads"].append(strain)
+        expect_plan_err(f"FEM {mode} incompatible strain", ir, "mechanical_loads[2]")
+
+    ir = _build_fem_single_body_ir(include_rotation=False)
+    ir["magnetoelastic_modules"] = []
+    ir["elasticity_modules"][0]["kinematics"] = "green_lagrange"
+    ir["mechanical_loads"] = [stress]
+    expect_plan_err("FEM nonlinear stress load", ir, "PK2 load tangent")
+
+    ir = _build_fem_single_body_ir(include_rotation=False)
+    ir["study"]["mechanics"] = {"kind": "prescribed_strain"}
+    (ir["study"].get("dynamics") or {}).pop("mechanics", None)
+    ir["mechanical_loads"] = [strain]
+    expect_plan_ok("FEM one-way strain", ir)
+    for extra in (body, stress, strain):
+        ir["mechanical_loads"] = [strain, extra]
+        expect_plan_err(f"FEM one-way additional {extra['kind']}", ir, "mechanical_loads[1]")
+
+
 def test_fem_green_lagrange_magnetostriction_admission() -> None:
     print("Running FEM Green-Lagrange/magnetostriction admission guards...")
 
@@ -3309,6 +3336,7 @@ def test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm() -> None:
 def main() -> int:
     test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer()
     test_2_monolayer_plane_stress_and_spectral_solver_guards()
+    test_uniform_mechanical_load_admission()
     test_fem_green_lagrange_magnetostriction_admission()
     test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu()
     test_4_external_audit_p0_p1_p2_remediations()
