@@ -1529,6 +1529,12 @@ pub struct ScriptBuilderState {
     pub piezoelectric_modules: Vec<fullmag_ir::ObjectPiezoelectricModuleIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub electric_bcs: Vec<fullmag_ir::ElectricBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acoustic_drives: Vec<fullmag_ir::AcousticDriveIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_bcs: Vec<fullmag_ir::MechanicalBoundaryConditionIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_interfaces: Vec<fullmag_ir::MechanicalInterfaceIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excitation_analysis: Option<ScriptBuilderExcitationAnalysisState>,
 }
