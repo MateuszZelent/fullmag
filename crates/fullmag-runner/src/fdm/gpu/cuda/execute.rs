@@ -50,7 +50,7 @@ use crate::scalar_metrics::{
 };
 #[cfg(feature = "cuda")]
 use crate::schedules::{
-    collect_field_schedules, collect_scalar_schedules, is_due, OutputSchedule,
+    collect_field_schedules, collect_scalar_schedules, is_due, FieldScheduleClock, OutputSchedule,
     OUTPUT_TIME_TOLERANCE,
 };
 #[cfg(feature = "cuda")]
@@ -1441,7 +1441,7 @@ fn execute_pure_elastic_fdm_gpu(
     };
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_field_schedules(outputs)?;
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::PureMechanics)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::Mechanics)?;
     for sched in &mut field_schedules {
         sched.next_time = start_time_s;
     }
@@ -1515,7 +1515,7 @@ fn execute_pure_elastic_fdm_gpu(
         let all_names: Vec<String> = field_schedules.iter().map(|s| s.name.clone()).collect();
         record_gpu_mech_fields(&backend, &all_names, 1, start_time_s, 0.0, &mut artifacts)?;
     } else {
-        let end_time_s = start_time_s + until_seconds.max(0.0);
+        let end_time_s = crate::schedules::mechanical_stage_end(start_time_s, until_seconds, false)?;
         let default_dt = match elasto.mode {
             fullmag_ir::FdmMechanicalModeIR::ImexZHevi => elasto.dt_imex_z_cfl_s,
             _ => elasto.dt_explicit_cfl_s,
@@ -1523,8 +1523,7 @@ fn execute_pure_elastic_fdm_gpu(
         let dt_nominal = plan
             .fixed_timestep
             .or(elasto.mechanical_dt)
-            .unwrap_or(default_dt)
-            .max(1e-21);
+            .unwrap_or(default_dt);
 
         let stats0 = build_gpu_elastic_stats(
             &backend,
@@ -1537,15 +1536,12 @@ fn execute_pure_elastic_fdm_gpu(
         steps.push(stats0);
         let mut due_init = Vec::new();
         for (idx, sched) in field_schedules.iter_mut().enumerate() {
-            if is_due(start_time_s, sched.next_time) {
+            if crate::schedules::FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                &mut sched.next_time, sched.every_seconds, start_time_s,
+            ) {
                 due_init.push(sched.name.clone());
                 last_sampled_steps[idx] = Some(0);
                 sched.last_sampled_time = Some(start_time_s);
-                if sched.every_seconds > 0.0 {
-                    sched.next_time = start_time_s + sched.every_seconds;
-                } else {
-                    sched.next_time = f64::INFINITY;
-                }
             }
         }
         record_gpu_mech_fields(
@@ -1580,18 +1576,12 @@ fn execute_pure_elastic_fdm_gpu(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                let through = crate::schedules::elastic_due_through(t, sched.every_seconds);
-                if through >= sched.next_time {
+                if crate::schedules::FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                    &mut sched.next_time, sched.every_seconds, t,
+                ) {
                     due_names.push(sched.name.clone());
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_time = Some(t);
-                    if sched.every_seconds > 0.0 {
-                        while sched.next_time <= through {
-                            sched.next_time += sched.every_seconds;
-                        }
-                    } else {
-                        sched.next_time = f64::INFINITY;
-                    }
                 }
             }
             record_gpu_mech_fields(
@@ -2427,6 +2417,11 @@ fn execute_cuda_fdm_impl(
     let mut last_policy_snapshot_step: Option<u64> = Some(current_stats.step);
     let mut last_full_snapshot_step: Option<u64> =
         initial_stats_full.then_some(current_stats.step);
+    let output_clock = FieldScheduleClock::for_fdm(plan.elastodynamics.as_ref());
+    if output_clock == FieldScheduleClock::Mechanics {
+        // Field jobs carry the CUDA solver clock separately from their published time.
+        artifacts.start_field_schedule(current_time, output_clock)?;
+    }
     capture_initial_cuda_fields(
         &backend,
         plan,
@@ -2729,7 +2724,16 @@ fn execute_cuda_fdm_impl(
             prev_fsal_saved = fsal_saved_now;
             any_fsal_reused |= step_fsal_reused;
             stats.fsal_reused = step_fsal_reused;
-            let due_scalar_row = scalar_row_due(&scalar_schedules, stats.time);
+            if output_clock == FieldScheduleClock::Mechanics
+                && (!stats.time.is_finite() || stats.time <= current_time)
+            {
+                return Err(RunError {
+                    message: format!("coupled CUDA FDM step did not advance at {current_time} s"),
+                });
+            }
+            let due_scalar_row = scalar_schedules
+                .iter()
+                .any(|schedule| output_clock.output_due(schedule, stats.time));
             let stage_table_due = artifacts.accepted_step_table_due(stats.step);
             let native_relaxation_control = plan.relaxation.is_some()
                 && observation_policy.native.mode == NativeStatsMode::Control;

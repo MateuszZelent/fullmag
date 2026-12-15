@@ -1320,7 +1320,7 @@ impl StageAutosaveRuntime {
         let Some(table) = self.table.as_mut() else {
             return Ok(());
         };
-        if !table.append_if_due(stats)? {
+        if !table.append_if_due_on_clock(stats, self.field_clock)? {
             return Ok(());
         }
         let values = table
@@ -1398,7 +1398,6 @@ impl StageAutosaveRuntime {
                 &mut cadence.next_time_s,
                 every_seconds,
                 schedule_time_s,
-                cadence.last_step.is_none(),
             )
         } else {
             false
@@ -4574,7 +4573,7 @@ mod tests {
         let period = 1e-18;
         let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
             .expect("start autosave");
-        runtime.field_clock = FieldScheduleClock::PureMechanics;
+        runtime.field_clock = FieldScheduleClock::Mechanics;
         for (step, time) in [(0, 0.0), (0, 0.0), (1, period), (1, period)] {
             runtime
                 .append_field_values("m", step, time, period, time, &[0.0, 0.0, 1.0])
@@ -4602,18 +4601,13 @@ mod tests {
             (FieldArtifactStorage::Zarr, None),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
-            (FieldArtifactStorage::Json, Some(FieldScheduleClock::PureMechanics)),
-            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::CpuMechanics)),
+            (FieldArtifactStorage::Json, Some(FieldScheduleClock::Mechanics)),
+            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Mechanics)),
         ] {
-            let due = if absolute_clock == Some(FieldScheduleClock::PureMechanics) {
+            let due = if absolute_clock == Some(FieldScheduleClock::Mechanics) {
                 period
             } else {
                 due
-            };
-            let early = if absolute_clock == Some(FieldScheduleClock::CpuMechanics) {
-                period - 2e-15
-            } else {
-                early
             };
             let output = tempfile::tempdir().expect("temporary field output");
             let recording = tempfile::tempdir().expect("temporary stage recording");

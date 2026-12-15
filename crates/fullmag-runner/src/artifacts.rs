@@ -211,7 +211,7 @@ struct RunMetadata<'a> {
     fem_cpu_relaxation_qualification: &'a serde_json::Value,
     fem_gpu_relaxation_qualification: &'a serde_json::Value,
     executed: &'a ExecutedRun,
-    accepted_solver_steps: usize,
+    accepted_solver_steps: u64,
     solver_resume: Option<&'a crate::solver_recovery::ResumeProvenance>,
     artifact_pipeline: &'a serde_json::Value,
     material_field_assets: &'a [serde_json::Value],
@@ -3061,6 +3061,22 @@ pub(crate) fn is_non_zero_mpi_rank() -> bool {
     false
 }
 
+/// Scalar sampling may omit steps. A coupled FDM terminal row carries the
+/// cumulative accepted index, including any advances before a recovery.
+fn coupled_fdm_step_count(
+    rows: &[StepStats],
+    trace: Option<&[StepStats]>,
+    resumed_at: u64,
+) -> std::io::Result<u64> {
+    if let Some(accepted) = trace {
+        return Ok(accepted.len() as u64);
+    }
+    let Some(last) = rows.last() else { return Ok(0) };
+    last.step.checked_sub(resumed_at).ok_or_else(|| {
+        Error::new(ErrorKind::InvalidData, "terminal FDM step precedes its checkpoint")
+    })
+}
+
 pub(crate) fn write_artifacts(
     output_dir: &Path,
     problem: &fullmag_ir::ProblemIR,
@@ -3107,6 +3123,7 @@ pub(crate) fn write_artifacts(
     } else {
         None
     };
+    let solver_resume = streamed.and_then(|summary| summary.solver_resume.as_ref());
     let diagnostic_steps = solver_diagnostic_steps(executed);
     let accepted_steps = diagnostic_steps
         .as_deref()
@@ -3213,18 +3230,28 @@ pub(crate) fn write_artifacts(
         fem_cpu_relaxation_qualification: &fem_cpu_relaxation_qualification,
         fem_gpu_relaxation_qualification: &fem_gpu_relaxation_qualification,
         executed,
-        // Pure dynamics retains the initial observation in the scalar table.
-        // Only advances belong to the solver count. A static solve starts at step 1.
         accepted_solver_steps: {
-            let elastic_only = match &plan.backend_plan {
-                fullmag_ir::BackendPlanIR::Fdm(fdm) => fdm.is_elastic_only(),
-                fullmag_ir::BackendPlanIR::Fem(fem) => fem.is_elastic_only(),
+            let mechanical_fdm = match &plan.backend_plan {
+                BackendPlanIR::Fdm(fdm) => {
+                    fdm.elastodynamics.is_some() || fdm.mel_uniform_strain.is_some()
+                }
+                BackendPlanIR::FdmMultilayer(fdm) => fdm.elastodynamics.is_some(),
                 _ => false,
             };
-            let initial = elastic_only && accepted_steps.first().is_some_and(|step| step.step == 0);
-            accepted_steps.len() - usize::from(initial)
+            if mechanical_fdm {
+                coupled_fdm_step_count(
+                    &executed.result.steps,
+                    diagnostic_steps.as_deref(),
+                    solver_resume.map_or(0, |resume| resume.step),
+                )?
+            } else {
+                // A pure FEM dynamic run can publish its initial observation.
+                let initial = matches!(&plan.backend_plan, BackendPlanIR::Fem(fem) if fem.is_elastic_only())
+                    && accepted_steps.first().is_some_and(|step| step.step == 0);
+                (accepted_steps.len() - usize::from(initial)) as u64
+            }
         },
-        solver_resume: streamed.and_then(|summary| summary.solver_resume.as_ref()),
+        solver_resume,
         artifact_pipeline: &artifact_pipeline,
         material_field_assets: &material_field_assets,
         sampling_resolution,
@@ -11722,6 +11749,20 @@ mod tests {
         }
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(replay_root).unwrap();
+    }
+
+    #[test]
+    fn coupled_fdm_counts_advances_instead_of_sampled_rows() {
+        let row = |step| StepStats { step, ..StepStats::default() };
+        let count = |rows: &[StepStats]| coupled_fdm_step_count(rows, None, 0).unwrap();
+        assert_eq!(count(&[]), 0);
+        assert_eq!(count(&[row(0)]), 0);
+        assert_eq!(count(&[row(0), row(1)]), 1);
+        assert_eq!(count(&[row(1)]), 1);
+        assert_eq!(count(&[row(0), row(8), row(13)]), 13);
+        assert_eq!(coupled_fdm_step_count(&[row(13)], None, 8).unwrap(), 5);
+        assert_eq!(coupled_fdm_step_count(&[], Some(&[row(8), row(9)]), 7).unwrap(), 2);
+        assert!(coupled_fdm_step_count(&[row(6)], None, 7).is_err());
     }
 
     #[test]

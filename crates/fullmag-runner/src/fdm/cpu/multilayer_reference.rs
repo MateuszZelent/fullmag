@@ -34,7 +34,7 @@ use crate::constraints::{FrozenSpinsCheckpointV1, FROZEN_SPINS_CHECKPOINT_SCHEMA
 use crate::derived_fields::max_torque_residual_apm_from_field;
 use crate::fdm::artifacts::select_state_observable_field;
 use crate::fdm::multilayer::make_multilayer_step_stats as make_step_stats;
-use crate::fdm::schedules::record_due_fields;
+use crate::fdm::schedules::{record_due_fields, record_due_fields_on_clock};
 use crate::preview::{flatten_vectors, select_observables};
 use crate::quantities::{
     active_fdm_multilayer_preview_quantities, normalized_quantity_name, quantity_spatial_domain,
@@ -45,6 +45,7 @@ use crate::relaxation::{
 };
 use crate::schedules::{
     advance_due_schedules, collect_field_schedules, collect_scalar_schedules, is_due, same_time,
+    FieldScheduleClock,
 };
 use crate::types::{
     ExecutedRun, ExecutionProvenance, FieldSnapshot, LivePreviewField, RunError, RunResult,
@@ -185,11 +186,10 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     checkpoint: Option<serde_json::Value>,
 ) -> Result<ExecutedRun, RunError> {
     let direct_multilayer_bb = is_multilayer_projected_gradient_bb(plan);
-    let has_bidirectional_mech = plan
-        .elastodynamics
-        .as_ref()
-        .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain);
+    let output_clock = FieldScheduleClock::for_fdm(plan.elastodynamics.as_ref());
+    let has_bidirectional_mech = output_clock == FieldScheduleClock::Mechanics;
     if has_bidirectional_mech {
+        crate::schedules::mechanical_stage_end(0.0, until_seconds, plan.relaxation.is_some())?;
         if live.is_some() || checkpoint.is_some() {
             return Err(RunError {
                 message: "bidirectional multilayer FDM CPU elastodynamics does not support live preview/callbacks or checkpoints yet".to_string(),
@@ -604,6 +604,17 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         None
     };
 
+    if has_bidirectional_mech {
+        let start = current_time(&states);
+        artifacts.start_field_schedule(start, output_clock)?;
+        for schedule in scalar_schedules.iter_mut()
+            .chain(&mut field_schedules)
+            .chain(&mut mech_field_schedules)
+        {
+            schedule.next_time = start;
+        }
+    }
+
     let eval_ml_mech_summary_and_h_mel = |mech: &mut Option<(
         FdmCpuElastodynamicsEngine,
         StaggeredMechanicalState,
@@ -678,7 +689,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 if force_all {
                     s.last_sampled_time != Some(time)
                 } else {
-                    is_due(time, s.next_time)
+                    output_clock.output_due(s, time)
                 }
             })
             .map(|(i, _)| i)
@@ -757,7 +768,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 schedules[idx].last_sampled_time = Some(time);
             }
         } else {
-            advance_due_schedules(schedules, time);
+            output_clock.advance_outputs(schedules, time);
         }
         Ok(())
     };
@@ -791,7 +802,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     let all_active_dofs_frozen = frozen_spins
         .as_ref()
         .is_some_and(fullmag_engine::FrozenSpinsState::all_active_dofs_frozen);
-    if default_scalar_trace {
+    if default_scalar_trace || has_bidirectional_mech {
         let mut stats = make_step_stats(
             step_count,
             current_time(&states),
@@ -812,14 +823,18 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         );
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
+        if has_bidirectional_mech {
+            output_clock.advance_outputs(&mut scalar_schedules, current_time(&states));
+        }
     }
-    record_due_fields(
+    record_due_fields_on_clock(
         &initial_observables,
         step_count,
         current_time(&states),
         0.0,
         &mut field_schedules,
         &mut artifacts,
+        output_clock,
     )?;
     record_ml_mech_fields(
         &mut mech_coupled,
@@ -843,7 +858,16 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     if !all_active_dofs_frozen {
         while current_time(&states) < until_seconds {
             let t_step_start = current_time(&states);
-            let dt_step = dt.min(until_seconds - t_step_start);
+            let (dt_step, coupled_endpoint) = if has_bidirectional_mech {
+                let Some((step, end)) =
+                    crate::schedules::next_coupled_step(t_step_start, until_seconds, dt)?
+                else {
+                    break;
+                };
+                (step, Some(end))
+            } else {
+                (dt.min(until_seconds - t_step_start), None)
+            };
             let wall_start = Instant::now();
             // Stage-synchronized multilayer magnetic + mechanical stepping happens INSIDE step_multilayer!
             {
@@ -861,6 +885,11 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                     mtj_driver.as_mut(),
                     tier2_driver.as_mut(),
                 )?;
+            }
+            if let Some(end) = coupled_endpoint {
+                for state in &mut states {
+                    state.time_seconds = end;
+                }
             }
             let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
             last_accepted_dt = dt_step;
@@ -911,20 +940,21 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             if default_scalar_trace
                 || scalar_schedules
                     .iter()
-                    .any(|s| is_due(latest_stats.time, s.next_time))
+                    .any(|s| output_clock.output_due(s, latest_stats.time))
             {
                 artifacts.record_scalar(&latest_stats)?;
                 steps.push(latest_stats.clone());
-                advance_due_schedules(&mut scalar_schedules, latest_stats.time);
+                output_clock.advance_outputs(&mut scalar_schedules, latest_stats.time);
             }
 
-            record_due_fields(
+            record_due_fields_on_clock(
                 &observables,
                 latest_stats.step,
                 latest_stats.time,
                 latest_stats.dt,
                 &mut field_schedules,
                 &mut artifacts,
+                output_clock,
             )?;
             record_ml_mech_fields(
                 &mut mech_coupled,

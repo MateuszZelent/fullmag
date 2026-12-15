@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
+use crate::schedules::{deadline_after, FieldScheduleClock};
 use crate::types::StepStats;
 
 pub const DEFAULT_TABLE_ID: &str = "default";
@@ -180,26 +181,33 @@ impl TableStore {
     }
 
     pub fn append_if_due(&mut self, stats: &StepStats) -> Result<bool, String> {
+        self.append_if_due_on_clock(stats, FieldScheduleClock::Solver)
+    }
+
+    pub(crate) fn append_if_due_on_clock(
+        &mut self,
+        stats: &StepStats,
+        clock: FieldScheduleClock,
+    ) -> Result<bool, String> {
         let sample_policy = match &self.config.cadence {
             TableAutosaveCadence::SimulationTime { sample_period_s } => {
                 let sample_period_s = *sample_period_s;
-                let next_sample_t = self
-                    .next_sample_t
-                    .expect("time cadence owns next sample time");
-                let eps = crate::schedules::autosave_time_tolerance(sample_period_s);
-                if stats.time + eps < next_sample_t {
+                let next_sample_t = if clock == FieldScheduleClock::Mechanics && self.rows.is_empty() {
+                    // A stage can publish an absolute nonzero origin even on a local solver clock.
+                    stats.time
+                } else {
+                    self.next_sample_t.expect("time cadence owns next sample time")
+                };
+                let through = clock.due_through(stats.time, sample_period_s);
+                if through < next_sample_t {
                     return Ok(false);
                 }
-                let policy = if stats.time > next_sample_t + eps {
+                let policy = if stats.time > clock.due_through(next_sample_t, sample_period_s) {
                     Some("coalesced_to_step".to_string())
                 } else {
                     None
                 };
-                let mut next = next_sample_t;
-                while next <= stats.time + eps {
-                    next += sample_period_s;
-                }
-                self.next_sample_t = Some(next);
+                self.next_sample_t = Some(deadline_after(next_sample_t, sample_period_s, through));
                 policy
             }
             TableAutosaveCadence::AcceptedSteps { every_steps } => {
@@ -920,6 +928,38 @@ mod tests {
             window.rows[1].sample_policy.as_deref(),
             Some("coalesced_to_step")
         );
+    }
+
+    #[test]
+    fn coupled_fdm_table_does_not_consume_a_short_deadline_at_initialization() {
+        let dt = 1.0e-22;
+        let mut store = TableStore::new(config(2.0 * dt));
+        for step in 0..=6 {
+            assert_eq!(
+                store
+                    .append_if_due_on_clock(&stats(step, step as f64 * dt), FieldScheduleClock::Mechanics)
+                    .unwrap(),
+                step % 2 == 0,
+                "unexpected table cadence at step {step}",
+            );
+        }
+        let window = store.window_after(None, None);
+        let times: Vec<_> = window.rows.iter().map(|row| row.values[1]).collect();
+        assert_eq!(times, [0.0, 2.0 * dt, 4.0 * dt, 6.0 * dt]);
+    }
+
+    #[test]
+    fn coupled_fdm_table_uses_the_absolute_initial_time_as_its_origin() {
+        let dt = 1e-17;
+        let origin = 3.25 * dt;
+        let mut store = TableStore::new(config(2.0 * dt));
+        for step in 0..=4 {
+            let row = stats(step, origin + step as f64 * dt);
+            assert_eq!(
+                store.append_if_due_on_clock(&row, FieldScheduleClock::Mechanics).unwrap(),
+                step % 2 == 0,
+            );
+        }
     }
 
     #[test]

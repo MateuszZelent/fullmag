@@ -5999,6 +5999,9 @@ fn project_component(
 }
 
 #[cfg(test)]
+mod coupled_clock_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use fullmag_ir::{
@@ -6138,7 +6141,7 @@ mod tests {
         ));
     }
 
-    fn make_test_plan() -> FdmPlanIR {
+    pub(super) fn make_test_plan() -> FdmPlanIR {
         FdmPlanIR {
             grid: GridDimensions { cells: [4, 4, 1] },
             cell_size: [2e-9, 2e-9, 2e-9],

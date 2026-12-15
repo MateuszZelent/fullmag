@@ -44,6 +44,7 @@ use crate::types::{
 #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
 mod native_impl {
     use super::*;
+    use crate::schedules::{mechanical_stage_end, next_coupled_step, reduced_mechanical_step, FieldScheduleClock};
     use std::ffi::{CStr, CString};
 
     use fullmag_engine::fdm::cpu::elastodynamics::absorbers_and_drives::{
@@ -2184,10 +2185,6 @@ mod native_impl {
         out
     }
 
-    fn is_due(time: f64, next_time: f64) -> bool {
-        crate::schedules::mechanical_due_through(time) >= next_time
-    }
-
     fn compute_llg_rhs(
         problem: &ExchangeLlgProblem,
         m: &[Vector3],
@@ -2869,6 +2866,15 @@ mod native_impl {
         })
     }
 
+    fn check_step_budget(accepted: u64) -> Result<(), RunError> {
+        if accepted >= 10_000_000 {
+            return Err(RunError {
+                message: format!("fdm_cpu_native_hpc reached {accepted} steps before the stage ended"),
+            });
+        }
+        Ok(())
+    }
+
     /// Execute a single-grid `FdmPlanIR` on the explicit ADR-0032 `fdm_cpu_native_hpc` lane.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_single_grid<'a>(
@@ -2935,7 +2941,7 @@ mod native_impl {
         let mut m = initial_magnetization.clone();
         let start_time = state.time_seconds;
         let mut field_schedules = collect_field_schedules(outputs, start_time);
-        artifacts.start_field_schedule(start_time, crate::schedules::FieldScheduleClock::CpuMechanics)?;
+        artifacts.start_field_schedule(start_time, FieldScheduleClock::Mechanics)?;
         let mut steps: Vec<StepStats> = Vec::new();
         let mut step_count = 0u64;
         let mut last_dt = 0.0_f64;
@@ -3345,7 +3351,7 @@ mod native_impl {
                 crate::types::TimestepExecutionLane::fdm_cpu(),
             )?;
             let mut dt = timestep_policy.initial_dt();
-            let target_end = start_time + until_seconds;
+            let target_end = mechanical_stage_end(start_time, until_seconds, plan.relaxation.is_some())?;
             let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
             let compute_single_rhs =
                 |hnd: &NativeCpuHpcHandle, m_in: &[Vector3], h_eff: &[Vector3]|
@@ -3374,14 +3380,11 @@ mod native_impl {
 
             let mut due0 = Vec::new();
             for sched in &mut field_schedules {
-                if is_due(state.time_seconds, sched.next_time) {
+                if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                    &mut sched.next_time, sched.every_seconds, state.time_seconds,
+                ) {
                     due0.push(sched.name.clone());
                     sched.last_sampled_step = Some(0);
-                    sched.next_time = if sched.every_seconds > 0.0 {
-                        state.time_seconds + sched.every_seconds
-                    } else {
-                        f64::INFINITY
-                    };
                 }
             }
             record_snapshots(
@@ -3431,13 +3434,10 @@ mod native_impl {
             let mut completion_metrics = RelaxationCompletionMetrics::default();
             let mut fsal_k1: Option<Vec<Vector3>> = None;
 
-            let max_total_steps: u64 = 10_000_000;
-            while state.time_seconds + 1.0e-18 < target_end && step_count < max_total_steps {
-                let remaining = target_end - state.time_seconds;
-                let mut h = dt.min(remaining);
-                if h <= 0.0 {
-                    break;
-                }
+            while let Some((mut h, mut next_time)) =
+                next_coupled_step(state.time_seconds, target_end, dt)?
+            {
+                check_step_budget(step_count)?;
                 let t0 = state.time_seconds;
                 let wall_t = Instant::now();
                 let mut step_rejected_attempts = 0u32;
@@ -3611,7 +3611,7 @@ mod native_impl {
 
                         let mut dt_try = h;
                         let mut accepted_step = false;
-                        for attempt in 0..max_retries {
+                        for _ in 0..max_retries {
                             let cfg = match adaptive_opt {
                                 Some(ad) => HpcAdaptiveStepConfig {
                                     atol_m: ad.atol.max(1.0e-15),
@@ -3704,9 +3704,7 @@ mod native_impl {
                                     };
                                     let dt_next = (dt_try * fac).clamp(ad.dt_min, dt_max);
                                     step_dt_suggested = Some(dt_next);
-                                    if dt_try + 1.0e-18 < remaining {
-                                        dt = dt_next;
-                                    }
+                                    dt = dt_next;
                                 }
                                 accepted_step = true;
                                 break;
@@ -3729,17 +3727,7 @@ mod native_impl {
                                 shrink.min(0.5)
                             };
                             let next_try = (dt_try * fac).max(ad.dt_min);
-                            if (next_try - dt_try).abs() <= 1.0e-15 * dt_try
-                                && attempt + 1 >= max_retries
-                            {
-                                return Err(RunError {
-                                    message: format!(
-                                        "fdm_cpu_native_hpc adaptive {:?} rejected at dt_min={:.3e} (eta_m={:.3e}, eta_u={:.3e})",
-                                        integrator, ad.dt_min, outcome.eta_m, outcome.eta_u
-                                    ),
-                                });
-                            }
-                            dt_try = next_try;
+                            (dt_try, next_time) = reduced_mechanical_step(t0, dt_try, next_try)?;
                         }
                         if !accepted_step {
                             return Err(RunError {
@@ -3753,7 +3741,7 @@ mod native_impl {
                     IntegratorChoice::Abm3 => unreachable!(),
                 }
 
-                state.time_seconds = t0 + h;
+                state.time_seconds = next_time;
                 step_count += 1;
                 last_dt = h;
                 let wall_ns = wall_t.elapsed().as_nanos() as u64;
@@ -3780,17 +3768,11 @@ mod native_impl {
 
                 let mut due = Vec::new();
                 for sched in &mut field_schedules {
-                    if is_due(state.time_seconds, sched.next_time) {
+                    if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                        &mut sched.next_time, sched.every_seconds, state.time_seconds,
+                    ) {
                         due.push(sched.name.clone());
                         sched.last_sampled_step = Some(step_count);
-                        if sched.every_seconds > 0.0 {
-                            while sched.next_time <= crate::schedules::mechanical_due_through(state.time_seconds)
-                            {
-                                sched.next_time += sched.every_seconds;
-                            }
-                        } else {
-                            sched.next_time = f64::INFINITY;
-                        }
                     }
                 }
                 record_snapshots(
@@ -4135,7 +4117,7 @@ mod native_impl {
         let initial_magnetization = flatten_all_m(&layer_ms);
         let start_time = 0.0_f64;
         let mut cur_time = start_time;
-        let target_end = start_time + until_seconds;
+        let target_end = mechanical_stage_end(start_time, until_seconds, plan.relaxation.is_some())?;
         let initial_provenance = build_hpc_provenance(
             &runtime_info,
             None,
@@ -4155,7 +4137,7 @@ mod native_impl {
             ArtifactRecorder::in_memory(initial_provenance)
         };
         let mut field_schedules = collect_field_schedules(outputs, start_time);
-        artifacts.start_field_schedule(start_time, crate::schedules::FieldScheduleClock::CpuMechanics)?;
+        artifacts.start_field_schedule(start_time, FieldScheduleClock::Mechanics)?;
         let mut steps: Vec<StepStats> = Vec::new();
         let mut step_count = 0u64;
         let mut last_dt = 0.0_f64;
@@ -4337,7 +4319,7 @@ mod native_impl {
             None,
             crate::types::TimestepExecutionLane::fdm_cpu(),
         )?;
-        let mut dt = timestep_policy.initial_dt();
+        let dt = timestep_policy.initial_dt();
 
         let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
         let compute_ml_rhs = |hnd: &NativeCpuHpcHandle,
@@ -4420,14 +4402,11 @@ mod native_impl {
 
         let mut due0 = Vec::new();
         for sched in &mut field_schedules {
-            if is_due(cur_time, sched.next_time) {
+            if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                &mut sched.next_time, sched.every_seconds, cur_time,
+            ) {
                 due0.push(sched.name.clone());
                 sched.last_sampled_step = Some(0);
-                sched.next_time = if sched.every_seconds > 0.0 {
-                    cur_time + sched.every_seconds
-                } else {
-                    f64::INFINITY
-                };
             }
         }
         record_ml_snaps(
@@ -4506,12 +4485,8 @@ mod native_impl {
         let mut completion_metrics = RelaxationCompletionMetrics::default();
         let mut fsal_k1: Option<Vec<Vector3>> = None;
 
-        while cur_time + 1.0e-18 < target_end && step_count < 10_000_000 {
-            let remaining = target_end - cur_time;
-            let mut h = dt.min(remaining);
-            if h <= 0.0 {
-                break;
-            }
+        while let Some((h, next_time)) = next_coupled_step(cur_time, target_end, dt)? {
+            check_step_budget(step_count)?;
             let t0 = cur_time;
             let wall_t = Instant::now();
             let mut step_rhs_evals = 0u32;
@@ -4767,7 +4742,7 @@ mod native_impl {
                 IntegratorChoice::Abm3 => unreachable!(),
             }
 
-            cur_time = t0 + h;
+            cur_time = next_time;
             step_count += 1;
             last_dt = h;
             let wall_ns = wall_t.elapsed().as_nanos() as u64;
@@ -4821,16 +4796,11 @@ mod native_impl {
 
             let mut due = Vec::new();
             for sched in &mut field_schedules {
-                if is_due(cur_time, sched.next_time) {
+                if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                    &mut sched.next_time, sched.every_seconds, cur_time,
+                ) {
                     due.push(sched.name.clone());
                     sched.last_sampled_step = Some(step_count);
-                    if sched.every_seconds > 0.0 {
-                        while sched.next_time <= crate::schedules::mechanical_due_through(cur_time) {
-                            sched.next_time += sched.every_seconds;
-                        }
-                    } else {
-                        sched.next_time = f64::INFINITY;
-                    }
                 }
             }
             record_ml_snaps(
@@ -4867,9 +4837,6 @@ mod native_impl {
             };
             if stop_for_relax {
                 break;
-            }
-            if dt <= 0.0 {
-                dt = h;
             }
         }
 

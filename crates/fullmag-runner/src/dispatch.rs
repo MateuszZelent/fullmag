@@ -2839,7 +2839,7 @@ fn execute_pure_elastic_native_fem(
     for sched in &mut field_schedules {
         sched.next_time = start_time_s;
     }
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::PureMechanics)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::Mechanics)?;
     let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
     let mut steps = Vec::new();
     let wall_start = std::time::Instant::now();
@@ -2885,27 +2885,23 @@ fn execute_pure_elastic_native_fem(
         let all_names: Vec<String> = field_schedules.iter().map(|s| s.name.clone()).collect();
         record_fields(&backend, &all_names, 1, start_time_s, 0.0, &mut artifacts)?;
     } else {
-        let end_time_s = start_time_s + until_seconds.max(0.0);
+        let end_time_s = crate::schedules::mechanical_stage_end(start_time_s, until_seconds, false)?;
         let dt_nominal = exec_plan
             .fixed_timestep
             .or(mech.mechanical_dt)
-            .unwrap_or(1.0e-13)
-            .max(1.0e-21);
+            .unwrap_or(1.0e-13);
 
         let stats0 = build_stats(&backend, 0, start_time_s, dt_nominal)?;
         artifacts.record_scalar(&stats0)?;
         steps.push(stats0);
         let mut due_init = Vec::new();
         for (idx, sched) in field_schedules.iter_mut().enumerate() {
-            if crate::schedules::is_due(start_time_s, sched.next_time) {
+            if crate::schedules::FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                &mut sched.next_time, sched.every_seconds, start_time_s,
+            ) {
                 due_init.push(sched.name.clone());
                 last_sampled_steps[idx] = Some(0);
                 sched.last_sampled_time = Some(start_time_s);
-                if sched.every_seconds > 0.0 {
-                    sched.next_time = start_time_s + sched.every_seconds;
-                } else {
-                    sched.next_time = f64::INFINITY;
-                }
             }
         }
         record_fields(
@@ -2934,18 +2930,12 @@ fn execute_pure_elastic_native_fem(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                let through = crate::schedules::elastic_due_through(t, sched.every_seconds);
-                if through >= sched.next_time {
+                if crate::schedules::FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                    &mut sched.next_time, sched.every_seconds, t,
+                ) {
                     due_names.push(sched.name.clone());
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_time = Some(t);
-                    if sched.every_seconds > 0.0 {
-                        while sched.next_time <= through {
-                            sched.next_time += sched.every_seconds;
-                        }
-                    } else {
-                        sched.next_time = f64::INFINITY;
-                    }
                 }
             }
             record_fields(&backend, &due_names, step_count, t, dt_step, &mut artifacts)?;

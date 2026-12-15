@@ -21,6 +21,7 @@ use fullmag_ir::{
 };
 
 use crate::artifact_pipeline::ArtifactRecorder;
+use crate::schedules::{mechanical_stage_end, next_coupled_step, reduced_mechanical_step, FieldScheduleClock};
 use crate::relaxation::{
     llg_overdamped_uses_pure_damping, resolve_stage_completion,
     RelaxationCompletionMetrics, RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmation,
@@ -437,10 +438,6 @@ fn collect_simple_field_schedules(outputs: &[OutputIR], start_time_s: f64) -> Ve
         }
     }
     schedules
-}
-
-fn is_due(time: f64, next_time: f64) -> bool {
-    crate::schedules::mechanical_due_through(time) >= next_time
 }
 
 fn periodic_axes_from_plan(plan: &FdmPlanIR) -> [bool; 3] {
@@ -913,7 +910,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
 
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time);
-    artifacts.start_field_schedule(start_time, crate::schedules::FieldScheduleClock::CpuMechanics)?;
+    artifacts.start_field_schedule(start_time, FieldScheduleClock::Mechanics)?;
     let mut steps: Vec<StepStats> = Vec::new();
     let mut step_count = 0u64;
     let mut last_dt = 0.0_f64;
@@ -1188,7 +1185,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             });
         }
         let mut dt = timestep_policy.initial_dt();
-        let target_end_time = start_time + until_seconds;
+        let target_end_time = mechanical_stage_end(start_time, until_seconds, plan.relaxation.is_some())?;
 
         let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
         // Initial observation at step 0
@@ -1234,12 +1231,11 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
 
         let mut init_due = Vec::new();
         for sched in &mut field_schedules {
-            if is_due(state.time_seconds, sched.next_time) {
+            if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                &mut sched.next_time, sched.every_seconds, state.time_seconds,
+            ) {
                 init_due.push(sched.name.clone());
                 sched.last_sampled_step = Some(0);
-                if sched.every_seconds > 0.0 {
-                    sched.next_time = state.time_seconds + sched.every_seconds;
-                }
             }
         }
         record_coupled_field_snapshots(
@@ -1264,13 +1260,10 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         let mut dm_dt_mech = Vec::new();
         let mut fsal_k1: Option<Vec<Vector3>> = None;
 
-        while state.time_seconds + 1.0e-18 < target_end_time {
+        while let Some((mut dt_step, mut next_time)) =
+            next_coupled_step(state.time_seconds, target_end_time, dt)?
+        {
             let wall_start = Instant::now();
-            let remaining = target_end_time - state.time_seconds;
-            let mut dt_step = dt.min(remaining);
-            if dt_step <= 0.0 {
-                break;
-            }
             let t0 = state.time_seconds;
             let mut step_rejected_attempts = 0u32;
             let mut step_rhs_evals = 0u32;
@@ -1626,7 +1619,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
 
                     let mut dt_try = dt_step;
                     let mut accepted_step = false;
-                    for attempt in 0..max_retries {
+                    for _ in 0..max_retries {
                         let cfg = match adaptive_opt {
                             Some(ad) => CoupledMultirateStepConfig {
                                 atol_m: ad.atol.max(1.0e-15),
@@ -1728,9 +1721,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                                 };
                                 let dt_next = (dt_try * fac).clamp(ad.dt_min, dt_max);
                                 step_dt_suggested = Some(dt_next);
-                                if dt_try + 1.0e-18 < remaining {
-                                    dt = dt_next;
-                                }
+                                dt = dt_next;
                             }
                             accepted_step = true;
                             break;
@@ -1754,15 +1745,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                             shrink.min(0.5)
                         };
                         let next_try = (dt_try * fac).max(ad.dt_min);
-                        if (next_try - dt_try).abs() <= 1.0e-15 * dt_try && attempt + 1 >= max_retries {
-                            return Err(RunError {
-                                message: format!(
-                                    "coupled adaptive {:?} rejected at dt_min={:.3e} (eta_m={:.3e}, eta_u={:.3e})",
-                                    integrator, ad.dt_min, outcome.eta_m, outcome.eta_u
-                                ),
-                            });
-                        }
-                        dt_try = next_try;
+                        (dt_try, next_time) = reduced_mechanical_step(t0, dt_try, next_try)?;
                     }
                     if !accepted_step {
                         return Err(RunError {
@@ -1775,7 +1758,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 }
             }
 
-            state.time_seconds = t0 + dt_step;
+            state.time_seconds = next_time;
             state.set_magnetization(m.clone()).map_err(|e| RunError {
                 message: format!("updating magnetization at step {step_count}: {e}"),
             })?;
@@ -1831,14 +1814,11 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             // Non-mutating due field snapshots (P0.1 save-list invariant!)
             let mut due_names = Vec::new();
             for sched in &mut field_schedules {
-                if is_due(state.time_seconds, sched.next_time) {
+                if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                    &mut sched.next_time, sched.every_seconds, state.time_seconds,
+                ) {
                     due_names.push(sched.name.clone());
                     sched.last_sampled_step = Some(step_count);
-                    if sched.every_seconds > 0.0 {
-                        while sched.next_time <= crate::schedules::mechanical_due_through(state.time_seconds) {
-                            sched.next_time += sched.every_seconds;
-                        }
-                    }
                 }
             }
             record_coupled_field_snapshots(
@@ -1878,9 +1858,6 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             };
             if stop_for_relax {
                 break;
-            }
-            if dt <= 0.0 {
-                dt = dt_step;
             }
         }
 
@@ -1974,7 +1951,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
     let mut mech_state = mech_engine.initial_state();
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time_s);
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::PureMechanics)?;
+    artifacts.start_field_schedule(start_time_s, FieldScheduleClock::Mechanics)?;
     let mut steps = Vec::new();
     let wall_start = Instant::now();
 
@@ -2079,7 +2056,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             &mut artifacts,
         )?;
     } else {
-        let end_time_s = start_time_s + until_seconds.max(0.0);
+        let end_time_s = crate::schedules::mechanical_stage_end(start_time_s, until_seconds, false)?;
         let default_dt = match elasto_plan.mode {
             FdmMechanicalModeIR::ImexZHevi => elasto_plan.dt_imex_z_cfl_s,
             _ => elasto_plan.dt_explicit_cfl_s,
@@ -2087,8 +2064,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         let dt_nominal = plan
             .fixed_timestep
             .or(elasto_plan.mechanical_dt)
-            .unwrap_or(default_dt)
-            .max(1e-21);
+            .unwrap_or(default_dt);
 
         let stats0 = build_elastic_stats(
             0,
@@ -2104,15 +2080,12 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
         let mut due_init = Vec::new();
         for (idx, sched) in field_schedules.iter_mut().enumerate() {
-            if is_due(start_time_s, sched.next_time) {
+            if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                &mut sched.next_time, sched.every_seconds, start_time_s,
+            ) {
                 due_init.push(sched.name.clone());
                 last_sampled_steps[idx] = Some(0);
                 sched.last_sampled_step = Some(0);
-                if sched.every_seconds > 0.0 {
-                    sched.next_time = start_time_s + sched.every_seconds;
-                } else {
-                    sched.next_time = f64::INFINITY;
-                }
             }
         }
         record_mech_only(
@@ -2154,18 +2127,12 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                let through = crate::schedules::elastic_due_through(t, sched.every_seconds);
-                if through >= sched.next_time {
+                if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                    &mut sched.next_time, sched.every_seconds, t,
+                ) {
                     due_names.push(sched.name.clone());
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_step = Some(step_count);
-                    if sched.every_seconds > 0.0 {
-                        while sched.next_time <= through {
-                            sched.next_time += sched.every_seconds;
-                        }
-                    } else {
-                        sched.next_time = f64::INFINITY;
-                    }
                 }
             }
             record_mech_only(
