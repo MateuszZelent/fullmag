@@ -30,6 +30,21 @@
   ],
   "equations": [
     {
+      "id": "eq-mel-abl-profile",
+      "symbols": [
+        "abl_rate",
+        "abl_lengths",
+        "abl_fraction",
+        "abl_speed"
+      ],
+      "sources": [
+        "abl-plan",
+        "abl-fdm",
+        "abl-fem",
+        "abl-profile"
+      ]
+    },
+    {
       "id": "eq-mel-piola-pair",
       "symbols": ["F_gl", "E_gl", "I_gl", "W_gl", "S_gl", "P_gl", "a_gl", "u", "B1_B2"],
       "sources": ["source-plan-fem-mech", "source-plan-fdm-mech", "source-fem-gl", "source-fdm-gl"]
@@ -86,6 +101,10 @@
     }
   ],
   "symbols": [
+    {"id": "abl_rate", "latex": "$\\Delta\\eta_{\\mathrm{ABL}}, \\eta_{\\max}$", "meaning": "local and peak mechanical damping rates in the layer", "si_unit": "$\\mathrm{s^{-1}}$"},
+    {"id": "abl_lengths", "latex": "$L, r, d$", "meaning": "total width, ramp width and inward distance from the outer face", "si_unit": "$\\mathrm{m}$"},
+    {"id": "abl_fraction", "latex": "$s, p(s), R$", "meaning": "normalized position, profile weight and target amplitude reflection", "si_unit": "$1$"},
+    {"id": "abl_speed", "latex": "$v_{\\max}$", "meaning": "upper estimate of wave speed in the layer", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
     {"id": "F_gl", "latex": "$\\mathbf F$", "meaning": "deformation gradient", "si_unit": "$1$"},
     {"id": "E_gl", "latex": "$\\mathbf E$", "meaning": "Green–Lagrange strain", "si_unit": "$1$"},
     {"id": "W_gl", "latex": "$W$", "meaning": "stored energy per reference volume", "si_unit": "$\\mathrm{J\\,m^{-3}}$"},
@@ -133,6 +152,30 @@
     {"id": "sigma_shape", "latex": "$\\boldsymbol{\\sigma}^{\\text{shape}}$", "meaning": "asymmetric Nanson shape-rotation first-Piola stress tensor", "si_unit": "$\\mathrm{Pa}$"}
   ],
   "sources": [
+    {
+      "id": "abl-plan",
+      "path": "crates/fullmag-plan/src/mechanics.rs",
+      "symbol": "resolve_absorbing_layers",
+      "responsibility": "Resolve target amplitude reflection and enforce support limits."
+    },
+    {
+      "id": "abl-fdm",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs",
+      "symbol": "PerObjectAblDamping",
+      "responsibility": "Sample face damping rates for the two FDM devices."
+    },
+    {
+      "id": "abl-fem",
+      "path": "backends/fem/cpu/mfem/mechanics/elastic_operators.cpp",
+      "symbol": "evaluate_sponge_abl_eta",
+      "responsibility": "Apply the normalized ramp at FEM quadrature points."
+    },
+    {
+      "id": "abl-profile",
+      "path": "crates/fullmag-ir/src/absorbing_boundary.rs",
+      "symbol": "ResolvedAbsorbingBoundaryProfile",
+      "responsibility": "Define the normalized profile and custom expression contract."
+    },
     {
       "id": "source-fem-gl",
       "path": "backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu",
@@ -244,6 +287,46 @@
   ],
   "public_api": {
     "parameters": [
+      {
+        "python": "fm.Elasticity.absorbing_boundary.total_width",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "positive finite width",
+        "meaning": "total width including the flat part",
+        "backend_support": "FDM and FEM CPU/GPU for face layers",
+        "problem_ir": "elasticity_modules[].absorbing_boundary.total_width_m"
+      },
+      {
+        "python": "fm.Elasticity.absorbing_boundary.ramp_width",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "positive and at most total width",
+        "meaning": "width of the rising part",
+        "backend_support": "FDM and FEM CPU/GPU for face layers",
+        "problem_ir": "elasticity_modules[].absorbing_boundary.ramp_width_m"
+      },
+      {
+        "python": "fm.Elasticity.absorbing_boundary.max_damping",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{s^{-1}}$",
+        "validation": "nonnegative, exclusive with a reflection target when positive",
+        "meaning": "peak mass damping rate",
+        "backend_support": "FDM and FEM CPU/GPU for face layers",
+        "problem_ir": "elasticity_modules[].absorbing_boundary.max_damping"
+      },
+      {
+        "python": "fm.Elasticity.absorbing_boundary.target_reflection",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "strictly between zero and one for built-in profiles",
+        "meaning": "estimated amplitude reflection",
+        "backend_support": "FDM and FEM CPU/GPU for face layers",
+        "problem_ir": "elasticity_modules[].absorbing_boundary.target_reflection"
+      },
       {
         "python": "fm.Elasticity.symmetry",
         "type": "str",

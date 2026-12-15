@@ -184,6 +184,15 @@ rotation term depending directly on the displacement gradient must be differenti
 separately. For linear stretch $F_{11}=1+a$ along a saturated cubic magnet,
 $\partial_a e_{\mathrm{mel}}=2 B_1(1+a)/3$ for the symmetric coupling to $\mathbf E$.
 
+At the public snapshot boundary, `gl_strain` stores the dimensionless components
+of $\mathbf E$ in tensor order `xx, yy, zz, yz, xz, xy`. In FDM convert the three
+engineering shear components once, by dividing them by two. The FEM tensor
+values require no such conversion. `pk2_stress` stores the six elastic components
+of $\mathbf S$ in this same order in Pa. `pk1_stress` stores all nine elastic
+components of $\mathbf P$ in row-major order in Pa. A general $\mathbf P$ can
+be nonsymmetric. These fields require Green–Lagrange kinematics. Interpret them
+only on the finite-strain region when the mesh contains several materials.
+
 The v2.2 FDM CPU and CUDA implementations assemble the symmetric magnetic stress
 before the Piola transformation. FEM CPU and GPU must reject active magnetostriction
 with Green–Lagrange mechanics until their magnetic load, energy, field and Newton
@@ -376,6 +385,30 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\et
 \end{aligned}
 ```
 
+**Elastic absorbing layers.** The added mass-proportional damping rate is
+$\Delta\eta_{\mathrm{ABL}}=\eta_{\max}p(s)$ in $\mathrm{s}^{-1}$ inside a band of
+width $L$ (m). Let $d$ be the inward distance from the outer face, $0\leq d\leq L$.
+For ramp width $0<r\leq L$, use $s=\min(1,(L-d)/r)$ and zero contribution outside
+the band. Multiple selected faces of one layer use the maximum weight. The
+normalized profile is dimensionless. For the hyperbolic tangent,
+$p(s)=(1+\tanh(4s-2)/\tanh(2))/2$. A requested *amplitude* reflection
+$0<R<1$ sets an engineering estimate based on two-way attenuation of a weakly
+damped wave. Inside the layer, for the estimated maximum wave speed $v_{\max}$,
+
+```{math}
+:label: eq-mel-abl-profile
+\Delta\eta_{\mathrm{ABL}}=\eta_{\max}p(s),\qquad
+s=\min(1,(L-d)/r),\qquad
+\eta_{\max}=\frac{-v_{\max}\log(R)}{L-r+r\int_0^1p(s)\,ds}.
+```
+
+The last equality applies only when a reflection target is supplied. This does not certify
+the reflection of a discretized wave at arbitrary frequency and angle. Check
+the returned pulse and energy balance independently. In particular a separate
+ramp width, a user-specified profile and a region mask must retain their meaning.
+Reject unsupported active geometry, frame or profile combinations before solving.
+A bounding box cannot stand in for a user-defined distance or a region boundary.
+
 - **Acoustic drives:** Surface interdigital transducers (`IDT`) apply $\mathbf{t}_{\text{drive}}(\mathbf{x}, t) = \mathbf{t}_0 \Phi_{\text{IDT}}(\mathbf{x}_\parallel) g_{\text{env}}(t)\cos(\omega_{\text{drive}} t + \phi_0)$
   on $\partial\Omega_N$ (or surrogate volume piezoelectric stress $\sigma^{\text{piezo}}_{ij} = -e^{\text{lab}}_{kij} E_k$).
   Ultrafast optical pump–probe excitation applies a Thomsen thermoelastic stress pulse
@@ -438,6 +471,10 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\et
 | $\lambda_{100}, \lambda_{111}$ | cubic saturation magnetostriction constants | $1$ |
 | $\Delta K_{c1}^{\text{ms}}$ | magnetostrictive cubic anisotropy renormalization | $\mathrm{J\,m^{-3}}$ |
 | $K_{u1}$ | first-order uniaxial anisotropy constant | $\mathrm{J\,m^{-3}}$ |
+| $\Delta\eta_{\mathrm{ABL}}, \eta_{\max}$ | local and peak mechanical damping rates in the layer | $\mathrm{s^{-1}}$ |
+| $L, r, d$ | total width, ramp width and inward distance from the outer face | $\mathrm{m}$ |
+| $s, p(s), R$ | normalized position, profile weight and target amplitude reflection | $1$ |
+| $v_{\max}$ | upper estimate of wave speed in the layer | $\mathrm{m\,s^{-1}}$ |
 | $\eta_M$ | mass-proportional mechanical damping rate | $\mathrm{s^{-1}}$ |
 | $\boldsymbol{\eta}^{\text{lab}}$ | Kelvin–Voigt phonon viscosity tensor | $\mathrm{Pa\,s}$ |
 | $\mathbf{H}_{\text{mel}}$ | total magnetoelastic and rotational effective field | $\mathrm{A\,m^{-1}}$ |
@@ -500,6 +537,10 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\et
 | `fm.Elasticity.C12` | `float \| None` | `None` | $\mathrm{Pa}$ | Born SPD with sibling elastic constants | off-diagonal elastic stiffness constant $C_{12}$ | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.c12_pa` |
 | `fm.Elasticity.C44` | `float \| None` | `None` | $\mathrm{Pa}$ | finite $C_{44} > 0$ and Born SPD | shear elastic stiffness constant $C_{44}$ | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.c44_pa` |
 | `fm.Elasticity.voigt_21` | `Sequence[float] \| None` | `None` | $\mathrm{Pa}$ | 21 finite entries forming Born SPD 6x6 matrix | full upper-triangle Voigt stiffness for `symmetry="anisotropic"` | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.upper_triangle_pa` |
+| `fm.Elasticity.absorbing_boundary.total_width` | `float \| None` | `None` | $\mathrm{m}$ | positive finite width | total width including the flat part | FDM and FEM CPU/GPU for face layers | `elasticity_modules[].absorbing_boundary.total_width_m` |
+| `fm.Elasticity.absorbing_boundary.ramp_width` | `float \| None` | `None` | $\mathrm{m}$ | positive and at most total width | width of the rising part | FDM and FEM CPU/GPU for face layers | `elasticity_modules[].absorbing_boundary.ramp_width_m` |
+| `fm.Elasticity.absorbing_boundary.max_damping` | `float \| None` | `None` | $\mathrm{s^{-1}}$ | nonnegative, exclusive with a reflection target when positive | peak mass damping rate | FDM and FEM CPU/GPU for face layers | `elasticity_modules[].absorbing_boundary.max_damping` |
+| `fm.Elasticity.absorbing_boundary.target_reflection` | `float \| None` | `None` | $1$ | strictly between zero and one for built-in profiles | estimated amplitude reflection | FDM and FEM CPU/GPU for face layers | `elasticity_modules[].absorbing_boundary.target_reflection` |
 | `fm.Elasticity.rho` | `float` | `required` | $\mathrm{kg\,m^{-3}}$ | finite $\rho > 0$ | mechanical mass density | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].density_kg_m3` |
 | `fm.MagnetoelasticCoupling.B1` | `float \| None` | `None` | $\mathrm{Pa}$ | finite real scalar (or derived from lambda_100) | cubic normal magnetoelastic constant | FDM/FEM CPU/GPU (validated) | `magnetoelastic_modules[].law.b1` |
 | `fm.MagnetoelasticCoupling.B2` | `float \| None` | `None` | $\mathrm{Pa}$ | finite real scalar (or derived from lambda_111) | cubic shear magnetoelastic constant | FDM/FEM CPU/GPU (validated) | `magnetoelastic_modules[].law.b2` |
@@ -749,6 +790,10 @@ Every execution lane must pass the eight v2.0 physics gates `G1`–`G8` and the 
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `crates/fullmag-plan/src/mechanics.rs` | `resolve_absorbing_layers` | Resolve target amplitude reflection and enforce support limits. | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `PerObjectAblDamping` | Sample face damping rates for the two FDM devices. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `evaluate_sponge_abl_eta` | Apply the normalized ramp at FEM quadrature points. | `implemented` |
+| `crates/fullmag-ir/src/absorbing_boundary.rs` | `ResolvedAbsorbingBoundaryProfile` | Define the normalized profile and custom expression contract. | `implemented` |
 | `backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp` | `evaluate_v22_forces_and_residuals_cpu` | Total-Lagrangian force assembly and elastic Piola stress output in FDM. | `implemented` |
 | `backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu` | `quadrature_response_kernel` | Elastic Piola stresses in FEM. The finite-strain magnetostrictive force is outside the admitted domain. | `implemented` |
 | `crates/fullmag-ir/src/mechanics.rs` | `MagnetostrictionLawIR` | Cubic, isotropic, and hexagonal magnetostriction IR enum. | `validated` |
