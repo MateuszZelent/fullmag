@@ -318,6 +318,15 @@ Elastodynamics evolves $\partial_t\mathbf{u} = \mathbf{v}$ and
 $\rho\partial_t\mathbf{v} = \nabla\cdot\boldsymbol{\sigma} + \mathbf{f}_{\text{ext}} - \eta_M\rho\mathbf{v}$
 on $\Omega_{\text{mech}}$ coupled with LLG (plus $\boldsymbol{\tau}_{\text{Barnett}}$ when active) on $\Omega_{\text{FM}}$ using
 $\mathbf{H}_{\text{eff}} = \mathbf{H}_{\text{mag}} + \mathbf{H}_{\text{mel}}^{\text{sym}} + \mathbf{H}_{\text{mel}}^{\text{rot}} + \mathbf{H}_{\text{mel}}^{\text{shape}}$.
+
+For a staggered FDM Verlet kick of duration `h = dt / 2`, discretize the
+velocity-proportional Rayleigh and absorbing-layer damping rate `gamma`
+(in inverse seconds) at the midpoint. With `c = gamma h / 2` and the
+non-damping impulse per mass `q`, the update is
+`v_new = ((1 - c) v_old + q) / (1 + c)`. Use the same rule for split
+interface faces and on CUDA. A pulse followed by free decay checks the
+CPU/GPU energy trace. Energy loss alone does not measure reflectivity.
+
 Variation of the action $\delta\mathcal{S} = 0$ yields the exact free-surface traction condition on
 $\partial\Omega_{\text{free}} \cap \partial\Omega_{\text{FM}}$ and jump condition across the
 bonded heterostructure interface $\Gamma_{\text{FM/NM}}$ ($\mathbf{n} \equiv \mathbf{n}_{\text{FM}\to\text{NM}}$):

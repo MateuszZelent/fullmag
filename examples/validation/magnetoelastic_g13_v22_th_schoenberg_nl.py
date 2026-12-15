@@ -80,6 +80,7 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
+from fullmag.model.absorbing_boundary import AbsorbingGeometry, SpatialAbsorbingLayer  # noqa: E402
 from fullmag.model.mechanics import RayleighDamping  # noqa: E402
 from fullmag.model.spin_torque import PiecewiseLinearEnvelope, TimeEnvelopePoint  # noqa: E402
 
@@ -4780,6 +4781,7 @@ def run_g13_3(
 
     # ── G13.3c: Lossless Large-Amplitude Nonlinear Dynamic Energy Conservation ──
     lane_dyn_energy: dict[str, np.ndarray] = {}
+    lane_abl: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for engine, device in lanes:
         lane_key = f"{engine}_{device}"
         ir_dyn, t_pulse, t_end = build_g13_3c_lossless_nl_dynamics_ir(
@@ -4844,8 +4846,42 @@ def run_g13_3(
             f"  PASS G13.3c ({lane_name}): peak|E|={peak_gl_strain:.3f}, lossless_drift={drift:.2e}"
         )
 
+        # Keep the drive, time grid and geometry fixed for the dissipation control.
+        layer = SpatialAbsorbingLayer(
+            layer_id="check", name="check", geometry=AbsorbingGeometry.faces(("z-",)),
+            total_width_m=30e-9, ramp_width_m=20e-9, target_reflection=0.1, profile="smootherstep",
+        )
+        ir_dyn["elasticity_modules"][0]["absorbing_boundary"] = layer.to_ir()
+        key = f"g13_3c_abl_{lane_key}"
+        summary, output = run_problem_direct(ir_dyn, until_s=t_end, out_dir=work_dir / f"{key}.zarr")
+        _, proof = extract_lane_and_receipt(output, summary, expected_engine=engine, expected_device=device)
+        archives[key] = zarr_tree_sha256(output)
+        rows = [r for r in load_table_rows(output) if r["t"] > 1.1 * t_pulse]
+        times = np.array([r["t"] for r in rows])
+        energy = np.array([r["e_el"] + r["e_kin_el"] for r in rows])
+        assert len(energy) >= 2 and np.all(np.isfinite(energy)) and energy[0] > 0, key
+        ratio = float(energy[-1] / energy[0])
+        assert 0.0 <= ratio < 0.98, f"{key}: free decay ratio {ratio:.3e}"
+        lane_abl[lane_key] = times, energy
+        cases.append({
+            "case_id": key, "pillar": "g13_3", "geometry": "40nm Neo-Hookean bar",
+            "boundary_conditions": "z- ABL, compact z+ pulse", "si_parameters": layer.to_ir(),
+            "observable_definition": "Final energy divided by first post-pulse mechanical energy",
+            "reference_oracle": {"upper_bound": 0.98}, "measured_value": {"ratio": ratio},
+            "error_norm": ratio, "tolerance": 0.98, "passed": True,
+            "execution_receipt": proof, "resolved_execution_lane": lane_name,
+            "zarr_archive_sha256": archives[key],
+        })
+        print(f"  PASS G13.3c ABL ({lane_name}): decay ratio={ratio:.8e}")
+
     for backend in ("fdm", "fem"):
         if f"{backend}_cpu" in lane_dyn_energy and f"{backend}_gpu" in lane_dyn_energy:
+            tc, ec = lane_abl[f"{backend}_cpu"]
+            tg, eg = lane_abl[f"{backend}_gpu"]
+            np.testing.assert_allclose(tc, tg, rtol=1e-12, atol=0.0)
+            abl_par = float(np.max(np.abs(ec - eg)) / np.max(ec))
+            assert abl_par < 1e-8, f"[G13.3c:{backend}] ABL CPU/GPU energy difference {abl_par:.3e}"
+            assert lane_dyn_energy[f"{backend}_cpu"].shape == lane_dyn_energy[f"{backend}_gpu"].shape
             a, b = lane_dyn_energy[f"{backend}_cpu"], lane_dyn_energy[f"{backend}_gpu"]
             n_min = min(len(a), len(b))
             par = float(np.max(np.abs(a[:n_min] - b[:n_min])) / max(float(np.max(np.abs(a[:n_min]))), 1.0e-30))
@@ -4859,7 +4895,7 @@ def run_g13_3(
                     "si_parameters": {"E_Pa": NL_E, "nu": NL_NU},
                     "observable_definition": f"CPU<->GPU parity of lossless nonlinear dynamic T+Psi trajectory on {backend}",
                     "reference_oracle": 0.0,
-                    "measured_value": {"max_rel_diff": par},
+                    "measured_value": {"max_rel_diff": par, "abl_max_rel_diff": abl_par, "abl_bound": 1.0e-8},
                     "error_norm": par,
                     "tolerance": 1.0e-9,
                     "passed": True,

@@ -3713,7 +3713,9 @@ pub fn step_v22_verlet_substep(
             } else {
                 0.0
             };
-            let v_new = (v_arr[i] + half_dt * (f_arr[i] / f.mass) + therm) / (1.0 + half_dt * damp);
+            let c_half = 0.5 * half_dt * damp;
+            let v_new = ((1.0 - c_half) * v_arr[i] + half_dt * (f_arr[i] / f.mass) + therm)
+                / (1.0 + c_half);
             v_arr[i] = v_new;
         }
     };
@@ -3735,9 +3737,11 @@ pub fn step_v22_verlet_substep(
             _ => 0.0,
         };
         let damp = sf.rayleigh_plus + abl_p;
+        let c_half = 0.5 * half_dt * damp;
         state.v22.v_split_plus[sp] =
-            (state.v22.v_split_plus[sp] + half_dt * (state.v22.f_split_plus_cache[sp] / sf.mass_plus))
-                / (1.0 + half_dt * damp);
+            ((1.0 - c_half) * state.v22.v_split_plus[sp]
+                + half_dt * (state.v22.f_split_plus_cache[sp] / sf.mass_plus))
+                / (1.0 + c_half);
     }
     apply_schoenberg_normal_dashpot_kick(
         grid, half_dt, &mut state.vx, &mut state.vy, &mut state.vz, &mut state.v22.v_split_plus,
@@ -3788,9 +3792,11 @@ pub fn step_v22_verlet_substep(
             _ => 0.0,
         };
         let damp = sf.rayleigh_plus + abl_p;
+        let c_half = 0.5 * half_dt * damp;
         state.v22.v_split_plus[sp] =
-            (state.v22.v_split_plus[sp] + half_dt * (state.v22.f_split_plus_cache[sp] / sf.mass_plus))
-                / (1.0 + half_dt * damp);
+            ((1.0 - c_half) * state.v22.v_split_plus[sp]
+                + half_dt * (state.v22.f_split_plus_cache[sp] / sf.mass_plus))
+                / (1.0 + c_half);
     }
     apply_schoenberg_normal_dashpot_kick(
         grid, half_dt, &mut state.vx, &mut state.vy, &mut state.vz, &mut state.v22.v_split_plus,
