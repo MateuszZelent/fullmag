@@ -36,7 +36,6 @@ export function buildAnisotropyAndZeemanRows(): InspectorRowSpec<PhysicsModuleDr
       axisPresets: true,
       showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "zeeman",
     },
-    /* Uniaxial Anisotropy (with Ku2 + Bk = 2*Ku1/Ms readout!) */
     {
       key: "ku1",
       type: "quantity",

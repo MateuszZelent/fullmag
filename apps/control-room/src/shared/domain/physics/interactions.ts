@@ -372,12 +372,12 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
   {
     availability: "object",
     description:
-      "Uniaxial anisotropy with a user-defined easy axis. K values are energy densities in SI units.",
+      "Energy density is −Ku1 q² − Ku2 q⁴ with q = m · u. The symmetry axis u can define an easy axis, plane or cone.",
     docsPage: "physics/interactions/anisotropy/uniaxial.html",
     fields: [
       {
         defaultValue: "0",
-        description: "First-order uniaxial anisotropy constant.",
+        description: "Coefficient of −q². For A sin²θ + B sin⁴θ enter Ku1 = A + 2B.",
         id: "ku1",
         kind: "number",
         label: "K_u1",
@@ -386,7 +386,7 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
       },
       {
         defaultValue: "0",
-        description: "Second-order uniaxial anisotropy constant when supported.",
+        description: "Coefficient of −q⁴. For A sin²θ + B sin⁴θ enter Ku2 = −B. Both coefficients must use the same energy density unit.",
         id: "ku2",
         kind: "number",
         label: "K_u2",
@@ -394,7 +394,7 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
       },
       {
         defaultValue: ["0", "0", "1"],
-        description: "Easy-axis direction. The backend normalizes the vector.",
+        description: "Nonzero symmetry axis u. The backend normalizes the vector.",
         id: "axis",
         kind: "vector3",
         label: "Axis",
