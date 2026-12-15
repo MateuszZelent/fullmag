@@ -884,6 +884,7 @@ fn native_regional_field_drive_payload(
         let mut frequency_hz = 0.0;
         let mut phase_rad = 0.0;
         let mut offset = 0.0;
+        let mut waveform_origin_time_s = plan.time_stage.waveform_origin_time_s();
         let mut t_on_s = 0.0;
         let mut t_off_s = 0.0;
         let mut cutoff_hz = 0.0;
@@ -910,15 +911,18 @@ fn native_regional_field_drive_payload(
             fullmag_ir::TimeDependenceIR::Pulse { t_on, t_off } => {
                 t_on_s = *t_on;
                 t_off_s = *t_off;
-                // The event scheduler rounds each edge on the absolute stage
-                // clock. Compare the same two numbers in both CUDA evaluators.
-                if time_origin == fullmag_ir::FieldTimeOriginIR::StageLocal
-                    && crate::schedules::FieldScheduleClock::for_fdm(plan).is_mechanical()
-                {
-                    let origin = plan.time_stage.waveform_origin_time_s();
-                    t_on_s += origin;
-                    t_off_s += origin;
-                    time_origin = fullmag_ir::FieldTimeOriginIR::Absolute;
+                // Form each edge on the scheduler's absolute clock, then
+                // project it once. Both CUDA evaluators see solver time.
+                if crate::schedules::FieldScheduleClock::for_fdm(plan).is_mechanical() {
+                    let origin = match time_origin {
+                        fullmag_ir::FieldTimeOriginIR::StageLocal => waveform_origin_time_s,
+                        fullmag_ir::FieldTimeOriginIR::Absolute => 0.0,
+                    };
+                    let start = plan.time_stage.start_time_s;
+                    t_on_s = (origin + t_on_s) - start;
+                    t_off_s = (origin + t_off_s) - start;
+                    time_origin = fullmag_ir::FieldTimeOriginIR::StageLocal;
+                    waveform_origin_time_s = start;
                 }
                 (
                     ffi::fullmag_fdm_regional_field_drive_waveform::FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE,
@@ -993,7 +997,7 @@ fn native_regional_field_drive_payload(
                 },
                 piecewise_point_count: (points_storage.len() / 2) as u64,
             },
-            waveform_origin_time_s: plan.time_stage.waveform_origin_time_s(),
+            waveform_origin_time_s,
         });
     }
     let mut time_programs = vec![Vec::new(); descriptors.len()];
@@ -6797,7 +6801,14 @@ mod tests {
                 IntegratorChoice::Rk45,
             ] {
                 // A drive beyond slot 31 uses the on-device waveform evaluator.
-                for (start, padding) in [(0.0, 0), (2.3e-10, 32)] {
+                let small = 7.0e-12 / 1024.0;
+                let edge = (1.0e-12 + 2.1e-11) / 1024.0;
+                for (start, padding, absolute) in [
+                    (0.0, 0, None),
+                    (2.3e-10, 32, None),
+                    (small, 0, Some((edge, 3.4e-11 / 1024.0))),
+                    (0.0, 32, Some((small, edge))),
+                ] {
                     let mut plan = prescribed_adaptive_plan(precision, h);
                     plan.material.damping = 0.0;
                     plan.static_external_field_xyz = None;
@@ -6810,6 +6821,10 @@ mod tests {
                     for i in 0..=padding {
                         let mut term = drive.clone();
                         term.id = format!("pulse-{i}");
+                        if let Some((t_on, t_off)) = absolute {
+                            term.time_origin = fullmag_ir::FieldTimeOriginIR::Absolute;
+                            term.waveform = fullmag_ir::TimeDependenceIR::Pulse { t_on, t_off };
+                        }
                         let amplitude = if i == padding { h_y } else { 0.0 };
                         plan.regional_field_drive_bases.push(
                             fullmag_ir::ResolvedRegionalFieldDriveBasisIR {
@@ -6821,15 +6836,19 @@ mod tests {
                         plan.field_drives.push(term);
                     }
                     let mut solver = NativeFdmBackend::create(&plan).unwrap();
-                    let on = start + 0.25 * h;
-                    let off = start + 0.75 * h;
+                    let (on, off) = absolute.unwrap_or((start + 0.25 * h, start + 0.75 * h));
                     let theta = plan.gyromagnetic_ratio * h_y * (off - on);
-                    for (dt, field, angle) in [
-                        (on - start, h_y, 0.0),
-                        (off - on, 0.0, theta),
-                        (start + h - off, 0.0, theta),
+                    let mut current = 0.0;
+                    for (target, field, angle) in [
+                        (on, h_y, 0.0),
+                        (off, 0.0, theta),
+                        (start + h, 0.0, theta),
                     ] {
-                        solver.step(dt).unwrap();
+                        let local = target - start;
+                        let stats = solver.step(local - current).unwrap();
+                        assert_eq!(stats.time, local);
+                        assert_eq!(crate::fdm::gpu::cuda::canonical_fdm_time(&plan, stats.time), target);
+                        current = local;
                         solver.snapshot_step_stats(plan.grid.cells).unwrap();
                         for v in solver.copy_m(9).unwrap() {
                             let tol = if precision == ExecutionPrecision::Single { 1e-10 } else { 1e-13 };

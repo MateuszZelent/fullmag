@@ -32,7 +32,33 @@ pub(crate) mod transport_publication;
 /// evaluate an authored waveform or publish an antenna field.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn canonical_fdm_time(plan: &fullmag_ir::FdmPlanIR, solver_time_s: f64) -> f64 {
-    solver_time_s + plan.time_stage.start_time_s
+    let start = plan.time_stage.start_time_s;
+    let absolute = solver_time_s + start;
+    // At small positive origins, adding the origin back to the rounded
+    // interval may land one representable number to either side of a pulse.
+    // For a boundary within [start, 2*start] subtraction is exact.
+    if start > 0.0 && solver_time_s > start
+        && crate::schedules::FieldScheduleClock::for_fdm(plan).is_mechanical()
+    {
+        let regional = plan.regional_field_drive_bases.iter()
+            .map(|b| (&b.drive.waveform, b.drive.time_origin));
+        let solved = plan.solved_antenna_drive_bases.iter()
+            .map(|b| (&b.drive.waveform, b.drive.time_origin));
+        for (waveform, clock) in regional.chain(solved) {
+            if let fullmag_ir::TimeDependenceIR::Pulse { t_on, t_off } = waveform {
+                let origin = match clock {
+                    fullmag_ir::FieldTimeOriginIR::StageLocal => plan.time_stage.waveform_origin_time_s(),
+                    fullmag_ir::FieldTimeOriginIR::Absolute => 0.0,
+                };
+                for edge in [origin + t_on, origin + t_off] {
+                    if edge - start == solver_time_s {
+                        return edge;
+                    }
+                }
+            }
+        }
+    }
+    absolute
 }
 
 /// Clock emitted by standalone CUDA FDM stage execution.

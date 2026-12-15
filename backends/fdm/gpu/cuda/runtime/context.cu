@@ -634,6 +634,7 @@ static void free_regional_field_drives(Context &ctx) {
     ctx.regional_field_drive_has_discontinuity = false;
     ctx.regional_field_drive_point_count = 0;
     ctx.regional_field_drive_params_host.clear();
+    ctx.regional_pulse_edges_s.clear();
     ctx.regional_field_drive_points_host.clear();
     ctx.regional_field_drive_host_programs.clear();
     ctx.regional_field_drive_host_time_offsets.clear();
@@ -6841,6 +6842,16 @@ bool context_upload_regional_field_drives(
                 drive.waveform == FULLMAG_FDM_REGIONAL_FIELD_DRIVE_HOST_MULTIPLIER;
         });
     ctx.regional_field_drive_point_count = static_cast<uint64_t>(piecewise_points.size() / 2u);
+    // Resolve once during binding. No extra drive scan or device transfer
+    // is required to select the exact endpoint of a clipped interval.
+    auto &edges = ctx.regional_pulse_edges_s;
+    edges.clear();
+    for (const auto &drive : params) {
+        if (drive.waveform != FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE) continue;
+        edges.push_back(drive.t_on_s + drive.time_offset_s);
+        edges.push_back(drive.t_off_s + drive.time_offset_s);
+    }
+    std::sort(edges.begin(), edges.end());
     ctx.regional_field_drive_params_host = std::move(params);
     ctx.regional_field_drive_points_host = std::move(piecewise_points);
     ctx.regional_field_drive_host_programs = std::move(host_programs);

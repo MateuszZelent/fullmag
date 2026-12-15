@@ -1199,6 +1199,17 @@ fn cap_cuda_step_to_drive_event(
     proposed_dt_s: f64,
     drive_events_s: &[f64],
 ) -> f64 {
+    if FieldScheduleClock::for_fdm(plan).is_mechanical() {
+        // The schedule contains both stage boundaries. The caller already
+        // clipped to the original duration, which can retain more precision
+        // than subtracting two rounded absolute times.
+        let start = plan.time_stage.start_time_s;
+        let i = drive_events_s.partition_point(|&t| t - start <= current_solver_time_s);
+        if i + 1 < drive_events_s.len() {
+            return proposed_dt_s.min((drive_events_s[i] - start) - current_solver_time_s);
+        }
+        return proposed_dt_s;
+    }
     let tolerance_s = cuda_drive_event_tolerance(plan);
     crate::time_events::cap_timestep_to_next_event(
         super::canonical_fdm_time(plan, current_solver_time_s),

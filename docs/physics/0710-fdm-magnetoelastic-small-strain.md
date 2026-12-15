@@ -633,6 +633,11 @@ difference between that edge and its start. When adding the interval
 back would land one representable number before or after the edge,
 use the selected edge for both the endpoint derivative and the
 accepted state. A distinct representable interval must stay distinct.
+On the CUDA lane, translate the absolute event once to the solver clock
+by subtracting the stage start. Use that value for step selection and
+both pulse evaluators. Restore the authored time when publishing an
+accepted edge. Test a nonzero start and two internal switch times whose
+floating-point differences do not round-trip by addition.
 
 A time evolution must advance the absolute publication clock.
 For example, a stage of $10^{-22}$ s starting at one second cannot
@@ -809,6 +814,9 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `backends/fdm/gpu/cuda/runtime/context.cu` | `evaluate_regional_field_drive_host_multiplier` | Apply pulse limits to host-precomputed regional multipliers. | `source` |
 | `backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh` | `regional_field_drive_multiplier` | Apply the same limits beyond the precomputed drive capacity. | `source` |
 | `crates/fullmag-engine/src/fdm/shared/problem.rs` | `step_end_time` | Restore the selected edge only for the matching accepted interval. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `native_regional_field_drive_payload` | Project absolute mechanical pulse edges into the native solver clock. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `cap_cuda_step_to_drive_event` | Select a clipped CUDA step without reconstructing the absolute time. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/mod.rs` | `canonical_fdm_time` | Restore the absolute clock and selected pulse boundary at publication. | `source` |
 | `crates/fullmag-engine/src/fdm/shared/terms.rs` | `FieldTime` | Distinguish the two pulse limits at one physical instant. | `source` |
 | `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `endpoint_field_time` | Evaluate incoming derivatives at the left limit in prescribed-strain integration. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `accepted_fdm_step_checkpoint_resumes_exactly_after_process_death` | Verify accepted steps and the restored absolute sampling cursor after process loss. | `test` |

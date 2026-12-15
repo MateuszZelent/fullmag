@@ -701,6 +701,7 @@ struct Context {
     // True when any uploaded drive can jump discontinuously (PULSE or HOST_MULTIPLIER).
     bool regional_field_drive_has_discontinuity = false;
     bool regional_pulse_left_limit = false;
+    std::vector<double> regional_pulse_edges_s;
     uint64_t regional_field_drive_point_count = 0;
     // Host copies of drive parameters/knots for once-per-stage host multiplier precomputation.
     std::vector<RegionalFieldDriveParams> regional_field_drive_params_host;

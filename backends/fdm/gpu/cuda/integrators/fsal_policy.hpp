@@ -3,6 +3,7 @@
 
 #include "context.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -242,6 +243,16 @@ inline double context_step_end_time(
 {
     if (!context_uses_mechanical_grid(ctx)) {
         return start + dt;
+    }
+    // Subtraction and addition need not round trip at a switch. Use the
+    // selected boundary in weighted stages and in the committed clock.
+    const auto &edges = ctx.regional_pulse_edges_s;
+    if (!edges.empty()) {
+        const auto next = std::upper_bound(edges.begin(), edges.end(), start);
+        if (next != edges.end() && (*next - start == dt || start + dt == *next)) {
+            if (pending) *pending = {};
+            return *next;
+        }
     }
     auto grid = ctx.mechanical_grid;
     if (dt != grid.dt || start != std::fma(static_cast<double>(grid.steps), dt, grid.origin)) {

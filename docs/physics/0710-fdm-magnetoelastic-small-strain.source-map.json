@@ -62,6 +62,9 @@
         "source-fdm-gpu-region-host",
         "source-fdm-gpu-region-device",
         "source-fdm-event-target",
+        "source-fdm-solver-payload",
+        "source-fdm-solver-event",
+        "source-fdm-published-edge",
         "source-fdm-pulse-time",
         "source-fdm-pulse-endpoint",
         "test-fdm-prescribed-checkpoint",
@@ -233,6 +236,24 @@
       "path": "crates/fullmag-engine/src/fdm/shared/problem.rs",
       "symbol": "step_end_time",
       "responsibility": "Restore the selected edge only for the matching accepted interval."
+    },
+    {
+      "id": "source-fdm-solver-payload",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "native_regional_field_drive_payload",
+      "responsibility": "Project absolute mechanical pulse edges into the native solver clock."
+    },
+    {
+      "id": "source-fdm-solver-event",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
+      "symbol": "cap_cuda_step_to_drive_event",
+      "responsibility": "Select a clipped CUDA step without reconstructing the absolute time."
+    },
+    {
+      "id": "source-fdm-published-edge",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/mod.rs",
+      "symbol": "canonical_fdm_time",
+      "responsibility": "Restore the absolute clock and selected pulse boundary at publication."
     },
     {
       "id": "source-fdm-pulse-time",
