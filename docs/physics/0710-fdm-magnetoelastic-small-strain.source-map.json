@@ -322,6 +322,36 @@
       "responsibility": "Pass the one-attempt exception to device decisions and host verification."
     },
     {
+      "id": "source-fdm-initial-cache",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_solve_mech_quasistatic_v1",
+      "responsibility": "Invalidate field and derivative caches when solving mechanical equilibrium."
+    },
+    {
+      "id": "source-fdm-mechanical-snapshot",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/workspace.cu",
+      "symbol": "elasto_snapshot_state_to_pre_step",
+      "responsibility": "Keep the completed mechanical backup associated with this step."
+    },
+    {
+      "id": "source-fdm-mechanical-rollback",
+      "path": "backends/fdm/gpu/cuda/runtime/context.cu",
+      "symbol": "context_rollback_pre_step_state",
+      "responsibility": "Restore mechanics and magnetization on failure before refreshing observables."
+    },
+    {
+      "id": "source-fdm-initial-cache-test",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "prescribed_cuda_replaces_an_already_observed_initial_field",
+      "responsibility": "Check the initial field for opposite signs of a prescribed shear term."
+    },
+    {
+      "id": "source-fdm-mechanical-rollback-test",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "coupled_cuda_rolls_back_motion_when_final_statistics_fail",
+      "responsibility": "Reject the tentative step after the mechanical corrector and compare a retry."
+    },
+    {
       "id": "source-fdm-gpu-incoming",
       "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
       "symbol": "context_uses_mechanical_grid",

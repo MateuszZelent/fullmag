@@ -718,6 +718,25 @@ is positive. The masked control remains at $\hat x$. A rectangular
 current on $[h/4,3h/4)$ gives $T=h/2$. Require both the correct
 trajectory and all three accepted subintervals.
 
+The effective field belongs to a magnetic state and its deformation.
+Changing mechanical coefficients, solving a static equilibrium or
+restoring the lattice invalidates both cached fields and any saved
+first derivative. The first field before a pulse switches on must
+equal that of the same equilibrated sample without the drive.
+For a prescribed energy density $a m_xm_y$ in $\mathrm{J/m^3}$
+and $\mathbf m=\hat x$, changing $a$ at fixed time changes the
+transverse field to $H_y=-a/(\mu_0 M_s)$ in $\mathrm{A/m}$.
+
+The committed state of a single-grid coupled step includes the
+magnetization, displacement, velocity, active mechanical history
+variables and clock. If a magnetic endpoint refresh, diagnostic
+or commit fails after the mechanical corrector, restore the matching
+mechanical snapshot on the rollback stream before observing the old
+state. Only a complete snapshot made in that transaction is eligible.
+Test a fault after the corrector, compare $\mathbf m$, $\mathbf u$,
+$\dot{\mathbf u}$ and the accepted time, then compare the retry with
+a fresh step from the same initial conditions.
+
 A time evolution must advance the absolute publication clock.
 For example, a stage of $10^{-22}$ s starting at one second cannot
 represent two distinct absolute times in binary64 and must be rejected.
@@ -907,6 +926,11 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_step_rk45_single_stage_end_v1` | Run one interruptible subminimum RK45 endpoint without changing the configured policy. | `source` |
 | `backends/fdm/api/c_api.cpp` | `valid_prescribed_rk45_endpoint` | Validate both CUDA endpoint paths against drive events and controller limits. | `source` |
 | `backends/fdm/gpu/cuda/runtime/reductions_fp64.cu` | `adaptive_error_policy_kernel` | Pass the one-attempt exception to device decisions and host verification. | `source` |
+| `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_solve_mech_quasistatic_v1` | Invalidate field and derivative caches when solving mechanical equilibrium. | `source` |
+| `backends/fdm/gpu/cuda/elastodynamics/workspace.cu` | `elasto_snapshot_state_to_pre_step` | Keep the completed mechanical backup associated with this step. | `source` |
+| `backends/fdm/gpu/cuda/runtime/context.cu` | `context_rollback_pre_step_state` | Restore mechanics and magnetization on failure before refreshing observables. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `prescribed_cuda_replaces_an_already_observed_initial_field` | Check the initial field for opposite signs of a prescribed shear term. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `coupled_cuda_rolls_back_motion_when_final_statistics_fail` | Reject the tentative step after the mechanical corrector and compare a retry. | `source` |
 | `backends/fdm/gpu/cuda/integrators/fsal_policy.hpp` | `context_uses_mechanical_grid` | Identify fixed mechanical steps that advance the committed grid. | `source` |
 | `backends/fdm/gpu/cuda/runtime/context.cu` | `evaluate_regional_field_drive_host_multiplier` | Apply pulse limits to host-precomputed regional multipliers. | `source` |
 | `backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh` | `regional_field_drive_multiplier` | Apply the same limits beyond the precomputed drive capacity. | `source` |

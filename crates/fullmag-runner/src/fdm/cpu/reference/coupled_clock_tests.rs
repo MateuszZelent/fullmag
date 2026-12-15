@@ -5,7 +5,7 @@ use fullmag_ir::{
     OutputIR, ResolvedElasticMaterialPlanIR,
 };
 
-pub(in crate::fdm::cpu) fn coupled_test_elastodynamics() -> FdmElastodynamicsPlanIR {
+pub(crate) fn coupled_test_elastodynamics() -> FdmElastodynamicsPlanIR {
     FdmElastodynamicsPlanIR {
         mode: FdmMechanicalModeIR::VerletSubcycled,
         layout: FdmMechanicalLayoutIR::PlaneStress2D,

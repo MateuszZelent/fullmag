@@ -653,6 +653,14 @@ bool consume_rotated_dmi_refresh_failure_injection(Context &ctx)
     return true;
 }
 
+// Setup can populate H_eff before the deformation has been bound or
+// equilibrated. The time and magnetization alone then identify a stale RHS.
+void note_mechanical_field_change(Context &ctx)
+{
+    context_note_field_source_revision_change(ctx);
+    context_invalidate_observables(ctx);
+}
+
 bool rollback_step_transaction(Context &ctx)
 {
     const std::string primary_error = ctx.last_error;
@@ -6200,6 +6208,7 @@ int fullmag_fdm_context_set_prescribed_mel_v2(fullmag_fdm_backend *handle,
         ctx.last_error = "invalid fixed-deformation coefficient field or CUDA upload failure";
         return FULLMAG_FDM_ERR_INVALID;
     }
+    note_mechanical_field_change(ctx);
     return FULLMAG_FDM_OK;
 #else
     (void)layer; (void)count;
@@ -6280,6 +6289,7 @@ int fullmag_fdm_context_bind_elastodynamics_ext_v1(
         }
         return FULLMAG_FDM_ERR_CUDA;
     }
+    note_mechanical_field_change(*ctx);
     return FULLMAG_FDM_OK;
 #else
     (void)ext;
@@ -6315,7 +6325,7 @@ int fullmag_fdm_context_set_elastodynamics_v21_physics_v1(
         }
         return FULLMAG_FDM_ERR_CUDA;
     }
-    context_invalidate_observables(*ctx);
+    note_mechanical_field_change(*ctx);
     return FULLMAG_FDM_OK;
 #else
     return FULLMAG_FDM_ERR_UNSUPPORTED;
@@ -6363,7 +6373,7 @@ int fullmag_fdm_set_mech_checkpoint_v1(
     if (reject_static_probe_mutation(*ctx, "restore a mechanical checkpoint")) return FULLMAG_FDM_ERR_INVALID;
     const int status = elastodynamics::elasto_set_mech_checkpoint_v1_struct(*ctx, ckpt);
     if (status == FULLMAG_FDM_OK) {
-        context_invalidate_observables(*ctx);
+        note_mechanical_field_change(*ctx);
     }
     return status;
 #else
@@ -6441,6 +6451,7 @@ int fullmag_fdm_backend_solve_mech_quasistatic_v1(
 #if FULLMAG_HAS_CUDA
     auto *ctx = reinterpret_cast<Context *>(handle);
     if (reject_static_probe_mutation(*ctx, "solve mechanical equilibrium")) return FULLMAG_FDM_ERR_INVALID;
+    note_mechanical_field_change(*ctx);
     // The guard adds the counters for this attempt to the run totals on exit.
     fullmag_fdm_reset_hot_loop_audit(*ctx);
     ReceiptSolverPhaseGuard receipt_solver_phase(*ctx);
@@ -6544,6 +6555,7 @@ int fullmag_fdm_backend_step_mech_only_v1(
         ctx->last_error = "fullmag_fdm_backend_step_mech_only_v1 requires bound elastodynamics workspace";
         return FULLMAG_FDM_ERR_INVALID;
     }
+    note_mechanical_field_change(*ctx);
     // The guard adds the counters for this attempt to the run totals on exit.
     fullmag_fdm_reset_hot_loop_audit(*ctx);
     ReceiptSolverPhaseGuard receipt_solver_phase(*ctx);
@@ -7395,7 +7407,7 @@ int fullmag_fdm_context_set_elastodynamics_v22_v1(
         }
         return FULLMAG_FDM_ERR_CUDA;
     }
-    context_invalidate_observables(*ctx);
+    note_mechanical_field_change(*ctx);
     return FULLMAG_FDM_OK;
 #else
     return FULLMAG_FDM_ERR_UNSUPPORTED;
@@ -7590,7 +7602,7 @@ int fullmag_fdm_context_set_piezo_v1(
         }
         return FULLMAG_FDM_ERR_CUDA;
     }
-    context_invalidate_observables(*ctx);
+    note_mechanical_field_change(*ctx);
     return FULLMAG_FDM_OK;
 #else
     return FULLMAG_FDM_ERR_UNSUPPORTED;

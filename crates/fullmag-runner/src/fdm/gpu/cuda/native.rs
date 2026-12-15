@@ -6843,6 +6843,95 @@ mod tests {
     }
 
     #[test]
+    fn prescribed_cuda_replaces_an_already_observed_initial_field() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping prescribed field cache test: CUDA is unavailable");
+            return;
+        }
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            let mut plan = prescribed_adaptive_plan(precision, 1e-16);
+            plan.mel_uniform_strain = None;
+            plan.mel_b1 = None;
+            plan.mel_b2 = None;
+            plan.static_external_field_xyz = None;
+            let mut backend = NativeFdmBackend::create(&plan).unwrap();
+            assert_eq!(backend.copy_h_eff(9).unwrap(), vec![[0.0; 3]; 9]);
+            // E = a m_x m_y, m = x. Change a without taking a single step.
+            for a in [100.0, -50.0] {
+                let form = [0.0, 0.0, 0.0, 0.0, 0.0, a, 0.0];
+                let rc = unsafe {
+                    ffi::fullmag_fdm_context_set_prescribed_mel_v2(
+                        backend.handle, u32::MAX, form.as_ptr(), 1,
+                    )
+                };
+                assert_eq!(rc, ffi::FULLMAG_FDM_OK);
+                let expected = -a / (crate::MU0 * plan.material.saturation_magnetisation);
+                for field in backend.copy_h_eff(9).unwrap() {
+                    let tol = if precision == ExecutionPrecision::Single { 1e-5 } else { 1e-12 };
+                    assert!((field[1] - expected).abs() < tol, "{precision:?} {field:?} {expected}");
+                }
+                let stats = backend.snapshot_step_stats(plan.grid.cells).unwrap();
+                assert_eq!((stats.step, stats.time), (0, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn coupled_cuda_rolls_back_motion_when_final_statistics_fail() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping mechanical rollback test: CUDA is unavailable");
+            return;
+        }
+        unsafe extern "C" {
+            fn fullmag_fdm_test_inject_step_transaction_failure_once(
+                handle: *mut ffi::fullmag_fdm_backend, phase: u32,
+            ) -> i32;
+        }
+        const FINAL_STATS: u32 = 3;
+        let h = 1.0e-14;
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            let mut plan = prescribed_adaptive_plan(precision, h);
+            plan.mel_b1 = None;
+            plan.mel_b2 = None;
+            plan.mel_uniform_strain = None;
+            plan.fixed_timestep = Some(h);
+            plan.adaptive_timestep = None;
+            let mut mechanics =
+                crate::fdm::cpu::reference::coupled_clock_tests::coupled_test_elastodynamics();
+            mechanics.mech_grid = plan.grid.clone();
+            mechanics.mech_cell_m = plan.cell_size;
+            mechanics.material_id_mask = vec![1; 9];
+            plan.elastodynamics = Some(mechanics);
+            let state = |backend: &mut NativeFdmBackend| {
+                let stats = backend.snapshot_step_stats(plan.grid.cells).unwrap();
+                let m = backend.copy_m(9).unwrap();
+                let u = backend.copy_mech_field_f64(ffi::FULLMAG_FDM_MECH_FIELD_U, 27).unwrap();
+                let v = backend.copy_mech_field_f64(ffi::FULLMAG_FDM_MECH_FIELD_U_DOT, 27).unwrap();
+                (stats.step, stats.time, m, u, v)
+            };
+            let mut solver = NativeFdmBackend::create(&plan).unwrap();
+            let before = state(&mut solver);
+            let rc = unsafe {
+                fullmag_fdm_test_inject_step_transaction_failure_once(solver.handle, FINAL_STATS)
+            };
+            assert_eq!(rc, ffi::FULLMAG_FDM_OK);
+            let err = solver.step(h).unwrap_err();
+            assert!(err.message.contains("injected step transaction failure"), "{err:?}");
+            assert_eq!(state(&mut solver), before, "failed {precision:?} transaction");
+            solver.step(h).unwrap();
+            let retry = state(&mut solver);
+            assert_eq!((retry.0, retry.1), (1, h));
+            assert_ne!(retry.2, before.2);
+            assert_ne!(retry.3, before.3);
+            assert_ne!(retry.4, before.4);
+            let mut clean = NativeFdmBackend::create(&plan).unwrap();
+            let _ = state(&mut clean);
+            clean.step(h).unwrap();
+            assert_eq!(state(&mut clean), retry, "retry must match a clean {precision:?} step");
+        }
+    }
+
+    #[test]
     fn prescribed_pulse_commits_the_full_rotation_on_cuda() {
         if !single_layer_cuda_available() {
             eprintln!("skipping prescribed pulse test: CUDA is unavailable");

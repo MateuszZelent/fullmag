@@ -3722,6 +3722,7 @@ static void restore_pre_step_metadata(Context &ctx) {
 }
 
 bool context_capture_pre_step_state(Context &ctx) {
+    ctx.elasto_pre_step_valid = false;
     if (ctx.has_multilayer_plan_v2) {
         const size_t scalar_bytes = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
             ? sizeof(double) : sizeof(float);
@@ -3897,6 +3898,11 @@ bool context_rollback_pre_step_state(Context &ctx) {
         ctx.last_error = "failed to order rejected integrator work before rollback";
         return false;
     }
+    // A successful corrector may have advanced mechanics before the final
+    // RHS, diagnostics, receipt or transport commit fails. Reuse its backup
+    // and order both restores on the same stream before refreshing fields.
+    const bool mechanics_restored = !ctx.elasto_pre_step_valid ||
+        elastodynamics::elasto_restore_state_from_pre_step(ctx, stream);
     const cudaError_t copy_x = cudaMemcpyAsync(
         ctx.m.x, ctx.gpu_transport_pre_step_m.x, bytes,
         cudaMemcpyDeviceToDevice, stream);
@@ -3912,6 +3918,12 @@ bool context_rollback_pre_step_state(Context &ctx) {
         ctx.last_error = "failed to restore bound transport pre-step magnetization";
         return false;
     }
+    if (!mechanics_restored) {
+        context_discard_step_transaction_rollback_sample(ctx);
+        ctx.last_error = "failed to restore pre-step elastodynamics state";
+        return false;
+    }
+    ctx.elasto_pre_step_valid = false;
     if (ctx.gpu_transport_pre_step_abm_valid &&
         (!copy_field_d2d_async(
              ctx, ctx.abm_f_n, ctx.gpu_transport_pre_step_abm_f_n, bytes, stream) ||
@@ -3944,6 +3956,7 @@ bool context_rollback_pre_step_state(Context &ctx) {
 }
 
 void context_discard_pre_step_state(Context &ctx) {
+    ctx.elasto_pre_step_valid = false;
     ctx.gpu_transport_pre_step_m_valid = false;
     ctx.gpu_transport_pre_step_abm_valid = false;
     ctx.multilayer_pre_step_m_valid = false;

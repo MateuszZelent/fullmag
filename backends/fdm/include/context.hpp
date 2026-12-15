@@ -866,6 +866,9 @@ struct Context {
     DeviceVectorField gpu_transport_pre_step_abm_f_n1;
     DeviceVectorField gpu_transport_pre_step_abm_f_n2;
     bool gpu_transport_pre_step_m_valid = false;
+    // The nonlinear/Verlet integrator owns this snapshot. Only the matching
+    // transaction may restore it after a late failure.
+    bool elasto_pre_step_valid = false;
     bool gpu_transport_pre_step_abm_valid = false;
     bool multilayer_pre_step_m_valid = false;
     uint64_t gpu_transport_pre_step_step_count = 0;

@@ -6076,7 +6076,7 @@ fn project_component(
 }
 
 #[cfg(test)]
-pub(super) mod coupled_clock_tests;
+pub(crate) mod coupled_clock_tests;
 
 #[cfg(test)]
 mod tests {

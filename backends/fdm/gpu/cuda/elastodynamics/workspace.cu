@@ -3160,6 +3160,7 @@ static bool copy_pml_state_async(
 }
 
 bool elasto_snapshot_state_to_pre_step(Context &ctx, cudaStream_t stream) {
+    ctx.elasto_pre_step_valid = false;
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr) return true;
     bool ok = copy_padded_fp64_async(ctx, *ws, ws->u_pre_step, ws->u, stream, "snap.u_pre") &&
@@ -3202,6 +3203,8 @@ bool elasto_snapshot_state_to_pre_step(Context &ctx, cudaStream_t stream) {
     ws->bdf2_last_dt_pre = ws->bdf2_last_dt;
     ws->forces_valid_pre = ws->forces_valid;
     ws->subcycle_step_id_pre = ws->subcycle_step_id;
+    ctx.elasto_pre_step_valid = ok && ctx.gpu_transport_pre_step_m_valid &&
+                                !ctx.has_multilayer_plan_v2;
     return ok;
 }
 
