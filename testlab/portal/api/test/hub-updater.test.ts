@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -809,6 +809,20 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       await assert.rejects(fx.controller.triggerUpdate("admin"), { code: "HUB_UPDATE_IN_PROGRESS" });
 
       clockMs += 1; // Exactly 65 minutes from launch, even with a more recent phase change.
+      // An operator may allow a longer task. The UI must show the live owner's
+      // stage without fabricating a failed release or an interrupted-update error.
+      const lockFile = path.join(fx.dir, "data", "update.lock");
+      mkdirSync(path.dirname(lockFile), { recursive: true });
+      writeFileSync(lockFile, JSON.stringify({ operation: "update", pid: process.pid }));
+      const live = fx.controller.getStatus();
+      assert.equal(live.in_progress, true);
+      assert.equal(live.updater_state, "backing_up");
+      assert.equal(live.last_failed_target_sha, null);
+      assert.equal(live.last_error, null);
+      assert.deepEqual(await fx.controller.maybeAutoUpdate(), { triggered: false, reason: "in_progress" });
+      await assert.rejects(fx.controller.triggerUpdate("admin"), { code: "HUB_UPDATE_IN_PROGRESS" });
+      rmSync(lockFile);
+
       const staleSnap = fx.controller.getStatus();
       assert.equal(staleSnap.in_progress, false);
       assert.equal(staleSnap.updater_state, "failed");
@@ -931,6 +945,53 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
       } finally {
         verifyDb.close();
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses mapped reads for offline SQLite checks where supported and refuses corrupt copies", () => {
+    const ps1 = readFileSync(new URL("../../../deploy/windows/update-hub.ps1", import.meta.url), "utf8");
+    const backupCode = ps1.match(/\$backupScriptBody\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@/)?.[1];
+    const restoreCode = ps1.match(/\$verifyRestoreScript\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@/)?.[1];
+    assert.ok(backupCode && restoreCode);
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-offline-check-"));
+    try {
+      const file = path.join(dir, "source.sqlite");
+      const snapshot = path.join(dir, "copy.sqlite");
+      const script = path.join(dir, "backup.cjs");
+      writeFileSync(script, backupCode);
+      const run = (...args: string[]) => execFileSync(process.execPath, ["--no-warnings", ...args], {
+        stdio: "pipe", encoding: "utf8",
+      });
+      const db = new DatabaseSync(file);
+      let expected: number;
+      try {
+        db.exec("CREATE TABLE sample (n INTEGER CHECK (n > 0)); INSERT INTO sample VALUES (1)");
+        expected = Number(db.prepare("PRAGMA mmap_size=1073741824").get()?.mmap_size ?? 0);
+      } finally {
+        db.close();
+      }
+      const copy = run(script, file, snapshot);
+      const verify = run("-e", restoreCode, snapshot);
+      assert.match(copy, /copy=\d+ ms, quick_check=\d+ ms/);
+      assert.match(verify, /integrity_check=\d+ ms/);
+      for (const log of [copy, verify]) assert.ok(log.includes(`mmap_size=${expected} B`), log);
+
+      // Make a structurally readable database that still fails SQLite's checks.
+      const damaged = new DatabaseSync(snapshot);
+      try {
+        damaged.exec("PRAGMA ignore_check_constraints=ON; INSERT INTO sample VALUES (0)");
+      } finally {
+        damaged.close();
+      }
+      const refused = path.join(dir, "refused.sqlite");
+      assert.throws(() => run(script, snapshot, refused), /snapshot validation failed/);
+      assert.equal(existsSync(refused), false);
+      const staged = path.join(dir, "hub.sqlite.rollback-tmp-1");
+      copyFileSync(snapshot, staged);
+      assert.throws(() => run("-e", restoreCode, staged, "staged"), /integrity_check failed.*CHECK constraint failed/);
+      assert.deepEqual(readFileSync(staged), readFileSync(snapshot));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -24,6 +24,14 @@ wykonawca mógł już zacząć obliczenia. Odczyty Git podczas sprawdzania
 środowisk i pobierania listy zmian odbywają się asynchronicznie, aby
 provisioner mógł w tym czasie odnawiać dzierżawy.
 
+Hub zapisuje duże listy zmian Git i odpowiedzi `git_diff_files` w SQLite
+z kompresją gzip, jeśli skraca to zapis. Dotyczy to nowych i aktualizowanych
+wpisów o wielkości od 4 KiB do 4 MiB. Hub nadal odczytuje poprzedni format
+i zwraca pełne listy ścieżek przez API. Aktualizacja nie przepisuje historii
+ani nie zmniejsza istniejącego pliku bazy. Przy wycofaniu do wersji bez
+obsługi kompresji należy przywrócić razem z aplikacją jej kopię bazy
+sprzed aktualizacji, tak jak robi to aktualizator Windows.
+
 ## Tryby wdrożenia
 
 1. **Centralny Hub natywnie na Windows (zalecane dla zespołu)**:

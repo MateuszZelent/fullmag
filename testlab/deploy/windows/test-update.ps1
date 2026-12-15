@@ -535,6 +535,40 @@ Start-Sleep -Seconds 60
     New-HubBackup -Source $queueDb -Destination $snapshot -Staging $stagingDir
     Write-Utf8NoBom $restoreDb "partial migration"
     foreach ($suffix in @("-wal", "-shm", ".server.lock")) { Write-Utf8NoBom "$restoreDb$suffix" "stale" }
+    # An interrupted process can leave files behind when its PID is reused.
+    foreach ($suffix in @("", "-wal", "-shm", "-journal")) {
+        $otherFile = "$restoreDb.rollback-tmp-$PID$suffix"
+        Write-Utf8NoBom $otherFile "previous restore"
+        try {
+            Restore-PreUpdateSqliteDatabase -BackupPath $snapshot -DbPath $restoreDb
+            throw "Reused a rollback file"
+        } catch {
+            if ($_.Exception.Message -notmatch "occupied rollback path") { throw }
+        }
+        Assert-True ([IO.File]::ReadAllText($otherFile) -eq "previous restore") "Overwrote previous recovery data"
+        Assert-True ([IO.File]::ReadAllText($restoreDb) -eq "partial migration") "Moved a stale rollback file"
+        [IO.File]::Delete($otherFile)
+    }
+
+    # Reject a readable database with a CHECK violation before removing the
+    # installed database or any of its sidecars. Do not edit the recovery source.
+    $badCopy = Join-Path $dataDir "bad-copy.sqlite"
+    & $nodeExe --no-warnings -e "const d=new (require('node:sqlite').DatabaseSync)(process.argv[1]); d.exec('CREATE TABLE sample (n INTEGER CHECK (n > 0)); PRAGMA ignore_check_constraints=ON; INSERT INTO sample VALUES (0)'); d.close()" $badCopy
+    Assert-True ($LASTEXITCODE -eq 0) "Invalid database fixture failed"
+    $badHash = (Get-FileHash $badCopy).Hash
+    try {
+        Restore-PreUpdateSqliteDatabase -BackupPath $badCopy -DbPath $restoreDb
+        throw "Accepted an invalid CHECK in the rollback copy"
+    } catch {
+        if ($_.Exception.Message -notmatch "integrity_check failed.*CHECK constraint failed") { throw }
+    }
+    Assert-True ((Get-FileHash $badCopy).Hash -eq $badHash) "Modified the recovery source"
+    Assert-True ([IO.File]::ReadAllText($restoreDb) -eq "partial migration") "Overwrote the installed database"
+    foreach ($suffix in @("-wal", "-shm", ".server.lock")) {
+        Assert-True ([IO.File]::ReadAllText("$restoreDb$suffix") -eq "stale") "Removed a sidecar before validation"
+    }
+    Assert-True (-not (Test-Path -LiteralPath "$restoreDb.rollback-tmp-$PID")) "Retained an invalid staging file"
+
     & {
         function Save-UpdateStatus { throw "Overwrote recovery information before verifying the restored Hub" }
         foreach ($attempt in 1, 2) {

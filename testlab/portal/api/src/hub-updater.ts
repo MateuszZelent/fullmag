@@ -366,7 +366,7 @@ export class HubUpdaterController {
       autoUpdateEligible = false;
       updateReason = INSTALL_IN_PROGRESS;
     }
-    const staleActive = this.isPersistedStaleActive(persisted);
+    const staleActive = deployment === null && this.isPersistedStaleActive(persisted);
     const updaterState: HubUpdaterState = installing
       ? "verifying"
       : staleActive

@@ -98,7 +98,13 @@ Na przywrócenie SQLite aktualizator rezerwuje kolejne 10 minut lub trzykrotnoś
 
 Na starszym hoście sprawdź limit poleceniem `(Get-ScheduledTask -TaskName 'FullMagValid-Updater' -TaskPath '\').Settings.ExecutionTimeLimit`. Jeśli wynosi 30 minut (`PT30M`), administrator Windows może po zakończeniu bieżącej próby ustawić 1 godzinę w ustawieniach tego zadania i ponowić aktualizację ręcznie przy pustej kolejce.
 
-Hub uznaje niedokończoną próbę za przerwaną po **65 minutach** od jej rozpoczęcia. Zmiana etapu nie zeruje tego czasu. Ten sam próg chroni oczekującą aktualizację przed równoległą instalacją.
+Dopóki proces aktualizacji trzyma blokadę, panel pokazuje bieżący etap. Gdy nie ma już działającego właściciela blokady, Hub uznaje niedokończoną próbę za przerwaną po **65 minutach** od jej rozpoczęcia. Zmiana etapu nie zeruje tego czasu. Ten sam próg chroni oczekującą aktualizację przed równoległą instalacją.
+
+### Czas sprawdzania kopii SQLite
+
+W `updater.log` wpis `SQLite copy` podaje oddzielnie czas kopiowania i sprawdzenia gotowego pliku (`quick_check`). Przy odzyskiwaniu bazy trzy wpisy `SQLite integrity_check` dotyczą kolejno kopii, pliku tymczasowego i przywróconej bazy. Odczyty sprawdzające mogą korzystać z [mapowania pliku przez SQLite](https://www.sqlite.org/mmap.html) do 1 GiB. Pole `mmap_size` pokazuje limit połączenia w bajtach. Wartość zero oznacza zwykły odczyt. Aktualizator zamyka połączenie przed przeniesieniem pliku. Ustawienie nie dotyczy działającej bazy Hubu.
+
+SQLite może pominąć reguły `CHECK` przy wczytywaniu schematu z uchwytu tylko do odczytu. Dlatego przed podmianą bazy aktualizator otwiera do pełnej kontroli osobny, tymczasowy plik z opcją `query_only=ON`, która blokuje zapisy SQL. Oryginał kopii i przywróconą bazę sprawdza przez uchwyty tylko do odczytu.
 
 ### Przerwanie zadania podczas tworzenia kopii
 
