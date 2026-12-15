@@ -671,6 +671,7 @@ mod tests {
             fft: None,
             external_field: None,
             interfacial_dmi,
+            dmi_interface_normal: None,
             rotated_interfacial_dmi,
             bulk_dmi,
             gyromagnetic_ratio: 1.0,

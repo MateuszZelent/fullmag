@@ -2001,6 +2001,7 @@ mod tests {
             rotated_interfacial_dmi: None,
             bulk_dmi: None,
             dmi_interface_normal: None,
+            dmi_normal_field: None,
             dind_field: None,
             dbulk_field: None,
             temperature: None,

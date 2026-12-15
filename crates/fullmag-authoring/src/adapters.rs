@@ -2802,6 +2802,37 @@ impl From<crate::SceneMaterialParameterName> for fullmag_ir::MaterialParameterNa
             crate::SceneMaterialParameterName::Kc3 => fullmag_ir::MaterialParameterNameIR::Kc3,
             crate::SceneMaterialParameterName::Dind => fullmag_ir::MaterialParameterNameIR::Dind,
             crate::SceneMaterialParameterName::Dbulk => fullmag_ir::MaterialParameterNameIR::Dbulk,
+            crate::SceneMaterialParameterName::DmiInterfaceNormal => {
+                fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
+            }
+        }
+    }
+}
+
+impl From<crate::SceneSurfaceNormalPolarity> for fullmag_ir::SurfaceNormalPolarityIR {
+    fn from(polarity: crate::SceneSurfaceNormalPolarity) -> Self {
+        match polarity {
+            crate::SceneSurfaceNormalPolarity::Outward => {
+                fullmag_ir::SurfaceNormalPolarityIR::Outward
+            }
+            crate::SceneSurfaceNormalPolarity::Inward => {
+                fullmag_ir::SurfaceNormalPolarityIR::Inward
+            }
+        }
+    }
+}
+
+impl From<crate::SceneSurfaceNormalSource> for fullmag_ir::SurfaceNormalSourceIR {
+    fn from(source: crate::SceneSurfaceNormalSource) -> Self {
+        match source {
+            crate::SceneSurfaceNormalSource::Auto => fullmag_ir::SurfaceNormalSourceIR::Auto,
+            crate::SceneSurfaceNormalSource::AnalyticSdf => {
+                fullmag_ir::SurfaceNormalSourceIR::AnalyticSdf
+            }
+            crate::SceneSurfaceNormalSource::CadBrep => fullmag_ir::SurfaceNormalSourceIR::CadBrep,
+            crate::SceneSurfaceNormalSource::MeshHarmonic => {
+                fullmag_ir::SurfaceNormalSourceIR::MeshHarmonic
+            }
         }
     }
 }
@@ -2872,6 +2903,24 @@ impl From<crate::SceneMaterialParameterField> for fullmag_ir::MaterialParameterF
                 frame,
                 unit,
             } => fullmag_ir::MaterialParameterFieldIR::Function {
+                function,
+                frame: frame.into(),
+                unit,
+            },
+            crate::SceneMaterialParameterField::SurfaceNormal {
+                polarity,
+                source,
+                unit,
+            } => fullmag_ir::MaterialParameterFieldIR::SurfaceNormal {
+                polarity: polarity.into(),
+                source: source.into(),
+                unit,
+            },
+            crate::SceneMaterialParameterField::VectorFunction {
+                function,
+                frame,
+                unit,
+            } => fullmag_ir::MaterialParameterFieldIR::VectorFunction {
                 function,
                 frame: frame.into(),
                 unit,

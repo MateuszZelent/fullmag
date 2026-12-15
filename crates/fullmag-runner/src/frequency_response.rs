@@ -3081,6 +3081,7 @@ fn frequency_response_demag_backend_plan(
         interfacial_dmi: None,
         rotated_interfacial_dmi: None,
         dmi_interface_normal: None,
+        dmi_normal_field: None,
         bulk_dmi: None,
         dind_field: None,
         dbulk_field: None,

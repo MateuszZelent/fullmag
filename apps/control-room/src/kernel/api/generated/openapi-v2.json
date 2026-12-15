@@ -45082,6 +45082,61 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "Curvilinear local unit surface normal field (`fm.fields.surface_normal`).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "surface_normal"
+                ],
+                "type": "string"
+              },
+              "polarity": {
+                "$ref": "#/components/schemas/SceneSurfaceNormalPolarity"
+              },
+              "source": {
+                "$ref": "#/components/schemas/SceneSurfaceNormalSource"
+              },
+              "unit": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A 3-component vector equation of `x, y, z` (`fm.fields.vector_function`).",
+            "properties": {
+              "frame": {
+                "$ref": "#/components/schemas/SceneRegionFrame"
+              },
+              "function": {
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "vector_function"
+                ],
+                "type": "string"
+              },
+              "unit": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "function",
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -45097,7 +45152,8 @@
           "kc2",
           "kc3",
           "dind",
-          "dbulk"
+          "dbulk",
+          "dmi_interface_normal"
         ],
         "type": "string"
       },
@@ -47591,6 +47647,22 @@
           "normal"
         ],
         "type": "object"
+      },
+      "SceneSurfaceNormalPolarity": {
+        "enum": [
+          "outward",
+          "inward"
+        ],
+        "type": "string"
+      },
+      "SceneSurfaceNormalSource": {
+        "enum": [
+          "auto",
+          "analytic_sdf",
+          "cad_brep",
+          "mesh_harmonic"
+        ],
+        "type": "string"
       },
       "SceneSurfaceRef": {
         "properties": {

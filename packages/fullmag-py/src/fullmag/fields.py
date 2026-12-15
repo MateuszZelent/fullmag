@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from fullmag.model.field_function import FieldFunctionError, function
+from fullmag.model.field_function import (
+    FieldFunctionError,
+    function,
+    vector_function,
+)
 from fullmag.model.structure import MaterialParameterField, VoronoiParameterField
 
 
@@ -61,6 +65,24 @@ def sampled(
     )
 
 
+def surface_normal(
+    *,
+    polarity: str = "outward",
+    source: str = "auto",
+    unit: str | None = None,
+) -> MaterialParameterField:
+    """Curvilinear local unit surface normal field evaluated by the planner.
+
+    Supports ``polarity`` in ``{"outward", "inward"}`` and ``source`` in
+    ``{"auto", "analytic_sdf", "cad_brep", "mesh_harmonic"}``.
+    """
+    return MaterialParameterField.surface_normal(
+        polarity=polarity,
+        source=source,
+        unit=unit,
+    )
+
+
 def voronoi(
     grain_size: float,
     seed: int,
@@ -95,5 +117,7 @@ __all__ = [
     "linear",
     "radial",
     "sampled",
+    "surface_normal",
+    "vector_function",
     "voronoi",
 ]

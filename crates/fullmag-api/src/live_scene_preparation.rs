@@ -6640,6 +6640,7 @@ mod tests {
             fft: None,
             external_field: None,
             interfacial_dmi: None,
+            dmi_interface_normal: None,
             rotated_interfacial_dmi: None,
             bulk_dmi: None,
             gyromagnetic_ratio: 1.0,

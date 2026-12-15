@@ -2142,7 +2142,16 @@ impl NativeFdmBackend {
             enable_demag: if plan.enable_demag { 1 } else { 0 },
             has_external_field: if plan.external_field.is_some() { 1 } else { 0 },
             external_field_am: plan.external_field.unwrap_or([0.0, 0.0, 0.0]),
-            has_interfacial_dmi: if plan.interfacial_dmi.is_some() { 1 } else { 0 },
+            has_interfacial_dmi: if plan.interfacial_dmi.is_some()
+                || plan
+                    .layers
+                    .iter()
+                    .any(|layer| layer.material.dmi_vector_field.is_some())
+            {
+                1
+            } else {
+                0
+            },
             dmi_d_interfacial: plan.interfacial_dmi.unwrap_or(0.0),
             has_bulk_dmi: if plan.bulk_dmi.is_some() { 1 } else { 0 },
             dmi_d_bulk: plan.bulk_dmi.unwrap_or(0.0),
@@ -2413,6 +2422,102 @@ impl NativeFdmBackend {
                     let err = ffi::fullmag_fdm_backend_last_error(handle);
                     if err.is_null() {
                         "failed to upload multilayer spatial material fields to CUDA FDM backend"
+                            .to_string()
+                    } else {
+                        CStr::from_ptr(err).to_string_lossy().into_owned()
+                    }
+                };
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError { message });
+            }
+        }
+
+        let has_plan_non_z_dmi_normal = plan.dmi_interface_normal.is_some_and(|n| {
+            n[0].abs() > 1e-12 || n[1].abs() > 1e-12 || (n[2] - 1.0).abs() > 1e-12
+        });
+        let curvilinear_dmi_layers: Vec<(usize, &fullmag_ir::FdmLayerPlanIR)> = plan
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| {
+                layer.material.dmi_vector_field.is_some()
+                    || (has_plan_non_z_dmi_normal && plan.interfacial_dmi.is_some())
+            })
+            .collect();
+        if !curvilinear_dmi_layers.is_empty() {
+            if plan.precision != fullmag_ir::ExecutionPrecision::Double {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError {
+                    message: "spatial_material_requires_fp64: curvilinear interfacial DMI on native CUDA multilayer requires Double (FP64) precision".to_string(),
+                });
+            }
+            let capabilities = unsafe { ffi::fullmag_fdm_capability_bits_v1() };
+            if (capabilities & ffi::FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1) == 0 {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError {
+                    message: "UnsupportedCapability(\"fdm_cuda_curvilinear_dmi_unavailable\"): native CUDA FDM library does not advertise FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1".to_string(),
+                });
+            }
+            let mut dmi_storage: Vec<Option<Vec<f64>>> =
+                Vec::with_capacity(curvilinear_dmi_layers.len());
+            for &(_, layer) in &curvilinear_dmi_layers {
+                let expected = (layer.native_grid[0] as usize)
+                    .saturating_mul(layer.native_grid[1] as usize)
+                    .saturating_mul(layer.native_grid[2] as usize);
+                if layer
+                    .material
+                    .dmi_vector_field
+                    .as_ref()
+                    .is_some_and(|v| v.len() != expected)
+                {
+                    unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                    return Err(RunError {
+                        message: format!(
+                            "multilayer layer '{}' dmi_vector_field length mismatch",
+                            layer.layer_id
+                        ),
+                    });
+                }
+                dmi_storage.push(layer.material.dmi_vector_field.as_ref().map(|vecs| {
+                    vecs.iter().flat_map(|v| v.iter().copied()).collect()
+                }));
+            }
+            let entries = curvilinear_dmi_layers
+                .iter()
+                .zip(&dmi_storage)
+                .map(|(&(layer_index, layer), dmi_flat)| {
+                    let expected = (layer.native_grid[0] as u64)
+                        * (layer.native_grid[1] as u64)
+                        * (layer.native_grid[2] as u64);
+                    ffi::fullmag_fdm_layer_curvilinear_dmi_v1 {
+                        layer_index: layer_index as u32,
+                        has_uniform_normal: u32::from(plan.dmi_interface_normal.is_some()),
+                        cell_count: expected,
+                        uniform_normal_xyz: plan.dmi_interface_normal.unwrap_or([0.0, 0.0, 1.0]),
+                        dmi_vector_xyz: dmi_flat
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
+                        dmi_vector_len: dmi_flat.as_ref().map_or(0, |v| v.len() as u64),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let descriptor = ffi::fullmag_fdm_multilayer_curvilinear_dmi_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_MULTILAYER_CURVILINEAR_DMI_ABI_V1,
+                struct_size: std::mem::size_of::<
+                    ffi::fullmag_fdm_multilayer_curvilinear_dmi_desc_v1,
+                >() as u32,
+                layers: entries.as_ptr(),
+                entry_count: entries.len() as u32,
+                reserved0: 0,
+            };
+            let status = unsafe {
+                ffi::fullmag_fdm_backend_set_multilayer_curvilinear_dmi_v1(handle, &descriptor)
+            };
+            if status != ffi::FULLMAG_FDM_OK {
+                let message = unsafe {
+                    let err = ffi::fullmag_fdm_backend_last_error(handle);
+                    if err.is_null() {
+                        "failed to upload multilayer curvilinear DMI to CUDA FDM backend"
                             .to_string()
                     } else {
                         CStr::from_ptr(err).to_string_lossy().into_owned()
@@ -3023,6 +3128,24 @@ impl NativeFdmBackend {
             }
         }
 
+        let dmi_vector_flat: Option<Vec<f64>> =
+            plan.material.dmi_vector_field.as_ref().map(|vecs| {
+                vecs.iter().flat_map(|v| v.iter().copied()).collect()
+            });
+        let has_non_z_dmi_normal = plan.dmi_interface_normal.is_some_and(|n| {
+            n[0].abs() > 1e-12 || n[1].abs() > 1e-12 || (n[2] - 1.0).abs() > 1e-12
+        });
+        let needs_curvilinear_dmi_upload = dmi_vector_flat.is_some()
+            || (has_non_z_dmi_normal && plan.interfacial_dmi.is_some());
+        if needs_curvilinear_dmi_upload {
+            let capabilities = unsafe { ffi::fullmag_fdm_capability_bits_v1() };
+            if (capabilities & ffi::FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1) == 0 {
+                return Err(RunError {
+                    message: "UnsupportedCapability(\"fdm_cuda_curvilinear_dmi_unavailable\"): native CUDA FDM library does not advertise FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1".to_string(),
+                });
+            }
+        }
+
         let precision = match plan.precision {
             fullmag_ir::ExecutionPrecision::Single => {
                 ffi::fullmag_fdm_precision::FULLMAG_FDM_PRECISION_SINGLE
@@ -3295,7 +3418,13 @@ impl NativeFdmBackend {
             kc2_field: std::ptr::null(),
             kc3_field: std::ptr::null(),
 
-            has_interfacial_dmi: if plan.interfacial_dmi.is_some() { 1 } else { 0 },
+            has_interfacial_dmi: if plan.interfacial_dmi.is_some()
+                || plan.material.dmi_vector_field.is_some()
+            {
+                1
+            } else {
+                0
+            },
             dmi_D_interfacial: plan.interfacial_dmi.unwrap_or(0.0),
             has_bulk_dmi: if plan.bulk_dmi.is_some() { 1 } else { 0 },
             dmi_D_bulk: plan.bulk_dmi.unwrap_or(0.0),
@@ -3571,6 +3700,37 @@ impl NativeFdmBackend {
                     let err = ffi::fullmag_fdm_backend_last_error(handle);
                     if err.is_null() {
                         "failed to upload single-grid spatial anisotropy axes to CUDA FDM backend"
+                            .to_string()
+                    } else {
+                        CStr::from_ptr(err).to_string_lossy().into_owned()
+                    }
+                };
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError { message });
+            }
+        }
+
+        if needs_curvilinear_dmi_upload {
+            let descriptor = ffi::fullmag_fdm_curvilinear_dmi_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_CURVILINEAR_DMI_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_curvilinear_dmi_desc_v1>()
+                    as u32,
+                has_uniform_normal: u32::from(plan.dmi_interface_normal.is_some()),
+                reserved0: 0,
+                uniform_normal_xyz: plan.dmi_interface_normal.unwrap_or([0.0, 0.0, 1.0]),
+                dmi_vector_xyz: dmi_vector_flat
+                    .as_ref()
+                    .map_or(std::ptr::null(), |v| v.as_ptr()),
+                dmi_vector_len: dmi_vector_flat.as_ref().map_or(0, |v| v.len() as u64),
+            };
+            let status = unsafe {
+                ffi::fullmag_fdm_backend_set_curvilinear_dmi_v1(handle, &descriptor)
+            };
+            if status != ffi::FULLMAG_FDM_OK {
+                let message = unsafe {
+                    let err = ffi::fullmag_fdm_backend_last_error(handle);
+                    if err.is_null() {
+                        "failed to upload single-grid curvilinear DMI to CUDA FDM backend"
                             .to_string()
                     } else {
                         CStr::from_ptr(err).to_string_lossy().into_owned()

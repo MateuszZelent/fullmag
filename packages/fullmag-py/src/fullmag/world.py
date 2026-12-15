@@ -1459,13 +1459,13 @@ class MagnetHandle:
         self._active_material_dmi: set[str] = set()
         self.Ku1: float | None = None
         self.Ku2: float | None = None
-        self.anisU: tuple[float, float, float] | None = None
+        self._anis_u_value: tuple[float, float, float] | MaterialParameterField | None = None
         self.Kc1: float | None = None
         self.Kc2: float | None = None
         self.Kc3: float | None = None
         self.anisC1: tuple[float, float, float] | None = None
         self.anisC2: tuple[float, float, float] | None = None
-        self.dmi_interface_normal: tuple[float, float, float] | None = None
+        self.dmi_interface_normal: tuple[float, float, float] | MaterialParameterField | None = None
         self._m_value: Any = None
         self._m_proxy = MagnetizationHandle(self)
         self._field_states: dict[str, object] = {}
@@ -1578,6 +1578,39 @@ class MagnetHandle:
         self._assert_active_context()
         self._m_value = value
         _record_magnetization_assignment(self._object_id or self._name, None, value)
+
+    @property
+    def anisU(self) -> tuple[float, float, float] | MaterialParameterField | None:
+        self._assert_active_context()
+        return self._anis_u_value
+
+    @anisU.setter
+    def anisU(
+        self,
+        value: Sequence[float] | MaterialParameterField | None,
+    ) -> None:
+        self._assert_active_context()
+        assignment_id = f"{self._name}:object:anisotropy_axis"
+        if isinstance(value, MaterialParameterField):
+            replacement = MaterialParameterAssignment(
+                assignment_id=assignment_id,
+                owner_object=self._object_id or self._name,
+                parameter="AnisotropyAxis",
+                value=value,
+            )
+            self._material_parameter_assignments = [
+                assignment
+                for assignment in self._material_parameter_assignments
+                if assignment.assignment_id != assignment_id
+            ] + [replacement]
+            self._anis_u_value = value
+            return
+        self._material_parameter_assignments = [
+            assignment
+            for assignment in self._material_parameter_assignments
+            if assignment.assignment_id != assignment_id
+        ]
+        self._anis_u_value = as_vector3(value, "anisU") if value is not None else None
 
     @property
     def alpha(self) -> AlphaControl:
@@ -1767,7 +1800,12 @@ class MagnetHandle:
             alpha=self._alpha_value,
             Ku1=self.Ku1,
             Ku2=self.Ku2,
-            anisU=as_vector3(self.anisU, "anisU") if self.anisU is not None else None,
+            anisU=(
+                as_vector3(self._anis_u_value, "anisU")
+                if self._anis_u_value is not None
+                and not isinstance(self._anis_u_value, MaterialParameterField)
+                else None
+            ),
             Kc1=self.Kc1,
             Kc2=self.Kc2,
             Kc3=self.Kc3,
@@ -11689,7 +11727,12 @@ def _build_explicit_mesh_assets(
                 "Aex": float(handle.Aex),
                 "alpha": float(handle.alpha),
                 "Ku1": float(handle.Ku1 or 0.0),
-                "anisotropy_axis": list(handle.anisU or (0.0, 0.0, 1.0)),
+                "anisotropy_axis": (
+                    list(handle.anisU)
+                    if handle.anisU is not None
+                    and not isinstance(handle.anisU, MaterialParameterField)
+                    else [0.0, 0.0, 1.0]
+                ),
             }
             for handle in _state._magnets
             if handle.Ms is not None and handle.Aex is not None
@@ -13687,10 +13730,38 @@ def _uniform_material_dmi_coefficient(
 
 def _uniform_material_dmi_interface_normal(
     magnets: Sequence[MagnetHandle],
-) -> tuple[float, float, float] | None:
-    """Resolve one shared interface normal, including the default +z on every handle."""
+) -> tuple[float, float, float] | MaterialParameterField | None:
+    """Resolve one shared interface normal (uniform 3-vector or MaterialParameterField)."""
     if not magnets:
         return None
+
+    # Check whether any magnet authored a spatially varying MaterialParameterField.
+    field_normals: list[tuple[MagnetHandle, MaterialParameterField]] = [
+        (magnet, magnet.dmi_interface_normal)
+        for magnet in magnets
+        if isinstance(magnet.dmi_interface_normal, MaterialParameterField)
+    ]
+    if field_normals:
+        first_field = field_normals[0][1]
+        first_ir = first_field.to_ir()
+        # If all magnets share the same field (or only one magnet exists), lower
+        # directly to InterfacialDMI(interface_normal=first_field).
+        for magnet in magnets:
+            val = magnet.dmi_interface_normal
+            if val is None:
+                continue
+            if isinstance(val, MaterialParameterField):
+                if val.to_ir() != first_ir or val.values != first_field.values:
+                    raise ValueError(
+                        "legacy study-level InterfacialDMI interface_normal lowering requires "
+                        "all magnets to agree on the interface_normal field"
+                    )
+            else:
+                raise ValueError(
+                    "legacy study-level InterfacialDMI interface_normal lowering cannot mix "
+                    "uniform vector and MaterialParameterField across magnets"
+                )
+        return first_field
 
     default_normal = (0.0, 0.0, 1.0)
     effective_normals: list[tuple[float, float, float]] = []

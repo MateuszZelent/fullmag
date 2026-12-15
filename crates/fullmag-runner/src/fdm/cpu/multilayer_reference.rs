@@ -3291,6 +3291,12 @@ fn build_contexts_and_states(
                     layer.material.anisotropy_axis_field.clone(),
                 )
             })
+            .and_then(|problem| {
+                problem.with_dmi_fields(
+                    plan.dmi_interface_normal,
+                    layer.material.dmi_vector_field.clone(),
+                )
+            })
             .and_then(|problem| problem.with_exchange_operator(exchange_operator))
             .map_err(|error| RunError {
                 message: format!(
@@ -5411,6 +5417,7 @@ mod tests {
             fft: None,
             external_field: None,
             interfacial_dmi: None,
+            dmi_interface_normal: None,
             rotated_interfacial_dmi: None,
             bulk_dmi: None,
             gyromagnetic_ratio: 2.211e5,

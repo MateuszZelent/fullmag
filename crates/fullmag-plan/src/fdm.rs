@@ -1836,26 +1836,6 @@ fn apply_region_texture_overrides(
     }
 }
 
-fn finite_cylinder_sdf_for_shape(
-    shape: &GeometryShape,
-    center: [f64; 3],
-) -> Option<Box<dyn Fn(f64, f64, f64) -> f64>> {
-    match shape {
-        GeometryShape::Cylinder {
-            radius,
-            height,
-            axis,
-        } => Some(Box::new(crate::boundary_geometry::finite_cylinder_sdf(
-            *radius, *height, center, *axis,
-        ))),
-        GeometryShape::Translate { child, by } => finite_cylinder_sdf_for_shape(
-            child,
-            [center[0] + by[0], center[1] + by[1], center[2] + by[2]],
-        ),
-        _ => None,
-    }
-}
-
 fn sample_shape_mask(
     shape: &GeometryShape,
     grid_cells: [u32; 3],
@@ -2760,6 +2740,7 @@ fn plan_fdm_elastic_only(
             ku1_field: None,
             ku2_field: None,
             anisotropy_axis_field: None,
+            dmi_vector_field: None,
             exchange_face_x_plus: None,
             exchange_face_y_plus: None,
             exchange_face_z_plus: None,
@@ -2834,6 +2815,7 @@ fn plan_fdm_elastic_only(
         temperature: None,
         thermal_seed_config: None,
         interfacial_dmi: None,
+        dmi_interface_normal: None,
         rotated_interfacial_dmi: None,
         bulk_dmi: None,
         dind_field: None,
@@ -2964,14 +2946,23 @@ pub(crate) fn plan_fdm(
             // Terms handled in the post-plan mapping loop below:
             EnergyTermIR::OerstedCylinder { .. } | EnergyTermIR::OerstedField { .. } => {}
             EnergyTermIR::InterfacialDmi {
-                interface_normal, ..
+                interface_normal,
+                interface_normal_field,
+                ..
             } => {
                 has_interfacial_dmi = true;
-                if interface_normal
-                    .is_some_and(|normal| !fdm_supports_interfacial_dmi_normal(normal))
-                {
+                if let Some(normal) = interface_normal {
+                    if let Err(err) = crate::surface_normal::normalize_nondegenerate_normal(
+                        *normal,
+                        1.0,
+                        "InterfacialDmi.interface_normal",
+                    ) {
+                        errors.push(err);
+                    }
+                }
+                if interface_normal.is_some() && interface_normal_field.is_some() {
                     errors.push(
-                        "InterfacialDmi.interface_normal is not executable in the current FDM lane: only the canonical +z interface normal is implemented; use +z or select FEM."
+                        "InterfacialDmi cannot specify both interface_normal and interface_normal_field"
                             .to_string(),
                     );
                 }
@@ -3865,14 +3856,21 @@ pub(crate) fn plan_fdm(
         }
         None => [0.0, 0.0, 1.0],
     };
-    let mut axis_resolved = crate::material::resolve_spatial_vector_parameter_for_owners(
+    let normal_context = crate::surface_normal::SurfaceNormalContext::FdmGrid {
+        grid_cells,
+        cell_size,
+        active_mask: active_mask.as_deref(),
+    };
+    let mut axis_resolved = crate::material::resolve_spatial_vector_parameter_for_owners_with_context(
         problem,
         &owner_names,
+        fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
         base_axis,
         &point_coords,
         material_sampling,
         top_level_translation,
         &std::collections::BTreeSet::new(),
+        normal_context,
     )
     .map_err(|e| PlanError { reasons: vec![e] })?;
 
@@ -4244,6 +4242,7 @@ pub(crate) fn plan_fdm(
             ku1_field: ku1_field_opt,
             ku2_field: ku2_field_opt,
             anisotropy_axis_field: anisotropy_axis_field_opt,
+            dmi_vector_field: None,
             exchange_face_x_plus,
             exchange_face_y_plus,
             exchange_face_z_plus,
@@ -4333,6 +4332,7 @@ pub(crate) fn plan_fdm(
         temperature: thermal_temperature,
         thermal_seed_config,
         interfacial_dmi: None,
+        dmi_interface_normal: None,
         rotated_interfacial_dmi: None,
         bulk_dmi: None,
         dind_field: None,
@@ -4360,6 +4360,8 @@ pub(crate) fn plan_fdm(
         fdm_plan.frozen_spins.as_ref().map(|f| f.frozen_mask.as_slice()),
         std::array::from_fn(|a| fdm_plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(a))))?;
 
+    let mut requested_dmi_normal: Option<[f64; 3]> = None;
+    let mut requested_dmi_normal_field: Option<&fullmag_ir::MaterialParameterFieldIR> = None;
     for (term_index, term) in problem.energy_terms.iter().enumerate() {
         if let Some(oersted) = resolve_fdm_oersted_term(
             problem,
@@ -4434,8 +4436,18 @@ pub(crate) fn plan_fdm(
         }
 
         match term {
-            EnergyTermIR::InterfacialDmi { d, .. } => {
+            EnergyTermIR::InterfacialDmi {
+                d,
+                interface_normal,
+                interface_normal_field,
+            } => {
                 fdm_plan.interfacial_dmi = Some(*d);
+                if let Some(normal) = interface_normal {
+                    requested_dmi_normal = Some(*normal);
+                }
+                if let Some(field) = interface_normal_field {
+                    requested_dmi_normal_field = Some(field);
+                }
             }
             EnergyTermIR::BulkDmi { d } => {
                 fdm_plan.bulk_dmi = Some(*d);
@@ -4456,38 +4468,86 @@ pub(crate) fn plan_fdm(
         fdm_plan.bulk_dmi = material_bulk_dmi;
     }
 
+    // Resolve uniform or spatially varying curvilinear interfacial DMI vector field.
+    let has_dmi_normal_assignment = problem.material_parameter_fields.iter().any(|assignment| {
+        owner_names.contains(&assignment.owner_object.as_str())
+            && assignment.parameter == fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
+    }) || problem.object_regions.iter().any(|region| {
+        region.enabled
+            && owner_names.contains(&region.owner_object.as_str())
+            && region.material_overrides.iter().any(|ov| {
+                ov.parameter == fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
+            })
+    });
+    if let Some(d_val) = fdm_plan.interfacial_dmi {
+        let base_dmi_normal = match requested_dmi_normal {
+            Some(raw) => crate::surface_normal::normalize_nondegenerate_normal(
+                raw,
+                1.0,
+                "InterfacialDmi.interface_normal",
+            )
+            .map_err(|e| PlanError { reasons: vec![e] })?,
+            None => [0.0, 0.0, 1.0],
+        };
+        fdm_plan.dmi_interface_normal = Some(base_dmi_normal);
+        if requested_dmi_normal_field.is_some() || has_dmi_normal_assignment {
+            let normals = if let Some(field) = requested_dmi_normal_field {
+                crate::material::resolve_single_vector_field_for_owners(
+                    problem,
+                    &owner_names,
+                    fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal,
+                    field,
+                    &point_coords,
+                    top_level_translation,
+                    normal_context,
+                )
+                .map_err(|e| PlanError { reasons: vec![e] })?
+            } else {
+                crate::material::resolve_spatial_vector_parameter_for_owners_with_context(
+                    problem,
+                    &owner_names,
+                    fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal,
+                    base_dmi_normal,
+                    &point_coords,
+                    material_sampling,
+                    top_level_translation,
+                    &std::collections::BTreeSet::new(),
+                    normal_context,
+                )
+                .map_err(|e| PlanError { reasons: vec![e] })?
+            };
+            let d_field = normals
+                .iter()
+                .enumerate()
+                .map(|(idx, n)| {
+                    if fdm_plan
+                        .active_mask
+                        .as_deref()
+                        .is_some_and(|mask| !mask[idx])
+                    {
+                        [0.0, 0.0, 0.0]
+                    } else {
+                        [d_val * n[0], d_val * n[1], d_val * n[2]]
+                    }
+                })
+                .collect::<Vec<_>>();
+            fdm_plan.material.dmi_vector_field = Some(d_field);
+        }
+    }
+
     if fdm_plan.boundary_correction.is_some()
         && fdm_plan.boundary_correction.as_deref() != Some("none")
     {
         let compute_delta = fdm_plan.boundary_correction.as_deref() == Some("full");
-        // Boundary-correction SDF is currently implemented only for:
-        //   • Cylinder (single disk/pillar)
-        //   • Difference(Cylinder, Cylinder) (ring / annulus)
-        // A requested T0/T1 correction without this data is physically
-        // meaningless, so the planner must fail rather than downgrade it.
-        let local_sdf: Option<Box<dyn Fn(f64, f64, f64) -> f64>> = match &shape {
-            GeometryShape::Cylinder { .. } | GeometryShape::Translate { .. } => {
-                finite_cylinder_sdf_for_shape(&shape, [0.0, 0.0, 0.0])
-            }
-            GeometryShape::Difference { base, tool } => {
-                let base_sdf = finite_cylinder_sdf_for_shape(base, [0.0, 0.0, 0.0]);
-                let tool_sdf = finite_cylinder_sdf_for_shape(tool, [0.0, 0.0, 0.0]);
-                match (base_sdf, tool_sdf) {
-                    (Some(base_sdf), Some(tool_sdf)) => Some(Box::new(move |x, y, z| {
-                        base_sdf(x, y, z).max(-tool_sdf(x, y, z))
-                    })),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
+        let local_sdf: Option<Box<dyn Fn(f64, f64, f64) -> f64>> =
+            crate::surface_normal::build_curved_sdf_for_shape(&shape);
 
         if let Some(local_sdf) = local_sdf {
             let origin = native_origin;
             let sdf = move |x: f64, y: f64, z: f64| {
                 local_sdf(x + origin[0], y + origin[1], z + origin[2])
             };
-            fdm_plan.boundary_geometry = Some(crate::boundary_geometry::compute_boundary_geometry(
+            let mut bg = crate::boundary_geometry::compute_boundary_geometry(
                 &sdf,
                 grid_cells[0],
                 grid_cells[1],
@@ -4496,13 +4556,55 @@ pub(crate) fn plan_fdm(
                 cell_size[1],
                 cell_size[2],
                 compute_delta,
-            ));
+            );
+            // Enforce vacuum isolation against active_mask as well so active
+            // boundary spins never couple to masked-out vacuum cells.
+            if let Some(mask) = fdm_plan.active_mask.as_deref() {
+                let nx_u = grid_cells[0] as usize;
+                let ny_u = grid_cells[1] as usize;
+                let nz_u = grid_cells[2] as usize;
+                for iz in 0..nz_u {
+                    for iy in 0..ny_u {
+                        for ix in 0..nx_u {
+                            let idx = ix + nx_u * (iy + ny_u * iz);
+                            if !mask[idx] {
+                                bg.face_link_xp[idx] = 0.0;
+                                bg.face_link_xm[idx] = 0.0;
+                                bg.face_link_yp[idx] = 0.0;
+                                bg.face_link_ym[idx] = 0.0;
+                                bg.face_link_zp[idx] = 0.0;
+                                bg.face_link_zm[idx] = 0.0;
+                                continue;
+                            }
+                            if ix == 0 || !mask[idx - 1] {
+                                bg.face_link_xm[idx] = 0.0;
+                            }
+                            if ix + 1 >= nx_u || !mask[idx + 1] {
+                                bg.face_link_xp[idx] = 0.0;
+                            }
+                            if iy == 0 || !mask[idx - nx_u] {
+                                bg.face_link_ym[idx] = 0.0;
+                            }
+                            if iy + 1 >= ny_u || !mask[idx + nx_u] {
+                                bg.face_link_yp[idx] = 0.0;
+                            }
+                            if iz == 0 || !mask[idx - nx_u * ny_u] {
+                                bg.face_link_zm[idx] = 0.0;
+                            }
+                            if iz + 1 >= nz_u || !mask[idx + nx_u * ny_u] {
+                                bg.face_link_zp[idx] = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+            fdm_plan.boundary_geometry = Some(bg);
         } else {
             return Err(PlanError {
                 reasons: vec![format!(
                     "boundary_correction='{}' requires a supported SDF, but geometry shape {:?} \
-                     does not have a supported SDF; supported shapes are Cylinder and \
-                     Difference(Cylinder, Cylinder)",
+                     does not have a supported SDF; supported shapes are Cylinder, Sphere, Ellipsoid, \
+                     Cone, Torus, SinWaveguide, ArchWaveguide, and CSG combinations thereof",
                     fdm_plan.boundary_correction.as_deref().unwrap_or("?"),
                     shape,
                 )],
@@ -4867,6 +4969,7 @@ pub fn fdm_layer_spatial_material_field_names(layer: &FdmLayerPlanIR) -> Vec<&'s
             "anisotropy_axis_field",
             layer.material.anisotropy_axis_field.is_some(),
         ),
+        ("dmi_vector_field", layer.material.dmi_vector_field.is_some()),
         (
             "exchange_face_x_plus",
             layer.material.exchange_face_x_plus.is_some(),
@@ -5333,6 +5436,8 @@ pub(crate) fn plan_fdm_multilayer(
     let mut enable_demag = false;
     let mut external_field = None;
     let mut interfacial_dmi = None;
+    let mut interfacial_dmi_normal: Option<[f64; 3]> = None;
+    let mut interfacial_dmi_normal_field: Option<&fullmag_ir::MaterialParameterFieldIR> = None;
     let mut rotated_interfacial_dmi = None;
     let mut rotated_dmi_object_ids: Option<&[String]> = None;
     let mut bulk_dmi = None;
@@ -5366,17 +5471,23 @@ pub(crate) fn plan_fdm_multilayer(
             fullmag_ir::EnergyTermIR::InterfacialDmi {
                 d,
                 interface_normal,
+                interface_normal_field,
             } => {
                 if interfacial_dmi.is_some() {
                     errors.push("InterfacialDmi is declared more than once".to_string());
                 }
-                if interface_normal
-                    .is_some_and(|normal| !fdm_supports_interfacial_dmi_normal(normal))
-                {
-                    errors.push(
-                        "InterfacialDmi.interface_normal is not executable in the current multilayer FDM lane: only the canonical +z interface normal is implemented; use +z or select FEM."
-                            .to_string(),
-                    );
+                if let Some(normal) = interface_normal {
+                    match crate::surface_normal::normalize_nondegenerate_normal(
+                        *normal,
+                        1.0,
+                        "InterfacialDmi.interface_normal",
+                    ) {
+                        Ok(unit) => interfacial_dmi_normal = Some(unit),
+                        Err(err) => errors.push(err),
+                    }
+                }
+                if let Some(field) = interface_normal_field {
+                    interfacial_dmi_normal_field = Some(field);
                 }
                 interfacial_dmi = Some(*d);
             }
@@ -5913,20 +6024,92 @@ pub(crate) fn plan_fdm_multilayer(
             }
             None => [0.0, 0.0, 1.0],
         };
-        let mut axis_resolved = match crate::material::resolve_spatial_vector_parameter_for_owners(
-            problem,
-            &owner_names,
-            base_axis,
-            &point_coords,
-            material_sampling,
-            placed.translation,
-            &std::collections::BTreeSet::new(),
-        ) {
-            Ok(values) => values,
-            Err(reason) => {
-                errors.push(reason);
-                vec![base_axis; n_cells]
+        let layer_normal_context = crate::surface_normal::SurfaceNormalContext::FdmGrid {
+            grid_cells,
+            cell_size,
+            active_mask: active_mask.as_deref(),
+        };
+        let mut axis_resolved =
+            match crate::material::resolve_spatial_vector_parameter_for_owners_with_context(
+                problem,
+                &owner_names,
+                fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+                base_axis,
+                &point_coords,
+                material_sampling,
+                placed.translation,
+                &std::collections::BTreeSet::new(),
+                layer_normal_context,
+            ) {
+                Ok(values) => values,
+                Err(reason) => {
+                    errors.push(reason);
+                    vec![base_axis; n_cells]
+                }
+            };
+        let layer_has_dmi_normal_assignment =
+            problem.material_parameter_fields.iter().any(|assignment| {
+                owner_names.contains(&assignment.owner_object.as_str())
+                    && assignment.parameter
+                        == fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
+            }) || problem.object_regions.iter().any(|region| {
+                region.enabled
+                    && owner_names.contains(&region.owner_object.as_str())
+                    && region.material_overrides.iter().any(|ov| {
+                        ov.parameter == fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
+                    })
+            });
+        let layer_dmi_vector_field = if let Some(d_val) =
+            interfacial_dmi.or(material.interfacial_dmi)
+        {
+            if interfacial_dmi_normal_field.is_some() || layer_has_dmi_normal_assignment {
+                let normals_res = if let Some(field) = interfacial_dmi_normal_field {
+                    crate::material::resolve_single_vector_field_for_owners(
+                        problem,
+                        &owner_names,
+                        fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal,
+                        field,
+                        &point_coords,
+                        placed.translation,
+                        layer_normal_context,
+                    )
+                } else {
+                    crate::material::resolve_spatial_vector_parameter_for_owners_with_context(
+                        problem,
+                        &owner_names,
+                        fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal,
+                        interfacial_dmi_normal.unwrap_or([0.0, 0.0, 1.0]),
+                        &point_coords,
+                        material_sampling,
+                        placed.translation,
+                        &std::collections::BTreeSet::new(),
+                        layer_normal_context,
+                    )
+                };
+                match normals_res {
+                    Ok(normals) => Some(
+                        normals
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, n)| {
+                                if active_mask.as_deref().is_some_and(|m| !m[idx]) {
+                                    [0.0, 0.0, 0.0]
+                                } else {
+                                    [d_val * n[0], d_val * n[1], d_val * n[2]]
+                                }
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    Err(reason) => {
+                        errors.push(reason);
+                        None
+                    }
+                }
+            } else {
+                None
             }
+        } else {
+            None
         };
         let mut exchange_faces_opt: Option<(Vec<f64>, Vec<f64>, Vec<f64>)> = None;
         if let Some(spec) = problem
@@ -6134,6 +6317,7 @@ pub(crate) fn plan_fdm_multilayer(
                 ku1_field,
                 ku2_field,
                 anisotropy_axis_field,
+                dmi_vector_field: layer_dmi_vector_field,
                 exchange_face_x_plus,
                 exchange_face_y_plus,
                 exchange_face_z_plus,
@@ -6570,6 +6754,15 @@ pub(crate) fn plan_fdm_multilayer(
             problem.backend_policy.execution_precision,
             &layers,
         ));
+        if problem.backend_policy.execution_precision != ExecutionPrecision::Double
+            && interfacial_dmi_normal
+                .is_some_and(|normal| !fdm_supports_interfacial_dmi_normal(normal))
+        {
+            errors.push(
+                "spatial_material_requires_fp64: non-+z InterfacialDmi.interface_normal on multilayer FDM CUDA requires double precision (FP64)"
+                    .to_string(),
+            );
+        }
         errors.extend(
             fdm_multilayer_cuda_containment_reason_codes(enable_demag, &selected_mode, &layers)
                 .into_iter()
@@ -6744,6 +6937,7 @@ pub(crate) fn plan_fdm_multilayer(
         fft,
         external_field,
         interfacial_dmi,
+        dmi_interface_normal: interfacial_dmi_normal,
         rotated_interfacial_dmi: if rotated_dmi_object_ids.is_some() { None } else { rotated_interfacial_dmi },
         bulk_dmi,
         gyromagnetic_ratio,

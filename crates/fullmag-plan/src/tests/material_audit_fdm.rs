@@ -119,6 +119,7 @@ fn single_grid_explicit_dmi_terms_override_material_scalars() {
         .push(fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 1.25e-3,
             interface_normal: None,
+            interface_normal_field: None,
         });
     ir.energy_terms
         .push(fullmag_ir::EnergyTermIR::BulkDmi { d: -2.5e-3 });
@@ -197,6 +198,7 @@ fn multilayer_explicit_interfacial_dmi_overrides_nonuniform_material_values() {
         .push(fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 0.0,
             interface_normal: None,
+            interface_normal_field: None,
         });
 
     let fdm = fdm_multilayer_plan(&ir);
@@ -502,4 +504,220 @@ fn whole_object_function_preserves_small_positive_damping() {
     let alpha = fdm.material.alpha_field.expect("the sample differs from the base damping");
     assert!(!alpha.is_empty());
     assert!(alpha.iter().all(|&value| value == 1e-20));
+}
+
+#[test]
+fn hollow_spherical_shell_surface_normal_lowers_radial_anisotropy_and_dmi_vector_field() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.geometry.entries = vec![GeometryEntryIR::Difference {
+        name: "shell".to_string(),
+        base: Box::new(GeometryEntryIR::Sphere {
+            name: "outer".to_string(),
+            radius: 20e-9,
+        }),
+        tool: Box::new(GeometryEntryIR::Sphere {
+            name: "inner".to_string(),
+            radius: 12e-9,
+        }),
+    }];
+    ir.regions[0].geometry = "shell".to_string();
+    ir.magnets[0].name = "shell".to_string();
+    ir.magnets[0].object_id = Some("shell".to_string());
+    ir.magnets[0].region = ir.regions[0].name.clone();
+    ir.backend_policy
+        .discretization_hints
+        .as_mut()
+        .unwrap()
+        .fdm
+        .as_mut()
+        .unwrap()
+        .cell = [4e-9, 4e-9, 4e-9];
+    ir.materials[0].uniaxial_anisotropy = Some(5.0e5);
+    ir.material_parameter_fields
+        .push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "shell:anisotropy_axis".to_string(),
+            owner_object: "shell".to_string(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+            value: fullmag_ir::MaterialParameterFieldIR::SurfaceNormal {
+                polarity: fullmag_ir::SurfaceNormalPolarityIR::Outward,
+                source: fullmag_ir::SurfaceNormalSourceIR::AnalyticSdf,
+                unit: None,
+            },
+            priority: 0,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+        });
+    ir.energy_terms
+        .push(fullmag_ir::EnergyTermIR::InterfacialDmi {
+            d: 2.0e-3,
+            interface_normal: None,
+            interface_normal_field: Some(fullmag_ir::MaterialParameterFieldIR::SurfaceNormal {
+                polarity: fullmag_ir::SurfaceNormalPolarityIR::Outward,
+                source: fullmag_ir::SurfaceNormalSourceIR::AnalyticSdf,
+                unit: None,
+            }),
+        });
+
+    let fdm = fdm_plan(&ir);
+    let mask = fdm
+        .active_mask
+        .as_ref()
+        .expect("hollow shell must carry an active mask");
+    let axis = fdm
+        .material
+        .anisotropy_axis_field
+        .as_ref()
+        .expect("surface_normal anisotropy_axis must populate anisotropy_axis_field");
+    let dmi_vec = fdm
+        .material
+        .dmi_vector_field
+        .as_ref()
+        .expect("surface_normal InterfacialDmi must populate dmi_vector_field");
+
+    let mut checked = 0usize;
+    for (idx, &active) in mask.iter().enumerate() {
+        if !active {
+            continue;
+        }
+        let c = cell_center(&fdm, idx);
+        let r = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        assert!(r > 1e-12, "hollow shell active cell must stay off origin");
+        let expected = [c[0] / r, c[1] / r, c[2] / r];
+        for k in 0..3 {
+            assert!(
+                (axis[idx][k] - expected[k]).abs() < 1e-6,
+                "axis mismatch at cell {idx}: got {:?}, expected {:?}",
+                axis[idx],
+                expected
+            );
+            assert!(
+                (dmi_vec[idx][k] - 2.0e-3 * expected[k]).abs() < 1e-9,
+                "dmi_vector mismatch at cell {idx}: got {:?}, expected {:?}",
+                dmi_vec[idx],
+                expected
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked > 20, "expected >20 active shell cells, got {checked}");
+
+    if let Some(bg) = fdm.boundary_geometry.as_ref() {
+        let [nx, ny, nz] = fdm.grid.cells.map(|v| v as usize);
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let i = z * ny * nx + y * nx + x;
+                    if x + 1 < nx {
+                        let j = i + 1;
+                        assert!(
+                            (bg.face_link_xp[i] - bg.face_link_xm[j]).abs() <= 1e-12,
+                            "asymmetric x-face aperture between {i} and {j}"
+                        );
+                        if !mask[i] || !mask[j] {
+                            assert_eq!(bg.face_link_xp[i], 0.0, "vacuum x-face must be masked");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn solid_sphere_at_origin_fails_closed_with_degenerate_normal_field() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.geometry.entries = vec![GeometryEntryIR::Sphere {
+        name: "solid_sphere".to_string(),
+        radius: 15e-9,
+    }];
+    ir.regions[0].geometry = "solid_sphere".to_string();
+    ir.magnets[0].name = "solid_sphere".to_string();
+    ir.magnets[0].object_id = Some("solid_sphere".to_string());
+    ir.magnets[0].region = ir.regions[0].name.clone();
+    ir.backend_policy
+        .discretization_hints
+        .as_mut()
+        .unwrap()
+        .fdm
+        .as_mut()
+        .unwrap()
+        .cell = [10e-9, 10e-9, 10e-9];
+    ir.materials[0].uniaxial_anisotropy = Some(5.0e5);
+    ir.material_parameter_fields
+        .push(fullmag_ir::MaterialParameterAssignmentIR {
+            assignment_id: "solid_sphere:anisotropy_axis".to_string(),
+            owner_object: "solid_sphere".to_string(),
+            region_id: None,
+            parameter: fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+            value: fullmag_ir::MaterialParameterFieldIR::SurfaceNormal {
+                polarity: fullmag_ir::SurfaceNormalPolarityIR::Outward,
+                source: fullmag_ir::SurfaceNormalSourceIR::AnalyticSdf,
+                unit: None,
+            },
+            priority: 0,
+            conflict_policy: fullmag_ir::RegionConflictPolicyIR::HigherPriorityWins,
+        });
+
+    let err = plan(&ir).expect_err("solid sphere with center cell at origin must fail closed");
+    assert!(
+        err.reasons
+            .iter()
+            .any(|reason| reason.contains("degenerate_normal_field")),
+        "expected degenerate_normal_field, got {:?}",
+        err.reasons
+    );
+}
+
+#[test]
+fn fdm_cuda_fp32_rejects_curvilinear_or_tilted_interfacial_dmi_fail_closed() {
+    let mut ir = ProblemIR::bootstrap_example();
+    force_cuda(&mut ir);
+    ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
+    ir.energy_terms
+        .push(fullmag_ir::EnergyTermIR::InterfacialDmi {
+            d: 2.0e-3,
+            interface_normal: Some([1.0, 0.0, 0.0]),
+            interface_normal_field: None,
+        });
+
+    let err = plan(&ir).expect_err("FP32 CUDA with non-+z InterfacialDMI must fail closed");
+    assert!(
+        err.reasons
+            .iter()
+            .any(|reason| reason.contains("spatial_material_requires_fp64")),
+        "expected spatial_material_requires_fp64, got {:?}",
+        err.reasons
+    );
+}
+
+#[test]
+fn vector_function_normalizes_interfacial_dmi_normal_per_cell() {
+    let mut ir = translated_strip_ir();
+    ir.energy_terms
+        .push(fullmag_ir::EnergyTermIR::InterfacialDmi {
+            d: 3.0e-3,
+            interface_normal: None,
+            interface_normal_field: Some(
+                serde_json::from_value(serde_json::json!({
+                    "kind": "vector_function",
+                    "frame": "object",
+                    "function": {
+                        "expression_version": "field_expr.v1",
+                        "outputs": ["0.0", "3.0", "4.0"]
+                    }
+                }))
+                .unwrap(),
+            ),
+        });
+    let fdm = fdm_plan(&ir);
+    let dmi_vec = fdm
+        .material
+        .dmi_vector_field
+        .expect("vector_function must populate dmi_vector_field");
+    assert!(!dmi_vec.is_empty());
+    for v in &dmi_vec {
+        assert!((v[0] - 0.0).abs() < 1e-12);
+        assert!((v[1] - 3.0e-3 * 0.6).abs() < 1e-12);
+        assert!((v[2] - 3.0e-3 * 0.8).abs() < 1e-12);
+    }
 }

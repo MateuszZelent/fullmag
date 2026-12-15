@@ -504,6 +504,7 @@ fn qualification_problem(fixture: Fixture, mode: RunMode) -> ProblemIR {
         EnergyTermIR::InterfacialDmi {
             d: 3e-3,
             interface_normal: Some([0.0, 0.0, 1.0]),
+            interface_normal_field: None,
         },
     ];
     problem.field_drives = vec![RegionalFieldDriveIR {

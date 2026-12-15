@@ -94,6 +94,12 @@ pub(super) fn build_contexts_and_states(
             },
             layer.native_active_mask.clone(),
         )
+        .and_then(|problem| {
+            problem.with_dmi_fields(
+                plan.dmi_interface_normal,
+                layer.material.dmi_vector_field.clone(),
+            )
+        })
         .map_err(|error| RunError {
             message: format!(
                 "problem construction for magnet '{}': {}",

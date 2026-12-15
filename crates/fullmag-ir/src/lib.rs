@@ -3084,7 +3084,7 @@ fn validate_material_transition(
     }
 }
 
-fn validate_material_parameter_field(
+pub(crate) fn validate_material_parameter_field(
     path: &str,
     parameter: MaterialParameterNameIR,
     field: &MaterialParameterFieldIR,
@@ -3096,15 +3096,50 @@ fn validate_material_parameter_field(
     match field {
         MaterialParameterFieldIR::Constant { value, .. } => {
             if let Some(number) = value.as_f64() {
-                validate_material_parameter_number(path, parameter, number, errors);
-            } else if parameter != MaterialParameterNameIR::AnisotropyAxis {
+                if parameter.is_vector_parameter() {
+                    errors.push(format!(
+                        "{path} constant value for {parameter:?} must be a 3-vector"
+                    ));
+                } else {
+                    validate_material_parameter_number(path, parameter, number, errors);
+                }
+            } else if parameter.is_vector_parameter() {
+                let Some(arr) = value.as_array().filter(|a| a.len() == 3) else {
+                    errors.push(format!(
+                        "{path} constant value for {parameter:?} must be a finite non-zero 3-vector"
+                    ));
+                    return;
+                };
+                let mut vec = [0.0; 3];
+                for (i, v) in arr.iter().enumerate() {
+                    let Some(num) = v.as_f64().filter(|x| x.is_finite()) else {
+                        errors.push(format!(
+                            "{path} constant value[{i}] for {parameter:?} must be finite numeric"
+                        ));
+                        return;
+                    };
+                    vec[i] = num;
+                }
+                let norm_sq = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2];
+                if norm_sq <= 1e-24 {
+                    errors.push(format!(
+                        "{path} constant vector for {parameter:?} must have norm > 1e-12"
+                    ));
+                }
+            } else {
                 errors.push(format!("{path} constant value must be numeric"));
             }
         }
         MaterialParameterFieldIR::Linear { base, gradient, .. } => {
-            validate_material_parameter_number(path, parameter, *base, errors);
-            if !vector_is_finite(gradient) {
-                errors.push(format!("{path} linear gradient must contain finite values"));
+            if parameter.is_vector_parameter() {
+                errors.push(format!(
+                    "{path} linear field is scalar and cannot be used for {parameter:?}"
+                ));
+            } else {
+                validate_material_parameter_number(path, parameter, *base, errors);
+                if !vector_is_finite(gradient) {
+                    errors.push(format!("{path} linear gradient must contain finite values"));
+                }
             }
         }
         MaterialParameterFieldIR::Radial {
@@ -3114,14 +3149,20 @@ fn validate_material_parameter_field(
             outside,
             ..
         } => {
-            if !vector_is_finite(center) {
-                errors.push(format!("{path} radial center must contain finite values"));
+            if parameter.is_vector_parameter() {
+                errors.push(format!(
+                    "{path} radial field is scalar and cannot be used for {parameter:?}"
+                ));
+            } else {
+                if !vector_is_finite(center) {
+                    errors.push(format!("{path} radial center must contain finite values"));
+                }
+                if !radius.is_finite() || *radius <= 0.0 {
+                    errors.push(format!("{path} radial radius must be finite and > 0"));
+                }
+                validate_material_parameter_number(path, parameter, *inside, errors);
+                validate_material_parameter_number(path, parameter, *outside, errors);
             }
-            if !radius.is_finite() || *radius <= 0.0 {
-                errors.push(format!("{path} radial radius must be finite and > 0"));
-            }
-            validate_material_parameter_number(path, parameter, *inside, errors);
-            validate_material_parameter_number(path, parameter, *outside, errors);
         }
         MaterialParameterFieldIR::Sampled {
             asset_id,
@@ -3132,8 +3173,11 @@ fn validate_material_parameter_field(
             if asset_id.trim().is_empty() {
                 errors.push(format!("{path} sampled asset_id must not be empty"));
             }
-            if *component_count == 0 {
-                errors.push(format!("{path} sampled component_count must be > 0"));
+            let expected_components = if parameter.is_vector_parameter() { 3 } else { 1 };
+            if *component_count != expected_components {
+                errors.push(format!(
+                    "{path} sampled component_count must be {expected_components} for {parameter:?}, got {component_count}"
+                ));
             }
             if unit.trim().is_empty() {
                 errors.push(format!("{path} sampled unit must not be empty"));
@@ -3142,6 +3186,18 @@ fn validate_material_parameter_field(
         MaterialParameterFieldIR::Function { .. } => {
             // The values depend on the sample points: the planner checks them
             // against the parameter's range (`validate_resolved_parameter_value`).
+            if let Some(Err(error)) = field.compile_function(parameter) {
+                errors.push(format!("{path}: {error}"));
+            }
+        }
+        MaterialParameterFieldIR::SurfaceNormal { .. } => {
+            if !parameter.is_vector_parameter() {
+                errors.push(format!(
+                    "{path}: surface_normal is a 3-vector field and can only be assigned to a vector parameter (AnisotropyAxis or DmiInterfaceNormal), got {parameter:?}"
+                ));
+            }
+        }
+        MaterialParameterFieldIR::VectorFunction { .. } => {
             if let Some(Err(error)) = field.compile_function(parameter) {
                 errors.push(format!("{path}: {error}"));
             }
@@ -5747,7 +5803,7 @@ fn validate_mtj_problem_extensions(problem: &ProblemIR, errors: &mut Vec<String>
                 "material_field_assets[{idx}].owner_object_id must not be empty"
             ));
         }
-        let expected_components = if asset.parameter == MaterialParameterNameIR::AnisotropyAxis {
+        let expected_components = if asset.parameter.is_vector_parameter() {
             3
         } else {
             1
@@ -5785,7 +5841,8 @@ fn validate_mtj_problem_extensions(problem: &ProblemIR, errors: &mut Vec<String>
                         asset.parameter
                     ));
                 }
-                MaterialParameterNameIR::AnisotropyAxis => {
+                MaterialParameterNameIR::AnisotropyAxis
+                | MaterialParameterNameIR::DmiInterfaceNormal => {
                     for (vi, chunk) in asset.values.chunks_exact(3).enumerate() {
                         let norm_sq = chunk[0] * chunk[0] + chunk[1] * chunk[1] + chunk[2] * chunk[2];
                         if !norm_sq.is_finite() || norm_sq <= 1e-24 {

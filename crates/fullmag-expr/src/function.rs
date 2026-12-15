@@ -389,6 +389,25 @@ impl CompiledFunction {
         evaluate(&self.outputs[0], &variables, &locals)
     }
 
+    /// Value of a 3-component vector material parameter field at a point
+    /// (metres, in the frame of the field). Panics for another kind. The
+    /// components are not normalized or checked here; the owner normalizes
+    /// and rejects degenerate vectors.
+    pub fn eval_vector_field(&self, point_m: [f64; 3]) -> [f64; 3] {
+        assert!(
+            self.kind == FunctionKind::VectorField,
+            "eval_vector_field called on a {} function",
+            self.kind.label()
+        );
+        let variables = [point_m[0], point_m[1], point_m[2], 0.0, 0.0];
+        let locals = self.evaluate_locals(&variables);
+        [
+            evaluate(&self.outputs[0], &variables, &locals),
+            evaluate(&self.outputs[1], &variables, &locals),
+            evaluate(&self.outputs[2], &variables, &locals),
+        ]
+    }
+
     /// `false` when every output is a constant (for example the static term `1`).
     pub fn depends_on_variables(&self) -> bool {
         self.outputs

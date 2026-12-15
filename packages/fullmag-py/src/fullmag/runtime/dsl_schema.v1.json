@@ -141,7 +141,7 @@
       "unit": "1"
     },
     "MagnetHandle.anisU": {
-      "annotation": "tuple[float, float, float]",
+      "annotation": "tuple[float, float, float] | MaterialParameterField",
       "control": "vec3",
       "domain": "geometry_materials",
       "id": "MagnetHandle.anisU",
@@ -176,14 +176,14 @@
       "unit": "J/m^2"
     },
     "MagnetHandle.dmi_interface_normal": {
-      "annotation": "tuple[float, float, float]",
+      "annotation": "tuple[float, float, float] | MaterialParameterField",
       "control": "vec3",
       "domain": "geometry_materials",
       "id": "MagnetHandle.dmi_interface_normal",
       "name": "dmi_interface_normal",
       "owner": "MagnetHandle",
       "scene_field": "material.dmi_interface_normal",
-      "summary": "Unit interface normal vector for interfacial DMI.",
+      "summary": "Unit interface normal vector or curvilinear normal field for interfacial DMI.",
       "unit": "1"
     },
     "MagnetHandle.elasticity": {
@@ -381,7 +381,7 @@
       "unit": "1"
     },
     "ObjectRegionMaterialProxy.anisU": {
-      "annotation": "tuple[float, float, float]",
+      "annotation": "tuple[float, float, float] | MaterialParameterField",
       "control": "vec3",
       "domain": "geometry_materials",
       "id": "ObjectRegionMaterialProxy.anisU",
@@ -16383,7 +16383,7 @@
           "validation": "finite scalar via `require_finite`; sign preserved"
         },
         {
-          "annotation": "Sequence[float] | None",
+          "annotation": "Sequence[float] | Any | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
@@ -18005,7 +18005,7 @@
           "validation": "finite when supplied"
         },
         {
-          "annotation": "tuple[float, float, float] | None",
+          "annotation": "tuple[float, float, float] | MaterialParameterField | None",
           "control": "vec3",
           "default_repr": "None",
           "kind": "positional_or_keyword",
@@ -18592,6 +18592,52 @@
         }
       ],
       "summary": "Construct MaterialParameterField via MaterialParameterField.sampled.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.MaterialParameterField.surface_normal": {
+      "aliases": [
+        "MaterialParameterField.surface_normal"
+      ],
+      "domain": "geometry_materials",
+      "id": "fm.MaterialParameterField.surface_normal",
+      "name": "surface_normal",
+      "owner": "MaterialParameterField",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "outward",
+          "default_repr": "'outward'",
+          "kind": "keyword_only",
+          "meaning": "Polarity parameter for fm.MaterialParameterField.surface_normal (str).",
+          "name": "polarity",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "keyword_only",
+          "meaning": "Source entity, surface, or equilibrium source.",
+          "name": "source",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unit parameter for fm.MaterialParameterField.surface_normal (str | None).",
+          "name": "unit",
+          "required": false
+        }
+      ],
+      "summary": "Construct MaterialParameterField via MaterialParameterField.surface_normal.",
       "surface": [
         "study",
         "flat",
@@ -34168,6 +34214,52 @@
         }
       ],
       "summary": "Invoke fm.fields.sampled helper in the Fullmag Python DSL.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.fields.surface_normal": {
+      "aliases": [
+        "fields.surface_normal"
+      ],
+      "domain": "geometry_materials",
+      "id": "fm.fields.surface_normal",
+      "name": "surface_normal",
+      "owner": "fields",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "outward",
+          "default_repr": "'outward'",
+          "kind": "keyword_only",
+          "meaning": "Polarity parameter for fm.fields.surface_normal (str).",
+          "name": "polarity",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "auto",
+          "default_repr": "'auto'",
+          "kind": "keyword_only",
+          "meaning": "Source entity, surface, or equilibrium source.",
+          "name": "source",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unit parameter for fm.fields.surface_normal (str | None).",
+          "name": "unit",
+          "required": false
+        }
+      ],
+      "summary": "Curvilinear local unit surface normal field evaluated by the planner.",
       "surface": [
         "study",
         "flat",
@@ -53861,6 +53953,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "5b3c1dfa36aa08d284ecd71b3ba5eeb0644ec0d0c4b14d7d0fa4c9cbcbd8885f",
+  "schema_sha256": "09cf7a24d9f5e4b71681ceef2def6fd17eba243e82ae5824275bc514717ce28f",
   "schema_version": "dsl_schema.v1"
 }

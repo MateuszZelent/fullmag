@@ -5654,7 +5654,7 @@ mod tests {
             mode: "three_d".into(), common_cells: [2, 2, 1], requested_common_cell_size: None,
             grid_certificate: None, layers: vec![layer], frozen_spins: None,
             enable_exchange: true, enable_demag: true, fft: None, external_field: None,
-            interfacial_dmi: None, rotated_interfacial_dmi: None, bulk_dmi: None,
+            interfacial_dmi: None, dmi_interface_normal: None, rotated_interfacial_dmi: None, bulk_dmi: None,
             gyromagnetic_ratio: 2.211e5, precision: ExecutionPrecision::Double,
             precision_policy: FdmPrecisionPolicyIR::default(), exchange_bc: ExchangeBoundaryCondition::Neumann,
             periodicity: None, resolved_periodic_images: None, integrator: IntegratorChoice::Rk23,

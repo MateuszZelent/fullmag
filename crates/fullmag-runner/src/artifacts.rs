@@ -4577,6 +4577,7 @@ fn material_field_parameter_id(parameter: fullmag_ir::MaterialParameterNameIR) -
         fullmag_ir::MaterialParameterNameIR::Kc3 => "kc3",
         fullmag_ir::MaterialParameterNameIR::Dind => "dind",
         fullmag_ir::MaterialParameterNameIR::Dbulk => "dbulk",
+        fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal => "dmi_interface_normal",
     }
 }
 
@@ -4622,7 +4623,8 @@ fn material_field_unit(parameter: fullmag_ir::MaterialParameterNameIR) -> &'stat
         | fullmag_ir::MaterialParameterNameIR::Kc1
         | fullmag_ir::MaterialParameterNameIR::Kc2
         | fullmag_ir::MaterialParameterNameIR::Kc3 => "J/m^3",
-        fullmag_ir::MaterialParameterNameIR::AnisotropyAxis => "1",
+        fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
+        | fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal => "1",
         fullmag_ir::MaterialParameterNameIR::Dind | fullmag_ir::MaterialParameterNameIR::Dbulk => {
             "J/m^2"
         }
@@ -9038,6 +9040,7 @@ mod tests {
                 fft: None,
                 external_field: None,
                 interfacial_dmi: None,
+                dmi_interface_normal: None,
                 rotated_interfacial_dmi: None,
                 bulk_dmi: None,
                 gyromagnetic_ratio: 2.211e5,
@@ -9786,6 +9789,7 @@ mod tests {
                 interfacial_dmi: None,
                 rotated_interfacial_dmi: None,
                 dmi_interface_normal: None,
+                dmi_normal_field: None,
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,

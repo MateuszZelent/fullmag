@@ -426,6 +426,7 @@ pub enum MaterialParameterNameIR {
     Kc3,
     Dind,
     Dbulk,
+    DmiInterfaceNormal,
 }
 
 impl MaterialParameterNameIR {
@@ -434,11 +435,45 @@ impl MaterialParameterNameIR {
         match self {
             Self::Ms => "A/m",
             Self::Aex => "J/m",
-            Self::Alpha | Self::AnisotropyAxis => "1",
+            Self::Alpha | Self::AnisotropyAxis | Self::DmiInterfaceNormal => "1",
             Self::Ku1 | Self::Ku2 | Self::Kc1 | Self::Kc2 | Self::Kc3 => "J/m^3",
             Self::Dind | Self::Dbulk => "J/m^2",
         }
     }
+
+    /// True for 3-component unit direction vector parameters.
+    pub fn is_vector_parameter(self) -> bool {
+        matches!(self, Self::AnisotropyAxis | Self::DmiInterfaceNormal)
+    }
+}
+
+/// Polarity of a curvilinear surface-normal vector field (`outward` vs `inward`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceNormalPolarityIR {
+    #[default]
+    Outward,
+    Inward,
+}
+
+impl SurfaceNormalPolarityIR {
+    pub fn sign(self) -> f64 {
+        match self {
+            Self::Outward => 1.0,
+            Self::Inward => -1.0,
+        }
+    }
+}
+
+/// Requested geometry/mesh source tier for curvilinear surface-normal evaluation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceNormalSourceIR {
+    #[default]
+    Auto,
+    AnalyticSdf,
+    CadBrep,
+    MeshHarmonic,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -485,6 +520,26 @@ pub enum MaterialParameterFieldIR {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unit: Option<String>,
     },
+    /// Curvilinear local unit surface normal field evaluated by the planner's
+    /// 4-tier normal pipeline (`docs/physics/1060-curvilinear-geometries-surface-normal-anisotropy-and-dmi.md`).
+    SurfaceNormal {
+        #[serde(default)]
+        polarity: SurfaceNormalPolarityIR,
+        #[serde(default)]
+        source: SurfaceNormalSourceIR,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    /// A 3-component vector equation `(nx, ny, nz)` of `x, y, z` (metres, in
+    /// `frame`), `FunctionKind::VectorField` of `field_expr.v1`, evaluated and
+    /// normalized by the planner once per active FDM cell or FEM node.
+    VectorFunction {
+        function: FunctionIR,
+        #[serde(default)]
+        frame: RegionFrameIR,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
 }
 
 impl MaterialParameterFieldIR {
@@ -494,7 +549,9 @@ impl MaterialParameterFieldIR {
             Self::Constant { unit, .. }
             | Self::Linear { unit, .. }
             | Self::Radial { unit, .. }
-            | Self::Function { unit, .. } => unit.as_deref(),
+            | Self::Function { unit, .. }
+            | Self::SurfaceNormal { unit, .. }
+            | Self::VectorFunction { unit, .. } => unit.as_deref(),
             Self::Sampled { unit, .. } => Some(unit.as_str()),
         };
         let Some(unit) = unit else {
@@ -512,32 +569,26 @@ impl MaterialParameterFieldIR {
 }
 
 impl MaterialParameterFieldIR {
-    /// Checks and compiles the equation of a `function` field; `None` for the
-    /// other kinds. The checks: a scalar parameter (a function field has one
-    /// output), the expression version, finite parameter values, a function
-    /// name that an exported script can write as a Python name, and the
-    /// equations of `FunctionKind::Field`. The values of the field are checked
-    /// against the parameter's own range by the planner, which samples them.
+    /// Checks and compiles the equation of a `function` or `vector_function`
+    /// field; `None` for the other kinds.
     pub fn compile_function(
         &self,
         parameter: MaterialParameterNameIR,
     ) -> Option<Result<CompiledFunction, String>> {
-        let Self::Function { function, .. } = self else {
-            return None;
-        };
-        Some(compile_field_function(parameter, function))
+        match self {
+            Self::Function { function, .. } => Some(compile_field_function(parameter, function)),
+            Self::VectorFunction { function, .. } => {
+                Some(compile_vector_field_function(parameter, function))
+            }
+            _ => None,
+        }
     }
 }
 
-fn compile_field_function(
-    parameter: MaterialParameterNameIR,
+fn validate_field_function_metadata(
     function: &FunctionIR,
-) -> Result<CompiledFunction, String> {
-    if parameter == MaterialParameterNameIR::AnisotropyAxis {
-        return Err(format!(
-            "material_field_function_invalid: {parameter:?} is a vector parameter; a function field is scalar"
-        ));
-    }
+    fn_call_name: &str,
+) -> Result<(), String> {
     if function.expression_version != FIELD_EXPR_VERSION {
         return Err(format!(
             "material_field_function_invalid: function.expression_version must be '{FIELD_EXPR_VERSION}'"
@@ -561,7 +612,7 @@ fn compile_field_function(
     for (index, value) in function.parameters.iter().enumerate() {
         if matches!(value.name.as_str(), "frame" | "unit") {
             return Err(format!(
-                "material_field_function_invalid: function.parameters[{index}] '{}' is an option of fm.fields.function",
+                "material_field_function_invalid: function.parameters[{index}] '{}' is an option of {fn_call_name}",
                 value.name
             ));
         }
@@ -572,12 +623,45 @@ fn compile_field_function(
             ));
         }
     }
+    Ok(())
+}
+
+fn compile_field_function(
+    parameter: MaterialParameterNameIR,
+    function: &FunctionIR,
+) -> Result<CompiledFunction, String> {
+    if parameter.is_vector_parameter() {
+        return Err(format!(
+            "material_field_function_invalid: {parameter:?} is a vector parameter; a function field is scalar (use vector_function)"
+        ));
+    }
+    validate_field_function_metadata(function, "fm.fields.function")?;
     function.compile(FunctionKind::Field).map_err(|error| {
         format!(
             "{}: function.{} @{}: {}",
             error.code, error.path, error.position, error.message
         )
     })
+}
+
+fn compile_vector_field_function(
+    parameter: MaterialParameterNameIR,
+    function: &FunctionIR,
+) -> Result<CompiledFunction, String> {
+    if !parameter.is_vector_parameter() {
+        return Err(format!(
+            "material_field_function_invalid: {parameter:?} is a scalar parameter; vector_function requires a 3-component vector parameter"
+        ));
+    }
+    validate_field_function_metadata(function, "fm.fields.vector_function")?;
+    function
+        .compile(FunctionKind::VectorField)
+        .map_err(|error| {
+            format!(
+                "{}: function.{} @{}: {}",
+                error.code, error.path, error.position, error.message
+            )
+        })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

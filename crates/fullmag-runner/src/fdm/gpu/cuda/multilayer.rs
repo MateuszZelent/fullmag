@@ -1072,7 +1072,7 @@ fn build_contexts_and_states(
             message: format!("LLG for magnet '{}': {}", layer.magnet_name, error),
         })?
         .with_precession_enabled(!pure_damping_relax);
-        let mut problem = ExchangeLlgProblem::with_terms_and_mask(
+        let problem = ExchangeLlgProblem::with_terms_and_mask(
             grid,
             cell_size,
             material,
@@ -1153,6 +1153,12 @@ fn build_contexts_and_states(
                     layer.material.ku1_field.clone(),
                     layer.material.ku2_field.clone(),
                     layer.material.anisotropy_axis_field.clone(),
+                )
+            })
+            .and_then(|problem| {
+                problem.with_dmi_fields(
+                    plan.dmi_interface_normal,
+                    layer.material.dmi_vector_field.clone(),
                 )
             })
             .and_then(|problem| problem.with_exchange_operator(exchange_operator))
@@ -4860,6 +4866,7 @@ fn build_native_stacked_cuda_plan(
             temperature: None,
             thermal_seed_config: None,
             interfacial_dmi: plan.interfacial_dmi,
+            dmi_interface_normal: plan.dmi_interface_normal,
             rotated_interfacial_dmi: stacked_rotated_interfacial_dmi,
             bulk_dmi: plan.bulk_dmi,
             dind_field: None,
@@ -5534,6 +5541,7 @@ fn single_layer_cuda_plan(plan: &FdmMultilayerPlanIR, layer: &FdmLayerPlanIR) ->
         temperature: None,
         thermal_seed_config: None,
         interfacial_dmi: plan.interfacial_dmi,
+        dmi_interface_normal: plan.dmi_interface_normal,
         rotated_interfacial_dmi: layer
             .rotated_interfacial_dmi
             .or(plan.rotated_interfacial_dmi),
@@ -7591,6 +7599,7 @@ mod tests {
             fft: None,
             external_field: None,
             interfacial_dmi: None,
+            dmi_interface_normal: None,
             rotated_interfacial_dmi: None,
             bulk_dmi: None,
             gyromagnetic_ratio: 2.211e5,
@@ -8344,6 +8353,7 @@ mod tests {
             fft: None,
             external_field: None,
             interfacial_dmi: None,
+            dmi_interface_normal: None,
             rotated_interfacial_dmi: None,
             bulk_dmi: None,
             gyromagnetic_ratio: 2.211e5,
