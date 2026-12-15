@@ -385,6 +385,33 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\et
 \end{aligned}
 ```
 
+**Uniform mechanical loads.** A body force density `f` acts in global axes
+and has units of N/m³ of the reference body. In a displacement solve the work of a
+uniform, prescribed external stress `T` (Pa) is positive for increasing
+strain along the load. Its contribution to the potential is
+$-\int_{\Omega_{\mathrm{mech}}}\mathbf T:\boldsymbol\varepsilon\,dV$ in
+small strain. Add `−T` to the internal stress in the residual, without changing
+the sign of independent drive stresses. For a free cubic body with axes aligned
+to the lab and magnetization along x, use
+$\mathbf T=a(C_{11}-C_{12})\operatorname{diag}(1,-1/2,-1/2)$.
+The axial strain must be $\lambda_{100}+a$. Reversing the stress reverses the
+increment. This is the signed-load test in `examples/validation/magnetoelastic_uniform_loads.py`.
+
+With prescribed kinematics, a strain input is an engineering Voigt vector
+`[xx, yy, zz, 2yz, 2xz, 2xy]`. A prescribed stress uses the six tensor
+components in Pa with no shear factor. Conversion from stress to strain requires
+the elastic compliance of the material. Body forces require a displacement
+solve. Never silently omit a load when a mode cannot represent it.
+
+For Green–Lagrange kinematics the material stress input is PK2. The potential
+contains $-\mathbf T:\mathbf E$ per reference volume and contributes
+$-\mathbf F\mathbf T$ to PK1. The FDM finite-strain operator applies this
+transformation. The FEM constant linear load vector cannot represent it or its
+tangent, so FEM rejects prescribed stress with this kinematics. One-way FEM
+requires a single cubic coupling and one prescribed strain. One-way modular
+FDM superposes strains and stresses using the local positive-definite stiffness.
+The legacy coupling has a single strain slot.
+
 **Elastic absorbing layers.** The added mass-proportional damping rate is
 $\Delta\eta_{\mathrm{ABL}}=\eta_{\max}p(s)$ in $\mathrm{s}^{-1}$ inside a band of
 width $L$ (m). Let $d$ be the inward distance from the outer face, $0\leq d\leq L$.
