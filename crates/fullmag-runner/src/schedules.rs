@@ -484,12 +484,19 @@ pub(crate) fn same_time(lhs: f64, rhs: f64) -> bool {
 
 pub(crate) fn advance_due_schedules(schedules: &mut [OutputSchedule], current_time: f64) {
     for schedule in schedules {
-        let mut advanced = false;
-        while is_due(current_time, schedule.next_time) {
-            schedule.next_time += schedule.every_seconds;
-            advanced = true;
-        }
-        if advanced {
+        if is_due(current_time, schedule.next_time) {
+            // A resumed cursor can lag the stage by trillions of periods.
+            // Retain the ordinary single addition on an uninterrupted grid.
+            let next = schedule.next_time + schedule.every_seconds;
+            schedule.next_time = if is_due(current_time, next) {
+                deadline_after(
+                    schedule.next_time,
+                    schedule.every_seconds,
+                    current_time + OUTPUT_TIME_TOLERANCE,
+                )
+            } else {
+                next
+            };
             schedule.last_sampled_time = Some(current_time);
         }
     }
@@ -668,6 +675,20 @@ mod tests {
         let through = 1.0e-7;
         let next = deadline_after(0.0, dt, through);
         assert!(next > through && next - through <= 1.25 * dt);
+
+        let start = 1.0e-9_f64;
+        let period = start.next_up() - start;
+        let mut resumed = [OutputSchedule {
+            name: "m".into(),
+            every_seconds: period,
+            next_time: 0.0,
+            last_sampled_time: None,
+        }];
+        advance_due_schedules(&mut resumed, start);
+        assert_eq!(resumed[0].last_sampled_time, Some(start));
+        assert_eq!(resumed[0].next_time, (start + OUTPUT_TIME_TOLERANCE).next_up());
+        advance_due_schedules(&mut resumed, start);
+        assert_eq!(resumed[0].next_time, (start + OUTPUT_TIME_TOLERANCE).next_up());
     }
 
     #[test]

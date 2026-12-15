@@ -2798,8 +2798,10 @@ inline double context_slonczewski_time_factor(
         const auto next = std::lower_bound(
             events.begin(), events.end(), evaluation_time,
             [origin](double event, double t) { return event - origin < t; });
-        if (next != events.end() && *next - origin == evaluation_time) {
-            physical_time = *next;
+        const bool at_event = next != events.end() && *next - origin == evaluation_time;
+        const double boundary = at_event ? *next : physical_time;
+        if (at_event) {
+            physical_time = boundary;
             if (event_limit == SlonczewskiEventLimit::RightLimit) {
                 physical_time = std::nextafter(*next, INFINITY);
             } else if (event_limit == SlonczewskiEventLimit::LeftLimit) {
@@ -2809,6 +2811,13 @@ inline double context_slonczewski_time_factor(
             physical_time = std::nextafter(physical_time, -INFINITY);
         } else if (next != events.begin() && *(next - 1) == physical_time) {
             physical_time = std::nextafter(physical_time, INFINITY);
+        }
+        if (physical_time != boundary &&
+            std::binary_search(events.begin(), events.end(), physical_time)) {
+            return fullmag_time_expression_eval_adjacent(
+                ctx.slonczewski_time_program.data(),
+                ctx.slonczewski_time_program.size(),
+                boundary, physical_time);
         }
     }
     return fullmag_time_expression_eval(

@@ -181,7 +181,11 @@ fn stage_endpoint_roundoff(stage_end_time_s: f64, dt_s: f64) -> f64 {
 }
 
 fn stage_endpoint_reached(current_time_s: f64, stage_end_time_s: f64, dt_s: f64) -> bool {
-    current_time_s >= stage_end_time_s - stage_endpoint_roundoff(stage_end_time_s, dt_s)
+    // A resumed stage may itself span only one ULP of its absolute start.
+    // Keep the relative tolerance for accumulated arithmetic error bounded
+    // by the step being tested, including a clipped first step.
+    let tol = stage_endpoint_roundoff(stage_end_time_s, dt_s).min(dt_s.abs() * 1.0e-9);
+    current_time_s >= stage_end_time_s || stage_end_time_s - current_time_s <= tol
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1787,7 +1791,14 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             plan.time_stage.start_time_s, until_seconds, plan.relaxation.is_some(),
         )?
     } else {
-        plan.time_stage.start_time_s + until_seconds
+        let start = plan.time_stage.start_time_s;
+        let end = start + until_seconds;
+        if until_seconds > 0.0 && end <= start && plan.relaxation.is_none() {
+            return Err(RunError {
+                message: format!("FDM stage of {until_seconds} s cannot advance from {start} s"),
+            });
+        }
+        end
     };
     let step_recovery_identity = step_recovery
         .as_ref()
@@ -2573,7 +2584,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             && if spin_transport.is_some() || mechanical_clock {
                 state.time_seconds < stage_end_time_s
             } else {
-                !stage_endpoint_reached(state.time_seconds, stage_end_time_s, dt)
+                !stage_endpoint_reached(state.time_seconds, stage_end_time_s, dt.min(until_seconds))
             }
         {
             if live
@@ -2758,6 +2769,11 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             let proposed_end = mechanical_event
                 .filter(|&t| t - step_start_time_s == dt_step)
                 .unwrap_or(step_start_time_s + dt_step);
+            if proposed_end <= step_start_time_s {
+                return Err(RunError {
+                    message: format!("FDM step of {dt_step} s cannot advance from {step_start_time_s} s"),
+                });
+            }
             // The final scalar row also needs the energy when only fields were requested.
             let step_evaluation = if stage_endpoint_reached(
                 proposed_end, stage_end_time_s, dt_step,
@@ -6913,6 +6929,23 @@ mod tests {
             full_copy.accepted_state_publication_full_field_copy_count,
             minimal_copy.accepted_state_publication_full_field_copy_count
         );
+    }
+
+    #[test]
+    fn coupled_fdm_reference_control_resolves_one_ulp_at_a_nonzero_origin() {
+        let start = 1.0e-9_f64;
+        let h = start.next_up() - start;
+        let mut plan = make_test_plan();
+        plan.time_stage.start_time_s = start;
+        for dt in [h, 1.0e-13] {
+            plan.fixed_timestep = Some(dt);
+            let executed = execute_reference_fdm(&plan, h, &[], None, None).unwrap();
+            let last = executed.result.steps.last().unwrap();
+            assert_eq!((last.step, last.time, last.dt), (1, start.next_up(), h));
+        }
+        assert!(execute_reference_fdm(&plan, h / 4.0, &[], None, None).is_err());
+        plan.fixed_timestep = Some(h / 4.0);
+        assert!(execute_reference_fdm(&plan, h, &[], None, None).is_err());
     }
 
     #[test]

@@ -185,6 +185,33 @@ J_n(t) = (\mathbf J_0 \cdot \hat{\mathbf n}_{\mathrm{stack}})\,g(t),
 
 The Python authoring value is `fm.TimeExpression(source, constants=..., event_times_s=...)` on `fm.SlonczewskiSTT`. The existing constant `current_density` vector supplies $\mathbf J_0$. An omitted expression gives $g(t)=1$, preserving the constant-current path. The expression may compose arithmetic and supported real-valued mathematical functions of `t`, `pi` and explicitly bound finite constants. For example, a reference vector of $(0,0,-2.6\times 10^{10})\,\mathrm{A\,m^{-2}}$ with `heaviside(t - t_on) - heaviside(t - t_off)` and `t_on`/`t_off` constants expresses the CPP pulse. `sin(2*pi*f*t)` with `f` specified in $\mathrm{Hz}$ expresses an alternating drive. The [MuMax3 API](https://mumax.github.io/api.html) defines `heaviside(0)` as $0.5$; the expression evaluator uses that value for an exact, non-stage-side sample. Every discontinuity must be listed in `event_times_s` as an absolute cumulative physical time in seconds. The integrator splits steps at those events. RK stages ending at an event evaluate the left limit; stage 1 of the next step evaluates the right limit.
 
+For a pair of declared switches $a<b$ with $b=\operatorname{nextUp}(a)$,
+there is no representable binary64 time inside the interval. Sampling the
+other endpoint would insert an extra half jump. The CPU and CUDA host
+interpreters evaluate the two boundary arguments together. For each
+Heaviside operator whose argument vanishes at one boundary, use its
+nonzero sign at the other boundary. Propagate that same branch through
+both expressions and evaluate continuous factors at the requested
+boundary. This requires a definite sign throughout the open interval,
+as implied by the declared event list for a simple switch. If both
+arguments vanish, have opposite signs or are nonfinite, the branch
+cannot be established from the two values and the trial fails. Constant
+subexpressions are folded before the evaluation. Exact observations
+retain $H(0)=1/2$.
+
+For $g(t)=H(t-a)+2H(t-b)$ the two limits inside the interval are both
+one. The exact observations at $a$ and $b$ are $1/2$ and $2$.
+A rectangular pulse $H(t-a)-H(t-b)$ over the same interval must give
+the same one-step spin as a constant multiplier of one, including when
+stage-local time starts at zero and the physical origin is $a$.
+
+For a resumed comparison with a constant reference current the origin may
+be millions of sampling periods after zero. Advance a missed periodic
+deadline arithmetically. An entire representable stage must not disappear
+inside the roundoff of its absolute start time. Compare the binary64
+stage times and frame index when checking a one-ULP difference. The
+fixed-precision text representation of two such times can be identical.
+
 The canonical Slonczewski module must carry the expression source, explicit constants, and sorted finite event times through `SceneDocument`, `ProblemIR`, and accepted-run provenance. Compilation must bind only the supported mathematical vocabulary and validate finite values at evaluation. Invalid syntax, unbound constants and a non-finite evaluation fail explicitly. Compilation and retry must preserve the original physical clock and regional target. Relaxation uses a separate pseudotime clock and excludes an active time-dependent torque.
 
 | Realization | Intended capability and validation |
@@ -789,6 +816,12 @@ hidden change to `alpha`.
 |---|---|---|
 | `packages/fullmag-py/src/fullmag/model/spin_torque.py` | `class TimeExpression` | Preserve expression source, finite constants and absolute physical event times in public Slonczewski authoring. |
 | `crates/fullmag-ir/src/time_expression.rs` | `compile` | Validate declared events and compile the existing safe field-expression dialect for time. |
+| `crates/fullmag-expr/src/bytecode.rs` | `eval_time_program_adjacent` | Resolve one-sided Heaviside values when the event times are adjacent binary64 numbers. |
+| `native/include/fullmag_time_expression.h` | `fullmag_time_expression_eval_adjacent` | Resolve the same two event boundaries on the CUDA host. |
+| `crates/fullmag-engine/src/fdm/shared/terms.rs` | `nearby_events_select_the_nearest_declared_boundary` | Compare exact observations and both interior limits at consecutive switches. |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `prescribed_cuda_does_not_apply_current_one_ulp_early` | Compare a one-ULP rectangular pulse with a constant current on the device. |
+| `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `stage_endpoint_reached` | Prevent endpoint roundoff from consuming an entire constant-current control step. |
+| `crates/fullmag-runner/src/schedules.rs` | `advance_due_schedules` | Advance a resumed reference schedule without iterating over all previous deadlines. |
 | `crates/fullmag-engine/src/fdm/shared/terms.rs` | `evaluate` | Evaluate the compiled scalar at global physical time, apply one-sided event values, and reject non-finite multipliers. |
 | `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `rk45_step_buf_with_endpoint_policy` | Sample J(t) at every Dormand–Prince stage and invalidate FSAL reuse for expression-driven current. |
 | `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `rk45_step_soa_buf_with_endpoint_policy` | Apply the same global stage times and one-sided event limits in the buffer-SoA CPU lane. |

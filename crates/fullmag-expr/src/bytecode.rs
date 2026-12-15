@@ -213,7 +213,21 @@ pub(crate) fn compile_time_program(function: &CompiledFunction) -> Result<TimePr
 
 /// Run a program at time `t_s`. A malformed program evaluates to NaN.
 pub fn eval_time_program(code: &[f64], t_s: f64) -> f64 {
-    let mut stack = [0.0_f64; MAX_TIME_PROGRAM_STACK];
+    eval_times(code, [t_s])
+}
+
+/// One-sided value at one of two adjacent binary64 events. Evaluate
+/// continuous factors at the requested endpoint and propagate a shared
+/// branch at every jump, including inside nested calls to Heaviside.
+pub fn eval_time_program_adjacent(code: &[f64], t_s: f64, other_s: f64) -> f64 {
+    if !t_s.is_finite() || !other_s.is_finite() || t_s.min(other_s).next_up() != t_s.max(other_s) {
+        return f64::NAN;
+    }
+    eval_times(code, [t_s, other_s])
+}
+
+fn eval_times<const N: usize>(code: &[f64], times: [f64; N]) -> f64 {
+    let mut stack = [[0.0_f64; N]; MAX_TIME_PROGRAM_STACK];
     let mut depth = 0_usize;
     let mut cursor = 0_usize;
     while cursor < code.len() {
@@ -226,7 +240,7 @@ pub fn eval_time_program(code: &[f64], t_s: f64) -> f64 {
         match opcode {
             OP_RETURN => {
                 return if depth == 1 && cursor == code.len() {
-                    stack[0]
+                    stack[0][0]
                 } else {
                     f64::NAN
                 };
@@ -240,9 +254,9 @@ pub fn eval_time_program(code: &[f64], t_s: f64) -> f64 {
                         return f64::NAN;
                     }
                     cursor += 1;
-                    code[cursor - 1]
+                    [code[cursor - 1]; N]
                 } else {
-                    t_s
+                    times
                 };
                 depth += 1;
             }
@@ -253,23 +267,38 @@ pub fn eval_time_program(code: &[f64], t_s: f64) -> f64 {
                 let right = stack[depth - 1];
                 let left = stack[depth - 2];
                 depth -= 1;
-                stack[depth - 1] = match opcode {
-                    OP_ADD => left + right,
-                    OP_SUB => left - right,
-                    OP_MUL => left * right,
-                    OP_DIV => left / right,
-                    OP_POW => left.powf(right),
-                    OP_ATAN2 => left.atan2(right),
-                    OP_MIN => left.min(right),
-                    _ => left.max(right),
-                };
+                stack[depth - 1] = std::array::from_fn(|i| match opcode {
+                    OP_ADD => left[i] + right[i],
+                    OP_SUB => left[i] - right[i],
+                    OP_MUL => left[i] * right[i],
+                    OP_DIV => left[i] / right[i],
+                    OP_POW => left[i].powf(right[i]),
+                    OP_ATAN2 => left[i].atan2(right[i]),
+                    OP_MIN => left[i].min(right[i]),
+                    _ => left[i].max(right[i]),
+                });
             }
             _ => {
                 if depth < 1 {
                     return f64::NAN;
                 }
-                let value = stack[depth - 1];
-                stack[depth - 1] = match opcode {
+                let args = stack[depth - 1];
+                if N == 2 && opcode == OP_HEAVISIDE {
+                    // With no interior timestamp, zero at a simple switch
+                    // takes the sign on the other side of this interval.
+                    let [a, b] = [args[0], args[1]];
+                    if !a.is_finite()
+                        || !b.is_finite()
+                        || (a == 0.0 && b == 0.0)
+                        || (a < 0.0 && b > 0.0)
+                        || (a > 0.0 && b < 0.0)
+                    {
+                        return f64::NAN;
+                    }
+                    stack[depth - 1] = [heaviside(if a == 0.0 { b } else { a }); N];
+                    continue;
+                }
+                stack[depth - 1] = args.map(|value| match opcode {
                     OP_NEG => -value,
                     OP_SIN => value.sin(),
                     OP_COS => value.cos(),
@@ -285,7 +314,7 @@ pub fn eval_time_program(code: &[f64], t_s: f64) -> f64 {
                     OP_SQRT => value.sqrt(),
                     OP_HEAVISIDE => heaviside(value),
                     _ => value.abs(),
-                };
+                });
             }
         }
     }

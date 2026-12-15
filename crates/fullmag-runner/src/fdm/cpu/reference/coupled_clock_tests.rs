@@ -383,6 +383,27 @@ fn check_spin_torques(prescribed: bool) {
     let zero = execute_reference_fdm(&before, interval, &[], None, None).unwrap();
     assert_eq!(zero.result.steps.last().unwrap().time, on);
     assert_eq!(zero.result.final_magnetization, before.initial_magnetization);
+
+    // The full next representable interval lies inside this pulse.
+    // Use a relative check: the entire spin rotation is smaller than
+    // the usual absolute tolerance for a macroscopic trajectory.
+    let mut pulse = stt.clone();
+    let a = 1.0e-9_f64;
+    let b = a.next_up();
+    pulse.time_stage.start_time_s = a;
+    pulse.fixed_timestep = Some(b - a);
+    pulse.slonczewski_time_expression = Some(fullmag_ir::TimeExpressionIR {
+        source: "heaviside(t - a) - heaviside(t - b)".into(),
+        constants: [("a".into(), a), ("b".into(), b)].into_iter().collect(),
+        event_times_s: vec![a, b],
+    });
+    let driven = execute_reference_fdm(&pulse, b - a, &[], None, None).unwrap();
+    let last = driven.result.steps.last().unwrap();
+    assert_eq!((last.step, last.time), (1, b));
+    let expected = -(rate * (b - a)).tanh();
+    let measured = driven.result.final_magnetization[0][1];
+    assert!((measured / expected - 1.0).abs() < 1e-10, "{measured} vs {expected}");
+
     stt.slonczewski_active_mask = Some(vec![false]);
     check(&stt, 3, 0.0);
 

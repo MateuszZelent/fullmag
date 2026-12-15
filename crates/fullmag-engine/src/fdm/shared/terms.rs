@@ -75,11 +75,11 @@ impl SlonczewskiTimeExpression {
         }
         // Only a stage at the declared switch needs a one-sided value.
         // A distinct time, even one representable number away, is physical.
-        let at_switch = || {
-            let i = self.event_times_s.partition_point(|&event| event < time_seconds);
-            self.event_times_s.get(i) == Some(&time_seconds)
+        let at_switch = |t: f64| {
+            let i = self.event_times_s.partition_point(|&event| event < t);
+            self.event_times_s.get(i) == Some(&t)
         };
-        let evaluation_time = if side != TimeEvaluationSide::Exact && at_switch() {
+        let evaluation_time = if side != TimeEvaluationSide::Exact && at_switch(time_seconds) {
             match side {
                 TimeEvaluationSide::LeftLimit => time_seconds.next_down(),
                 TimeEvaluationSide::RightLimit => time_seconds.next_up(),
@@ -88,7 +88,11 @@ impl SlonczewskiTimeExpression {
         } else {
             time_seconds
         };
-        let value = fullmag_expr::eval_time_program(&self.program.code, evaluation_time);
+        let value = if evaluation_time != time_seconds && at_switch(evaluation_time) {
+            fullmag_expr::eval_time_program_adjacent(&self.program.code, time_seconds, evaluation_time)
+        } else {
+            fullmag_expr::eval_time_program(&self.program.code, evaluation_time)
+        };
         if !value.is_finite() {
             return Err(crate::EngineError::with_code(
                 crate::EngineErrorCode::InvalidInput,
@@ -465,11 +469,36 @@ mod time_expression_tests {
         })
         .unwrap();
 
+        for (t, side, expected) in [
+            (first, TimeEvaluationSide::Exact, 0.5),
+            (second, TimeEvaluationSide::Exact, 2.0),
+            (first, TimeEvaluationSide::LeftLimit, 0.0),
+            (first, TimeEvaluationSide::RightLimit, 1.0),
+            (second, TimeEvaluationSide::LeftLimit, 1.0),
+        ] {
+            assert_eq!(expression.evaluate(t, side).unwrap(), expected, "{side:?} at {t:?}");
+        }
         assert_eq!(
             expression
                 .evaluate(second, TimeEvaluationSide::RightLimit)
                 .unwrap(),
             3.0,
         );
+
+        let with_events = |source: &str| {
+            SlonczewskiTimeExpression::compile(&fullmag_ir::TimeExpressionIR {
+                source: source.into(),
+                constants: [("a".into(), first), ("b".into(), second)].into_iter().collect(),
+                event_times_s: vec![first, second],
+            })
+            .unwrap()
+        };
+        let pulse = with_events("t * (heaviside(t - a) - heaviside(t - b))");
+        assert_eq!(pulse.evaluate(first, TimeEvaluationSide::RightLimit).unwrap(), first);
+        assert_eq!(pulse.evaluate(second, TimeEvaluationSide::LeftLimit).unwrap(), second);
+        let nested = with_events("heaviside(heaviside(t - b) + a - t)");
+        assert_eq!(nested.evaluate(first, TimeEvaluationSide::RightLimit).unwrap(), 0.0);
+        let ambiguous = with_events("heaviside((t - a) * (b - t))");
+        assert!(ambiguous.evaluate(first, TimeEvaluationSide::RightLimit).is_err());
     }
 }

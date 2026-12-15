@@ -6840,6 +6840,25 @@ mod tests {
         assert_eq!(local.copy_m(9).unwrap(), plan.initial_magnetization);
         assert_eq!(local.step(h).unwrap().time, on.next_up());
         assert!(local.copy_m(9).unwrap().iter().all(|v| v[1] < 0.0));
+
+        // A one-ULP pulse has no representable interior timestamp. Its
+        // open interval must still apply the full prescribed current.
+        let off = on.next_up();
+        plan.time_stage.start_time_s = on;
+        plan.fixed_timestep = Some(off - on);
+        plan.slonczewski_time_expression = None;
+        let mut constant = NativeFdmBackend::create(&plan).unwrap();
+        constant.step(off - on).unwrap();
+        let driven = constant.copy_m(9).unwrap();
+        assert!(driven.iter().all(|v| v[1] < 0.0));
+        plan.slonczewski_time_expression = Some(fullmag_ir::TimeExpressionIR {
+            source: "heaviside(t - a) - heaviside(t - b)".into(),
+            constants: [("a".into(), on), ("b".into(), off)].into_iter().collect(),
+            event_times_s: vec![on, off],
+        });
+        let mut pulse = NativeFdmBackend::create(&plan).unwrap();
+        pulse.step(off - on).unwrap();
+        assert_eq!(pulse.copy_m(9).unwrap(), driven);
     }
 
     #[test]
