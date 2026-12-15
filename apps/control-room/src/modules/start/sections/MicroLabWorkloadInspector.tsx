@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
+import type { MicroLabLogReply } from "@/kernel/api/apiTypes";
 import type { MicroLabQueue, MicroLabQueueSnapshot } from "@/kernel/resources/microLabQueue";
 import type { MicroLabInspectTab } from "@/kernel/resources/useMicroLabSession";
 import { Badge, type BadgeProps } from "@/shared/ui/Badge";
@@ -22,6 +23,7 @@ import { Button } from "@/shared/ui/Button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 import { TooltipProvider } from "@/shared/ui/Tooltip";
 
+import { JobTimeline } from "./MicroLabJobDetails";
 import { formatDurationMs, type Workload } from "./microLabActivity";
 
 export interface MicroLabWorkloadInspectorProps {
@@ -97,6 +99,10 @@ export function MicroLabWorkloadInspector({
   };
   const [copiedDiagnostics, setCopiedDiagnostics] = useState(false);
   const [clockMs, setClockMs] = useState(() => Date.now());
+  const [pcssLogState, setPcssLogState] = useState<{
+    readonly key: string;
+    readonly value: MicroLabLogReply | "loading" | "error";
+  } | null>(null);
 
   // Lazy-fetch task details / exception tails when inspecting a task workload.
   useEffect(() => {
@@ -106,10 +112,36 @@ export function MicroLabWorkloadInspector({
     return () => controller.abort();
   }, [queue, workload.sourceKind, workload.id, workload.status]);
 
+  // Lazy-fetch PCSS queue log (`Command::Log`) when the workload carries a PCSS activity record.
+  const logScopeKey = `${workload.key}:${workload.slurm ?? ""}:${workload.status}`;
+  useEffect(() => {
+    if (!workload.record) return;
+    let cancelled = false;
+    const target = workload.kind === "WebUI" ? "session" : "task";
+    queue
+      .readLog(target, workload.id, workload.slurm)
+      .then((reply) => {
+        if (!cancelled) setPcssLogState({ key: logScopeKey, value: reply });
+      })
+      .catch(() => {
+        if (!cancelled) setPcssLogState({ key: logScopeKey, value: "error" });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [queue, workload.record, workload.kind, workload.id, workload.slurm, logScopeKey]);
+
+  const pcssLog =
+    pcssLogState?.key === logScopeKey && typeof pcssLogState.value === "object"
+      ? pcssLogState.value
+      : null;
+  const pcssLogLoading = Boolean(workload.record && pcssLogState?.key !== logScopeKey);
+
   const details =
     workload.sourceKind === "task" ? queueSnapshot.detailsByTaskId[workload.id] : undefined;
   const detailsLoading =
-    workload.sourceKind === "task" && queueSnapshot.detailsLoadingId === workload.id;
+    (workload.sourceKind === "task" && queueSnapshot.detailsLoadingId === workload.id) ||
+    pcssLogLoading;
   const transfer =
     workload.sourceKind === "task" ? queueSnapshot.transfers[workload.id] : undefined;
 
@@ -117,8 +149,9 @@ export function MicroLabWorkloadInspector({
   const stateReason = details?.state_reason ?? workload.stateReason;
   const errorSummary = details?.error_summary ?? workload.errorSummary;
   const errorDetails = details?.error_details ?? workload.errorDetails;
-  const stderrTail = details?.stderr_tail ?? null;
-  const stdoutTail = details?.stdout_tail ?? null;
+  const pcssDiagnostic = pcssLog?.diagnostic || null;
+  const stderrTail = pcssLog?.stderr || details?.stderr_tail || null;
+  const stdoutTail = pcssLog?.stdout || details?.stdout_tail || null;
   const startedAtMs = details?.started_at_ms ?? workload.startedAtMs;
   const endedAtMs = details?.ended_at_ms ?? workload.endedAtMs;
 
@@ -132,12 +165,18 @@ export function MicroLabWorkloadInspector({
     startedAtMs != null ? Math.max(0, (endedAtMs ?? clockMs) - startedAtMs) : null;
 
   const hasDiagnostics = Boolean(
-    workload.isFailure || errorSummary || errorDetails || stderrTail || stateReason,
+    workload.isFailure || errorSummary || errorDetails || stderrTail || stateReason || pcssDiagnostic,
   );
 
+  const canJoinWebUi =
+    workload.kind === "WebUI" &&
+    workload.phase === "Running" &&
+    Boolean(workload.record && workload.slurm);
   const canOpenInteractive =
     !workload.isTerminal &&
-    (workload.kind === "Remote" || (workload.kind === "WebUI" && Boolean(workload.accessUrl)));
+    (workload.kind === "Remote" ||
+      canJoinWebUi ||
+      (workload.kind === "WebUI" && Boolean(workload.accessUrl)));
   const isWaitingRemote =
     workload.kind === "Remote" && queueSnapshot.waiting.includes(workload.id);
   const isConnectedRemote =
@@ -421,6 +460,7 @@ export function MicroLabWorkloadInspector({
 
                 <div className="fm-ml-inspector__section">
                   <h3 className="fm-ml-inspector__section-title">Telemetry &amp; Provenance</h3>
+                  <JobTimeline job={workload} />
                   <dl className="fm-ml-kv-list">
                     <div>
                       <dt>Workload ID</dt>
@@ -501,6 +541,12 @@ export function MicroLabWorkloadInspector({
                     </div>
                   ) : null}
 
+                  {pcssDiagnostic && (
+                    <p className="fm-ml-note" role="status">
+                      {pcssDiagnostic}
+                    </p>
+                  )}
+
                   {(errorDetails || errorSummary) && (
                     <details className="fm-ml-log-details" open>
                       <summary>Exception &amp; Traceback</summary>
@@ -535,6 +581,7 @@ export function MicroLabWorkloadInspector({
                   )}
 
                   {!detailsLoading &&
+                    !pcssDiagnostic &&
                     !errorDetails &&
                     !errorSummary &&
                     !stderrTail &&

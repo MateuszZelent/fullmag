@@ -191,7 +191,7 @@ the resolved target report records which effective value controlled each partiti
 | `fullmag.model.discretization.SharedMeshAssemblyPolicy.airbox_hmax_factor` | `float` | `3.0` | $1$ | Finite and positive. | Preserved compatibility value; not consumed by the current builder. | Inert compatibility data | `shared_mesh_assembly_policy.airbox_hmax_factor` |
 | `FemLinearSolverPolicy.atol` | `float \| None` | `None` | $1$ | Finite and positive when supplied. | Optional absolute residual floor for the FEM Poisson linear solver. | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.atol` |
 | `FemLinearSolverPolicy.print_level` | `int` | `0` | $1$ | Integer >= 0. | Native FEM linear-solver diagnostic verbosity level. | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.print_level` |
-| `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto", "cg_amg", "cudss"]` | `"auto"` | $1$ | One of `"auto"`, `"cg_amg"`, or `"cudss"`. | GPU Poisson realization strategy (`"auto"` selects cuDSS within VRAM budget, else hypre CG+AMG). | FEM GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` |
+| `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto", "cg_amg", "cudss", "cudss_fp32"]` | `"auto"` | $1$ | One of `"auto"`, `"cg_amg"`, `"cudss"`, or `"cudss_fp32"`. | GPU Poisson solver. `"auto"` selects FP64 cuDSS within budget or hypre. `"cudss_fp32"` requires an FP32 factor and FP64 refinement. | FEM GPU demag. `"cudss_fp32"` is experimental for strict Poisson runs and relaxation with `precision="double"`. | `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` |
 
 ## Stage-first commands
 

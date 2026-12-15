@@ -250,3 +250,86 @@ it("supports cancel, cancel_job, and untagged or tagged details replies", async 
   });
   expect(queue.snapshot().detailsByTaskId[42]?.stderr_tail).toContain("CUDA out of memory");
 });
+
+const webui = { id: 42, mode: "remote", name: "Web simulation", status: "RUNNING", slurm_job_id: "8100" };
+const webGrant = {
+  ...access,
+  operation: "connect_session",
+  slurm_job_id: "8100",
+  base_url: access.base_url.replace("worker", "session"),
+};
+
+it("joins an existing WebUI only once, reopens its tab, and restores the same model without enqueue", async () => {
+  queue.close();
+  const save = vi.fn();
+  const start = () => new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  queue = start();
+  request.mockImplementation(async (_handle, cmd) =>
+    cmd.operation === "catalog" ? { ...catalog("ERROR"), activity: [webui] } : webGrant,
+  );
+  const target = { jobId: 42, slurmJobId: "8100", name: "Web simulation" };
+  await Promise.all([queue.join(target), queue.join(target)]);
+  const [tab] = remoteBackends.getSnapshot().connections;
+  expect(tab).toMatchObject({ authToken: webGrant.token, viewMode: "lobby", microLabWorker: true });
+  remoteBackends.setActiveSessionId(tab!.id, "session-37");
+  remoteBackends.activate(null);
+  await queue.join(target);
+  expect(remoteBackends.getSnapshot().activeRemoteId).toBe(tab!.id);
+  expect(request.mock.calls.map((call) => call[1])).toEqual([
+    { operation: "connect_session", job_id: 42, slurm_job_id: "8100" },
+  ]);
+  const tabs = [{ jobId: 42, slurmJobId: "8100", sessionId: "session-37" }];
+  expect(save).toHaveBeenLastCalledWith(tabs);
+  expect(JSON.stringify(save.mock.calls)).not.toContain(webGrant.token);
+  queue.close();
+  queue = start();
+  queue.restore(tabs);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(remoteBackends.getSnapshot().connections).toMatchObject([
+    { activeSessionId: "session-37", viewMode: "live-session" },
+  ]);
+  request.mockResolvedValueOnce({
+    ...catalog("RUNNING"),
+    activity: [{ ...webui, slurm_job_id: "9000" }],
+  });
+  await queue.refresh();
+  expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+  expect(save).toHaveBeenLastCalledWith([]);
+  expect(request.mock.calls.map((call) => call[1].operation)).toEqual([
+    "connect_session",
+    "catalog",
+    "connect_session",
+    "catalog",
+  ]);
+});
+
+it("never opens a WebUI after logout or after a mismatched allocation grant", async () => {
+  const target = { jobId: 42, slurmJobId: "8100", name: "Web simulation" };
+  request.mockResolvedValueOnce({ ...webGrant, slurm_job_id: "7777" }).mockResolvedValueOnce(webGrant);
+  await queue.join(target);
+  expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+  const connecting = queue.join(target);
+  queue.close();
+  await connecting;
+  expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+});
+
+it("admits a single enqueue when two submit events arrive before acknowledgement", async () => {
+  request.mockResolvedValueOnce({ operation: "enqueue", ids: [42] }).mockResolvedValueOnce(catalog("PENDING"));
+  await Promise.all([queue.enqueue(command, null), queue.enqueue(command, null)]);
+  expect(request.mock.calls.filter((call) => call[1].operation === "enqueue")).toHaveLength(1);
+});
+
+it("keeps checking a WebUI joined after an earlier task finished", async () => {
+  request.mockResolvedValueOnce(catalog("PENDING")).mockResolvedValueOnce(catalog("COMPLETED"));
+  await queue.attach(42, null);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(queue.snapshot().waiting).toHaveLength(0);
+  request
+    .mockResolvedValueOnce(webGrant)
+    .mockResolvedValueOnce({ ...catalog("COMPLETED"), activity: [] });
+  await queue.join({ jobId: 42, slurmJobId: "8100", name: "Web simulation" });
+  expect(queue.snapshot().joined).toEqual([42]);
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(queue.snapshot().joined).toHaveLength(0);
+});

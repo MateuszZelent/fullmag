@@ -13,7 +13,7 @@
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "production auto-policy / VRAM-guarded / pending Phase 2 RTX 4080 SUPER qualification"
+      "status": "production auto-policy / VRAM-guarded / pending Phase 2 RTX 4080 SUPER qualification, mixed Poisson unqualified"
     },
     {
       "solver": "FDM",
@@ -116,6 +116,22 @@
         "cudss-try-pair",
         "cudss-budget-cap",
         "cudss-fit"
+      ]
+    },
+    {
+      "id": "eq-direct-refinement",
+      "symbols": [
+        "K",
+        "r",
+        "phitilde",
+        "F",
+        "scale",
+        "round"
+      ],
+      "sources": [
+        "refine",
+        "apply-correction",
+        "residual"
       ]
     }
   ],
@@ -275,6 +291,30 @@
       "latex": "\\hat{M}_{\\mathrm{peak,FK}}",
       "meaning": "Combined sequential device peak bound for atomic FEM/BEM `(u1, u2)` admission",
       "si_unit": "\\mathrm{B}"
+    },
+    {
+      "id": "F",
+      "latex": "F",
+      "meaning": "Effective SPD matrix represented by the FP32 factors",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "scale",
+      "latex": "s",
+      "meaning": "Residual scaling factor",
+      "si_unit": "1"
+    },
+    {
+      "id": "round",
+      "latex": "\\mathrm{fl}_{32}",
+      "meaning": "FP32 rounding or evaluation",
+      "si_unit": "1"
+    },
+    {
+      "id": "identity",
+      "latex": "I",
+      "meaning": "Identity matrix",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -303,7 +343,7 @@
       "id": "cudss-try-single",
       "path": "backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp",
       "symbol": "try_initialize_demag_cudss_direct",
-      "responsibility": "Three-state strategy resolver for open and PBC-reduced SPD Poisson matrices with fail-closed non-SPD rejection.",
+      "responsibility": "Solver strategy resolver for open and PBC-reduced SPD Poisson matrices with fail-closed non-SPD rejection.",
       "evidence_status": "contract_test"
     },
     {
@@ -331,7 +371,7 @@
       "id": "solver-setup",
       "path": "backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp",
       "symbol": "initialize_demag_poisson_hypre_device_solver",
-      "responsibility": "Resolves three-state cuDSS vs HYPRE Krylov setup for open and PBC-reduced Poisson operators.",
+      "responsibility": "Resolves cuDSS or HYPRE Krylov setup for open and PBC-reduced Poisson operators.",
       "evidence_status": "contract_test"
     },
     {
@@ -379,7 +419,7 @@
     {
       "id": "receipt-plan-check",
       "path": "backends/fem/gpu/cuda/runtime/execution_receipt.cpp",
-      "symbol": "plan_masks_are_valid",
+      "symbol": "gpu_execution_receipt_resolve_plan",
       "responsibility": "Rejects conflicting or orphan linear-solve bits in a receipt plan.",
       "evidence_status": "contract_test"
     },
@@ -480,6 +520,20 @@
       "symbol": "plan_fem",
       "responsibility": "Validates gpu_strategy and lowers demag_solver_policy into FemPlanIR.",
       "evidence_status": "unit_test"
+    },
+    {
+      "id": "refine",
+      "path": "backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp",
+      "symbol": "solve_demag_cudss_refined",
+      "responsibility": "Check FP64 residuals and limit corrections.",
+      "evidence_status": "unqualified"
+    },
+    {
+      "id": "apply-correction",
+      "path": "backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp",
+      "symbol": "apply_demag_cudss_fp32_correction",
+      "responsibility": "Apply scaled FP32 triangular solves.",
+      "evidence_status": "unqualified"
     }
   ],
   "public_api": {
@@ -500,7 +554,7 @@
         "default": "AMG",
         "si_unit": "1",
         "validation": "AMG, JACOBI or NONE",
-        "meaning": "Krylov preconditioner (FEM CPU and GPU HYPRE fallback; unused under cudss_direct)",
+        "meaning": "Krylov preconditioner (FEM CPU and GPU HYPRE fallback; unused for both cuDSS strategies)",
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "fem.demag_solver_policy.preconditioner"
       },
@@ -530,7 +584,7 @@
         "default": "500",
         "si_unit": "1",
         "validation": "at least 1",
-        "meaning": "Krylov iteration limit; cuDSS direct solves report one iteration",
+        "meaning": "Krylov iteration limit or FP32 correction limit",
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "fem.demag_solver_policy.max_iterations"
       },
@@ -549,15 +603,15 @@
         "type": "str",
         "default": "auto",
         "si_unit": "1",
-        "validation": "auto, cg_amg, or cudss",
+        "validation": "auto, cg_amg, cudss, or cudss_fp32",
         "meaning": "GPU demag direct-vs-Krylov selection policy delivered at backend creation time",
-        "backend_support": "FEM GPU (ignored on FEM CPU)",
+        "backend_support": "FEM GPU (cudss_fp32 requires strict GPU Poisson)",
         "problem_ir": "fem.demag_solver_policy.gpu_strategy"
       }
     ]
   },
   "validation": {
-    "plan": "Budget and three-state strategy contract tests (cudss_poisson_budget_contract.cpp) covering MAX_VRAM_MIB, BUDGET_BYTES min combination, overflow/malformed rejection, auto VRAM fallback vs hard cudss refusal, atomic FEM/BEM pair preflight, and singular 3D-PBC pure-Neumann fail-closed rejection; create_v6 ABI, provenance_v1, and PBC 1D Robin / 2D film cuDSS tests (gpu_strict_execution_contract.cpp); Rust/Python IR, Plan, FFI mirror, and artifact provenance tests; Phase 2 RTX 4080 SUPER Docker DEV A/B suite across open Poisson, MAX_VRAM_MIB=32 fallback, GPU FEM/BEM, and PBC-reduced Poisson.",
+    "plan": "Budget and solver strategy contract tests (cudss_poisson_budget_contract.cpp) covering MAX_VRAM_MIB, BUDGET_BYTES min combination, overflow/malformed rejection, auto VRAM fallback vs hard cudss refusal, atomic FEM/BEM pair preflight, and singular 3D-PBC pure-Neumann fail-closed rejection; create_v6 ABI, provenance_v1, and PBC 1D Robin / 2D film cuDSS tests (gpu_strict_execution_contract.cpp); Rust/Python IR, Plan, FFI mirror, and artifact provenance tests; Phase 2 RTX 4080 SUPER Docker DEV A/B suite across open Poisson, MAX_VRAM_MIB=32 fallback, GPU FEM/BEM, and PBC-reduced Poisson. Verify mixed FP32 correction against an FP64 residual oracle and measure the actual device peak.",
     "results": "docs/audits/2026-11-24-fem-gpu-cudss-direct-poc.md"
   }
 }

@@ -74,10 +74,11 @@ pub(super) fn native_fem_gpu_demag_solver_strategy(
         "auto" => Ok(ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO),
         "cg_amg" => Ok(ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG),
         "cudss" => Ok(ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS),
+        "cudss_fp32" => Ok(ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32),
         other => Err(crate::types::RunError {
             message: format!(
                 "native FEM: unsupported demag GPU solver strategy '{other}'; \
-                 supported: auto, cg_amg, cudss"
+                 supported: auto, cg_amg, cudss, cudss_fp32"
             ),
         }),
     }

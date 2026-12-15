@@ -1928,14 +1928,60 @@ export interface MicroLabTaskDetailsReply {
   ended_at_ms?: number | null;
 }
 
+export interface MicroLabConnectSessionReply {
+  operation: "connect_session";
+  slurm_job_id: string;
+  base_url: string;
+  token: string;
+}
+
+export interface MicroLabLogReply {
+  operation: "log";
+  target: "session" | "task";
+  id: number;
+  slurm_job_id: string | null;
+  diagnostic: string;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+}
+
+export interface MicroLabCatalogActivity {
+  id: number;
+  mode: "remote" | "remote-controlled" | "headless";
+  name: string;
+  status: string;
+  project_id: number;
+  partition: string;
+  slurm_job_id: string | null;
+  created_at: string | null;
+  submitted_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  expires_at: string | null;
+  time_limit: string;
+  retry_count: number;
+  next_retry_at: string | null;
+  error_code: string | null;
+  exit_code: number | null;
+}
+
 export type MicroLabCommand =
   | GeneratedMicroLabCommand
+  | { operation: "connect_session"; job_id: number; slurm_job_id: string }
+  | { operation: "log"; target: "session" | "task"; id: number; slurm_job_id: string | null }
   | { operation: "cancel"; task_id: number }
   | { operation: "cancel_job"; job_id: number }
   | { operation: "details"; task_id: number };
 
 export type MicroLabQueueReply =
-  | GeneratedMicroLabQueueReply
+  | (GeneratedMicroLabQueueReply extends infer R
+      ? R extends { operation: "catalog" }
+        ? R & { activity?: readonly MicroLabCatalogActivity[] }
+        : R
+      : never)
+  | MicroLabConnectSessionReply
+  | MicroLabLogReply
   | MicroLabCancelReply
   | MicroLabCancelJobReply
   | MicroLabTaskDetailsReply;

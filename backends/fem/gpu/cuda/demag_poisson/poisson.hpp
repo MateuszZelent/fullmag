@@ -21,7 +21,14 @@ enum class GpuDemagPoissonLinearSolver : uint32_t {
     Unavailable = 0,
     HypreKrylov = 1,
     CudssDirect = 2,
+    CudssFp32Refined = 3,
 };
+
+inline bool gpu_demag_is_direct(GpuDemagPoissonLinearSolver solver)
+{
+    return solver == GpuDemagPoissonLinearSolver::CudssDirect ||
+           solver == GpuDemagPoissonLinearSolver::CudssFp32Refined;
+}
 
 bool gpu_demag_poisson_initialize(Context &ctx, std::string &error);
 

@@ -175,18 +175,6 @@ impl HostVault {
 }
 
 fn resolve_default_vault_dir() -> Option<PathBuf> {
-    if let Some(storage_root) = std::env::var_os("FULLMAG_PROJECT_STORAGE_ROOT")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        if storage_root.is_absolute() && is_real_dir(&storage_root) {
-            return Some(storage_root.join("user-data").join("microlab"));
-        }
-    }
-    let state_user_data = Path::new("/state/user-data");
-    if is_real_dir(state_user_data) && !is_symlink(Path::new("/state")) {
-        return Some(state_user_data.join("microlab"));
-    }
     if let Some(ws_dir) = std::env::var_os("FULLMAG_WORKSPACE_STATE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -198,6 +186,18 @@ fn resolve_default_vault_dir() -> Option<PathBuf> {
     let container_user_data = Path::new("/user-data");
     if is_real_dir(container_user_data) {
         return Some(container_user_data.join("microlab"));
+    }
+    let state_user_data = Path::new("/state/user-data");
+    if is_real_dir(state_user_data) && !is_symlink(Path::new("/state")) {
+        return Some(state_user_data.join("microlab"));
+    }
+    if let Some(storage_root) = std::env::var_os("FULLMAG_PROJECT_STORAGE_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        if storage_root.is_absolute() && is_real_dir(&storage_root) {
+            return Some(storage_root.join("user-data").join("microlab"));
+        }
     }
     fullmag_workspace::state_dir()
         .ok()

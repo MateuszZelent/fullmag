@@ -106,6 +106,29 @@ class DiagnosticUnknownStopTests(unittest.TestCase):
             bound = stop._validate_reconciled_iteration_terminal(
                 control, attempt, sha, previous_raw=previous_raw, document_raw=compose_raw)
             self.assertEqual(bound["reconciled_containers"], pins)
+            from docker_volume_idle_restart_interrupted import diagnostic_binding
+            records.update({
+                "process-failure.json": encode({"state": "failed_outcome_retained", "api_diagnostic_only": True,
+                                                "error": "lost owner"}),
+                "readiness-failure.json": encode({"backend_container_id": original["backend_container"],
+                                                  "backend_started_at": original["backend_started_at"],
+                                                  "error": "Runtime admission failed; services retained: lost owner"}),
+                "backend-build-receipt.json": b"build", "handoff-log.json": b"log", "provenance.json": b"proof",
+            })
+            control.read_bytes = lambda path: records[path.removeprefix(root)]
+            proof["diagnostic"] = diagnostic_binding(control, root.rstrip("/"), original, digest(records["process-failure.json"]))
+            terminal["reconciliation"] = {**proof, "plan_sha256": digest(stop.canonical(proof)), "restart_replayed": False}
+            raw = encode(terminal)
+            sha = digest(raw)
+            records.update({"terminal.json": raw, "receipt.json": raw, f"reconciliation/{sha}/result.json": raw})
+            bound = stop._validate_reconciled_iteration_terminal(
+                control, attempt, sha, previous_raw=previous_raw, document_raw=compose_raw)
+            self.assertEqual(bound["diagnostic"], proof["diagnostic"])
+            records["provenance.json"] += b" "
+            with self.assertRaisesRegex(BuildControlError, "Partial restart failure evidence changed"):
+                stop._validate_reconciled_iteration_terminal(
+                    control, attempt, sha, previous_raw=previous_raw, document_raw=compose_raw)
+            records["provenance.json"] = b"proof"
             records["unknown-receipt.json"] += b" "
             with self.assertRaisesRegex(BuildControlError, "Original idle restart evidence changed"):
                 stop._validate_reconciled_iteration_terminal(

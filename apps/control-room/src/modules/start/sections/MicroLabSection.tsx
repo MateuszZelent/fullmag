@@ -392,6 +392,14 @@ function ComputeHub({
 
   function handleOpenWorkload(workload: Workload) {
     if (workload.kind === "WebUI") {
+      if (workload.phase === "Running" && workload.record && workload.slurm) {
+        void queue.join({
+          jobId: workload.id,
+          slurmJobId: workload.slurm,
+          name: workload.name,
+        });
+        return;
+      }
       if (workload.accessUrl && typeof window !== "undefined") {
         window.open(workload.accessUrl, "_blank", "noopener,noreferrer");
       }

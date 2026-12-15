@@ -1,7 +1,9 @@
 // The local API still owns the login. Keep only its expiring reference and
 // the tabs the user wants back. MicroLab tokens and worker grants never enter
 // this store. Like the rest of the app, this requires a trusted local origin.
-export type RemoteTab = { taskId: number; sessionId: string | null };
+export type RemoteTab =
+  | { taskId: number; sessionId: string | null }
+  | { jobId: number; slurmJobId: string; sessionId: string | null };
 export type ResumeLogin = {
   handle: string;
   userId: number;
@@ -58,7 +60,10 @@ function valid(data: ResumeLogin) {
     Number.isSafeInteger(data.userId) && data.userId > 0 &&
     Number.isSafeInteger(data.expires) && data.expires > Date.now() &&
     Array.isArray(data.tabs) && data.tabs.length > 0 && data.tabs.length <= 250 &&
-    data.tabs.every((tab) => Number.isSafeInteger(tab.taskId) && tab.taskId > 0 &&
+    data.tabs.every((tab) => ("jobId" in tab
+      ? !("taskId" in tab) && Number.isSafeInteger(tab.jobId) && tab.jobId > 0 &&
+        typeof tab.slurmJobId === "string" && /^[1-9][0-9]{0,18}$/.test(tab.slurmJobId)
+      : Number.isSafeInteger(tab.taskId) && tab.taskId > 0) &&
       (tab.sessionId === null || (typeof tab.sessionId === "string" && /^[a-zA-Z0-9_-]{1,256}$/.test(tab.sessionId))));
 }
 

@@ -321,6 +321,7 @@ bool compute_device_demag_for_device_stage_impl(
     if (reset_initial_solution) {
         ctx.poisson_demag.fresh_zero_guess_count_current_step += 1;
     }
+    bool refinement_ok = true;
     uint64_t solver_apply_wall_time_ns = 0;
     {
         FULLMAG_NVTX_RANGE("fem.demag.hypre.apply");
@@ -352,7 +353,10 @@ bool compute_device_demag_for_device_stage_impl(
                 const auto host_api_start = timings.enabled
                     ? FemSteadyClock::now()
                     : FemSteadyClock::time_point{};
-                if (workspace->direct_solver != nullptr) {
+                if (workspace->direct_solver_stats.fp32_factor) {
+                    // Order and clear a rejected iterate through the normal stream fences.
+                    refinement_ok = solve_demag_cudss_refined(ctx, *workspace, reason);
+                } else if (workspace->direct_solver != nullptr) {
                     // Same HYPRE stream and fences as the Krylov solve below.
                     if (!solve_demag_cudss_direct(
                             *workspace->direct_solver,
@@ -426,14 +430,14 @@ bool compute_device_demag_for_device_stage_impl(
     ctx.poisson_demag.last_solver_apply_wall_time_ns = solver_apply_wall_time_ns;
     ctx.poisson_demag.step_solver_apply_wall_time_ns += solver_apply_wall_time_ns;
 
-    int iterations = 0;
-    double residual = 0.0;
+    int iterations = refinement_ok ? 0 : workspace->refined_factor_applications;
+    double residual = refinement_ok ? 0.0 : workspace->refined_relative_residual;
     const bool is_direct = workspace->direct_solver != nullptr;
     const bool force_independent_certification = is_direct
         ? (request.purpose == GpuDemagSolvePurpose::ValidationOracle)
         : (request.purpose == GpuDemagSolvePurpose::ValidationOracle ||
            request.purpose == GpuDemagSolvePurpose::ObservableRefresh);
-    const bool solve_converged = validate_demag_poisson_hypre_device_solve(
+    const bool solve_converged = refinement_ok && validate_demag_poisson_hypre_device_solve(
         ctx,
         *workspace,
         iterations,

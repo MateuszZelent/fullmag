@@ -50,7 +50,7 @@ bool has_direct_torque_operator(const Context &ctx)
 // resolved, not the requested Krylov policy (docs/physics/0997).
 uint64_t demag_linear_solve_operator(const Context &ctx)
 {
-    return gpu_demag_poisson_linear_solver(ctx) == GpuDemagPoissonLinearSolver::CudssDirect
+    return gpu_demag_is_direct(gpu_demag_poisson_linear_solver(ctx))
         ? FEM_GPU_OPERATOR_DIRECT_SOLVE
         : FEM_GPU_OPERATOR_PRECONDITIONER;
 }

@@ -278,9 +278,12 @@ GpuDemagPoissonLinearSolver gpu_demag_poisson_linear_solver(const Context &ctx)
     if (workspace == nullptr || !workspace->ready) {
         return GpuDemagPoissonLinearSolver::Unavailable;
     }
-    return workspace->direct_solver != nullptr
-        ? GpuDemagPoissonLinearSolver::CudssDirect
-        : GpuDemagPoissonLinearSolver::HypreKrylov;
+    if (workspace->direct_solver == nullptr) {
+        return GpuDemagPoissonLinearSolver::HypreKrylov;
+    }
+    return workspace->direct_solver_stats.fp32_factor
+        ? GpuDemagPoissonLinearSolver::CudssFp32Refined
+        : GpuDemagPoissonLinearSolver::CudssDirect;
 #else
     (void)ctx;
     return GpuDemagPoissonLinearSolver::Unavailable;

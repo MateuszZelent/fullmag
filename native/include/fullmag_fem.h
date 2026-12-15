@@ -849,6 +849,7 @@ typedef enum {
     FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO = 0,
     FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG = 1,
     FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS = 2,
+    FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32 = 3,
 } fullmag_fem_gpu_demag_solver_strategy_v1;
 
 /* Explicit fallback reason when AUTO falls back from cuDSS to HYPRE Krylov. */
@@ -4905,6 +4906,7 @@ typedef enum {
     FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE = 0,
     FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_HYPRE_KRYLOV = 1,
     FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_DIRECT = 2,
+    FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_FP32_REFINED = 3,
 } fullmag_fem_gpu_demag_linear_solver_v1;
 
 FULLMAG_FEM_API int fullmag_fem_backend_get_gpu_demag_linear_solver_v1(

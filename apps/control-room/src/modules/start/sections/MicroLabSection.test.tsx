@@ -498,3 +498,89 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
   await act(async () => confirmCancelPool.click());
   expect(api.controlPool).toHaveBeenCalledWith(handle, "pool-bext-1", "cancel");
 });
+
+it("shows a WebUI join action and failed PCSS submissions with distinct dates, diagnostics in inspector, and no enqueue", async () => {
+  const record = {
+    project_id: 4,
+    partition: "proxima",
+    time_limit: "24:00:00",
+    retry_count: 1,
+    created_at: "2026-12-15T12:05:01Z",
+    submitted_at: null,
+    started_at: null,
+    finished_at: null,
+    expires_at: null,
+    next_retry_at: null,
+    exit_code: null,
+    slurm_job_id: null,
+    status: "ERROR",
+    mode: "remote-controlled" as const,
+    error_code: "SUBMISSION_FAILED",
+  };
+  api.queue.mockImplementation(async (_handle, command) => {
+    if (command.operation === "catalog") {
+      return {
+        operation: "catalog",
+        projects: [],
+        workers: [],
+        enabled: true,
+        activity: [
+          {
+            ...record,
+            id: 1,
+            mode: "remote" as const,
+            status: "RUNNING",
+            name: "Magnetic disk",
+            slurm_job_id: "8100",
+            started_at: "2026-12-15T12:19:00Z",
+            expires_at: "2026-12-16T12:19:00Z",
+            error_code: null,
+          },
+          { ...record, id: 17, name: "Run B", created_at: "2026-12-15T14:06:39Z" },
+          { ...record, id: 16, name: "Run A" },
+          { ...record, id: 15, name: "Batch", mode: "headless" as const },
+        ],
+      };
+    }
+    if (command.operation === "log") {
+      return {
+        ...command,
+        diagnostic: "No PCSS log is available.",
+        stdout: "",
+        stderr: "",
+        truncated: false,
+      };
+    }
+    if (command.operation === "details") {
+      return { operation: "details", task_id: command.task_id, status: "ERROR" };
+    }
+    throw new Error("offline");
+  });
+  await signIn();
+  await show();
+  const sessions = await tab("Interactive Sessions");
+  const connectBtn = Array.from(sessions.querySelectorAll("button")).find((el) =>
+    el.textContent?.includes("Connect"),
+  )!;
+  expect(connectBtn).toBeTruthy();
+  expect(sessions.querySelector('time[datetime="2026-12-15T12:19:00Z"]')).toBeTruthy();
+  expect(sessions.textContent).not.toContain("Batch");
+  await act(async () => connectBtn.click());
+  expect(sessions.textContent).toContain("Could not connect");
+  expect(api.queue.mock.calls.map(([, cmd]) => cmd)).toContainEqual({
+    operation: "connect_session",
+    job_id: 1,
+    slurm_job_id: "8100",
+  });
+  expect(api.queue.mock.calls.some(([, cmd]) => cmd.operation === "enqueue")).toBe(false);
+
+  const historyTab = await tab("History");
+  expect(historyTab.textContent).toContain("Run B");
+  expect(historyTab.textContent).toContain("Batch");
+  expect(historyTab.textContent).toContain("PCSS");
+  expect(historyTab.querySelector('time[datetime="2026-12-15T14:06:39Z"]')).toBeTruthy();
+  const inspectRunB = historyTab.querySelector<HTMLButtonElement>('[aria-label="Inspect Run B #17"]')!;
+  expect(api.queue.mock.calls.some(([, cmd]) => cmd.operation === "log")).toBe(false);
+  await act(async () => inspectRunB.click());
+  expect(host.textContent).toContain("No PCSS log is available.");
+});

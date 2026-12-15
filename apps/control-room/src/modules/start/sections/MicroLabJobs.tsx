@@ -39,6 +39,7 @@ import {
   SelectValue,
 } from "@/shared/ui/Select";
 
+import { JobLog, JobTimeline } from "./MicroLabJobDetails";
 import {
   matches,
   sortWorkloads,
@@ -166,13 +167,20 @@ function CompactRow({
   waiting,
   view,
   pick,
+  queue,
+  snapshot,
 }: {
   readonly job: Workload;
   readonly waiting: readonly number[];
   readonly view: (id: number) => void;
   readonly pick?: (id: number) => void;
+  readonly queue: MicroLabQueue;
+  readonly snapshot: MicroLabQueueSnapshot;
 }) {
   const Icon = KIND_ICONS[job.kind];
+  const web = job.kind === "WebUI" && job.phase === "Running" && job.record ? job.slurm : null;
+  const joining = Boolean(web && snapshot.joining.includes(job.id));
+  const error = web && snapshot.joinError?.jobId === job.id ? snapshot.joinError.message : null;
   const canOpen = job.kind === "Remote" && ["Running", "Queued", "Starting"].includes(job.phase);
   const actionLabel = waiting.includes(job.id)
     ? "View status"
@@ -181,7 +189,12 @@ function CompactRow({
       : "Open when ready";
 
   return (
-    <li className="fm-ml-row" data-phase={job.phase} data-workload={job.kind}>
+    <li
+      className="fm-ml-row"
+      data-failed={job.isFailure || undefined}
+      data-phase={job.phase}
+      data-workload={job.kind}
+    >
       <span className="fm-ml-row__symbol">
         <Icon aria-hidden="true" size={16} />
       </span>
@@ -199,7 +212,11 @@ function CompactRow({
       <div className="fm-ml-row__state">
         <strong title={job.status}>
           <i aria-hidden="true" />
-          {job.phase === "Ended" || job.phase === "Other" ? job.status : job.phase}
+          {job.record?.next_retry_at
+            ? "Retry scheduled"
+            : job.phase === "Ended" || job.phase === "Other"
+              ? job.status
+              : job.phase}
         </strong>
         {job.progress != null && (
           <span className="fm-ml-progress">
@@ -208,7 +225,15 @@ function CompactRow({
           </span>
         )}
       </div>
-      {job.kind === "Remote" && (canOpen || pick) && (
+      {web && <div className="fm-ml-row__actions">
+        <Button size="sm" type="button" disabled={joining} onClick={() => void queue.join({
+          jobId: job.id, slurmJobId: web, name: job.name,
+        })}>
+          {joining ? "Connecting…" : snapshot.joined.includes(job.id) ? "Open tab" : "Connect"}
+          <ArrowUpRight size={13} aria-hidden="true" />
+        </Button>
+      </div>}
+      {job.kind === "Remote" && (canOpen || (pick && job.slurm)) && (
         <div className="fm-ml-row__actions">
           {canOpen && (
             <Button onClick={() => view(job.id)} size="sm" type="button">
@@ -216,7 +241,7 @@ function CompactRow({
               <ArrowUpRight aria-hidden="true" size={13} />
             </Button>
           )}
-          {pick && (
+          {pick && job.slurm && (
             <Button
               aria-label={`Copy or resume results for ${job.name} #${job.id}`}
               onClick={() => pick(job.id)}
@@ -230,6 +255,9 @@ function CompactRow({
           )}
         </div>
       )}
+      {job.record && <JobLog job={job} queue={queue} />}
+      <JobTimeline job={job} />
+      {error && <p className="fm-ml-row__error" role="alert">{error}</p>}
     </li>
   );
 }
@@ -260,6 +288,7 @@ export function MicroLabJobs({
   caption,
   isHistoryView = false,
 }: MicroLabJobsProps) {
+  const snapshot = useSyncExternalStore(queue.subscribe, queue.snapshot, queue.snapshot);
   const captionId = useId();
   const sortableHintId = useId();
   const searchRef = useRef<HTMLInputElement>(null);
@@ -355,8 +384,10 @@ export function MicroLabJobs({
           {compactVisible.slice(0, limit).map((job) => (
             <CompactRow
               job={job}
-              key={job.key}
+              key={`${job.key}:${job.slurm ?? ""}`}
               pick={canCopy ? pick : undefined}
+              queue={queue}
+              snapshot={snapshot}
               view={view}
               waiting={waiting}
             />
@@ -676,6 +707,16 @@ export function MicroLabJobs({
                 const canOpenRemote =
                   job.kind === "Remote" &&
                   ["Running", "Queued", "Starting"].includes(job.phase);
+                const webSlurm =
+                  job.kind === "WebUI" && job.phase === "Running" && job.record
+                    ? job.slurm
+                    : null;
+                const isJoiningWebUi = Boolean(webSlurm && snapshot.joining.includes(job.id));
+                const isJoinedWebUi = Boolean(webSlurm && snapshot.joined.includes(job.id));
+                const joinError =
+                  webSlurm && snapshot.joinError?.jobId === job.id
+                    ? snapshot.joinError.message
+                    : null;
                 const canOpenWebUi =
                   job.kind === "WebUI" && !job.isTerminal && Boolean(job.accessUrl);
                 const tone = statusPillTone(job);
@@ -689,7 +730,7 @@ export function MicroLabJobs({
                     data-phase={job.phase}
                     data-selected={isSelected || undefined}
                     data-workload={job.kind}
-                    key={job.key}
+                    key={`${job.key}:${job.slurm ?? ""}`}
                   >
                     <td className="fm-ml-td fm-ml-td--name" data-label="Workload">
                       <button
@@ -718,6 +759,12 @@ export function MicroLabJobs({
                           )}
                         </span>
                       </button>
+                      <JobTimeline job={job} />
+                      {joinError && (
+                        <p className="fm-ml-row__error" role="alert">
+                          {joinError}
+                        </p>
+                      )}
                     </td>
 
                     <td className="fm-ml-td fm-ml-td--kind" data-label="Mode">
@@ -760,9 +807,11 @@ export function MicroLabJobs({
                           title={job.status}
                         >
                           <i aria-hidden="true" />
-                          {job.phase === "Ended" || job.phase === "Other"
-                            ? job.status
-                            : job.phase}
+                          {job.record?.next_retry_at
+                            ? "Retry scheduled"
+                            : job.phase === "Ended" || job.phase === "Other"
+                              ? job.status
+                              : job.phase}
                         </span>
                         {job.progress != null && (
                           <span className="fm-ml-progress">
@@ -785,6 +834,29 @@ export function MicroLabJobs({
 
                     <td className="fm-ml-td fm-ml-td--actions" data-label="Actions">
                       <div className="fm-ml-row-actions">
+                        {webSlurm && (
+                          <Button
+                            disabled={isJoiningWebUi}
+                            onClick={() =>
+                              void queue.join({
+                                jobId: job.id,
+                                slurmJobId: webSlurm,
+                                name: job.name,
+                              })
+                            }
+                            size="sm"
+                            type="button"
+                            variant="primary"
+                          >
+                            {isJoiningWebUi
+                              ? "Connecting…"
+                              : isJoinedWebUi
+                                ? "Open tab"
+                                : "Connect"}
+                            <ArrowUpRight aria-hidden="true" size={13} />
+                          </Button>
+                        )}
+
                         {canOpenRemote && (
                           <Button
                             onClick={() =>
@@ -805,7 +877,7 @@ export function MicroLabJobs({
                           </Button>
                         )}
 
-                        {canOpenWebUi && onOpenWorkload && (
+                        {!webSlurm && canOpenWebUi && onOpenWorkload && (
                           <Button
                             onClick={() => onOpenWorkload(job)}
                             size="sm"

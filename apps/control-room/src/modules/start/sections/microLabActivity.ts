@@ -6,6 +6,7 @@ import type {
 } from "@/kernel/api/apiTypes";
 
 export type Catalog = Extract<MicroLabQueueReply, { operation: "catalog" }>;
+export type ActivityRecord = import("@/kernel/api/apiTypes").MicroLabCatalogActivity;
 export type Phase =
   | "Queued"
   | "Starting"
@@ -57,6 +58,7 @@ export type Workload = {
   isFailure: boolean;
   isCompleted: boolean;
   isTerminal: boolean;
+  record?: ActivityRecord;
 };
 
 export interface ActivitySummary {
@@ -102,6 +104,7 @@ export function matches(text: string, search: string) {
 
 export function phaseFromStatus(status: string): Phase {
   switch (status.toUpperCase()) {
+    case "SUBMITTING":
     case "CREATED":
     case "PENDING":
     case "DISPATCHING":
@@ -131,6 +134,8 @@ export function phaseFromStatus(status: string): Phase {
     case "NODE_FAIL":
     case "BOOT_FAIL":
     case "PREEMPTED":
+    case "DEADLINE":
+    case "REVOKED":
       return "Ended";
     default:
       return "Other";
@@ -326,11 +331,80 @@ export function activity(workspace: MicroLabWorkspaceResource | undefined, catal
       isTerminal: itemPhase === "Ended",
     });
   }
+  const parseDateMs = (iso: string | null | undefined): number | null => {
+    if (!iso) return null;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : null;
+  };
+  for (const record of catalog?.activity ?? []) {
+    const kind: WorkloadKind =
+      record.mode === "remote"
+        ? "WebUI"
+        : record.mode === "remote-controlled"
+          ? "Remote"
+          : "Headless";
+    const sourceKind: "session" | "task" = kind === "WebUI" ? "session" : "task";
+    const key = `${sourceKind}:${record.id}`;
+    const existing = jobs.get(key);
+    const upper = record.status.toUpperCase();
+    const itemPhase: Phase =
+      record.next_retry_at && upper === "ERROR" ? "Queued" : phaseFromStatus(record.status);
+    const createdAtMs = existing?.createdAtMs ?? parseDateMs(record.created_at) ?? parseDateMs(record.submitted_at);
+    const startedAtMs = existing?.startedAtMs ?? parseDateMs(record.started_at);
+    const endedAtMs = existing?.endedAtMs ?? parseDateMs(record.finished_at);
+    const numGpus = existing?.numGpus ?? (record.partition === "proxima" ? 1 : null);
+    jobs.set(key, {
+      key,
+      sourceKind,
+      id: record.id,
+      name: existing?.name ?? record.name,
+      kind,
+      status: record.status,
+      phase: itemPhase,
+      slurm: record.slurm_job_id ?? existing?.slurm ?? null,
+      projectId: record.project_id,
+      project: resolveProject(record.project_id),
+      progress: existing?.progress,
+      resources:
+        existing?.resources ??
+        [
+          "PCSS",
+          record.partition,
+          record.partition === "proxima" ? "H100 GPU" : "CPU",
+          record.time_limit,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      partition: record.partition || existing?.partition || null,
+      numCpus: existing?.numCpus ?? null,
+      numGpus,
+      memoryGb: existing?.memoryGb ?? null,
+      timeLimit: record.time_limit || existing?.timeLimit || null,
+      createdAtMs,
+      startedAtMs,
+      endedAtMs,
+      updatedAtMs: endedAtMs ?? startedAtMs ?? createdAtMs ?? existing?.updatedAtMs ?? 0,
+      exitCode: record.exit_code ?? existing?.exitCode ?? null,
+      stateReason: existing?.stateReason ?? record.error_code ?? null,
+      errorSummary:
+        existing?.errorSummary ??
+        (record.error_code ? record.error_code.replaceAll("_", " ") : null),
+      errorDetails: existing?.errorDetails ?? null,
+      scriptPath: existing?.scriptPath ?? null,
+      accessUrl: existing?.accessUrl ?? null,
+      isFailure: itemPhase === "Ended" && FAILURE_SET.has(upper),
+      isCompleted: upper === "COMPLETED",
+      isTerminal: itemPhase === "Ended",
+      record,
+    });
+  }
 
-  const all = [...jobs.values()].sort((a, b) => b.id - a.id);
+  const created = (job: Workload) => Date.parse(job.record?.created_at ?? "") || job.createdAtMs || 0;
+  const all = [...jobs.values()].sort((a, b) => created(b) - created(a) || b.id - a.id);
   const active = all.filter((job) => job.phase !== "Ended");
   const history = all.filter((job) => job.phase === "Ended");
-  const recent = history.filter((job) => job.kind === "Remote");
+  const recent = history.filter((job) => job.kind === "Remote" || job.kind === "WebUI");
+  const recentTasks = history.filter((job) => job.kind === "Headless" || job.kind === "With UI");
 
   let runningCount = 0;
   let queuedCount = 0;
@@ -360,6 +434,7 @@ export function activity(workspace: MicroLabWorkspaceResource | undefined, catal
     active,
     history,
     recent,
+    recentTasks,
     summary,
   };
 }

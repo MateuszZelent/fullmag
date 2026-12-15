@@ -2868,6 +2868,54 @@ mod fem_demag_accuracy_contract_tests {
     }
 }
 
+// Check this explicit strategy before routing studies that do not consume the Poisson policy.
+pub(crate) fn validate_cudss_fp32_request(problem: &ProblemIR) -> Result<(), PlanError> {
+    let Some(policy) = problem
+        .backend_policy
+        .discretization_hints
+        .as_ref()
+        .and_then(|hints| hints.fem.as_ref())
+        .and_then(|fem| fem.demag_solver_policy.as_ref())
+        .filter(|policy| policy.gpu_strategy.trim().eq_ignore_ascii_case("cudss_fp32"))
+    else {
+        return Ok(());
+    };
+
+    // A launcher override or a narrowed auto profile is not an explicit GPU request.
+    let metadata = &problem.problem_meta.runtime_metadata;
+    let explicit_gpu = metadata.get("runtime_selection").is_some_and(|selection| {
+        matches!(selection["device"].as_str(), Some("gpu" | "cuda"))
+            && selection.get("backend").is_none_or(|value| value == "fem")
+            && selection.get("execution_mode").is_none_or(|value| value == "strict")
+            && selection.get("execution_precision").is_none_or(|value| value == "double")
+            && selection.get("precision").is_none_or(|value| value == "double")
+    });
+    let bound_gpu = metadata.get("execution_materialization").is_none_or(|binding| {
+        binding["requested"]["device"] == "gpu" && binding["requested"]["backend"] == "fem"
+    });
+    if problem.backend_policy.requested_backend != BackendTarget::Fem
+        || !explicit_gpu
+        || !bound_gpu
+        || problem.backend_policy.execution_precision != ExecutionPrecision::Double
+        || problem.validation_profile.execution_mode != fullmag_ir::ExecutionMode::Strict
+        || !matches!(
+            problem.study,
+            fullmag_ir::StudyIR::TimeEvolution { .. } | fullmag_ir::StudyIR::Relaxation { .. }
+        )
+        || !problem.energy_terms.iter().any(|term| {
+            matches!(term, EnergyTermIR::Demag { realization } if realization.requires_airbox())
+        })
+    {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "gpu_strategy='{}' requires explicit FEM GPU, strict mode, precision='double' and Poisson airbox demag for time evolution or relaxation. No fallback is allowed.",
+                policy.gpu_strategy
+            )],
+        });
+    }
+    Ok(())
+}
+
 fn fem_single_precision_rejection(requested_cuda: bool, context: &str) -> String {
     if requested_cuda {
         format!(
@@ -5490,9 +5538,9 @@ pub(crate) fn plan_fem(
 
     if let Some(policy) = fem_hints.demag_solver_policy.as_ref() {
         let strategy = policy.gpu_strategy.trim().to_ascii_lowercase();
-        if !matches!(strategy.as_str(), "auto" | "cg_amg" | "cudss") {
+        if !matches!(strategy.as_str(), "auto" | "cg_amg" | "cudss" | "cudss_fp32") {
             errors.push(format!(
-                "fem.demag_solver_policy.gpu_strategy must be one of 'auto', 'cg_amg', or 'cudss'; got '{}'",
+                "fem.demag_solver_policy.gpu_strategy must be one of 'auto', 'cg_amg', 'cudss', or 'cudss_fp32'; got '{}'",
                 policy.gpu_strategy
             ));
         }
