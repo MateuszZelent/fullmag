@@ -422,6 +422,26 @@ export function PhysicsModuleInspectorPanel({
             text: gateErr,
           });
         }
+        if (
+          d.moduleKind === "interfacial_dmi" &&
+          d.present &&
+          d.enabled &&
+          interactionDiscretization === "fdm"
+        ) {
+          const isLegacyPlusZ =
+            d.interfaceNormalMode === "uniform" &&
+            Math.abs(d.interfaceNormal[0]) < 1e-9 &&
+            Math.abs(d.interfaceNormal[1]) < 1e-9 &&
+            d.interfaceNormal[2] > 0;
+          if (!isLegacyPlusZ) {
+            list.push({
+              id: "curvilinear-dmi-fp64-notice",
+              tone: "info",
+              title: "Curvilinear Bond-Moriya DMI",
+              text: "Spatially varying or tilted interface normals use the conservative Bond-Moriya stencil and require FP64 double precision on FDM GPU.",
+            });
+          }
+        }
         if (mutationError) {
           list.push({
             id: "mutation-error",

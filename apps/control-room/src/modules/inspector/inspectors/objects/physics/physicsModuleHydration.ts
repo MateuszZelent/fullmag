@@ -34,6 +34,10 @@ import {
 
 import type { SceneObjectItem as SceneObject } from "../../../panels/model-roots/SpecInspectorHost";
 import {
+  parseCurvilinearVectorField,
+  validateCurvilinearVectorField,
+} from "../curvilinearNormalField";
+import {
   activeLaneOperationIdForModule,
   activeObjectScopedDmiKind,
   asJsonRecord,
@@ -361,6 +365,32 @@ export function hydratePhysicsModuleBaseline(input: {
     ? (structuredClone(rawParamsSource) as JsonObject)
     : null;
 
+  const wholeObjectAxisAssignment = Array.isArray(sceneObj?.material_parameter_fields)
+    ? sceneObj.material_parameter_fields.find(
+        (entry) =>
+          !entry.region_id && entry.parameter === "anisotropy_axis",
+      )
+    : undefined;
+  const parsedUniaxialAxis = parseCurvilinearVectorField(
+    params.axis_field ?? wholeObjectAxisAssignment?.value,
+    params.axis,
+    [0, 0, 1],
+  );
+  const wholeObjectDmiNormalAssignment = Array.isArray(
+    sceneObj?.material_parameter_fields,
+  )
+    ? sceneObj.material_parameter_fields.find(
+        (entry) =>
+          !entry.region_id &&
+          (entry.parameter as string) === "dmi_interface_normal",
+      )
+    : undefined;
+  const parsedInterfaceNormal = parseCurvilinearVectorField(
+    params.interface_normal_field ?? wholeObjectDmiNormalAssignment?.value,
+    params.interface_normal,
+    [0, 0, 1],
+  );
+
   return {
     moduleId: physicsModuleId ?? rawKind,
     rawKind,
@@ -376,7 +406,16 @@ export function hydratePhysicsModuleBaseline(input: {
     zeemanVectorT: extField ?? readV3(params.field_t, [0, 0, 0.02]),
     ku1: typeof params.ku1 === "number" ? params.ku1 : 0,
     ku2: typeof params.ku2 === "number" ? params.ku2 : 0,
-    uniaxialAxis: readV3(params.axis, [0, 0, 1]),
+    uniaxialAxisMode: parsedUniaxialAxis.mode,
+    uniaxialAxis: parsedUniaxialAxis.uniform,
+    uniaxialAxisPolarity: parsedUniaxialAxis.polarity,
+    uniaxialAxisSource: parsedUniaxialAxis.source,
+    uniaxialAxisExprX: parsedUniaxialAxis.exprX,
+    uniaxialAxisExprY: parsedUniaxialAxis.exprY,
+    uniaxialAxisExprZ: parsedUniaxialAxis.exprZ,
+    uniaxialAxisFrame: parsedUniaxialAxis.frame,
+    uniaxialAxisFunctionMeta: parsedUniaxialAxis.preservedFunctionMeta,
+    uniaxialAxisSampledField: parsedUniaxialAxis.preservedSampledField,
     materialMs: typeof props.Ms === "number" ? props.Ms : null,
     kc1: typeof params.kc1 === "number" ? params.kc1 : 4.8e4,
     kc2: typeof params.kc2 === "number" ? params.kc2 : 5.0e3,
@@ -389,7 +428,16 @@ export function hydratePhysicsModuleBaseline(input: {
         : typeof props.Dind === "number"
           ? props.Dind
           : 1.0e-3,
-    interfaceNormal: readV3(params.interface_normal, [0, 0, 1]),
+    interfaceNormalMode: parsedInterfaceNormal.mode,
+    interfaceNormal: parsedInterfaceNormal.uniform,
+    interfaceNormalPolarity: parsedInterfaceNormal.polarity,
+    interfaceNormalSource: parsedInterfaceNormal.source,
+    interfaceNormalExprX: parsedInterfaceNormal.exprX,
+    interfaceNormalExprY: parsedInterfaceNormal.exprY,
+    interfaceNormalExprZ: parsedInterfaceNormal.exprZ,
+    interfaceNormalFrame: parsedInterfaceNormal.frame,
+    interfaceNormalFunctionMeta: parsedInterfaceNormal.preservedFunctionMeta,
+    interfaceNormalSampledField: parsedInterfaceNormal.preservedSampledField,
     rotatedDmiD: rotDmiVal ?? 0.003,
     dbulk:
       typeof params.dbulk === "number"
@@ -598,6 +646,42 @@ export function evaluatePhysicsModuleConflictOrLaneError(
   if (d.moduleKind === "magnetoelastic" && d.present && d.enabled) {
     const normalError = validateShapeNormal(d.melShapeNormal, d.melIncludeShapeRotation);
     if (normalError) return normalError;
+  }
+  if (d.moduleKind === "interfacial_dmi" && d.present && d.enabled) {
+    const dmiNormalError = validateCurvilinearVectorField(
+      {
+        mode: d.interfaceNormalMode,
+        uniform: d.interfaceNormal,
+        polarity: d.interfaceNormalPolarity,
+        source: d.interfaceNormalSource,
+        exprX: d.interfaceNormalExprX,
+        exprY: d.interfaceNormalExprY,
+        exprZ: d.interfaceNormalExprZ,
+        frame: d.interfaceNormalFrame,
+        preservedFunctionMeta: d.interfaceNormalFunctionMeta,
+        preservedSampledField: d.interfaceNormalSampledField,
+      },
+      "Interface normal",
+    );
+    if (dmiNormalError) return dmiNormalError;
+  }
+  if (d.moduleKind === "uniaxial_anisotropy" && d.present && d.enabled) {
+    const axisError = validateCurvilinearVectorField(
+      {
+        mode: d.uniaxialAxisMode,
+        uniform: d.uniaxialAxis,
+        polarity: d.uniaxialAxisPolarity,
+        source: d.uniaxialAxisSource,
+        exprX: d.uniaxialAxisExprX,
+        exprY: d.uniaxialAxisExprY,
+        exprZ: d.uniaxialAxisExprZ,
+        frame: d.uniaxialAxisFrame,
+        preservedFunctionMeta: d.uniaxialAxisFunctionMeta,
+        preservedSampledField: d.uniaxialAxisSampledField,
+      },
+      "Uniaxial axis",
+    );
+    if (axisError) return axisError;
   }
   const opId = activeLaneOperationIdForModule(d.moduleKind);
   if (opId && activeLane) {

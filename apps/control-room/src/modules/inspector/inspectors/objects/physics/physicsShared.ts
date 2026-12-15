@@ -37,6 +37,12 @@ import {
 } from "@/shared/domain/physics/interactions";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 
+import type {
+  CurvilinearNormalMode,
+  SurfaceNormalPolarity,
+  SurfaceNormalSource,
+  VectorFunctionFrame,
+} from "../curvilinearNormalField";
 import { mechanicsModuleHelp, type ModuleHelpContent } from "./physicsModuleHelp";
 import { commitObjectInteractionMutation } from "../../../panels/PhysicsInteractionPanel.model";
 import type { SceneObjectItem as SceneObject } from "../../../panels/model-roots/SpecInspectorHost";
@@ -571,7 +577,16 @@ export interface PhysicsModuleDraft {
   zeemanVectorT: readonly [number, number, number];
   ku1: number;
   ku2: number;
+  uniaxialAxisMode: CurvilinearNormalMode;
   uniaxialAxis: readonly [number, number, number];
+  uniaxialAxisPolarity: SurfaceNormalPolarity;
+  uniaxialAxisSource: SurfaceNormalSource;
+  uniaxialAxisExprX: string;
+  uniaxialAxisExprY: string;
+  uniaxialAxisExprZ: string;
+  uniaxialAxisFrame: VectorFunctionFrame;
+  uniaxialAxisFunctionMeta: JsonObject | null;
+  uniaxialAxisSampledField: JsonObject | null;
   materialMs: number | null;
   kc1: number;
   kc2: number;
@@ -579,7 +594,16 @@ export interface PhysicsModuleDraft {
   cubicAxis1: readonly [number, number, number];
   cubicAxis2: readonly [number, number, number];
   dind: number;
+  interfaceNormalMode: CurvilinearNormalMode;
   interfaceNormal: readonly [number, number, number];
+  interfaceNormalPolarity: SurfaceNormalPolarity;
+  interfaceNormalSource: SurfaceNormalSource;
+  interfaceNormalExprX: string;
+  interfaceNormalExprY: string;
+  interfaceNormalExprZ: string;
+  interfaceNormalFrame: VectorFunctionFrame;
+  interfaceNormalFunctionMeta: JsonObject | null;
+  interfaceNormalSampledField: JsonObject | null;
   rotatedDmiD: number;
   dbulk: number;
   b1: number;

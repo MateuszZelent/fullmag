@@ -1,8 +1,20 @@
 "use client";
 
 import type { ReactNode } from "react";
+import type { JsonObject } from "@/kernel/api/apiTypes";
 import { Badge } from "@/shared/ui/Badge";
 import type { InspectorRowSpec, UnitOption } from "../../../template";
+import {
+  CURVILINEAR_MODE_OPTIONS,
+  type CurvilinearNormalMode,
+  formatCurvilinearSampledSummary,
+  SURFACE_NORMAL_POLARITY_OPTIONS,
+  SURFACE_NORMAL_SOURCE_OPTIONS,
+  type SurfaceNormalPolarity,
+  type SurfaceNormalSource,
+  VECTOR_FUNCTION_FRAME_OPTIONS,
+  type VectorFunctionFrame,
+} from "../curvilinearNormalField";
 import {
   ANISOTROPY_UNITS,
   DMI_UNITS,
@@ -63,7 +75,16 @@ export interface RegionMaterialOverridesDraft extends ScalarParamDraftFields {
   parentDbulk: number;
   axisOverridden: boolean;
   axisAssignmentId: string;
+  axisMode: CurvilinearNormalMode;
   anisotropyAxis: readonly [number, number, number];
+  axisPolarity: SurfaceNormalPolarity;
+  axisSource: SurfaceNormalSource;
+  axisExprX: string;
+  axisExprY: string;
+  axisExprZ: string;
+  axisFrame: VectorFunctionFrame;
+  axisFunctionMeta: JsonObject | null;
+  axisSampledField: JsonObject | null;
   axisPriority: number;
   axisConflictPolicy: SceneRegionConflictPolicy;
   regionMaterialOverrides: readonly RegionConstitutiveOverrideDraft[];
@@ -484,6 +505,133 @@ export function buildScalarParamRows(
           </div>
         );
       },
+    },
+  ];
+}
+
+export function buildRegionAxisOverrideRows(
+  femLane: boolean,
+): InspectorRowSpec<RegionMaterialOverridesDraft>[] {
+  return [
+    {
+      key: "axisOverridden",
+      type: "switch",
+      label: "Override uniaxial axis in region",
+      structural: true,
+    },
+    {
+      key: "axisMode",
+      type: "segmented",
+      label: "Regional uniaxial axis field",
+      symbol: <>{"u\u0302(r)"}</>,
+      structural: true,
+      options: CURVILINEAR_MODE_OPTIONS,
+      showWhen: (d) => d.axisOverridden,
+    },
+    {
+      key: "anisotropyAxis",
+      type: "vector3",
+      label: "Regional uniaxial axis",
+      symbol: <>{"u\u0302"}</>,
+      axisPresets: true,
+      normalizeAction: true,
+      showWhen: (d) => d.axisOverridden && d.axisMode === "uniform",
+      validate: (vec) =>
+        vectorNorm(vec) < 1e-12 ? "Uniaxial axis must be non-zero." : null,
+    },
+    {
+      key: "axisPolarity",
+      type: "segmented",
+      label: "Normal polarity",
+      options: SURFACE_NORMAL_POLARITY_OPTIONS,
+      showWhen: (d) => d.axisOverridden && d.axisMode === "surface_normal",
+    },
+    {
+      key: "axisSource",
+      type: "select",
+      label: "Normal geometry source",
+      options: SURFACE_NORMAL_SOURCE_OPTIONS,
+      showWhen: (d) => d.axisOverridden && d.axisMode === "surface_normal",
+    },
+    {
+      key: "axisFrame",
+      type: "segmented",
+      label: "Expression coordinate frame",
+      options: VECTOR_FUNCTION_FRAME_OPTIONS,
+      showWhen: (d) => d.axisOverridden && d.axisMode === "vector_function",
+    },
+    {
+      key: "axisExprX",
+      type: "expression",
+      label: "Axis component X",
+      symbol: (
+        <>
+          u<sub>x</sub>
+        </>
+      ),
+      placeholder: "x",
+      allowedVariables: ["x", "y", "z"],
+      showWhen: (d) => d.axisOverridden && d.axisMode === "vector_function",
+      validate: (v) =>
+        v.trim().length === 0 ? "Expression for u_x is required." : null,
+    },
+    {
+      key: "axisExprY",
+      type: "expression",
+      label: "Axis component Y",
+      symbol: (
+        <>
+          u<sub>y</sub>
+        </>
+      ),
+      placeholder: "y",
+      allowedVariables: ["x", "y", "z"],
+      showWhen: (d) => d.axisOverridden && d.axisMode === "vector_function",
+      validate: (v) =>
+        v.trim().length === 0 ? "Expression for u_y is required." : null,
+    },
+    {
+      key: "axisExprZ",
+      type: "expression",
+      label: "Axis component Z",
+      symbol: (
+        <>
+          u<sub>z</sub>
+        </>
+      ),
+      placeholder: "z",
+      allowedVariables: ["x", "y", "z"],
+      showWhen: (d) => d.axisOverridden && d.axisMode === "vector_function",
+      validate: (v) =>
+        v.trim().length === 0 ? "Expression for u_z is required." : null,
+    },
+    {
+      type: "readonly",
+      label: "Authored sampled axis field",
+      mono: true,
+      showWhen: (d) => d.axisOverridden && d.axisMode === "sampled",
+      format: (d) => formatCurvilinearSampledSummary(d.axisSampledField),
+    },
+    {
+      key: "axisPriority",
+      type: "number",
+      label: "Uniaxial axis priority",
+      integer: true,
+      step: 1,
+      showWhen: (d) => d.axisOverridden,
+    },
+    {
+      key: "axisConflictPolicy",
+      type: "select",
+      label: "Uniaxial axis conflict policy",
+      options: [
+        { value: "higher_priority_wins", label: "Higher priority wins" },
+        { value: "error", label: "Report conflict error" },
+        ...(femLane
+          ? [{ value: "min_mesh_size_wins", label: "Finest mesh wins" }]
+          : []),
+      ],
+      showWhen: (d) => d.axisOverridden,
     },
   ];
 }

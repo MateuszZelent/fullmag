@@ -1,10 +1,20 @@
 import type {
+  JsonObject,
   MaterialAnisotropyReference,
   MaterialClass,
   MaterialElasticSymmetry,
   MaterialMagnetoelasticKind,
   MaterialMechanicalDamping,
+  MaterialReferenceResource,
 } from "@/kernel/api/apiTypes";
+import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import { MaterialAssignmentAfterCreateError } from "../../../panels/ObjectMaterialPanelModel";
+import type {
+  CurvilinearNormalMode,
+  SurfaceNormalPolarity,
+  SurfaceNormalSource,
+  VectorFunctionFrame,
+} from "../curvilinearNormalField";
 import type {
   ElasticKinematicsKind,
   FiniteStrainConstitutiveModelKind,
@@ -14,8 +24,6 @@ import type {
   PermittivityUpper6,
   PiezoEVoigt3x6,
 } from "@/shared/domain/physics/piezoelectricPresets";
-
-import type { MaterialAssignmentAfterCreateError } from "../../../panels/ObjectMaterialPanelModel";
 
 /* ── Unified Material Draft Model ── */
 
@@ -39,11 +47,20 @@ export interface UnifiedObjectMaterialDraft {
   alpha: number;
   gamma: number;
   landeG: number;
-  // Uniaxial anisotropy (with P0 Ku2!)
+  // Uniaxial anisotropy (with P0 Ku2 & curvilinear axis fields)
   uniaxialEnabled: boolean;
   ku1: number;
   ku2: number;
+  uniaxialAxisMode: CurvilinearNormalMode;
   uniaxialAxis: readonly [number, number, number];
+  uniaxialAxisPolarity: SurfaceNormalPolarity;
+  uniaxialAxisSource: SurfaceNormalSource;
+  uniaxialAxisExprX: string;
+  uniaxialAxisExprY: string;
+  uniaxialAxisExprZ: string;
+  uniaxialAxisFrame: VectorFunctionFrame;
+  uniaxialAxisFunctionMeta: JsonObject | null;
+  uniaxialAxisSampledField: JsonObject | null;
   // Cubic anisotropy
   cubicEnabled: boolean;
   kc1: number;
@@ -109,6 +126,44 @@ export interface UnifiedObjectMaterialDraft {
   shapeNormal: readonly [number, number, number];
   // Explicit opt-in physics module activation on Apply (default false, ADR 0086)
   activateRequiredPhysics: boolean;
+}
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message.trim();
+  }
+  return "Material authoring request failed.";
+}
+
+export function isRevisionConflictError(error: unknown): boolean {
+  if (error instanceof MaterialAssignmentAfterCreateError) {
+    return isRevisionConflictError(error.cause);
+  }
+  if (error instanceof ControlRoomApiError && error.status === 409) {
+    return true;
+  }
+  if (
+    Boolean(error) &&
+    typeof error === "object" &&
+    (error as { status?: unknown }).status === 409
+  ) {
+    return true;
+  }
+  return /revision_conflict|revision mismatch|\b409\b/i.test(errorMessage(error));
+}
+
+export function formatReferencesSummary(
+  references: readonly MaterialReferenceResource[] | null | undefined,
+): string {
+  if (!references || references.length === 0) return "None";
+  return references
+    .map(
+      (ref) =>
+        [ref.label, ref.citation, ref.url]
+          .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+          .join(" \u2014 ") || "Reference",
+    )
+    .join("; ");
 }
 
 export interface RevisionConflictState {
