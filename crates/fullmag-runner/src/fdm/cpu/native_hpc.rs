@@ -1904,7 +1904,7 @@ mod native_impl {
                 "omega_lat_dot" => (ffi::FULLMAG_FDM_MECH_FIELD_OMEGA_LAT_DOT, 3usize, "xyz"),
                 "sigma_edh" => (ffi::FULLMAG_FDM_MECH_FIELD_SIGMA_EDH, 3usize, "yz,xz,xy"),
                 "pressure" => (ffi::FULLMAG_FDM_MECH_FIELD_PRESSURE, 1usize, "scalar"),
-                "gl_strain" => (ffi::FULLMAG_FDM_MECH_FIELD_GL_STRAIN, 6usize, "xx,yy,zz,2yz,2xz,2xy"),
+                "gl_strain" => (ffi::FULLMAG_FDM_MECH_FIELD_GL_STRAIN, 6usize, "xx,yy,zz,yz,xz,xy"),
                 "pk2_stress" => (ffi::FULLMAG_FDM_MECH_FIELD_PK2_STRESS, 6usize, "xx,yy,zz,yz,xz,xy"),
                 "pk1_stress" => (ffi::FULLMAG_FDM_MECH_FIELD_PK1_STRESS, 9usize, "xx,xy,xz,yx,yy,yz,zx,zy,zz"),
                 "phi_e" => (ffi::FULLMAG_FDM_MECH_FIELD_PHI_E, 1usize, "scalar"),
@@ -1929,6 +1929,9 @@ mod native_impl {
                 return Err(RunError {
                     message: format!("copy_mech_field '{name}' failed: rc={rc}"),
                 });
+            }
+            if name == "gl_strain" {
+                super::super::elastodynamics_driver::convert_fdm_gl_strain_to_tensor(&mut vals)?;
             }
             Ok(FieldSnapshot {
                 name: name.to_string(),

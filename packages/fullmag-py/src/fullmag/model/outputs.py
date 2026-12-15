@@ -152,7 +152,10 @@ class SaveScalar:
         return {"kind": "scalar", "name": self.scalar, "every_seconds": self.every}
 
 
+_FINITE_STRAIN_FIELDS = {"gl_strain", "pk1_stress", "pk2_stress"}
+
 _KNOWN_FIELDS = {
+    *_FINITE_STRAIN_FIELDS,
     "m",
     "H_ex", "H_demag", "H_ext", "H_drive", "B_drive", "H_ant", "H_eff",
     "H_ani", "H_dmi", "H_rotated_dmi", "H_mel", "H_ani_cubic", "H_dmi_bulk",
@@ -228,6 +231,8 @@ class Snapshot:
         if self.field not in _KNOWN_FIELDS:
             raise ValueError(f"unsupported snapshot field '{self.field}'")
         require_positive(self.every, "every")
+        if self.field in _FINITE_STRAIN_FIELDS and (self.component != "3D" or self.layer is not None):
+            raise ValueError(f"{self.field} requires a full tensor snapshot (3D, all layers)")
         if self.component not in ("x", "y", "z", "3D"):
             raise ValueError(
                 f"snapshot component must be 'x', 'y', 'z', or '3D', got '{self.component}'"

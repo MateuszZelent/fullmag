@@ -283,6 +283,29 @@ mod tests {
     }
 
     #[test]
+    fn finite_strain_tensor_fields_are_accepted_by_field_schedules() {
+        let period = 1.0e-12;
+        let outputs = ["gl_strain", "pk1_stress", "pk2_stress"].map(|name| OutputIR::Field {
+            name: name.into(),
+            every_seconds: period,
+        });
+        let schedules = collect_field_schedules(&outputs)
+            .expect("finite-strain output quantities are in the canonical catalog");
+        assert_eq!(
+            schedules
+                .iter()
+                .map(|schedule| schedule.name.as_str())
+                .collect::<Vec<_>>(),
+            ["gl_strain", "pk1_stress", "pk2_stress"]
+        );
+        assert!(
+            schedules
+                .iter()
+                .all(|schedule| schedule.every_seconds == period)
+        );
+    }
+
+    #[test]
     fn mechanical_field_clocks_preserve_initial_and_distinct_catch_up_rules() {
         let origin = 5e-12;
         let period = 10e-12;

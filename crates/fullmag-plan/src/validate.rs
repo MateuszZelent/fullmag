@@ -434,6 +434,17 @@ pub(crate) fn planned_study_controls(
     errors: &mut Vec<String>,
 ) -> PlannedStudyControls {
     validate_conservative_relaxation(problem, errors);
+    if let Some(autosave) = &problem.study.sampling().stage_autosave {
+        let mode = MechanicalOutputMode::for_problem(problem, resolved_backend);
+        for field in &autosave.fields {
+            if FINITE_STRAIN_FIELDS.contains(&field.quantity.as_str()) && !mode.has_green_lagrange() {
+                errors.push(format!(
+                    "stage_autosave field '{}' requires green_lagrange mechanics",
+                    field.quantity
+                ));
+            }
+        }
+    }
     let uses_time_integrator = matches!(
         problem.study,
         fullmag_ir::StudyIR::TimeEvolution { .. }
@@ -736,22 +747,19 @@ fn validate_conservative_relaxation(problem: &ProblemIR, errors: &mut Vec<String
     }
 }
 
+const FINITE_STRAIN_FIELDS: [&str; 3] = ["gl_strain", "pk1_stress", "pk2_stress"];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MechanicalOutputMode {
     None,
     PrescribedFdm,
-    Bidirectional,
-    BidirectionalPiezoelectric,
+    Bidirectional { piezoelectric: bool, green_lagrange: bool },
 }
 
 impl MechanicalOutputMode {
     pub(crate) fn for_problem(problem: &ProblemIR, backend: BackendTarget) -> Self {
         if crate::mechanics::problem_has_bidirectional_mechanics(problem) {
-            if !problem.piezoelectric_modules.is_empty() {
-                Self::BidirectionalPiezoelectric
-            } else {
-                Self::Bidirectional
-            }
+            Self::bidirectional(problem)
         } else if backend == BackendTarget::Fdm
             && !problem.magnetoelastic_modules.is_empty()
             && matches!(problem.study.mechanics(), Some(fullmag_ir::MechanicsIR::PrescribedStrain))
@@ -762,13 +770,28 @@ impl MechanicalOutputMode {
         }
     }
 
+    pub(crate) fn bidirectional(problem: &ProblemIR) -> Self {
+        Self::Bidirectional {
+            piezoelectric: !problem.piezoelectric_modules.is_empty(),
+            green_lagrange: crate::mechanics::problem_uses_green_lagrange(problem),
+        }
+    }
+
     pub(crate) fn is_bidirectional(self) -> bool {
-        matches!(self, Self::Bidirectional | Self::BidirectionalPiezoelectric)
+        matches!(self, Self::Bidirectional { .. })
+    }
+
+    fn has_piezoelectricity(self) -> bool {
+        matches!(self, Self::Bidirectional { piezoelectric: true, .. })
+    }
+
+    fn has_green_lagrange(self) -> bool {
+        matches!(self, Self::Bidirectional { green_lagrange: true, .. })
     }
 
     fn accepts_field(self, name: &str) -> bool {
         if matches!(name, "phi_e" | "e_field" | "d_field") {
-            return self == Self::BidirectionalPiezoelectric;
+            return self.has_piezoelectricity();
         }
         self.is_bidirectional() || (self == Self::PrescribedFdm && name == "eden_mel")
     }
@@ -954,6 +977,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                 if !allowed_snapshot_fields.contains(&name.as_str())
                     && !allowed_field_only_outputs.contains(&name.as_str())
                     && !mechanical_fields.contains(&name.as_str())
+                    && !FINITE_STRAIN_FIELDS.contains(&name.as_str())
                     && !(enable_oersted && name == "H_oe")
                     && !(enable_antenna_field && name == "H_ant")
                     && !(enable_regional_field_drive
@@ -1003,6 +1027,10 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                         "field output 'H_drive' requires at least one RegionalFieldDrive or mask antenna"
                             .to_string(),
                     );
+                } else if FINITE_STRAIN_FIELDS.contains(&name.as_str())
+                    && !mechanical_outputs.has_green_lagrange()
+                {
+                    errors.push(format!("output '{name}' requires green_lagrange mechanics"));
                 } else if mechanical_fields.contains(&name.as_str())
                     && !mechanical_outputs.accepts_field(name)
                 {
@@ -1071,7 +1099,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                         "scalar output '{name}' requires the quasistatic/elastodynamic mechanics solver in this execution mode"
                     ));
                 } else if piezoelectric_scalars.contains(&name.as_str())
-                    && mechanical_outputs != MechanicalOutputMode::BidirectionalPiezoelectric
+                    && !mechanical_outputs.has_piezoelectricity()
                 {
                     errors.push(format!(
                         "scalar output '{name}' requires active piezoelectricity (ObjectPiezoelectricModuleIR) in this execution mode"
@@ -1089,6 +1117,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
             } => {
                 if !allowed_snapshot_fields.contains(&field.as_str())
                     && !mechanical_fields.contains(&field.as_str())
+                    && !FINITE_STRAIN_FIELDS.contains(&field.as_str())
                     && !(enable_oersted && field == "H_oe")
                     && !(enable_antenna_field && field == "H_ant")
                     && !(allow_h_dmi_bulk && field == "H_dmi_bulk")
@@ -1133,6 +1162,14 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                     && (component != "3D" || layer.is_some())
                 {
                     errors.push("snapshot field 'eden_mel' requires the full scalar field (3D, all layers)".into());
+                } else if FINITE_STRAIN_FIELDS.contains(&field.as_str())
+                    && !mechanical_outputs.has_green_lagrange()
+                {
+                    errors.push(format!("output '{field}' requires green_lagrange mechanics"));
+                } else if FINITE_STRAIN_FIELDS.contains(&field.as_str())
+                    && (component != "3D" || layer.is_some())
+                {
+                    errors.push(format!("snapshot '{field}' requires a full tensor (3D, all layers)"));
                 } else if mechanical_fields.contains(&field.as_str())
                     && !mechanical_outputs.accepts_field(field)
                 {

@@ -30,7 +30,7 @@ export function isSymmetricVoigt6TensorDescriptor(
   return value?.rank === 2 && Array.isArray(value.shape) && value.shape.length === 2 &&
     value.shape[0] === 3 && value.shape[1] === 3 &&
     value.layout === "symmetric_voigt_6" && Array.isArray(value.axes) && value.axes.length === 2 &&
-    value.axes[0] === "spatial" && value.axes[1] === "spatial" &&
+    (value.axes[0] === "spatial" || value.axes[0] === "material") && value.axes[0] === value.axes[1] &&
     Array.isArray(value.component_labels) && value.component_labels.length === 6 &&
     value.component_labels.every((label) => typeof label === "string" && label.trim().length > 0);
 }

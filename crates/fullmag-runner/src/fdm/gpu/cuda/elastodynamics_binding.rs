@@ -1355,7 +1355,7 @@ pub(crate) fn copy_cuda_mechanical_field_snapshot(
         "gl_strain" => (
             ffi::FULLMAG_FDM_MECH_FIELD_GL_STRAIN,
             6usize,
-            "xx,yy,zz,2yz,2xz,2xy",
+            "xx,yy,zz,yz,xz,xy",
             "cell",
             "mech_grid",
             6 * mech_cells,
@@ -1414,7 +1414,10 @@ pub(crate) fn copy_cuda_mechanical_field_snapshot(
             });
         }
     };
-    let values = backend.copy_mech_field_f64(field_id, count)?;
+    let mut values = backend.copy_mech_field_f64(field_id, count)?;
+    if name == "gl_strain" {
+        crate::fdm::cpu::elastodynamics_driver::convert_fdm_gl_strain_to_tensor(&mut values)?;
+    }
     Ok(FieldSnapshot {
         name: name.to_string(),
         step,

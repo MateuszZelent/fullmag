@@ -2656,11 +2656,7 @@ fn plan_fdm_elastic_only(
         false,
         false,
         false,
-        if !problem.piezoelectric_modules.is_empty() {
-            crate::validate::MechanicalOutputMode::BidirectionalPiezoelectric
-        } else {
-            crate::validate::MechanicalOutputMode::Bidirectional
-        },
+        crate::validate::MechanicalOutputMode::bidirectional(problem),
         false,
         false,
         false,

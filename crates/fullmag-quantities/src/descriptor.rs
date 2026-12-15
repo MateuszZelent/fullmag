@@ -171,7 +171,8 @@ impl QuantityTensorDescriptor {
 
     pub fn supports_symmetric_voigt_6_projections(&self) -> bool {
         self.rank == 2 && self.shape == [3, 3] && self.layout == "symmetric_voigt_6"
-            && self.axes == ["spatial", "spatial"] && self.component_labels.len() == 6
+            && (self.axes == ["spatial", "spatial"] || self.axes == ["material", "material"])
+            && self.component_labels.len() == 6
             && self.component_labels.iter().all(|label| !label.trim().is_empty())
     }
 

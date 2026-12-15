@@ -10,6 +10,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 NEW_QUANTITY_VARIANTS = (
     ("UDot", "u_dot"),
+    ("GlStrain", "gl_strain"),
+    ("Pk1Stress", "pk1_stress"),
+    ("Pk2Stress", "pk2_stress"),
     ("EMel", "E_mel"),
     ("EdenEl", "eden_el"),
     ("EdenMel", "eden_mel"),
@@ -58,14 +61,14 @@ def read_text(rel_path: str) -> str:
 
 
 class MagnetoelasticIrSourceContractTests(unittest.TestCase):
-    def test_a_eight_new_quantity_ids_present_across_catalog_registry_dataset_and_runner(self) -> None:
+    def test_a_mechanics_quantity_ids_present_across_catalog_registry_dataset_and_runner(self) -> None:
         id_rs = read_text("crates/fullmag-quantities/src/id.rs")
         catalog_rs = read_text("crates/fullmag-quantities/src/catalog.rs")
         registry_rs = read_text("crates/fullmag-quantities/src/registry.rs")
         dataset_rs = read_text("crates/fullmag-api/src/schemas/materialized_dataset.rs")
         runner_q_rs = read_text("crates/fullmag-runner/src/quantities.rs")
 
-        self.assertIn("const CATALOG: [QuantitySpec; 83] = [", catalog_rs)
+        self.assertIn("const CATALOG: [QuantitySpec; QuantityId::ALL.len()] = [", catalog_rs)
         for variant, wire_name in NEW_QUANTITY_VARIANTS:
             self.assertRegex(id_rs, rf"\b{variant}\b", f"id.rs missing variant {variant}")
             self.assertIn(f'"{wire_name}"', id_rs, f"id.rs missing wire name {wire_name}")
@@ -80,7 +83,7 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
             )
 
         # Eps and Sigma switched to TensorField and TensorFieldProvider
-        for tensor_id in ("QuantityId::Eps", "QuantityId::Sigma"):
+        for tensor_id in ("QuantityId::Eps", "QuantityId::Sigma", "QuantityId::GlStrain", "QuantityId::Pk1Stress", "QuantityId::Pk2Stress"):
             match = re.search(rf"id:\s*{re.escape(tensor_id)},[\s\S]{{0,350}}?shape:\s*QuantityShape::(\w+),", catalog_rs)
             self.assertIsNotNone(match, f"Could not find QuantitySpec for {tensor_id}")
             self.assertEqual(match.group(1), "TensorField", f"{tensor_id} must have QuantityShape::TensorField")

@@ -55,6 +55,43 @@ pub(crate) fn is_mechanical_field_name(name: &str) -> bool {
     )
 }
 
+/// Convert FDM's engineering-shear Green-Lagrange Voigt buffer to the public
+/// tensor-shear convention shared with `eps` and the FEM snapshot API.
+pub(crate) fn convert_fdm_gl_strain_to_tensor(values: &mut [f64]) -> Result<(), RunError> {
+    if values.len() % 6 != 0 {
+        return Err(RunError {
+            message: format!(
+                "FDM gl_strain snapshot has {} values; expected a multiple of 6",
+                values.len()
+            ),
+        });
+    }
+    for cell in values.chunks_exact_mut(6) {
+        for shear in &mut cell[3..6] {
+            *shear *= 0.5;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mechanical_output_tests {
+    use super::{convert_fdm_gl_strain_to_tensor, is_mechanical_field_name};
+
+    #[test]
+    fn finite_strain_fields_are_classified_and_fdm_shear_is_public_tensor_shear() {
+        for name in ["gl_strain", "pk1_stress", "pk2_stress"] {
+            assert!(is_mechanical_field_name(name), "{name}");
+        }
+
+        let mut values = [1.0, 2.0, 3.0, 4.0, -6.0, 8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0];
+        convert_fdm_gl_strain_to_tensor(&mut values).unwrap();
+        assert_eq!(values, [1.0, 2.0, 3.0, 2.0, -3.0, 4.0, 9.0, 10.0, 11.0, 6.0, 7.0, 8.0]);
+
+        assert!(convert_fdm_gl_strain_to_tensor(&mut [0.0; 7]).is_err());
+    }
+}
+
 /// Build `PiezoelectricExecutionTelemetry` for FDM runs when piezoelectricity is active.
 pub(crate) fn build_fdm_piezo_telemetry(
     elasto_plan: &FdmElastodynamicsPlanIR,
@@ -250,18 +287,22 @@ pub(crate) fn build_mechanical_field_snapshot(
             revision: rev,
             values: rec.pressure.clone(),
         },
-        "gl_strain" => FieldSnapshot {
-            name: "gl_strain".to_string(),
-            step,
-            time,
-            solver_dt,
-            component_count: 6,
-            component_order: "xx,yy,zz,2yz,2xz,2xy".to_string(),
-            location: "cell".to_string(),
-            scope: "mech_grid".to_string(),
-            revision: rev,
-            values: FieldSnapshot::flatten_vec6(rec.gl_strain_voigt.clone()),
-        },
+        "gl_strain" => {
+            let mut values = FieldSnapshot::flatten_vec6(rec.gl_strain_voigt.clone());
+            convert_fdm_gl_strain_to_tensor(&mut values)?;
+            FieldSnapshot {
+                name: "gl_strain".to_string(),
+                step,
+                time,
+                solver_dt,
+                component_count: 6,
+                component_order: "xx,yy,zz,yz,xz,xy".to_string(),
+                location: "cell".to_string(),
+                scope: "mech_grid".to_string(),
+                revision: rev,
+                values,
+            }
+        }
         "pk2_stress" => FieldSnapshot {
             name: "pk2_stress".to_string(),
             step,

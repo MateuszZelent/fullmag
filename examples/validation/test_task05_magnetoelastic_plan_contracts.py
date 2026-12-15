@@ -1150,6 +1150,82 @@ def _build_fem_single_body_ir(
     return ir
 
 
+def test_fem_green_lagrange_magnetostriction_admission() -> None:
+    print("Running FEM Green-Lagrange/magnetostriction admission guards...")
+
+    module_gl = _build_fem_single_body_ir(include_rotation=False)
+    module_gl["elasticity_modules"][0]["kinematics"] = "green_lagrange"
+    expect_plan_err(
+        "FEM material-module Green-Lagrange with active cubic magnetostriction",
+        module_gl,
+        "green_lagrange_incompatible_with_magnetostriction",
+    )
+
+    stage_gl = _build_fem_single_body_ir(include_rotation=False)
+    stage_gl["problem_meta"].setdefault("runtime_metadata", {})["mechanical_policy"] = {
+        "kinematics": "green_lagrange",
+    }
+    expect_plan_err(
+        "FEM stage Green-Lagrange override with active magnetostriction",
+        stage_gl,
+        "green_lagrange_incompatible_with_magnetostriction",
+    )
+
+    both_gl = copy.deepcopy(module_gl)
+    both_gl["problem_meta"].setdefault("runtime_metadata", {})["mechanical_policy"] = {
+        "kinematics": "green_lagrange",
+    }
+    expect_plan_err(
+        "FEM material and stage Green-Lagrange with active magnetostriction",
+        both_gl,
+        "green_lagrange_incompatible_with_magnetostriction",
+    )
+
+    zero_law_gl = _build_fem_single_body_ir(include_rotation=False)
+    zero_law_gl["elasticity_modules"][0]["kinematics"] = "green_lagrange"
+    law = zero_law_gl["magnetoelastic_modules"][0]["law"]
+    if law["kind"] == "cubic":
+        law["b1"] = 0.0
+        law["b2"] = 0.0
+    else:
+        raise AssertionError(f"expected cubic test law, got {law}")
+    expect_plan_ok("FEM Green-Lagrange with zero magnetostriction law", zero_law_gl)
+
+    pure_mechanics_gl = _build_fem_single_body_ir(include_rotation=False)
+    pure_mechanics_gl["magnetoelastic_modules"] = []
+    pure_mechanics_gl["magnetostriction_laws"] = []
+    pure_mechanics_gl["energy_terms"] = [
+        term for term in pure_mechanics_gl.get("energy_terms", [])
+        if term.get("kind") != "magnetoelastic"
+    ]
+    pure_mechanics_gl["elasticity_modules"][0]["kinematics"] = "green_lagrange"
+    expect_plan_ok("FEM pure Green-Lagrange elasticity remains admissible", pure_mechanics_gl)
+    tensors = [
+        {"kind": "field", "name": name, "every_seconds": 1.0e-12}
+        for name in ("gl_strain", "pk1_stress", "pk2_stress")
+    ]
+    pure_mechanics_gl["study"]["sampling"]["outputs"] = tensors
+    expect_plan_ok("FEM Green-Lagrange tensor snapshots", pure_mechanics_gl)
+    linear = copy.deepcopy(pure_mechanics_gl)
+    linear["elasticity_modules"][0]["kinematics"] = "small_strain"
+    expect_plan_err("No finite-strain archive for small-strain mechanics", linear,
+                    "requires green_lagrange mechanics")
+    bad_component = copy.deepcopy(pure_mechanics_gl)
+    bad_component["study"]["sampling"]["outputs"] = [
+        {"kind": "snapshot", "field": "pk1_stress", "component": "x", "every_seconds": 1.0e-12},
+    ]
+    expect_plan_err("PK1 has nine components, not three", bad_component, "requires a full tensor")
+
+
+    small_strain = _build_fem_single_body_ir(include_rotation=False)
+    small_strain["problem_meta"].setdefault("runtime_metadata", {})["mechanical_policy"] = {
+        "kinematics": "small_strain",
+    }
+    expect_plan_ok("FEM active magnetostriction under explicit small-strain stage policy", small_strain)
+
+    print("  FEM Green-Lagrange/magnetostriction admission guards PASSED.")
+
+
 def test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu() -> None:
     print("Running Test 3: Fredholm, Tet nu policy, deferred v2.1 flags, coupled spectral, forced GPU...")
 
@@ -3233,6 +3309,7 @@ def test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm() -> None:
 def main() -> int:
     test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer()
     test_2_monolayer_plane_stress_and_spectral_solver_guards()
+    test_fem_green_lagrange_magnetostriction_admission()
     test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu()
     test_4_external_audit_p0_p1_p2_remediations()
     test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm()
