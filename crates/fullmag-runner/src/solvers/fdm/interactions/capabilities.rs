@@ -1,13 +1,51 @@
 //! FDM interaction capability rejection rules.
 
-use fullmag_ir::{FdmPlanIR, OutputIR};
+use fullmag_ir::{FdmPlanIR, OerstedRealization, OutputIR, StudyKindIR};
+
+use crate::solver_runtime::engine::FdmEngine;
+
+/// The reference RHS can combine an analytic cylinder with a prescribed
+/// uniform strain. Moving-lattice and HPC drivers have separate field paths.
+fn supports_prescribed_strain_cylinder(engine: FdmEngine, plan: &FdmPlanIR) -> bool {
+    engine == FdmEngine::CpuReference
+        && plan.mel_uniform_strain.is_some()
+        && plan.elastodynamics.is_none()
+        && plan.time_stage.study_kind == StudyKindIR::TimeEvolution
+        && plan.relaxation.is_none()
+        && plan.fixed_timestep.is_some_and(|dt| dt.is_finite() && dt > 0.0)
+        && plan.adaptive_timestep.is_none()
+        && plan.grid_certificate.as_ref().is_some_and(|grid| {
+            grid.object_ids.len() == 1 && grid.origin_m == plan.origin_m
+                && grid.counts == plan.grid.cells && grid.cell_m == plan.cell_size
+        })
+        && plan.oersted_realization == Some(OerstedRealization::InfiniteCylinder)
+        && plan.oersted_field_xyz.is_none()
+        && plan.oersted_current.is_some_and(f64::is_finite)
+        && plan.oersted_radius.is_some_and(|r| r.is_finite() && r > 0.0)
+        && plan.oersted_center.is_some_and(|c| c.into_iter().all(f64::is_finite))
+        && plan.oersted_axis.is_some_and(|a| {
+            let norm2 = a.iter().map(|x| x * x).sum::<f64>();
+            norm2.is_finite() && norm2 >= 1e-60
+        })
+        && match plan.oersted_time_dep_kind {
+            0 => true,
+            1 => plan.oersted_time_dep_freq.is_finite()
+                && plan.oersted_time_dep_phase.is_finite()
+                && plan.oersted_time_dep_offset.is_finite(),
+            2 => plan.oersted_time_dep_t_on.is_finite()
+                && plan.oersted_time_dep_t_off.is_finite()
+                && plan.oersted_time_dep_t_on < plan.oersted_time_dep_t_off,
+            _ => false,
+        }
+}
 
 pub(crate) fn unsupported_cpu_fdm_terms(
+    engine: FdmEngine,
     plan: &FdmPlanIR,
     outputs: &[OutputIR],
 ) -> Vec<&'static str> {
     let mut unsupported = Vec::new();
-    if plan.has_oersted_cylinder {
+    if plan.has_oersted_cylinder && !supports_prescribed_strain_cylinder(engine, plan) {
         unsupported.push("oersted");
     }
     if !plan.fdm_gpu_charge_transports.is_empty() {
@@ -130,7 +168,7 @@ mod tests {
         }];
 
         assert_eq!(
-            unsupported_cpu_fdm_terms(&plan, &[]),
+            unsupported_cpu_fdm_terms(FdmEngine::CpuReference, &plan, &[]),
             vec!["gpu_charge_transport"]
         );
     }

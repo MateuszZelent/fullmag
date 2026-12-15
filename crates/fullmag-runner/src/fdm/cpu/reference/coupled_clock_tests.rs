@@ -211,6 +211,14 @@ fn coupled_fdm_prescribed_strain_separates_drive_edges_from_sampling_periods() {
 
     // Drive edges are physical events even if they are separated by less than 1 as.
     let dt = 1.0e-22;
+    let plan = regional_pulse_plan(dt);
+    let outputs = [OutputIR::Field { name: "m".into(), every_seconds: 0.25 * dt }];
+    let run = execute_reference_fdm(&plan, dt, &outputs, None, None).unwrap();
+    let times = run.field_snapshots.iter().map(|frame| frame.time).collect::<Vec<_>>();
+    assert_eq!(times, [0.0, 0.25 * dt, 0.75 * dt, dt]);
+}
+
+fn regional_pulse_plan(dt: f64) -> FdmPlanIR {
     let mut plan = fixed_strain_plan(dt);
     plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
     let drive = fullmag_ir::RegionalFieldDriveIR {
@@ -233,10 +241,43 @@ fn coupled_fdm_prescribed_strain_separates_drive_edges_from_sampling_periods() {
         projection_signature: "pulse".into(),
     }];
     plan.field_drives = vec![drive];
-    let outputs = [OutputIR::Field { name: "m".into(), every_seconds: 0.25 * dt }];
-    let run = execute_reference_fdm(&plan, dt, &outputs, None, None).unwrap();
-    let times = run.field_snapshots.iter().map(|frame| frame.time).collect::<Vec<_>>();
-    assert_eq!(times, [0.0, 0.25 * dt, 0.75 * dt, dt]);
+    plan
+}
+
+fn assert_half_pulse_rotation(mut plan: FdmPlanIR, h_y: f64, dt: f64) {
+    plan.enable_exchange = false;
+    plan.enable_demag = false;
+    plan.external_field = None;
+    plan.material.damping = 0.0;
+    plan.mel_uniform_strain = Some([0.0; 6]);
+    let run = execute_reference_fdm(&plan, dt, &[], None, None).unwrap();
+    let mz = run.result.final_magnetization[0][2];
+    let expected = -(plan.gyromagnetic_ratio * h_y * dt / 2.0).sin();
+    assert!((mz - expected).abs() < 1e-12, "m_z={mz}, expected {expected}");
+}
+
+#[test]
+fn coupled_fdm_regional_pulse_delivers_the_full_spin_rotation() {
+    let dt = 2.0_f64.powi(-47);
+    assert_half_pulse_rotation(regional_pulse_plan(dt), 1.0e-3 / crate::MU0, dt);
+}
+
+#[test]
+fn coupled_fdm_cylinder_pulse_delivers_the_full_spin_rotation() {
+    let dt = 2.0_f64.powi(-47);
+    let mut plan = fixed_strain_plan(dt);
+    plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+    plan.has_oersted_cylinder = true;
+    plan.oersted_realization = Some(fullmag_ir::OerstedRealization::InfiniteCylinder);
+    plan.oersted_current = Some(2.0e-3);
+    plan.oersted_radius = Some(1.0e-8);
+    plan.oersted_center = Some([-4.0e-9, 1.0e-9, 0.0]);
+    plan.oersted_axis = Some([0.0, 0.0, 1.0]);
+    plan.oersted_time_dep_kind = 2;
+    plan.oersted_time_dep_t_on = 0.25 * dt;
+    plan.oersted_time_dep_t_off = 0.75 * dt;
+    let peak = 2.0e-3 * 5.0e-9 / (std::f64::consts::TAU * 1.0e-16);
+    assert_half_pulse_rotation(plan, peak, dt);
 }
 
 #[test]
@@ -250,15 +291,42 @@ fn coupled_fdm_prescribed_strain_observes_cylinder_pulse_edges() {
     plan.has_oersted_cylinder = true;
     plan.oersted_current = Some(2.0e-3);
     plan.oersted_radius = Some(10.0e-9);
-    plan.oersted_center = Some([-5.0e-9, 0.0, 0.0]);
+    plan.oersted_realization = Some(fullmag_ir::OerstedRealization::InfiniteCylinder);
     plan.oersted_axis = Some([0.0, 0.0, 1.0]);
     plan.oersted_time_dep_kind = 2;
     plan.oersted_time_dep_t_on = 2.25 * dt;
     plan.oersted_time_dep_t_off = 2.75 * dt;
-    let outputs = [OutputIR::Field { name: "m".into(), every_seconds: 0.25 * dt }];
-    let run = execute_reference_fdm(&plan, dt, &outputs, None, None).unwrap();
-    let times = run.field_snapshots.iter().map(|frame| frame.time).collect::<Vec<_>>();
-    assert_eq!(times, [2.0 * dt, 2.25 * dt, 2.75 * dt, 3.0 * dt]);
+    use crate::solver_runtime::engine::FdmEngine;
+    use crate::solvers::fdm::execute::execute_fdm;
+    let outputs = [OutputIR::Field { name: "H_eff".into(), every_seconds: 0.25 * dt }];
+    for origin in [[0.0; 3], [8e-9, -4e-9, 12e-9]] {
+        plan.origin_m = origin;
+        let certificate = fullmag_ir::FdmGridCertificateIR::new_with_masks(
+            origin, plan.grid.cells, plan.cell_size, 1,
+            fullmag_plan::FDM_GRID_ESTIMATED_BYTES_PER_CELL, None, &plan.region_mask,
+        ).unwrap().with_object_ids(vec!["magnet".into()]);
+        plan.grid_certificate = Some(certificate);
+        // The cell centre is 5 nm to the right of the axis in either grid.
+        plan.oersted_center = Some([origin[0] - 4.0e-9, origin[1] + 1.0e-9, origin[2]]);
+        let run = execute_fdm(FdmEngine::CpuReference, &plan, dt, &outputs, None, None).unwrap();
+        let fields = run.field_snapshots;
+        let times = fields.iter().map(|frame| frame.time).collect::<Vec<_>>();
+        assert_eq!(times, [2.0 * dt, 2.25 * dt, 2.75 * dt, 3.0 * dt]);
+        let peak = 2.0e-3_f64 * 5.0e-9 / (std::f64::consts::TAU * 1.0e-16);
+        for (frame, expected) in fields.iter().zip([0.0, peak, 0.0, 0.0]) {
+            assert!((frame.values[1] - fields[0].values[1] - expected).abs() < 1.0e-6);
+        }
+    }
+    let rejected = |engine, p: &FdmPlanIR| {
+        let err = execute_fdm(engine, p, dt, &outputs, None, None).err().unwrap();
+        assert!(err.message.contains("oersted"), "{}", err.message);
+    };
+    rejected(FdmEngine::CpuNativeHpc, &plan);
+    let mut other = plan.clone();
+    other.elastodynamics = Some(coupled_test_elastodynamics());
+    rejected(FdmEngine::CpuReference, &other);
+    plan.grid_certificate.as_mut().unwrap().object_ids.push("other".into());
+    rejected(FdmEngine::CpuReference, &plan);
 }
 
 #[test]

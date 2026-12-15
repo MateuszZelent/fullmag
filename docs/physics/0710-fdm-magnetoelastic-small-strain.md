@@ -598,12 +598,26 @@ pulse edges even below one attosecond. Advance periodic output deadlines
 directly after each accepted step. This avoids allocating one event per
 requested sample before integration begins.
 
-When a cylindrical Oersted pulse accompanies prescribed strain, include
-the two boundaries of its [half-open interval](0870-oersted-field.md) in
-the physical event list. The CPU evaluates the absolute times. CUDA
-subtracts the stage origin before evaluating the same pulse on its local
-clock. This rule does not enable adaptive CUDA with a dynamic Oersted
-source. A time evolution must advance the absolute publication clock.
+The FDM CPU reference route accepts an analytic cylinder in a fixed-step
+time evolution with one certified object and a uniform prescribed strain.
+The engine evaluates the [Oersted field](0870-oersted-field.md) at cell
+centres in local coordinates. Translate the axis point from world metres
+by subtracting the lower grid corner. For a pulse, insert the two absolute
+edges of the half-open interval into the physical event list. The field
+is present at turn-on and absent at turn-off. For a time step ending on
+an edge, evaluate the incoming right-hand side at the left limit. The
+next step and snapshots at that instant use the right limit. The same
+distinction is needed for regional rectangular pulses. With a single
+undamped spin initially along $+x$, the solution for a pulse along $+y$
+is $m_z=-\sin(\gamma_0 H_y(t_{\rm off}-t_{\rm on}))$. Check the spin
+rotation as well as the field inside and outside the wire and after
+translating the grid.
+This admission does not cover CPU native HPC, a moving elastic lattice,
+multiple objects, relaxation or adaptive stepping. The public FDM CUDA
+planner rejects time-dependent cylinders for every integrator. A prescribed
+regional magnetic pulse remains available on both devices.
+
+A time evolution must advance the absolute publication clock.
 For example, a stage of $10^{-22}$ s starting at one second cannot
 represent two distinct absolute times in binary64 and must be rejected.
 
@@ -773,6 +787,11 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_step_rk45_stage_end_v1` | Isolate a short physical RK45 endpoint from earlier accepted steps. | `source` |
 | `backends/fdm/gpu/cuda/runtime/adaptive_controller.cuh` | `evaluate_adaptive_error_policy_loop_device` | Keep the error test and proposal bounds for a single physical endpoint. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `mechanical_batch_limit` | Bound the number of advances before an observation or a terminal transaction. | `source` |
+| `crates/fullmag-engine/src/fdm/shared/terms.rs` | `FieldTime` | Distinguish the two pulse limits at one physical instant. | `source` |
+| `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `endpoint_field_time` | Evaluate incoming derivatives at the left limit in prescribed-strain integration. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `accepted_fdm_step_checkpoint_resumes_exactly_after_process_death` | Verify accepted steps and the restored absolute sampling cursor after process loss. | `test` |
+| `crates/fullmag-runner/src/solvers/fdm/interactions/capabilities.rs` | `supports_prescribed_strain_cylinder` | Admit a certified single-object analytic cylinder on fixed-step reference CPU. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `build_oersted` | Translate the cylinder axis point to grid-local coordinates in metres. | `source` |
 | `crates/fullmag-runner/src/time_events.rs` | `mechanical_cylinder_pulse` | Share the two absolute Oersted pulse boundaries across mechanical FDM paths. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `execute_cuda_fdm_impl` | Check accepted CUDA times against the endpoint and advance sampling from the actual batch time. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_outputs` | Sample coupled CUDA fields and scalars on the local solver clock. | `source` |

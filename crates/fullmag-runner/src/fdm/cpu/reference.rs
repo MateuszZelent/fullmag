@@ -428,10 +428,12 @@ fn build_oersted(plan: &FdmPlanIR) -> Option<OerstedCylinderConfig> {
     if radius <= 0.0 {
         return None;
     }
+    // The FDM engine locates cell centres relative to the lower grid corner.
+    let world_center = plan.oersted_center.unwrap_or([0.0; 3]);
     Some(OerstedCylinderConfig {
         current,
         radius,
-        center: plan.oersted_center.unwrap_or([0.0, 0.0, 0.0]),
+        center: std::array::from_fn(|axis| world_center[axis] - plan.origin_m[axis]),
         axis: plan.oersted_axis.unwrap_or([0.0, 0.0, 1.0]),
         time_dep_kind: plan.oersted_time_dep_kind,
         time_dep_freq: plan.oersted_time_dep_freq,
@@ -11932,6 +11934,20 @@ mod tests {
             ..make_test_plan()
         };
         match case {
+            "prescribed_origin" => {
+                let dt = 2.0_f64.powi(-73);
+                plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+                plan.time_stage.start_time_s = 2.0 * dt;
+                plan.fixed_timestep = Some(dt);
+                plan.mel_uniform_strain = Some([1.0e-6; 6]);
+                plan.mel_b1 = Some(1.0e6);
+                plan.mel_b2 = Some(1.0e6);
+                let outputs = vec![
+                    OutputIR::Scalar { name: "E_total".into(), every_seconds: 2.0 * dt },
+                    OutputIR::Field { name: "m".into(), every_seconds: 2.0 * dt },
+                ];
+                return (plan, outputs, 10.0 * dt);
+            }
             "heun" => {}
             "rk45" => {
                 plan.integrator = Some(IntegratorChoice::Rk45);
@@ -12045,7 +12061,7 @@ mod tests {
         }
 
         let test_root = tempfile::tempdir().expect("FDM recovery test directory");
-        for case in ["heun", "rk45", "abm3", "thermal_entropy", "relaxation"] {
+        for case in ["heun", "rk45", "abm3", "thermal_entropy", "relaxation", "prescribed_origin"] {
             let recovery_directory = test_root.path().join(format!("{case}-checkpoint"));
             std::fs::create_dir(&recovery_directory).expect("checkpoint directory");
             let child_output = test_root.path().join(format!("{case}-crashed-output"));
@@ -12143,6 +12159,13 @@ mod tests {
             let resumed_terminal = resumed.result.steps.last().expect("resumed terminal row");
             assert_eq!(resumed_terminal.step, baseline_terminal.step, "absolute step must continue for {case}");
             assert_eq!(resumed_terminal.time.to_bits(), baseline_terminal.time.to_bits(), "physical time must continue for {case}");
+            if case == "prescribed_origin" {
+                let dt = plan.fixed_timestep.unwrap();
+                assert_eq!(checkpoint_time, 5.0 * dt);
+                assert_eq!((resumed_terminal.step, resumed_terminal.time), (10, 12.0 * dt));
+                let times = resumed.result.steps.iter().map(|s| (s.step, s.time)).collect::<Vec<_>>();
+                assert_eq!(times, [(4, 6.0 * dt), (6, 8.0 * dt), (8, 10.0 * dt), (10, 12.0 * dt)]);
+            }
             if case != "relaxation" {
                 assert!(
                     resumed.result.steps.iter().all(|row| row.step > checkpoint_step),

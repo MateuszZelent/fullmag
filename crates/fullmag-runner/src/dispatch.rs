@@ -5304,7 +5304,7 @@ mod tests {
         let mut plan = fullmag_ir::FdmPlanIR::default();
         plan.has_oersted_cylinder = true;
 
-        assert_eq!(unsupported_cpu_fdm_terms(&plan, &[]), vec!["oersted"]);
+        assert_eq!(unsupported_cpu_fdm_terms(FdmEngine::CpuReference, &plan, &[]), vec!["oersted"]);
     }
 
     #[test]
@@ -5347,7 +5347,7 @@ mod tests {
         }];
 
         assert_eq!(
-            unsupported_cpu_fdm_terms(&plan, &[]),
+            unsupported_cpu_fdm_terms(FdmEngine::CpuReference, &plan, &[]),
             vec!["gpu_charge_transport"]
         );
     }

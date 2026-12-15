@@ -202,6 +202,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_prescribed_strain_checks_progress_before_rounding_the_last_step',
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_prescribed_strain_respects_adaptive_endpoint_policy',
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_prescribed_strain_separates_drive_edges_from_sampling_periods',
+             'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_regional_pulse_delivers_the_full_spin_rotation',
+             'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_cylinder_pulse_delivers_the_full_spin_rotation',
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_prescribed_strain_observes_cylinder_pulse_edges',
              'fdm::cpu::reference::tests::mixed_prescribed_energy_fields_keep_each_initial_scheduled_and_terminal_state',
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_cpu_steps_and_saves_when_horizon_equals_dt_below_old_tolerance',
@@ -230,6 +232,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                                     'native_fem_stage_autosave_initial_table_is_t0_only_and_skips_direct_minimizer',
                                     'frames_index::tests', 'regular_zarr_metadata_batches_samples',
                                     'zarr_field_sample_indexes_survive_interleaved_buffer_flushes',
+                                    'accepted_fdm_step_checkpoint_resumes_exactly_after_process_death',
                                     'mechanical_field_clock', 'field_autosave_filters_on_the_producer_clock')),
             )
         ),

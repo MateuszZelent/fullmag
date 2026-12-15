@@ -11,6 +11,30 @@ pub(crate) enum TimeEvaluationSide {
     RightLimit,
 }
 
+/// Keep the physical stage time unchanged when an incoming RHS needs the
+/// value just before a pulse switches. Continuous waveforms ignore the side.
+#[derive(Clone, Copy)]
+pub(crate) struct FieldTime {
+    pub(crate) seconds: f64,
+    pub(crate) side: TimeEvaluationSide,
+}
+
+impl From<f64> for FieldTime {
+    fn from(seconds: f64) -> Self {
+        Self { seconds, side: TimeEvaluationSide::Exact }
+    }
+}
+
+impl FieldTime {
+    pub(crate) fn pulse(self, on: f64, off: f64) -> f64 {
+        let active = match self.side {
+            TimeEvaluationSide::LeftLimit => self.seconds > on && self.seconds <= off,
+            _ => self.seconds >= on && self.seconds < off,
+        };
+        if active { 1.0 } else { 0.0 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SlonczewskiTimeExpression {
     program: fullmag_expr::TimeProgram,
@@ -96,7 +120,11 @@ pub struct RegionalFieldDriveTerm {
 
 impl RegionalFieldDriveTerm {
     pub fn multiplier_at(&self, absolute_time_s: f64) -> f64 {
-        let time = absolute_time_s - self.time_offset_s;
+        self.multiplier_at_field_time(absolute_time_s.into())
+    }
+
+    pub(crate) fn multiplier_at_field_time(&self, at: FieldTime) -> f64 {
+        let time = at.seconds - self.time_offset_s;
         let waveform = match &self.time {
             DriveTimeFunction::Expression(program) => {
                 return fullmag_expr::eval_time_program(program, time);
@@ -111,11 +139,8 @@ impl RegionalFieldDriveTerm {
                 offset,
             } => (2.0 * std::f64::consts::PI * frequency_hz * time + phase_rad).sin() + offset,
             TimeDependenceIR::Pulse { t_on, t_off } => {
-                if time >= *t_on && time < *t_off {
-                    1.0
-                } else {
-                    0.0
-                }
+                // Construct each edge on the same absolute clock as the event scheduler.
+                at.pulse(t_on + self.time_offset_s, t_off + self.time_offset_s)
             }
             TimeDependenceIR::PiecewiseLinear { points } => {
                 let Some(first) = points.first() else {

@@ -4,7 +4,7 @@
 //! across multiple files within the same crate.
 
 use crate::fdm::cpu::soa_par::{soa_for_each_mut, soa_try_fill};
-use crate::fdm::shared::terms::TimeEvaluationSide;
+use crate::fdm::shared::terms::{DriveTimeFunction, FieldTime, TimeEvaluationSide};
 use crate::vector::{add, cross, norm, scale};
 use crate::{
     AdaptiveAttemptDecision, AdaptiveAttemptReason, AdaptiveAttemptRecord, AdaptiveStepController,
@@ -1397,13 +1397,40 @@ mod adaptive_decision_tests {
 }
 
 impl ExchangeLlgProblem {
+    fn mechanical_pulse_edge(&self, time: f64) -> bool {
+        if self.terms.magnetoelastic.is_none() {
+            return false;
+        }
+        self.terms.oersted_cylinder.as_ref().is_some_and(|cfg| {
+            cfg.time_dep_kind == 2 && (time == cfg.time_dep_t_on || time == cfg.time_dep_t_off)
+        }) || self.regional_field_drives.iter().any(|drive| {
+            drive.enabled && matches!(
+                &drive.time,
+                DriveTimeFunction::Waveform(fullmag_ir::TimeDependenceIR::Pulse { t_on, t_off })
+                    if time == t_on + drive.time_offset_s || time == t_off + drive.time_offset_s
+            )
+        })
+    }
+
+    /// The scheduler splits mechanical steps at pulse edges. Sample only
+    /// incoming endpoint derivatives from the left. Accepted fields use the
+    /// exact time, and the next step starts with the newly switched source.
+    fn endpoint_field_time(&self, seconds: f64) -> FieldTime {
+        let side = if self.terms.magnetoelastic.is_some() {
+            TimeEvaluationSide::LeftLimit
+        } else {
+            TimeEvaluationSide::Exact
+        };
+        FieldTime { seconds, side }
+    }
+
     /// FSAL reuses the last stage of the accepted step as the first stage of
     /// the next one. That is exact only when the RHS at (t_{n+1}, m_{n+1}) is
     /// the same function in both steps: a time-dependent Oersted source is
     /// re-sampled per step, and Brown thermal noise is drawn per accepted step
     /// and scaled by that step's dt, so either one invalidates the reuse.
-    /// Regional drives are evaluated at t_{n+1} by the same waveform in both
-    /// places, so they keep FSAL valid.
+    /// A step starting at a mechanical pulse edge also discards the
+    /// preceding left-limit derivative before evaluating the new source.
     pub(crate) fn fsal_reuse_invalidated(&self) -> bool {
         self.terms
             .oersted_cylinder
@@ -1816,7 +1843,7 @@ impl ExchangeLlgProblem {
 
         // k2 = f(t+dt, predicted)
         self.restore_frozen_reference(&mut bufs.m_stage[..n]);
-        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], t0 + dt);
+        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], self.endpoint_field_time(t0 + dt));
         self.llg_rhs_from_fields_with_direct_torques_into(
             &bufs.m_stage[..n],
             &bufs.h_eff[..n],
@@ -1901,7 +1928,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            t0 + dt,
+            self.endpoint_field_time(t0 + dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[1]);
 
@@ -2027,7 +2054,7 @@ impl ExchangeLlgProblem {
             }
         }
         self.restore_frozen_reference(&mut bufs.m_stage[..n]);
-        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], t0 + dt);
+        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], self.endpoint_field_time(t0 + dt));
         self.llg_rhs_from_fields_with_direct_torques_into(
             &bufs.m_stage[..n],
             &bufs.h_eff[..n],
@@ -2139,7 +2166,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            t0 + dt,
+            self.endpoint_field_time(t0 + dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[3]);
 
@@ -2217,7 +2244,7 @@ impl ExchangeLlgProblem {
         };
         let n = state.magnetization.len();
         let t0 = state.time_seconds;
-        let fsal_invalidated = self.fsal_reuse_invalidated();
+        let fsal_invalidated = self.fsal_reuse_invalidated() || self.mechanical_pulse_edge(t0);
         bufs.m0[..n].copy_from_slice(&state.magnetization);
 
         loop {
@@ -2343,7 +2370,7 @@ impl ExchangeLlgProblem {
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                t0 + dt,
+                self.endpoint_field_time(t0 + dt),
             );
             self.llg_rhs_from_fields_with_direct_torques_into(
                 &bufs.m_stage[..n],
@@ -2451,7 +2478,7 @@ impl ExchangeLlgProblem {
         };
         let n = state.magnetization.len();
         let t0 = state.time_seconds;
-        let fsal_invalidated = self.fsal_reuse_invalidated();
+        let fsal_invalidated = self.fsal_reuse_invalidated() || self.mechanical_pulse_edge(t0);
         bufs.soa.m0.scatter_from_aos(&state.magnetization);
 
         loop {
@@ -2519,7 +2546,7 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + dt,
+                self.endpoint_field_time(t0 + dt),
             );
             self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[3]);
             rhs_evals.record();
@@ -2656,7 +2683,7 @@ impl ExchangeLlgProblem {
         };
         let n = state.magnetization.len();
         let t0 = state.time_seconds;
-        let fsal_invalidated = self.fsal_reuse_invalidated();
+        let fsal_invalidated = self.fsal_reuse_invalidated() || self.mechanical_pulse_edge(t0);
         bufs.m0[..n].copy_from_slice(&state.magnetization);
 
         // Dormand-Prince coefficients
@@ -2933,7 +2960,7 @@ impl ExchangeLlgProblem {
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                t0 + dt,
+                self.endpoint_field_time(t0 + dt),
             );
             self.llg_rhs_from_fields_with_direct_torques_at_time_into(
                 &bufs.m_stage[..n],
@@ -2993,7 +3020,7 @@ impl ExchangeLlgProblem {
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                t0 + dt,
+                self.endpoint_field_time(t0 + dt),
             );
             self.llg_rhs_from_fields_with_direct_torques_at_time_into(
                 &bufs.m_stage[..n],
@@ -3126,7 +3153,7 @@ impl ExchangeLlgProblem {
         };
         let n = state.magnetization.len();
         let t0 = state.time_seconds;
-        let fsal_invalidated = self.fsal_reuse_invalidated();
+        let fsal_invalidated = self.fsal_reuse_invalidated() || self.mechanical_pulse_edge(t0);
         bufs.soa.m0.scatter_from_aos(&state.magnetization);
 
         const A21: f64 = 1.0 / 5.0;
@@ -3309,7 +3336,7 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + dt,
+                self.endpoint_field_time(t0 + dt),
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
@@ -3347,7 +3374,7 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + dt,
+                self.endpoint_field_time(t0 + dt),
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
@@ -3449,7 +3476,8 @@ impl ExchangeLlgProblem {
     ) -> Result<StepReport> {
         let n = state.magnetization.len();
         let t0 = state.time_seconds;
-        let dt_changed = state.abm_history.requires_restart_for_dt(dt);
+        let dt_changed = state.abm_history.requires_restart_for_dt(dt)
+            || self.mechanical_pulse_edge(t0);
 
         // During startup, fall back to Heun to build history
         if dt_changed || !state.abm_history.is_ready() {
@@ -3487,7 +3515,7 @@ impl ExchangeLlgProblem {
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                t0 + dt,
+                self.endpoint_field_time(t0 + dt),
             );
             self.llg_rhs_from_fields_with_direct_torques_into(
                 &bufs.m_stage[..n],
@@ -3533,6 +3561,9 @@ impl ExchangeLlgProblem {
             )?;
             state.magnetization[..n].copy_from_slice(&bufs.m_stage[..n]);
             state.time_seconds = accepted_time;
+            if dt_changed {
+                state.abm_history.restart();
+            }
             state.abm_history.push_copy_from_slice(&bufs.rhs[..n], dt);
             return Ok(tag_abm3_step(
                 eval.into_step_report(accepted_time, dt, false),
@@ -3577,7 +3608,7 @@ impl ExchangeLlgProblem {
 
         // Evaluate RHS at predicted point → k[0]
         self.restore_frozen_reference(&mut bufs.m_stage[..n]);
-        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], t0 + dt);
+        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], self.endpoint_field_time(t0 + dt));
         self.llg_rhs_from_fields_with_direct_torques_into(
             &bufs.m_stage[..n],
             &bufs.h_eff[..n],
@@ -3642,7 +3673,8 @@ impl ExchangeLlgProblem {
     ) -> Result<StepReport> {
         let n = state.magnetization.len();
         let t0 = state.time_seconds;
-        let dt_changed = state.abm_history.requires_restart_for_dt(dt);
+        let dt_changed = state.abm_history.requires_restart_for_dt(dt)
+            || self.mechanical_pulse_edge(t0);
 
         if dt_changed || !state.abm_history.is_ready() {
             let mut trial_state = state.clone();
@@ -3686,7 +3718,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            t0 + dt,
+            self.endpoint_field_time(t0 + dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[0]);
 
@@ -3760,7 +3792,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            t0 + dt,
+            self.endpoint_field_time(t0 + dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[1]);
 
@@ -3839,7 +3871,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            t0 + dt,
+            self.endpoint_field_time(t0 + dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[3]);
 
@@ -3887,7 +3919,7 @@ impl ExchangeLlgProblem {
         };
         let n = state.magnetization.len();
         let t0 = state.time_seconds;
-        let fsal_invalidated = self.fsal_reuse_invalidated();
+        let fsal_invalidated = self.fsal_reuse_invalidated() || self.mechanical_pulse_edge(t0);
         bufs.soa.m0.copy_from(&state.magnetization);
 
         loop {
@@ -3955,7 +3987,7 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + dt,
+                self.endpoint_field_time(t0 + dt),
             );
             self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[3]);
             rhs_evals.record();
@@ -4083,7 +4115,7 @@ impl ExchangeLlgProblem {
         };
         let n = state.magnetization.len();
         let t0 = state.time_seconds;
-        let fsal_invalidated = self.fsal_reuse_invalidated();
+        let fsal_invalidated = self.fsal_reuse_invalidated() || self.mechanical_pulse_edge(t0);
         bufs.soa.m0.copy_from(&state.magnetization);
 
         const A21: f64 = 1.0 / 5.0;
@@ -4236,7 +4268,7 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + dt,
+                self.endpoint_field_time(t0 + dt),
             );
             self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[5]);
             rhs_evals.record();
@@ -4268,7 +4300,7 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + dt,
+                self.endpoint_field_time(t0 + dt),
             );
             self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[6]);
             rhs_evals.record();
@@ -4355,7 +4387,8 @@ impl ExchangeLlgProblem {
     ) -> Result<StepReport> {
         let n = state.magnetization.len();
         let t0 = state.time_seconds;
-        let dt_changed = state.abm_history.requires_restart_for_dt(dt);
+        let dt_changed = state.abm_history.requires_restart_for_dt(dt)
+            || self.mechanical_pulse_edge(t0);
 
         if dt_changed || !state.abm_history.is_ready() {
             let mut trial_state = state.clone();
@@ -4410,7 +4443,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            t0 + dt,
+            self.endpoint_field_time(t0 + dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[0]);
 

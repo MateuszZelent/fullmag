@@ -57,6 +57,11 @@
         "source-fdm-gpu-endpoint",
         "source-fdm-gpu-policy",
         "source-fdm-gpu-budget",
+        "source-fdm-pulse-time",
+        "source-fdm-pulse-endpoint",
+        "test-fdm-prescribed-checkpoint",
+        "source-fdm-cylinder-admission",
+        "source-fdm-cylinder-position",
         "source-fdm-cylinder-pulse",
         "source-fdm-gpu-stage",
         "source-fdm-cuda-sampling",
@@ -193,6 +198,36 @@
       "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
       "symbol": "mechanical_batch_limit",
       "responsibility": "Bound the number of advances before an observation or a terminal transaction."
+    },
+    {
+      "id": "source-fdm-pulse-time",
+      "path": "crates/fullmag-engine/src/fdm/shared/terms.rs",
+      "symbol": "FieldTime",
+      "responsibility": "Distinguish the two pulse limits at one physical instant."
+    },
+    {
+      "id": "source-fdm-pulse-endpoint",
+      "path": "crates/fullmag-engine/src/fdm/cpu/integrators.rs",
+      "symbol": "endpoint_field_time",
+      "responsibility": "Evaluate incoming derivatives at the left limit in prescribed-strain integration."
+    },
+    {
+      "id": "test-fdm-prescribed-checkpoint",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "accepted_fdm_step_checkpoint_resumes_exactly_after_process_death",
+      "responsibility": "Verify accepted steps and the restored absolute sampling cursor after process loss."
+    },
+    {
+      "id": "source-fdm-cylinder-admission",
+      "path": "crates/fullmag-runner/src/solvers/fdm/interactions/capabilities.rs",
+      "symbol": "supports_prescribed_strain_cylinder",
+      "responsibility": "Admit a certified single-object analytic cylinder on fixed-step reference CPU."
+    },
+    {
+      "id": "source-fdm-cylinder-position",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "build_oersted",
+      "responsibility": "Translate the cylinder axis point to grid-local coordinates in metres."
     },
     {
       "id": "source-fdm-cylinder-pulse",
