@@ -2832,7 +2832,20 @@ fn execute_cuda_fdm_impl(
             let interrupt_requested = live
                 .as_ref()
                 .and_then(|consumer| consumer.interrupt_requested);
-            let step = backend.step_interruptible(dt_step, interrupt_requested)?;
+            // Keep the original proposal and the physical endpoint separate.
+            // A drive can disable batching even for a prescribed-strain run.
+            let short_endpoint = output_clock.is_mechanical()
+                && plan.elastodynamics.as_ref().is_none_or(|elasto| {
+                    elasto.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain
+                })
+                && plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45)
+                && plan.adaptive_timestep.as_ref().is_some_and(|p| dt_step < p.dt_min)
+                && dt_step == until_seconds - current_time;
+            let step = if short_endpoint {
+                backend.step_single(dt, Some(until_seconds), interrupt_requested)?
+            } else {
+                backend.step_interruptible(dt_step, interrupt_requested)?
+            };
             let Some(mut stats) = resolve_interruptible_cuda_step(
                 step,
                 &mut latest_stats,

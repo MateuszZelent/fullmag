@@ -4022,6 +4022,15 @@ impl NativeFdmBackend {
         dt: f64,
         interrupt_signal: Option<&AtomicBool>,
     ) -> Result<Option<StepStats>, RunError> {
+        self.step_single(dt, None, interrupt_signal)
+    }
+
+    pub(super) fn step_single(
+        &mut self,
+        dt: f64,
+        stage_end: Option<f64>,
+        interrupt_signal: Option<&AtomicBool>,
+    ) -> Result<Option<StepStats>, RunError> {
         self.set_interrupt_signal(interrupt_signal)?;
         let mut stats = ffi::fullmag_fdm_step_stats {
             step: 0,
@@ -4050,7 +4059,14 @@ impl NativeFdmBackend {
             multilayer_pair_accumulation_count: 0,
         };
 
-        let rc = unsafe { ffi::fullmag_fdm_backend_step(self.handle, dt, &mut stats) };
+        let rc = unsafe {
+            match stage_end {
+                Some(end) => ffi::fullmag_fdm_backend_step_rk45_single_stage_end_v1(
+                    self.handle, dt, end, &mut stats,
+                ),
+                None => ffi::fullmag_fdm_backend_step(self.handle, dt, &mut stats),
+            }
+        };
         if rc == ffi::FULLMAG_FDM_ERR_INTERRUPTED {
             return Ok(None);
         }
@@ -4066,7 +4082,11 @@ impl NativeFdmBackend {
             return Err(RunError { message });
         }
         if rc != ffi::FULLMAG_FDM_OK {
-            return Err(self.last_error_or("step failed"));
+            let mut error = self.last_error_or("step failed");
+            if stage_end.is_some() && rc == ffi::FULLMAG_FDM_ERR_DT_MIN_EXHAUSTED {
+                self.append_failed_stage_end(&mut error);
+            }
+            return Err(error);
         }
 
         let adaptive_summary = self.copy_adaptive_attempt_summary()?;
@@ -4134,6 +4154,29 @@ impl NativeFdmBackend {
         self.run_adaptive_batch(proposed_dt, AdaptiveBatchBoundary::Rk45StageEnd(stage_end), None)
     }
 
+    fn append_failed_stage_end(&self, error: &mut RunError) {
+        let mut failed = std::mem::MaybeUninit::uninit();
+        let mut count = 0;
+        let copied = unsafe {
+            ffi::fullmag_fdm_backend_copy_adaptive_attempts_v1(
+                self.handle, failed.as_mut_ptr(), 1, &mut count,
+            )
+        };
+        if copied == ffi::FULLMAG_FDM_OK && count == 1 {
+            let rejected = unsafe { failed.assume_init() };
+            if rejected.decision == ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_FAILED
+                && rejected.reason == ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_DT_MIN_EXHAUSTED
+            {
+                error.message.push_str(&format!(
+                    " (terminal_rk45 dt_attempt_s={:.17e} normalized_error={:.17e} dt_next_s={:.17e})",
+                    rejected.dt_attempt_seconds,
+                    rejected.normalized_error,
+                    rejected.dt_next_seconds,
+                ));
+            }
+        }
+    }
+
     fn run_adaptive_batch(
         &mut self,
         initial_dt: f64,
@@ -4196,26 +4239,7 @@ impl NativeFdmBackend {
             if rc == ffi::FULLMAG_FDM_ERR_DT_MIN_EXHAUSTED
                 && matches!(boundary, AdaptiveBatchBoundary::Rk45StageEnd(_))
             {
-                let mut failed = std::mem::MaybeUninit::uninit();
-                let mut count = 0;
-                let copied = unsafe {
-                    ffi::fullmag_fdm_backend_copy_adaptive_attempts_v1(
-                        self.handle, failed.as_mut_ptr(), 1, &mut count,
-                    )
-                };
-                if copied == ffi::FULLMAG_FDM_OK && count == 1 {
-                    let rejected = unsafe { failed.assume_init() };
-                    if rejected.decision == ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_FAILED
-                        && rejected.reason == ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_DT_MIN_EXHAUSTED
-                    {
-                        error.message.push_str(&format!(
-                            " (terminal_rk45 dt_attempt_s={:.17e} normalized_error={:.17e} dt_next_s={:.17e})",
-                            rejected.dt_attempt_seconds,
-                            rejected.normalized_error,
-                            rejected.dt_next_seconds,
-                        ));
-                    }
-                }
+                self.append_failed_stage_end(&mut error);
             }
             return Err(error);
         }
@@ -6919,6 +6943,21 @@ mod tests {
                                 "{precision:?} {method:?} adaptive={adaptive} padding={padding} Hy={} expected={field}", v[1]);
                         }
                     }
+                    if adaptive && method == IntegratorChoice::Rk45 {
+                        let end = current + h / 512.0;
+                        let before = solver.copy_m(9).unwrap();
+                        assert!(solver.step_single(h, Some(current + h), None).is_err());
+                        assert!(solver.step_single(h / 512.0, Some(end), None).is_err());
+                        assert_eq!(solver.copy_m(9).unwrap(), before);
+                        let last = solver.step_single(h, Some(end), None).unwrap().unwrap();
+                        assert_eq!((last.step, last.time, last.dt), (4, end, end - current));
+                        assert!(last.dt_suggested.unwrap() >= h / 256.0);
+                        assert_eq!(last.rejected_attempts, 0);
+                        for v in solver.copy_m(9).unwrap() {
+                            let tol = if precision == ExecutionPrecision::Single { 1e-10 } else { 1e-13 };
+                            assert!((v[2] + theta.sin()).abs() < tol);
+                        }
+                    }
                     if adaptive {
                         let receipt = solver
                             .execution_receipt("gpu", fullmag_ir::ExecutionMode::Strict)
@@ -6927,6 +6966,9 @@ mod tests {
                         assert!(telemetry.accounting_valid);
                         assert_eq!(telemetry.graph_launch_count, 0);
                         assert_eq!(telemetry.realization, "legacy_host_readback");
+                        let measurements = receipt.adaptive_numerics.as_ref().unwrap();
+                        assert!(measurements.accounting_valid && receipt.accounting_valid);
+                        assert_eq!(measurements.decision_divergence_count, 0);
                     }
                 }
             }
@@ -6985,6 +7027,24 @@ mod tests {
             };
             replace_field(&mut prefix, 1.0e9);
             let end = h + h * 0.5;
+            let mut single = NativeFdmBackend::create(&plan).unwrap();
+            single.step(h).unwrap();
+            let saved = single.copy_m(9).unwrap();
+            replace_field(&mut single, 1.0e9);
+            let failure = single.step_single(h, Some(end), None).unwrap_err();
+            assert!(failure.message.contains("dt_min_exhausted"), "{failure:?}");
+            assert!(failure.message.contains("terminal_rk45 dt_attempt_s="), "{failure:?}");
+            assert_eq!(single.copy_m(9).unwrap(), saved);
+            let stats = single.snapshot_step_stats(plan.grid.cells).unwrap();
+            assert_eq!((stats.step, stats.time), (1, h));
+            replace_field(&mut single, 1.0e5);
+            let retry = single.step_single(h, Some(end), None).unwrap().unwrap();
+            assert_eq!((retry.step, retry.time, retry.dt), (2, end, end - h));
+            // An unbounded call must not inherit the short-step privilege.
+            assert!(single.step(end - h).is_err());
+            let stats = single.snapshot_step_stats(plan.grid.cells).unwrap();
+            assert_eq!((stats.step, stats.time), (2, end));
+
             let err = prefix.step_rk45_stage_end(h, end).unwrap_err();
             assert!(err.message.contains("dt_min_exhausted"), "{err:?}");
             assert!(err.message.contains("terminal_rk45 dt_attempt_s="), "{err:?}");

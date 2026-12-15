@@ -2666,6 +2666,13 @@ extern "C" {
         out_stats: *mut fullmag_fdm_step_stats,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_step_rk45_single_stage_end_v1(
+        handle: *mut fullmag_fdm_backend,
+        proposed_dt_seconds: f64,
+        stage_end_time_seconds: f64,
+        out_stats: *mut fullmag_fdm_step_stats,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_step_adaptive_batch_v1(
         handle: *mut fullmag_fdm_backend,
         initial_dt_seconds: f64,
@@ -4895,6 +4902,12 @@ mod tests {
             u32,
             *mut u32,
         ) -> i32 = fullmag_fdm_backend_step_adaptive_batch_v1;
+        let _single_endpoint: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            f64,
+            f64,
+            *mut fullmag_fdm_step_stats,
+        ) -> i32 = fullmag_fdm_backend_step_rk45_single_stage_end_v1;
         let _endpoint: unsafe extern "C" fn(
             *mut fullmag_fdm_backend,
             f64,

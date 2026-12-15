@@ -580,6 +580,7 @@ static void launch_dp45_adaptive_graph_step_fp32(
 
     AdaptiveDeviceControl initial{};
     initial.dt_candidate = dt;
+    initial.bounded_rk45_endpoint = ctx.single_rk45_stage_end_s > 0.0 ? 1U : 0U;
     initial.previous_error = ctx.adaptive_previous_error;
     initial.has_previous_error =
         ctx.adaptive_has_previous_error ? 1U : 0U;
@@ -587,7 +588,8 @@ static void launch_dp45_adaptive_graph_step_fp32(
     AdaptiveDeviceControl terminal{};
     ctx.trial_dt = dt;
     if (!context_launch_adaptive_step_graph(ctx, initial, terminal)) return;
-    context_record_adaptive_numerics_terminal(ctx, terminal, 4);
+    context_record_adaptive_numerics_terminal(
+        ctx, terminal, 4, ctx.single_rk45_stage_end_s > 0.0);
     ctx.adaptive_attempt_trace_count = terminal.attempt_index + 1;
     ctx.adaptive_rejected_attempts = terminal.next_rejected_attempts;
     if (poll_interrupt(ctx)) {

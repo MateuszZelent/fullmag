@@ -263,6 +263,10 @@ inline double context_step_end_time(
     if (!context_uses_mechanical_clock(ctx)) {
         return start + dt;
     }
+    if (ctx.single_rk45_stage_end_s > 0.0 && ctx.single_rk45_stage_end_s - start == dt) {
+        if (pending) *pending = {};
+        return ctx.single_rk45_stage_end_s;
+    }
     // Subtraction and addition need not round trip at a switch. Use the
     // selected boundary in weighted stages and in the committed clock.
     const auto &edges = ctx.regional_pulse_edges_s;

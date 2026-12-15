@@ -304,6 +304,24 @@
       "responsibility": "Compare a step ending at a current switch with the next step."
     },
     {
+      "id": "source-fdm-cuda-single-end",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_step_rk45_single_stage_end_v1",
+      "responsibility": "Run one interruptible subminimum RK45 endpoint without changing the configured policy."
+    },
+    {
+      "id": "source-fdm-cuda-bound",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "valid_prescribed_rk45_endpoint",
+      "responsibility": "Validate both CUDA endpoint paths against drive events and controller limits."
+    },
+    {
+      "id": "source-fdm-cuda-scalar-policy",
+      "path": "backends/fdm/gpu/cuda/runtime/reductions_fp64.cu",
+      "symbol": "adaptive_error_policy_kernel",
+      "responsibility": "Pass the one-attempt exception to device decisions and host verification."
+    },
+    {
       "id": "source-fdm-gpu-incoming",
       "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
       "symbol": "context_uses_mechanical_grid",

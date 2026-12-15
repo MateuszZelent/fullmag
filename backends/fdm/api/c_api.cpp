@@ -3727,10 +3727,36 @@ int fullmag_fdm_backend_set_stats_policy_v1(
 #endif
 }
 
-int fullmag_fdm_backend_step(
-    fullmag_fdm_backend    *handle,
-    double                  dt_seconds,
-    fullmag_fdm_step_stats *out_stats)
+#if FULLMAG_HAS_CUDA
+static bool valid_prescribed_rk45_endpoint(
+    const Context &ctx, double proposal, double target)
+{
+    const double remaining = target - ctx.current_time;
+    if (ctx.has_multilayer_plan_v2 || !ctx.adaptive_enabled ||
+        ctx.integrator != FULLMAG_FDM_INTEGRATOR_DP45 ||
+        !ctx.has_magnetoelastic || ctx.elasto_ws != nullptr || ctx.gpu_transport_rhs.active ||
+        !std::isfinite(proposal) || !std::isfinite(target) ||
+        !(proposal >= ctx.adaptive_dt_min && proposal <= ctx.adaptive_dt_max) ||
+        !(remaining > 0.0 && remaining < ctx.adaptive_dt_min) ||
+        (ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE &&
+         (remaining < std::numeric_limits<float>::min() ||
+          remaining > std::numeric_limits<float>::max()))) {
+        return false;
+    }
+    const auto crosses = [](const std::vector<double> &edges, double start, double end) {
+        const auto next = std::upper_bound(edges.begin(), edges.end(), start);
+        return next != edges.end() && *next < end;
+    };
+    return !crosses(ctx.regional_pulse_edges_s, ctx.current_time, target) &&
+           next_local_current_event(ctx, ctx.current_time) >= target;
+}
+#endif
+
+static int step_single_impl(
+    fullmag_fdm_backend *handle,
+    double dt_seconds,
+    fullmag_fdm_step_stats *out_stats,
+    const double *stage_end)
 {
 #if FULLMAG_HAS_CUDA
     if (!handle || !out_stats) return FULLMAG_FDM_ERR_INVALID;
@@ -3741,6 +3767,13 @@ int fullmag_fdm_backend_step(
     }
     const GpuStepTransportAccess step_access(*ctx);
     if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (stage_end) {
+        if (!valid_prescribed_rk45_endpoint(*ctx, dt_seconds, *stage_end)) {
+            ctx->last_error = "invalid_prescribed_rk45_stage_end";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        dt_seconds = *stage_end - ctx->current_time;
+    }
     if (dt_seconds <= 0.0) {
         ctx->last_error = "FDM step requires dt_seconds > 0";
         return FULLMAG_FDM_ERR_INVALID;
@@ -3780,12 +3813,35 @@ int fullmag_fdm_backend_step(
             *ctx, dt_seconds, trial_stats, *out_stats, receipt_solver_phase);
     }
 
+    struct ScopedEndpoint {
+        Context &ctx;
+        ~ScopedEndpoint() { ctx.single_rk45_stage_end_s = 0.0; }
+    } endpoint{*ctx};
+    ctx->single_rk45_stage_end_s = stage_end ? *stage_end : 0.0;
     return execute_single_grid_step_transaction(
         *ctx, dt_seconds, trial_stats, *out_stats, receipt_solver_phase);
 #else
-    (void)handle; (void)dt_seconds; (void)out_stats;
+    (void)handle; (void)dt_seconds; (void)out_stats; (void)stage_end;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
+}
+
+int fullmag_fdm_backend_step(
+    fullmag_fdm_backend    *handle,
+    double                  dt_seconds,
+    fullmag_fdm_step_stats *out_stats)
+{
+    return step_single_impl(handle, dt_seconds, out_stats, nullptr);
+}
+
+int fullmag_fdm_backend_step_rk45_single_stage_end_v1(
+    fullmag_fdm_backend *handle,
+    double proposed_dt_seconds,
+    double stage_end_time_seconds,
+    fullmag_fdm_step_stats *out_stats)
+{
+    return step_single_impl(
+        handle, proposed_dt_seconds, out_stats, &stage_end_time_seconds);
 }
 
 static int step_adaptive_batch_impl(
@@ -3857,14 +3913,8 @@ static int step_adaptive_batch_impl(
     }
     if (bounded_rk45_endpoint) {
         const double remaining = target_time_seconds - ctx->current_time;
-        if (ctx->integrator != FULLMAG_FDM_INTEGRATOR_DP45 ||
-            !ctx->has_magnetoelastic || ctx->elasto_ws != nullptr || max_steps != 1 ||
-            !(initial_dt_seconds >= ctx->adaptive_dt_min &&
-              initial_dt_seconds <= ctx->adaptive_dt_max) ||
-            !(remaining > 0.0 && remaining < ctx->adaptive_dt_min) ||
-            (ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE &&
-             (remaining < std::numeric_limits<float>::min() ||
-              remaining > std::numeric_limits<float>::max()))) {
+        if (max_steps != 1 ||
+            !valid_prescribed_rk45_endpoint(*ctx, initial_dt_seconds, target_time_seconds)) {
             ctx->last_error = "invalid_prescribed_rk45_stage_end";
             return FULLMAG_FDM_ERR_INVALID;
         }

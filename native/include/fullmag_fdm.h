@@ -1832,6 +1832,18 @@ int fullmag_fdm_backend_step(
     fullmag_fdm_step_stats *out_stats);
 
 /*
+ * Interruptible single-step RK45 for a prescribed-strain stage end below
+ * dt_min. Accepts a normal controller proposal and a stage-local end, never
+ * an output time or an interior drive event. The stats remain untouched on
+ * failure. Time-dependent drives retain ordinary per-stage evaluation.
+ */
+int fullmag_fdm_backend_step_rk45_single_stage_end_v1(
+    fullmag_fdm_backend *handle,
+    double proposed_dt_seconds,
+    double stage_end_time_seconds,
+    fullmag_fdm_step_stats *out_stats);
+
+/*
  * Execute a bounded, atomic batch of adaptive CUDA steps through one terminal
  * D2H/synchronization boundary. This API is valid only for stats-none,
  * single-grid RK23/RK45 configurations accepted by device-loop preflight.

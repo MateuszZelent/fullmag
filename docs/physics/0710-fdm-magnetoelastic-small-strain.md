@@ -578,8 +578,10 @@ $10^{-32}$ s is resolvable at this time and needs a second step under
 fixed stepping. The [adaptive LLG contract](0960-canonical-llg-time-domain-solver-and-qualification-contract.md)
 still governs attempts below `dt_min`. A prescribed-strain RK23 run must
 reject a remaining interval below that bound instead of extending the run.
-For RK45 the reference CPU solver and the single-grid CUDA graph for
-static prescribed strain can use one bounded terminal attempt. When
+With prescribed strain the RK45 reference CPU and single-grid CUDA
+solvers can use one bounded terminal attempt. Both a static CUDA
+batch and an interruptible CUDA step with a time-dependent magnetic
+drive must preserve the same policy. When
 the positive remainder $T-t_n$ falls below `dt_min`, evaluate it in its own
 transaction. A failed attempt restores the preceding accepted state and
 retains a single diagnostic record with the attempted interval, normalized
@@ -593,6 +595,14 @@ is double precision. A single-precision state update uses the same rounded
 FP32 timestep as an ordinary step and rejects a terminal interval outside
 the normal FP32 range. Test the final state against an ordinary step of
 the same length, including a failure after an accepted prefix.
+
+A pulse ending at $0.75h$ and a study ending at $0.755h$ leave
+$0.005h$ for the last step. If the controller minimum is $0.02h$,
+only that last step may be shorter. Pass the original proposal and the
+physical end separately to CUDA. Check that the endpoint crosses no
+intermediate switch and that the accepted clock and state reach the
+same instant. On rejection the committed prefix must remain readable.
+Check that a later ordinary call still rejects a subminimum interval.
 
 In a fixed-step prescribed-strain run, coalesce requests for intermediate
 output onto accepted states. A sampling period does not create physical
@@ -894,6 +904,9 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `rk45_interior_time` | Select the value inside the RK45 interval when a fractional stage rounds to an edge. | `source` |
 | `backends/fdm/include/context.hpp` | `context_slonczewski_time_factor` | Compare current events and stages in the same local CUDA time frame. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `prescribed_cuda_does_not_apply_current_one_ulp_early` | Compare a step ending at a current switch with the next step. | `source` |
+| `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_step_rk45_single_stage_end_v1` | Run one interruptible subminimum RK45 endpoint without changing the configured policy. | `source` |
+| `backends/fdm/api/c_api.cpp` | `valid_prescribed_rk45_endpoint` | Validate both CUDA endpoint paths against drive events and controller limits. | `source` |
+| `backends/fdm/gpu/cuda/runtime/reductions_fp64.cu` | `adaptive_error_policy_kernel` | Pass the one-attempt exception to device decisions and host verification. | `source` |
 | `backends/fdm/gpu/cuda/integrators/fsal_policy.hpp` | `context_uses_mechanical_grid` | Identify fixed mechanical steps that advance the committed grid. | `source` |
 | `backends/fdm/gpu/cuda/runtime/context.cu` | `evaluate_regional_field_drive_host_multiplier` | Apply pulse limits to host-precomputed regional multipliers. | `source` |
 | `backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh` | `regional_field_drive_multiplier` | Apply the same limits beyond the precomputed drive capacity. | `source` |

@@ -219,8 +219,10 @@ __global__ void adaptive_error_policy_kernel(
     double previous_error,
     int has_previous_error,
     uint32_t rejected_attempts,
-    int force_retry)
+    int force_retry,
+    bool bounded_rk45_endpoint)
 {
+    policy_out->bounded_rk45_endpoint = bounded_rk45_endpoint ? 1U : 0U;
     const double input_previous_error = previous_error;
     const uint32_t input_has_previous_error = has_previous_error != 0 ? 1U : 0U;
     evaluate_adaptive_error_policy_device(
@@ -245,7 +247,8 @@ __global__ void adaptive_error_policy_kernel(
         previous_error,
         has_previous_error,
         rejected_attempts,
-        force_retry);
+        force_retry,
+        bounded_rk45_endpoint);
     policy_out->decision_input_previous_error = input_previous_error;
     policy_out->decision_input_has_previous_error = input_has_previous_error;
     policy_out->last_max_norm_defect =
@@ -1185,7 +1188,8 @@ AdaptiveErrorPolicy reduce_adaptive_error_policy(
         ctx.adaptive_previous_error,
         ctx.adaptive_has_previous_error ? 1 : 0,
         ctx.adaptive_rejected_attempts,
-        force_retry);
+        force_retry,
+        ctx.single_rk45_stage_end_s > 0.0);
 
     AdaptiveDeviceControl host_control{};
     cudaError_t err = cudaMemcpyAsync(
@@ -1233,7 +1237,7 @@ AdaptiveErrorPolicy reduce_adaptive_error_policy(
     }
     if (host_control.decision != ADAPTIVE_DEVICE_DECISION_RETRY) {
         context_record_adaptive_numerics_terminal(
-            ctx, host_control, order_est);
+            ctx, host_control, order_est, ctx.single_rk45_stage_end_s > 0.0);
     }
     return policy;
 }

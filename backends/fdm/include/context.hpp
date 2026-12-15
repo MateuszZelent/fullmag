@@ -951,6 +951,8 @@ struct Context {
     fullmag_fdm_adaptive_tolerance_mode adaptive_tolerance_mode = FULLMAG_FDM_ADAPTIVE_MAX_ERROR;
     double adaptive_atol = 0.0;
     double adaptive_rtol = 0.0;
+    // Nonzero only inside a validated, single-step RK45 endpoint transaction.
+    double single_rk45_stage_end_s = 0.0;
     double adaptive_dt_min    = 1e-18;
     double adaptive_dt_max    = 1e-10;
     double adaptive_safety = 0.8;
