@@ -92,6 +92,30 @@ class FrontendRecoveryTests(unittest.TestCase):
                 self.actual = before
         self.start.assert_not_called()
 
+    def test_recognizes_v8_heap_failure_only_in_last_stopped_incarnation(self):
+        started = "2026-12-15T10:15:35.350345479Z"
+        finished = "2026-12-15T11:35:57.168600776Z"
+        for state in (self.actual, self.live):
+            state["frontend"]["State"].update(OOMKilled=False, StartedAt=started, FinishedAt=finished)
+        fatal = "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory"
+        exit_line = "frontend_dev.FrontendDevError: Next development process exited with code 0"
+        with mock.patch.object(dev, "docker_text", wraps=dev.docker_text) as read:
+            def observe(cmd, *args, **kwargs):
+                if cmd == "logs":
+                    self.assertEqual(args, ("--since", started, "--until", finished, "--tail", "96", "frontend-id"))
+                    self.assertTrue(kwargs["combined"])
+                    return output
+                return self.inspect(cmd, *args)
+            read.side_effect = observe
+            for output in (fatal, exit_line, "heap out of memory", exit_line + "\n" + fatal):
+                with self.assertRaisesRegex(dev.BuildControlError, "OOM-stopped"):
+                    self.run_recovery()
+            self.start.assert_not_called()
+            output = fatal + "\n 1: some stack frame\n" + exit_line + "\n"
+            self.run_recovery()
+            self.assertEqual(self.start_count, 1)
+            self.assertEqual(self.operation["receipt"]["frontend_oom_source"], "next-v8")
+
     def test_refuses_frontend_restarted_before_admission(self):
         self.live['frontend']['State'].update(Running=True, StartedAt='foreign-restart')
         with self.assertRaisesRegex(dev.BuildControlError, 'incarnation changed'):
