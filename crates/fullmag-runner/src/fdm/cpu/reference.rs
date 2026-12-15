@@ -63,7 +63,7 @@ use crate::scalar_metrics::{
     scalar_row_due, single_object_scalars,
 };
 use crate::schedules::{
-    advance_due_schedules, collect_field_schedules, collect_scalar_schedules, is_due, same_time,
+    collect_field_schedules, collect_scalar_schedules, same_time, FieldScheduleClock,
     OutputSchedule,
 };
 use crate::types::{
@@ -2172,13 +2172,14 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
 
     let mut scalar_schedules = collect_scalar_schedules(outputs)?;
     let mut field_schedules = collect_field_schedules(outputs)?;
-    if spin_transport.is_some() {
+    if spin_transport.is_some() || problem.terms.magnetoelastic.is_some() {
+        let clock = FieldScheduleClock::for_fdm(plan);
         let origin = plan.time_stage.start_time_s;
         for schedule in scalar_schedules.iter_mut().chain(field_schedules.iter_mut()) {
             schedule.next_time = origin;
         }
-        if origin != 0.0 && !field_schedules.is_empty() {
-            artifacts.start_field_schedule(origin, crate::schedules::FieldScheduleClock::Solver)?;
+        if clock == FieldScheduleClock::Mechanics || (origin != 0.0 && !field_schedules.is_empty()) {
+            artifacts.start_field_schedule(origin, clock)?;
         }
     }
     let mut time_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(
@@ -4115,9 +4116,10 @@ fn fdm_step_evaluation_request(
     scalar_schedules: &[OutputSchedule],
     live: Option<&LiveStepConsumer>,
 ) -> EvaluationRequest {
+    let clock = FieldScheduleClock::for_fdm(plan);
     let scalar_output_due = scalar_schedules
         .iter()
-        .any(|schedule| is_due(predicted_time, schedule.next_time));
+        .any(|schedule| clock.output_due(schedule, predicted_time));
     let relaxation_needs_energy = plan
         .relaxation
         .as_ref()
@@ -4634,12 +4636,15 @@ fn record_due_outputs_with_extra_fields_and_vortex(
     vortex_cfg: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
 ) -> Result<FieldCopyMetrics, RunError> {
     let mut copy_metrics = FieldCopyMetrics::default();
+    let clock = plan.map(FieldScheduleClock::for_fdm).unwrap_or_else(|| {
+        FieldScheduleClock::for_mechanics(problem.terms.magnetoelastic.is_some())
+    });
     let scalar_due = force_initial_scalar || scalar_schedules
         .iter()
-        .any(|schedule| is_due(state.time_seconds, schedule.next_time));
+        .any(|schedule| clock.output_due(schedule, state.time_seconds));
     let mut due_field_names = field_schedules
         .iter().enumerate()
-        .filter(|(_, schedule)| is_due(state.time_seconds, schedule.next_time))
+        .filter(|(_, schedule)| clock.output_due(schedule, state.time_seconds))
         .map(|(index, schedule)| (Some(index), schedule.name.clone()))
         .collect::<Vec<_>>();
     let has_due_fields = !due_field_names.is_empty();
@@ -4676,7 +4681,7 @@ fn record_due_outputs_with_extra_fields_and_vortex(
             );
             artifacts.record_scalar(&stats)?;
             steps.push(stats);
-            advance_due_schedules(scalar_schedules, state.time_seconds);
+            clock.advance_outputs(scalar_schedules, state.time_seconds);
         }
 
         let mut direct_fields = DirectFieldSnapshotCache::new_with_source_fields(
@@ -4701,7 +4706,7 @@ fn record_due_outputs_with_extra_fields_and_vortex(
             artifacts.record_field_snapshot(snapshot)?;
         }
         if has_due_fields {
-            advance_due_schedules(field_schedules, state.time_seconds);
+            clock.advance_outputs(field_schedules, state.time_seconds);
         }
         if let Some(stats) = steps
             .last_mut()
@@ -4734,7 +4739,7 @@ fn record_due_outputs_with_extra_fields_and_vortex(
         }
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
-        advance_due_schedules(scalar_schedules, state.time_seconds);
+        clock.advance_outputs(scalar_schedules, state.time_seconds);
     }
 
     if !due_field_names.is_empty() {
@@ -4753,7 +4758,7 @@ fn record_due_outputs_with_extra_fields_and_vortex(
             copy_metrics.add(field_metrics);
             artifacts.record_field_snapshot(snapshot)?;
         }
-        advance_due_schedules(field_schedules, state.time_seconds);
+        clock.advance_outputs(field_schedules, state.time_seconds);
     }
 
     if let Some(stats) = steps

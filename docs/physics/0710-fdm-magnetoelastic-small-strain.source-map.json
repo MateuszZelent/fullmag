@@ -42,6 +42,7 @@
       ],
       "sources": [
         "source-fdm-clock",
+        "source-fdm-prescribed-clock",
         "source-fdm-deadline",
         "source-fdm-coupled",
         "source-fdm-hpc-single",
@@ -147,6 +148,12 @@
     {"id": "C_pp_fdm", "latex": "$\\mathbf{C}_{pp}$", "meaning": "diagonal pressure compliance matrix $V_c / \\lambda_{\\text{split},c}$", "si_unit": "$\\mathrm{m^3\\,Pa^{-1}}$"}
   ],
   "sources": [
+    {
+      "id": "source-fdm-prescribed-clock",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
+      "symbol": "record_due_outputs_with_extra_fields_and_vortex",
+      "responsibility": "Use the accepted magnetic time when sampling prescribed strain and stress."
+    },
     {
       "id": "source-fdm-multi-cpu",
       "path": "crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs",

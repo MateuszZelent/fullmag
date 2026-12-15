@@ -572,6 +572,14 @@ a resumed run with a large time origin.
 For output, use the same scale bound with the current time and period $p$.
 Save the initial state, advance periodic deadlines only through the accepted
 time plus that bound, and retain the terminal field even between deadlines.
+This applies to a prescribed strain or stress as well. The magnetic field
+can change while the externally imposed deformation stays fixed. At an
+output period of two integration steps, a stage of two and a half steps
+has regular field samples at steps 0, 2 and 3. Only 0 and 2 are periodic.
+Freezing all magnetic degrees of freedom in a multilayer leaves the
+mechanical equation of motion active. A constant magnetic state alone
+cannot justify replacing a coupled time evolution by a sequence of
+observations with zero accepted steps.
 The terminal step index counts accepted advances even with sparse scalar output.
 An initialized state at step zero contributes no advance. A periodic table can
 end earlier than the terminal snapshot. When recovering an accepted clock, report
@@ -687,6 +695,7 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `record_due_outputs_with_extra_fields_and_vortex` | Use the accepted magnetic time when sampling prescribed strain and stress. | `implemented` |
 | `crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs` | `execute_reference_fdm_multilayer_with_checkpoint` | Schedule the reference multilayer magnetic and mechanical outputs. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_outputs` | Sample coupled CUDA fields and scalars on the local solver clock. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_pure_elastic_fdm_cpu` | Apply the declared mechanical step on FDM CPU. | `source` |

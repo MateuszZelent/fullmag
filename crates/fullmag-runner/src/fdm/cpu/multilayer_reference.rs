@@ -186,8 +186,10 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     checkpoint: Option<serde_json::Value>,
 ) -> Result<ExecutedRun, RunError> {
     let direct_multilayer_bb = is_multilayer_projected_gradient_bb(plan);
-    let output_clock = FieldScheduleClock::for_fdm(plan.elastodynamics.as_ref());
-    let has_bidirectional_mech = output_clock == FieldScheduleClock::Mechanics;
+    let output_clock = FieldScheduleClock::for_mechanics(plan.elastodynamics.is_some());
+    let has_bidirectional_mech = plan.elastodynamics.as_ref().is_some_and(|mechanics| {
+        mechanics.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain
+    });
     if has_bidirectional_mech {
         crate::schedules::mechanical_stage_end(0.0, until_seconds, plan.relaxation.is_some())?;
         if live.is_some() || checkpoint.is_some() {
@@ -604,7 +606,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         None
     };
 
-    if has_bidirectional_mech {
+    if output_clock == FieldScheduleClock::Mechanics {
         let start = current_time(&states);
         artifacts.start_field_schedule(start, output_clock)?;
         for schedule in scalar_schedules.iter_mut()
@@ -726,7 +728,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                         location: "sample".into(), scope: "full".into(), revision: step.saturating_add(1), values })?;
                     schedules[idx].last_sampled_time = Some(time);
                 }
-                if !force_all { advance_due_schedules(schedules, time); }
+                if !force_all { output_clock.advance_outputs(schedules, time); }
             }
             return Ok(());
         };
@@ -799,10 +801,11 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         mtj_driver.as_ref(),
         tier2_driver.as_ref(),
     )?;
-    let all_active_dofs_frozen = frozen_spins
+    // Frozen magnetic degrees of freedom do not freeze an evolving lattice.
+    let all_active_dofs_frozen = !has_bidirectional_mech && frozen_spins
         .as_ref()
         .is_some_and(fullmag_engine::FrozenSpinsState::all_active_dofs_frozen);
-    if default_scalar_trace || has_bidirectional_mech {
+    if default_scalar_trace || output_clock == FieldScheduleClock::Mechanics {
         let mut stats = make_step_stats(
             step_count,
             current_time(&states),
@@ -823,7 +826,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         );
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
-        if has_bidirectional_mech {
+        if output_clock == FieldScheduleClock::Mechanics {
             output_clock.advance_outputs(&mut scalar_schedules, current_time(&states));
         }
     }
@@ -858,7 +861,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     if !all_active_dofs_frozen {
         while current_time(&states) < until_seconds {
             let t_step_start = current_time(&states);
-            let (dt_step, coupled_endpoint) = if has_bidirectional_mech {
+            let (dt_step, coupled_endpoint) = if output_clock == FieldScheduleClock::Mechanics {
                 let Some((step, end)) =
                     crate::schedules::next_coupled_step(t_step_start, until_seconds, dt)?
                 else {
@@ -1091,7 +1094,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         let initial_time = current_time(&states);
         if scalar_schedules
             .iter()
-            .any(|schedule| is_due(initial_time, schedule.next_time))
+            .any(|schedule| output_clock.output_due(schedule, initial_time))
         {
             let mut initial_stats =
                 make_step_stats(step_count, initial_time, 0.0, 0, &initial_observables);
@@ -1107,21 +1110,20 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             );
             artifacts.record_scalar(&initial_stats)?;
             steps.push(initial_stats);
-            advance_due_schedules(&mut scalar_schedules, initial_time);
+            output_clock.advance_outputs(&mut scalar_schedules, initial_time);
         }
-        loop {
+        while current_time(&states) < until_seconds {
             let next_time = scalar_schedules
                 .iter()
                 .chain(field_schedules.iter())
+                .chain(mech_field_schedules.iter().filter(|_| plan.elastodynamics.is_some()))
+                .filter(|schedule| output_clock.output_due(schedule, until_seconds))
                 .map(|schedule| schedule.next_time)
                 .filter(|time| time.is_finite() && *time > current_time(&states))
                 .min_by(f64::total_cmp);
             let Some(next_time) = next_time else {
                 break;
             };
-            if next_time > until_seconds && !same_time(next_time, until_seconds) {
-                break;
-            }
             for state in &mut states {
                 state.time_seconds = next_time.min(until_seconds);
             }
@@ -1146,18 +1148,31 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             );
             if scalar_schedules
                 .iter()
-                .any(|schedule| is_due(time, schedule.next_time))
+                .any(|schedule| output_clock.output_due(schedule, time))
             {
                 artifacts.record_scalar(&stats)?;
                 steps.push(stats);
-                advance_due_schedules(&mut scalar_schedules, time);
+                output_clock.advance_outputs(&mut scalar_schedules, time);
             }
-            record_due_fields(
+            record_due_fields_on_clock(
                 &observables,
                 step_count,
                 time,
                 0.0,
                 &mut field_schedules,
+                &mut artifacts,
+                output_clock,
+            )?;
+            record_ml_mech_fields(
+                &mut mech_coupled,
+                &states,
+                &observables,
+                mtj_driver.as_ref(),
+                step_count,
+                time,
+                0.0,
+                &mut mech_field_schedules,
+                false,
                 &mut artifacts,
             )?;
         }
@@ -1210,7 +1225,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     );
     if !steps
         .iter()
-        .any(|step| step.step == final_stats.step && (step.time - final_stats.time).abs() <= 1e-18)
+        .any(|step| step.step == final_stats.step && step.time == final_stats.time)
     {
         artifacts.record_scalar(&final_stats)?;
         steps.push(final_stats.clone());
@@ -6192,9 +6207,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn coupled_fdm_multilayer_aligns_scalar_magnetic_and_mechanical_clocks() {
-        let dt = 1e-22;
+    fn coupled_clock_multilayer_plan(dt: f64) -> FdmMultilayerPlanIR {
         let mut plan = make_plan(false);
         plan.fixed_timestep = Some(dt);
         plan.relaxation = None;
@@ -6222,6 +6235,59 @@ mod tests {
             })
             .collect();
         plan.elastodynamics = Some(mechanics);
+        plan
+    }
+
+    #[test]
+    fn coupled_fdm_frozen_magnets_do_not_skip_the_multilayer_mechanical_clock() {
+        let dt = 1e-22;
+        let mut plan = coupled_clock_multilayer_plan(dt);
+        plan.frozen_spins = Some(frozen_spins_plan(vec![true; 32]));
+        let outputs = [
+            OutputIR::Field { name: "m".into(), every_seconds: 2.0 * dt },
+            OutputIR::Field { name: "u".into(), every_seconds: 2.0 * dt },
+        ];
+        let run = execute_reference_fdm_multilayer(&plan, 2.5 * dt, &outputs, None, None)
+            .expect("magnetic freezing must leave the elastic clock active");
+        let last = run.result.steps.last().unwrap();
+        assert_eq!((last.step, last.time), (3, 2.5 * dt));
+        let m: Vec<_> = run.field_snapshots.iter().filter(|s| s.name == "m").collect();
+        assert_eq!(m.len(), 3);
+        assert!(m.iter().all(|sample| sample.values == m[0].values));
+        let steps: Vec<_> = run.field_snapshots.iter().filter(|s| s.name == "u")
+            .map(|s| s.step).collect();
+        assert_eq!(steps, [0, 2, 3]);
+    }
+
+    #[test]
+    fn coupled_fdm_multilayer_prescribed_strain_does_not_skip_the_periodic_field() {
+        let dt = 1e-22;
+        let mut plan = coupled_clock_multilayer_plan(dt);
+        let mechanics = plan.elastodynamics.as_mut().unwrap();
+        mechanics.mode = fullmag_ir::FdmMechanicalModeIR::PrescribedStrain;
+        mechanics.loads = vec![fullmag_ir::MechanicalLoadIR::PrescribedStrain {
+            strain: [2.0e-6, -1.0e-6, -1.0e-6, 0.0, 0.0, 1.0e-6],
+        }];
+        let outputs = [
+            OutputIR::Field { name: "m".into(), every_seconds: 2.0 * dt },
+            OutputIR::Field { name: "H_mel".into(), every_seconds: 2.0 * dt },
+            OutputIR::Scalar { name: "E_total".into(), every_seconds: 2.0 * dt },
+        ];
+        let run = execute_reference_fdm_multilayer(&plan, 2.5 * dt, &outputs, None, None)
+            .expect("resolve prescribed multilayer strain");
+        for name in ["m", "H_mel"] {
+            let steps: Vec<_> = run.field_snapshots.iter()
+                .filter(|s| s.name == name).map(|s| s.step).collect();
+            assert_eq!(steps, [0, 2, 3], "{name}");
+        }
+        let steps: Vec<_> = run.result.steps.iter().map(|s| s.step).collect();
+        assert_eq!(steps, [0, 2, 3]);
+    }
+
+    #[test]
+    fn coupled_fdm_multilayer_aligns_scalar_magnetic_and_mechanical_clocks() {
+        let dt = 1e-22;
+        let plan = coupled_clock_multilayer_plan(dt);
         let period = 2.0 * dt;
         let outputs = [
             OutputIR::Field { name: "m".into(), every_seconds: period },

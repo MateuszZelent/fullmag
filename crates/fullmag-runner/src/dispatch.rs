@@ -51,7 +51,7 @@ use crate::relaxation::llg_overdamped_uses_pure_damping;
 use crate::relaxation::RelaxationEnergyPlateauWindow;
 use crate::runtime_registry::RuntimeRegistry;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-use crate::schedules::{advance_due_schedules, collect_field_schedules, OutputSchedule};
+use crate::schedules::{collect_field_schedules, FieldScheduleClock, OutputSchedule};
 pub(crate) use crate::solver_runtime::engine::{EngineResolution, FdmEngine};
 use crate::solver_runtime::fem_crossover::resolve_auto_fem_plan_device;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -4224,7 +4224,7 @@ fn record_native_fem_initial_field_snapshots(
             targets,
         )?;
     }
-    advance_due_schedules(field_schedules, current_stats.time);
+    FieldScheduleClock::for_fem(plan).advance_outputs(field_schedules, current_stats.time);
 
     Ok(())
 }
@@ -4638,6 +4638,10 @@ fn execute_native_fem(
     } else {
         ArtifactRecorder::in_memory(provenance.clone())
     };
+    let clock = FieldScheduleClock::for_fem(plan);
+    if clock == FieldScheduleClock::Mechanics {
+        artifacts.start_field_schedule(plan.time_stage.start_time_s, clock)?;
+    }
     artifacts.track_fem_field_samples(field_schedules.iter().map(|schedule| schedule.name.as_str()));
     if native_relaxation_step.is_some() && current_stats.step == 0 {
         artifacts.record_scalar(&current_stats)?;
@@ -6684,7 +6688,7 @@ mod tests {
             "initial native FEM field snapshots must mutate their schedules"
         );
         assert!(
-            helper_body.contains("advance_due_schedules(field_schedules, current_stats.time)"),
+            helper_body.contains("FieldScheduleClock::for_fem(plan).advance_outputs(field_schedules, current_stats.time)"),
             "a successful step-0 snapshot must advance the schedule before the first accepted step"
         );
     }

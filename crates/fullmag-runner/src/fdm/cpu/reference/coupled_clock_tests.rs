@@ -101,6 +101,40 @@ fn coupled_test_plan(dt: f64) -> FdmPlanIR {
 }
 
 #[test]
+fn coupled_fdm_prescribed_strain_keeps_the_first_deadline_and_the_terminal_state() {
+    let dt = 1.0e-22;
+    let end = 2.5 * dt;
+    for legacy in [false, true] {
+        let strain = [2.0e-6, -1.0e-6, -1.0e-6, 0.0, 0.0, 1.0e-6];
+        let mut plan = coupled_test_plan(dt);
+        if legacy {
+            plan.elastodynamics = None;
+            plan.mel_uniform_strain = Some(strain);
+            plan.mel_b1 = Some(1.0e6);
+            plan.mel_b2 = Some(1.0e6);
+        } else {
+            let mechanics = plan.elastodynamics.as_mut().unwrap();
+            mechanics.mode = FdmMechanicalModeIR::PrescribedStrain;
+            mechanics.loads = vec![fullmag_ir::MechanicalLoadIR::PrescribedStrain { strain }];
+        }
+        let outputs = [
+            OutputIR::Field { name: "H_eff".into(), every_seconds: 2.0 * dt },
+            OutputIR::Field { name: "m".into(), every_seconds: 1.0e-12 },
+            OutputIR::Scalar { name: "E_total".into(), every_seconds: 2.0 * dt },
+        ];
+        let run = execute_reference_fdm(&plan, end, &outputs, None, None).expect("prescribed strain");
+        let fields = |name: &str| run.field_snapshots.iter()
+            .filter(|s| s.name == name)
+            .map(|s| (s.step, s.time))
+            .collect::<Vec<_>>();
+        assert_eq!(fields("H_eff"), [(0, 0.0), (2, 2.0 * dt), (3, end)]);
+        assert_eq!(fields("m"), [(0, 0.0), (3, end)]);
+        let scalar_steps = run.result.steps.iter().map(|s| s.step).collect::<Vec<_>>();
+        assert_eq!(scalar_steps, [0, 2, 3]);
+    }
+}
+
+#[test]
 fn coupled_fdm_clock_also_preserves_the_pure_elastic_step_and_terminal_snapshot() {
     let dt = 1.0e-22;
     let mut plan = coupled_test_plan(dt);

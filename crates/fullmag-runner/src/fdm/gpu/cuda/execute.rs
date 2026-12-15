@@ -1350,6 +1350,7 @@ fn resolve_observation_policy(
 
 #[cfg(feature = "cuda")]
 fn adaptive_batch_target(
+    clock: FieldScheduleClock,
     current_time: f64,
     current_dt: f64,
     until_seconds: f64,
@@ -1359,7 +1360,7 @@ fn adaptive_batch_target(
     let mut due_now = false;
     let mut next_boundary = until_seconds;
     for schedule in scalar_schedules.iter().chain(field_schedules) {
-        if is_due(current_time, schedule.next_time) {
+        if clock.output_due(schedule, current_time) {
             due_now = true;
         } else if schedule.next_time < next_boundary {
             next_boundary = schedule.next_time;
@@ -2417,7 +2418,7 @@ fn execute_cuda_fdm_impl(
     let mut last_policy_snapshot_step: Option<u64> = Some(current_stats.step);
     let mut last_full_snapshot_step: Option<u64> =
         initial_stats_full.then_some(current_stats.step);
-    let output_clock = FieldScheduleClock::for_fdm(plan.elastodynamics.as_ref());
+    let output_clock = FieldScheduleClock::for_fdm(plan);
     if output_clock == FieldScheduleClock::Mechanics {
         // Field jobs carry the CUDA solver clock separately from their published time.
         artifacts.start_field_schedule(current_time, output_clock)?;
@@ -2548,11 +2549,20 @@ fn execute_cuda_fdm_impl(
         let mut last_live_stats_snapshot: Option<Instant> = None;
         let mut prev_fsal_saved = backend.fsal_rhs_evaluations_saved();
         while current_time < until_seconds {
-            if use_adaptive_batch {
-                if current_time + OUTPUT_TIME_TOLERANCE >= until_seconds {
-                    break;
+            let reached_end = match output_clock {
+                FieldScheduleClock::Mechanics => {
+                    crate::schedules::elastic_due_through(current_time, dt) >= until_seconds
                 }
+                FieldScheduleClock::Solver if use_adaptive_batch => is_due(current_time, until_seconds),
+                FieldScheduleClock::Solver => current_time > 0.0 && until_seconds - current_time
+                    <= (until_seconds.abs() * 1.0e-12).min(OUTPUT_TIME_TOLERANCE),
+            };
+            if reached_end {
+                break;
+            }
+            if use_adaptive_batch {
                 let (target_time, max_steps) = adaptive_batch_target(
+                    output_clock,
                     current_time,
                     dt,
                     until_seconds,
@@ -2576,7 +2586,10 @@ fn execute_cuda_fdm_impl(
                 current_time = terminal.time;
                 dt = terminal.suggested_next_dt;
 
-                let observation_due = max_steps == 1 || is_due(current_time, target_time);
+                let observation_due = max_steps == 1 || match output_clock {
+                    FieldScheduleClock::Mechanics => crate::schedules::elastic_due_through(current_time, dt) >= target_time,
+                    FieldScheduleClock::Solver => is_due(current_time, target_time),
+                };
                 if !observation_due {
                     continue;
                 }
@@ -2619,12 +2632,6 @@ fn execute_cuda_fdm_impl(
                     track_vortex_during_run,
                 )?;
                 continue;
-            }
-            if current_time > 0.0
-                && (until_seconds - current_time)
-                    <= (until_seconds.abs() * 1.0e-12).min(OUTPUT_TIME_TOLERANCE)
-            {
-                break;
             }
             if let Some(live) = live.as_mut() {
                 if let Some(display_selection) = live.display_selection.map(|get| get()) {
@@ -4023,7 +4030,7 @@ mod adaptive_batch_tests {
     #[test]
     fn due_output_forces_one_accepted_step_before_observation() {
         let (target, max_steps) =
-            adaptive_batch_target(0.0, 2.0e-15, 1.0e-11, &[schedule(0.0)], &[]);
+            adaptive_batch_target(FieldScheduleClock::Solver, 0.0, 2.0e-15, 1.0e-11, &[schedule(0.0)], &[]);
 
         assert_eq!(target, 2.0e-15);
         assert_eq!(max_steps, 1);
@@ -4062,7 +4069,7 @@ mod adaptive_batch_tests {
         assert_eq!(scalar[0].next_time, scalar[0].every_seconds);
 
         let (target, max_steps) =
-            adaptive_batch_target(0.0, 2.0e-15, 1.0e-11, &scalar, &[]);
+            adaptive_batch_target(FieldScheduleClock::Solver, 0.0, 2.0e-15, 1.0e-11, &scalar, &[]);
         assert_eq!(target, scalar[0].every_seconds);
         assert_eq!(max_steps, 64);
     }
@@ -4100,15 +4107,29 @@ mod adaptive_batch_tests {
         let scalar = schedule(8.0e-12);
         let field = schedule(5.0e-12);
         let (target, max_steps) =
-            adaptive_batch_target(2.0e-12, 2.0e-15, 1.0e-11, &[scalar], &[field]);
+            adaptive_batch_target(FieldScheduleClock::Solver, 2.0e-12, 2.0e-15, 1.0e-11, &[scalar], &[field]);
 
         assert_eq!(target, 5.0e-12);
         assert_eq!(max_steps, 64);
     }
 
     #[test]
+    fn prescribed_adaptive_batch_respects_short_output_intervals() {
+        let clock = FieldScheduleClock::for_fdm(&FdmPlanIR {
+            mel_uniform_strain: Some([1.0e-6; 6]),
+            ..FdmPlanIR::default()
+        });
+        let field = OutputSchedule {
+            every_seconds: 2.0e-22,
+            ..schedule(2.0e-22)
+        };
+        let (target, max_steps) = adaptive_batch_target(clock, 0.0, 3.0e-22, 4.0e-22, &[], &[field]);
+        assert_eq!((target, max_steps), (2.0e-22, 64));
+    }
+
+    #[test]
     fn batch_without_outputs_targets_stage_end() {
-        let (target, max_steps) = adaptive_batch_target(2.0e-12, 2.0e-15, 1.0e-11, &[], &[]);
+        let (target, max_steps) = adaptive_batch_target(FieldScheduleClock::Solver, 2.0e-12, 2.0e-15, 1.0e-11, &[], &[]);
 
         assert_eq!(target, 1.0e-11);
         assert_eq!(max_steps, 64);

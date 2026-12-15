@@ -292,7 +292,7 @@ pub(crate) fn capture_initial_cuda_fields(
     capture_ledger: &mut CudaFieldCaptureLedger,
     artifacts: &mut ArtifactRecorder,
 ) -> Result<(), RunError> {
-    let clock = FieldScheduleClock::for_fdm(plan.elastodynamics.as_ref());
+    let clock = FieldScheduleClock::for_fdm(plan);
     let mut due_field_names = Vec::new();
     append_unique_field_names(
         &mut due_field_names,
@@ -407,7 +407,7 @@ pub(crate) fn record_cuda_initial_scalar(
     steps: &mut Vec<StepStats>,
     artifacts: &mut ArtifactRecorder,
 ) -> Result<(), RunError> {
-    let clock = FieldScheduleClock::for_fdm(plan.elastodynamics.as_ref());
+    let clock = FieldScheduleClock::for_fdm(plan);
     let output_ir_due = scalar_schedules
         .iter()
         .any(|schedule| clock.output_due(schedule, stats.time));
@@ -439,7 +439,7 @@ pub(crate) fn record_cuda_due_outputs(
     gpu_transport: Option<&mut GpuM1TransportSession<NativeGpuM1TransportAbi>>,
     track_vortex: bool,
 ) -> Result<(), RunError> {
-    let clock = FieldScheduleClock::for_fdm(plan.elastodynamics.as_ref());
+    let clock = FieldScheduleClock::for_fdm(plan);
     let output_ir_due = scalar_schedules
         .iter()
         .any(|schedule| clock.output_due(schedule, stats.time));
@@ -577,7 +577,7 @@ pub(crate) fn record_cuda_final_outputs(
     gpu_transport: Option<&mut GpuM1TransportSession<NativeGpuM1TransportAbi>>,
     track_vortex: bool,
 ) -> Result<(), RunError> {
-    let clock = FieldScheduleClock::for_fdm(plan.elastodynamics.as_ref());
+    let clock = FieldScheduleClock::for_fdm(plan);
     let Some(latest_stats) = latest_stats else {
         return Ok(());
     };
@@ -614,7 +614,6 @@ pub(crate) fn record_cuda_final_outputs(
             .filter(|schedule| {
                 is_direct_minimizer
                     || clock == FieldScheduleClock::Mechanics
-                    || plan.mel_uniform_strain.is_some()
                     || schedule
                         .last_sampled_time
                         .map(|time| !same_time(time, latest_stats.time))

@@ -299,12 +299,21 @@ pub(crate) enum FieldScheduleClock {
 }
 
 impl FieldScheduleClock {
-    pub(crate) fn for_fdm(mechanics: Option<&fullmag_ir::FdmElastodynamicsPlanIR>) -> Self {
-        if mechanics.is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain) {
-            Self::Mechanics
-        } else {
-            Self::Solver
-        }
+    pub(crate) fn for_mechanics(active: bool) -> Self {
+        if active { Self::Mechanics } else { Self::Solver }
+    }
+
+    pub(crate) fn for_fdm(plan: &fullmag_ir::FdmPlanIR) -> Self {
+        // Both the legacy uniform and the material-resolved prescribed loads
+        // change magnetic observables even without evolving the displacement.
+        Self::for_mechanics(plan.elastodynamics.is_some() || plan.mel_uniform_strain.is_some())
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    pub(crate) fn for_fem(plan: &fullmag_ir::FemPlanIR) -> Self {
+        Self::for_mechanics(
+            plan.relaxation.is_none() && (plan.mechanics.is_some() || plan.magnetoelastic.is_some()),
+        )
     }
 
     pub(crate) fn output_due(self, schedule: &OutputSchedule, time_s: f64) -> bool {
