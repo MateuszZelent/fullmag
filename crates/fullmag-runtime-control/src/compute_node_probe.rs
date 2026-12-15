@@ -732,25 +732,19 @@ pub fn validate_native_runtime_readiness_for_host(host: &HostRuntimeReadiness) -
     Ok(())
 }
 
-/// Probe the CPU lane of the full native FEM build when no CUDA device is
-/// visible. This profile is deliberately separate from the GPU readiness
-/// contract: it never manufactures a GPU inventory or a GPU capability.
-pub fn probe_native_fem_cpu_readiness() -> Result<HostRuntimeReadiness> {
-    let build = fullmag_build_info::identity();
-    let source_snapshot_sha256 = build.source_snapshot_sha256.to_owned();
-    let status = fullmag_runner::native_fem_gpu_status();
-    if !fullmag_runner::is_native_fem_cpu_available() || !status.cpu_available {
-        bail!(
-            "native FEM CPU ABI is unavailable: {}",
-            status.reason_cpu
-        );
+fn validate_cpu_abi(
+    status: &fullmag_runner::NativeFemGpuStatus,
+    native_cpu_available: bool,
+    verified_slurm_cpu: bool,
+) -> Result<()> {
+    if !native_cpu_available || !status.cpu_available {
+        bail!("native FEM CPU ABI is unavailable: {}", status.reason_cpu);
     }
-    if !status.built_with_mfem_stack
-        || !status.built_with_cuda_runtime
-        || !status.built_with_ceed
-    {
+    let full_stack = status.built_with_cuda_runtime && status.built_with_ceed;
+    let cpu_only = !status.built_with_cuda_runtime && !status.built_with_ceed;
+    if !status.built_with_mfem_stack || !(full_stack || (cpu_only && verified_slurm_cpu)) {
         bail!(
-            "native FEM CPU readiness requires the full MFEM/CUDA/libCEED build (mfem={}, cuda={}, ceed={})",
+            "native FEM CPU requires the full stack or a CPU-only MFEM build in a verified Slurm CPU job (mfem={}, cuda={}, ceed={})",
             status.built_with_mfem_stack,
             status.built_with_cuda_runtime,
             status.built_with_ceed,
@@ -763,7 +757,32 @@ pub fn probe_native_fem_cpu_readiness() -> Result<HostRuntimeReadiness> {
             status.resolved_gpu_index
         );
     }
+    Ok(())
+}
 
+fn checked_native_fem_cpu_status() -> Result<fullmag_runner::NativeFemGpuStatus> {
+    use fullmag_session::slurm_allocation::{self, Device};
+
+    let status = fullmag_runner::native_fem_gpu_status();
+    // A profile flag alone cannot authorize a CPU-only binary. Check the
+    // kernel job, step and cpuset here, including when revalidating a receipt.
+    let verified_slurm_cpu = if !status.built_with_cuda_runtime
+        && slurm_allocation::requested_device()? == Some(Device::Cpu)
+    {
+        slurm_allocation::host_id().context("verify Slurm CPU allocation for native FEM")?;
+        true
+    } else {
+        false
+    };
+    validate_cpu_abi(&status, fullmag_runner::is_native_fem_cpu_available(), verified_slurm_cpu)?;
+    Ok(status)
+}
+
+/// Advertise only native FEM CPU with no CUDA device or GPU compatibility entries.
+pub fn probe_native_fem_cpu_readiness() -> Result<HostRuntimeReadiness> {
+    let build = fullmag_build_info::identity();
+    let source_snapshot_sha256 = build.source_snapshot_sha256.to_owned();
+    let status = checked_native_fem_cpu_status()?;
     let runtime_identity_sha256 = native_fem_cpu_runtime_identity(
         build.git_commit,
         &source_snapshot_sha256,
@@ -787,7 +806,7 @@ pub fn probe_native_fem_cpu_readiness() -> Result<HostRuntimeReadiness> {
 }
 
 /// Revalidate either the strict GPU profile or the explicit CPU-only profile
-/// against the running full native binary.
+/// against the running native binary.
 pub fn validate_native_runtime_readiness(readiness: &HostRuntimeReadiness) -> Result<()> {
     match readiness.schema_version.as_str() {
         fullmag_session::host_resource_ledger::HOST_RUNTIME_READINESS_SCHEMA_V1 => {
@@ -809,18 +828,7 @@ fn validate_native_fem_cpu_readiness(readiness: &HostRuntimeReadiness) -> Result
     if readiness.source_snapshot_sha256 != build.source_snapshot_sha256 {
         bail!("native CPU readiness source identity differs from the running build");
     }
-    let status = fullmag_runner::native_fem_gpu_status();
-    if !fullmag_runner::is_native_fem_cpu_available()
-        || !status.cpu_available
-        || !status.built_with_mfem_stack
-        || !status.built_with_cuda_runtime
-        || !status.built_with_ceed
-    {
-        bail!("native FEM CPU ABI is no longer a valid full-build CPU lane");
-    }
-    if status.available || status.visible_cuda_device_count != 0 || status.resolved_gpu_index >= 0 {
-        bail!("native CPU readiness cannot survive a changed CUDA visibility state");
-    }
+    let status = checked_native_fem_cpu_status()?;
     let expected_runtime_identity = native_fem_cpu_runtime_identity(
         build.git_commit,
         build.source_snapshot_sha256,
@@ -2747,6 +2755,52 @@ pub fn current_host_boot_id(_now: DateTime<Utc>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cpu_status(cuda_runtime: bool, ceed: bool) -> fullmag_runner::NativeFemGpuStatus {
+        fullmag_runner::NativeFemGpuStatus {
+            built_with_mfem_stack: true,
+            built_with_cuda_runtime: cuda_runtime,
+            built_with_ceed: ceed,
+            reason_cpu: String::new(),
+            cpu_available: true,
+            available: false,
+            visible_cuda_device_count: 0,
+            requested_gpu_index: -1,
+            resolved_gpu_index: -1,
+            memory_free_bytes: 0,
+            memory_total_bytes: 0,
+            reason_gpu: String::new(),
+        }
+    }
+
+    #[test]
+    fn slurm_cpu_only_mfem_is_scoped_to_the_verified_allocation() {
+        let cpu_only = cpu_status(false, false);
+        assert!(validate_cpu_abi(&cpu_only, true, true).is_ok());
+        assert!(validate_cpu_abi(&cpu_only, true, false).is_err());
+        let full = cpu_status(true, true);
+        for verified in [false, true] {
+            assert!(validate_cpu_abi(&full, true, verified).is_ok());
+            assert!(validate_cpu_abi(&cpu_status(true, false), true, verified).is_err());
+            assert!(validate_cpu_abi(&cpu_status(false, true), true, verified).is_err());
+        }
+    }
+
+    #[test]
+    fn slurm_cpu_requires_native_mfem_and_no_visible_gpu() {
+        let status = cpu_status(false, false);
+        assert!(validate_cpu_abi(&status, false, true).is_err());
+        use fullmag_runner::NativeFemGpuStatus;
+        for invalid in [
+            NativeFemGpuStatus { built_with_mfem_stack: false, ..status.clone() },
+            NativeFemGpuStatus { cpu_available: false, ..status.clone() },
+            NativeFemGpuStatus { available: true, ..status.clone() },
+            NativeFemGpuStatus { visible_cuda_device_count: 1, ..status.clone() },
+            NativeFemGpuStatus { resolved_gpu_index: 0, ..status },
+        ] {
+            assert!(validate_cpu_abi(&invalid, true, true).is_err());
+        }
+    }
 
     fn warm_probe_fixture() -> (ComputeNodeSnapshot, HostRuntimeReadiness) {
         let now = Utc::now();

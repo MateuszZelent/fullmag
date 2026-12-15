@@ -41,6 +41,7 @@ pub fn requested_device() -> Result<Option<Device>> {
 }
 
 struct Allocation {
+    device: Device,
     id: String,
     cpuset: BTreeSet<u32>,
     cpu_millis: u64,
@@ -106,10 +107,7 @@ fn parse_ids(input: &str) -> Result<BTreeSet<u32>> {
 #[cfg(target_os = "linux")]
 fn observe(pid: Option<u32>) -> Result<Allocation> {
     use std::{env, fs, os::unix::fs::MetadataExt};
-    ensure!(
-        requested_device()?.is_some(),
-        "Slurm service was not selected"
-    );
+    let device = requested_device()?.context("Slurm service was not selected")?;
     let job = env::var("SLURM_JOB_ID").context("missing SLURM_JOB_ID")?;
     let current = fs::read_to_string("/proc/self/cgroup")?;
     let (path, unified) = membership(&current, &job)?;
@@ -154,6 +152,7 @@ fn observe(pid: Option<u32>) -> Result<Allocation> {
     );
     let digest = crate::hex_sha256(key.as_bytes());
     Ok(Allocation {
+        device,
         id: format!("{PREFIX}{job}-{}", &digest[..32]),
         cpuset,
         cpu_millis: cpus.checked_mul(1000).context("invalid Slurm CPU count")?,
@@ -176,6 +175,7 @@ pub fn host_id() -> Result<String> {
 fn check_policy(policy: &HostResourceLedgerPolicy, job: &Allocation) -> Result<()> {
     ensure!(
         policy.requires_runtime_readiness()
+            && policy.is_cpu_only_runtime_profile() == (job.device == Device::Cpu)
             && policy.host_id == job.id
             && !policy.allowed_cpu_ids.is_empty()
             && policy.allowed_cpu_ids.is_subset(&job.cpuset)
@@ -227,7 +227,8 @@ mod tests {
 
     #[test]
     fn changed_step_and_overcommitted_placements_are_refused() {
-        let job = Allocation {
+        let mut job = Allocation {
+            device: Device::Gpu,
             id: "slurm-job-105-abc".to_string(),
             cpuset: BTreeSet::from([1, 2, 8, 9]),
             cpu_millis: 4000,
@@ -250,6 +251,13 @@ mod tests {
             allowed_cpu_ids: job.cpuset.clone(),
         };
         check_policy(&policy, &job).unwrap();
+        job.device = Device::Cpu;
+        assert!(check_policy(&policy, &job).is_err());
+        policy.schema_version = crate::host_resource_ledger::HOST_RESOURCE_LEDGER_POLICY_SCHEMA_V3.into();
+        check_policy(&policy, &job).unwrap();
+        job.device = Device::Gpu;
+        assert!(check_policy(&policy, &job).is_err());
+        job.device = Device::Cpu;
         policy.allowed_cpu_ids.insert(0);
         assert!(check_policy(&policy, &job).is_err());
         policy.allowed_cpu_ids.remove(&0);
