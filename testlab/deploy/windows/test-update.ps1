@@ -60,6 +60,7 @@ require("node:http").createServer((req, res) => {
 $script:HttpsUri = [uri]"https://hub.example.org:8443/api/health"
 $script:proxyRequests = 0
 $script:realProbe = ${function:Invoke-HubHealthRequest}
+$script:writeStatus = ${function:Save-UpdateStatus}
 function Invoke-HubHealthRequest([uri]$Uri, [int]$TimeoutMs) {
     $loopback = [uri]"http://127.0.0.1:$port/api/health"
     if ($Uri -eq $script:HttpsUri) {
@@ -134,6 +135,41 @@ try {
     $queued.triggered_by = "admin"
     Set-HubUpdateTarget $queued $other
     Assert-True ($script:TargetSha -ceq $other) "Manual update did not select the remote commit"
+
+    # A bad package requires a changed release. A slow backup can recover on
+    # another commit without a change to the package. Exercise the real status writer.
+    & {
+        $statusPath = Join-Path $stagingDir "package-status.json"
+        $triggeredBy = "auto-updater"
+        $startedAtIso = [DateTime]::UtcNow.ToString("o")
+        $script:FailedTargetSha = $other
+        $script:BackupPath = $null
+        $package = Join-Path $stagingDir "package"
+        foreach ($file in @("portal\api\dist\main.js", "portal\web\dist\index.html")) {
+            $output = Join-Path $package $file
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $output))
+            [IO.File]::WriteAllText($output, "fixture")
+        }
+        function Invoke-NativeChecked { if ($failCompile) { throw "fixture compile failure" } }
+        foreach ($failCompile in @($true, $false)) {
+            $script:BuildRejected = $false
+            try {
+                Invoke-HubPackageBuild -Path $package
+                throw "Accepted an incomplete Hub package"
+            } catch {
+                $expected = if ($failCompile) { "fixture compile failure" } else { "non-portable npm workspace" }
+                if ($_.Exception.Message -notmatch $expected) { throw }
+                & $script:writeStatus -State "failed" -Finished $true
+                Assert-True ((Read-JsonSafe $statusPath).build_rejected -eq $true) "Missing build failure marker"
+            }
+        }
+        $entry = Join-Path $package "node_modules\@testlab\orchestration\dist\index.js"
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $entry))
+        [IO.File]::WriteAllText($entry, "fixture")
+        Invoke-HubPackageBuild -Path $package
+        & $script:writeStatus -State "failed" -ErrorText "Insufficient time to swap" -Finished $true
+        Assert-True (-not (Read-JsonSafe $statusPath).build_rejected) "A good package inherited an older failure"
+    }
 
     try {
         Invoke-NativeChecked { & $nodeExe -e "process.exit(-1)" } "Failed helper"
@@ -380,6 +416,7 @@ Start-Sleep -Seconds 60
         & $nodeExe -e "require('node:fs').cpSync(process.argv[1],process.argv[2],{recursive:true})" $PreparedBuild $appNextDir
         if ($LASTEXITCODE) { throw "Copy of the test build failed" }
         Confirm-StagedHub -Path $appNextDir
+        Reset-HubStagingPermissions -Path $appNextDir
         [IO.File]::WriteAllText((Join-Path $appNextDir ".hub-build.json"), (@{commit_sha=$new} | ConvertTo-Json))
     } else {
         New-TestRelease $appNextDir $new

@@ -550,6 +550,73 @@ describe("FullMagValid Hub Self-Update controller & strict admin API security", 
     }
   });
 
+  it("does not rebuild the same rejected Hub package after an unrelated merge", async () => {
+    const fx = createTestHubFixture();
+    try {
+      const failed = prepareAutoLaunch(fx);
+      const installed = fx.controller.getInstalledCommitSha()!;
+      const head = "c".repeat(40);
+      writeFileSync(fx.statusFilePath, JSON.stringify({
+        state: "failed", target_sha: failed, failed_target_sha: failed, build_rejected: true,
+      }));
+      fx.store.upsertRemoteRef({ ref_name: "master", ref_kind: "branch", commit_sha: head, source: "github_api" });
+      fx.store.upsertCommitDiff({
+        base_sha: installed, head_sha: head, status: "ahead", ahead_by: 2, behind_by: 0,
+        changed_files: ["testlab/portal/api/src/hub-updater.ts", "apps/control-room/src/home.tsx"], source: "github_api",
+      });
+
+      // The installed-to-head diff still contains the previous update.
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      const pair = { base_sha: failed, head_sha: head };
+      assert.deepEqual(fx.controller.getPendingGitComparisons(), [pair]);
+      fx.store.upsertCommitDiff({
+        ...pair, status: "unknown", ahead_by: 1, behind_by: 0,
+        changed_files: ["testlab/package.json"], source: "github_api",
+      });
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      assert.deepEqual(fx.controller.getPendingGitComparisons(), [pair]);
+      fx.store.upsertCommitDiff({
+        ...pair, status: "ahead", ahead_by: 1, behind_by: 0,
+        changed_files: ["apps/control-room/src/home.tsx"], source: "provisioner_git",
+      });
+      const snap = fx.controller.getStatus();
+      assert.equal(snap.update_available, true);
+      assert.equal(snap.auto_update_eligible, false);
+      assert.match(snap.update_reason, /testlab.*ręcznie/);
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, false);
+      assert.deepEqual(fx.triggeredTasks, []);
+      await fx.controller.triggerUpdate("admin");
+      assert.deepEqual(fx.triggeredTasks, ["FullMagValid-Updater"]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("can recover on a later commit after a slow backup leaves too little time to swap", async () => {
+    const fx = createTestHubFixture();
+    try {
+      const failed = prepareAutoLaunch(fx);
+      writeFileSync(fx.statusFilePath, JSON.stringify({
+        state: "failed", target_sha: failed, failed_target_sha: failed, error: "Insufficient time for rollback",
+      }));
+      assert.equal((await fx.controller.maybeAutoUpdate()).reason, "previously_failed_sha");
+      const head = "c".repeat(40);
+      fx.store.upsertRemoteRef({ ref_name: "master", ref_kind: "branch", commit_sha: head, source: "github_api" });
+      fx.store.upsertCommitDiff({
+        base_sha: fx.controller.getInstalledCommitSha()!, head_sha: head, status: "ahead", ahead_by: 2, behind_by: 0,
+        changed_files: ["testlab/portal/api/src/hub-updater.ts", "apps/control-room/src/home.tsx"], source: "github_api",
+      });
+      fx.store.upsertCommitDiff({
+        base_sha: failed, head_sha: head, status: "ahead", ahead_by: 1, behind_by: 0,
+        changed_files: ["apps/control-room/src/home.tsx"], source: "github_api",
+      });
+      assert.equal((await fx.controller.maybeAutoUpdate()).triggered, true);
+      assert.deepEqual(fx.triggeredTasks, ["FullMagValid-Updater"]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it("does not automatically redeploy a rolled-back Hub after unrelated commits", async () => {
     const targetBranch = "release/hub";
     const fx = createTestHubFixture({ targetBranch });
