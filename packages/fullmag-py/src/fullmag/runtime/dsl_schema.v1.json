@@ -18983,7 +18983,7 @@
           "validation": "required for `\"prescribed_stress\"`; length 6 (Voigt)"
         }
       ],
-      "summary": "External mechanical load.",
+      "summary": "Uniform load applied to all mechanical domains in global coordinates.",
       "surface": [
         "study",
         "flat",
@@ -24793,6 +24793,21 @@
           "required": false,
           "unit": "1",
           "validation": "Positive integer"
+        },
+        {
+          "annotation": "MechanicalLayoutLiteral | None",
+          "choices": [
+            "lebedev_4grid"
+          ],
+          "choices_ref": "SUPPORTED_MECHANICAL_LAYOUTS",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Four staggered grids for quasistatics or Verlet dynamics",
+          "name": "mechanical_layout",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.mechanical_layout`",
+          "required": false,
+          "validation": "`lebedev_4grid` for 3D small strain"
         }
       ],
       "summary": "Energy minimization study that drives the system toward a (meta)stable",
@@ -29715,6 +29730,35 @@
           "required": false,
           "unit": "1",
           "validation": "strictly positive integer when provided"
+        },
+        {
+          "annotation": "MechanicalLayoutLiteral | None",
+          "choices": [
+            "lebedev_4grid"
+          ],
+          "choices_ref": "SUPPORTED_MECHANICAL_LAYOUTS",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Four staggered grids for quasistatics or Verlet dynamics",
+          "name": "mechanical_layout",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.mechanical_layout`",
+          "required": false,
+          "validation": "`lebedev_4grid` for 3D small strain"
+        },
+        {
+          "annotation": "float | None",
+          "control": "scientific_number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "max": 1.0,
+          "meaning": "High-frequency spectral radius of generalized alpha, default 0.8",
+          "min": 0.0,
+          "name": "rho_inf",
+          "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.rho_inf`",
+          "required": false,
+          "unit": "1",
+          "validation": "Finite and between 0 and 1 inclusive"
         }
       ],
       "summary": "Construct a Fullmag TimeEvolution model object.",
@@ -37605,6 +37649,19 @@
           "required": false
         },
         {
+          "annotation": "MechanicalLayoutLiteral | None",
+          "choices": [
+            "lebedev_4grid"
+          ],
+          "choices_ref": "SUPPORTED_MECHANICAL_LAYOUTS",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Use lebedev_4grid for small-strain mechanics on the reference FDM CPU in 3D.",
+          "name": "mechanical_layout",
+          "required": false
+        },
+        {
           "annotation": "Literal['small_strain', 'green_lagrange'] | None",
           "choices": [
             "small_strain",
@@ -38032,6 +38089,31 @@
           "name": "mechanical_dt",
           "required": false,
           "unit": "s"
+        },
+        {
+          "annotation": "MechanicalLayoutLiteral | None",
+          "choices": [
+            "lebedev_4grid"
+          ],
+          "choices_ref": "SUPPORTED_MECHANICAL_LAYOUTS",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Use lebedev_4grid for small-strain mechanics on the reference FDM CPU in 3D.",
+          "name": "mechanical_layout",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "scientific_number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "max": 1.0,
+          "meaning": "High-frequency spectral radius for FEM generalized-alpha elastodynamics. The default is 0.8.",
+          "min": 0.0,
+          "name": "rho_inf",
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "Literal['small_strain', 'green_lagrange'] | None",
@@ -43349,7 +43431,7 @@
           "unit": "1"
         }
       ],
-      "summary": "Attach an MTJ interface, tunnel barrier, coupling, or external circuit.",
+      "summary": "Attach an MTJ component, mechanical interface, or external mechanical load.",
       "surface": [
         "study",
         "build_fn"
@@ -50856,6 +50938,21 @@
           "required": false
         },
         {
+          "annotation": "MechanicalLayoutLiteral | None",
+          "choices": [
+            "lebedev_4grid"
+          ],
+          "choices_ref": "SUPPORTED_MECHANICAL_LAYOUTS",
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Four staggered grids for quasistatics or Verlet dynamics",
+          "name": "mechanical_layout",
+          "problem_ir": "problem_meta.runtime_metadata.mechanical_policy.mechanical_layout",
+          "required": false,
+          "validation": "`lebedev_4grid` for 3D small strain"
+        },
+        {
           "annotation": "Literal['small_strain', 'green_lagrange'] | None",
           "choices": [
             "small_strain",
@@ -52538,7 +52635,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:274",
+      "description": "Promoted choices from fullmag/world.py:278",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -52582,7 +52679,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:271",
+      "description": "Promoted choices from fullmag/world.py:275",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -52660,7 +52757,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:475",
+      "description": "Promoted choices from fullmag/model/study.py:500",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "labels": {
         "hdf5": "HDF5 Archive",
@@ -52674,7 +52771,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:474",
+      "description": "Promoted choices from fullmag/model/study.py:499",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "labels": {
         "continuous": "Continuous Timeline",
@@ -52840,7 +52937,7 @@
       ]
     },
     "SUPPORTED_FIELD_ORIENTATION_PRESETS": {
-      "description": "Promoted choices from fullmag/model/study.py:360",
+      "description": "Promoted choices from fullmag/model/study.py:385",
       "id": "SUPPORTED_FIELD_ORIENTATION_PRESETS",
       "labels": {
         "in_plane_x": "In-Plane (+x)",
@@ -52856,7 +52953,7 @@
       ]
     },
     "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:175",
+      "description": "Promoted choices from fullmag/model/study.py:200",
       "id": "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES",
       "labels": {
         "include_both": "Include Both",
@@ -52870,7 +52967,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS": {
-      "description": "Promoted choices from fullmag/model/study.py:222",
+      "description": "Promoted choices from fullmag/model/study.py:247",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -52888,7 +52985,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS": {
-      "description": "Promoted choices from fullmag/model/study.py:210",
+      "description": "Promoted choices from fullmag/model/study.py:235",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -52914,7 +53011,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:378",
+      "description": "Promoted choices from fullmag/model/study.py:403",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
       "labels": {
         "major_loop": "Major Hysteresis Loop",
@@ -52930,7 +53027,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS": {
-      "description": "Promoted choices from fullmag/model/study.py:371",
+      "description": "Promoted choices from fullmag/model/study.py:396",
       "id": "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS",
       "labels": {
         "as_authored": "As Authored",
@@ -52948,7 +53045,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES": {
-      "description": "Promoted choices from fullmag/model/study.py:366",
+      "description": "Promoted choices from fullmag/model/study.py:391",
       "id": "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES",
       "labels": {
         "easy_axis": "Easy Axis",
@@ -52962,7 +53059,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:384",
+      "description": "Promoted choices from fullmag/model/study.py:409",
       "id": "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES",
       "labels": {
         "branch_only": "Branch Only",
@@ -52976,7 +53073,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION": {
-      "description": "Promoted choices from fullmag/model/study.py:389",
+      "description": "Promoted choices from fullmag/model/study.py:414",
       "id": "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION",
       "labels": {
         "every_n": "Every N",
@@ -53042,7 +53139,7 @@
       ]
     },
     "SUPPORTED_MAGNETOSTATIC_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:172",
+      "description": "Promoted choices from fullmag/model/study.py:197",
       "id": "SUPPORTED_MAGNETOSTATIC_BCS",
       "labels": {
         "floquet_airbox": "Floquet-Bloch Airbox",
@@ -53055,6 +53152,16 @@
         "open",
         "open_airbox_k0",
         "periodic_airbox_k0"
+      ]
+    },
+    "SUPPORTED_MECHANICAL_LAYOUTS": {
+      "description": "Promoted choices from fullmag/model/study.py:73",
+      "id": "SUPPORTED_MECHANICAL_LAYOUTS",
+      "labels": {
+        "lebedev_4grid": "Lebedev 4grid"
+      },
+      "values": [
+        "lebedev_4grid"
       ]
     },
     "SUPPORTED_MECHANICAL_SCHEMES": {
@@ -53092,7 +53199,7 @@
       ]
     },
     "SUPPORTED_MODAL_STORAGE_PROFILES": {
-      "description": "Promoted choices from fullmag/model/outputs.py:738",
+      "description": "Promoted choices from fullmag/model/outputs.py:743",
       "id": "SUPPORTED_MODAL_STORAGE_PROFILES",
       "labels": {
         "qualification": "Qualification",
@@ -53152,7 +53259,7 @@
       ]
     },
     "SUPPORTED_SATURATION_FAILURE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:206",
+      "description": "Promoted choices from fullmag/model/study.py:231",
       "id": "SUPPORTED_SATURATION_FAILURE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -53164,7 +53271,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO": {
-      "description": "Promoted choices from fullmag/model/study.py:182",
+      "description": "Promoted choices from fullmag/model/study.py:207",
       "id": "SUPPORTED_SETTLE_APPLIES_TO",
       "labels": {
         "all_points": "All Points",
@@ -53190,7 +53297,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS": {
-      "description": "Promoted choices from fullmag/model/study.py:193",
+      "description": "Promoted choices from fullmag/model/study.py:218",
       "id": "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS",
       "labels": {
         "all_points": "All Points",
@@ -53220,7 +53327,7 @@
       ]
     },
     "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:176",
+      "description": "Promoted choices from fullmag/model/study.py:201",
       "id": "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -53236,7 +53343,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA": {
-      "description": "Promoted choices from fullmag/model/study.py:197",
+      "description": "Promoted choices from fullmag/model/study.py:222",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA",
       "labels": {
         "energy_delta_below": "Energy Delta Below",
@@ -53256,7 +53363,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS": {
-      "description": "Promoted choices from fullmag/model/study.py:205",
+      "description": "Promoted choices from fullmag/model/study.py:230",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS",
       "labels": {
         "all_of": "All Of",
@@ -53268,7 +53375,7 @@
       ]
     },
     "SUPPORTED_SPIN_WAVE_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:171",
+      "description": "Promoted choices from fullmag/model/study.py:196",
       "id": "SUPPORTED_SPIN_WAVE_BCS",
       "labels": {
         "floquet": "Floquet",
@@ -53286,7 +53393,7 @@
       ]
     },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
-      "description": "Promoted choices from fullmag/model/study.py:414",
+      "description": "Promoted choices from fullmag/model/study.py:439",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
       "labels": {
         "dt": "Dt",
@@ -53390,7 +53497,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:262",
+      "description": "Promoted choices from fullmag/world.py:266",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -53412,7 +53519,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:273",
+      "description": "Promoted choices from fullmag/world.py:277",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -53432,7 +53539,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:272",
+      "description": "Promoted choices from fullmag/world.py:276",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -53448,7 +53555,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:261",
+      "description": "Promoted choices from fullmag/world.py:265",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -53753,6 +53860,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "b97856001231aa52792cf1121445aff5c2794df19a84d852495e3169c0b5f358",
+  "schema_sha256": "64e5f8768ef70b94472b71dbbd377ecfbf4ca03aba5b54759abbf81bd6fadc31",
   "schema_version": "dsl_schema.v1"
 }

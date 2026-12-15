@@ -4188,6 +4188,10 @@ class Problem:
                 mech_policy["newton_atol"] = self.study.newton_atol
             if self.study.load_steps is not None:
                 mech_policy["load_steps"] = self.study.load_steps
+            if self.study.mechanical_layout is not None:
+                mech_policy["mechanical_layout"] = self.study.mechanical_layout
+            if self.study.rho_inf is not None:
+                mech_policy["rho_inf"] = self.study.rho_inf
             if mech_policy:
                 runtime_metadata["mechanical_policy"] = mech_policy
         elif isinstance(self.study, Relaxation):
@@ -4204,6 +4208,8 @@ class Problem:
                 mech_policy["newton_atol"] = self.study.newton_atol
             if self.study.load_steps is not None:
                 mech_policy["load_steps"] = self.study.load_steps
+            if self.study.mechanical_layout is not None:
+                mech_policy["mechanical_layout"] = self.study.mechanical_layout
             if mech_policy:
                 runtime_metadata["mechanical_policy"] = mech_policy
         effective_study_pipeline = _normalize_study_pipeline_value(study_pipeline)

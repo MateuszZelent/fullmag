@@ -267,7 +267,7 @@ from .structure import (
     RegionTextureOverride,
     VoronoiParameterField,
 )
-from .study import AntennaFieldSolve, BiasCurrentSweep, FieldOnly, Eigenmodes, FemEigenSolverPolicy, FieldAutosave, FloquetBC, FrequencyResponse, FrequencyResponseSolverPolicy, GammaResponseAnalysis, IvSweep, NonlinearAutoOscillator, NonlinearDispersion, NonlinearFrequencyResponse, PalcContinuationPolicy, WaveguideOrbit, PeriodicBC, RelaxStop, Relaxation, RfFrequencySweep, SpatialRfProfile, StageAutosave, TableAutosave, TimeEvolution, FieldOrientation, MeasurementAxis, HysteresisAngularVariant, HysteresisAngularFamily, SaturationProbe, HysteresisStorage, MinorLoop, FieldSegment, PiecewiseFieldSchedule, FieldWindow, AdaptiveRefinement, SettleStep, RelaxStep, MinimizeStep, DynamicsSettleStep, SettleBranch, SettlePipeline, SettleTree, Hysteresis
+from .study import AntennaFieldSolve, BiasCurrentSweep, FieldOnly, Eigenmodes, FemEigenSolverPolicy, FieldAutosave, FloquetBC, FrequencyResponse, FrequencyResponseSolverPolicy, GammaResponseAnalysis, IvSweep, MechanicalLayoutLiteral, NonlinearAutoOscillator, NonlinearDispersion, NonlinearFrequencyResponse, PalcContinuationPolicy, WaveguideOrbit, PeriodicBC, RelaxStop, Relaxation, RfFrequencySweep, SpatialRfProfile, StageAutosave, SUPPORTED_MECHANICAL_LAYOUTS, TableAutosave, TimeEvolution, FieldOrientation, MeasurementAxis, HysteresisAngularVariant, HysteresisAngularFamily, SaturationProbe, HysteresisStorage, MinorLoop, FieldSegment, PiecewiseFieldSchedule, FieldWindow, AdaptiveRefinement, SettleStep, RelaxStep, MinimizeStep, DynamicsSettleStep, SettleBranch, SettlePipeline, SettleTree, Hysteresis, lebedev
 from .study import DispersiveNep, FiniteKResponseAnalysis, FloquetStability
 from .eigen import (
     BiasFieldSweep,
@@ -462,6 +462,9 @@ __all__ = [
     "RegionMaterialOverride",
     "RegionTextureOverride",
     "Relaxation",
+    "MechanicalLayoutLiteral",
+    "SUPPORTED_MECHANICAL_LAYOUTS",
+    "lebedev",
     "RuntimeSelection",
     "Pulse",
     "SincPulse",

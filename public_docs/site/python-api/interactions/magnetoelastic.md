@@ -96,8 +96,11 @@ Pass `mechanics="none"` to disable mechanics explicitly.
 | `study.stages.add_run.mechanics` | `str \| None` | `None` | $1$ | `"none"`, `"prescribed_strain"`, `"quasistatic"`, or `"elastodynamics"` | mechanical coupling mode for a run stage | FDM/FEM CPU/GPU: validated (FP64) | `study.mechanics` |
 | `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `"auto"`, `"verlet"`, `"imex_z"`, `"implicit_hht"`, `"generalized_alpha"`, or `"central_difference"` | elastodynamics time integrator | FDM: `auto`, `verlet`, `imex_z`, `implicit_hht`. FEM: `auto`, `generalized_alpha`, `central_difference`. | `problem_meta.runtime_metadata.mechanical_policy.mechanical_scheme` |
 | `study.stages.add_run.mechanical_dt` | `float \| None` | `None` | $\mathrm{s}$ | finite positive when supplied | explicit/implicit mechanical step override | FDM/FEM CPU/GPU: validated (FP64) | `study.mechanics.mechanical_dt` |
+| `study.stages.add_run.mechanical_layout` | `str \| None` | `None` | $1$ | `lebedev_4grid` for 3D small strain | Four staggered grids for quasistatics or Verlet dynamics | FDM reference CPU | `problem_meta.runtime_metadata.mechanical_policy.mechanical_layout` |
+| `study.stages.add_run.rho_inf` | `float \| None` | `None` | $1$ | Finite and between 0 and 1 inclusive | High-frequency spectral radius of generalized alpha, default 0.8 | FEM CPU and GPU | `problem_meta.runtime_metadata.mechanical_policy.rho_inf` |
 | `study.stages.add_relax.mechanics` | `str \| None` | `None` | $1$ | `"none"`, `"prescribed_strain"`, or `"quasistatic"` | mechanical coupling mode for a relax stage | FDM/FEM CPU/GPU: validated (FP64) | `study.mechanics` |
 | `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | finite positive scalar | relative residual tolerance for quasistatic equilibrium | FDM/FEM CPU/GPU: validated (FP64) | `study.mechanics.picard_tolerance` |
+| `study.stages.add_relax.mechanical_layout` | `str \| None` | `None` | $1$ | `lebedev_4grid` for 3D small strain | Four staggered grids for quasistatics or Verlet dynamics | FDM reference CPU | `problem_meta.runtime_metadata.mechanical_policy.mechanical_layout` |
 | `study.stages.add_eigenmodes.include_mechanics` | `bool \| None` | `None` | $1$ | boolean requiring active elasticity | enable coupled magnon–polaron eigenproblem | FDM/FEM CPU/GPU: validated (FP64) | `study.include_mechanics` |
 | `study.stages.add_frequency_response.include_mechanics` | `bool \| None` | `None` | $1$ | boolean requiring active elasticity | enable coupled driven harmonic response | FDM/FEM CPU/GPU: validated (FP64) | `study.include_mechanics` |
 | `magnet` | `str` | `required` | $1$ | non-empty magnet link | legacy v1 magnetic object link | FDM/FEM CPU/GPU: legacy Mode 1 IR | `magnet` |
@@ -243,6 +246,14 @@ See {doc}`../../examples/magnetoelastic/index`,
 
 (python-api-interactions-magnetoelastic-limitations)=
 ## Limitations and Control Room
+
+For coupled FEM with nonzero magnetostriction, use small strain.
+Green–Lagrange FEM can solve the elastic problem without this coupling.
+A nominal traction applied to a surface differs from a uniform prescribed
+stress throughout the volume. The latter is unavailable in finite-strain FEM.
+The exported `pk1_stress` is the elastic first Piola tensor, with all nine
+components in row-major order. Applied stress and other forcing terms must
+be included separately when checking the total traction.
 
 Coupled elastodynamics, spectral magnon–polarons, piezoelectric Gauss-law solves, compliant
 Schoenberg interfaces (`fm.SchoenbergInterface` via `study.mechanical_interfaces`), finite-strain

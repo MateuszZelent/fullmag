@@ -2566,6 +2566,9 @@ def _relax_stage_kwargs_direct(
     relax_mech_solver = _text(stage.get("mechanical_solver"))
     if relax_mech_solver and relax_mech_solver != "auto":
         kwargs["mechanical_solver"] = relax_mech_solver
+    relax_mechanical_layout = _text(stage.get("mechanical_layout"))
+    if relax_mechanical_layout:
+        kwargs["mechanical_layout"] = relax_mechanical_layout
     relax_kin = _text(stage.get("kinematics"))
     if relax_kin:
         kwargs["kinematics"] = relax_kin
@@ -3136,7 +3139,7 @@ def _apply_stage(
                 "fixed_timestep", "dt", "adaptive_timestep", "dt_initial", "dt_min",
                 "dt_max", "max_err", "max_error", "demag_interval_s", "field_refresh",
                 "gamma", "g", "autosave", "table_autosave", "mechanics",
-                "elastic_rtol", "mechanical_solver", "kinematics",
+                "elastic_rtol", "mechanical_solver", "mechanical_layout", "kinematics",
                 "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
                 "constraints",
             },
@@ -3188,7 +3191,8 @@ def _apply_stage(
                 "dt_initial", "dt_min", "dt_max", "max_err", "demag_interval_s",
                 "gamma", "g", "autosave", "sampling", "mechanics",
                 "mechanical_scheme", "mechanical_solver", "elastic_rtol", "mechanical_dt",
-                "kinematics", "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
+                "mechanical_layout", "rho_inf", "kinematics", "newton_max_iterations",
+                "newton_rtol", "newton_atol", "load_steps",
                 "constraints",
             },
         )
@@ -3324,6 +3328,12 @@ def _apply_stage(
         run_mech_dt = _finite_number(stage.get("mechanical_dt"))
         if run_mech_dt is not None:
             run_kwargs["mechanical_dt"] = run_mech_dt
+        run_mechanical_layout = _text(stage.get("mechanical_layout"))
+        if run_mechanical_layout:
+            run_kwargs["mechanical_layout"] = run_mechanical_layout
+        rho_inf = _finite_number(stage.get("rho_inf"))
+        if rho_inf is not None:
+            run_kwargs["rho_inf"] = rho_inf
         run_kin = _text(stage.get("kinematics"))
         if run_kin:
             run_kwargs["kinematics"] = run_kin

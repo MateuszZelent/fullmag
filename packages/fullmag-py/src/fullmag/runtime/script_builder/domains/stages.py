@@ -1891,12 +1891,24 @@ def _render_stages(
             relax_mech_solver = _override_string(
                 stage_override, "mechanical_solver", study.mechanical_solver
             ) or study.mechanical_solver
+            relax_mechanical_layout = (
+                None
+                if "mechanical_layout" in stage_override
+                and stage_override["mechanical_layout"] is None
+                else _override_string(
+                    stage_override, "mechanical_layout", study.mechanical_layout
+                )
+            )
             if relax_mechanics is not None:
                 call_parts.append(f"mechanics={_py_repr(relax_mechanics)}")
                 if relax_elastic_rtol is not None and relax_elastic_rtol != 1e-10:
                     call_parts.append(f"elastic_rtol={_py_float_roundtrip(relax_elastic_rtol)}")
             if relax_mech_solver != "auto":
                 call_parts.append(f"mechanical_solver={_py_repr(relax_mech_solver)}")
+            if relax_mechanical_layout is not None:
+                call_parts.append(
+                    f"mechanical_layout={_py_repr(relax_mechanical_layout)}"
+                )
             relax_kin = stage_override.get("kinematics", study.kinematics)
             if relax_kin is not None:
                 call_parts.append(f"kinematics={_py_repr(relax_kin)}")
@@ -2002,6 +2014,15 @@ def _render_stages(
             )
             run_elastic_rtol = _override_number(stage_override, "elastic_rtol", study.elastic_rtol)
             run_mech_dt = _override_number(stage_override, "mechanical_dt", study.mechanical_dt)
+            run_mechanical_layout = (
+                None
+                if "mechanical_layout" in stage_override
+                and stage_override["mechanical_layout"] is None
+                else _override_string(
+                    stage_override, "mechanical_layout", study.mechanical_layout
+                )
+            )
+            run_rho_inf = _override_number(stage_override, "rho_inf", study.rho_inf)
             if run_mechanics is not None:
                 run_parts.append(f"mechanics={_py_repr(run_mechanics)}")
                 if run_mechanics == "quasistatic" and run_elastic_rtol is not None and run_elastic_rtol != 1e-10:
@@ -2012,6 +2033,12 @@ def _render_stages(
                 run_parts.append(f"mechanical_solver={_py_repr(run_mech_solver)}")
             if run_mech_dt is not None:
                 run_parts.append(f"mechanical_dt={_py_float_roundtrip(run_mech_dt)}")
+            if run_mechanical_layout is not None:
+                run_parts.append(
+                    f"mechanical_layout={_py_repr(run_mechanical_layout)}"
+                )
+            if run_rho_inf is not None:
+                run_parts.append(f"rho_inf={_py_float_roundtrip(run_rho_inf)}")
             run_kin = stage_override.get("kinematics", study.kinematics)
             if run_kin is not None:
                 run_parts.append(f"kinematics={_py_repr(run_kin)}")
@@ -3423,7 +3450,7 @@ def emit_stages(
     active_solver: dict[str, object] = dict(base_solver)
 
     for index, raw_stage in enumerate(enabled):
-        stage = dict(raw_stage)
+        stage = normalize_stage_mechanics_fields(raw_stage)
         kind = str(stage.get("kind") or "relax").strip().lower()
         if kind == "relaxation":
             kind = "relax"
@@ -3998,6 +4025,9 @@ def emit_stages(
             r_mech_solver = _text_value(stage.get("mechanical_solver"))
             if r_mech_solver and r_mech_solver != "auto" and is_study:
                 r_kwargs.append(("mechanical_solver", r_mech_solver))
+            r_mechanical_layout = _text_value(stage.get("mechanical_layout"))
+            if r_mechanical_layout and is_study:
+                r_kwargs.append(("mechanical_layout", r_mechanical_layout))
             if is_study:
                 r_kin = _text_value(stage.get("kinematics"))
                 if r_kin:
@@ -4091,6 +4121,12 @@ def emit_stages(
             mech_solver = _text_value(stage.get("mechanical_solver"))
             if mech_solver and mech_solver != "auto":
                 run_kwargs.append(("mechanical_solver", mech_solver))
+            mechanical_layout = _text_value(stage.get("mechanical_layout"))
+            if mechanical_layout:
+                run_kwargs.append(("mechanical_layout", mechanical_layout))
+            rho_inf = _number_or_none(stage.get("rho_inf"))
+            if rho_inf is not None:
+                run_kwargs.append(("rho_inf", rho_inf))
             el_rtol = _number_or_none(stage.get("elastic_rtol"))
             if el_rtol is not None and mechanics == "quasistatic":
                 run_kwargs.append(("elastic_rtol", el_rtol))
@@ -4420,6 +4456,9 @@ def _scene_relax_stage_kwargs(
     relax_mech_solver = _text_value(stage.get("mechanical_solver"))
     if relax_mech_solver and relax_mech_solver != "auto":
         kwargs["mechanical_solver"] = relax_mech_solver
+    relax_mechanical_layout = _text_value(stage.get("mechanical_layout"))
+    if relax_mechanical_layout:
+        kwargs["mechanical_layout"] = relax_mechanical_layout
     relax_kin = _text_value(stage.get("kinematics"))
     if relax_kin:
         kwargs["kinematics"] = relax_kin
@@ -4448,6 +4487,7 @@ def _render_scene_stage_bootstrap(
     source_preparation_assets=None,
 ) -> list[str]:
     """Compatibility helper retained until Plan D retires direct test imports."""
+    stage = normalize_stage_mechanics_fields(stage)
     kind = str(stage.get("kind") or "relax").strip().lower()
     stage_id_value = stage.get("stage_id")
     stage_id = (
@@ -4492,7 +4532,7 @@ def _render_scene_stage_bootstrap(
                 "fixed_timestep", "dt", "adaptive_timestep", "dt_initial", "dt_min",
                 "dt_max", "max_err", "max_error", "demag_interval_s", "field_refresh",
                 "gamma", "g", "autosave", "table_autosave", "mechanics",
-                "elastic_rtol", "mechanical_solver", "kinematics",
+                "elastic_rtol", "mechanical_solver", "mechanical_layout", "kinematics",
                 "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
             },
         )
@@ -4518,7 +4558,7 @@ def _render_scene_stage_bootstrap(
                 "until_seconds", "integrator", "fixed_timestep", "adaptive_timestep",
                 "dt_initial", "dt_min", "dt_max", "max_err", "demag_interval_s",
                 "gamma", "g", "autosave", "sampling", "mechanics",
-                "mechanical_scheme", "mechanical_solver", "elastic_rtol", "mechanical_dt",
+                "mechanical_scheme", "mechanical_solver", "mechanical_layout", "rho_inf", "elastic_rtol", "mechanical_dt",
                 "kinematics", "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
             },
         )
@@ -4539,6 +4579,12 @@ def _render_scene_stage_bootstrap(
         run_mech_solver = _text_value(stage.get("mechanical_solver"))
         if run_mech_solver and run_mech_solver != "auto":
             kwargs["mechanical_solver"] = run_mech_solver
+        run_mechanical_layout = _text_value(stage.get("mechanical_layout"))
+        if run_mechanical_layout:
+            kwargs["mechanical_layout"] = run_mechanical_layout
+        run_rho_inf = _finite_number(stage.get("rho_inf"))
+        if run_rho_inf is not None:
+            kwargs["rho_inf"] = run_rho_inf
         run_elastic_rtol = _finite_number(stage.get("elastic_rtol"))
         if run_elastic_rtol is not None and run_mechanics == "quasistatic":
             kwargs["elastic_rtol"] = run_elastic_rtol
@@ -4577,7 +4623,7 @@ def _render_scene_stage_bootstrap(
                 "max_steps", "max_relaxation_time_s", "integrator", "fixed_timestep",
                 "adaptive_timestep", "dt_initial", "dt_min", "dt_max", "max_err",
                 "demag_interval_s", "gamma", "g", "autosave", "table_autosave",
-                "mechanics", "elastic_rtol", "mechanical_solver", "kinematics",
+                "mechanics", "elastic_rtol", "mechanical_solver", "mechanical_layout", "kinematics",
                 "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
             },
         )

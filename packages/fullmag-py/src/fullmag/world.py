@@ -191,6 +191,8 @@ from fullmag.model.study import (
     NonlinearFrequencyResponse,
     _normalize_floquet_arc_step_selector,
     _normalize_floquet_modulation_q_grid,
+    _normalize_optional_mechanical_layout,
+    _normalize_optional_rho_inf,
     _validate_floquet_waveguide_q_grid,
     PalcContinuationPolicy,
     WaveguideOrbit,
@@ -207,6 +209,7 @@ from fullmag.model.study import (
     SpatialRfProfile,
     GammaResponseAnalysis,
     FiniteKResponseAnalysis,
+    MechanicalLayoutLiteral,
     RelaxStop,
     Relaxation,
     SaturationProbe,
@@ -4157,6 +4160,7 @@ class RelaxStageSpec:
     mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
     elastic_rtol: float = 1e-10
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
+    mechanical_layout: MechanicalLayoutLiteral | None = None
     kinematics: Literal["small_strain", "green_lagrange"] | None = None
     newton_max_iterations: int | None = None
     newton_rtol: float | None = None
@@ -4177,6 +4181,8 @@ class RunStageSpec:
         "generalized_alpha",
     ] = "auto"
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto"
+    mechanical_layout: MechanicalLayoutLiteral | None = None
+    rho_inf: float | None = None
     elastic_rtol: float = 1e-10
     mechanical_dt: float | None = None
     kinematics: Literal["small_strain", "green_lagrange"] | None = None
@@ -4630,6 +4636,7 @@ def relax_stage(
     mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
     elastic_rtol: float = 1e-10,
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+    mechanical_layout: MechanicalLayoutLiteral | None = None,
     kinematics: Literal["small_strain", "green_lagrange"] | None = None,
     newton_max_iterations: int | None = None,
     newton_rtol: float | None = None,
@@ -4704,6 +4711,7 @@ def relax_stage(
         mechanics=mechanics,
         elastic_rtol=elastic_rtol,
         mechanical_solver=mechanical_solver,
+        mechanical_layout=_normalize_optional_mechanical_layout(mechanical_layout),
         kinematics=kinematics,
         newton_max_iterations=newton_max_iterations,
         newton_rtol=newton_rtol,
@@ -4728,6 +4736,11 @@ def run_stage(
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     elastic_rtol: float = 1e-10,
     mechanical_dt: float | None = None,
+    mechanical_layout: MechanicalLayoutLiteral | None = None,
+    rho_inf: Annotated[
+        float | None,
+        ParamMeta(unit="1", min=0.0, max=1.0, control="scientific_number"),
+    ] = None,
     kinematics: Literal["small_strain", "green_lagrange"] | None = None,
     newton_max_iterations: int | None = None,
     newton_rtol: float | None = None,
@@ -4736,6 +4749,8 @@ def run_stage(
 ) -> RunStageSpec:
     if until <= 0.0:
         raise ValueError("run_stage(until) requires a positive stop time")
+    normalized_rho_inf = _normalize_optional_rho_inf(rho_inf)
+    normalized_mechanical_layout = _normalize_optional_mechanical_layout(mechanical_layout)
     return RunStageSpec(
         until=until,
         mechanics=mechanics,
@@ -4743,6 +4758,8 @@ def run_stage(
         mechanical_solver=mechanical_solver,
         elastic_rtol=elastic_rtol,
         mechanical_dt=mechanical_dt,
+        mechanical_layout=normalized_mechanical_layout,
+        rho_inf=normalized_rho_inf,
         kinematics=kinematics,
         newton_max_iterations=newton_max_iterations,
         newton_rtol=newton_rtol,
@@ -4973,6 +4990,7 @@ def _relax_problem_from_spec(spec: RelaxStageSpec) -> Problem:
         relax_mechanics=spec.mechanics,
         relax_elastic_rtol=spec.elastic_rtol,
         relax_mechanical_solver=spec.mechanical_solver,
+        relax_mechanical_layout=spec.mechanical_layout,
         relax_kinematics=spec.kinematics,
         relax_newton_max_iterations=spec.newton_max_iterations,
         relax_newton_rtol=spec.newton_rtol,
@@ -5045,8 +5063,10 @@ def _capture_stage(
             run_mechanics=stage_spec.mechanics,
             run_mechanical_scheme=stage_spec.mechanical_scheme,
             run_mechanical_solver=stage_spec.mechanical_solver,
+            run_mechanical_layout=stage_spec.mechanical_layout,
             run_elastic_rtol=stage_spec.elastic_rtol,
             run_mechanical_dt=stage_spec.mechanical_dt,
+            run_rho_inf=stage_spec.rho_inf,
             run_kinematics=stage_spec.kinematics,
             run_newton_max_iterations=stage_spec.newton_max_iterations,
             run_newton_rtol=stage_spec.newton_rtol,
@@ -5934,6 +5954,10 @@ class StudyStagesBuilder:
             Literal["auto", "direct", "iterative"],
             ParamMeta(choices_ref="SUPPORTED_MECHANICAL_SOLVERS"),
         ] = "auto",
+        mechanical_layout: Annotated[
+            MechanicalLayoutLiteral | None,
+            ParamMeta(choices_ref="SUPPORTED_MECHANICAL_LAYOUTS"),
+        ] = None,
         kinematics: Literal["small_strain", "green_lagrange"] | None = None,
         newton_max_iterations: int | None = None,
         newton_rtol: float | None = None,
@@ -5984,6 +6008,7 @@ class StudyStagesBuilder:
                 mechanics=resolved_mechanics,
                 elastic_rtol=elastic_rtol,
                 mechanical_solver=mechanical_solver,
+                mechanical_layout=mechanical_layout,
                 kinematics=kinematics,
                 newton_max_iterations=newton_max_iterations,
                 newton_rtol=newton_rtol,
@@ -6025,6 +6050,8 @@ class StudyStagesBuilder:
         mechanical_solver = legacy_run_configuration.pop("mechanical_solver", "auto")
         elastic_rtol = legacy_run_configuration.pop("elastic_rtol", 1e-10)
         mechanical_dt = legacy_run_configuration.pop("mechanical_dt", None)
+        mechanical_layout = legacy_run_configuration.pop("mechanical_layout", None)
+        rho_inf = legacy_run_configuration.pop("rho_inf", None)
         kinematics = legacy_run_configuration.pop("kinematics", None)
         newton_max_iterations = legacy_run_configuration.pop("newton_max_iterations", None)
         newton_rtol = legacy_run_configuration.pop("newton_rtol", None)
@@ -6037,6 +6064,8 @@ class StudyStagesBuilder:
             mechanical_solver=mechanical_solver,  # type: ignore[arg-type]
             elastic_rtol=elastic_rtol,  # type: ignore[arg-type]
             mechanical_dt=mechanical_dt,  # type: ignore[arg-type]
+            mechanical_layout=mechanical_layout,  # type: ignore[arg-type]
+            rho_inf=rho_inf,  # type: ignore[arg-type]
             kinematics=kinematics,  # type: ignore[arg-type]
             newton_max_iterations=newton_max_iterations,  # type: ignore[arg-type]
             newton_rtol=newton_rtol,  # type: ignore[arg-type]
@@ -12852,6 +12881,7 @@ def _build_problem(
     relax_mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None,
     relax_elastic_rtol: float = 1e-10,
     relax_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+    relax_mechanical_layout: MechanicalLayoutLiteral | None = None,
     relax_kinematics: Literal["small_strain", "green_lagrange"] | None = None,
     relax_newton_max_iterations: int | None = None,
     relax_newton_rtol: float | None = None,
@@ -12869,6 +12899,8 @@ def _build_problem(
     run_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     run_elastic_rtol: float = 1e-10,
     run_mechanical_dt: float | None = None,
+    run_mechanical_layout: MechanicalLayoutLiteral | None = None,
+    run_rho_inf: float | None = None,
     run_kinematics: Literal["small_strain", "green_lagrange"] | None = None,
     run_newton_max_iterations: int | None = None,
     run_newton_rtol: float | None = None,
@@ -13187,6 +13219,7 @@ def _build_problem(
             mechanics=relax_mechanics,
             elastic_rtol=relax_elastic_rtol,
             mechanical_solver=relax_mechanical_solver,
+            mechanical_layout=relax_mechanical_layout,
             kinematics=relax_kinematics,
             newton_max_iterations=relax_newton_max_iterations,
             newton_rtol=relax_newton_rtol,
@@ -13397,6 +13430,8 @@ def _build_problem(
             mechanical_solver=run_mechanical_solver,
             elastic_rtol=run_elastic_rtol,
             mechanical_dt=run_mechanical_dt,
+            mechanical_layout=run_mechanical_layout,
+            rho_inf=run_rho_inf,
             kinematics=run_kinematics,
             newton_max_iterations=run_newton_max_iterations,
             newton_rtol=run_newton_rtol,

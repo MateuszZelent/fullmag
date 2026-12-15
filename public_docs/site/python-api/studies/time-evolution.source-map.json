@@ -145,6 +145,26 @@
         "problem_ir": "`study.mechanics.mechanical_dt`"
       },
       {
+        "python": "TimeEvolution.mechanical_layout",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "`lebedev_4grid` for 3D small strain",
+        "meaning": "Four staggered grids for quasistatics or Verlet dynamics",
+        "backend_support": "FDM reference CPU",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.mechanical_layout`"
+      },
+      {
+        "python": "TimeEvolution.rho_inf",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "Finite and between 0 and 1 inclusive",
+        "meaning": "High-frequency spectral radius of generalized alpha, default 0.8",
+        "backend_support": "FEM CPU and GPU",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.rho_inf`"
+      },
+      {
         "python": "TimeEvolution.kinematics",
         "type": "`Literal[\"small_strain\", \"green_lagrange\"] | None`",
         "default": "`None`",

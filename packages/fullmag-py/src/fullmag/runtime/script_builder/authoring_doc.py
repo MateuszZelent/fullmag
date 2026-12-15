@@ -259,6 +259,8 @@ def normalize_stage_mechanics_fields(stage: Mapping[str, object]) -> dict[str, o
         ("scheme", "mechanical_scheme"),
         ("mechanical_solver", "mechanical_solver"),
         ("solver", "mechanical_solver"),
+        ("mechanical_layout", "mechanical_layout"),
+        ("rho_inf", "rho_inf"),
         ("kinematics", "kinematics"),
         ("newton_max_iterations", "newton_max_iterations"),
         ("newton_rtol", "newton_rtol"),

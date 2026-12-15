@@ -2549,7 +2549,8 @@ def builder_overrides_from_scene_document(
                     key: copy.deepcopy(stage[key])
                     for key in (
                         "mechanics", "elastic_rtol", "mechanical_solver", "mechanical_scheme",
-                        "mechanical_dt", "kinematics", "newton_max_iterations", "newton_rtol",
+                        "mechanical_dt", "mechanical_layout", "rho_inf", "kinematics",
+                        "newton_max_iterations", "newton_rtol",
                         "newton_atol", "load_steps", "include_mechanics", "equilibrium_mechanics",
                         "mechanical_damping_policy", "eigen_include_mechanics",
                         "eigen_equilibrium_mechanics", "eigen_mechanical_damping_policy",

@@ -116,6 +116,26 @@
         "problem_ir": "study.mechanics.mechanical_dt"
       },
       {
+        "python": "study.stages.add_run.mechanical_layout",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`lebedev_4grid` for 3D small strain",
+        "meaning": "Four staggered grids for quasistatics or Verlet dynamics",
+        "backend_support": "FDM reference CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mechanical_policy.mechanical_layout"
+      },
+      {
+        "python": "study.stages.add_run.rho_inf",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Finite and between 0 and 1 inclusive",
+        "meaning": "High-frequency spectral radius of generalized alpha, default 0.8",
+        "backend_support": "FEM CPU and GPU",
+        "problem_ir": "problem_meta.runtime_metadata.mechanical_policy.rho_inf"
+      },
+      {
         "python": "study.stages.add_relax.mechanics",
         "type": "str | None",
         "default": "None",
@@ -134,6 +154,16 @@
         "meaning": "relative residual tolerance for quasistatic equilibrium",
         "backend_support": "FDM/FEM CPU/GPU: validated (FP64)",
         "problem_ir": "study.mechanics.picard_tolerance"
+      },
+      {
+        "python": "study.stages.add_relax.mechanical_layout",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`lebedev_4grid` for 3D small strain",
+        "meaning": "Four staggered grids for quasistatics or Verlet dynamics",
+        "backend_support": "FDM reference CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mechanical_policy.mechanical_layout"
       },
       {
         "python": "study.stages.add_eigenmodes.include_mechanics",
