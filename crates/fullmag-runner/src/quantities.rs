@@ -192,6 +192,8 @@ fn fdm_plan_enables_quantity(plan: &FdmPlanIR, id: QuantityId) -> bool {
             !plan.antenna_zeeman_masks.is_empty() || !plan.solved_antenna_drive_bases.is_empty()
         }
         QuantityId::VElectric | QuantityId::JCharge => !plan.fdm_gpu_charge_transports.is_empty(),
+        // These are exportable snapshots, not live-preview channels.
+        QuantityId::GlStrain | QuantityId::Pk1Stress | QuantityId::Pk2Stress => false,
         QuantityId::DemagPhi
         | QuantityId::EEx
         | QuantityId::EDemag
@@ -284,6 +286,8 @@ fn fdm_multilayer_quantity_is_active(plan: &FdmMultilayerPlanIR, id: QuantityId)
             .elastodynamics
             .as_ref()
             .is_some_and(|elasto| elasto.has_piezoelectricity),
+        // Finite-strain and Piola stress are exported as scheduled fields only.
+        QuantityId::GlStrain | QuantityId::Pk1Stress | QuantityId::Pk2Stress => false,
         QuantityId::HOe => plan
             .mtj_transport
             .as_ref()
@@ -425,6 +429,8 @@ fn fem_plan_enables_quantity(plan: &FemPlanIR, id: QuantityId) -> bool {
         QuantityId::TorqueSot => plan.spin_torque_contract.as_ref().is_some_and(|contract| {
             contract.formula_version == "prescribed_sot.fullmag.v1"
         }),
+        // These quantities are file exports, not FEM live-preview fields.
+        QuantityId::GlStrain | QuantityId::Pk1Stress | QuantityId::Pk2Stress => false,
         QuantityId::EEx
         | QuantityId::U
         | QuantityId::Eps

@@ -1,5 +1,6 @@
 "use client";
 
+import { stageMechanicsSection } from "./StageMechanicsSection";
 import {
   Activity,
   Database,
@@ -100,6 +101,7 @@ function ConnectedRunStageInspectorPanel({ selection }: InspectorPanelProps) {
     return {
       stageId,
       stageEnabled: d.stageEnabled ?? true,
+      preservedMechanics: d.preservedMechanics,
       untilSeconds: Number(d.untilSeconds) || 1e-9,
       legacyRunFixedTimestep: d.legacyRunFixedTimestep ?? "",
       stageAutosave: d.stageAutosave ?? DEFAULT_RUN_AUTOSAVE,
@@ -247,6 +249,7 @@ function ConnectedRunStageInspectorPanel({ selection }: InspectorPanelProps) {
               (base) => ({
                 ...base,
                 kind: "run",
+                preservedMechanics: draft.preservedMechanics ?? base.preservedMechanics,
                 stageId: draft.stageId,
                 stageEnabled: serializeStageEnabled(draft.stageEnabled, base),
                 untilSeconds: String(draft.untilSeconds),
@@ -488,6 +491,7 @@ function RunStageInspectorPanelView({
           ...createDefaultStudyStageDraft("run", index),
           stageId: d.stageId,
           stageEnabled: d.stageEnabled,
+          preservedMechanics: d.preservedMechanics,
           untilSeconds: String(d.untilSeconds),
           legacyRunFixedTimestep: d.legacyRunFixedTimestep,
           stageAutosave: d.stageAutosave,
@@ -625,6 +629,7 @@ function RunStageInspectorPanelView({
             </Button>
           ),
         },
+        stageMechanicsSection<RunStageDraft>("run", validationContext?.backend),
         {
           id: "sampling-plan",
           title: "Field & Table Sampling Plan",

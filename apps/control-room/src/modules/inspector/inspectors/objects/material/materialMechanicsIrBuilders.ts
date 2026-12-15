@@ -1,5 +1,9 @@
 import type { JsonObject, JsonValue, SceneResource } from "@/kernel/api/apiTypes";
 import {
+  cubicLambda100ToB1Pa,
+  cubicLambda111ToB2Pa,
+} from "@/shared/domain/material/elasticMath";
+import {
   DEFAULT_SHAPE_NORMAL,
   normalizeElasticKinematics,
   normalizeFiniteStrainConstitutiveModel,
@@ -268,13 +272,23 @@ export function buildCanonicalMagnetoelasticModuleIR(
   draft: Pick<
     UnifiedObjectMaterialDraft,
     | "magnetoelasticKind"
+    | "magnetoelasticB1Input"
+    | "magnetoelasticB2Input"
     | "lambdaS"
+    | "lambda100"
+    | "lambda111"
     | "b1"
     | "b2"
     | "b3"
     | "b4"
     | "anisotropyReference"
     | "includeLatticeRotation"
+    | "elasticSymmetry"
+    | "youngsModulusPa"
+    | "poissonsRatio"
+    | "c11"
+    | "c12"
+    | "c44"
   > &
     Partial<
       Pick<
@@ -299,14 +313,34 @@ export function buildCanonicalMagnetoelasticModuleIR(
         lambda_s: draft.lambdaS,
       };
       break;
-    case "cubic":
+    case "cubic": {
+      let c11Pa = draft.c11;
+      let c12Pa = draft.c12;
+      let c44Pa = draft.c44;
+      if (draft.elasticSymmetry === "isotropic") {
+        const { youngsModulusPa: e, poissonsRatio: nu } = draft;
+        if (e > 0 && nu > -1 && nu < 0.5) {
+          const muPa = e / (2 * (1 + nu));
+          const lambdaPa = (e * nu) / ((1 + nu) * (1 - 2 * nu));
+          c11Pa = lambdaPa + 2 * muPa;
+          c12Pa = lambdaPa;
+          c44Pa = muPa;
+        }
+      }
+      const b1 = draft.magnetoelasticB1Input === "lambda100"
+        ? cubicLambda100ToB1Pa(draft.lambda100, c11Pa, c12Pa) ?? draft.b1
+        : draft.b1;
+      const b2 = draft.magnetoelasticB2Input === "lambda111"
+        ? cubicLambda111ToB2Pa(draft.lambda111, c44Pa) ?? draft.b2
+        : draft.b2;
       law = {
         kind: "cubic",
         name: lawName,
-        b1: draft.b1,
-        b2: draft.b2,
+        b1,
+        b2,
       };
       break;
+    }
     case "hexagonal":
       law = {
         kind: "hexagonal",

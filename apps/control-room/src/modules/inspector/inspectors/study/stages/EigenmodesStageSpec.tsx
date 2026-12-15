@@ -1,5 +1,6 @@
 "use client";
 
+import { stageMechanicsSection } from "./StageMechanicsSection";
 import {
   Activity,
   Compass,
@@ -575,6 +576,7 @@ function EigenmodesStageInspectorPanelView({
             },
           ],
         },
+        stageMechanicsSection<EigenmodesStageSpecDraft>("eigenmodes", validationContext?.backend),
         {
           id: "operator-boundary",
           title: "Linearized Operator & Boundary",

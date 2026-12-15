@@ -1,5 +1,6 @@
 "use client";
 
+import { stageMechanicsSection } from "./StageMechanicsSection";
 import {
   Activity,
   Compass,
@@ -102,6 +103,7 @@ function ConnectedRelaxStageInspectorPanel({ selection }: InspectorPanelProps) {
     return {
       stageId,
       stageEnabled: d.stageEnabled ?? true,
+      preservedMechanics: d.preservedMechanics,
       method,
       torqueToleranceApm: Number(d.torqueTolerance) || 100,
       energyToleranceJ: d.energyTolerance?.trim()
@@ -719,6 +721,7 @@ function RelaxStageInspectorPanelView({
               : []),
           ],
         },
+        stageMechanicsSection<RelaxStageDraft>("relax", validationContext?.backend),
         {
           id: "stage-autosave",
           title: "Stage Autosave",

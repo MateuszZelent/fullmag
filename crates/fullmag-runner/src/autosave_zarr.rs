@@ -599,7 +599,7 @@ pub(crate) fn write_json_atomic(path: &Path, value: &impl serde::Serialize) -> R
 /// Follows `docs/specs/output-naming-policy-magnetoelastic-v1.md`:
 /// - `carrier_domain = "mechanical_domain"`
 /// - `voigt_order = ["xx", "yy", "zz", "yz", "xz", "xy"]` for 6-component symmetric Voigt tensors
-/// - `strain_storage = "tensor"` for strain `eps` (tensor shear $\varepsilon_{yz}$, never $2\varepsilon_{yz}$)
+/// - `strain_storage = "tensor"` for `eps` and `gl_strain` (tensor shear $\varepsilon_{yz}$, never $2\varepsilon_{yz}$)
 /// - `mech_node_indices` copied from `provenance.fem_mech_submesh_node_indices` when available
 pub(crate) fn enrich_mechanical_zarr_attrs(
     attrs: &mut serde_json::Value,
@@ -631,7 +631,7 @@ pub(crate) fn enrich_mechanical_zarr_attrs(
             json!(["xx", "yy", "zz", "yz", "xz", "xy"]),
         );
     }
-    if quantity == "eps" {
+    if matches!(quantity, "eps" | "gl_strain") {
         obj.insert("strain_storage".into(), json!("tensor"));
     }
     if let Some(indices) = provenance

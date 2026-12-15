@@ -607,12 +607,31 @@ double FemElasticOperators::evaluate_sponge_abl_eta(
         ? it_max->second
         : mesh_space_->mech_bbox_max;
 
-    auto eval_profile = [&](double eta_max, double thickness, double exponent,
+    const auto eval_weight = [](double s, uint32_t profile_kind, double legacy_exponent) -> double {
+        s = std::clamp(s, 0.0, 1.0);
+        switch (profile_kind) {
+            case FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_LINEAR:
+                return s;
+            case FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_QUADRATIC:
+                return s * s;
+            case FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_SMOOTHERSTEP:
+                return s * s * s * (s * (s * 6.0 - 15.0) + 10.0);
+            case FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_LOGARITHMIC:
+                return std::log1p(9.0 * s) / std::log(10.0);
+            case FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_TANH:
+                return (1.0 + std::tanh(4.0 * s - 2.0) / std::tanh(2.0)) / 2.0;
+            default:
+                return std::pow(s, legacy_exponent);
+        }
+    };
+    auto eval_profile = [&](double eta_max, double thickness, double ramp_width,
+                            uint32_t profile_kind, double legacy_exponent,
                             uint32_t face_mask, const Vec3 &bmin, const Vec3 &bmax) -> double {
         if (eta_max <= 0.0 || thickness <= 0.0 || face_mask == 0u) {
             return 0.0;
         }
-        double max_s = 0.0;
+        const double ramp = (ramp_width > 0.0 && std::isfinite(ramp_width)) ? ramp_width : thickness;
+        double max_weight = 0.0;
         for (int f = 0; f < 6; ++f) {
             if ((face_mask & (1u << f)) == 0u) {
                 continue;
@@ -621,23 +640,25 @@ double FemElasticOperators::evaluate_sponge_abl_eta(
             const bool is_max = (f % 2) == 1;
             const double dist_from_face = is_max ? (bmax[axis] - x_phys[axis]) : (x_phys[axis] - bmin[axis]);
             if (dist_from_face < thickness) {
-                const double depth = std::clamp(1.0 - dist_from_face / thickness, 0.0, 1.0);
-                max_s = std::max(max_s, std::pow(depth, exponent));
+                const double s = std::clamp((thickness - dist_from_face) / ramp, 0.0, 1.0);
+                max_weight = std::max(max_weight, eval_weight(s, profile_kind, legacy_exponent));
             }
         }
-        return eta_max * max_s;
+        return eta_max * max_weight;
     };
 
     double eta_sum = 0.0;
     if (mat.has_sponge_abl) {
         eta_sum += eval_profile(
-            mat.abl_eta_max_per_s, mat.abl_thickness_m, mat.abl_exponent, mat.abl_face_mask, rmin, rmax);
+            mat.abl_eta_max_per_s, mat.abl_thickness_m, mat.abl_thickness_m,
+            UINT32_MAX, mat.abl_exponent, mat.abl_face_mask, rmin, rmax);
     }
     for (const auto &prof : mat.sponge_abls) {
         const Vec3 &bmin = prof.use_global_bbox ? mesh_space_->mech_bbox_min : rmin;
         const Vec3 &bmax = prof.use_global_bbox ? mesh_space_->mech_bbox_max : rmax;
         eta_sum += eval_profile(
-            prof.eta_max_per_s, prof.thickness_m, prof.exponent, prof.face_mask, bmin, bmax);
+            prof.eta_max_per_s, prof.thickness_m, prof.ramp_width_m,
+            prof.profile_kind, prof.exponent, prof.face_mask, bmin, bmax);
     }
     return eta_sum;
 }
@@ -1869,6 +1890,7 @@ bool FemElasticOperators::assemble_magnetoelastic_rhs(
     mfem::DenseMatrix b_mat;
     mfem::DenseMatrix b_theta;
     mfem::DenseMatrix b_s;
+    std::vector<double> fe_loc;
 
     const bool spatial_ani = has_spatial_anisotropy_fields();
     const bool spatial_ms = (spatial_mag_.ms_node != nullptr && spatial_mag_.ms_node_len > 0u) ||
@@ -1904,7 +1926,8 @@ bool FemElasticOperators::assemble_magnetoelastic_rhs(
         const int q_order = coupling_quadrature_order(fe, *mat);
         const mfem::IntegrationRule &ir = mfem::IntRules.Get(geom, q_order);
 
-        std::vector<double> fe_loc(static_cast<size_t>(n_el_dofs), 0.0);
+        fe_loc.resize(static_cast<size_t>(n_el_dofs));
+        std::fill(fe_loc.begin(), fe_loc.end(), 0.0);
         for (int q = 0; q < ir.GetNPoints(); ++q) {
             const mfem::IntegrationPoint &ip = ir.IntPoint(q);
             tr.SetIntPoint(&ip);
@@ -2019,6 +2042,7 @@ bool FemElasticOperators::project_adjoint_h_mel(
     mfem::DenseMatrix dshape_phys;
     mfem::DenseMatrix b_mat;
     mfem::DenseMatrix b_theta;
+    std::vector<double> u_loc;
 
     const bool spatial_ani = has_spatial_anisotropy_fields();
     const bool spatial_ms = (spatial_mag_.ms_node != nullptr && spatial_mag_.ms_node_len > 0u) ||
@@ -2050,7 +2074,7 @@ bool FemElasticOperators::project_adjoint_h_mel(
         dshape_ref.SetSize(nd, 3);
         dshape_phys.SetSize(nd, 3);
 
-        std::vector<double> u_loc(static_cast<size_t>(n_el_dofs), 0.0);
+        u_loc.resize(static_cast<size_t>(n_el_dofs));
         for (int i = 0; i < n_el_dofs; ++i) {
             const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
             const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
@@ -2291,6 +2315,8 @@ bool FemElasticOperators::assemble_barnett_edh_rhs(
     mfem::DenseMatrix dshape_ref;
     mfem::DenseMatrix dshape_phys;
     mfem::DenseMatrix b_theta;
+    std::vector<double> v_loc;
+    std::vector<double> fe_loc;
 
     for (int e = 0; e < sub.GetNE(); ++e) {
         const ElasticRegionMaterial *mat = material_for_element(e);
@@ -2311,18 +2337,21 @@ bool FemElasticOperators::assemble_barnett_edh_rhs(
         dshape_ref.SetSize(nd, 3);
         dshape_phys.SetSize(nd, 3);
 
-        std::vector<double> v_loc(static_cast<size_t>(n_el_dofs), 0.0);
-        if (v_mech_opt != nullptr) {
-            for (int i = 0; i < n_el_dofs; ++i) {
+        v_loc.resize(static_cast<size_t>(n_el_dofs));
+        for (int i = 0; i < n_el_dofs; ++i) {
+            if (v_mech_opt != nullptr) {
                 const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
                 const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
                 v_loc[static_cast<size_t>(i)] = si * (*v_mech_opt)(gi);
+            } else {
+                v_loc[static_cast<size_t>(i)] = 0.0;
             }
         }
 
         const int q_order = coupling_quadrature_order(fe, *mat);
         const mfem::IntegrationRule &ir = mfem::IntRules.Get(geom, q_order);
-        std::vector<double> fe_loc(static_cast<size_t>(n_el_dofs), 0.0);
+        fe_loc.resize(static_cast<size_t>(n_el_dofs));
+        std::fill(fe_loc.begin(), fe_loc.end(), 0.0);
 
         for (int q = 0; q < ir.GetNPoints(); ++q) {
             const mfem::IntegrationPoint &ip = ir.IntPoint(q);
@@ -2462,6 +2491,8 @@ bool FemElasticOperators::assemble_green_lagrange_internal_force_and_tangent(
     mfem::DenseMatrix dshape_phys;
     mfem::DenseMatrix b_mat;
     mfem::DenseMatrix ke_loc;
+    std::vector<double> u_loc;
+    std::vector<double> re_loc;
 
     for (int e = 0; e < sub.GetNE(); ++e) {
         const ElasticRegionMaterial *mat = material_for_element(e);
@@ -2478,14 +2509,15 @@ bool FemElasticOperators::assemble_green_lagrange_internal_force_and_tangent(
         dshape_ref.SetSize(nd, 3);
         dshape_phys.SetSize(nd, 3);
 
-        std::vector<double> u_loc(static_cast<size_t>(n_el_dofs), 0.0);
+        u_loc.resize(static_cast<size_t>(n_el_dofs));
         for (int i = 0; i < n_el_dofs; ++i) {
             const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
             const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
             u_loc[static_cast<size_t>(i)] = si * u_mech(gi);
         }
 
-        std::vector<double> re_loc(static_cast<size_t>(n_el_dofs), 0.0);
+        re_loc.resize(static_cast<size_t>(n_el_dofs));
+        std::fill(re_loc.begin(), re_loc.end(), 0.0);
         if (k_tan) {
             ke_loc.SetSize(n_el_dofs, n_el_dofs);
             ke_loc = 0.0;
@@ -2770,6 +2802,9 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
     mfem::DenseMatrix dshape_phys;
     mfem::DenseMatrix b_mat;
     mfem::DenseMatrix b_theta;
+    std::vector<double> u_loc;
+    std::vector<double> v_loc;
+    std::vector<double> p_loc;
 
     const bool spatial_ani = has_spatial_anisotropy_fields();
     const bool spatial_ms = (spatial_mag_.ms_node != nullptr && spatial_mag_.ms_node_len > 0u) ||
@@ -2796,8 +2831,8 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
         dshape_ref.SetSize(nd, 3);
         dshape_phys.SetSize(nd, 3);
 
-        std::vector<double> u_loc(static_cast<size_t>(n_el_dofs), 0.0);
-        std::vector<double> v_loc(static_cast<size_t>(n_el_dofs), 0.0);
+        u_loc.resize(static_cast<size_t>(n_el_dofs));
+        v_loc.resize(static_cast<size_t>(n_el_dofs));
         for (int i = 0; i < n_el_dofs; ++i) {
             const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
             const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
@@ -2806,7 +2841,6 @@ bool FemElasticOperators::reconstruct_mechanical_fields(
         }
 
         const mfem::FiniteElement *fe_p = nullptr;
-        std::vector<double> p_loc;
         if (have_th_pressure) {
             fe_p = p_fespace_->GetFE(e);
             p_fespace_->GetElementDofs(e, p_dofs);

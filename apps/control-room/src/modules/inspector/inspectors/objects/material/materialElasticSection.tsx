@@ -15,6 +15,12 @@ import {
 } from "@/shared/domain/material/materialLibrary";
 import { Button } from "@/shared/ui/Button";
 import {
+  cubicB1PaToLambda100,
+  cubicB2PaToLambda111,
+  cubicLambda100ToB1Pa,
+  cubicLambda111ToB2Pa,
+} from "@/shared/domain/material/elasticMath";
+import {
   CrystalOrientationEditor,
   IncompressibleMechanicsStatusBadge,
   MechanicalDampingEditor,
@@ -57,7 +63,13 @@ function hasActiveElasticity(d: UnifiedObjectMaterialDraft): boolean {
 function validateMagnetoelasticSymmetryCompatibility(
   elasticSymmetry: string,
   magnetoelasticKind: string,
-  d: Pick<UnifiedObjectMaterialDraft, "isMagneticBody" | "magnetoelasticEnabled">,
+  d: Pick<
+    UnifiedObjectMaterialDraft,
+    | "isMagneticBody"
+    | "magnetoelasticEnabled"
+    | "magnetoelasticB1Input"
+    | "magnetoelasticB2Input"
+  >,
 ): string | null {
   if (
     d.isMagneticBody &&
@@ -66,6 +78,30 @@ function validateMagnetoelasticSymmetryCompatibility(
     elasticSymmetry !== "isotropic"
   ) {
     return "Isotropic magnetoelastic coupling requires isotropic elastic symmetry.";
+  }
+  if (
+    d.isMagneticBody && d.magnetoelasticEnabled && magnetoelasticKind === "cubic" &&
+    (d.magnetoelasticB1Input === "lambda100" || d.magnetoelasticB2Input === "lambda111") &&
+    elasticSymmetry !== "cubic" && elasticSymmetry !== "isotropic"
+  ) {
+    return "Cubic magnetostriction coefficients λ100/λ111 require cubic or isotropic elastic symmetry.";
+  }
+  return null;
+}
+
+function cubicStiffnessForConversion(d: UnifiedObjectMaterialDraft): {
+  c11Pa: number;
+  c12Pa: number;
+  c44Pa: number;
+} | null {
+  if (d.elasticSymmetry === "cubic") {
+    return { c11Pa: d.c11, c12Pa: d.c12, c44Pa: d.c44 };
+  }
+  if (d.elasticSymmetry === "isotropic" && d.youngsModulusPa > 0 && d.poissonsRatio > -1 && d.poissonsRatio < 0.5) {
+    const muPa = d.youngsModulusPa / (2 * (1 + d.poissonsRatio));
+    const lambdaPa = (d.youngsModulusPa * d.poissonsRatio) /
+      ((1 + d.poissonsRatio) * (1 - 2 * d.poissonsRatio));
+    return { c11Pa: lambdaPa + 2 * muPa, c12Pa: lambdaPa, c44Pa: muPa };
   }
   return null;
 }
@@ -479,6 +515,7 @@ export function buildElasticAndMagnetoelasticSection(
         validate: (_v, d) => validateDraftPiezoelectricModule(d),
         render: (ctx) => (
           <PiezoelectricModuleCard
+            elasticRotation={ctx.draft.crystalRotationSo3}
             value={{
               eVoigtCPerM2: ctx.draft.piezoEVoigtCPerM2,
               epsilonSUpperFPerM: ctx.draft.piezoEpsilonSUpperFPerM,
@@ -548,9 +585,71 @@ export function buildElasticAndMagnetoelasticSection(
           d.magnetoelasticKind === "isotropic",
       },
       {
+        type: "custom",
+        wide: true,
+        label: "Cubic magnetostriction inputs",
+        showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled && d.magnetoelasticKind === "cubic",
+        render: (ctx) => {
+          const d = ctx.draft;
+          const stiffness = cubicStiffnessForConversion(d);
+          const convertB1 = () => {
+            if (!stiffness) return;
+            const lambda100 = cubicB1PaToLambda100(d.b1, stiffness.c11Pa, stiffness.c12Pa);
+            if (lambda100 === null) return;
+            ctx.patchDraft({ lambda100, magnetoelasticB1Input: "lambda100" });
+          };
+          const convertB2 = () => {
+            if (!stiffness) return;
+            const lambda111 = cubicB2PaToLambda111(d.b2, stiffness.c44Pa);
+            if (lambda111 === null) return;
+            ctx.patchDraft({ lambda111, magnetoelasticB2Input: "lambda111" });
+          };
+          const calculateB1 = () => {
+            if (!stiffness) return;
+            const b1 = cubicLambda100ToB1Pa(d.lambda100, stiffness.c11Pa, stiffness.c12Pa);
+            if (b1 === null) return;
+            ctx.patchDraft({ b1, magnetoelasticB1Input: "b1" });
+          };
+          const calculateB2 = () => {
+            if (!stiffness) return;
+            const b2 = cubicLambda111ToB2Pa(d.lambda111, stiffness.c44Pa);
+            if (b2 === null) return;
+            ctx.patchDraft({ b2, magnetoelasticB2Input: "b2" });
+          };
+          return (
+            <div className="flex flex-col gap-2 rounded-[var(--fm-radius-sm)] border border-[var(--fm-border)] bg-[var(--fm-surface-1)] p-2 text-xs">
+              <p className="text-[var(--fm-text-muted)]">
+                Cubic B constants are energy densities (Pa = J/m³), shown in MJ/m³. Python converts B₁ = −1.5λ₁₀₀(C₁₁−C₁₂) and B₂ = −3λ₁₁₁C₄₄.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {d.magnetoelasticB1Input === "b1" ? (
+                  <Button size="sm" type="button" variant="secondary" disabled={!stiffness} onClick={convertB1}>
+                    Convert B1 to λ100
+                  </Button>
+                ) : (
+                  <Button size="sm" type="button" variant="secondary" disabled={!stiffness} onClick={calculateB1}>
+                    Calculate B1 from λ100
+                  </Button>
+                )}
+                {d.magnetoelasticB2Input === "b2" ? (
+                  <Button size="sm" type="button" variant="secondary" disabled={!stiffness} onClick={convertB2}>
+                    Convert B2 to λ111
+                  </Button>
+                ) : (
+                  <Button size="sm" type="button" variant="secondary" disabled={!stiffness} onClick={calculateB2}>
+                    Calculate B2 from λ111
+                  </Button>
+                )}
+              </div>
+              {!stiffness ? <p role="status" className="text-[var(--fm-text-muted)]">Use cubic or isotropic stiffness to convert these coefficients.</p> : null}
+            </div>
+          );
+        },
+      },
+      {
         key: "b1",
         type: "quantity",
-        label: "Longitudinal coupling constant",
+        label: "B1 coupling constant",
         symbol: (
           <>
             B<sub>1</sub>
@@ -561,12 +660,20 @@ export function buildElasticAndMagnetoelasticSection(
         showWhen: (d) =>
           d.isMagneticBody &&
           d.magnetoelasticEnabled &&
-          (d.magnetoelasticKind === "cubic" || d.magnetoelasticKind === "hexagonal"),
+          (d.magnetoelasticKind === "hexagonal" ||
+            (d.magnetoelasticKind === "cubic" && d.magnetoelasticB1Input === "b1")),
+      },
+      {
+        key: "lambda100",
+        type: "number",
+        label: "Cubic magnetostriction λ100 (dimensionless)",
+        step: 1e-6,
+        showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled && d.magnetoelasticKind === "cubic" && d.magnetoelasticB1Input === "lambda100",
       },
       {
         key: "b2",
         type: "quantity",
-        label: "Shear coupling constant",
+        label: "B2 coupling constant",
         symbol: (
           <>
             B<sub>2</sub>
@@ -577,7 +684,15 @@ export function buildElasticAndMagnetoelasticSection(
         showWhen: (d) =>
           d.isMagneticBody &&
           d.magnetoelasticEnabled &&
-          (d.magnetoelasticKind === "cubic" || d.magnetoelasticKind === "hexagonal"),
+          (d.magnetoelasticKind === "hexagonal" ||
+            (d.magnetoelasticKind === "cubic" && d.magnetoelasticB2Input === "b2")),
+      },
+      {
+        key: "lambda111",
+        type: "number",
+        label: "Cubic magnetostriction λ111 (dimensionless)",
+        step: 1e-6,
+        showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled && d.magnetoelasticKind === "cubic" && d.magnetoelasticB2Input === "lambda111",
       },
       {
         key: "b3",
@@ -617,9 +732,26 @@ export function buildElasticAndMagnetoelasticSection(
         label: "Anisotropy reference",
         showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled,
         options: [
-          { value: "stress_free", label: "Stress-free" },
-          { value: "clamped", label: "Clamped" },
+          { value: "stress_free", label: "Stress-free (eigenstrain)" },
+          { value: "clamped", label: "Clamped (fixed strain)" },
         ],
+      },
+      {
+        type: "custom",
+        wide: true,
+        showWhen: (d) => d.isMagneticBody && d.magnetoelasticEnabled,
+        render: () => (
+          <p
+            className="rounded-[var(--fm-radius-sm)] border border-[var(--fm-border)] bg-[var(--fm-surface-1)] px-2.5 py-1.5 text-xs text-[var(--fm-text-muted)]"
+            data-testid="material-magnetoelastic-semantics-note"
+          >
+            B₁–B₄ are energy densities in J/m³ (Pa), displayed in MJ/m³. The λ values are dimensionless.
+            Stress-free uses free-crystal anisotropy with eigenstrain. Clamped uses anisotropy at fixed
+            strain with explicit elastic and magnetoelastic energy. In the rotating frame the Barnett
+            field is −Ω/γ₀ [A/m]. In the lab frame the coupling enters through Gilbert damping.
+            Shape tilt is δn = −(I − n₀n₀ᵀ)(∇u)ᵀn₀.
+          </p>
+        ),
       },
       {
         key: "includeLatticeRotation",

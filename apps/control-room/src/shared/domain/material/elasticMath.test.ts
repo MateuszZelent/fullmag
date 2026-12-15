@@ -9,6 +9,10 @@ import {
   CRYSTAL_ORIENTATION_PRESETS,
   crystalRotationFromMiller,
   DEFAULT_SHAPE_NORMAL,
+  cubicB1PaToLambda100,
+  cubicB2PaToLambda111,
+  cubicLambda100ToB1Pa,
+  cubicLambda111ToB2Pa,
   defaultVoigt21FromSymmetry,
   fromIrStiffnessSymmetry,
   hasOutOfPlaneShapeNormalComponent,
@@ -48,6 +52,15 @@ describe("elasticMath — Voigt-6/21, Cholesky Born SPD, SO(3), Jacobi PSD, fQ &
     expect(fromIrStiffnessSymmetry("anisotropic_voigt_21")).toBe("anisotropic");
     expect(normalizeCatalogElasticSymmetry("general_anisotropic")).toBe("anisotropic");
     expect(normalizeCatalogElasticSymmetry("unknown")).toBeNull();
+  });
+
+  it("converts cubic lambda_100/lambda_111 to B1/B2 using the Python DSL equations", () => {
+    expect(cubicLambda100ToB1Pa(2e-6, 269e9, 107.7e9)).toBeCloseTo(-483900, 6);
+    expect(cubicLambda111ToB2Pa(-1e-6, 76.4e9)).toBeCloseTo(229200, 6);
+    expect(cubicB1PaToLambda100(-483900, 269e9, 107.7e9)).toBeCloseTo(2e-6, 14);
+    expect(cubicB2PaToLambda111(229200, 76.4e9)).toBeCloseTo(-1e-6, 14);
+    expect(cubicLambda100ToB1Pa(1e-6, 100, 100)).toBeNull();
+    expect(cubicLambda111ToB2Pa(1e-6, 0)).toBeNull();
   });
 
   it("packs and unpacks 21-entry upper-triangular Voigt matrices with exact diagonal indices", () => {

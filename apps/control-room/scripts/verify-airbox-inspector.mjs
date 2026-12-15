@@ -1882,7 +1882,8 @@ async function main() {
           } else {
             collect(requestFailures, "Visualization acknowledgement evidence exceeded its 16-request bound");
           }
-        } else {
+        } else if (request.method() !== "POST" || path !== "/v2/sessions/current/model/script/analyze") {
+          // The script editor posts its buffer for read-only Rust syntax analysis.
           collect(mutationRequests, mutationRequestDiagnostic(request, path, harnessPhase));
         }
       }

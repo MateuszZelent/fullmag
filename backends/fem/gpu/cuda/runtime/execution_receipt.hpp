@@ -157,6 +157,10 @@ void gpu_execution_receipt_note_unknown(
     uint64_t operator_mask);
 void gpu_execution_receipt_note_fallback(FemGpuExecutionReceiptRuntimeState &state);
 void gpu_execution_receipt_commit_attempt(FemGpuExecutionReceiptRuntimeState &state);
+bool gpu_execution_receipt_commit_mechanics_attempt(
+    FemGpuExecutionReceiptRuntimeState &state,
+    uint64_t planned,
+    bool converged_without_correction);
 bool gpu_execution_receipt_commit_static_probe(FemGpuExecutionReceiptRuntimeState &state);
 bool gpu_execution_receipt_commit_equilibrium_observation(
     FemGpuExecutionReceiptRuntimeState &state);

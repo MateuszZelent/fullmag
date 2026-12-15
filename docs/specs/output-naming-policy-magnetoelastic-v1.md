@@ -25,6 +25,9 @@ and FMVP v5 visualizers must publish these exact canonical names and SI units.
 | `u` | vector field | `[f64; 3]` per cell/node | $\mathrm{m}$ | $\Omega_{\text{mech}}$ | mechanical displacement vector $\mathbf{u}$ |
 | `u_dot` | vector field | `[f64; 3]` per cell/node | $\mathrm{m\,s^{-1}}$ | $\Omega_{\text{mech}}$ | mechanical velocity $\mathbf{v} = \partial_t\mathbf{u}$ (elastodynamics only) |
 | `eps` | tensor field | `[f64; 6]` per cell/node | $1$ | $\Omega_{\text{mech}}$ | symmetric **tensor** strain $[\varepsilon_{11}, \varepsilon_{22}, \varepsilon_{33}, \varepsilon_{23}, \varepsilon_{13}, \varepsilon_{12}]$ (no shear factor $2$) |
+| `gl_strain` | tensor field | `[f64; 6]` per cell/node | $1$ | Green–Lagrange region | Green–Lagrange strain in the same tensor convention as `eps` |
+| `pk2_stress` | tensor field | `[f64; 6]` per cell/node | Pa | Green–Lagrange region | elastic second Piola–Kirchhoff stress in the same component order as `eps` |
+| `pk1_stress` | tensor field | `[f64; 9]` per cell/node | Pa | Green–Lagrange region | elastic first Piola–Kirchhoff stress, all nine components in row-major order |
 | `sigma` | tensor field | `[f64; 6]` per cell/node | $\mathrm{Pa}$ | $\Omega_{\text{mech}}$ | symmetric total stress $[\sigma^{\text{sym}}_{11}, \sigma^{\text{sym}}_{22}, \sigma^{\text{sym}}_{33}, \sigma^{\text{sym}}_{23}, \sigma^{\text{sym}}_{13}, \sigma^{\text{sym}}_{12}]$ ($\boldsymbol{\sigma}^{\text{el}} + \boldsymbol{\sigma}^{\text{mel}} + \boldsymbol{\sigma}^{\text{visc}}$) |
 | `omega_rot` | axial/antisym field | `[f64; 3]` per cell/node | $1$ | $\Omega_{\text{mech}}$ | antisymmetric local lattice rotation components $[\omega_{23}, \omega_{13}, \omega_{12}]$ where $\omega_{ij} = \frac{1}{2}(\partial_j u_i - \partial_i u_j)$ |
 | `sigma_rot` | antisym stress field | `[f64; 3]` per cell/node | $\mathrm{Pa}$ | $\Omega_{\text{FM}}$ | antisymmetric Melcher magnetorotational stress $[\sigma^{\text{rot}}_{23}, \sigma^{\text{rot}}_{13}, \sigma^{\text{rot}}_{12}]$ ($\sigma^{\text{rot}}_{ij} = -\sigma^{\text{rot}}_{ji}$) |
@@ -98,6 +101,7 @@ and `PrescribedStrain` IR inputs use engineering Voigt vectors $\boldsymbol{\var
 ## 5. Validation rules
 
 - Output names must match this dictionary; unknown names are rejected at validation time.
+- `gl_strain`, `pk1_stress` and `pk2_stress` require Green–Lagrange kinematics. Both stresses are derivatives of the same elastic energy.
 - `u_dot`, `E_kin_el`, and `eden_kin_el` are legal only when `mechanics = Elastodynamics`.
 - `elastic_residual_norm` is legal for `QuasistaticElasticity` and implicit `Elastodynamics`.
 - `sigma_rot` is populated when `include_lattice_rotation = true` (and zero otherwise).

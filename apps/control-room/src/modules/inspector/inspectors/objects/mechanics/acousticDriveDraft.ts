@@ -5,15 +5,19 @@ import {
   type TimeEnvelopeIR,
 } from "@/shared/domain/physics/mechanicsAuthoring";
 
+import { sampleDraft, sampledEnvelope, type MechanicalSamples } from "./mechanicalEnvelopeDraft";
+
 export type AcousticEnvelopeOption =
   | "none"
   | "constant"
   | "sinusoidal"
   | "pulse"
   | "sinc"
+  | "piecewise_linear"
+  | "tabulated"
   | "preserved";
 
-export interface AcousticDriveEditorDraft {
+export interface AcousticDriveEditorDraft extends MechanicalSamples {
   readonly isNew: boolean;
   readonly previousDriveId: string | null;
   readonly kind: AcousticDriveKind;
@@ -73,7 +77,9 @@ export function hydrateAcousticDriveDraft(
       env.kind === "constant" ||
       env.kind === "sinusoidal" ||
       env.kind === "pulse" ||
-      env.kind === "sinc"
+      env.kind === "sinc" ||
+      env.kind === "piecewise_linear" ||
+      env.kind === "tabulated"
     ) {
       envelopeKind = env.kind;
     } else {
@@ -122,6 +128,7 @@ export function hydrateAcousticDriveDraft(
     envelopeTOffS: env?.kind === "pulse" ? env.t_off_s : 1e-9,
     envelopeCenterS: env?.kind === "sinc" ? env.center_s : 0.5e-9,
     envelopeBandwidthHz: env?.kind === "sinc" ? env.bandwidth_hz : 10e9,
+    ...sampleDraft(env),
     preservedEnvelope,
     sigmaPeakPa: drive.kind === "picosecond_laser_strain" ? drive.sigma_peak_pa : 1e8,
     absorptionDepthM:
@@ -183,6 +190,9 @@ function buildEnvelopeFromDraft(draft: AcousticDriveEditorDraft): TimeEnvelopeIR
         bandwidth_hz: draft.envelopeBandwidthHz,
         offset: draft.envelopeOffset,
       };
+    case "piecewise_linear":
+    case "tabulated":
+      return sampledEnvelope(draft, draft.envelopeKind);
     case "preserved":
       return draft.preservedEnvelope ?? undefined;
   }

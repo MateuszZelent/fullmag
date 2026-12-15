@@ -865,7 +865,7 @@ bool elasto_set_v22_c(
     v.newton_max_iterations = (desc.newton_max_iterations > 0u) ? desc.newton_max_iterations : 25u;
     v.load_steps = (desc.load_steps > 0u) ? desc.load_steps : 1u;
     v.newton_rtol = (desc.newton_rtol > 0.0) ? desc.newton_rtol : 1.0e-10;
-    v.newton_atol = (desc.newton_atol > 0.0) ? desc.newton_atol : 1.0e-12;
+    v.newton_atol = desc.newton_atol;
     v.h_mat_kinematics = std::move(h_mat_kin);
     v.h_mat_constitutive = std::move(h_mat_con);
     v.h_interfaces = std::move(h_ifaces);
@@ -1716,14 +1716,16 @@ __global__ void k_v22_eval_cells(
         cell_s_el_voigt[6u * c + i] = s_el_v[i];
         for (int j = 0; j < 6; ++j) cell_d_mat[36u * c + 6u * i + j] = d_mat[i][j];
     }
-    if (use_virieux_split) {
-        double s_el_m[3][3]{};
-        voigt6_to_sym3_dev(s_el_v, s_el_m);
-        for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 3; ++j) cell_pk1_mat[9u * c + 3u * i + j] = s_el_m[i][j];
-    } else {
-        for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 3; ++j) cell_pk1_mat[9u * c + 3u * i + j] = p_mat[i][j];
+    if (mat_kin != FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE) {
+        if (use_virieux_split) {
+            double s_el_m[3][3]{};
+            voigt6_to_sym3_dev(s_el_v, s_el_m);
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) cell_pk1_mat[9u * c + 3u * i + j] = s_el_m[i][j];
+        } else {
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) cell_pk1_mat[9u * c + 3u * i + j] = p_mat[i][j];
+        }
     }
     cell_psi[c] = psi_cell_contrib + psi_stab_c;
 
@@ -4038,6 +4040,35 @@ bool elasto_v22_eval_h_mel_and_energies_gpu(
     return true;
 }
 
+__global__ void k_v22_export_pk1_elastic(
+    uint64_t nc,
+    const uint16_t *mat_id_mask,
+    const uint32_t *mat_kinematics,
+    uint32_t default_kinematics,
+    const double *cell_f_mat,
+    const double *cell_s_el_voigt,
+    double *cell_pk1_out)
+{
+    const uint64_t c = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= nc) return;
+    const uint16_t mid = mat_id_mask[c];
+    if (mid == 0u) {
+        for (int i = 0; i < 9; ++i) cell_pk1_out[9u * c + i] = 0.0;
+        return;
+    }
+    const uint32_t kin = (mat_kinematics != nullptr) ? mat_kinematics[mid] : default_kinematics;
+    if (kin != FULLMAG_FDM_KINEMATICS_GREEN_LAGRANGE) return;
+    double s_mat[3][3];
+    voigt6_to_sym3_dev(cell_s_el_voigt + 6u * c, s_mat);
+    const double *f = cell_f_mat + 9u * c;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            cell_pk1_out[9u * c + 3u * i + j] =
+                f[3u * i] * s_mat[0][j] + f[3u * i + 1u] * s_mat[1][j] + f[3u * i + 2u] * s_mat[2][j];
+        }
+    }
+}
+
 bool elasto_v22_reconstruct_and_copy_field_f64(
     Context &ctx,
     uint32_t field_id,
@@ -4063,6 +4094,17 @@ bool elasto_v22_reconstruct_and_copy_field_f64(
     if (field_id == kMechFieldPk1Stress) {
         if (host_len != 9u * nc) return false;
         if (v.has_v22) {
+            if (v.has_green_lagrange) {
+                k_v22_export_pk1_elastic<<<blocks_for(nc), kThreads, 0, stream>>>(
+                    nc, ws->d_material_id_mask, v.d_mat_kinematics, v.kinematics,
+                    v.d_cell_f_mat, v.d_cell_s_el_voigt, v.d_cell_pk1_mat);
+                cudaError_t err = cudaGetLastError();
+                if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+                if (err != cudaSuccess) {
+                    set_cuda_error(ctx, "v22.export.pk1", err);
+                    return false;
+                }
+            }
             return ws_d2h(ctx, host_out, v.d_cell_pk1_mat, host_len, "v22.copy.pk1_stress");
         }
         std::vector<double> s6(6u * nc, 0.0);

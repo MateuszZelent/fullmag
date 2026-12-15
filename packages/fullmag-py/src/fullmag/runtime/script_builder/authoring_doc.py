@@ -227,6 +227,53 @@ class AuthoringDoc:
     metadata: dict[str, object] = field(default_factory=dict)
 
 
+def normalize_stage_mechanics_fields(stage: Mapping[str, object]) -> dict[str, object]:
+    """Project legacy nested mechanics IR into canonical stage authoring fields."""
+    result = dict(stage)
+    for key in ("include_mechanics", "eigen_include_mechanics", "frequency_include_mechanics"):
+        if key in result and type(result[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+    kind = result.get("kind")
+    if kind in ("eigenmodes", "frequency_response"):
+        prefix = "eigen_" if kind == "eigenmodes" else "frequency_"
+        for field in ("include_mechanics", "equilibrium_mechanics", "mechanical_damping_policy"):
+            if field in result:
+                result.setdefault(prefix + field, result.pop(field))
+    raw = result.get("mechanics")
+    if not isinstance(raw, Mapping):
+        return result
+    kind = raw.get("kind")
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError("stage mechanics.kind must be a non-empty string")
+    mode = kind.strip().lower()
+    if mode == "quasistatic_elasticity":
+        mode = "quasistatic"
+    if mode not in {"none", "prescribed_strain", "quasistatic", "elastodynamics"}:
+        raise ValueError(f"unsupported stage mechanics.kind {kind!r}")
+    result["mechanics"] = mode
+    for source, target in (
+        ("mechanical_dt", "mechanical_dt"),
+        ("picard_tolerance", "elastic_rtol"),
+        ("elastic_rtol", "elastic_rtol"),
+        ("mechanical_scheme", "mechanical_scheme"),
+        ("scheme", "mechanical_scheme"),
+        ("mechanical_solver", "mechanical_solver"),
+        ("solver", "mechanical_solver"),
+        ("mechanical_layout", "mechanical_layout"),
+        ("rho_inf", "rho_inf"),
+        ("kinematics", "kinematics"),
+        ("newton_max_iterations", "newton_max_iterations"),
+        ("newton_rtol", "newton_rtol"),
+        ("newton_atol", "newton_atol"),
+        ("load_steps", "load_steps"),
+    ):
+        if source in raw:
+            # The nested mechanics payload is the legacy editable source of truth;
+            # its flattened companion fields may be stale copies from export.
+            result[target] = copy.deepcopy(raw[source])
+    return result
+
+
 def _mapping(value: object, context: str) -> dict[str, object]:
     if not isinstance(value, Mapping):
         raise ValueError(f"{context} must be an object")
@@ -1127,6 +1174,11 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
             "mechanical_interfaces": _copy_dict_list(
                 scene_map.get("mechanical_interfaces")
             ),
+            "mechanical_loads": _copy_dict_list(scene_map.get("mechanical_loads")),
+            "piezoelectric_modules": _copy_dict_list(
+                scene_map.get("piezoelectric_modules")
+            ),
+            "electric_bcs": _copy_dict_list(scene_map.get("electric_bcs")),
         },
         mtj={
             "tunnel_barriers": _copy_dict_list(scene_map.get("tunnel_barriers")),
@@ -1326,6 +1378,11 @@ def authoring_doc_from_builder_draft(
             "mechanical_interfaces": _copy_dict_list(
                 merged.get("mechanical_interfaces")
             ),
+            "mechanical_loads": _copy_dict_list(merged.get("mechanical_loads")),
+            "piezoelectric_modules": _copy_dict_list(
+                merged.get("piezoelectric_modules")
+            ),
+            "electric_bcs": _copy_dict_list(merged.get("electric_bcs")),
         },
         mtj={
             "tunnel_barriers": _copy_dict_list(merged.get("tunnel_barriers")),

@@ -73,6 +73,8 @@ fm.TimeEvolution(
     mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     elastic_rtol: float = 1e-10,
     mechanical_dt: float | None = None,
+    mechanical_layout: str | None = None,
+    rho_inf: float | None = None,
     kinematics: Literal["small_strain", "green_lagrange"] | None = None,
     newton_max_iterations: int | None = None,
     newton_rtol: float | None = None,
@@ -84,6 +86,13 @@ study.stages.add_run(
     until: float | None = None,
     *,
     stage_id: str | None = None,
+    mechanics: str | None = None,
+    mechanical_scheme: str = "auto",
+    mechanical_solver: str = "auto",
+    mechanical_dt: float | None = None,
+    mechanical_layout: str | None = None,
+    rho_inf: float | None = None,
+    # Other optional stage arguments omitted.
 ) -> RunStageBuilder  # chain .autosave(StageAutosave(...))
 ```
 
@@ -100,6 +109,8 @@ study.stages.add_run(
 | `TimeEvolution.mechanical_solver` | `Literal["auto", "direct", "iterative"]` | `"auto"` | $1$ | validated linear solver choice | linear solver policy for elastic subproblems | capability-gated by target and lane | stage mechanics policy |
 | `TimeEvolution.elastic_rtol` | `float` | `1e-10` | $1$ | strictly positive finite tolerance | Picard convergence tolerance for quasistatic elasticity | capability-gated by target and lane | `study.mechanics.picard_tolerance` |
 | `TimeEvolution.mechanical_dt` | `float \| None` | `None` | $\mathrm{s}$ | strictly positive finite time step when provided | optional explicit elastodynamics sub-step | capability-gated by target and lane | `study.mechanics.mechanical_dt` |
+| `TimeEvolution.mechanical_layout` | `str \| None` | `None` | $1$ | `lebedev_4grid` for 3D small strain | Four staggered grids for quasistatics or Verlet dynamics | FDM reference CPU | `problem_meta.runtime_metadata.mechanical_policy.mechanical_layout` |
+| `TimeEvolution.rho_inf` | `float \| None` | `None` | $1$ | Finite and between 0 and 1 inclusive | High-frequency spectral radius of generalized alpha, default 0.8 | FEM CPU and GPU | `problem_meta.runtime_metadata.mechanical_policy.rho_inf` |
 | `TimeEvolution.kinematics` | `Literal["small_strain", "green_lagrange"] \| None` | `None` | $1$ | validated elastic kinematics override when provided | stage override selecting small-strain or Total-Lagrangian Green-Lagrange finite strain | capability-gated by target and lane | `problem_meta.runtime_metadata.mechanical_policy.kinematics` |
 | `TimeEvolution.newton_max_iterations` | `int \| None` | `None` | $1$ | strictly positive integer when provided | maximum Newton-Raphson iterations per load step for finite-strain quasistatics | capability-gated by target and lane | `problem_meta.runtime_metadata.mechanical_policy.newton_max_iterations` |
 | `TimeEvolution.newton_rtol` | `float \| None` | `None` | $1$ | strictly positive finite tolerance when provided | relative Newton-Raphson residual convergence tolerance | capability-gated by target and lane | `problem_meta.runtime_metadata.mechanical_policy.newton_rtol` |
@@ -240,6 +251,23 @@ assert ir["dynamics"]["integrator"] == "rk45"
 1. M. J. Donahue and D. G. Porter, *OOMMF User's Guide, Version 1.0*, NISTIR 6376 (1999).
 
 ## Control Room support
+
+In the Mechanics section you can choose the solver and strain measure.
+For finite strain, a blank absolute tolerance uses the default `1e-12`.
+An explicit zero leaves the relative test active and lets only a zero residual
+pass the absolute test. FEM uses the force norm on free degrees of freedom.
+FDM scales the cutoff by the smallest cell face area in square metres,
+capped at one. Use the in-plane area for plane stress.
+
+For FEM elastodynamics, `rho_inf=1` removes high-frequency numerical
+damping and `rho_inf=0` maximizes it. This setting does not change the
+material damping. It applies to generalized alpha, including the automatic
+FEM choice. Central differences have no such parameter.
+
+Leave the grid override empty for automatic selection. The four-grid
+Lebedev option is restricted to the reference CPU FDM implementation.
+It excludes a single mechanical layer, finite strain, slip interfaces,
+piezoelectric coupling, noise and absorbing boundaries.
 
 Status: Time-evolution stage authoring, live scalar time-series charts, and interactive stage re-execution are `partial`; custom stopping predicates (`fm.run_until`), low-level integrator hooks, and specialized stage closures remain Python-only.
 

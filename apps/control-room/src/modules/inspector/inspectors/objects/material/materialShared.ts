@@ -676,6 +676,14 @@ export function buildBaselineMaterialDraft(
     "cubic";
 
   const lambdaS = firstFiniteNumber([canonicalMelLaw?.lambda_s, props.lambda_s]) ?? 1.0e-6;
+  const lambda100 = firstFiniteNumber([props.lambda_100, matMagneto?.lambda_100]) ?? 0;
+  const lambda111 = firstFiniteNumber([props.lambda_111, matMagneto?.lambda_111]) ?? 0;
+  const magnetoelasticB1Input = finiteNumberOrNull(props.lambda_100) !== null
+    ? "lambda100"
+    : "b1";
+  const magnetoelasticB2Input = finiteNumberOrNull(props.lambda_111) !== null
+    ? "lambda111"
+    : "b2";
   const b1 =
     firstFiniteNumber([
       canonicalMelLaw?.b1,
@@ -829,7 +837,11 @@ export function buildBaselineMaterialDraft(
     piezoCrystalRotationSo3,
     magnetoelasticEnabled,
     magnetoelasticKind,
+    magnetoelasticB1Input,
+    magnetoelasticB2Input,
     lambdaS,
+    lambda100,
+    lambda111,
     b1,
     b2,
     b3,

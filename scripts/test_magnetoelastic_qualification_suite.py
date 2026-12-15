@@ -309,6 +309,82 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                     f"{rel_path} missing structured JSON record field `{key}` (Chapter 06 §4)",
                 )
 
+    def test_g1_binds_requested_lane_to_completed_device_execution(self) -> None:
+        from examples.validation.magnetoelastic_g1_variational_fd import extract_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+            def extract(engine="cuda_fdm", *, device="gpu", fallback=False, mask=0x200100, precision="double"):
+                provenance = {
+                    "execution_engine": engine,
+                    "execution_resolution": {
+                        "resolved_execution": {
+                            "backend": "fdm", "device": device, "precision": precision, "mode": "strict",
+                        },
+                        "fallback_occurred": fallback,
+                    },
+                    "fdm_gpu_execution_receipt": {
+                        "executed": "cuda_fdm", "executed_device_operator_mask": mask, "fallback_count": 0,
+                        "required_operator_mask": mask, "resolved_device_operator_mask": mask,
+                        "resolved_host_operator_mask": 0, "resolved_unknown_operator_mask": 0,
+                        "executed_host_operator_mask": 0, "executed_unknown_operator_mask": 0,
+                        "accounting_valid": True, "precision": "double", "resolved": "device_resident",
+                    },
+                }
+                (out / "metadata.json").write_text(json.dumps({"execution_provenance": provenance}))
+                return extract_lane_and_receipt(
+                    out, {"status": "completed"}, expected_engine="fdm", expected_device="gpu",
+                )
+
+            self.assertEqual(extract()[0], "fdm_gpu_cuda")
+            for override in ({"engine": "fem_native_gpu"}, {"engine": "cpu_reference"},
+                             {"engine": ""}, {"fallback": True}, {"device": "cpu"},
+                             {"mask": 0}, {"mask": 1}, {"mask": 256}, {"precision": "single"}):
+                with self.subTest(override=override), self.assertRaises(AssertionError):
+                    extract(**override)
+
+    def test_g1_validates_the_native_fem_initial_equilibrium_receipt(self) -> None:
+        from examples.validation.magnetoelastic_g1_variational_fd import extract_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+
+            def extract(**updates):
+                accounting = {
+                    "executed": "cuda_fem_initial_equilibrium", "requested": "strict_device",
+                    "precision": "double", "resolved": "device_resident", "execution_class": "device_resident",
+                    "integrator": "not_used", "device_ordinal": 0, "required_operator_mask": 25873,
+                    "resolved_device_operator_mask": 25873, "executed_device_operator_mask": 24849,
+                    "resolved_host_operator_mask": 0, "resolved_unknown_operator_mask": 0,
+                    "executed_host_operator_mask": 0, "executed_unknown_operator_mask": 0,
+                    "accepted_step_count": 0, "failed_attempt_count": 0,
+                    "fallback_count": 0, "accounting_valid": True, **updates,
+                }
+                provenance = {
+                    "execution_engine": "fem_native_gpu",
+                    "execution_resolution": {
+                        "resolved_execution": {
+                            "backend": "fem", "device": "gpu", "precision": "double", "mode": "strict",
+                        },
+                        "fallback_occurred": False,
+                    },
+                    "fem_gpu_minimizer_execution_receipt": {
+                        "schema_version": "fullmag.fem.gpu.minimizer-execution-receipt.v1",
+                        "algorithm": "projected_gradient_bb", "accounting": accounting,
+                    },
+                }
+                (out / "metadata.json").write_text(json.dumps({"execution_provenance": provenance}))
+                return extract_lane_and_receipt(
+                    out, {"status": "completed"}, expected_engine="fem", expected_device="gpu",
+                )
+
+            self.assertEqual(extract()[0], "fem_native_gpu")
+            for override in ({"accepted_step_count": 1}, {"executed_device_operator_mask": 0},
+                             {"executed_device_operator_mask": 25873}, {"executed_host_operator_mask": 1},
+                             {"required_operator_mask": 1024}, {"accounting_valid": False}, {"fallback_count": 1}):
+                with self.subTest(override=override), self.assertRaises(AssertionError):
+                    extract(**override)
+
     def test_qualified_mode_selectors_reach_the_eigenstage_ir(self) -> None:
         import fullmag as fm
         from examples.validation.test_task14_fdm_floquet_magnon_polaron import _add_hbar_eigen_stage

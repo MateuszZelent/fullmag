@@ -76,8 +76,16 @@ from fullmag.model.spin_torque import PiecewiseLinearEnvelope, TimeEnvelopePoint
 
 if __package__:
     from ._mechanical_equilibrium_snapshot import final_displacement
+    from ._mechanical_run_evidence import (
+        _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame,
+        extract_lane_and_receipt as _mechanical_run_receipt,
+    )
 else:
     from _mechanical_equilibrium_snapshot import final_displacement
+    from _mechanical_run_evidence import (
+        _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame,
+        extract_lane_and_receipt as _mechanical_run_receipt,
+    )
 
 GATE_ID = "G12_piezo_saw"
 MU0 = 4.0 * math.pi * 1.0e-7
@@ -120,23 +128,6 @@ _VOIGT_MAP: dict[tuple[int, int], int] = {
     (0, 1): 5,
     (1, 0): 5,
 }
-
-_MAGNETIC_PLANAR_FIELDS = frozenset(
-    {
-        "m",
-        "H_eff",
-        "B_eff",
-        "H_ex",
-        "H_demag",
-        "H_ext",
-        "H_ani",
-        "H_dmi",
-        "H_mel",
-        "H_drive",
-        "B_drive",
-        "dm_dt",
-    }
-)
 
 _CLI_BIN_CACHE: str | None = None
 
@@ -246,6 +237,10 @@ def extract_lane_and_receipt(
     expected_engine: str | None = None,
     expected_device: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    if out_dir.suffix == ".zarr":
+        return _mechanical_run_receipt(
+            out_dir, summary, expected_engine=expected_engine, expected_device=expected_device,
+        )
     meta: dict[str, Any] = {}
     for cand_name in ("metadata.json", "manifest.json", "eigenmodes.json", "frequency_response.json"):
         cand_path = out_dir / cand_name
@@ -278,32 +273,38 @@ def extract_lane_and_receipt(
         or (summary or {}).get("resolved_engine_id")
         or ""
     )
-    if engine_tok in ("cpu_reference", "fdm_cpu_reference"):
-        lane = "fdm_cpu_reference"
-    elif engine_tok == "fdm_cpu_native_hpc":
-        lane = "fdm_cpu_native_hpc"
-    elif engine_tok in ("cuda_fdm", "fdm_gpu_cuda", "fdm_cuda") or (backend == "fdm" and device in ("gpu", "cuda")):
-        lane = "fdm_gpu_cuda"
-    elif engine_tok in ("fem_cpu_native", "mfem_cpu") or (backend == "fem" and device == "cpu"):
-        lane = "fem_cpu_native"
-    elif engine_tok in ("fem_native_gpu", "mfem_gpu") or (backend == "fem" and device in ("gpu", "cuda")):
-        lane = "fem_native_gpu"
-    elif expected_engine == "fem" and expected_device == "cpu":
-        lane = "fem_cpu_native"
-    elif expected_engine == "fem" and expected_device == "gpu":
-        lane = "fem_native_gpu"
-    else:
-        lane = str(engine_tok or (f"{backend}_{device}" if (backend or device) else "unknown"))
-
+    lane = {
+        "cpu_reference": "fdm_cpu_reference",
+        "cuda_fdm": "fdm_gpu_cuda",
+        "fdm_cuda": "fdm_gpu_cuda",
+        "mfem_cpu": "fem_cpu_native",
+        "mfem_gpu": "fem_native_gpu",
+    }.get(engine_tok, engine_tok)
+    lane_devices = {
+        "fdm_cpu_reference": ("fdm", "cpu"),
+        "fdm_cpu_native_hpc": ("fdm", "cpu"),
+        "fdm_gpu_cuda": ("fdm", "gpu"),
+        "fem_cpu_native": ("fem", "cpu"),
+        "fem_native_gpu": ("fem", "gpu"),
+    }
+    device = "gpu" if device == "cuda" else device
+    if not lane:
+        matches = [key for key, pair in lane_devices.items() if pair == (backend, device)]
+        if len(matches) == 1:
+            lane = matches[0]
+    if lane not in lane_devices:
+        raise AssertionError(f"Unverified execution for {out_dir}: {engine_tok!r} {backend!r} {device!r}")
+    actual_engine, actual_device = lane_devices[lane]
+    if ((backend and backend != actual_engine) or (device and device != actual_device)
+            or (expected_engine is not None and expected_engine != actual_engine)
+            or (expected_device is not None and expected_device != actual_device)):
+        raise AssertionError(
+            f"Inconsistent execution for {out_dir}: {lane!r}, {backend!r}, {device!r}, "
+            f"requested {expected_engine!r} {expected_device!r}"
+        )
     fallback = (prov.get("execution_resolution") or {}).get("fallback_occurred")
     if fallback is True:
         raise AssertionError(f"Silent fallback occurred in {out_dir}: {prov}")
-    if expected_engine is not None and backend and backend != expected_engine:
-        raise AssertionError(f"Expected backend {expected_engine!r}, got {backend!r} in {out_dir}")
-    if expected_device is not None and device:
-        expected_devs = ("gpu", "cuda") if expected_device == "gpu" else ("cpu",)
-        if device not in expected_devs:
-            raise AssertionError(f"Expected device {expected_device!r}, got {device!r} in {out_dir}")
 
     receipt: dict[str, Any] = {
         "execution_engine": prov.get("execution_engine"),
@@ -465,19 +466,6 @@ def run_probe(cmd_name: str, case: str) -> dict[str, Any]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _decode_zarr_field_frame(
-    arr: np.ndarray, name: str, cc: int, zattrs: dict[str, Any]
-) -> np.ndarray:
-    if cc == 1:
-        return arr.reshape(-1)
-    if name in _MAGNETIC_PLANAR_FIELDS:
-        prov = zattrs.get("provenance") if isinstance(zattrs.get("provenance"), dict) else {}
-        exec_eng = str(prov.get("execution_engine") or zattrs.get("execution_engine") or "")
-        if zattrs.get("storage_layout") == "planar" or (exec_eng and exec_eng != "cpu_reference"):
-            return arr.reshape(cc, -1).T.copy()
-    return arr.reshape(-1, cc)
-
-
 def _extract_submesh_node_indices(name: str, zattrs: dict[str, Any]) -> Any:
     node_idx = zattrs.get("explicit_node_indices") or zattrs.get("mech_node_indices")
     if node_idx is None and isinstance(zattrs.get("layout"), dict):
@@ -605,6 +593,13 @@ def _load_response_complex_zarr(out_dir: Path, point: dict[str, Any], key: str) 
     return raw[..., 0] + 1j * raw[..., 1]
 
 
+def _max_gauss_residual(rows: list[dict[str, float]]) -> float:
+    """A final solver scalar cannot certify earlier samples in a time trace."""
+    if not rows:
+        raise AssertionError("Missing Gauss residual time trace")
+    return max(_extract_gauss_residual(row, {}, None) for row in rows)
+
+
 def _extract_gauss_residual(
     row: dict[str, float],
     receipt: dict[str, Any],
@@ -615,9 +610,12 @@ def _extract_gauss_residual(
         (receipt.get("piezoelectric_telemetry") or {}).get("gauss_residual_norm"),
         (summary or {}).get("final_gauss_residual_norm"),
     ):
-        if src_val is not None and math.isfinite(float(src_val)):
-            return float(src_val)
-    return 0.0
+        if src_val is None:
+            continue
+        if type(src_val) not in (int, float) or not math.isfinite(src_val) or src_val < 0:
+            raise AssertionError(f"Invalid measured Gauss residual norm: {src_val!r}")
+        return float(src_val)
+    raise AssertionError("Missing measured Gauss residual norm")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2920,8 +2918,7 @@ def run_g12_3(
         e_el = np.array([r["e_el"] for r in rows], dtype=np.float64)
         e_elec = np.array([r["e_elec"] for r in rows], dtype=np.float64)
         h_piezo = np.array([r["h_piezo"] for r in rows], dtype=np.float64)
-        gauss_arr = np.array([_extract_gauss_residual(r, receipt, summary) for r in rows], dtype=np.float64)
-        max_gauss = float(np.max(gauss_arr))
+        max_gauss = _max_gauss_residual(rows)
         assert max_gauss < 1.0e-10, f"[G12.3b:{lane_key}] max gauss_residual_norm={max_gauss:.3e} >= 1e-10"
 
         # Free ring-down window strictly after Hann burst returns to V(t) == 0

@@ -229,6 +229,7 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             reasons: validation_errors,
         });
     }
+    mechanics::validate_legacy_loads(problem)?;
     if let Err(graph_errors) = resolve_physics_graph(problem) {
         return Err(PlanError {
             reasons: graph_errors,

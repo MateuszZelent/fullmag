@@ -310,6 +310,10 @@ def export_builder_draft(
         draft["mechanical_interfaces"] = [
             iface.to_ir() for iface in base_problem.mechanical_interfaces
         ]
+    if base_problem.mechanical_loads:
+        draft["mechanical_loads"] = [
+            load.to_ir() for load in base_problem.mechanical_loads
+        ]
     if base_problem.tunnel_barriers:
         draft["tunnel_barriers"] = [tb.to_ir() for tb in base_problem.tunnel_barriers]
     if base_problem.exchange_bias_interfaces:

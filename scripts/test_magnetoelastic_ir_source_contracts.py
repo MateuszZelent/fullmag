@@ -10,6 +10,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 NEW_QUANTITY_VARIANTS = (
     ("UDot", "u_dot"),
+    ("GlStrain", "gl_strain"),
+    ("Pk1Stress", "pk1_stress"),
+    ("Pk2Stress", "pk2_stress"),
     ("EMel", "E_mel"),
     ("EdenEl", "eden_el"),
     ("EdenMel", "eden_mel"),
@@ -58,14 +61,14 @@ def read_text(rel_path: str) -> str:
 
 
 class MagnetoelasticIrSourceContractTests(unittest.TestCase):
-    def test_a_eight_new_quantity_ids_present_across_catalog_registry_dataset_and_runner(self) -> None:
+    def test_a_mechanics_quantity_ids_present_across_catalog_registry_dataset_and_runner(self) -> None:
         id_rs = read_text("crates/fullmag-quantities/src/id.rs")
         catalog_rs = read_text("crates/fullmag-quantities/src/catalog.rs")
         registry_rs = read_text("crates/fullmag-quantities/src/registry.rs")
         dataset_rs = read_text("crates/fullmag-api/src/schemas/materialized_dataset.rs")
         runner_q_rs = read_text("crates/fullmag-runner/src/quantities.rs")
 
-        self.assertIn("const CATALOG: [QuantitySpec; 83] = [", catalog_rs)
+        self.assertIn("const CATALOG: [QuantitySpec; QuantityId::ALL.len()] = [", catalog_rs)
         for variant, wire_name in NEW_QUANTITY_VARIANTS:
             self.assertRegex(id_rs, rf"\b{variant}\b", f"id.rs missing variant {variant}")
             self.assertIn(f'"{wire_name}"', id_rs, f"id.rs missing wire name {wire_name}")
@@ -80,7 +83,7 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
             )
 
         # Eps and Sigma switched to TensorField and TensorFieldProvider
-        for tensor_id in ("QuantityId::Eps", "QuantityId::Sigma"):
+        for tensor_id in ("QuantityId::Eps", "QuantityId::Sigma", "QuantityId::GlStrain", "QuantityId::Pk1Stress", "QuantityId::Pk2Stress"):
             match = re.search(rf"id:\s*{re.escape(tensor_id)},[\s\S]{{0,350}}?shape:\s*QuantityShape::(\w+),", catalog_rs)
             self.assertIsNotNone(match, f"Could not find QuantitySpec for {tensor_id}")
             self.assertEqual(match.group(1), "TensorField", f"{tensor_id} must have QuantityShape::TensorField")
@@ -513,12 +516,14 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         # Finding 1: live callback and live preview paths remain strictly fail-closed in lib.rs,
         # and reference.rs / multilayer_reference.rs fail closed on live/checkpoint/terminal/PG-BB/ABM3.
         runner_lib = read_text("crates/fullmag-runner/src/lib.rs")
-        cb_slice = runner_lib.split("fn run_planned_problem_with_callback_artifact_context(")[1][:2500]
-        self.assertIn("validate_execution_plan_mechanics_support(plan)?;", cb_slice)
-        self.assertNotIn("validate_execution_plan_mechanics_support_for_device(", cb_slice)
-        lp_slice = runner_lib.split("fn run_planned_problem_with_live_preview_artifact_context(")[1][:2500]
-        self.assertIn("validate_execution_plan_mechanics_support(plan)?;", lp_slice)
-        self.assertNotIn("validate_execution_plan_mechanics_support_for_device(", lp_slice)
+        for entry in ("callback", "live_preview"):
+            with self.subTest(entry=entry):
+                name = f"fn run_planned_problem_with_{entry}_artifact_context("
+                body = runner_lib.split(name, 1)[1].split("\n}", 1)[0]
+                before_artifacts, marker, _ = body.partition("let mut artifact_pipeline")
+                self.assertTrue(marker, f"{entry} must start the artifact pipeline")
+                self.assertIn("validate_execution_plan_mechanics_support(plan)?;", before_artifacts)
+                self.assertNotIn("validate_execution_plan_mechanics_support_for_device(", body)
 
         ref_rs = read_text("crates/fullmag-runner/src/fdm/cpu/reference.rs")
         elasto_hook = ref_rs.split("if let Some(elasto_plan) = plan")[1][:600]
@@ -527,7 +532,7 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         self.assertIn("terminal.is_some()", elasto_hook)
 
         ml_rs = read_text("crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs")
-        ml_guard = ml_rs.split("let has_bidirectional_mech =")[1][:900]
+        ml_guard = ml_rs.split("if has_bidirectional_mech {", 1)[1].split("\n    }", 1)[0]
         self.assertIn("live.is_some() || checkpoint.is_some()", ml_guard)
         self.assertIn("if direct_multilayer_bb", ml_guard)
         self.assertIn("IntegratorChoice::Abm3", ml_guard)

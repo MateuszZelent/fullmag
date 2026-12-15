@@ -2,7 +2,7 @@
 
 - Status: validated reference contract (v2.1 bidirectional phonon–magnetoelastic, Barnett/EdH, Nanson shape rotation, and near-incompressible continuum foundation)
 - Owners: fullmag-core
-- Last updated: 2026-12-04
+- Last updated: 2026-12-15
 - Related specs: `docs/specs/problem-ir-magnetoelastic-v1.md`, `docs/specs/mechanical-bc-policy-v0.md`, `docs/specs/output-naming-policy-magnetoelastic-v1.md`
 - Related physics notes: `docs/physics/0710-fdm-magnetoelastic-small-strain.md`, `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`, `docs/physics/0725-coupled-magnon-polaron-frequency-domain.md`
 
@@ -162,6 +162,46 @@ K_{c1}^{\text{clamped}} &= K_{c1}^{\text{free}} + \Delta K_{c1}^{\text{ms}}, \qq
   reports $0$ (mandatory in bidirectional mechanics to prevent an unphysical hydrostatic stress
   $+\frac{1}{3}B_1\mathbf{I}_3$ in demagnetized states).
 
+#### Finite-strain boundary of the small-strain model
+
+For a reference-volume energy depending on Green–Lagrange strain the chain rule gives
+
+```{math}
+:label: eq-mel-piola-pair
+\mathbf F=\mathbf I+\nabla\mathbf u,\qquad
+\mathbf E=\tfrac12(\mathbf F^{\mathsf T}\mathbf F-\mathbf I),\qquad
+\mathbf S=\partial_{\mathbf E} W,\qquad
+\mathbf P=\partial_{\mathbf F} W=\mathbf F\mathbf S .
+```
+
+Here the gradient is taken in the reference body, $\mathbf I$ is the identity and
+$\mathbf S$ is symmetric. This follows by contracting $\mathbf S$ with the symmetric
+part of $\mathbf F^{\mathsf T}\delta\mathbf F$. It applies separately to each energy
+contribution. The finite-strain snapshots `pk1_stress` and `pk2_stress` refer to the
+same **elastic** stored energy. They exclude viscous, imposed, magnetic and rotational
+stresses. The balance of momentum uses the full force. In particular a separate
+rotation term depending directly on the displacement gradient must be differentiated
+separately. For linear stretch $F_{11}=1+a$ along a saturated cubic magnet,
+$\partial_a e_{\mathrm{mel}}=2 B_1(1+a)/3$ for the symmetric coupling to $\mathbf E$.
+
+At the public snapshot boundary, `gl_strain` stores the dimensionless components
+of $\mathbf E$ in tensor order `xx, yy, zz, yz, xz, xy`. In FDM convert the three
+engineering shear components once, by dividing them by two. The FEM tensor
+values require no such conversion. `pk2_stress` stores the six elastic components
+of $\mathbf S$ in this same order in Pa. `pk1_stress` stores all nine elastic
+components of $\mathbf P$ in row-major order in Pa. A general $\mathbf P$ can
+be nonsymmetric. These fields require Green–Lagrange kinematics. Interpret them
+only on the finite-strain region when the mesh contains several materials.
+
+The v2.2 FDM CPU and CUDA implementations assemble the symmetric magnetic stress
+before the Piola transformation. FEM CPU and GPU must reject active magnetostriction
+with Green–Lagrange mechanics until their magnetic load, energy, field and Newton
+tangent use this same strain measure. The pure hyperelastic tests in G13.3 and
+the small-strain coupling tests in G1 do not qualify their intersection.
+This restriction concerns the combined model only. The material and stage
+kinematics are both relevant to admission. No automatic change of device, model
+or strain measure is allowed.
+
 ### 2.4 Melcher–Bonsall rotational coupling to consistent order $\mathcal{O}(\omega^2)$
 
 Objectivity of magnetocrystalline anisotropy under rigid lattice rotation $\mathbf{R}_{\text{lat}} = \exp(\boldsymbol{\omega})$
@@ -278,6 +318,15 @@ Elastodynamics evolves $\partial_t\mathbf{u} = \mathbf{v}$ and
 $\rho\partial_t\mathbf{v} = \nabla\cdot\boldsymbol{\sigma} + \mathbf{f}_{\text{ext}} - \eta_M\rho\mathbf{v}$
 on $\Omega_{\text{mech}}$ coupled with LLG (plus $\boldsymbol{\tau}_{\text{Barnett}}$ when active) on $\Omega_{\text{FM}}$ using
 $\mathbf{H}_{\text{eff}} = \mathbf{H}_{\text{mag}} + \mathbf{H}_{\text{mel}}^{\text{sym}} + \mathbf{H}_{\text{mel}}^{\text{rot}} + \mathbf{H}_{\text{mel}}^{\text{shape}}$.
+
+For a staggered FDM Verlet kick of duration `h = dt / 2`, discretize the
+velocity-proportional Rayleigh and absorbing-layer damping rate `gamma`
+(in inverse seconds) at the midpoint. With `c = gamma h / 2` and the
+non-damping impulse per mass `q`, the update is
+`v_new = ((1 - c) v_old + q) / (1 + c)`. Use the same rule for split
+interface faces and on CUDA. A pulse followed by free decay checks the
+CPU/GPU energy trace. Energy loss alone does not measure reflectivity.
+
 Variation of the action $\delta\mathcal{S} = 0$ yields the exact free-surface traction condition on
 $\partial\Omega_{\text{free}} \cap \partial\Omega_{\text{FM}}$ and jump condition across the
 bonded heterostructure interface $\Gamma_{\text{FM/NM}}$ ($\mathbf{n} \equiv \mathbf{n}_{\text{FM}\to\text{NM}}$):
@@ -345,6 +394,125 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\et
 \end{aligned}
 ```
 
+**Uniform mechanical loads.** A body force density `f` acts in global axes
+and has units of N/m³ of the reference body. In a displacement solve the work of a
+uniform, prescribed external stress `T` (Pa) is positive for increasing
+strain along the load. Its contribution to the potential is
+$-\int_{\Omega_{\mathrm{mech}}}\mathbf T:\boldsymbol\varepsilon\,dV$ in
+small strain. Add `−T` to the internal stress in the residual, without changing
+the sign of independent drive stresses. For a free cubic body with axes aligned
+to the lab and magnetization along x, use
+$\mathbf T=a(C_{11}-C_{12})\operatorname{diag}(1,-1/2,-1/2)$.
+The axial strain must be $\lambda_{100}+a$. Reversing the stress reverses the
+increment. This is the signed-load test in `examples/validation/magnetoelastic_uniform_loads.py`.
+
+With prescribed kinematics, a strain input is an engineering Voigt vector
+`[xx, yy, zz, 2yz, 2xz, 2xy]`. A prescribed stress uses the six tensor
+components in Pa with no shear factor. Conversion from stress to strain requires
+the elastic compliance of the material. Body forces require a displacement
+solve. Never silently omit a load when a mode cannot represent it.
+
+For Green–Lagrange kinematics the material stress input is PK2. The potential
+contains $-\mathbf T:\mathbf E$ per reference volume and contributes
+$-\mathbf F\mathbf T$ to PK1. The FDM finite-strain operator applies this
+transformation. The FEM constant linear load vector cannot represent it or its
+tangent, so FEM rejects prescribed stress with this kinematics. One-way FEM
+requires a single cubic coupling and one prescribed strain. One-way modular
+FDM superposes strains and stresses using the local positive-definite stiffness.
+The legacy coupling has a single strain slot.
+
+For Run with FEM generalized-alpha elastodynamics, the dimensionless
+`rho_inf` in [0, 1] sets the high-frequency spectral radius of the time
+integrator. The default is 0.8. The limit 1 retains high-frequency response,
+whereas 0 imposes maximum algorithmic damping. It is independent of material
+losses, and is inapplicable to central differences. The planner consumes
+`problem_meta.runtime_metadata.mechanical_policy.rho_inf`.
+
+For 3D small-strain elasticity, the optional Run or Relax parameter
+`mechanical_layout="lebedev_4grid"` requests four staggered grids on the
+reference CPU FDM backend. It is carried in the same mechanical policy.
+Only quasistatic and Verlet dynamics are eligible. A monolayer uses plane
+stress and cannot implement that request. GPU and native HPC, finite strain,
+slip interfaces, thermal noise, absorbing boundaries and piezoelectric
+coupling are outside this layout's domain. Omitting the override preserves
+the normal automatic grid choice. Validation must check both accepted
+values (including a zero spectral radius) and incompatible schemes.
+
+A nonlinear stage accepts a nonnegative absolute residual tolerance
+`newton_atol` through the Run or Relax stage and
+`problem_meta.runtime_metadata.mechanical_policy.newton_atol`. Omitting the
+parameter selects the IR default of 1e-12. Zero means that only an exactly
+zero norm satisfies the absolute test. The relative test remains active.
+For FEM, the threshold is applied to the norm of the residual force on free
+degrees of freedom in N. FDM uses a scaled residual criterion, multiplying
+the specified tolerance by the smaller of one and the numerical minimum
+cell face area in square metres (the in-plane cell area for plane stress).
+This scaling tightens the force threshold on fine meshes. A positive value
+does not impose the same absolute force cutoff in the two discretizations.
+For a clamped, laterally constrained cube of side 4 nm, the prescribed
+nominal traction of 50 kPa gives a total force of 8e-13 N. With zero
+absolute tolerance, the measured axial PK1 must recover that traction,
+including when the initial unbalanced force falls below the default.
+
+Prescribed displacements are lengths. An imposed strain of 1 ppm over
+40 nm corresponds to 4e-14 m. A convergence check against a reference
+length of one metre would hide that entire increment. At each Newton
+load step, compare the essential displacement mismatch with the scale
+of the prescribed displacement. For a force-free interior with nonzero
+boundary motion, the free equations have effective load
+`b_f - K_fc u_c`. Normalize the residual of the original free equations
+by this reduced right-hand side. Reactions at constrained DOFs are
+excluded. Test positive imposed stretch against
+`E_zz = delta/L + (delta/L)^2 / 2` and reject orientation reversal with
+a deformation-Jacobian diagnostic. A generic linear solve error does not
+demonstrate the latter check.
+
+A displacement sample at step zero is an initial condition. In pure
+elastodynamics the number of accepted advances excludes this observation.
+The recorded endpoint can snap to the requested end within roundoff, but
+the integration interval must stay at or below its nominal cap. Exceeding
+the cap by one ulp can trigger a second subcycle through the ceiling rule.
+A strict-device receipt counts control transfers per attempt and accumulates
+each attempt once. Equal-work Verlet prefixes with no intermediate field
+output should have linear control read counts and byte totals.
+
+A positive duration in a pure elastic stage must advance the physical clock,
+including durations below 1 fs. Clip the last step to the remaining interval
+and account for floating-point roundoff relative to the physical time scale.
+Output scheduling and termination of time integration are separate decisions.
+
+In pure FEM GPU mechanics, a completed step must record the observed device
+operators and any transfers or fallback through the native execution receipt.
+The mechanical RHS is mandatory. A nonlinear step can satisfy its convergence
+criterion at the first residual check. Such a step has no linear correction
+and must not claim one. Retain the union of validated operators over accepted
+steps. Label the actual mechanical scheme independently of the LLG integrator.
+An initial sample without a step cannot certify device execution.
+
+**Elastic absorbing layers.** The added mass-proportional damping rate is
+$\Delta\eta_{\mathrm{ABL}}=\eta_{\max}p(s)$ in $\mathrm{s}^{-1}$ inside a band of
+width $L$ (m). Let $d$ be the inward distance from the outer face, $0\leq d\leq L$.
+For ramp width $0<r\leq L$, use $s=\min(1,(L-d)/r)$ and zero contribution outside
+the band. Multiple selected faces of one layer use the maximum weight. The
+normalized profile is dimensionless. For the hyperbolic tangent,
+$p(s)=(1+\tanh(4s-2)/\tanh(2))/2$. A requested *amplitude* reflection
+$0<R<1$ sets an engineering estimate based on two-way attenuation of a weakly
+damped wave. Inside the layer, for the estimated maximum wave speed $v_{\max}$,
+
+```{math}
+:label: eq-mel-abl-profile
+\Delta\eta_{\mathrm{ABL}}=\eta_{\max}p(s),\qquad
+s=\min(1,(L-d)/r),\qquad
+\eta_{\max}=\frac{-v_{\max}\log(R)}{L-r+r\int_0^1p(s)\,ds}.
+```
+
+The last equality applies only when a reflection target is supplied. This does not certify
+the reflection of a discretized wave at arbitrary frequency and angle. Check
+the returned pulse and energy balance independently. In particular a separate
+ramp width, a user-specified profile and a region mask must retain their meaning.
+Reject unsupported active geometry, frame or profile combinations before solving.
+A bounding box cannot stand in for a user-defined distance or a region boundary.
+
 - **Acoustic drives:** Surface interdigital transducers (`IDT`) apply $\mathbf{t}_{\text{drive}}(\mathbf{x}, t) = \mathbf{t}_0 \Phi_{\text{IDT}}(\mathbf{x}_\parallel) g_{\text{env}}(t)\cos(\omega_{\text{drive}} t + \phi_0)$
   on $\partial\Omega_N$ (or surrogate volume piezoelectric stress $\sigma^{\text{piezo}}_{ij} = -e^{\text{lab}}_{kij} E_k$).
   Ultrafast optical pump–probe excitation applies a Thomsen thermoelastic stress pulse
@@ -388,6 +556,13 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\et
 | $\boldsymbol{\varepsilon}$ | symmetric small-strain tensor | $1$ |
 | $\boldsymbol{\varepsilon}_V$ | engineering Voigt strain vector | $1$ |
 | $\boldsymbol{\varepsilon}_{\text{ten}}$ | tensor-shear Voigt strain vector | $1$ |
+| $\mathbf F$ | deformation gradient in the reference configuration | $1$ |
+| $\mathbf E$ | Green–Lagrange strain tensor | $1$ |
+| $W$ | stored energy per reference volume for the selected contribution | $\mathrm{J\,m^{-3}}$ |
+| $\mathbf S$ | second Piola–Kirchhoff stress conjugate to Green–Lagrange strain | $\mathrm{Pa}$ |
+| $\mathbf P$ | first Piola–Kirchhoff stress conjugate to the deformation gradient | $\mathrm{Pa}$ |
+| $\mathbf I$ | identity tensor | $1$ |
+| $a$ | uniaxial engineering extension | $1$ |
 | $\boldsymbol{\varepsilon}^{\text{mag}}$ | magnetostrictive eigenstrain tensor | $1$ |
 | $\boldsymbol{\omega}$ | antisymmetric lattice rotation tensor | $1$ |
 | $\boldsymbol{\sigma}$ | total first-order stress tensor | $\mathrm{Pa}$ |
@@ -400,6 +575,10 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\et
 | $\lambda_{100}, \lambda_{111}$ | cubic saturation magnetostriction constants | $1$ |
 | $\Delta K_{c1}^{\text{ms}}$ | magnetostrictive cubic anisotropy renormalization | $\mathrm{J\,m^{-3}}$ |
 | $K_{u1}$ | first-order uniaxial anisotropy constant | $\mathrm{J\,m^{-3}}$ |
+| $\Delta\eta_{\mathrm{ABL}}, \eta_{\max}$ | local and peak mechanical damping rates in the layer | $\mathrm{s^{-1}}$ |
+| $L, r, d$ | total width, ramp width and inward distance from the outer face | $\mathrm{m}$ |
+| $s, p(s), R$ | normalized position, profile weight and target amplitude reflection | $1$ |
+| $v_{\max}$ | upper estimate of wave speed in the layer | $\mathrm{m\,s^{-1}}$ |
 | $\eta_M$ | mass-proportional mechanical damping rate | $\mathrm{s^{-1}}$ |
 | $\boldsymbol{\eta}^{\text{lab}}$ | Kelvin–Voigt phonon viscosity tensor | $\mathrm{Pa\,s}$ |
 | $\mathbf{H}_{\text{mel}}$ | total magnetoelastic and rotational effective field | $\mathrm{A\,m^{-1}}$ |
@@ -462,6 +641,10 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\et
 | `fm.Elasticity.C12` | `float \| None` | `None` | $\mathrm{Pa}$ | Born SPD with sibling elastic constants | off-diagonal elastic stiffness constant $C_{12}$ | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.c12_pa` |
 | `fm.Elasticity.C44` | `float \| None` | `None` | $\mathrm{Pa}$ | finite $C_{44} > 0$ and Born SPD | shear elastic stiffness constant $C_{44}$ | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.c44_pa` |
 | `fm.Elasticity.voigt_21` | `Sequence[float] \| None` | `None` | $\mathrm{Pa}$ | 21 finite entries forming Born SPD 6x6 matrix | full upper-triangle Voigt stiffness for `symmetry="anisotropic"` | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].stiffness.upper_triangle_pa` |
+| `fm.Elasticity.absorbing_boundary.total_width` | `float \| None` | `None` | $\mathrm{m}$ | positive finite width | total width including the flat part | FDM and FEM CPU/GPU for face layers | `elasticity_modules[].absorbing_boundary.total_width_m` |
+| `fm.Elasticity.absorbing_boundary.ramp_width` | `float \| None` | `None` | $\mathrm{m}$ | positive and at most total width | width of the rising part | FDM and FEM CPU/GPU for face layers | `elasticity_modules[].absorbing_boundary.ramp_width_m` |
+| `fm.Elasticity.absorbing_boundary.max_damping` | `float \| None` | `None` | $\mathrm{s^{-1}}$ | nonnegative, exclusive with a reflection target when positive | peak mass damping rate | FDM and FEM CPU/GPU for face layers | `elasticity_modules[].absorbing_boundary.max_damping` |
+| `fm.Elasticity.absorbing_boundary.target_reflection` | `float \| None` | `None` | $1$ | strictly between zero and one for built-in profiles | estimated amplitude reflection | FDM and FEM CPU/GPU for face layers | `elasticity_modules[].absorbing_boundary.target_reflection` |
 | `fm.Elasticity.rho` | `float` | `required` | $\mathrm{kg\,m^{-3}}$ | finite $\rho > 0$ | mechanical mass density | FDM/FEM CPU/GPU (validated) | `elasticity_modules[].density_kg_m3` |
 | `fm.MagnetoelasticCoupling.B1` | `float \| None` | `None` | $\mathrm{Pa}$ | finite real scalar (or derived from lambda_100) | cubic normal magnetoelastic constant | FDM/FEM CPU/GPU (validated) | `magnetoelastic_modules[].law.b1` |
 | `fm.MagnetoelasticCoupling.B2` | `float \| None` | `None` | $\mathrm{Pa}$ | finite real scalar (or derived from lambda_111) | cubic shear magnetoelastic constant | FDM/FEM CPU/GPU (validated) | `magnetoelastic_modules[].law.b2` |
@@ -711,6 +894,12 @@ Every execution lane must pass the eight v2.0 physics gates `G1`–`G8` and the 
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `crates/fullmag-plan/src/mechanics.rs` | `resolve_absorbing_layers` | Resolve target amplitude reflection and enforce support limits. | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `PerObjectAblDamping` | Sample face damping rates for the two FDM devices. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `evaluate_sponge_abl_eta` | Apply the normalized ramp at FEM quadrature points. | `implemented` |
+| `crates/fullmag-ir/src/absorbing_boundary.rs` | `ResolvedAbsorbingBoundaryProfile` | Define the normalized profile and custom expression contract. | `implemented` |
+| `backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp` | `evaluate_v22_forces_and_residuals_cpu` | Total-Lagrangian force assembly and elastic Piola stress output in FDM. | `implemented` |
+| `backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu` | `quadrature_response_kernel` | Elastic Piola stresses in FEM. The finite-strain magnetostrictive force is outside the admitted domain. | `implemented` |
 | `crates/fullmag-ir/src/mechanics.rs` | `MagnetostrictionLawIR` | Cubic, isotropic, and hexagonal magnetostriction IR enum. | `validated` |
 | `crates/fullmag-ir/src/mechanics.rs` | `ObjectElasticityModuleIR` | Multi-domain elasticity IR with 7-class stiffness, $SO(3)$ rotation, damping, and absorbing layer. | `validated` |
 | `crates/fullmag-ir/src/mechanics.rs` | `ObjectMagnetoelasticModuleIR` | Magnetoelastic coupling IR with Melcher $\mathcal{O}(\omega^2)$ rotation and `anisotropy_reference`. | `validated` |

@@ -562,6 +562,8 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             payload["elastic_rtol"] = study.elastic_rtol
         if study.mechanical_solver != "auto":
             payload["mechanical_solver"] = study.mechanical_solver
+        if study.mechanical_layout is not None:
+            payload["mechanical_layout"] = study.mechanical_layout
         if study.kinematics is not None:
             payload["kinematics"] = study.kinematics
         if study.newton_max_iterations is not None:
@@ -913,6 +915,10 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
         payload["mechanical_scheme"] = study.mechanical_scheme
     if study.mechanical_solver != "auto":
         payload["mechanical_solver"] = study.mechanical_solver
+    if study.mechanical_layout is not None:
+        payload["mechanical_layout"] = study.mechanical_layout
+    if study.rho_inf is not None:
+        payload["rho_inf"] = study.rho_inf
     if study.mechanical_dt is not None:
         payload["mechanical_dt"] = study.mechanical_dt
     if study.kinematics is not None:

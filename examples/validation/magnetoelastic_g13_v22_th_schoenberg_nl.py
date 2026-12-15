@@ -70,6 +70,15 @@ from typing import Any, Sequence
 
 import numpy as np
 
+if __package__:
+    from ._mechanical_run_evidence import (
+        _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame, extract_lane_and_receipt,
+    )
+else:
+    from _mechanical_run_evidence import (
+        _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame, extract_lane_and_receipt,
+    )
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 for _p in (
     Path("/opt/fullmag/source/packages/fullmag-py/src"),
@@ -80,6 +89,7 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
+from fullmag.model.absorbing_boundary import AbsorbingGeometry, SpatialAbsorbingLayer  # noqa: E402
 from fullmag.model.mechanics import RayleighDamping  # noqa: E402
 from fullmag.model.spin_torque import PiecewiseLinearEnvelope, TimeEnvelopePoint  # noqa: E402
 
@@ -298,91 +308,6 @@ def zarr_tree_sha256(root: Path) -> str:
         h.update(path.read_bytes())
         h.update(b"\0")
     return h.hexdigest()
-
-
-def extract_lane_and_receipt(
-    out_dir: Path,
-    summary: dict[str, Any] | None = None,
-    *,
-    expected_engine: str | None = None,
-    expected_device: str | None = None,
-) -> tuple[str, dict[str, Any]]:
-    meta_path = out_dir / "metadata.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-    prov = meta.get("execution_provenance") or (summary or {}).get("execution_provenance") or {}
-    res_exec = (prov.get("execution_resolution") or {}).get("resolved_execution") or {}
-    backend = str(res_exec.get("backend") or meta.get("backend") or "")
-    device = str(res_exec.get("device") or prov.get("resolved_device") or meta.get("device") or "")
-    engine_tok = str(
-        prov.get("resolved_realization")
-        or prov.get("resolved_engine_id")
-        or prov.get("execution_engine")
-        or (summary or {}).get("resolved_engine_id")
-        or ""
-    )
-    if engine_tok in ("cpu_reference", "fdm_cpu_reference"):
-        lane = "fdm_cpu_reference"
-    elif engine_tok == "fdm_cpu_native_hpc":
-        lane = "fdm_cpu_native_hpc"
-    elif engine_tok in ("cuda_fdm", "fdm_gpu_cuda", "fdm_cuda") or (
-        backend == "fdm" and device in ("gpu", "cuda")
-    ):
-        lane = "fdm_gpu_cuda"
-    elif engine_tok in ("fem_cpu_native", "mfem_cpu") or (backend == "fem" and device == "cpu"):
-        lane = "fem_cpu_native"
-    elif engine_tok in ("fem_native_gpu", "mfem_gpu") or (
-        backend == "fem" and device in ("gpu", "cuda")
-    ):
-        lane = "fem_native_gpu"
-    else:
-        if expected_engine == "fem" and expected_device == "cpu":
-            lane = "fem_cpu_native"
-        elif expected_engine == "fem" and expected_device == "gpu":
-            lane = "fem_native_gpu"
-        elif expected_engine == "fdm" and expected_device == "cpu":
-            lane = "fdm_cpu_reference"
-        elif expected_engine == "fdm" and expected_device == "gpu":
-            lane = "fdm_gpu_cuda"
-        else:
-            lane = str(engine_tok or f"{backend}_{device}" or "unknown")
-
-    fallback = (prov.get("execution_resolution") or {}).get("fallback_occurred")
-    if fallback is True:
-        raise AssertionError(f"Silent fallback occurred in {out_dir}: {prov}")
-    if expected_engine is not None and backend and backend != expected_engine:
-        raise AssertionError(f"Expected backend {expected_engine!r}, got {backend!r} in {out_dir}")
-    if expected_device is not None and device:
-        expected_devs = ("gpu", "cuda") if expected_device == "gpu" else ("cpu",)
-        if device not in expected_devs:
-            raise AssertionError(f"Expected device {expected_device!r}, got {device!r} in {out_dir}")
-
-    receipt: dict[str, Any] = {
-        "execution_engine": prov.get("execution_engine"),
-        "resolved_engine_id": prov.get("resolved_engine_id") or (summary or {}).get("resolved_engine_id"),
-        "resolved_realization": prov.get("resolved_realization"),
-        "resolved_execution": res_exec or None,
-        "resolved_linear_solver": prov.get("resolved_linear_solver"),
-        "device_name": prov.get("device_name"),
-        "precision": prov.get("precision") or res_exec.get("precision"),
-        "fallback_occurred": fallback,
-    }
-    for key in (
-        "fdm_gpu_execution_receipt",
-        "fem_gpu_execution_receipt",
-        "fem_gpu_minimizer_execution_receipt",
-        "fem_mechanics_v21_telemetry",
-        "fem_mechanics_v22_telemetry",
-        "fdm_mechanics_v22_telemetry",
-        "mechanics_v22_telemetry",
-    ):
-        if isinstance(prov.get(key), dict):
-            receipt[key] = prov[key]
-            step_allocs = prov[key].get("step_device_allocation_count")
-            if isinstance(step_allocs, int) and step_allocs != 0:
-                raise AssertionError(
-                    f"Non-zero GPU step_device_allocation_count={step_allocs} in {out_dir} ({key})"
-                )
-    return lane, receipt
 
 
 def extract_v22_telemetry(out_dir: Path, summary: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -630,37 +555,6 @@ def run_mechanics_probe(cmd_name: str, case: str) -> dict[str, Any]:
     return _extract_json(proc.stdout)
 
 
-_MAGNETIC_PLANAR_FIELDS = frozenset(
-    {
-        "m",
-        "H_eff",
-        "B_eff",
-        "H_ex",
-        "H_demag",
-        "H_ext",
-        "H_ani",
-        "H_dmi",
-        "H_mel",
-        "H_drive",
-        "B_drive",
-        "dm_dt",
-    }
-)
-
-
-def _decode_zarr_field_frame(
-    arr: np.ndarray, name: str, cc: int, zattrs: dict[str, Any]
-) -> np.ndarray:
-    if cc == 1:
-        return arr.reshape(-1)
-    if name in _MAGNETIC_PLANAR_FIELDS:
-        prov = zattrs.get("provenance") if isinstance(zattrs.get("provenance"), dict) else {}
-        exec_eng = str(prov.get("execution_engine") or zattrs.get("execution_engine") or "")
-        if zattrs.get("storage_layout") == "planar" or (exec_eng and exec_eng != "cpu_reference"):
-            return arr.reshape(cc, -1).T.copy()
-    return arr.reshape(-1, cc)
-
-
 def _extract_submesh_node_indices(name: str, zattrs: dict[str, Any]) -> Any:
     node_idx = zattrs.get("explicit_node_indices") or zattrs.get("mech_node_indices")
     if node_idx is None and isinstance(zattrs.get("layout"), dict):
@@ -695,8 +589,8 @@ def load_field(out_dir: Path, name: str, *, index: int = -1) -> np.ndarray:
             fidx = index if index >= 0 else n_frames + index
             default_cc = (
                 6
-                if name in ("eps", "sigma")
-                else (1 if (name == "pressure" or name.startswith("eden_")) else 3)
+                if name in ("eps", "sigma", "gl_strain", "pk2_stress")
+                else (9 if name == "pk1_stress" else 1 if name == "pressure" or name.startswith("eden_") else 3)
             )
             cc = int(zattrs.get("component_count", default_cc))
             arr = np.frombuffer((fdir / f"{fidx}.0").read_bytes(), dtype="<f8")
@@ -717,8 +611,8 @@ def load_all_frames(out_dir: Path, name: str) -> list[np.ndarray]:
     n_frames = int(zarray["shape"][0])
     default_cc = (
         6
-        if name in ("eps", "sigma")
-        else (1 if (name == "pressure" or name.startswith("eden_")) else 3)
+        if name in ("eps", "sigma", "gl_strain", "pk2_stress")
+        else (9 if name == "pk1_stress" else 1 if name == "pressure" or name.startswith("eden_") else 3)
     )
     cc = int(zattrs.get("component_count", default_cc))
     node_idx = _extract_submesh_node_indices(name, zattrs)
@@ -2676,11 +2570,43 @@ def build_g13_3b_uniaxial_stretch_ir(
     ir = _attach_zarr_stage_autosave(
         ir,
         stage_id=f"g13_3b_{tag}_{engine}_{device}",
-        fields=("u", "eps", "sigma"),
+        fields=("u", "gl_strain", "pk1_stress", "pk2_stress"),
         scalars=("E_el",),
         every_s=1.0e-12,
     )
     return ir, nodes_arr
+
+
+WEAK_CUBE_M = 4.0e-9
+WEAK_TRACTION_PA = 5.0e4
+
+
+def build_zero_atol_probe_ir(engine: str, device: str) -> dict[str, Any]:
+    """The total applied force is below the default absolute tolerance."""
+    ir, _ = build_g13_3b_uniaxial_stretch_ir(
+        engine=engine, device=device, constitutive_model="saint_venant_kirchhoff",
+        p_traction_pa=WEAK_TRACTION_PA, l_cube=WEAK_CUBE_M, tag="zero_atol",
+    )
+    policy = ir["problem_meta"]["runtime_metadata"]["mechanical_policy"]
+    policy.update(newton_atol=0.0, newton_rtol=1.0e-8)
+    return ir
+
+
+def check_zero_atol(work_dir: Path, engine: str, device: str) -> dict[str, Any]:
+    name = f"g13_3b_zero_atol_{engine}_{device}"
+    summary, output = run_problem_direct(
+        build_zero_atol_probe_ir(engine, device), until_s=1.0e-11, out_dir=work_dir / f"{name}.zarr"
+    )
+    _, proof = extract_lane_and_receipt(output, summary, expected_engine=engine, expected_device=device)
+    stress = load_field(output, "pk1_stress")[:, 8]
+    error = float(np.max(np.abs(stress / WEAK_TRACTION_PA - 1.0)))
+    if not error < 1.0e-6:
+        raise AssertionError(f"{name}: nominal traction error {error:.3e} with newton_atol=0")
+    return {
+        "name": name, "sha256": zarr_tree_sha256(output), "execution_receipt": proof,
+        "max_relative_error": error, "applied_P33_Pa": WEAK_TRACTION_PA,
+        "total_force_N": WEAK_TRACTION_PA * WEAK_CUBE_M**2,
+    }
 
 
 def build_g13_3c_lossless_nl_dynamics_ir(
@@ -2798,7 +2724,7 @@ def build_g13_3c_lossless_nl_dynamics_ir(
     ir = _attach_zarr_stage_autosave(
         ir,
         stage_id=f"g13_3c_nldyn_{constitutive_model}_{engine}_{device}",
-        fields=("u", "eps"),
+        fields=("u", "gl_strain"),
         scalars=("E_el", "E_kin_el", "E_total"),
         every_s=save_dt,
     )
@@ -2971,12 +2897,40 @@ def build_g13_3d_negative_gate_irs() -> dict[str, dict[str, Any]]:
     return irs
 
 
-def build_g13_3d_inversion_ir(*, engine: str, device: str, l_cube: float = 40.0e-9) -> dict[str, Any]:
-    """Build element-inversion J <= 0 negative-gate IR (u_z(z+) = -1.2 * L => F_33 = -0.2 => J <= 0)."""
+def check_fdm_control_accounting(
+    work_dir: Path, ir: dict[str, Any], archives: dict[str, str],
+) -> dict[str, dict[str, int]]:
+    """Compare equal-work prefixes before the first periodic field observation."""
+    dt = float(ir["study"]["dynamics"]["fixed_timestep"])
+    samples: dict[str, dict[str, int]] = {}
+    for steps in (1, 2, 4, 8):
+        key = f"fdm_gpu_counts_{steps}"
+        summary, output = run_problem_direct(ir, until_s=steps * dt, out_dir=work_dir / f"{key}.zarr")
+        extract_lane_and_receipt(output, summary, expected_engine="fdm", expected_device="gpu")
+        metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+        assert metadata["accepted_solver_steps"] == steps, f"{key}: initial row counted as a solver step"
+        receipt = metadata["execution_provenance"]["fdm_gpu_execution_receipt"]
+        transfers = receipt["transfer_counts"]
+        values = {key: transfers[key] for key in (
+            "hot_loop_control_scalar_d2h_bytes", "hot_loop_control_scalar_host_sync_count",
+        )}
+        for counter, value in values.items():
+            assert type(value) is int and value >= 0
+            if steps > 1:
+                assert value == steps * samples["1"][counter], f"{key}: non-linear {counter}={value}"
+        samples[str(steps)] = values
+        archives[key] = zarr_tree_sha256(output)
+    return samples
+
+
+def build_imposed_stretch_ir(
+    *, engine: str, device: str, strain: float, l_cube: float = 40.0e-9
+) -> dict[str, Any]:
+    """Clamp one face and prescribe an axial displacement on the opposite face."""
     n_grid = 2
     dx = l_cube / n_grid
     fm.reset()
-    s = fm.study(f"g13_neg_inversion_{engine}_{device}")
+    s = fm.study(f"g13_imposed_stretch_{engine}_{device}")
     s.engine(engine)
     s.device(device, precision="double")
     s.mode("strict")
@@ -2998,7 +2952,7 @@ def build_g13_3d_inversion_ir(*, engine: str, device: str, l_cube: float = 40.0e
     )
     cube.mechanical_bc.clamped(faces=("z-",))
     cube.mechanical_bc.roller_symmetry(faces=("x-", "x+", "y-", "y+"))
-    cube.mechanical_bc.prescribed_displacement(faces=("z+",), u=(0.0, 0.0, -1.2 * l_cube))
+    cube.mechanical_bc.prescribed_displacement(faces=("z+",), u=(0.0, 0.0, strain * l_cube))
     s.stages.add_relax(
         mechanics="quasistatic",
         mechanical_solver="direct",
@@ -3013,7 +2967,35 @@ def build_g13_3d_inversion_ir(*, engine: str, device: str, l_cube: float = 40.0e
             geom_name, n_grid, n_grid, n_grid, (l_cube, l_cube, l_cube), (0.0, 0.0, 0.0)
         )
         ir["geometry_assets"] = assets
+    if strain > 0.0:
+        ir = _attach_zarr_stage_autosave(
+            ir, stage_id=f"imposed_{engine}_{device}", fields=("u", "gl_strain"),
+            scalars=("E_el",), every_s=1e-12,
+        )
     return ir
+
+
+def build_g13_3d_inversion_ir(*, engine: str, device: str, l_cube: float = 40.0e-9) -> dict[str, Any]:
+    return build_imposed_stretch_ir(engine=engine, device=device, strain=-1.2, l_cube=l_cube)
+
+
+def check_imposed_stretch(work_dir: Path, engine: str, device: str, strain: float) -> dict[str, Any]:
+    tag = "ppm" if strain < 1e-5 else "large"
+    name = f"g13_3b_imposed_{tag}_{engine}_{device}"
+    summary, output = run_problem_direct(
+        build_imposed_stretch_ir(engine=engine, device=device, strain=strain),
+        until_s=1.0e-11, out_dir=work_dir / f"{name}.zarr",
+    )
+    _, proof = extract_lane_and_receipt(output, summary, expected_engine=engine, expected_device=device)
+    expected = strain + 0.5 * strain**2
+    measured = load_field(output, "gl_strain")[:, 2]
+    error = float(np.max(np.abs(measured / expected - 1.0)))
+    if not error < 1.0e-7:
+        raise AssertionError(f"{name}: imposed stretch E33 relative error {error:.3e}")
+    return {
+        "name": name, "sha256": zarr_tree_sha256(output), "execution_receipt": proof,
+        "max_relative_error": error, "strain": strain, "expected_E33": expected,
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4403,7 +4385,9 @@ def run_g13_3(
             ir_x, stage_id=f"g13_3a_so3_x_{lane_key}", fields=("u", "eps", "sigma"), scalars=("E_el",), every_s=1.0e-12
         )
         out_x = work_dir / f"g13_3a_so3_x_{lane_key}.zarr"
-        run_problem_direct(ir_x, until_s=1.0e-11, out_dir=out_x)
+        s_x, out_x = run_problem_direct(ir_x, until_s=1.0e-11, out_dir=out_x)
+        _, rec_x = extract_lane_and_receipt(out_x, s_x, expected_engine=engine, expected_device=device)
+        archives[f"g13_3a_so3_x_{lane_key}"] = zarr_tree_sha256(out_x)
         e_x = float(load_table_rows(out_x)[-1]["e_el"])
         rot90_e_diff = abs(e_x - e_z) / max(abs(e_z), 1.0e-30)
         assert rot90_e_diff < 1.0e-10, f"[G13.3a:{lane_key}] 90-deg axis-rotation Psi mismatch: {rot90_e_diff:.3e}"
@@ -4433,7 +4417,7 @@ def run_g13_3(
                 "tolerance": {"gl_E": 1.0e-13, "gl_S_pa": 1.0e-10, "gl_Psi_j": 1.0e-20, "e2e_90deg": 1.0e-10},
                 "passed": True,
                 "resolved_execution_lane": lane_name,
-                "execution_receipt": rec_z,
+                "execution_receipt": {**rec_z, "rotated_x": rec_x},
                 "zarr_archive_sha256": sha_z,
             }
         )
@@ -4507,8 +4491,9 @@ def run_g13_3(
                 last_sha = sha
 
                 u_arr = load_field(out_dir, "u")
-                eps_arr = load_field(out_dir, "eps")
-                sig_arr = load_field(out_dir, "sigma")
+                eps_arr = load_field(out_dir, "gl_strain")
+                sig_arr = load_field(out_dir, "pk2_stress")
+                pk1_arr = load_field(out_dir, "pk1_stress")
                 e_el_meas = float(load_table_rows(out_dir)[-1]["e_el"])
 
                 # Recover exact uniaxial stretch lambda = 1 + du_z/dz (and lateral lambda_perp for 3D free-lateral)
@@ -4519,7 +4504,11 @@ def run_g13_3(
                 lam_meas = 1.0 + float(slope_z)
                 e33_meas = float(np.mean(eps_arr[:, 2]))
                 s33_meas = float(np.mean(sig_arr[:, 2]))
-                p33_meas = lam_meas * s33_meas
+                p33_meas = float(np.mean(pk1_arr[:, 8]))
+                pk_pair_error = abs(p33_meas - lam_meas * s33_meas) / max(abs(p_target), 1.0e-30)
+                assert pk_pair_error < 1.0e-8, (
+                    f"[G13.3b:{lam_tag}:{lane_key}] exported PK1 and F*PK2 disagree by {pk_pair_error:.3e}"
+                )
 
                 lam_err = abs(lam_meas - lam_target) / lam_target
                 if not is_1d:
@@ -4558,13 +4547,15 @@ def run_g13_3(
                     f"(meas={e_el_meas:.10e}, exact={psi_exact_j:.10e})"
                 )
 
-                # Check Newton-Raphson quadratic convergence if v22 telemetry is published
+                # Record observed iteration counts and residuals. Convergence order requires a trace.
                 v22_tel = extract_v22_telemetry(out_dir, summary)
+                if engine == "fem" and (not v22_tel or not v22_tel.get("green_lagrange_active")):
+                    raise AssertionError(f"{lane_key}: absent finite-strain Newton telemetry")
                 if v22_tel is not None:
-                    iters = int(v22_tel.get("last_newton_iterations", 0))
-                    rel_res = float(v22_tel.get("last_newton_rel_residual", 0.0))
+                    iters = int(v22_tel["last_newton_iterations"])
+                    rel_res = float(v22_tel["last_newton_rel_residual"])
                     assert 1 <= iters <= 8, (
-                        f"[G13.3b:{lam_tag}:{lane_key}] Non-quadratic Newton iterations={iters} (expected <= 8)"
+                        f"[G13.3b:{lam_tag}:{lane_key}] Unexpected Newton iteration count={iters} (expected <= 8)"
                     )
                     assert rel_res <= 1.0e-10, (
                         f"[G13.3b:{lam_tag}:{lane_key}] Newton rel_res={rel_res:.3e} > 1e-10"
@@ -4579,6 +4570,8 @@ def run_g13_3(
                 measured_curves[lam_tag] = {
                     "lambda_meas": lam_meas,
                     "P33_meas_pa": p33_meas,
+                    "S33_meas_pa": s33_meas,
+                    "P33_vs_lambda_S33_rel_err": pk_pair_error,
                     "P33_exact_pa": p_target,
                     "Psi_meas_j": e_el_meas,
                     "Psi_exact_j": psi_exact_j,
@@ -4602,6 +4595,11 @@ def run_g13_3(
                 assert p_res <= 1.0e-10, f"[G13.3b:{lane_key}] Probe Newton rel_res={p_res:.3e} > 1e-10"
                 max_newton_rel_res_seen = max(max_newton_rel_res_seen, p_res)
 
+        weak_load = check_zero_atol(work_dir, engine, device)
+        archives[weak_load["name"]] = weak_load["sha256"]
+        imposed = [check_imposed_stretch(work_dir, engine, device, value) for value in (1e-6, 0.1)]
+        for control in imposed:
+            archives[control["name"]] = control["sha256"]
         lane_stretch_summary[lane_key] = lane_e_map
         cases.append(
             {
@@ -4610,10 +4608,12 @@ def run_g13_3(
                 "geometry": "40nm cube under 1D-constrained and 3D free-lateral finite uniaxial stretch (lambda in [1.05, 1.30])",
                 "boundary_conditions": "traction-controlled z+ (P_33_exact), clamped/roller z-, roller/free lateral faces",
                 "si_parameters": {"E_Pa": NL_E, "nu": NL_NU, "stretch_sweep": list(stretch_sweep)},
-                "observable_definition": "SVK & Neo-Hookean lambda, E_33, P_33=lambda*S_33, and Psi match analytical oracles to <1e-8 with quadratic Newton (iters<=8, rel_res<=1e-10)",
+                "observable_definition": "SVK & Neo-Hookean lambda, E_33, P_33=lambda*S_33, and Psi match analytical oracles to <1e-8 with observed Newton iters<=8 and rel_res<=1e-10",
                 "reference_oracle": {"models": ["svk_1d", "neohookean_1d", "svk_3d_free", "neohookean_3d_free"]},
                 "measured_value": {
                     "curves": measured_curves,
+                    "zero_absolute_tolerance": weak_load,
+                    "imposed_stretches": imposed,
                     "max_newton_iterations": max_newton_iters_seen,
                     "max_newton_rel_residual": max_newton_rel_res_seen,
                 },
@@ -4692,6 +4692,7 @@ def run_g13_3(
 
     # ── G13.3c: Lossless Large-Amplitude Nonlinear Dynamic Energy Conservation ──
     lane_dyn_energy: dict[str, np.ndarray] = {}
+    lane_abl: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for engine, device in lanes:
         lane_key = f"{engine}_{device}"
         ir_dyn, t_pulse, t_end = build_g13_3c_lossless_nl_dynamics_ir(
@@ -4702,6 +4703,13 @@ def run_g13_3(
         lane_name, rec_dyn = extract_lane_and_receipt(
             out_dyn, s_dyn, expected_engine=engine, expected_device=device
         )
+        metadata = json.loads((out_dyn / "metadata.json").read_text(encoding="utf-8"))
+        expected_steps = round(t_end / float(ir_dyn["study"]["dynamics"]["fixed_timestep"]))
+        assert metadata["accepted_solver_steps"] == expected_steps, lane_key
+        if engine == "fem" and device == "gpu":
+            receipt = metadata["execution_provenance"]["fem_gpu_execution_receipt"]
+            assert receipt["accepted_step_count"] == expected_steps, lane_key
+        controls = check_fdm_control_accounting(work_dir, ir_dyn, archives) if lane_key == "fdm_gpu" else None
         sha_dyn = zarr_tree_sha256(out_dyn)
         archives[f"g13_3c_nldyn_{lane_key}"] = sha_dyn
 
@@ -4709,7 +4717,7 @@ def run_g13_3(
         ts = np.array([r["t"] for r in rows], dtype=np.float64)
         e_mech = np.array([r["e_el"] + r["e_kin_el"] for r in rows], dtype=np.float64)
         e_kin = np.array([r["e_kin_el"] for r in rows], dtype=np.float64)
-        eps_frames = load_all_frames(out_dyn, "eps")
+        eps_frames = load_all_frames(out_dyn, "gl_strain")
         peak_gl_strain = max(float(np.max(np.abs(f))) for f in eps_frames)
 
         # Evaluate strict energy conservation over free-coasting window t > 1.1 * t_pulse
@@ -4743,6 +4751,8 @@ def run_g13_3(
                     "free_coast_energy_ref_j": e_ref,
                     "free_coast_energy_drift_rel": drift,
                     "peak_abs_gl_strain": peak_gl_strain,
+                    "accepted_solver_steps": expected_steps,
+                    **({"transfer_prefixes": controls} if controls is not None else {}),
                 },
                 "error_norm": drift,
                 "tolerance": drift_tol,
@@ -4756,8 +4766,42 @@ def run_g13_3(
             f"  PASS G13.3c ({lane_name}): peak|E|={peak_gl_strain:.3f}, lossless_drift={drift:.2e}"
         )
 
+        # Keep the drive, time grid and geometry fixed for the dissipation control.
+        layer = SpatialAbsorbingLayer(
+            layer_id="check", name="check", geometry=AbsorbingGeometry.faces(("z-",)),
+            total_width_m=30e-9, ramp_width_m=20e-9, target_reflection=0.1, profile="smootherstep",
+        )
+        ir_dyn["elasticity_modules"][0]["absorbing_boundary"] = layer.to_ir()
+        key = f"g13_3c_abl_{lane_key}"
+        summary, output = run_problem_direct(ir_dyn, until_s=t_end, out_dir=work_dir / f"{key}.zarr")
+        _, proof = extract_lane_and_receipt(output, summary, expected_engine=engine, expected_device=device)
+        archives[key] = zarr_tree_sha256(output)
+        rows = [r for r in load_table_rows(output) if r["t"] > 1.1 * t_pulse]
+        times = np.array([r["t"] for r in rows])
+        energy = np.array([r["e_el"] + r["e_kin_el"] for r in rows])
+        assert len(energy) >= 2 and np.all(np.isfinite(energy)) and energy[0] > 0, key
+        ratio = float(energy[-1] / energy[0])
+        assert 0.0 <= ratio < 0.98, f"{key}: free decay ratio {ratio:.3e}"
+        lane_abl[lane_key] = times, energy
+        cases.append({
+            "case_id": key, "pillar": "g13_3", "geometry": "40nm Neo-Hookean bar",
+            "boundary_conditions": "z- ABL, compact z+ pulse", "si_parameters": layer.to_ir(),
+            "observable_definition": "Final energy divided by first post-pulse mechanical energy",
+            "reference_oracle": {"upper_bound": 0.98}, "measured_value": {"ratio": ratio},
+            "error_norm": ratio, "tolerance": 0.98, "passed": True,
+            "execution_receipt": proof, "resolved_execution_lane": lane_name,
+            "zarr_archive_sha256": archives[key],
+        })
+        print(f"  PASS G13.3c ABL ({lane_name}): decay ratio={ratio:.8e}")
+
     for backend in ("fdm", "fem"):
         if f"{backend}_cpu" in lane_dyn_energy and f"{backend}_gpu" in lane_dyn_energy:
+            tc, ec = lane_abl[f"{backend}_cpu"]
+            tg, eg = lane_abl[f"{backend}_gpu"]
+            np.testing.assert_allclose(tc, tg, rtol=1e-12, atol=0.0)
+            abl_par = float(np.max(np.abs(ec - eg)) / np.max(ec))
+            assert abl_par < 1e-8, f"[G13.3c:{backend}] ABL CPU/GPU energy difference {abl_par:.3e}"
+            assert lane_dyn_energy[f"{backend}_cpu"].shape == lane_dyn_energy[f"{backend}_gpu"].shape
             a, b = lane_dyn_energy[f"{backend}_cpu"], lane_dyn_energy[f"{backend}_gpu"]
             n_min = min(len(a), len(b))
             par = float(np.max(np.abs(a[:n_min] - b[:n_min])) / max(float(np.max(np.abs(a[:n_min]))), 1.0e-30))
@@ -4771,7 +4815,7 @@ def run_g13_3(
                     "si_parameters": {"E_Pa": NL_E, "nu": NL_NU},
                     "observable_definition": f"CPU<->GPU parity of lossless nonlinear dynamic T+Psi trajectory on {backend}",
                     "reference_oracle": 0.0,
-                    "measured_value": {"max_rel_diff": par},
+                    "measured_value": {"max_rel_diff": par, "abl_max_rel_diff": abl_par, "abl_bound": 1.0e-8},
                     "error_norm": par,
                     "tolerance": 1.0e-9,
                     "passed": True,
@@ -4810,7 +4854,10 @@ def run_g13_3(
             ir_inv,
             until_s=1.0e-11,
             out_dir=work_dir / f"g13_3d_neg_inv_{lane_key}.zarr",
-            expected_tokens=("jacobian", "invert", "det", "j <=", "non-positive", "newton", "failed", "error"),
+            expected_tokens=(
+                "green_lagrange_inverted_element", "non_positive_deformation_jacobian",
+                "element_inversion_negative_jacobian",
+            ),
             label=f"G13.3d:element_inversion:{lane_key}",
         )
 

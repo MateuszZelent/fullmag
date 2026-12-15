@@ -3713,7 +3713,9 @@ pub fn step_v22_verlet_substep(
             } else {
                 0.0
             };
-            let v_new = (v_arr[i] + half_dt * (f_arr[i] / f.mass) + therm) / (1.0 + half_dt * damp);
+            let c_half = 0.5 * half_dt * damp;
+            let v_new = ((1.0 - c_half) * v_arr[i] + half_dt * (f_arr[i] / f.mass) + therm)
+                / (1.0 + c_half);
             v_arr[i] = v_new;
         }
     };
@@ -3735,9 +3737,11 @@ pub fn step_v22_verlet_substep(
             _ => 0.0,
         };
         let damp = sf.rayleigh_plus + abl_p;
+        let c_half = 0.5 * half_dt * damp;
         state.v22.v_split_plus[sp] =
-            (state.v22.v_split_plus[sp] + half_dt * (state.v22.f_split_plus_cache[sp] / sf.mass_plus))
-                / (1.0 + half_dt * damp);
+            ((1.0 - c_half) * state.v22.v_split_plus[sp]
+                + half_dt * (state.v22.f_split_plus_cache[sp] / sf.mass_plus))
+                / (1.0 + c_half);
     }
     apply_schoenberg_normal_dashpot_kick(
         grid, half_dt, &mut state.vx, &mut state.vy, &mut state.vz, &mut state.v22.v_split_plus,
@@ -3788,9 +3792,11 @@ pub fn step_v22_verlet_substep(
             _ => 0.0,
         };
         let damp = sf.rayleigh_plus + abl_p;
+        let c_half = 0.5 * half_dt * damp;
         state.v22.v_split_plus[sp] =
-            (state.v22.v_split_plus[sp] + half_dt * (state.v22.f_split_plus_cache[sp] / sf.mass_plus))
-                / (1.0 + half_dt * damp);
+            ((1.0 - c_half) * state.v22.v_split_plus[sp]
+                + half_dt * (state.v22.f_split_plus_cache[sp] / sf.mass_plus))
+                / (1.0 + c_half);
     }
     apply_schoenberg_normal_dashpot_kick(
         grid, half_dt, &mut state.vx, &mut state.vy, &mut state.vz, &mut state.v22.v_split_plus,
@@ -4408,7 +4414,20 @@ pub fn reconstruct_v22_cell_observables(
                 let s_v = cache.s_voigt[c];
                 pk2_stress_voigt[c] = s_v;
                 sigma_tensor[c] = s_v;
-                let p = &cache.p_mat[c];
+                // Snapshot PK1 is the elastic pair P = F S_el. Keep the total
+                // stress cache above for Newton/residual calculations only.
+                let mid_idx = (grid.material_id_mask[c] - 1) as usize;
+                let mat_kin = grid
+                    .v22
+                    .mat_kinematics
+                    .get(mid_idx)
+                    .copied()
+                    .unwrap_or(grid.v22.kinematics);
+                let p = if mat_kin == ElasticKinematicsIR::GreenLagrange {
+                    mul_3x3(&cache.f_mat[c], &voigt6_to_sym3(&s_v))
+                } else {
+                    cache.p_mat[c]
+                };
                 pk1_stress_9[c] = [
                     p[0][0], p[0][1], p[0][2],
                     p[1][0], p[1][1], p[1][2],

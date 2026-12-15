@@ -64,9 +64,6 @@ def _find_cli_binary() -> str:
     raise RuntimeError("fullmag-bin not found; run inside managed Docker DEV backend container")
 
 
-CLI_BIN = _find_cli_binary()
-
-
 def _extract_json(text: str) -> dict[str, Any]:
     start = text.find("{")
     end = text.rfind("}")
@@ -93,36 +90,88 @@ def zarr_tree_sha256(root: Path) -> str:
     return h.hexdigest()
 
 
-def extract_lane_and_receipt(out_dir: Path, summary: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+def extract_lane_and_receipt(
+    out_dir: Path,
+    summary: dict[str, Any],
+    *,
+    expected_engine: str,
+    expected_device: str,
+) -> tuple[str, dict[str, Any]]:
+    """Bind each central-difference sample to its own archived execution."""
     meta_path = out_dir / "metadata.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-    prov = meta.get("execution_provenance") or {}
-    res_exec = (prov.get("execution_resolution") or {}).get("resolved_execution") or {}
-    backend = res_exec.get("backend") or meta.get("backend") or ""
-    device = res_exec.get("device") or prov.get("resolved_device") or meta.get("device") or ""
-    engine_tok = (
-        prov.get("resolved_realization")
-        or prov.get("resolved_engine_id")
-        or prov.get("execution_engine")
-        or (summary or {}).get("resolved_engine_id")
-        or ""
-    )
-    if engine_tok in ("cpu_reference", "fdm_cpu_reference"):
-        lane = "fdm_cpu_reference"
-    elif engine_tok == "fdm_cpu_native_hpc":
-        lane = "fdm_cpu_native_hpc"
-    elif engine_tok in ("cuda_fdm", "fdm_gpu_cuda") or (backend == "fdm" and device in ("gpu", "cuda")):
-        lane = "fdm_gpu_cuda"
-    elif engine_tok in ("fem_cpu_native", "mfem_cpu") or (backend == "fem" and device == "cpu"):
-        lane = "fem_cpu_native"
-    elif engine_tok in ("fem_native_gpu", "mfem_gpu") or (backend == "fem" and device in ("gpu", "cuda")):
-        lane = "fem_native_gpu"
-    else:
-        lane = str(engine_tok or f"{backend}_{device}" or "unknown")
+    if summary.get("status") != "completed" or not meta_path.is_file():
+        raise AssertionError(f"Missing completed run or metadata for {out_dir}")
+    prov = json.loads(meta_path.read_text(encoding="utf-8")).get("execution_provenance") or {}
+    resolution = prov.get("execution_resolution") or {}
+    res_exec = resolution.get("resolved_execution") or {}
+    expected = {"backend": expected_engine, "device": expected_device, "precision": "double", "mode": "strict"}
+    aliases = {
+        "cpu_reference": "fdm_cpu_reference", "cuda_fdm": "fdm_gpu_cuda", "fdm_cuda": "fdm_gpu_cuda",
+        "mfem_cpu": "fem_cpu_native", "mfem_gpu": "fem_native_gpu",
+    }
+    observed = prov.get("execution_engine")
+    lane = aliases.get(observed, observed)
+    allowed = {
+        ("fdm", "cpu"): ("fdm_cpu_reference", "fdm_cpu_native_hpc"),
+        ("fdm", "gpu"): ("fdm_gpu_cuda",),
+        ("fem", "cpu"): ("fem_cpu_native",),
+        ("fem", "gpu"): ("fem_native_gpu",),
+    }[expected_engine, expected_device]
+    if (lane not in allowed or resolution.get("fallback_occurred") is not False
+            or any(res_exec.get(k) != v for k, v in expected.items())):
+        raise AssertionError(f"{out_dir}: expected {expected} without fallback, got {lane!r} and {resolution}")
+    if expected_device == "gpu":
+        gpu = prov.get(f"{expected_engine}_gpu_execution_receipt")
+        minimizer = prov.get("fem_gpu_minimizer_execution_receipt")
+        use_minimizer = expected_engine == "fem" and gpu is None and isinstance(minimizer, dict)
+        if use_minimizer:
+            if (minimizer.get("schema_version") != "fullmag.fem.gpu.minimizer-execution-receipt.v1"
+                    or minimizer.get("algorithm") != "projected_gradient_bb"):
+                raise AssertionError(f"{out_dir}: unexpected FEM minimizer identity")
+            gpu = minimizer.get("accounting")
+        if not isinstance(gpu, dict):
+            raise AssertionError(f"{out_dir}: missing GPU operator receipt for {lane}")
+        required = gpu.get("required_operator_mask")
+        executed = gpu.get("executed_device_operator_mask")
+        if (type(required) is not int or required <= 0 or type(executed) is not int
+                or gpu.get("precision") != "double" or gpu.get("resolved") != "device_resident"
+                or gpu.get("resolved_device_operator_mask") != required
+                or gpu.get("accounting_valid") is not True
+                or any(gpu.get(key) != 0 for key in (
+                    "fallback_count", "resolved_host_operator_mask", "resolved_unknown_operator_mask",
+                    "executed_host_operator_mask", "executed_unknown_operator_mask",
+                ))):
+            raise AssertionError(f"{out_dir}: invalid GPU operator accounting for {lane}")
+
+        # Match the operator bits defined in fullmag-{fdm,fem}-sys, including
+        # the distinct zero-step equilibrium observation in the FEM minimizer.
+        expected_mask = required
+        if expected_engine == "fdm":
+            expected_execution = "cuda_fdm"
+            coupling_bit, solve_bits = 1 << 8, (1 << 21) | (1 << 22)
+        else:
+            expected_execution = "cuda_fem"
+            coupling_bit, solve_bits = 1 << 13, (1 << 14) | (1 << 15) | (1 << 16)
+            if gpu.get("requested") != "strict_device" or gpu.get("execution_class") != "device_resident":
+                raise AssertionError(f"{out_dir}: non-device FEM execution")
+            if use_minimizer:
+                bb = 1 << 10
+                if (gpu.get("integrator") != "not_used" or not required & bb
+                        or required & ((1 << 11) | (7 << 5)) or not required & (1 << 8)
+                        or gpu.get("failed_attempt_count") != 0):
+                    raise AssertionError(f"{out_dir}: invalid FEM minimizer accounting")
+                if gpu.get("accepted_step_count") == 0:
+                    expected_execution = "cuda_fem_initial_equilibrium"
+                    expected_mask &= ~bb
+                elif not isinstance(gpu.get("accepted_step_count"), int) or gpu["accepted_step_count"] < 1:
+                    raise AssertionError(f"{out_dir}: invalid FEM minimizer step count")
+        if (gpu.get("executed") != expected_execution or executed != expected_mask
+                or not executed & coupling_bit or not executed & solve_bits):
+            raise AssertionError(f"{out_dir}: missing or invalid executed GPU operator evidence for {lane}")
 
     receipt: dict[str, Any] = {
         "execution_engine": prov.get("execution_engine"),
-        "resolved_engine_id": prov.get("resolved_engine_id") or (summary or {}).get("resolved_engine_id"),
+        "resolved_engine_id": prov.get("resolved_engine_id") or summary.get("resolved_engine_id"),
         "resolved_realization": prov.get("resolved_realization"),
         "resolved_execution": res_exec or None,
         "device_name": prov.get("device_name"),
@@ -196,7 +245,7 @@ def run_problem_direct(
         env.update(extra_env)
     proc = subprocess.run(
         [
-            CLI_BIN,
+            _find_cli_binary(),
             "run-problem-json-direct",
             str(ir_path),
             "--until",
@@ -221,7 +270,7 @@ def run_probe(cmd_name: str, case: str) -> dict[str, Any]:
     env = os.environ.copy()
     env.pop("CUDA_LAUNCH_BLOCKING", None)
     proc = subprocess.run(
-        [CLI_BIN, cmd_name, "--case", case],
+        [_find_cli_binary(), cmd_name, "--case", case],
         capture_output=True,
         text=True,
         env=env,
@@ -528,7 +577,7 @@ def _run_quasistatic_state(
     anis_u: tuple[float, float, float] = (0.0, 0.0, 1.0),
     work_dir: Path,
     pbc_xy_fdm: bool = True,
-) -> tuple[dict[str, Any], Path, np.ndarray | None, list[list[int]] | None]:
+) -> tuple[tuple[str, dict[str, Any]], Path, np.ndarray | None, list[list[int]] | None]:
     """Solve exact static elastic equilibrium at fixed m0 & z+ prescribed displacement."""
     m_u = m_vec / np.linalg.norm(m_vec)
     lx = ly = lz = 40.0e-9
@@ -587,7 +636,8 @@ def _run_quasistatic_state(
     )
     out_dir = work_dir / f"g1_{tag}_{engine}_{device}.zarr"
     summary, out_dir = run_problem_direct(ir, until_s=dt, out_dir=out_dir)
-    return summary, out_dir, nodes_arr, tets_list
+    execution = extract_lane_and_receipt(out_dir, summary, expected_engine=engine, expected_device=device)
+    return execution, out_dir, nodes_arr, tets_list
 
 
 def run_g1(work_dir: Path) -> dict[str, Any]:
@@ -711,7 +761,7 @@ def run_g1(work_dir: Path) -> dict[str, Any]:
         print(f"[G1] Variational FD across 5 crystal/Melcher models on {engine.upper()} {device.upper()}...")
         for cfg_name, el_spec, mel_spec, ku1, anis_u in sym_configs:
             # Base run at (m0, d0)
-            s0, out0, nodes0, tets0 = _run_quasistatic_state(
+            (lane_name, receipt), out0, nodes0, tets0 = _run_quasistatic_state(
                 engine=engine,
                 device=device,
                 tag=f"{cfg_name}_base",
@@ -723,7 +773,6 @@ def run_g1(work_dir: Path) -> dict[str, Any]:
                 anis_u=anis_u,
                 work_dir=work_dir,
             )
-            lane_name, receipt = extract_lane_and_receipt(out0, s0)
             sha0 = zarr_tree_sha256(out0)
             archives[f"g1_{cfg_name}_{lane_key}"] = sha0
 
@@ -744,7 +793,7 @@ def run_g1(work_dir: Path) -> dict[str, Any]:
             xi = xi_raw / np.linalg.norm(xi_raw)
 
             # (a) Central FD wrt magnetization m0 +/- eps_m * xi
-            sp, out_p, _, _ = _run_quasistatic_state(
+            _, out_p, _, _ = _run_quasistatic_state(
                 engine=engine,
                 device=device,
                 tag=f"{cfg_name}_mp",
@@ -756,7 +805,7 @@ def run_g1(work_dir: Path) -> dict[str, Any]:
                 anis_u=anis_u,
                 work_dir=work_dir,
             )
-            sm, out_m, _, _ = _run_quasistatic_state(
+            _, out_m, _, _ = _run_quasistatic_state(
                 engine=engine,
                 device=device,
                 tag=f"{cfg_name}_mm",
@@ -1120,7 +1169,9 @@ def run_g1(work_dir: Path) -> dict[str, Any]:
         )
         out_dir = work_dir / f"g1_free_cube_{lane_key}.zarr"
         summary, out_dir = run_problem_direct(ir, until_s=1.0e-11, out_dir=out_dir)
-        lane_name, receipt = extract_lane_and_receipt(out_dir, summary)
+        lane_name, receipt = extract_lane_and_receipt(
+            out_dir, summary, expected_engine=engine, expected_device=device,
+        )
         sha_fc = zarr_tree_sha256(out_dir)
         archives[f"g1_free_cube_{lane_key}"] = sha_fc
 
@@ -1198,6 +1249,30 @@ def run_g1(work_dir: Path) -> dict[str, Any]:
             f"  PASS free cube ({lane_name}): eps_xx={eps_xx_mean:+.12e} (err={eps_xx_rel_err:.2e}), "
             f"excess_ratio={excess_ratio:.3e}"
         )
+
+    if __package__:
+        from .magnetoelastic_uniform_loads import check as check_uniform_loads
+    else:
+        from magnetoelastic_uniform_loads import check as check_uniform_loads
+    for result in check_uniform_loads(work_dir / "signed_loads"):
+        case = "g1_" + Path(result["archive"]).stem
+        archives[case] = result["sha256"]
+        cases.append({
+            "case_id": case,
+            "geometry": "40 nm free cubic magnet",
+            "boundary_conditions": "uniform external stress with projected rigid modes",
+            "si_parameters": {"stress_pa": result["stress_pa"], "lambda_100": 20e-6,
+                              "C11_pa": 269e9, "C12_pa": 107.7e9, "C44_pa": 76.4e9},
+            "observable_definition": "eps_xx = lambda_100 + T_xx / (C11 - C12) for traceless axial stress",
+            "reference_oracle": {"eps_xx": result["expected"]},
+            "measured_value": {"eps_xx": result["measured"]},
+            "error_norm": {"eps_xx_linf": result["max_abs_error"]},
+            "tolerance": 1.0e-12,
+            "passed": result["passed"],
+            "resolved_execution_lane": result["lane"],
+            "execution_receipt": result["receipt"],
+            "zarr_archive_sha256": result["sha256"],
+        })
 
     return {
         "gate_id": GATE_ID,

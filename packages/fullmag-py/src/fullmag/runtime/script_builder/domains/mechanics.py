@@ -49,6 +49,15 @@ def _normalize_mapping(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
+def _strict_bool(payload: Mapping[str, object], key: str, default: bool) -> bool:
+    if key not in payload:
+        return default
+    value = payload[key]
+    if type(value) is not bool:
+        raise ValueError(f"{key} must be a boolean in canonical export")
+    return value
+
+
 def _safe_identifier(value: str) -> str:
     candidate = re.sub(r"[^a-zA-Z0-9_]+", "_", value).strip("_").lower()
     if not candidate:
@@ -262,7 +271,7 @@ def _render_elasticity_expr(payload: Mapping[str, object]) -> str:
     )
     if damping_expr is not None:
         parts.append(f"damping={damping_expr}")
-    if payload.get("thermal_bath_enabled") is True:
+    if _strict_bool(payload, "thermal_bath_enabled", False):
         parts.append("thermal_bath=True")
     kinematics = str(payload.get("kinematics") or "small_strain").strip().lower()
     if kinematics != "small_strain":
@@ -293,16 +302,19 @@ def _render_magnetoelastic_expr(payload: Mapping[str, object]) -> str:
         parts.append(f"B4={_py_float_roundtrip(float(law['b4_pa']))}")
     else:
         raise ValueError(f"unsupported magnetoelastic law kind {kind!r} in canonical export")
-    if payload.get("include_lattice_rotation", True) is False:
+    include_rotation = _strict_bool(payload, "include_lattice_rotation", True)
+    include_shape_rotation = _strict_bool(payload, "include_shape_rotation", False)
+    include_barnett = _strict_bool(payload, "include_barnett_gyromagnetic", False)
+    if not include_rotation:
         parts.append("include_rotation=False")
-    if payload.get("include_shape_rotation") is True:
+    if include_shape_rotation:
         parts.append("include_shape_rotation=True")
     shape_normal = payload.get("shape_normal")
     if isinstance(shape_normal, Sequence) and len(shape_normal) == 3:
         sn = (float(shape_normal[0]), float(shape_normal[1]), float(shape_normal[2]))
         if abs(sn[0]) > 1.0e-15 or abs(sn[1]) > 1.0e-15 or abs(sn[2] - 1.0) > 1.0e-15:
             parts.append(f"shape_normal={_render_vec3_exact(sn)}")
-    if payload.get("include_barnett_gyromagnetic") is True:
+    if include_barnett:
         parts.append("include_barnett_field=True")
     ref = str(payload.get("anisotropy_reference") or "stress_free")
     if ref != "stress_free":
@@ -421,6 +433,22 @@ def _render_schoenberg_interface_expr(payload: Mapping[str, object]) -> str:
     return f"fm.SchoenbergInterface({', '.join(parts)})"
 
 
+def _render_mechanical_load_expr(payload: Mapping[str, object]) -> str:
+    from fullmag.model.mechanics import MechanicalLoad
+
+    load = MechanicalLoad.from_scene(payload)
+    ir = load.to_ir()
+    kind = str(ir["kind"])
+    field = {"body_force": "f", "prescribed_strain": "strain", "prescribed_stress": "stress"}[kind]
+    values = ir[field]
+    assert isinstance(values, list)
+    rendered_values = ", ".join(_py_float_roundtrip(float(value)) for value in values)
+    return (
+        f"fm.MechanicalLoad(kind={_py_repr(kind)}, "
+        f"{field}=({rendered_values}))"
+    )
+
+
 def _emit_mechanics_payload_statements(
     *,
     elasticity_modules: Sequence[object],
@@ -428,6 +456,7 @@ def _emit_mechanics_payload_statements(
     acoustic_drives: Sequence[object],
     mechanical_bcs: Sequence[object],
     mechanical_interfaces: Sequence[object] = (),
+    mechanical_loads: Sequence[object] = (),
     piezoelectric_modules: Sequence[object] = (),
     electric_bcs: Sequence[object] = (),
     vars_by_object_id: Mapping[str, str],
@@ -784,6 +813,21 @@ def _emit_mechanics_payload_statements(
                 ),
             )
         )
+    for raw_load in mechanical_loads:
+        load = _normalize_mapping(raw_load)
+        kind = str(load.get("kind") or "")
+        statements.append(
+            CallStmt(
+                callee="study.add",
+                args=(RawExpr(_render_mechanical_load_expr(load)),),
+                meta=StatementMeta(
+                    domain="mechanics",
+                    entity_id=kind or None,
+                    field_path="mechanical_loads",
+                    surface=surface,
+                ),
+            )
+        )
     return statements
 
 
@@ -794,6 +838,7 @@ def _render_mechanics_payload_lines(
     acoustic_drives: Sequence[object],
     mechanical_bcs: Sequence[object],
     mechanical_interfaces: Sequence[object] = (),
+    mechanical_loads: Sequence[object] = (),
     piezoelectric_modules: Sequence[object] = (),
     electric_bcs: Sequence[object] = (),
     vars_by_object_id: Mapping[str, str],
@@ -807,6 +852,7 @@ def _render_mechanics_payload_lines(
         acoustic_drives=acoustic_drives,
         mechanical_bcs=mechanical_bcs,
         mechanical_interfaces=mechanical_interfaces,
+        mechanical_loads=mechanical_loads,
         piezoelectric_modules=piezoelectric_modules,
         electric_bcs=electric_bcs,
         vars_by_object_id=vars_by_object_id,
@@ -854,6 +900,11 @@ def _render_mechanics_modules_and_drives(
         if isinstance(overrides.get("mechanical_interfaces"), list)
         else [iface.to_ir() for iface in problem.mechanical_interfaces]
     )
+    mechanical_loads = (
+        overrides["mechanical_loads"]
+        if isinstance(overrides.get("mechanical_loads"), list)
+        else [load.to_ir() for load in problem.mechanical_loads]
+    )
     piezoelectric_modules = (
         overrides["piezoelectric_modules"]
         if isinstance(overrides.get("piezoelectric_modules"), list)
@@ -872,6 +923,7 @@ def _render_mechanics_modules_and_drives(
         or acoustic_drives
         or mechanical_bcs
         or mechanical_interfaces
+        or mechanical_loads
     ):
         return []
     if surface != "study":
@@ -910,6 +962,7 @@ def _render_mechanics_modules_and_drives(
         acoustic_drives=acoustic_drives,  # type: ignore[arg-type]
         mechanical_bcs=mechanical_bcs,  # type: ignore[arg-type]
         mechanical_interfaces=mechanical_interfaces,  # type: ignore[arg-type]
+        mechanical_loads=mechanical_loads,  # type: ignore[arg-type]
         piezoelectric_modules=piezoelectric_modules,  # type: ignore[arg-type]
         electric_bcs=electric_bcs,  # type: ignore[arg-type]
         vars_by_object_id=vars_by_object_id,
@@ -932,6 +985,7 @@ def emit_mechanics(
         acoustic_drives = mech.get("acoustic_drives") or []
         mechanical_bcs = mech.get("mechanical_bcs") or []
         mechanical_interfaces = mech.get("mechanical_interfaces") or []
+        mechanical_loads = mech.get("mechanical_loads") or []
         vars_by_object_id: dict[str, str] = {}
         magnet_vars_by_object_id: dict[str, str] = {}
         for obj in doc_or_payload.objects:
@@ -958,6 +1012,7 @@ def emit_mechanics(
         acoustic_drives = list(mech_nested.get("acoustic_drives") or [])  # type: ignore[union-attr]
         mechanical_bcs = list(mech_nested.get("mechanical_bcs") or [])  # type: ignore[union-attr]
         mechanical_interfaces = list(mech_nested.get("mechanical_interfaces") or [])  # type: ignore[union-attr]
+        mechanical_loads = list(mech_nested.get("mechanical_loads") or [])  # type: ignore[union-attr]
         raw_vars = payload.get("vars_by_object_id")
         vars_by_object_id = (
             {str(k): str(v) for k, v in raw_vars.items()}
@@ -985,6 +1040,7 @@ def emit_mechanics(
         or acoustic_drives
         or mechanical_bcs
         or mechanical_interfaces
+        or mechanical_loads
     ):
         return []
     if surface != "study":
@@ -996,6 +1052,7 @@ def emit_mechanics(
         acoustic_drives=acoustic_drives,
         mechanical_bcs=mechanical_bcs,
         mechanical_interfaces=mechanical_interfaces,
+        mechanical_loads=mechanical_loads,
         piezoelectric_modules=piezoelectric_modules,
         electric_bcs=electric_bcs,
         vars_by_object_id=vars_by_object_id,

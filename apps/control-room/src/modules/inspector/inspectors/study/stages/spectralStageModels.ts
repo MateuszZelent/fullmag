@@ -82,6 +82,7 @@ export function buildHydratedEigenmodesBaseline({
     return {
       stageId,
       stageEnabled: d.stageEnabled ?? true,
+      preservedMechanics: d.preservedMechanics,
       calculationMode,
       equilibriumSource:
         d.equilibriumSource === "provided"
@@ -306,6 +307,7 @@ export function deriveEigenmodesFieldPatch<K extends keyof EigenmodesStageSpecDr
 }
 
 export interface FrequencyResponseStageSpecDraft {
+  preservedMechanics?: StudyStageDraft["preservedMechanics"];
   stageId: string;
   stageEnabled: boolean;
   calculationMode: "fmr_response" | "response_map";
@@ -373,6 +375,7 @@ export function toFrequencyResponseStudyStageDraft(
 
   return {
     ...seed,
+    preservedMechanics: draft.preservedMechanics ?? seed.preservedMechanics,
     kind: "frequency_response",
     stageId: draft.stageId,
     stageEnabled: serializeStageEnabled(draft.stageEnabled, base),
@@ -454,6 +457,7 @@ export function buildHydratedFrequencyResponseBaseline({
     return {
       stageId,
       stageEnabled: d.stageEnabled ?? true,
+      preservedMechanics: d.preservedMechanics,
       calculationMode:
         d.calculationMode === "response_map" ? "response_map" : "fmr_response",
       equilibriumSource:

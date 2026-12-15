@@ -4708,6 +4708,11 @@ fn explicit_stage_mechanics_none_disables_v1_and_v2_then_the_next_stage_can_coup
                     let mut coupled = problem.clone();
                     let fullmag_ir::StudyIR::TimeEvolution { mechanics, .. } = &mut coupled.study else { unreachable!() };
                     *mechanics = Some(MechanicsIR::Elastodynamics { mechanical_dt: Some(1e-14) });
+                    // The preceding one-way stage prescribes strain. A displacement
+                    // solve must not silently discard its load during the switch.
+                    let err = plan(&coupled).unwrap_err();
+                    assert!(err.reasons.join(" ").contains("mechanical_loads[0]"));
+                    coupled.mechanical_loads.clear();
                     for (component, layer) in [("x", None), ("3D", Some("strip".into()))] {
                         let output = OutputIR::Snapshot {
                             field: "eden_mel".into(), component: component.into(), every_seconds: 1e-12, layer,
@@ -4738,6 +4743,36 @@ fn explicit_none_is_valid_without_elasticity_and_skips_multilayer_mechanics() {
     assert!(!crate::mechanics::problem_has_elastic_thermal_bath(&problem));
     let BackendPlanIR::FdmMultilayer(second) = plan(&problem).unwrap().backend_plan else { panic!("expected multilayer") };
     assert!(second.elastodynamics.is_none());
+}
+
+#[test]
+fn magnetoelastic_uniform_loads_require_a_compatible_solver() {
+    use fullmag_ir::MechanicalLoadIR::{BodyForce, PrescribedStrain, PrescribedStress};
+    let strain = PrescribedStrain { strain: [1.0e-5; 6] };
+    let stress = PrescribedStress { stress: [1.0e6; 6] };
+    let force = BodyForce { f: [1.0e7, 0.0, 0.0] };
+    let mut ir = fem_shared_domain_ir_for_magnetoelastic();
+    ir.mechanical_loads.push(stress.clone());
+    let err = plan(&ir).unwrap_err();
+    assert!(err.reasons.join(" ").contains("mechanical_loads[1]"));
+    ir.energy_terms.clear();
+    let err = crate::mechanics::validate_legacy_loads(&ir).unwrap_err();
+    assert!(err.reasons.join(" ").contains("active mechanical model"));
+
+    for backend in [BackendTarget::Fdm, BackendTarget::Fem] {
+        let validate = |loads: &[fullmag_ir::MechanicalLoadIR], prescribed| {
+            crate::mechanics::validate_module_loads(loads, prescribed, backend)
+        };
+        assert!(validate(&[stress.clone(), force.clone()], false).is_ok());
+        assert!(validate(std::slice::from_ref(&strain), false).is_err());
+        assert!(validate(std::slice::from_ref(&force), true).is_err());
+        assert!(validate(std::slice::from_ref(&strain), true).is_ok());
+        assert_eq!(
+            validate(&[strain.clone(), stress.clone()], true).is_ok(),
+            backend == BackendTarget::Fdm,
+        );
+        assert_eq!(validate(&[], true).is_ok(), backend == BackendTarget::Fdm);
+    }
 }
 
 #[test]

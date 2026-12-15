@@ -22,34 +22,37 @@ impl QuantitySpec {
                 .map(str::to_string)
                 .collect(),
             }),
-            QuantityId::Eps => Some(QuantityTensorDescriptor {
+            QuantityId::Eps | QuantityId::Sigma | QuantityId::GlStrain | QuantityId::Pk2Stress => {
+                Some(QuantityTensorDescriptor {
+                    rank: 2,
+                    shape: vec![3, 3],
+                    layout: "symmetric_voigt_6".to_string(),
+                    axes: match self.id {
+                        QuantityId::GlStrain | QuantityId::Pk2Stress => vec!["material".to_string(); 2],
+                        _ => vec!["spatial".to_string(); 2],
+                    },
+                    component_labels: ["xx", "yy", "zz", "yz", "xz", "xy"]
+                        .into_iter()
+                        .map(|component| format!("{}_{component}", self.id.as_str()))
+                        .collect(),
+                })
+            }
+            QuantityId::Pk1Stress => Some(QuantityTensorDescriptor {
                 rank: 2,
                 shape: vec![3, 3],
-                layout: "symmetric_voigt_6".to_string(),
-                axes: vec!["spatial".to_string(), "spatial".to_string()],
-                component_labels: ["eps_xx", "eps_yy", "eps_zz", "eps_yz", "eps_xz", "eps_xy"]
+                layout: "row_major".to_string(),
+                axes: vec!["spatial".to_string(), "material".to_string()],
+                component_labels: ["xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"]
                     .into_iter()
-                    .map(str::to_string)
+                    .map(|component| format!("pk1_stress_{component}"))
                     .collect(),
-            }),
-            QuantityId::Sigma => Some(QuantityTensorDescriptor {
-                rank: 2,
-                shape: vec![3, 3],
-                layout: "symmetric_voigt_6".to_string(),
-                axes: vec!["spatial".to_string(), "spatial".to_string()],
-                component_labels: [
-                    "sigma_xx", "sigma_yy", "sigma_zz", "sigma_yz", "sigma_xz", "sigma_xy",
-                ]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
             }),
             _ => None,
         }
     }
 }
 
-const CATALOG: [QuantitySpec; 83] = [
+const CATALOG: [QuantitySpec; QuantityId::ALL.len()] = [
     QuantitySpec {
         id: QuantityId::M,
         label: "Magnetization",
@@ -389,12 +392,75 @@ const CATALOG: [QuantitySpec; 83] = [
     QuantitySpec {
         id: QuantityId::Sigma,
         label: "Stress",
-        description: "Symmetric Cauchy stress tensor [xx, yy, zz, yz, xz, xy]",
+        description: "Symmetric stress tensor [xx, yy, zz, yz, xz, xy] (small-strain convention)",
         shape: QuantityShape::TensorField,
         unit: "Pa",
         interactive_preview: false,
         cached_preview: false,
         quick_access_label: Some("sigma"),
+        scalar_metric_key: None,
+        ui_exposed: true,
+        n_comp: 6,
+        location: QuantityLocation::Cell,
+        domain: QuantityDomain::MechanicalDomain,
+        normalization_hint: NormalizationHint::MaxAbs,
+        default_component: QuantityComponent::Magnitude,
+        supports_preview_2d: false,
+        supports_preview_3d: false,
+        supports_history: false,
+        supports_export: true,
+    },
+    QuantitySpec {
+        id: QuantityId::GlStrain,
+        label: "Green–Lagrange strain",
+        description: "Green–Lagrange strain tensor [xx, yy, zz, yz, xz, xy], with tensor shear",
+        shape: QuantityShape::TensorField,
+        unit: "1",
+        interactive_preview: false,
+        cached_preview: false,
+        quick_access_label: Some("gl_strain"),
+        scalar_metric_key: None,
+        ui_exposed: true,
+        n_comp: 6,
+        location: QuantityLocation::Cell,
+        domain: QuantityDomain::MechanicalDomain,
+        normalization_hint: NormalizationHint::MaxAbs,
+        default_component: QuantityComponent::Magnitude,
+        supports_preview_2d: false,
+        supports_preview_3d: false,
+        supports_history: false,
+        supports_export: true,
+    },
+    QuantitySpec {
+        id: QuantityId::Pk1Stress,
+        label: "Elastic first Piola–Kirchhoff stress",
+        description: "Elastic first Piola–Kirchhoff tensor P in row-major order [xx, xy, xz, yx, yy, yz, zx, zy, zz]",
+        shape: QuantityShape::TensorField,
+        unit: "Pa",
+        interactive_preview: false,
+        cached_preview: false,
+        quick_access_label: Some("pk1_stress"),
+        scalar_metric_key: None,
+        ui_exposed: true,
+        n_comp: 9,
+        location: QuantityLocation::Cell,
+        domain: QuantityDomain::MechanicalDomain,
+        normalization_hint: NormalizationHint::MaxAbs,
+        default_component: QuantityComponent::Magnitude,
+        supports_preview_2d: false,
+        supports_preview_3d: false,
+        supports_history: false,
+        supports_export: true,
+    },
+    QuantitySpec {
+        id: QuantityId::Pk2Stress,
+        label: "Elastic second Piola–Kirchhoff stress",
+        description: "Elastic second Piola–Kirchhoff tensor S [xx, yy, zz, yz, xz, xy]",
+        shape: QuantityShape::TensorField,
+        unit: "Pa",
+        interactive_preview: false,
+        cached_preview: false,
+        quick_access_label: Some("pk2_stress"),
         scalar_metric_key: None,
         ui_exposed: true,
         n_comp: 6,
@@ -1934,12 +2000,35 @@ mod tests {
     }
 
     #[test]
+    fn magnetoelastic_finite_strain_tensor_layouts_preserve_nonsymmetric_components() {
+        for name in ["gl_strain", "pk2_stress"] {
+            let spec = quantity_spec(name).unwrap();
+            let descriptor = spec.tensor_descriptor().unwrap();
+            assert!(descriptor.supports_symmetric_voigt_6_projections());
+            assert_eq!(spec.n_comp, 6);
+            assert_eq!(descriptor.component_labels[3], format!("{name}_yz"));
+            assert_eq!(descriptor.axes, ["material", "material"]);
+        }
+        let spec = quantity_spec("pk1_stress").unwrap();
+        let descriptor = spec.tensor_descriptor().unwrap();
+        assert_eq!(spec.n_comp, 9);
+        assert_eq!(descriptor.layout, "row_major");
+        assert_eq!(descriptor.axes, ["spatial", "material"]);
+        assert_eq!(descriptor.component_labels[1], "pk1_stress_xy");
+        assert_eq!(descriptor.component_labels[3], "pk1_stress_yx");
+        assert!(spec.tensor_projections().is_empty());
+    }
+
+    #[test]
     fn mechanical_magnetoelastic_quantities_are_canonical_but_not_previewed_yet() {
         let expected = [
             ("u", QuantityShape::VectorField, "m"),
             ("u_dot", QuantityShape::VectorField, "m/s"),
             ("eps", QuantityShape::TensorField, "1"),
             ("sigma", QuantityShape::TensorField, "Pa"),
+            ("gl_strain", QuantityShape::TensorField, "1"),
+            ("pk1_stress", QuantityShape::TensorField, "Pa"),
+            ("pk2_stress", QuantityShape::TensorField, "Pa"),
             ("omega_rot", QuantityShape::VectorField, "1"),
             ("sigma_rot", QuantityShape::VectorField, "Pa"),
             ("pressure", QuantityShape::SpatialScalar, "Pa"),

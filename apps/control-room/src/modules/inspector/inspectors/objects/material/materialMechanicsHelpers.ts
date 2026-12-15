@@ -215,6 +215,8 @@ export function validateDraftPiezoelectricModule(
     | "piezoEVoigtCPerM2"
     | "piezoEpsilonSUpperFPerM"
     | "piezoFreeChargeDensityCPerM3"
+    | "crystalRotationSo3"
+    | "piezoCrystalRotationSo3"
   >,
 ): string | null {
   if (!draft.piezoelectricEnabled) return null;
@@ -225,6 +227,8 @@ export function validateDraftPiezoelectricModule(
     return "Coupled piezoelectricity requires an active elasticity module on this object.";
   }
   return validatePiezoelectricModuleDraft({
+    crystalRotationSo3: draft.piezoCrystalRotationSo3,
+    elasticRotation: draft.crystalRotationSo3,
     eVoigtCPerM2: draft.piezoEVoigtCPerM2,
     epsilonSUpperFPerM: draft.piezoEpsilonSUpperFPerM,
     freeChargeDensityCPerM3: draft.piezoFreeChargeDensityCPerM3,
@@ -479,7 +483,11 @@ function buildMagnetoelasticPropertiesFromDraft(
   draft: Pick<
     UnifiedObjectMaterialDraft,
     | "magnetoelasticKind"
+    | "magnetoelasticB1Input"
+    | "magnetoelasticB2Input"
     | "lambdaS"
+    | "lambda100"
+    | "lambda111"
     | "b1"
     | "b2"
     | "b3"
@@ -496,8 +504,16 @@ function buildMagnetoelasticPropertiesFromDraft(
   if (draft.magnetoelasticKind === "isotropic") {
     base.lambda_s = draft.lambdaS;
   } else if (draft.magnetoelasticKind === "cubic") {
-    base.b1_j_m3 = draft.b1;
-    base.b2_j_m3 = draft.b2;
+    if (draft.magnetoelasticB1Input === "lambda100") {
+      base.lambda_100 = draft.lambda100;
+    } else {
+      base.b1_j_m3 = draft.b1;
+    }
+    if (draft.magnetoelasticB2Input === "lambda111") {
+      base.lambda_111 = draft.lambda111;
+    } else {
+      base.b2_j_m3 = draft.b2;
+    }
   } else {
     base.b1_j_m3 = draft.b1;
     base.b2_j_m3 = draft.b2;
@@ -545,7 +561,11 @@ export function resolveMaterialPropertiesFromDraft(
         | "rayleighBetaR"
         | "magnetoelasticEnabled"
         | "magnetoelasticKind"
+        | "magnetoelasticB1Input"
+        | "magnetoelasticB2Input"
         | "lambdaS"
+        | "lambda100"
+        | "lambda111"
         | "b1"
         | "b2"
         | "b3"
@@ -662,7 +682,11 @@ export function resolveMaterialPropertiesFromDraft(
     }),
     ...buildMagnetoelasticPropertiesFromDraft({
       magnetoelasticKind: draft.magnetoelasticKind ?? "cubic",
+      magnetoelasticB1Input: draft.magnetoelasticB1Input ?? "b1",
+      magnetoelasticB2Input: draft.magnetoelasticB2Input ?? "b2",
       lambdaS: draft.lambdaS ?? 1e-6,
+      lambda100: draft.lambda100 ?? 0,
+      lambda111: draft.lambda111 ?? 0,
       b1: draft.b1 ?? -12.5e6,
       b2: draft.b2 ?? -4.3e6,
       b3: draft.b3 ?? 0,

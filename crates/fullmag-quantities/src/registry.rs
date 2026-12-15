@@ -305,7 +305,7 @@ pub fn register_standard_providers(registry: &mut QuantityRegistry) {
     }
 
     // Tensor fields
-    for id in [SpinCurrentTensor, Eps, Sigma] {
+    for id in [SpinCurrentTensor, Eps, Sigma, GlStrain, Pk1Stress, Pk2Stress] {
         registry.register(Box::new(TensorFieldProvider::new(id)));
     }
 

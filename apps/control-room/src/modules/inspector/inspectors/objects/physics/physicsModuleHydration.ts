@@ -16,6 +16,7 @@ import {
   type InteractionDiscretization,
 } from "@/shared/domain/physics/interactions";
 import {
+  fromIrStiffnessSymmetry,
   DEFAULT_SHAPE_NORMAL,
   normalizeElasticKinematics,
   normalizeFiniteStrainConstitutiveModel,
@@ -325,19 +326,11 @@ export function hydratePhysicsModuleBaseline(input: {
   const stiffnessRec = asJsonRecord(params.stiffness);
   const dampingRec = asJsonRecord(params.damping);
   const lawRec = asJsonRecord(params.law);
-  const elasticSymmetryRaw =
-    typeof stiffnessRec?.symmetry === "string" ? stiffnessRec.symmetry : "cubic";
-  const elasticSymmetry = (
-    elasticSymmetryRaw === "isotropic" ||
-    elasticSymmetryRaw === "cubic" ||
-    elasticSymmetryRaw === "hexagonal" ||
-    elasticSymmetryRaw === "trigonal_3m" ||
-    elasticSymmetryRaw === "tetragonal_4mmm" ||
-    elasticSymmetryRaw === "orthorhombic" ||
-    elasticSymmetryRaw === "anisotropic_voigt_21"
-      ? elasticSymmetryRaw
-      : "cubic"
-  );
+  const normalizedElasticSymmetry = fromIrStiffnessSymmetry(stiffnessRec?.symmetry);
+  const elasticSymmetry: PhysicsModuleDraft["elasticSymmetry"] =
+    normalizedElasticSymmetry === "anisotropic"
+      ? "anisotropic_voigt_21"
+      : normalizedElasticSymmetry ?? "cubic";
   const dampingKindRaw =
     typeof dampingRec?.kind === "string" ? dampingRec.kind : "none";
   const elasticDampingKind = (
@@ -365,7 +358,7 @@ export function hydratePhysicsModuleBaseline(input: {
     typeof v === "number" && Number.isFinite(v) ? v : fallback;
 
   const clonedRawParams: JsonObject | null = rawParamsSource
-    ? (JSON.parse(JSON.stringify(rawParamsSource)) as JsonObject)
+    ? (structuredClone(rawParamsSource) as JsonObject)
     : null;
 
   return {
@@ -442,6 +435,11 @@ export function hydratePhysicsModuleBaseline(input: {
       parsePermittivityUpper6(params.epsilon_s_upper_f_per_m) ?? defaultPermittivityUpper6(),
     piezoFreeChargeDensityCPerM3: readFinite(params.free_charge_density_c_per_m3, 0),
     piezoCrystalRotationSo3: parseCrystalRotationSo3(params.crystal_rotation_so3) ?? null,
+    piezoElasticRotation: moduleKind === "piezoelectricity"
+      ? parseCrystalRotationSo3(
+          findSceneMechanicsModule(scene, objectId ?? sceneObj?.id, "elasticity")?.crystal_rotation_so3,
+        )
+      : null,
     rawPiezoelectricParams: moduleKind === "piezoelectricity" ? clonedRawParams : null,
     c11: readFinite(stiffnessRec?.c11_pa ?? params.c11, 269e9),
     c12: readFinite(stiffnessRec?.c12_pa ?? params.c12, 107.7e9),
@@ -526,6 +524,14 @@ export function evaluatePhysicsModuleConflictOrLaneError(
   if (interactionDiscretization === "unknown") {
     return "Physics interaction lane is unresolved; resolve FDM or FEM before editing.";
   }
+  if (d.moduleKind === "magnetoelastic" && d.objectId) {
+    const target = sceneObjects?.find((object) => object.id === d.objectId) as
+      | (Record<string, unknown> & { id: string })
+      | undefined;
+    if (target?.role !== "magnet") {
+      return "Magnetoelastic coupling requires an explicitly ferromagnetic object (role=magnet); non-magnetic solids and airbox support Elasticity only.";
+    }
+  }
   if (d.moduleKind === "magnetoelastic" || d.moduleKind === "elasticity") {
     const avail = interactionAvailabilityForDiscretization(
       d.moduleKind,
@@ -581,6 +587,8 @@ export function evaluatePhysicsModuleConflictOrLaneError(
   }
   if (d.moduleKind === "piezoelectricity" && d.present && d.enabled) {
     const piezoError = validatePiezoelectricModuleDraft({
+      crystalRotationSo3: d.piezoCrystalRotationSo3,
+      elasticRotation: d.piezoElasticRotation,
       eVoigtCPerM2: d.piezoEVoigtCPerM2,
       epsilonSUpperFPerM: d.piezoEpsilonSUpperFPerM,
       freeChargeDensityCPerM3: d.piezoFreeChargeDensityCPerM3,

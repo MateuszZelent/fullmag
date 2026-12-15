@@ -2052,6 +2052,8 @@ impl ZarrFieldSeriesWriter {
             serde_json::json!(["x", "y", "z"])
         } else if component_order == "xx,yy,zz,yz,xz,xy" {
             serde_json::json!(["xx", "yy", "zz", "yz", "xz", "xy"])
+        } else if component_order == "xx,xy,xz,yx,yy,yz,zx,zy,zz" {
+            serde_json::json!(["xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"])
         } else {
             serde_json::Value::String(component_order.clone())
         };
@@ -4572,7 +4574,7 @@ mod tests {
         let period = 1e-18;
         let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
             .expect("start autosave");
-        runtime.field_clock = FieldScheduleClock::NativeMechanics;
+        runtime.field_clock = FieldScheduleClock::PureMechanics;
         for (step, time) in [(0, 0.0), (0, 0.0), (1, period), (1, period)] {
             runtime
                 .append_field_values("m", step, time, period, time, &[0.0, 0.0, 1.0])
@@ -4600,9 +4602,14 @@ mod tests {
             (FieldArtifactStorage::Zarr, None),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
-            (FieldArtifactStorage::Json, Some(FieldScheduleClock::NativeMechanics)),
+            (FieldArtifactStorage::Json, Some(FieldScheduleClock::PureMechanics)),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::CpuMechanics)),
         ] {
+            let due = if absolute_clock == Some(FieldScheduleClock::PureMechanics) {
+                period
+            } else {
+                due
+            };
             let early = if absolute_clock == Some(FieldScheduleClock::CpuMechanics) {
                 period - 2e-15
             } else {
@@ -5193,5 +5200,104 @@ mod tests {
         );
         fs::remove_dir_all(output_dir).expect("remove streaming output fixture");
         fs::remove_dir_all(autosave_root).expect("remove streaming autosave fixture");
+    }
+
+    #[test]
+    fn finite_strain_fields_write_tensor_zarr_schema_and_component_major_values() {
+        let output = tempfile::tempdir().expect("temporary output root");
+        let fields_dir = output.path().join("fields");
+        fs::create_dir_all(&fields_dir).expect("create fields directory");
+        let context = FieldArtifactContext {
+            snapshot_owner: None,
+            problem_name: "finite-strain-output".into(),
+            ir_version: "v0".into(),
+            source_hash: None,
+            execution_mode: fullmag_ir::ExecutionMode::Strict,
+            layout: serde_json::json!({"backend": "fdm", "mech_grid": {"cells": [2, 1, 1]}}),
+            magnetization_field_semantics: Ok(None),
+            execution_resolution: None,
+        };
+        let provenance = ExecutionProvenance::default();
+        let expected_voigt = serde_json::json!(["xx", "yy", "zz", "yz", "xz", "xy"]);
+        let expected_pk1_order =
+            serde_json::json!(["xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"]);
+
+        for (name, components, order, unit) in [
+            ("gl_strain", 6usize, "xx,yy,zz,yz,xz,xy", "1"),
+            ("pk2_stress", 6usize, "xx,yy,zz,yz,xz,xy", "Pa"),
+            ("pk1_stress", 9usize, "xx,xy,xz,yx,yy,yz,zx,zy,zz", "Pa"),
+        ] {
+            let values = (0..2 * components).map(|v| v as f64).collect::<Vec<_>>();
+            let snapshot = FieldSnapshot::new(
+                name,
+                3,
+                3.0e-12,
+                1.0e-12,
+                components as u8,
+                order,
+                "cell",
+                "mech_grid",
+                4,
+                values.clone(),
+            )
+            .expect("finite-strain snapshot shape");
+            let info = NativeVectorSnapshotInfo {
+                cell_count: 2,
+                component_count: components,
+                scalar_bytes: std::mem::size_of::<f64>(),
+                scalar_type: NativeSnapshotScalarType::F64,
+            };
+            let mut writers = HashMap::new();
+            let writer = ZarrFieldSeriesWriter::get_or_open(
+                &mut writers,
+                &fields_dir,
+                &context,
+                &provenance,
+                name,
+                info,
+                order,
+                "cell",
+                "mech_grid",
+            )
+            .expect("open finite-strain Zarr series");
+            writer
+                .append_field_snapshot(&snapshot)
+                .expect("append sample");
+            writer.flush_metadata().expect("publish sample metadata");
+            drop(writer);
+
+            let store = fields_dir.join(format!("{name}.zarr"));
+            let attrs: serde_json::Value =
+                serde_json::from_slice(&fs::read(store.join(".zattrs")).expect("read Zarr attrs"))
+                    .expect("parse Zarr attrs");
+            let zarray: serde_json::Value = serde_json::from_slice(
+                &fs::read(store.join(".zarray")).expect("read Zarr array metadata"),
+            )
+            .expect("parse Zarr array metadata");
+            assert_eq!(attrs["observable"], name);
+            assert_eq!(attrs["unit"], unit);
+            assert_eq!(attrs["component_count"], components);
+            assert_eq!(zarray["shape"], serde_json::json!([1, components, 2]));
+            if components == 6 {
+                assert_eq!(attrs["component_order"], expected_voigt);
+                if name == "gl_strain" {
+                    assert_eq!(attrs["strain_storage"], "tensor");
+                }
+            } else {
+                assert_eq!(attrs["component_order"], expected_pk1_order);
+            }
+            let actual = fs::read(store.join("0.0.0"))
+                .expect("read Zarr data chunk")
+                .chunks_exact(8)
+                .map(|bytes| f64::from_le_bytes(bytes.try_into().expect("f64 chunk value")))
+                .collect::<Vec<_>>();
+            let expected = (0..components)
+                .flat_map(|component| [values[component], values[components + component]])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual, expected,
+                "{name} values must be component-major in Zarr"
+            );
+        }
     }
 }

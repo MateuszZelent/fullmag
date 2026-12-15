@@ -64,6 +64,12 @@ pub enum MaterializedDatasetQuantityResource {
     Eps,
     #[serde(rename = "sigma")]
     Sigma,
+    #[serde(rename = "gl_strain")]
+    GlStrain,
+    #[serde(rename = "pk1_stress")]
+    Pk1Stress,
+    #[serde(rename = "pk2_stress")]
+    Pk2Stress,
     #[serde(rename = "H_ani_cubic")]
     HAniCubic,
     #[serde(rename = "H_dmi_bulk")]
@@ -219,6 +225,9 @@ impl From<QuantityId> for MaterializedDatasetQuantityResource {
             QuantityId::U => Self::U,
             QuantityId::Eps => Self::Eps,
             QuantityId::Sigma => Self::Sigma,
+            QuantityId::GlStrain => Self::GlStrain,
+            QuantityId::Pk1Stress => Self::Pk1Stress,
+            QuantityId::Pk2Stress => Self::Pk2Stress,
             QuantityId::HAniCubic => Self::HAniCubic,
             QuantityId::HDmiBulk => Self::HDmiBulk,
             QuantityId::HOe => Self::HOe,

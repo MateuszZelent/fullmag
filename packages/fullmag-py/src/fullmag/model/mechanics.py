@@ -96,6 +96,15 @@ def _require_non_negative_scalar(value: object, name: str) -> float:
     return require_non_negative(value, name)
 
 
+def _ir_bool(raw: Mapping[str, object], key: str, default: bool, context: str) -> bool:
+    if key not in raw:
+        return default
+    value = raw[key]
+    if type(value) is not bool:
+        raise ValueError(f"{context}.{key} must be a boolean")
+    return value
+
+
 def _upper21_from_matrix6(matrix: Sequence[Sequence[float]]) -> tuple[float, ...]:
     values: list[float] = []
     for row in range(6):
@@ -1255,7 +1264,7 @@ class Elasticity:
         if raw.get("crystal_rotation_so3") is not None:
             kwargs["crystal_axes"] = CrystalOrientation.from_ir(raw["crystal_rotation_so3"])  # type: ignore[arg-type]
         kwargs["damping"] = mechanical_damping_from_ir(raw.get("damping"))  # type: ignore[arg-type]
-        kwargs["thermal_bath"] = bool(raw.get("thermal_bath_enabled", False))
+        kwargs["thermal_bath"] = _ir_bool(raw, "thermal_bath_enabled", False, "elasticity_module")
         if raw.get("absorbing_boundary") is not None:
             kwargs["absorbing_boundary"] = SpatialAbsorbingLayer.from_ir(raw["absorbing_boundary"])  # type: ignore[arg-type]
         if raw.get("kinematics") is not None:
@@ -1705,12 +1714,12 @@ class MagnetoelasticCoupling:
         common: dict[str, object] = {
             "kind": kind,
             "name": law_name,
-            "include_rotation": bool(raw.get("include_lattice_rotation", True)),
-            "include_shape_rotation": bool(raw.get("include_shape_rotation", False)),
+            "include_rotation": _ir_bool(raw, "include_lattice_rotation", True, "magnetoelastic_module"),
+            "include_shape_rotation": _ir_bool(raw, "include_shape_rotation", False, "magnetoelastic_module"),
             "shape_normal": (
                 (0.0, 0.0, 1.0) if raw_shape_normal is None else raw_shape_normal
             ),
-            "include_barnett_field": bool(raw.get("include_barnett_gyromagnetic", False)),
+            "include_barnett_field": _ir_bool(raw, "include_barnett_gyromagnetic", False, "magnetoelastic_module"),
             "anisotropy_reference": str(raw.get("anisotropy_reference", "stress_free")),
         }
         if kind == "cubic":
@@ -4006,7 +4015,12 @@ def mechanical_interface_from_ir(raw: Mapping[str, object]) -> SchoenbergInterfa
 
 @dataclass(frozen=True, slots=True)
 class MechanicalLoad:
-    """External mechanical load."""
+    """Uniform load applied to all mechanical domains in global coordinates.
+
+    Add the load before declaring its study stage. Use f in N/m³ of reference
+    volume, dimensionless engineering strain or stress in Pa. Both six-vectors
+    follow xx, yy, zz, yz, xz, xy. Only strain doubles the shear components.
+    """
 
     kind: str
     f: tuple[float, float, float] | None = None
@@ -4020,24 +4034,78 @@ class MechanicalLoad:
             raise ValueError(
                 f"MechanicalLoad kind must be one of {self._ALLOWED_KINDS!r}, got {self.kind!r}"
             )
-        if self.kind == "body_force" and self.f is None:
-            raise ValueError("body_force requires f")
-        if self.kind == "prescribed_strain" and self.strain is None:
-            raise ValueError("prescribed_strain requires strain (Voigt 6-component)")
-        if self.kind == "prescribed_stress" and self.stress is None:
-            raise ValueError("prescribed_stress requires stress (Voigt 6-component)")
-        if self.strain is not None and len(self.strain) != 6:
-            raise ValueError("strain must have 6 components (Voigt notation)")
-        if self.stress is not None and len(self.stress) != 6:
-            raise ValueError("stress must have 6 components (Voigt notation)")
+
+        field_by_kind = {
+            "body_force": "f",
+            "prescribed_strain": "strain",
+            "prescribed_stress": "stress",
+        }
+        selected_field = field_by_kind[self.kind]
+        values = {"f": self.f, "strain": self.strain, "stress": self.stress}
+        if values[selected_field] is None:
+            raise ValueError(f"{self.kind} requires {selected_field}")
+        unexpected_fields = [
+            name for name, value in values.items() if name != selected_field and value is not None
+        ]
+        if unexpected_fields:
+            raise ValueError(
+                f"{self.kind} only accepts {selected_field}; got {', '.join(unexpected_fields)}"
+            )
+
+        raw_values = values[selected_field]
+        if isinstance(raw_values, (str, bytes, Mapping, set, frozenset)):
+            raise TypeError(f"{selected_field} must be an ordered numeric sequence")
+        if not hasattr(raw_values, "__len__") or not hasattr(raw_values, "__getitem__"):
+            raise TypeError(f"{selected_field} must be a numeric sequence")
+        expected_length = 3 if selected_field == "f" else 6
+        if len(raw_values) != expected_length:
+            if selected_field == "f":
+                raise ValueError("f must have 3 components (N/m^3 vector)")
+            vector_name = "engineering Voigt" if selected_field == "strain" else "Voigt"
+            raise ValueError(f"{selected_field} must have 6 components ({vector_name} notation)")
+        normalized = tuple(
+            _require_finite_scalar(value, f"{selected_field}[{index}]")
+            for index, value in enumerate(raw_values)
+        )
+        object.__setattr__(self, selected_field, normalized)
+
+    @classmethod
+    def from_scene(cls, raw: Mapping[str, object]) -> MechanicalLoad:
+        """Strip scene annotations while retaining strict payload validation."""
+        if not isinstance(raw, Mapping):
+            raise TypeError("mechanical_load payload must be a mapping")
+        return cls.from_ir({key: value for key, value in raw.items() if key not in {"source", "metadata"}})
+
+    @classmethod
+    def from_ir(cls, raw: Mapping[str, object]) -> MechanicalLoad:
+        if not isinstance(raw, Mapping):
+            raise TypeError("mechanical_load payload must be a mapping")
+        kind = raw.get("kind")
+        if not isinstance(kind, str) or kind not in cls._ALLOWED_KINDS:
+            raise ValueError(f"unsupported mechanical_load kind {kind!r}")
+        field_by_kind = {
+            "body_force": "f",
+            "prescribed_strain": "strain",
+            "prescribed_stress": "stress",
+        }
+        selected_field = field_by_kind[kind]
+        unexpected_fields = set(raw) - {"kind", selected_field}
+        if unexpected_fields:
+            names = ", ".join(sorted(str(name) for name in unexpected_fields))
+            raise ValueError(f"mechanical_load has unexpected fields: {names}")
+        values = {selected_field: raw[selected_field]} if selected_field in raw else {}
+        return cls(kind=kind, **values)
 
     def to_ir(self) -> dict[str, object]:
         ir: dict[str, object] = {"kind": self.kind}
-        if self.f is not None:
+        if self.kind == "body_force":
+            assert self.f is not None
             ir["f"] = list(self.f)
-        if self.strain is not None:
+        elif self.kind == "prescribed_strain":
+            assert self.strain is not None
             ir["strain"] = list(self.strain)
-        if self.stress is not None:
+        else:
+            assert self.stress is not None
             ir["stress"] = list(self.stress)
         return ir
 

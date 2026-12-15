@@ -12,6 +12,7 @@ import {
 } from "./physicsModuleHydration";
 import {
   activeLaneOperationIdForModule,
+  buildModuleHelpContent,
   readObjectInteractionState,
 } from "./physicsShared";
 import {
@@ -97,7 +98,7 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     {
       name: "trigonal_3m",
       stiffness: {
-        symmetry: "trigonal_3m",
+        symmetry: "trigonal3m",
         c11_pa: 203e9,
         c12_pa: 57.3e9,
         c13_pa: 75.2e9,
@@ -109,7 +110,7 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     {
       name: "tetragonal_4mmm",
       stiffness: {
-        symmetry: "tetragonal_4mmm",
+        symmetry: "tetragonal4mmm",
         c11_pa: 250e9,
         c12_pa: 110e9,
         c13_pa: 95e9,
@@ -136,7 +137,7 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     {
       name: "anisotropic_voigt_21",
       stiffness: {
-        symmetry: "anisotropic_voigt_21",
+        symmetry: "anisotropic_voigt21",
         upper_triangle_pa: customVoigt21,
       },
     },
@@ -254,8 +255,17 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
       shape_normal: [0, 0, 0],
     });
     expect(
-      evaluatePhysicsModuleConflictOrLaneError(badNormalDraft, "fem", null, undefined, {}),
+      evaluatePhysicsModuleConflictOrLaneError(
+        badNormalDraft,
+        "fem",
+        null,
+        [{ id: "yig_film", role: "magnet" }] as never,
+        {},
+      ),
     ).toMatch(/non-zero/i);
+    expect(
+      evaluatePhysicsModuleConflictOrLaneError(badNormalDraft, "fem", null, undefined, {}),
+    ).toMatch(/role=magnet/i);
   });
 
   it("validates exact 6x6 Cholesky SPD across all crystal symmetries (not cubic Born check)", () => {
@@ -333,12 +343,14 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     const melDraft = hydrateMechanics("magnetoelastic", {
       law: { kind: "cubic", name: "yig_mel", b1: 3.48e5, b2: 6.96e5 },
     });
-    const rows = buildThermalElasticAndPbcRows({});
-    const visibleForMel = rows.filter((row) =>
-      row.showWhen ? row.showWhen(melDraft) : true,
-    );
-    expect(visibleForMel).toHaveLength(1);
-    expect(visibleForMel[0]?.type).toBe("custom");
+    for (const discretization of ["fdm", "fem", "unknown"] as const) {
+      const rows = buildThermalElasticAndPbcRows({}, discretization);
+      const visibleForMel = rows.filter((row) =>
+        row.showWhen ? row.showWhen(melDraft) : true,
+      );
+      expect(visibleForMel).toHaveLength(1);
+      expect(visibleForMel[0]?.type).toBe("custom");
+    }
   });
 
   it("maps elasticity to interaction.elasticity and reads DSL scene.{elasticity,magnetoelastic}_modules fallback (I4)", () => {
@@ -424,5 +436,34 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     expect(
       evaluatePhysicsModuleConflictOrLaneError(badRhoDraft, "fem", null, undefined, {}),
     ).toMatch(/density/i);
+  });
+});
+
+describe("mechanics interaction help", () => {
+  it("explains the coefficients in the units of the editor and distinguishes hexagonal coupling", () => {
+    const help = buildModuleHelpContent("magnetoelastic", "film");
+    const b2 = help.fields.find((field) => field.id === "b2");
+    expect(b2?.description).toMatch(/cubic.*shear/i);
+    expect(b2?.description).toMatch(/hexagonal.*basal/i);
+    expect(b2?.unit).toBe("MJ/m³");
+    expect(help.fields.map(({ id }) => id)).toEqual(expect.arrayContaining([
+      "anisotropy_reference", "include_lattice_rotation", "shape_normal",
+    ]));
+  });
+
+  it("separates mechanical losses from the bath and explains electrical and orientation inputs", () => {
+    const elastic = buildModuleHelpContent("elasticity", "slab");
+    const piezo = buildModuleHelpContent("piezoelectricity", "slab");
+    expect(elastic.fields.map(({ id }) => id)).toEqual(expect.arrayContaining([
+      "kinematics", "damping", "thermal_bath_enabled", "absorbing_boundary", "crystal_rotation_so3",
+    ]));
+    expect(piezo.fields.map(({ unit }) => unit)).toEqual(expect.arrayContaining(["C/m²", "F/m", "C/m³"]));
+    expect(piezo.fields.find(({ id }) => id === "crystal_rotation_so3")?.description).toMatch(/inherit/i);
+    expect(piezo.docsPage).toBeTruthy();
+    for (const kind of ["magnetoelastic", "elasticity", "piezoelectricity"]) {
+      const fields = buildModuleHelpContent(kind, "slab").fields;
+      expect(new Set(fields.map(({ id }) => id)).size).toBe(fields.length);
+      expect(fields.every(({ label, description }) => label.length > 0 && description.length > 0)).toBe(true);
+    }
   });
 });

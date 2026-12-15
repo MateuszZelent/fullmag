@@ -524,6 +524,37 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
         self.assertIn("pub const FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION: u32 = 1;", fem_sys)
 
         expected_structs: dict[str, tuple[int, list[str]]] = {
+            "fullmag_fem_sponge_abl_desc_v1": (
+                32,
+                [
+                    "region_marker",
+                    "face_mask",
+                    "thickness_m",
+                    "max_damping_per_s",
+                    "exponent",
+                ],
+            ),
+            "fullmag_fem_mechanics_ext_v1": (
+                104,
+                [
+                    "abi_version",
+                    "struct_size",
+                    "use_mitc6_ans_eas",
+                    "use_b_bar_sri",
+                    "has_explicit_rho_inf",
+                    "reserved_pad",
+                    "sponge_abls",
+                    "sponge_abl_count",
+                    "drive_envelopes",
+                    "drive_envelope_count",
+                    "loads",
+                    "load_count",
+                    "mech_abs_tol",
+                    "sponge_abl_ramp_widths_m",
+                    "sponge_abl_profile_kinds",
+                    "sponge_abl_use_global_bbox",
+                ],
+            ),
             "fullmag_fem_elastic_region_desc_v1": (
                 472,
                 [

@@ -3,12 +3,15 @@
 import type {
   JsonObject,
   PhysicsGraphModuleResource,
+  SceneResource,
 } from "@/kernel/api/apiTypes";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import {
   DEFAULT_SHAPE_NORMAL,
   normalizeShapeNormal,
+  toIrStiffnessSymmetry,
 } from "@/shared/domain/material/elasticMath";
+import type { InteractionDiscretization } from "@/shared/domain/physics/interactions";
 
 import {
   TEMPERATURE_UNITS,
@@ -17,7 +20,10 @@ import type { InspectorRowSpec } from "../../../template";
 import { ElasticityModuleCard } from "./ElasticityModuleCard";
 import { MagnetoelasticModuleCard } from "./MagnetoelasticModuleCard";
 import { PiezoelectricModuleCard } from "./PiezoelectricModuleCard";
-import { asJsonRecord, type PhysicsModuleDraft } from "./physicsShared";
+import {
+  asJsonRecord,
+  type PhysicsModuleDraft,
+} from "./physicsShared";
 
 function buildStiffnessFromDraft(draft: PhysicsModuleDraft): JsonObject {
   switch (draft.elasticSymmetry) {
@@ -45,7 +51,7 @@ function buildStiffnessFromDraft(draft: PhysicsModuleDraft): JsonObject {
       };
     case "trigonal_3m":
       return {
-        symmetry: "trigonal_3m",
+        symmetry: toIrStiffnessSymmetry(draft.elasticSymmetry) ?? draft.elasticSymmetry,
         c11_pa: draft.c11,
         c12_pa: draft.c12,
         c13_pa: draft.c13,
@@ -55,7 +61,7 @@ function buildStiffnessFromDraft(draft: PhysicsModuleDraft): JsonObject {
       };
     case "tetragonal_4mmm":
       return {
-        symmetry: "tetragonal_4mmm",
+        symmetry: toIrStiffnessSymmetry(draft.elasticSymmetry) ?? draft.elasticSymmetry,
         c11_pa: draft.c11,
         c12_pa: draft.c12,
         c13_pa: draft.c13,
@@ -78,7 +84,7 @@ function buildStiffnessFromDraft(draft: PhysicsModuleDraft): JsonObject {
       };
     case "anisotropic_voigt_21":
       return {
-        symmetry: "anisotropic_voigt_21",
+        symmetry: toIrStiffnessSymmetry(draft.elasticSymmetry) ?? draft.elasticSymmetry,
         upper_triangle_pa: [...draft.elasticUpperTrianglePa],
       };
   }
@@ -138,7 +144,7 @@ export function buildElasticityAndMagnetoelasticObjectParams(
   }
   if (draft.moduleKind === "magnetoelastic") {
     const preserved = draft.rawMagnetoelasticParams
-      ? (JSON.parse(JSON.stringify(draft.rawMagnetoelasticParams)) as JsonObject)
+      ? (structuredClone(draft.rawMagnetoelasticParams) as JsonObject)
       : {};
     const existingLaw = asJsonRecord(preserved.law);
     const lawName =
@@ -281,6 +287,8 @@ export function buildObjectTransportAndSpinLinks(
 
 export function buildThermalElasticAndPbcRows(
   sceneStudy: unknown,
+  interactionDiscretization: InteractionDiscretization,
+  sceneResource?: SceneResource | null,
 ): InspectorRowSpec<PhysicsModuleDraft>[] {
   return [
     /* Continuum Elasticity interactive module card */
@@ -315,7 +323,24 @@ export function buildThermalElasticAndPbcRows(
             kinematics: d.elasticKinematics,
             constitutiveModel: d.elasticConstitutiveModel,
             hasCrystalRotation: d.rawElasticityParams?.crystal_rotation_so3 != null,
-            hasAbsorbingBoundary: d.rawElasticityParams?.absorbing_boundary != null,
+            absorbingBoundary: asJsonRecord(d.rawElasticityParams?.absorbing_boundary)
+              ? (asJsonRecord(d.rawElasticityParams?.absorbing_boundary) as JsonObject)
+              : null,
+            isFemLane: interactionDiscretization === "fem",
+            hasMagnetoelasticCoupling: (() => {
+              if (!d.objectId) return false;
+              const canonical = (sceneResource?.magnetoelastic_modules ?? []).find(
+                (module) => module.object_id === d.objectId && module.enabled !== false,
+              );
+              const sceneObject = sceneResource?.objects?.find((object) => object.id === d.objectId);
+              const objectRecord = asJsonRecord(sceneObject);
+              const stackModule = Array.isArray(objectRecord?.physics_stack)
+                ? objectRecord.physics_stack
+                    .map(asJsonRecord)
+                    .find((module) => module?.kind === "magnetoelastic" && module.enabled !== false)
+                : null;
+              return Boolean(canonical || stackModule);
+            })(),
             displacementOrder:
               typeof asJsonRecord(sceneStudy)?.displacement_order === "number"
                 ? (asJsonRecord(sceneStudy)?.displacement_order as number)
@@ -369,6 +394,15 @@ export function buildThermalElasticAndPbcRows(
             if (patch.constitutiveModel !== undefined) {
               setField("elasticConstitutiveModel", patch.constitutiveModel);
             }
+            if (patch.absorbingBoundary !== undefined) {
+              const nextParams = structuredClone(d.rawElasticityParams ?? {});
+              if (patch.absorbingBoundary === null) {
+                delete nextParams.absorbing_boundary;
+              } else {
+                nextParams.absorbing_boundary = patch.absorbingBoundary;
+              }
+              setField("rawElasticityParams", nextParams);
+            }
           }}
         />
       ),
@@ -380,6 +414,7 @@ export function buildThermalElasticAndPbcRows(
       showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "piezoelectricity",
       render: ({ draft: d, setField }) => (
         <PiezoelectricModuleCard
+          elasticRotation={d.piezoElasticRotation}
           value={{
             eVoigtCPerM2: d.piezoEVoigtCPerM2,
             epsilonSUpperFPerM: d.piezoEpsilonSUpperFPerM,

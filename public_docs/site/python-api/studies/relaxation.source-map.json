@@ -192,6 +192,16 @@
         "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.mechanical_solver`"
       },
       {
+        "python": "Relaxation.mechanical_layout",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "1",
+        "validation": "`lebedev_4grid` for 3D small strain",
+        "meaning": "Four staggered grids for quasistatics or Verlet dynamics",
+        "backend_support": "FDM reference CPU",
+        "problem_ir": "`problem_meta.runtime_metadata.mechanical_policy.mechanical_layout`"
+      },
+      {
         "python": "Relaxation.kinematics",
         "type": "`str | None`",
         "default": "`None`",

@@ -98,6 +98,7 @@ export interface SpectralValidationContext {
 }
 
 export interface EigenmodesStageSpecDraft {
+  preservedMechanics?: StudyStageDraft["preservedMechanics"];
   stageId: string;
   stageEnabled: boolean;
   calculationMode: "fmr_modal" | "free_modes" | "dispersion_modal";
@@ -376,6 +377,7 @@ export function toEigenmodesStudyStageDraft(
 
   return {
     ...seed,
+    preservedMechanics: draft.preservedMechanics ?? seed.preservedMechanics,
     kind: "eigenmodes",
     stageId: draft.stageId,
     stageEnabled: serializeStageEnabled(draft.stageEnabled, base),

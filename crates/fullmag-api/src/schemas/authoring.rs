@@ -659,6 +659,9 @@ pub struct SceneResource {
     #[schema(value_type = Vec<BTreeMap<String, Value>>)]
     pub mechanical_interfaces: Vec<fullmag_ir::MechanicalInterfaceIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub mechanical_loads: Vec<fullmag_ir::MechanicalLoadIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tunnel_barriers: Vec<fullmag_authoring::SceneTunnelBarrier>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exchange_bias_interfaces: Vec<fullmag_authoring::SceneExchangeBiasInterface>,

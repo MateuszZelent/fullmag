@@ -105,6 +105,9 @@ pub(crate) fn is_mechanics_field_snapshot(name: &str) -> bool {
             | "pressure"
             | "omega_lat_dot"
             | "sigma_edh"
+            | "gl_strain"
+            | "pk2_stress"
+            | "pk1_stress"
             | "phi_e"
             | "e_field"
             | "d_field"
@@ -185,4 +188,17 @@ pub(crate) fn copy_native_fem_field_snapshot(
         });
     }
     Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_mechanics_field_snapshot;
+
+    #[test]
+    fn finite_strain_stress_fields_route_through_mechanics_snapshot_copy() {
+        for name in ["gl_strain", "pk1_stress", "pk2_stress"] {
+            assert!(is_mechanics_field_snapshot(name), "{name}");
+        }
+        assert!(!is_mechanics_field_snapshot("m"));
+    }
 }

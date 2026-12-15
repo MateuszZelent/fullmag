@@ -3213,7 +3213,17 @@ pub(crate) fn write_artifacts(
         fem_cpu_relaxation_qualification: &fem_cpu_relaxation_qualification,
         fem_gpu_relaxation_qualification: &fem_gpu_relaxation_qualification,
         executed,
-        accepted_solver_steps: accepted_steps.len(),
+        // Pure dynamics retains the initial observation in the scalar table.
+        // Only advances belong to the solver count. A static solve starts at step 1.
+        accepted_solver_steps: {
+            let elastic_only = match &plan.backend_plan {
+                fullmag_ir::BackendPlanIR::Fdm(fdm) => fdm.is_elastic_only(),
+                fullmag_ir::BackendPlanIR::Fem(fem) => fem.is_elastic_only(),
+                _ => false,
+            };
+            let initial = elastic_only && accepted_steps.first().is_some_and(|step| step.step == 0);
+            accepted_steps.len() - usize::from(initial)
+        },
         solver_resume: streamed.and_then(|summary| summary.solver_resume.as_ref()),
         artifact_pipeline: &artifact_pipeline,
         material_field_assets: &material_field_assets,
@@ -13744,6 +13754,7 @@ mod tests {
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
             fem_mechanics_v21_telemetry: None,
+            fem_mechanics_v22_telemetry: None,
             piezoelectric_telemetry: None,
         };
         let unique_suffix = SystemTime::now()
@@ -14671,6 +14682,7 @@ mod tests {
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
             fem_mechanics_v21_telemetry: None,
+            fem_mechanics_v22_telemetry: None,
             piezoelectric_telemetry: None,
         };
         let unique_suffix = SystemTime::now()

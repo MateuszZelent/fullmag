@@ -1,3 +1,4 @@
+import { preservedStageMechanicsMetadata, stageMechanicsValues } from "./stageMechanics";
 import type {
   AuthoringTransactionRequest,
   JsonObject,
@@ -1421,32 +1422,8 @@ export function stageTextureAssignmentsValue(assignments: StageTextureAssignment
   } : undefined;
 }
 
-const PRESERVED_STAGE_MECHANICS_KEYS = [
-  "mechanics",
-  "displacement_order",
-  "use_taylor_hood_p2_p1",
-  "use_mixed_up_incompressible",
-  "mechanical_solver",
-] as const;
-
-function preservedStageMechanicsMetadata(
-  rawStage: JsonRecord | undefined,
-): JsonObject {
-  if (!rawStage) return {};
-  const result: JsonObject = {};
-  for (const key of PRESERVED_STAGE_MECHANICS_KEYS) {
-    if (key in rawStage && rawStage[key] !== undefined) {
-      result[key] = structuredClone(rawStage[key]) as JsonValue;
-    }
-  }
-  return result;
-}
-
 function physicalStageMetadata(draft: StudyStageDraft): JsonObject {
-  const result: JsonObject = {
-    ...preservedStageMechanicsMetadata(draft.rawStage),
-    ...(draft.preservedMechanics ? structuredClone(draft.preservedMechanics) : {}),
-  };
+  const result = stageMechanicsValues(draft);
   if (draft.stageMagnetizationAssignments !== undefined) {
     result.stage_magnetization_assignments = structuredClone(draft.stageMagnetizationAssignments);
   }
@@ -1876,6 +1853,11 @@ export function validateStudyStageDraft(
   },
 ): StudyStageDraftValidation[] {
   const issues: StudyStageDraftValidation[] = [];
+  try {
+    stageMechanicsValues(draft, execution?.backend);
+  } catch (error) {
+    issues.push({ message: error instanceof Error ? error.message : "Invalid stage mechanics.", severity: "error" });
+  }
   if (readStageTextureAssignments(draft.stageMagnetizationAssignments) === null) {
     issues.push({ message: "This stage has an unreadable texture assignment list.", severity: "error" });
   }
@@ -2384,7 +2366,10 @@ const PIPELINE_RELAX_INTEGRATOR_ALIASES = new Map([
 export function isEditablePipelineStage(
   draft: StudyStageDraft | null | undefined,
 ): boolean {
-  return Boolean(draft?.pipelineNodeId && draft.rawStage && (draft.kind === "run" || draft.kind === "relax"));
+  return Boolean(draft?.pipelineNodeId && draft.rawStage && (
+    draft.kind === "run" || draft.kind === "relax" ||
+    draft.kind === "eigenmodes" || draft.kind === "frequency_response"
+  ));
 }
 
 function hasExplicitRelaxStop(payload: JsonRecord): boolean {
@@ -2465,8 +2450,7 @@ export function buildStudyPipelineStageMergePatch(
   baseRevision: number,
   scene: unknown,
 ): AuthoringTransactionRequest {
-  if (!isEditablePipelineStage(draft) || draft.stageId !== draft.pipelineNodeId ||
-      (draft.kind !== "run" && draft.kind !== "relax")) {
+  if (!isEditablePipelineStage(draft) || draft.stageId !== draft.pipelineNodeId) {
     throw new Error("The canonical pipeline stage identity or kind cannot be edited here.");
   }
   const study = asRecord(asRecord(scene)?.study);
@@ -2483,7 +2467,9 @@ export function buildStudyPipelineStageMergePatch(
   }
 
   const original = selected.payload as JsonObject;
-  const baseline = createPipelinePhysicalStageDraft(original, draft.kind, 0);
+  const baseline = draft.kind === "run" || draft.kind === "relax"
+    ? createPipelinePhysicalStageDraft(original, draft.kind, 0)
+    : createStudyStageDraft({ ...original, kind: draft.kind }, 0);
   const before = studyStageDraftToSceneStage({
     ...baseline,
     pipelineNodeId: draft.pipelineNodeId,
@@ -4135,8 +4121,7 @@ function spectralSceneStage(
   kind: "eigenmodes" | "frequency_response",
 ): JsonObject {
   const stage: JsonObject = {
-    ...preservedStageMechanicsMetadata(draft.rawStage),
-    ...(draft.preservedMechanics ? structuredClone(draft.preservedMechanics) : {}),
+    ...stageMechanicsValues(draft),
     bc: parseJsonOrString(draft.bc, "free"),
     calculation_mode: requiredText(
       draft.calculationMode,

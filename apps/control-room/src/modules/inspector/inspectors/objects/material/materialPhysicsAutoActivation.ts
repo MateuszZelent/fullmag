@@ -441,7 +441,11 @@ export async function commitObjectMaterialDraft({
     effectiveMagnetoelasticActive !== prevMagnetoelasticActive ||
     (effectiveMagnetoelasticActive &&
       (draft.magnetoelasticKind !== prev.magnetoelasticKind ||
+        draft.magnetoelasticB1Input !== prev.magnetoelasticB1Input ||
+        draft.magnetoelasticB2Input !== prev.magnetoelasticB2Input ||
         draft.lambdaS !== prev.lambdaS ||
+        draft.lambda100 !== prev.lambda100 ||
+        draft.lambda111 !== prev.lambda111 ||
         draft.b1 !== prev.b1 ||
         draft.b2 !== prev.b2 ||
         draft.b3 !== prev.b3 ||

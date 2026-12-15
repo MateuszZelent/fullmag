@@ -5,15 +5,19 @@ import {
 } from "@/shared/domain/physics/electricBcAuthoring";
 import type { TimeEnvelopeIR } from "@/shared/domain/physics/mechanicsAuthoring";
 
+import { sampleDraft, sampledEnvelope, type MechanicalSamples } from "./mechanicalEnvelopeDraft";
+
 export type ElectricEnvelopeOption =
   | "none"
   | "constant"
   | "sinusoidal"
   | "pulse"
   | "sinc"
+  | "piecewise_linear"
+  | "tabulated"
   | "preserved";
 
-export interface ElectricBcEditorDraft {
+export interface ElectricBcEditorDraft extends MechanicalSamples {
   readonly isNew: boolean;
   readonly index: number | null;
   readonly kind: ElectricBoundaryConditionKind;
@@ -78,7 +82,9 @@ export function hydrateElectricBcDraft(
       env.kind === "constant" ||
       env.kind === "sinusoidal" ||
       env.kind === "pulse" ||
-      env.kind === "sinc"
+      env.kind === "sinc" ||
+      env.kind === "piecewise_linear" ||
+      env.kind === "tabulated"
     ) {
       envelopeKind = env.kind;
     } else {
@@ -131,6 +137,7 @@ export function hydrateElectricBcDraft(
     envelopeTOffS: env?.kind === "pulse" ? env.t_off_s : 1e-9,
     envelopeCenterS: env?.kind === "sinc" ? env.center_s : 0.5e-9,
     envelopeBandwidthHz: env?.kind === "sinc" ? env.bandwidth_hz : 10e9,
+    ...sampleDraft(env),
     preservedEnvelope,
   };
 }
@@ -166,6 +173,9 @@ function buildElectricEnvelopeFromDraft(
         bandwidth_hz: draft.envelopeBandwidthHz,
         offset: draft.envelopeOffset,
       };
+    case "piecewise_linear":
+    case "tabulated":
+      return sampledEnvelope(draft, draft.envelopeKind);
     case "preserved":
       return draft.preservedEnvelope ?? undefined;
   }

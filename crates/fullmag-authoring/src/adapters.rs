@@ -85,9 +85,10 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
         magnetoelastic_modules: builder.magnetoelastic_modules.clone(),
         piezoelectric_modules: builder.piezoelectric_modules.clone(),
         electric_bcs: builder.electric_bcs.clone(),
-        acoustic_drives: Vec::new(),
-        mechanical_bcs: Vec::new(),
-        mechanical_interfaces: Vec::new(),
+        acoustic_drives: builder.acoustic_drives.clone(),
+        mechanical_bcs: builder.mechanical_bcs.clone(),
+        mechanical_interfaces: builder.mechanical_interfaces.clone(),
+        mechanical_loads: builder.mechanical_loads.clone(),
         tunnel_barriers: builder.tunnel_barriers.clone(),
         exchange_bias_interfaces: builder.exchange_bias_interfaces.clone(),
         interfacial_anisotropies: builder.interfacial_anisotropies.clone(),
@@ -332,6 +333,10 @@ pub fn scene_document_to_script_builder(
         magnetoelastic_modules: normalized_scene.magnetoelastic_modules.clone(),
         piezoelectric_modules: normalized_scene.piezoelectric_modules.clone(),
         electric_bcs: normalized_scene.electric_bcs.clone(),
+        acoustic_drives: normalized_scene.acoustic_drives.clone(),
+        mechanical_bcs: normalized_scene.mechanical_bcs.clone(),
+        mechanical_interfaces: normalized_scene.mechanical_interfaces.clone(),
+        mechanical_loads: normalized_scene.mechanical_loads.clone(),
         tunnel_barriers: normalized_scene.tunnel_barriers.clone(),
         exchange_bias_interfaces: normalized_scene.exchange_bias_interfaces.clone(),
         interfacial_anisotropies: normalized_scene.interfacial_anisotropies.clone(),
@@ -987,6 +992,28 @@ pub fn scene_document_to_script_builder_overrides(
                 "eigen_solver_rtol",
                 "eigen_solver_max_outer_iterations",
                 "eigen_solver_max_linear_iterations",
+                "mechanics",
+                "elastic_rtol",
+                "mechanical_solver",
+                "mechanical_scheme",
+                "mechanical_dt",
+                "rho_inf",
+                "mechanical_layout",
+                "kinematics",
+                "newton_max_iterations",
+                "newton_rtol",
+                "newton_atol",
+                "load_steps",
+                "eigen_include_mechanics",
+                "eigen_equilibrium_mechanics",
+                "eigen_mechanical_damping_policy",
+                "frequency_include_mechanics",
+                "frequency_equilibrium_mechanics",
+                "frequency_mechanical_damping_policy",
+                "frequency_damping_policy",
+                "include_mechanics",
+                "mechanical_damping_policy",
+                "equilibrium_mechanics",
             ] {
                 if let Some(value) = stage.extra.get(key) {
                     stage_fields.insert(key.to_string(), value.clone());
@@ -1137,12 +1164,15 @@ pub fn scene_document_to_script_builder_overrides(
         "magnetoelastic_modules": scene.magnetoelastic_modules.iter()
             .map(|module| serde_json::to_value(module).unwrap_or(Value::Null))
             .collect::<Vec<_>>(),
+        "piezoelectric_modules": scene.piezoelectric_modules,
+        "electric_bcs": scene.electric_bcs,
         "acoustic_drives": scene.acoustic_drives.iter()
             .map(|drive| serde_json::to_value(drive).unwrap_or(Value::Null))
             .collect::<Vec<_>>(),
         "mechanical_bcs": scene.mechanical_bcs.iter()
             .map(|bc| serde_json::to_value(bc).unwrap_or(Value::Null))
             .collect::<Vec<_>>(),
+        "mechanical_loads": scene.mechanical_loads,
         "mechanical_interfaces": scene.mechanical_interfaces.iter()
             .map(|iface| serde_json::to_value(iface).unwrap_or(Value::Null))
             .collect::<Vec<_>>(),
@@ -3831,6 +3861,10 @@ mod tests {
             magnetoelastic_modules: Vec::new(),
             piezoelectric_modules: Vec::new(),
             electric_bcs: Vec::new(),
+            acoustic_drives: Vec::new(),
+            mechanical_bcs: Vec::new(),
+            mechanical_interfaces: Vec::new(),
+            mechanical_loads: Vec::new(),
             tunnel_barriers: Vec::new(),
             exchange_bias_interfaces: Vec::new(),
             interfacial_anisotropies: Vec::new(),
@@ -3842,6 +3876,76 @@ mod tests {
                 k_max_rad_per_m: Some(1e7),
                 samples: 256,
             }),
+        }
+    }
+
+    #[test]
+    fn builder_preserves_mechanical_constraints_drives_and_interfaces() {
+        let mut raw = serde_json::to_value(sample_builder()).unwrap();
+        raw["acoustic_drives"] = serde_json::json!([{
+            "kind": "harmonic_surface_traction", "drive_id": "pump",
+            "object_id": "flower", "surface": "z+",
+            "traction_phasor_pa": [[1.0, 2.0], [0.0, 0.0], [0.0, 0.0]]
+        }]);
+        raw["mechanical_bcs"] = serde_json::json!([{"kind": "clamped", "surface": "flower:z-"}]);
+        raw["mechanical_loads"] = serde_json::json!([
+            {"kind": "prescribed_strain", "strain": [0.0, 0.0001, 0.0, -0.003, 0.0, 0.0]},
+            {"kind": "prescribed_stress", "stress": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]},
+            {"kind": "body_force", "f": [-10.0, 0.0, 99.0]}
+        ]);
+        raw["mechanical_interfaces"] = serde_json::json!([{
+            "kind": "schoenberg_linear_slip", "id": "contact",
+            "object_a": "flower", "object_b": "substrate",
+            "k_n_pa_per_m": 1e15, "k_t1_pa_per_m": 2e15, "k_t2_pa_per_m": 3e15,
+            "d_n_pa_s_per_m": 4.0, "d_t1_pa_s_per_m": 0.0, "d_t2_pa_s_per_m": 0.0
+        }]);
+        // The builder also holds drafts before all referenced objects exist.
+        let builder: ScriptBuilderState = serde_json::from_value(raw.clone()).unwrap();
+        let scene = serde_json::to_value(scene_document_from_script_builder(&builder)).unwrap();
+        for key in ["acoustic_drives", "mechanical_bcs", "mechanical_interfaces", "mechanical_loads"] {
+            assert_eq!(scene[key], raw[key], "{key}");
+        }
+    }
+
+    #[test]
+    fn scene_mechanics_survive_builder_and_script_overrides() {
+        let mut scene = scene_document_from_script_builder(&sample_builder());
+        scene.elasticity_modules = serde_json::from_value(serde_json::json!([{
+            "id": "elastic", "object_id": "flower", "density_kg_m3": 7900.0,
+            "stiffness": {"symmetry": "cubic", "c11_pa": 2e11, "c12_pa": 1e11, "c44_pa": 8e10}
+        }])).unwrap();
+        scene.mechanical_bcs = serde_json::from_value(serde_json::json!([
+            {"kind": "clamped", "surface": "flower:z-"}
+        ])).unwrap();
+        scene.mechanical_loads = vec![fullmag_ir::MechanicalLoadIR::BodyForce {
+            f: [1.0e8, -2.0e8, 3.0e8],
+        }];
+        let mut raw = serde_json::to_value(&scene).unwrap();
+        let params = serde_json::json!({
+            "mechanics": "elastodynamics", "mechanical_scheme": "verlet",
+            "rho_inf": 0.0, "mechanical_layout": "lebedev_4grid",
+            "mechanical_dt": 1e-14, "kinematics": "small_strain",
+            "eigen_include_mechanics": false, "frequency_include_mechanics": true,
+            "frequency_mechanical_damping_policy": "include",
+            "frequency_equilibrium_mechanics": {"u0_tensor_id": "stage_handoff:previous_relax"}
+        });
+        raw["study"]["stages"][0].as_object_mut().unwrap()
+            .extend(params.as_object().unwrap().clone());
+        let scene: SceneDocument = serde_json::from_value(raw).unwrap();
+        let builder = scene_document_to_script_builder(&scene).unwrap();
+        let restored = scene_document_from_script_builder(&builder);
+        assert_eq!(restored.mechanical_bcs, scene.mechanical_bcs);
+        assert_eq!(restored.mechanical_loads, scene.mechanical_loads);
+        assert_eq!(restored.mechanical_loads.len(), 1);
+        let overrides = scene_document_to_script_builder_overrides(&restored).unwrap();
+        assert_eq!(overrides["mechanical_loads"], serde_json::to_value(&scene.mechanical_loads).unwrap());
+        let mut cleared = restored.clone();
+        cleared.mechanical_loads.clear();
+        assert_eq!(scene_document_to_script_builder_overrides(&cleared).unwrap()["mechanical_loads"], serde_json::json!([]));
+        assert_eq!(overrides["piezoelectric_modules"], serde_json::json!([]));
+        assert_eq!(overrides["electric_bcs"], serde_json::json!([]));
+        for (key, value) in params.as_object().unwrap() {
+            assert_eq!(&overrides["stages"][0][key], value, "{key}");
         }
     }
 

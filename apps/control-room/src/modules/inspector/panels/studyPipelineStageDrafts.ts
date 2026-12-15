@@ -28,7 +28,7 @@ const PIPELINE_PRIMITIVE_DRAFT_KINDS: Readonly<Record<string, StudyStageDraftKin
  * Build inspector drafts for canonical `study_pipeline` entries.
  *
  * Known primitive payloads are parsed into typed drafts so the inspector shows
- * their configuration. Run and Relax use the canonical payload editor.
+ * their configuration. Time-domain and spectral stages edit their canonical payload.
  * Macros and other read-only entries retain their original payload.
  */
 export function createPipelineStudyStageDrafts(
@@ -52,7 +52,8 @@ export function createPipelineStudyStageDrafts(
       pipelineEnabled: entry.enabled,
       pipelineNodeEnabled: entry.nodeEnabled,
       pipelineAncestorsEnabled: entry.ancestorsEnabled,
-      ...(draftKind === "run" || draftKind === "relax" ? { stageEnabled: entry.nodeEnabled } : {}),
+      ...(draftKind === "run" || draftKind === "relax" || draftKind === "eigenmodes" || draftKind === "frequency_response"
+        ? { stageEnabled: entry.nodeEnabled } : {}),
       pipelineGroupIds: [...entry.groupIds],
     };
   });

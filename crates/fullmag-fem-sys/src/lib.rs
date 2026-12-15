@@ -4648,6 +4648,12 @@ pub struct fullmag_fem_sponge_abl_desc_v1 {
     pub exponent: f64,
 }
 
+pub const FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_LINEAR: u32 = 0;
+pub const FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_QUADRATIC: u32 = 1;
+pub const FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_SMOOTHERSTEP: u32 = 2;
+pub const FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_LOGARITHMIC: u32 = 3;
+pub const FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_TANH: u32 = 4;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct fullmag_fem_drive_envelope_desc_v1 {
@@ -4685,6 +4691,9 @@ pub struct fullmag_fem_mechanics_ext_v1 {
     pub loads: *const fullmag_fem_mech_load_desc_v1,
     pub load_count: u64,
     pub mech_abs_tol: f64,
+    pub sponge_abl_ramp_widths_m: *const f64,
+    pub sponge_abl_profile_kinds: *const u32,
+    pub sponge_abl_use_global_bbox: *const u32,
 }
 
 #[repr(C)]

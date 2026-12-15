@@ -372,12 +372,12 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
   {
     availability: "object",
     description:
-      "Uniaxial anisotropy with a user-defined easy axis. K values are energy densities in SI units.",
+      "Energy density is −Ku1 q² − Ku2 q⁴ with q = m · u. The symmetry axis u can define an easy axis, plane or cone.",
     docsPage: "physics/interactions/anisotropy/uniaxial.html",
     fields: [
       {
         defaultValue: "0",
-        description: "First-order uniaxial anisotropy constant.",
+        description: "Coefficient of −q². For A sin²θ + B sin⁴θ enter Ku1 = A + 2B.",
         id: "ku1",
         kind: "number",
         label: "K_u1",
@@ -386,7 +386,7 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
       },
       {
         defaultValue: "0",
-        description: "Second-order uniaxial anisotropy constant when supported.",
+        description: "Coefficient of −q⁴. For A sin²θ + B sin⁴θ enter Ku2 = −B. Both coefficients must use the same energy density unit.",
         id: "ku2",
         kind: "number",
         label: "K_u2",
@@ -394,7 +394,7 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
       },
       {
         defaultValue: ["0", "0", "1"],
-        description: "Easy-axis direction. The backend normalizes the vector.",
+        description: "Nonzero symmetry axis u. The backend normalizes the vector.",
         id: "axis",
         kind: "vector3",
         label: "Axis",
@@ -622,7 +622,7 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
   {
     availability: "object",
     description:
-      "Bidirectional magnetoelastic and Melcher magnetorotational coupling attached to ferromagnetic bodies across FDM and FEM lanes.",
+      "Bidirectional magnetoelastic and Melcher magnetorotational coupling is for ferromagnetic objects in Ω_FM, excluding non-magnetic solids and airbox. Supported on FDM CPU/GPU regular Cartesian grids and qualified FEM CPU/GPU geometries.",
     docsPage: "physics/interactions/magnetoelastic/index.html",
     fields: [
       {
@@ -784,8 +784,7 @@ export function interactionAvailabilityForDiscretization(
   }
   if (discretization === "fdm" && FDM_UNSUPPORTED_INTERACTIONS.has(id)) {
     return {
-      reason:
-        "Magnetoelastic coupling is not applicable to the executable FDM lane; use a qualified FEM lane.",
+      reason: "This interaction has no executable FDM realization.",
       status: "unsupported",
     };
   }
@@ -883,7 +882,7 @@ export function draftFromObjectInteractionResource(
     enabled: present ? enabled : base.enabled,
     present,
     ...(preserveRaw
-      ? { rawParams: JSON.parse(JSON.stringify(params)) as JsonObject }
+      ? { rawParams: structuredClone(params) as JsonObject }
       : {}),
     values: {
       ...base.values,
@@ -1232,7 +1231,7 @@ function objectParamsFromDraft(
   }
   if (draft.id === "elasticity") {
     const preserved = draft.rawParams
-      ? (JSON.parse(JSON.stringify(draft.rawParams)) as JsonObject)
+      ? (structuredClone(draft.rawParams) as JsonObject)
       : {};
     const existingStiffness =
       preserved.stiffness &&
@@ -1530,7 +1529,7 @@ function objectParamsFromDraft(
   }
   if (draft.id === "magnetoelastic") {
     const preserved = draft.rawParams
-      ? (JSON.parse(JSON.stringify(draft.rawParams)) as JsonObject)
+      ? (structuredClone(draft.rawParams) as JsonObject)
       : {};
     const existingLaw =
       preserved.law && typeof preserved.law === "object" && !Array.isArray(preserved.law)

@@ -59,6 +59,58 @@ pub(crate) fn problem_has_any_mechanics(problem: &ProblemIR) -> bool {
             .any(|term| matches!(term, EnergyTermIR::Magnetoelastic { .. }))
 }
 
+/// Legacy coupling has one strain slot. Never pick the first of several loads.
+pub(crate) fn validate_legacy_loads(problem: &ProblemIR) -> Result<(), PlanError> {
+    if problem.study.disables_mechanics() || problem_has_v2_mechanics(problem) {
+        return Ok(());
+    }
+    if !problem.mechanical_loads.is_empty() && !problem_has_any_mechanics(problem) {
+        return Err(PlanError {
+            reasons: vec!["mechanical_loads[0] requires an active mechanical model".into()],
+        });
+    }
+    if !problem.mechanical_loads.is_empty() {
+        validate_single_strain(&problem.mechanical_loads)?;
+    }
+    Ok(())
+}
+
+fn validate_single_strain(loads: &[MechanicalLoadIR]) -> Result<(), PlanError> {
+    let bad_index = match loads {
+        [MechanicalLoadIR::PrescribedStrain { .. }] => return Ok(()),
+        [MechanicalLoadIR::PrescribedStrain { .. }, ..] => 1,
+        _ => 0,
+    };
+    Err(PlanError {
+        reasons: vec![format!(
+            "mechanical_loads[{bad_index}]: this one-way solver requires exactly one prescribed_strain"
+        )],
+    })
+}
+
+pub(crate) fn validate_module_loads(
+    loads: &[MechanicalLoadIR],
+    prescribed: bool,
+    backend: fullmag_ir::BackendTarget,
+) -> Result<(), PlanError> {
+    if prescribed && backend == fullmag_ir::BackendTarget::Fem {
+        return validate_single_strain(loads);
+    }
+    for (index, load) in loads.iter().enumerate() {
+        let reason = match (prescribed, load) {
+            (true, MechanicalLoadIR::BodyForce { .. }) => "body_force requires a displacement solve",
+            (false, MechanicalLoadIR::PrescribedStrain { .. }) => {
+                "prescribed_strain is only valid with one-way mechanics"
+            }
+            _ => continue,
+        };
+        return Err(PlanError {
+            reasons: vec![format!("mechanical_loads[{index}]: {reason}")],
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn problem_has_bidirectional_mechanics(problem: &ProblemIR) -> bool {
     match problem.study.mechanics() {
         Some(MechanicsIR::QuasistaticElasticity { .. } | MechanicsIR::Elastodynamics { .. }) => {
@@ -135,6 +187,35 @@ pub(crate) fn extract_mechanical_policy(problem: &ProblemIR) -> MechanicalRuntim
             .and_then(|v| u32::try_from(v).ok());
     }
     policy
+}
+
+fn checked_mechanical_policy(problem: &ProblemIR) -> Result<MechanicalRuntimePolicy, PlanError> {
+    let policy = extract_mechanical_policy(problem);
+    if let Some(raw) = problem.problem_meta.runtime_metadata.get("mechanical_policy")
+        .filter(|value| !value.is_null())
+    {
+        let obj = raw.as_object().ok_or_else(|| PlanError {
+            reasons: vec!["mechanical_policy must be an object".into()],
+        })?;
+        for (key, valid) in [
+            ("mechanical_layout", policy.mechanical_layout.is_some()),
+            ("rho_inf", policy.rho_inf.is_some()),
+            ("mechanical_scheme", policy.mechanical_scheme.is_some()),
+            ("mechanical_solver", policy.mechanical_solver.is_some()),
+            ("kinematics", policy.kinematics.is_some()),
+            ("newton_max_iterations", policy.newton_max_iterations.is_some()),
+            ("newton_rtol", policy.newton_rtol.is_some()),
+            ("newton_atol", policy.newton_atol.is_some()),
+            ("load_steps", policy.load_steps.is_some()),
+        ] {
+            if !valid && obj.get(key).is_some_and(|value| !value.is_null()) {
+                return Err(PlanError {
+                    reasons: vec![format!("invalid type or range for mechanical_policy.{key}")],
+                });
+            }
+        }
+    }
+    Ok(policy)
 }
 
 pub(crate) fn problem_uses_green_lagrange(problem: &ProblemIR) -> bool {
@@ -1653,13 +1734,83 @@ fn crystal_axes_from_rotation(r: &Mat3) -> [[f64; 3]; 3] {
     [c1, c2, c3]
 }
 
+fn validate_elastic_absorber(
+    layer: &fullmag_ir::SpatialAbsorbingLayerIR,
+    backend: fullmag_ir::BackendTarget,
+) -> Result<(), PlanError> {
+    use fullmag_ir::{AbsorbingBoundaryFrameIR, BackendTarget, SpatialAbsorbingGeometryIR};
+    if !layer.enabled {
+        return Ok(());
+    }
+    let fail = |reason: &str| PlanError {
+        reasons: vec![format!("elastic_abl_unsupported: layer '{}': {reason}", layer.layer_id)],
+    };
+    if layer.region_id.is_some()
+        || matches!(layer.geometry, SpatialAbsorbingGeometryIR::RegionBoundary { .. })
+    {
+        return Err(fail("mechanical region masks and region boundaries require a resolved region distance"));
+    }
+    if !matches!(layer.geometry, SpatialAbsorbingGeometryIR::Faces { .. }) {
+        if backend == BackendTarget::Fem {
+            return Err(fail("FEM mechanical absorbers support cardinal faces only"));
+        }
+        if layer.frame == AbsorbingBoundaryFrameIR::Object {
+            return Err(fail("use the universe frame for non-face FDM mechanical absorbers"));
+        }
+    }
+    if layer.profile == AbsorbingBoundaryProfileIR::Custom {
+        if backend == BackendTarget::Fem {
+            return Err(fail("FEM mechanical absorbers require a built-in profile"));
+        }
+        if layer.target_reflection.is_some() {
+            return Err(fail("specify max_damping in 1/s for a custom profile"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn magnetoelastic_abl_rejects_unrepresentable_profiles_and_region_masks() {
+    use fullmag_ir::{AbsorbingBoundaryFrameIR, BackendTarget, SpatialAbsorbingGeometryIR};
+    let mut layer = fullmag_ir::SpatialAbsorbingLayerIR {
+        layer_id: "band".into(), name: "test".into(), enabled: true, region_id: None,
+        frame: AbsorbingBoundaryFrameIR::Universe, total_width_m: 1e-7, ramp_width_m: 6e-8,
+        max_damping: 1e11, target_reflection: None,
+        profile: AbsorbingBoundaryProfileIR::Custom, expression: Some("u*u*u".into()),
+        geometry: SpatialAbsorbingGeometryIR::Faces { faces: vec![fullmag_ir::AbsorbingBoundaryFaceIR::XPlus] },
+    };
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fem).is_err());
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fdm).is_ok());
+    layer.max_damping = 0.0;
+    layer.target_reflection = Some(0.01);
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fdm).is_err());
+    layer.profile = AbsorbingBoundaryProfileIR::Tanh;
+    layer.expression = None;
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fem).is_ok());
+    layer.geometry = SpatialAbsorbingGeometryIR::Expression { expression: "x".into() };
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fdm).is_ok());
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fem).is_err());
+    layer.frame = AbsorbingBoundaryFrameIR::Object;
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fdm).is_err());
+    layer.frame = AbsorbingBoundaryFrameIR::Universe;
+    layer.region_id = Some("only-film".into());
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fdm).is_err());
+    layer.enabled = false;
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fem).is_ok());
+}
+
 fn resolve_absorbing_layers(
     problem: &ProblemIR,
     rows: &[MaterialBuildRow],
-) -> Vec<ResolvedAbsorbingLayerPlanIR> {
+    backend: fullmag_ir::BackendTarget,
+) -> Result<Vec<ResolvedAbsorbingLayerPlanIR>, PlanError> {
     let mut out = Vec::new();
     for (module, row) in problem.elasticity_modules.iter().zip(rows.iter()) {
         if let Some(layer) = &module.absorbing_boundary {
+            if !layer.enabled {
+                continue;
+            }
+            validate_elastic_absorber(layer, backend)?;
             let resolved_max_damping_per_s = if let Some(refl) = layer.target_reflection {
                 let profile_integral = match layer.profile {
                     AbsorbingBoundaryProfileIR::Quadratic => 1.0 / 3.0,
@@ -1685,7 +1836,7 @@ fn resolve_absorbing_layers(
             });
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -5655,7 +5806,19 @@ pub(crate) fn lower_fdm_mechanics(
     )?;
 
     // Layout selection: N_z == 1 -> automatic PlaneStress2D!
-    let policy = extract_mechanical_policy(problem);
+    let policy = checked_mechanical_policy(problem)?;
+    if policy.rho_inf.is_some() {
+        return Err(PlanError {
+            reasons: vec!["rho_inf requires FEM generalized_alpha elastodynamics".into()],
+        });
+    }
+    let use_lebedev = match policy.mechanical_layout.as_deref() {
+        None | Some("auto") => false,
+        Some("lebedev" | "lebedev_4grid" | "lebedev4_grid") => true,
+        Some(other) => return Err(PlanError {
+            reasons: vec![format!("unsupported FDM mechanical_layout '{other}'")],
+        }),
+    };
     let (kinematics, nonlinear_solver) = resolve_v22_kinematics_and_nonlinear_solver(
         problem,
         &policy,
@@ -5671,6 +5834,12 @@ pub(crate) fn lower_fdm_mechanics(
         &material_id_mask,
     )?;
     let any_shear_coupling = rows.iter().any(|r| has_shear_coupling_entries(&r.c_lab));
+    if use_lebedev && (mech_cells[2] == 1 || problem_has_v22_mechanics(problem)
+        || kinematics == ElasticKinematicsIR::GreenLagrange) {
+        return Err(PlanError {
+            reasons: vec!["mechanical_layout='lebedev_4grid' requires a 3D small-strain grid without slip interfaces".into()],
+        });
+    }
     let layout = if mech_cells[2] == 1 {
         if kinematics == ElasticKinematicsIR::GreenLagrange {
             return Err(PlanError {
@@ -5681,10 +5850,7 @@ pub(crate) fn lower_fdm_mechanics(
             });
         }
         FdmMechanicalLayoutIR::PlaneStress2D
-    } else if matches!(
-        policy.mechanical_layout.as_deref(),
-        Some("lebedev" | "lebedev_4grid")
-    ) {
+    } else if use_lebedev {
         FdmMechanicalLayoutIR::Lebedev4Grid
     } else if any_shear_coupling {
         FdmMechanicalLayoutIR::VirieuxSplitAnis
@@ -5803,7 +5969,8 @@ pub(crate) fn lower_fdm_mechanics(
                     Some("imex_z" | "imex_z_hevi") => FdmMechanicalModeIR::ImexZHevi,
                     Some("hht" | "implicit_hht") => FdmMechanicalModeIR::ImplicitHht,
                     Some("auto") | None => {
-                        if kinematics != ElasticKinematicsIR::GreenLagrange
+                        if !use_lebedev
+                            && kinematics != ElasticKinematicsIR::GreenLagrange
                             && layout != FdmMechanicalLayoutIR::PlaneStress2D
                             && dt_imex_z_cfl_s > 1.5 * dt_explicit_cfl_s
                         {
@@ -5825,6 +5992,18 @@ pub(crate) fn lower_fdm_mechanics(
             None => (FdmMechanicalModeIR::Quasistatic, Some(50), Some(1e-10), None),
         }
     };
+
+    if use_lebedev && !matches!(mode, FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::VerletSubcycled) {
+        return Err(PlanError {
+            reasons: vec!["mechanical_layout='lebedev_4grid' requires quasistatic mechanics or Verlet dynamics".into()],
+        });
+    }
+
+    validate_module_loads(
+        &problem.mechanical_loads,
+        mode == FdmMechanicalModeIR::PrescribedStrain,
+        fullmag_ir::BackendTarget::Fdm,
+    )?;
 
     if kinematics == ElasticKinematicsIR::GreenLagrange {
         if mode == FdmMechanicalModeIR::PrescribedStrain {
@@ -6103,7 +6282,7 @@ pub(crate) fn lower_fdm_mechanics(
 
     let acoustic_drives = resolve_acoustic_drives(problem)?;
     let (thermal_temperature_k, thermal_rng_seed) = resolve_thermal_bath(problem);
-    let absorbing_layers = resolve_absorbing_layers(problem, &rows);
+    let absorbing_layers = resolve_absorbing_layers(problem, &rows, fullmag_ir::BackendTarget::Fdm)?;
 
     let mut delta_kc1_by_object = BTreeMap::new();
     let mut cubic_axes_by_object = BTreeMap::new();
@@ -6386,13 +6565,43 @@ pub(crate) fn lower_fem_v2_mechanics(
     let rows = build_resolved_materials(problem)?;
     let mut materials: Vec<ResolvedElasticMaterialPlanIR> =
         rows.iter().map(|r| r.resolved.clone()).collect();
-    let policy = extract_mechanical_policy(problem);
+    let policy = checked_mechanical_policy(problem)?;
+    if !matches!(policy.mechanical_layout.as_deref(), None | Some("auto")) {
+        return Err(PlanError {
+            reasons: vec!["mechanical_layout selects an FDM grid and is unavailable for FEM".into()],
+        });
+    }
     let (kinematics, nonlinear_solver) = resolve_v22_kinematics_and_nonlinear_solver(
         problem,
         &policy,
         &mut materials,
         force_spectral_quasistatic,
     )?;
+    let has_finite_strain_magnetostriction = materials.iter().any(|mat| {
+        if !mat.is_ferromagnet || mat.kinematics != ElasticKinematicsIR::GreenLagrange {
+            return false;
+        }
+        match mat.magnetostriction_law.as_ref() {
+            Some(MagnetostrictionLawIR::Cubic { b1, b2, .. }) => *b1 != 0.0 || *b2 != 0.0,
+            Some(MagnetostrictionLawIR::Isotropic { lambda_s, .. }) => *lambda_s != 0.0,
+            Some(MagnetostrictionLawIR::Hexagonal {
+                b1_pa,
+                b2_pa,
+                b3_pa,
+                b4_pa,
+                ..
+            }) => *b1_pa != 0.0 || *b2_pa != 0.0 || *b3_pa != 0.0 || *b4_pa != 0.0,
+            None => false,
+        }
+    });
+    if has_finite_strain_magnetostriction {
+        return Err(PlanError {
+            reasons: vec![
+                "green_lagrange_incompatible_with_magnetostriction: FEM Green-Lagrange mechanics cannot be combined with active magnetostriction; use small_strain kinematics or disable the coupling"
+                    .to_string(),
+            ],
+        });
+    }
     let propagated_axes_by_mat: Vec<Option<[[f64; 3]; 2]>> =
         rows.iter().map(|r| r.propagated_cubic_axes).collect();
     if materials.is_empty() {
@@ -6994,6 +7203,30 @@ pub(crate) fn lower_fem_v2_mechanics(
             }
         };
 
+    if policy.rho_inf.is_some() && time_scheme != FemMechanicalTimeSchemeIR::GeneralizedAlpha {
+        return Err(PlanError {
+            reasons: vec!["rho_inf requires FEM generalized_alpha elastodynamics".into()],
+        });
+    }
+
+    validate_module_loads(
+        &problem.mechanical_loads,
+        mode == FemMechanicalModeIR::PrescribedStrain,
+        fullmag_ir::BackendTarget::Fem,
+    )?;
+
+    if kinematics == ElasticKinematicsIR::GreenLagrange {
+        if let Some(index) = problem.mechanical_loads.iter().position(|load| {
+            matches!(load, MechanicalLoadIR::PrescribedStress { .. })
+        }) {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "mechanical_loads[{index}]: FEM Green-Lagrange prescribed_stress requires the PK2 load tangent"
+                )],
+            });
+        }
+    }
+
     if kinematics == ElasticKinematicsIR::GreenLagrange
         && mode == FemMechanicalModeIR::PrescribedStrain
     {
@@ -7114,7 +7347,7 @@ pub(crate) fn lower_fem_v2_mechanics(
 
     let acoustic_drives = resolve_acoustic_drives(problem)?;
     let (thermal_temperature_k, thermal_rng_seed) = resolve_thermal_bath(problem);
-    let absorbing_boundaries = resolve_absorbing_layers(problem, &rows);
+    let absorbing_boundaries = resolve_absorbing_layers(problem, &rows, fullmag_ir::BackendTarget::Fem)?;
     let mech_object_ids: Vec<String> = materials.iter().map(|m| m.object_id.clone()).collect();
 
     // Synthesize backward-compatible primary body/material/law fields from first FM (or first) object.
@@ -7124,6 +7357,14 @@ pub(crate) fn lower_fem_v2_mechanics(
         .or_else(|| materials.iter().position(|m| m.is_ferromagnet))
         .unwrap_or(0);
     let primary = &materials[primary_idx];
+    if mode == FemMechanicalModeIR::PrescribedStrain
+        && (!matches!(primary.magnetostriction_law.as_ref(), Some(MagnetostrictionLawIR::Cubic { .. }))
+            || problem.magnetoelastic_modules.len() != 1)
+    {
+        return Err(PlanError {
+            reasons: vec!["one-way FEM requires one cubic magnetoelastic module".into()],
+        });
+    }
     let primary_cryst = &rows[primary_idx].c_cryst;
     let primary_body = ElasticBodyIR {
         name: primary.object_id.clone(),

@@ -18,6 +18,8 @@ import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { IncompressibleMechanicsStatusBadge } from "@/shared/ui/material";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 import { Switch } from "@/shared/ui/Switch";
+import type { JsonObject } from "@/kernel/api/apiTypes";
+import { ElasticAbsorbingLayerEditor } from "./ElasticAbsorbingLayerEditor";
 
 export type ElasticitySymmetryOption =
   | "isotropic"
@@ -60,7 +62,9 @@ export interface ElasticityModuleCardValue {
   kinematics?: ElasticKinematicsKind;
   constitutiveModel?: FiniteStrainConstitutiveModelKind;
   hasCrystalRotation?: boolean;
-  hasAbsorbingBoundary?: boolean;
+  absorbingBoundary?: JsonObject | null;
+  isFemLane?: boolean;
+  hasMagnetoelasticCoupling?: boolean;
   displacementOrder?: number | null;
   useTaylorHoodP2P1?: boolean | null;
 }
@@ -757,12 +761,22 @@ export function ElasticityModuleCard({
       </div>
 
       {kinematics === "green_lagrange" ? (
-        <p
-          className="rounded-[var(--fm-radius-sm)] border border-[var(--fm-border)] bg-[var(--fm-surface-1)] px-2 py-1.5 text-xs text-[var(--fm-text-muted)]"
-          data-testid="finite-strain-spectral-note"
-        >
-          {FINITE_STRAIN_SPECTRAL_COMPATIBILITY_NOTE}
-        </p>
+        <div className="flex flex-col gap-1">
+          <p
+            className="rounded-[var(--fm-radius-sm)] border border-[var(--fm-border)] bg-[var(--fm-surface-1)] px-2 py-1.5 text-xs text-[var(--fm-text-muted)]"
+            data-testid="finite-strain-spectral-note"
+          >
+            {FINITE_STRAIN_SPECTRAL_COMPATIBILITY_NOTE}
+          </p>
+          {value.isFemLane && value.hasMagnetoelasticCoupling ? (
+            <p
+              className="rounded-[var(--fm-radius-sm)] border border-[var(--fm-status-warn)]/40 bg-[var(--fm-status-warn)]/5 px-2 py-1.5 text-xs text-[var(--fm-status-warn)]"
+              data-testid="fem-magnetoelastic-finite-strain-warning"
+            >
+              FEM does not admit active magnetostriction with Green–Lagrange kinematics. Use small-strain kinematics for the coupled model.
+            </p>
+          ) : null}
+        </div>
       ) : null}
 
       <div className="flex items-center justify-between gap-2 text-xs text-[var(--fm-text-muted)]">
@@ -783,16 +797,18 @@ export function ElasticityModuleCard({
         />
       ) : null}
 
-      {value.hasCrystalRotation || value.hasAbsorbingBoundary ? (
+      {value.hasCrystalRotation ? (
         <div className="flex flex-wrap gap-1.5 text-xs">
-          {value.hasCrystalRotation ? (
-            <Badge variant="secondary">SO(3) crystal rotation preserved</Badge>
-          ) : null}
-          {value.hasAbsorbingBoundary ? (
-            <Badge variant="secondary">Absorbing boundary preserved</Badge>
-          ) : null}
+          <Badge variant="secondary">SO(3) crystal rotation preserved</Badge>
         </div>
       ) : null}
+
+      <ElasticAbsorbingLayerEditor
+        value={value.absorbingBoundary ?? null}
+        isFemLane={value.isFemLane}
+        onChange={(absorbingBoundary) => onChange?.({ absorbingBoundary })}
+        readOnly={readOnly || !onChange}
+      />
 
       {stabilityError ? (
         <p className="text-xs text-[var(--fm-status-err)]" role="alert">

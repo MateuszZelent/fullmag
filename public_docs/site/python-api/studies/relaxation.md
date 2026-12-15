@@ -99,6 +99,15 @@ fm.Relaxation(
     constraints: Sequence[FrozenSpins] = (),
     table_autosave: TableAutosave | None = None,
     torque_tolerance_unit: str = "T",
+    mechanics: str | None = None,
+    elastic_rtol: float = 1e-10,
+    mechanical_solver: str = "auto",
+    mechanical_layout: str | None = None,
+    kinematics: str | None = None,
+    newton_max_iterations: int | None = None,
+    newton_rtol: float | None = None,
+    newton_atol: float | None = None,
+    load_steps: int | None = None,
 )
 
 study.stages.add_relax(
@@ -125,6 +134,15 @@ study.stages.add_relax(
     field_refresh: FieldRefreshPolicy | None = None,
     stop: RelaxStop | None = None,
     constraints: Sequence[FrozenSpins] = (),
+    mechanics: str | None = None,
+    elastic_rtol: float = 1e-10,
+    mechanical_solver: str = "auto",
+    mechanical_layout: str | None = None,
+    kinematics: str | None = None,
+    newton_max_iterations: int | None = None,
+    newton_rtol: float | None = None,
+    newton_atol: float | None = None,
+    load_steps: int | None = None,
 )
 
 study.stages.add_minimize(
@@ -156,6 +174,7 @@ study.stages.add_minimize(
 | `Relaxation.mechanics` | `str \| None` | `None` | $1$ | `none`, `prescribed_strain` or `quasistatic` | Mechanical coupling during relaxation | Depends on the mechanical solver | `study.mechanics` |
 | `Relaxation.elastic_rtol` | `float` | `1e-10` | $1$ | Positive | Relative Picard tolerance for quasistatic elasticity | Depends on the mechanical solver | `study.mechanics.picard_tolerance` |
 | `Relaxation.mechanical_solver` | `str` | `"auto"` | $1$ | `auto`, `direct` or `iterative` | Linear solver for elasticity | Depends on the mechanical solver | `problem_meta.runtime_metadata.mechanical_policy.mechanical_solver` |
+| `Relaxation.mechanical_layout` | `str \| None` | `None` | $1$ | `lebedev_4grid` for 3D small strain | Four staggered grids for quasistatics or Verlet dynamics | FDM reference CPU | `problem_meta.runtime_metadata.mechanical_policy.mechanical_layout` |
 | `Relaxation.kinematics` | `str \| None` | `None` | $1$ | `small_strain` or `green_lagrange` | Override the strain measure | Depends on the mechanical solver | `problem_meta.runtime_metadata.mechanical_policy.kinematics` |
 | `Relaxation.newton_max_iterations` | `int \| None` | `None` | $1$ | Positive integer | Newton iteration limit per load step | Depends on the mechanical solver | `problem_meta.runtime_metadata.mechanical_policy.newton_max_iterations` |
 | `Relaxation.newton_rtol` | `float \| None` | `None` | $1$ | Positive | Relative Newton residual tolerance | Depends on the mechanical solver | `problem_meta.runtime_metadata.mechanical_policy.newton_rtol` |
@@ -263,6 +282,18 @@ assert ir["algorithm"] == "projected_gradient_bb"
 2. S. Bartels and A. Prohl, *Convergence of an implicit finite element method for the Landau–Lifshitz–Gilbert equation*, SIAM J. Numer. Anal. **44**, 1405–1419 (2006).
 
 ## Control Room support
+
+In the Mechanics section you can choose the solver and strain measure.
+For finite strain, a blank absolute tolerance uses the default `1e-12`.
+An explicit zero leaves the relative test active and lets only a zero residual
+pass the absolute test. FEM uses the force norm on free degrees of freedom.
+FDM scales the cutoff by the smallest cell face area in square metres,
+capped at one. Use the in-plane area for plane stress.
+
+Leave the grid override empty for automatic selection. The four-grid
+Lebedev option is restricted to the reference CPU FDM implementation.
+It excludes a single mechanical layer, finite strain, slip interfaces,
+piezoelectric coupling, noise and absorbing boundaries.
 
 Status: Stage authoring, initial-state handoff, and convergence inspection are `partial`; specialized Python constraint closures and custom stop-policy extensions without dedicated UI controls remain Python-only.
 

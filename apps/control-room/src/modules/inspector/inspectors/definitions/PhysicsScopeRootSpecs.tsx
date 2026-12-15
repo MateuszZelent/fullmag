@@ -8,7 +8,7 @@ import {
   Sliders,
   Waves,
 } from "lucide-react";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   MODEL_PHYSICS_GRAPH_PATH,
   MODEL_SCENE_PATH,
@@ -24,6 +24,9 @@ import {
   usePhysicsGraphResource,
 } from "@/kernel/resources/physicsGraphResources";
 import type { Selection } from "@/kernel/selection/selectionTypes";
+import {
+  extractSceneMechanicalLoads,
+} from "@/shared/domain/physics/mechanicalLoadAuthoring";
 import { Button } from "@/shared/ui/Button";
 import { Switch } from "@/shared/ui/Switch";
 import type { InspectorPanelProps } from "../../inspectorTypes";
@@ -35,6 +38,7 @@ import {
   SpecInspectorHost,
 } from "../../panels/model-roots/SpecInspectorHost";
 import { extractFieldDriveItems, buildModelScopeMutationContext } from "./modelScopeShared";
+import { MechanicalLoadsSection } from "../objects/mechanics/MechanicalLoadsSection";
 
 /* ── 5. GlobalPhysicsScopeInspectorPanel (`physics.scope.global`) ── */
 
@@ -55,6 +59,7 @@ interface GlobalPhysicsDraft {
   acousticDriveCount: number;
   electricBcCount: number;
   mechanicalInterfaceCount: number;
+  mechanicalLoadCount: number;
 }
 
 export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelProps) {
@@ -62,6 +67,8 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
   const scene = useSceneResource();
   const physicsGraph = usePhysicsGraphResource();
   const fieldDrives = useFieldDrivesResource();
+  const [loadError, setLoadError] = useState<{ scope: string | null; message: string } | null>(null);
+  const mechanicalLoads = useMemo(() => extractSceneMechanicalLoads(scene.data), [scene.data]);
 
   const studyRec = (scene.data?.study ?? null) as Record<string, unknown> | null;
   const graphModules = useMemo(() => {
@@ -168,6 +175,7 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
   const acousticDriveCount = scene.data?.acoustic_drives?.length ?? 0;
   const electricBcCount = scene.data?.electric_bcs?.length ?? 0;
   const mechanicalInterfaceCount = scene.data?.mechanical_interfaces?.length ?? 0;
+  const mechanicalLoadCount = mechanicalLoads.length;
 
   const baseline = useMemo<GlobalPhysicsDraft>(
     () => ({
@@ -179,12 +187,14 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
       acousticDriveCount,
       electricBcCount,
       mechanicalInterfaceCount,
+      mechanicalLoadCount,
     }),
     [
       acousticDriveCount,
       couplingCount,
       electricBcCount,
       fieldDriveCount,
+      mechanicalLoadCount,
       mechanicalBcCount,
       mechanicalInterfaceCount,
       terms,
@@ -265,6 +275,48 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
       kernel.resources.invalidate(PHYSICS_GRAPH_RESOURCE_KEY, tx.scene_revision);
     },
     [kernel, scene.data, scene.sessionScopeKey, studyRec],
+  );
+
+  const handleMechanicalLoadsPatch = useCallback(
+    async (mergePatch: JsonObject, description: string) => {
+      if (scene.data?.revision == null) return;
+      const { context, reqOptions } = buildModelScopeMutationContext(
+        kernel,
+        scene.data,
+        scene.sessionScopeKey,
+      );
+      const revision = scene.data.revision;
+      setLoadError(null);
+      try {
+        // The entire collection was built from the displayed scene. Never rebase
+        // a stale full-list replacement on a newer history snapshot.
+        const tx = await runAuthoringMutationWithHistory(
+          context,
+          description,
+          () => kernel.api.model.commitTransaction({
+            kind: "merge_patch",
+            base_revision: revision,
+            merge_patch: mergePatch,
+          }, reqOptions),
+          undefined,
+          { expectedSceneRevision: revision },
+        );
+        if (context.isCurrentSessionScope?.() === false) return;
+        publishCommittedSceneResource(
+          kernel.resources, tx.committed_scene, tx.scene_revision, undefined, true,
+          reqOptions?.sessionScopeKey, kernel.api.resourceCacheScope,
+        );
+        kernel.resources.invalidate(MODEL_PHYSICS_GRAPH_PATH, tx.scene_revision);
+        kernel.resources.invalidate(PHYSICS_GRAPH_RESOURCE_KEY, tx.scene_revision);
+      } catch (error) {
+        if (context.isCurrentSessionScope?.() === false) return;
+        setLoadError({
+          scope: scene.sessionScopeKey ?? null,
+          message: error instanceof Error ? error.message : "Could not save mechanical loads.",
+        });
+      }
+    },
+    [kernel, scene.data, scene.sessionScopeKey],
   );
 
   const spec = useMemo<InspectorSpec<GlobalPhysicsDraft>>(
@@ -452,14 +504,40 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
             },
           ],
         },
+        {
+          id: "global-physics-mechanical-loads",
+          title: "Uniform mechanical loads",
+          icon: Waves,
+          defaultOpen: true,
+          summary: (draft) => `${draft.mechanicalLoadCount} configured`,
+          rows: [
+            {
+              type: "custom",
+              wide: true,
+              render: () => scene.data?.revision != null ? (
+                <>
+                  {loadError && loadError.scope === (scene.sessionScopeKey ?? null) && (
+                    <p role="alert" className="text-xs text-[var(--fm-text-error)]">
+                      {loadError.message}
+                    </p>
+                  )}
+                  <MechanicalLoadsSection
+                    loads={mechanicalLoads}
+                    onPatch={handleMechanicalLoadsPatch}
+                  />
+                </>
+              ) : <p>Waiting for the current model…</p>,
+            },
+          ],
+        },
       ],
       commitBar: {
         mode: "immediate",
         statusMessage: () =>
-          "Switches commit immediately; select a child module to edit its field parameters",
+          "Switches and load edits save immediately. Select a module to edit its fields.",
       },
     }),
-    [handleToggleTerm],
+    [handleMechanicalLoadsPatch, handleToggleTerm, loadError, mechanicalLoads, scene.data, scene.sessionScopeKey],
   );
 
   return <SpecInspectorHost baseline={baseline} selection={selection} spec={spec} />;

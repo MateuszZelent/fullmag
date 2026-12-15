@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -93,6 +94,72 @@ def _synthetic_1d_schoenberg_slab_field(
 
 
 class TestGateG13CliAndMeshes(unittest.TestCase):
+    def test_mechanics_frames_follow_explicit_storage_layout(self) -> None:
+        for name, count in (("u", 3), ("gl_strain", 6), ("pk2_stress", 6), ("pk1_stress", 9)):
+            points = np.arange(2 * count, dtype=float).reshape(2, count)
+            with self.subTest(field=name):
+                np.testing.assert_array_equal(
+                    g13._decode_zarr_field_frame(points.T.ravel(), name, count,
+                                                  {"storage_layout": "soa_component_major"}),
+                    points,
+                )
+                np.testing.assert_array_equal(
+                    g13._decode_zarr_field_frame(points.ravel(), name, count, {}), points,
+                )
+
+    def test_execution_evidence_cannot_be_filled_from_expected_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as path:
+            out = Path(path)
+            run = {"status": "completed"}
+
+            def check():
+                return g13.extract_lane_and_receipt(
+                    out, run, expected_engine="fdm", expected_device="gpu"
+                )
+
+            with self.assertRaises(AssertionError):
+                check()
+            resolution = {
+                "fallback_occurred": False,
+                "resolved_execution": {"backend": "fdm", "device": "gpu", "precision": "double", "mode": "strict"},
+            }
+            prov = {"execution_resolution": resolution, "execution_engine": "cuda_fdm"}
+            metadata = out / "metadata.json"
+            metadata.write_text(json.dumps({"execution_provenance": prov}))
+            with self.assertRaises(AssertionError):
+                check()
+            prov["fdm_gpu_execution_receipt"] = {
+                "accounting_valid": True, "fallback_count": 0, "required_operator_mask": 1 << 21,
+                "executed_device_operator_mask": 1 << 21, "executed_host_operator_mask": 0,
+                "executed_unknown_operator_mask": 0, "resolved_device_operator_mask": 1 << 21,
+                "resolved_host_operator_mask": 0, "resolved_unknown_operator_mask": 0,
+                "precision": "double", "resolved": "device_resident", "executed": "cuda_fdm",
+            }
+            metadata.write_text(json.dumps({"execution_provenance": prov}))
+            self.assertEqual(check()[0], "fdm_gpu_cuda")
+            for key, invalid in (("fallback_count", 1), ("executed_device_operator_mask", 8),
+                                 ("executed_host_operator_mask", 4), ("accounting_valid", False)):
+                with self.subTest(key=key):
+                    gpu = prov["fdm_gpu_execution_receipt"]
+                    good = gpu[key]
+                    gpu[key] = invalid
+                    metadata.write_text(json.dumps({"execution_provenance": prov}))
+                    with self.assertRaises(AssertionError):
+                        check()
+                    gpu[key] = good
+            gpu = prov["fdm_gpu_execution_receipt"]
+            for key in ("required_operator_mask", "executed_device_operator_mask", "resolved_device_operator_mask"):
+                gpu[key] = 12  # A consistent mask with no mechanical operator is not proof.
+            metadata.write_text(json.dumps({"execution_provenance": prov}))
+            with self.assertRaises(AssertionError):
+                check()
+            for key in ("required_operator_mask", "executed_device_operator_mask", "resolved_device_operator_mask"):
+                gpu[key] = 1 << 21
+            prov["execution_engine"] = "cpu_reference"
+            metadata.write_text(json.dumps({"execution_provenance": prov}))
+            with self.assertRaises(AssertionError):
+                check()
+
     def test_cli_lane_and_pillar_parsers(self) -> None:
         self.assertEqual(g13.parse_lanes("all"), g13.ALL_FOUR_LANES)
         self.assertEqual(g13.parse_lanes("fem"), (("fem", "cpu"), ("fem", "gpu")))
@@ -475,6 +542,24 @@ class TestG13Pillar3GreenLagrangeOracles(unittest.TestCase):
 
 
 class TestG13IrBuildersAndSelfCheck(unittest.TestCase):
+    def test_displacement_control_separates_small_loads_and_inversion(self):
+        for strain in (1e-6, 0.1, -1.2):
+            ir = g13.build_imposed_stretch_ir(engine="fem", device="cpu", strain=strain)
+            bc = next(b for b in ir["mechanical_bcs"] if b["kind"] == "prescribed_displacement")
+            self.assertEqual(bc["u"][2], strain * 40e-9)
+            self.assertEqual(bc["surface"], "inv-cube-id:z+")
+            self.assertEqual(1.0 + strain <= 0.0, strain == -1.2)
+
+    def test_subpiconewton_traction_keeps_zero_absolute_cutoff(self):
+        for engine, device in g13.ALL_FOUR_LANES:
+            with self.subTest(engine=engine, device=device):
+                ir = g13.build_zero_atol_probe_ir(engine, device)
+                pol = ir["problem_meta"]["runtime_metadata"]["mechanical_policy"]
+                self.assertEqual(pol["newton_atol"], 0.0)
+                self.assertGreater(pol["newton_rtol"], 0.0)
+                self.assertLess(g13.WEAK_TRACTION_PA * g13.WEAK_CUBE_M**2, 1.0e-12)
+
+
     def test_all_g13_ir_builders_produce_valid_serialized_ir(self) -> None:
         # G13.1a & G13.1b
         ir_1a = g13.build_g13_1a_elastomer_plate_eigen_ir(device="cpu")
@@ -531,6 +616,8 @@ class TestG13IrBuildersAndSelfCheck(unittest.TestCase):
             mpol = ir_3b["problem_meta"]["runtime_metadata"]["mechanical_policy"]
             self.assertEqual(mpol["kinematics"], "green_lagrange")
             self.assertEqual(mpol["newton_max_iterations"], 25)
+            fields = {item["name"] for item in ir_3b["study"]["sampling"]["outputs"]}
+            self.assertTrue({"gl_strain", "pk1_stress", "pk2_stress"} <= fields)
 
             ir_3c, t_p3, t_e3 = g13.build_g13_3c_lossless_nl_dynamics_ir(engine=eng, device="cpu")
             self.assertGreater(t_e3, t_p3)

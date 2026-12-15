@@ -6,9 +6,10 @@
 use std::f64::consts::PI;
 
 use fullmag_ir::{
-    AbsorbingBoundaryDirectionIR, AbsorbingBoundaryFaceIR, AbsorbingBoundaryFrameIR,
-    AbsorbingBoundaryProfileIR, AcousticDriveIR, FdmElastodynamicsPlanIR,
-    MechanicalBoundaryConditionIR, SpatialAbsorbingGeometryIR, TimeEnvelopeIR,
+    AbsorbingBoundaryCoordinate, AbsorbingBoundaryDirectionIR, AbsorbingBoundaryFaceIR,
+    AbsorbingBoundaryFrameIR, AbsorbingBoundaryProfileIR, AcousticDriveIR, FdmElastodynamicsPlanIR,
+    MechanicalBoundaryConditionIR, ResolvedAbsorbingBoundaryProfile, SpatialAbsorbingGeometryIR,
+    SpatialAbsorbingLayerIR, TimeEnvelopeIR,
 };
 
 use crate::EngineError;
@@ -473,23 +474,316 @@ pub fn eval_time_envelope(env: Option<&TimeEnvelopeIR>, t_s: f64) -> f64 {
     }
 }
 
-/// Evaluate spatial absorbing profile ramp weight `w in [0, 1]` from normalized depth `s in [0, 1]`.
-#[inline]
-fn eval_abl_profile(profile: AbsorbingBoundaryProfileIR, s: f64) -> f64 {
-    let s = s.clamp(0.0, 1.0);
-    match profile {
-        AbsorbingBoundaryProfileIR::Linear => s,
-        AbsorbingBoundaryProfileIR::Quadratic => s * s,
-        AbsorbingBoundaryProfileIR::Smootherstep => s * s * s * (s * (s * 6.0 - 15.0) + 10.0),
-        AbsorbingBoundaryProfileIR::Logarithmic => {
-            // Smooth log ramp mapping 0 -> 0 and 1 -> 1.
-            ((1.0 + 9.0 * s).ln()) / (10.0_f64.ln())
+fn normalize_abl_axis(axis: [f64; 3]) -> Result<[f64; 3], EngineError> {
+    let scale = axis.iter().map(|value| value.abs()).fold(0.0_f64, f64::max);
+    if !axis.iter().all(|value| value.is_finite()) || !scale.is_finite() || scale == 0.0 {
+        return Err(EngineError::new(
+            "SpongeAbl geometry requires a finite nonzero axis",
+        ));
+    }
+    let scaled = axis.map(|value| value / scale);
+    let norm = scaled[0].hypot(scaled[1]).hypot(scaled[2]);
+    Ok(scaled.map(|value| value / norm))
+}
+
+enum CompiledAblGeometry {
+    Faces {
+        faces: Vec<AbsorbingBoundaryFaceIR>,
+        bounds: [f64; 6],
+    },
+    Plane {
+        origin: [f64; 3],
+        normal: [f64; 3],
+    },
+    Cylinder {
+        center: [f64; 3],
+        axis: [f64; 3],
+        radius_m: f64,
+        direction: AbsorbingBoundaryDirectionIR,
+    },
+    Sphere {
+        center: [f64; 3],
+        radius_m: f64,
+        direction: AbsorbingBoundaryDirectionIR,
+    },
+    Expression(AbsorbingBoundaryCoordinate),
+}
+
+impl CompiledAblGeometry {
+    fn compile(layer: &SpatialAbsorbingLayerIR, bounds: [f64; 6]) -> Result<Self, EngineError> {
+        if layer.frame == AbsorbingBoundaryFrameIR::Object
+            && !matches!(&layer.geometry, SpatialAbsorbingGeometryIR::Faces { .. })
+        {
+            return Err(EngineError::new(format!(
+                "SpongeAbl layer '{}' uses non-face geometry in Object frame without an explicit translation",
+                layer.layer_id
+            )));
         }
-        AbsorbingBoundaryProfileIR::Tanh => {
-            let a = 3.0;
-            ((a * s).tanh()) / a.tanh()
+        match &layer.geometry {
+            SpatialAbsorbingGeometryIR::Faces { faces } if !faces.is_empty() => Ok(Self::Faces {
+                faces: faces.clone(),
+                bounds,
+            }),
+            SpatialAbsorbingGeometryIR::Faces { .. } => Err(EngineError::new(format!(
+                "SpongeAbl layer '{}' must select at least one face",
+                layer.layer_id
+            ))),
+            SpatialAbsorbingGeometryIR::Plane { origin, normal } => {
+                if !origin.iter().all(|value| value.is_finite()) {
+                    return Err(EngineError::new(format!(
+                        "SpongeAbl layer '{}' plane origin must be finite",
+                        layer.layer_id
+                    )));
+                }
+                Ok(Self::Plane {
+                    origin: *origin,
+                    normal: normalize_abl_axis(*normal)?,
+                })
+            }
+            SpatialAbsorbingGeometryIR::Cylinder {
+                center,
+                axis,
+                radius_m,
+                direction,
+            } => {
+                if !center.iter().all(|value| value.is_finite())
+                    || !radius_m.is_finite()
+                    || *radius_m <= 0.0
+                {
+                    return Err(EngineError::new(format!(
+                        "SpongeAbl layer '{}' cylinder requires finite center and radius > 0",
+                        layer.layer_id
+                    )));
+                }
+                Ok(Self::Cylinder {
+                    center: *center,
+                    axis: normalize_abl_axis(*axis)?,
+                    radius_m: *radius_m,
+                    direction: *direction,
+                })
+            }
+            SpatialAbsorbingGeometryIR::Sphere {
+                center,
+                radius_m,
+                direction,
+            } => {
+                if !center.iter().all(|value| value.is_finite())
+                    || !radius_m.is_finite()
+                    || *radius_m <= 0.0
+                {
+                    return Err(EngineError::new(format!(
+                        "SpongeAbl layer '{}' sphere requires finite center and radius > 0",
+                        layer.layer_id
+                    )));
+                }
+                Ok(Self::Sphere {
+                    center: *center,
+                    radius_m: *radius_m,
+                    direction: *direction,
+                })
+            }
+            SpatialAbsorbingGeometryIR::RegionBoundary { .. } => Err(EngineError::new(format!(
+                "SpongeAbl layer '{}' region_boundary requires an exact region-distance evaluator",
+                layer.layer_id
+            ))),
+            SpatialAbsorbingGeometryIR::Expression { expression }
+                if layer.frame == AbsorbingBoundaryFrameIR::Universe =>
+            {
+                AbsorbingBoundaryCoordinate::compile(expression)
+                    .map(Self::Expression)
+                    .map_err(|error| {
+                        EngineError::new(format!(
+                            "SpongeAbl layer '{}' distance expression: {error}",
+                            layer.layer_id
+                        ))
+                    })
+            }
+            SpatialAbsorbingGeometryIR::Expression { .. } => Err(EngineError::new(format!(
+                "SpongeAbl layer '{}' distance expression requires Universe frame",
+                layer.layer_id
+            ))),
         }
-        AbsorbingBoundaryProfileIR::Custom => s * s,
+    }
+
+    fn inward_distance_m(&self, point: [f64; 3]) -> Result<f64, EngineError> {
+        let distance = match self {
+            Self::Faces { .. } => {
+                return Err(EngineError::new(
+                    "SpongeAbl faces must be sampled independently",
+                ));
+            }
+            Self::Plane { origin, normal } => {
+                let relative = [
+                    point[0] - origin[0],
+                    point[1] - origin[1],
+                    point[2] - origin[2],
+                ];
+                -(relative[0] * normal[0] + relative[1] * normal[1] + relative[2] * normal[2])
+            }
+            Self::Cylinder {
+                center,
+                axis,
+                radius_m,
+                direction,
+            } => {
+                let relative = [
+                    point[0] - center[0],
+                    point[1] - center[1],
+                    point[2] - center[2],
+                ];
+                let axial = relative[0] * axis[0] + relative[1] * axis[1] + relative[2] * axis[2];
+                let radial = [
+                    relative[0] - axial * axis[0],
+                    relative[1] - axial * axis[1],
+                    relative[2] - axial * axis[2],
+                ]
+                .into_iter()
+                .fold(0.0_f64, f64::hypot);
+                let residual = radial - radius_m;
+                match direction {
+                    AbsorbingBoundaryDirectionIR::Outward => -residual,
+                    AbsorbingBoundaryDirectionIR::Inward => residual,
+                }
+            }
+            Self::Sphere {
+                center,
+                radius_m,
+                direction,
+            } => {
+                let relative = [
+                    point[0] - center[0],
+                    point[1] - center[1],
+                    point[2] - center[2],
+                ];
+                let residual = relative.into_iter().fold(0.0_f64, f64::hypot) - radius_m;
+                match direction {
+                    AbsorbingBoundaryDirectionIR::Outward => -residual,
+                    AbsorbingBoundaryDirectionIR::Inward => residual,
+                }
+            }
+            Self::Expression(expression) => expression.evaluate(point).map_err(|error| {
+                EngineError::new(format!("SpongeAbl distance expression: {error}"))
+            })?,
+        };
+        if distance.is_finite() {
+            Ok(distance)
+        } else {
+            Err(EngineError::new(
+                "SpongeAbl geometry produced a non-finite distance",
+            ))
+        }
+    }
+}
+
+fn face_inward_distance(
+    face: AbsorbingBoundaryFaceIR,
+    bounds: [f64; 6],
+    point: [f64; 3],
+) -> f64 {
+    match face {
+        AbsorbingBoundaryFaceIR::XMinus => point[0] - bounds[0],
+        AbsorbingBoundaryFaceIR::XPlus => bounds[3] - point[0],
+        AbsorbingBoundaryFaceIR::YMinus => point[1] - bounds[1],
+        AbsorbingBoundaryFaceIR::YPlus => bounds[4] - point[1],
+        AbsorbingBoundaryFaceIR::ZMinus => point[2] - bounds[2],
+        AbsorbingBoundaryFaceIR::ZPlus => bounds[5] - point[2],
+    }
+}
+
+fn abl_profile_weight(
+    profile: &ResolvedAbsorbingBoundaryProfile,
+    distance_m: f64,
+    total_width_m: f64,
+    ramp_width_m: f64,
+) -> Result<f64, EngineError> {
+    if !distance_m.is_finite() {
+        return Err(EngineError::new("SpongeAbl distance must be finite"));
+    }
+    if distance_m < 0.0 || distance_m > total_width_m {
+        return Ok(0.0);
+    }
+    if distance_m <= total_width_m - ramp_width_m {
+        return Ok(1.0);
+    }
+    profile
+        .evaluate((total_width_m - distance_m) / ramp_width_m)
+        .map_err(|error| EngineError::new(format!("SpongeAbl profile evaluation: {error}")))
+}
+
+fn validate_abl_layer_contract(
+    layer: &SpatialAbsorbingLayerIR,
+    resolved_max_damping_per_s: f64,
+) -> Result<(), EngineError> {
+    if layer.region_id.is_some() {
+        return Err(EngineError::new(format!(
+            "SpongeAbl layer '{}' region_id requires a resolved region mask",
+            layer.layer_id
+        )));
+    }
+    if layer.profile == AbsorbingBoundaryProfileIR::Custom && layer.target_reflection.is_some() {
+        return Err(EngineError::new(format!(
+            "SpongeAbl layer '{}' cannot resolve custom profile target_reflection",
+            layer.layer_id
+        )));
+    }
+    if !layer.total_width_m.is_finite()
+        || layer.total_width_m <= 0.0
+        || !layer.ramp_width_m.is_finite()
+        || layer.ramp_width_m <= 0.0
+        || layer.ramp_width_m > layer.total_width_m
+    {
+        return Err(EngineError::new(format!(
+            "SpongeAbl layer '{}' requires finite widths with 0 < ramp_width_m <= total_width_m",
+            layer.layer_id
+        )));
+    }
+    if !resolved_max_damping_per_s.is_finite() || resolved_max_damping_per_s <= 0.0 {
+        return Err(EngineError::new(format!(
+            "SpongeAbl layer '{}' requires finite resolved max damping > 0",
+            layer.layer_id
+        )));
+    }
+    Ok(())
+}
+
+struct CompiledAblLayer {
+    object_id: String,
+    material_id: u16,
+    geometry: CompiledAblGeometry,
+    profile: ResolvedAbsorbingBoundaryProfile,
+    total_width_m: f64,
+    ramp_width_m: f64,
+    max_damping_per_s: f64,
+}
+
+impl CompiledAblLayer {
+    fn evaluate(&self, point: [f64; 3]) -> Result<f64, EngineError> {
+        let weight = match &self.geometry {
+            CompiledAblGeometry::Faces { faces, bounds } => {
+                let mut max_weight: f64 = 0.0;
+                for face in faces {
+                    max_weight = max_weight.max(abl_profile_weight(
+                        &self.profile,
+                        face_inward_distance(*face, *bounds, point),
+                        self.total_width_m,
+                        self.ramp_width_m,
+                    )?);
+                }
+                max_weight
+            }
+            geometry => abl_profile_weight(
+                &self.profile,
+                geometry.inward_distance_m(point)?,
+                self.total_width_m,
+                self.ramp_width_m,
+            )?,
+        };
+        let damping = self.max_damping_per_s * weight;
+        if damping.is_finite() && damping >= 0.0 {
+            Ok(damping)
+        } else {
+            Err(EngineError::new("SpongeAbl damping sample is invalid"))
+        }
     }
 }
 
@@ -503,190 +797,369 @@ pub struct PerObjectAblDamping {
 }
 
 impl PerObjectAblDamping {
-    pub fn build(plan: &FdmElastodynamicsPlanIR, grid: &StaggeredVirieuxGrid) -> Self {
+    pub fn build(
+        plan: &FdmElastodynamicsPlanIR,
+        grid: &StaggeredVirieuxGrid,
+    ) -> Result<Self, EngineError> {
         let mut face_x = vec![0.0_f64; grid.n_fx];
         let mut face_y = vec![0.0_f64; grid.n_fy];
         let mut face_z = vec![0.0_f64; grid.n_fz];
         if plan.absorbing_layers.is_empty() {
-            return Self {
+            return Ok(Self {
                 face_x,
                 face_y,
                 face_z,
                 has_any: false,
-            };
+            });
         }
 
         let obj_bounds = object_cell_bounds(grid);
-        let univ_min = grid.origin;
-        let univ_max = [
+        let universe_min = grid.origin;
+        let universe_max = [
             grid.origin[0] + grid.nx as f64 * grid.cell_m[0],
             grid.origin[1] + grid.ny as f64 * grid.cell_m[1],
             grid.origin[2] + grid.nz as f64 * grid.cell_m[2],
         ];
+        let universe_bounds = [
+            universe_min[0],
+            universe_min[1],
+            universe_min[2],
+            universe_max[0],
+            universe_max[1],
+            universe_max[2],
+        ];
 
-        let mut has_any = false;
+        let mut compiled = Vec::new();
         for resolved in &plan.absorbing_layers {
-            if !resolved.layer.enabled || resolved.resolved_max_damping_per_s <= 0.0 {
+            let layer = &resolved.layer;
+            if !layer.enabled {
                 continue;
             }
-            let target_mat_id = resolved.object_id.as_ref().and_then(|oid| {
-                grid.materials
-                    .iter()
-                    .find(|m| &m.object_id == oid)
-                    .map(|m| m.material_id)
+            validate_abl_layer_contract(layer, resolved.resolved_max_damping_per_s)?;
+            let object_id = resolved.object_id.as_deref().ok_or_else(|| {
+                EngineError::new(format!(
+                    "SpongeAbl layer '{}' has no resolved object id",
+                    layer.layer_id
+                ))
+            })?;
+            let material_id = grid
+                .materials
+                .iter()
+                .find(|material| material.object_id == object_id)
+                .map(|material| material.material_id)
+                .ok_or_else(|| {
+                    EngineError::new(format!(
+                        "SpongeAbl layer '{}' references object '{}' without an FDM material",
+                        layer.layer_id, object_id
+                    ))
+                })?;
+            let (object_min, object_max) = obj_bounds.get(object_id).copied().ok_or_else(|| {
+                EngineError::new(format!(
+                    "SpongeAbl layer '{}' has no sampled cells for object '{}'",
+                    layer.layer_id, object_id
+                ))
+            })?;
+            let bounds = match layer.frame {
+                AbsorbingBoundaryFrameIR::Object => [
+                    object_min[0],
+                    object_min[1],
+                    object_min[2],
+                    object_max[0],
+                    object_max[1],
+                    object_max[2],
+                ],
+                AbsorbingBoundaryFrameIR::Universe => universe_bounds,
+            };
+            let geometry = CompiledAblGeometry::compile(layer, bounds).map_err(|error| {
+                EngineError::new(format!(
+                    "SpongeAbl layer '{}' on '{}': {error}",
+                    layer.layer_id, object_id
+                ))
+            })?;
+            let profile = ResolvedAbsorbingBoundaryProfile::compile(
+                layer.profile,
+                layer.expression.as_deref(),
+            )
+            .map_err(|error| {
+                EngineError::new(format!(
+                    "SpongeAbl layer '{}' profile: {error}",
+                    layer.layer_id
+                ))
+            })?;
+            compiled.push(CompiledAblLayer {
+                object_id: object_id.to_string(),
+                material_id,
+                geometry,
+                profile,
+                total_width_m: layer.total_width_m,
+                ramp_width_m: layer.ramp_width_m,
+                max_damping_per_s: resolved.resolved_max_damping_per_s,
             });
-            let (bmin, bmax) = match resolved.layer.frame {
-                AbsorbingBoundaryFrameIR::Object => resolved
-                    .object_id
-                    .as_ref()
-                    .and_then(|oid| obj_bounds.get(oid).copied())
-                    .unwrap_or((univ_min, univ_max)),
-                AbsorbingBoundaryFrameIR::Universe => (univ_min, univ_max),
-            };
-            let width = resolved.layer.total_width_m.max(1.0e-30);
-            let ramp = resolved.layer.ramp_width_m.clamp(1.0e-30, width);
-            let max_rate = resolved.resolved_max_damping_per_s;
+        }
 
-            let eval_pos = |pos: [f64; 3]| -> f64 {
-                let mut w_max = 0.0_f64;
-                match &resolved.layer.geometry {
-                    SpatialAbsorbingGeometryIR::Faces { faces } => {
-                        for face in faces {
-                            let dist_from_wall = match face {
-                                AbsorbingBoundaryFaceIR::XMinus => pos[0] - bmin[0],
-                                AbsorbingBoundaryFaceIR::XPlus => bmax[0] - pos[0],
-                                AbsorbingBoundaryFaceIR::YMinus => pos[1] - bmin[1],
-                                AbsorbingBoundaryFaceIR::YPlus => bmax[1] - pos[1],
-                                AbsorbingBoundaryFaceIR::ZMinus => pos[2] - bmin[2],
-                                AbsorbingBoundaryFaceIR::ZPlus => bmax[2] - pos[2],
-                            };
-                            if dist_from_wall <= width {
-                                let into_layer = (width - dist_from_wall).max(0.0);
-                                let s = (into_layer / ramp).clamp(0.0, 1.0);
-                                w_max = w_max.max(eval_abl_profile(resolved.layer.profile, s));
-                            }
-                        }
-                    }
-                    SpatialAbsorbingGeometryIR::Plane { origin, normal } => {
-                        let nlen =
-                            (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
-                                .sqrt()
-                                .max(1.0e-30);
-                        let dist = ((pos[0] - origin[0]) * normal[0]
-                            + (pos[1] - origin[1]) * normal[1]
-                            + (pos[2] - origin[2]) * normal[2])
-                            / nlen;
-                        if dist >= 0.0 {
-                            let s = (dist / ramp).clamp(0.0, 1.0);
-                            w_max = w_max.max(eval_abl_profile(resolved.layer.profile, s));
-                        }
-                    }
-                    SpatialAbsorbingGeometryIR::Cylinder {
-                        center,
-                        axis,
-                        radius_m,
-                        direction,
-                    } => {
-                        let alen = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
-                            .sqrt()
-                            .max(1.0e-30);
-                        let ax = [axis[0] / alen, axis[1] / alen, axis[2] / alen];
-                        let d = [pos[0] - center[0], pos[1] - center[1], pos[2] - center[2]];
-                        let par = d[0] * ax[0] + d[1] * ax[1] + d[2] * ax[2];
-                        let perp = [d[0] - par * ax[0], d[1] - par * ax[1], d[2] - par * ax[2]];
-                        let r = (perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]).sqrt();
-                        let into = match direction {
-                            AbsorbingBoundaryDirectionIR::Outward => r - (radius_m - width),
-                            AbsorbingBoundaryDirectionIR::Inward => (radius_m + width) - r,
-                        };
-                        if into > 0.0 {
-                            let s = (into / ramp).clamp(0.0, 1.0);
-                            w_max = w_max.max(eval_abl_profile(resolved.layer.profile, s));
-                        }
-                    }
-                    SpatialAbsorbingGeometryIR::Sphere {
-                        center,
-                        radius_m,
-                        direction,
-                    } => {
-                        let d = [pos[0] - center[0], pos[1] - center[1], pos[2] - center[2]];
-                        let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                        let into = match direction {
-                            AbsorbingBoundaryDirectionIR::Outward => r - (radius_m - width),
-                            AbsorbingBoundaryDirectionIR::Inward => (radius_m + width) - r,
-                        };
-                        if into > 0.0 {
-                            let s = (into / ramp).clamp(0.0, 1.0);
-                            w_max = w_max.max(eval_abl_profile(resolved.layer.profile, s));
-                        }
-                    }
-                    SpatialAbsorbingGeometryIR::RegionBoundary { .. }
-                    | SpatialAbsorbingGeometryIR::Expression { .. } => {
-                        // Fallback to outer faces of object bounding box.
-                        for axis in 0..3 {
-                            let d_lo = pos[axis] - bmin[axis];
-                            let d_hi = bmax[axis] - pos[axis];
-                            for dist_from_wall in [d_lo, d_hi] {
-                                if dist_from_wall <= width {
-                                    let into_layer = (width - dist_from_wall).max(0.0);
-                                    let s = (into_layer / ramp).clamp(0.0, 1.0);
-                                    w_max =
-                                        w_max.max(eval_abl_profile(resolved.layer.profile, s));
-                                }
-                            }
-                        }
-                    }
-                }
-                max_rate * w_max
-            };
-
-            let face_matches_object = |c_minus: usize, c_plus: usize| -> bool {
-                let Some(tid) = target_mat_id else {
-                    return true;
-                };
-                let m0 = (c_minus != usize::MAX) && (grid.material_id_mask[c_minus] == tid);
-                let m1 = (c_plus != usize::MAX) && (grid.material_id_mask[c_plus] == tid);
-                m0 || m1
-            };
-
-            for (f, info) in grid.faces_x.iter().enumerate() {
-                if !info.active || !face_matches_object(info.c_minus, info.c_plus) {
-                    continue;
-                }
-                let r = eval_pos(grid.face_position(0, f));
-                if r > 0.0 {
-                    face_x[f] += r;
-                    has_any = true;
-                }
+        let mut has_any = false;
+        for (f, info) in grid.faces_x.iter().enumerate() {
+            if !info.active {
+                continue;
             }
-            for (f, info) in grid.faces_y.iter().enumerate() {
-                if !info.active || !face_matches_object(info.c_minus, info.c_plus) {
+            let point = grid.face_position(0, f);
+            for layer in &compiled {
+                if !face_matches_material(info.c_minus, info.c_plus, layer.material_id, grid) {
                     continue;
                 }
-                let r = eval_pos(grid.face_position(1, f));
-                if r > 0.0 {
-                    face_y[f] += r;
-                    has_any = true;
-                }
+                let damping = layer.evaluate(point).map_err(|error| {
+                    EngineError::new(format!(
+                        "SpongeAbl layer on '{}' sampling x face {f}: {error}",
+                        layer.object_id
+                    ))
+                })?;
+                face_x[f] = face_x[f].max(damping);
+                has_any |= damping > 0.0;
             }
-            for (f, info) in grid.faces_z.iter().enumerate() {
-                if !info.active || !face_matches_object(info.c_minus, info.c_plus) {
+        }
+        for (f, info) in grid.faces_y.iter().enumerate() {
+            if !info.active {
+                continue;
+            }
+            let point = grid.face_position(1, f);
+            for layer in &compiled {
+                if !face_matches_material(info.c_minus, info.c_plus, layer.material_id, grid) {
                     continue;
                 }
-                let r = eval_pos(grid.face_position(2, f));
-                if r > 0.0 {
-                    face_z[f] += r;
-                    has_any = true;
+                let damping = layer.evaluate(point).map_err(|error| {
+                    EngineError::new(format!(
+                        "SpongeAbl layer on '{}' sampling y face {f}: {error}",
+                        layer.object_id
+                    ))
+                })?;
+                face_y[f] = face_y[f].max(damping);
+                has_any |= damping > 0.0;
+            }
+        }
+        for (f, info) in grid.faces_z.iter().enumerate() {
+            if !info.active {
+                continue;
+            }
+            let point = grid.face_position(2, f);
+            for layer in &compiled {
+                if !face_matches_material(info.c_minus, info.c_plus, layer.material_id, grid) {
+                    continue;
                 }
+                let damping = layer.evaluate(point).map_err(|error| {
+                    EngineError::new(format!(
+                        "SpongeAbl layer on '{}' sampling z face {f}: {error}",
+                        layer.object_id
+                    ))
+                })?;
+                face_z[f] = face_z[f].max(damping);
+                has_any |= damping > 0.0;
             }
         }
 
-        Self {
+        Ok(Self {
             face_x,
             face_y,
             face_z,
             has_any,
+        })
+    }
+}
+
+fn face_matches_material(
+    c_minus: usize,
+    c_plus: usize,
+    target_material_id: u16,
+    grid: &StaggeredVirieuxGrid,
+) -> bool {
+    [c_minus, c_plus].into_iter().any(|cell| {
+        cell != usize::MAX && grid.material_id_mask.get(cell) == Some(&target_material_id)
+    })
+}
+
+#[cfg(test)]
+mod magnetoelastic_abl_tests {
+    use super::*;
+
+    fn test_layer(
+        geometry: SpatialAbsorbingGeometryIR,
+        frame: AbsorbingBoundaryFrameIR,
+        profile: AbsorbingBoundaryProfileIR,
+        expression: Option<&str>,
+    ) -> SpatialAbsorbingLayerIR {
+        SpatialAbsorbingLayerIR {
+            layer_id: "abl-test".into(),
+            name: "ABL test".into(),
+            enabled: true,
+            region_id: None,
+            frame,
+            total_width_m: 2.0,
+            ramp_width_m: 1.0,
+            max_damping: 8.0,
+            target_reflection: None,
+            profile,
+            expression: expression.map(str::to_owned),
+            geometry,
         }
+    }
+
+    fn rate_for(
+        layer: &SpatialAbsorbingLayerIR,
+        bounds: [f64; 6],
+        point: [f64; 3],
+    ) -> Result<f64, EngineError> {
+        let geometry = CompiledAblGeometry::compile(layer, bounds)?;
+        let profile =
+            ResolvedAbsorbingBoundaryProfile::compile(layer.profile, layer.expression.as_deref())
+                .map_err(EngineError::new)?;
+        CompiledAblLayer {
+            object_id: "test-object".into(),
+            material_id: 1,
+            geometry,
+            profile,
+            total_width_m: layer.total_width_m,
+            ramp_width_m: layer.ramp_width_m,
+            max_damping_per_s: layer.max_damping,
+        }
+        .evaluate(point)
+    }
+
+    #[test]
+    fn magnetoelastic_abl_profiles_and_distances_match_ir_contract() {
+        let profiles = [
+            (AbsorbingBoundaryProfileIR::Linear, None, 0.5),
+            (AbsorbingBoundaryProfileIR::Quadratic, None, 0.25),
+            (AbsorbingBoundaryProfileIR::Smootherstep, None, 0.5),
+            (
+                AbsorbingBoundaryProfileIR::Logarithmic,
+                None,
+                (5.5_f64).ln() / 10.0_f64.ln(),
+            ),
+            (AbsorbingBoundaryProfileIR::Tanh, None, 0.5),
+            (AbsorbingBoundaryProfileIR::Custom, Some("u*u*u"), 0.125),
+        ];
+        for (kind, expression, expected) in profiles {
+            let profile = ResolvedAbsorbingBoundaryProfile::compile(kind, expression).unwrap();
+            assert_eq!(profile.evaluate(0.0).unwrap(), 0.0);
+            assert!((profile.evaluate(0.5).unwrap() - expected).abs() < 1e-14);
+            assert_eq!(profile.evaluate(1.0).unwrap(), 1.0);
+        }
+
+        let tanh = AbsorbingBoundaryProfileIR::Tanh;
+        let bounds = [0.0, 0.0, 0.0, 10.0, 10.0, 10.0];
+        let cases = [
+            (
+                test_layer(
+                    SpatialAbsorbingGeometryIR::Faces {
+                        faces: vec![AbsorbingBoundaryFaceIR::XPlus],
+                    },
+                    AbsorbingBoundaryFrameIR::Object,
+                    tanh,
+                    None,
+                ),
+                [8.5, 5.0, 5.0],
+                [10.5, 5.0, 5.0],
+            ),
+            (
+                test_layer(
+                    SpatialAbsorbingGeometryIR::Plane {
+                        origin: [10.0, 0.0, 0.0],
+                        normal: [2.0, 0.0, 0.0],
+                    },
+                    AbsorbingBoundaryFrameIR::Universe,
+                    tanh,
+                    None,
+                ),
+                [8.5, 1000.0, -1000.0],
+                [10.5, 0.0, 0.0],
+            ),
+            (
+                test_layer(
+                    SpatialAbsorbingGeometryIR::Cylinder {
+                        center: [0.0, 0.0, 0.0],
+                        axis: [0.0, 0.0, 100.0],
+                        radius_m: 10.0,
+                        direction: AbsorbingBoundaryDirectionIR::Outward,
+                    },
+                    AbsorbingBoundaryFrameIR::Universe,
+                    tanh,
+                    None,
+                ),
+                [8.5, 0.0, 10_000.0],
+                [10.5, 0.0, 10_000.0],
+            ),
+            (
+                test_layer(
+                    SpatialAbsorbingGeometryIR::Sphere {
+                        center: [0.0, 0.0, 0.0],
+                        radius_m: 10.0,
+                        direction: AbsorbingBoundaryDirectionIR::Outward,
+                    },
+                    AbsorbingBoundaryFrameIR::Universe,
+                    tanh,
+                    None,
+                ),
+                [8.5, 0.0, 0.0],
+                [10.5, 0.0, 0.0],
+            ),
+            (
+                test_layer(
+                    SpatialAbsorbingGeometryIR::Expression {
+                        expression: "10-x".into(),
+                    },
+                    AbsorbingBoundaryFrameIR::Universe,
+                    tanh,
+                    None,
+                ),
+                [8.5, 0.0, 0.0],
+                [10.5, 0.0, 0.0],
+            ),
+        ];
+        for (layer, inside_ramp, outside_band) in cases {
+            assert_eq!(rate_for(&layer, bounds, inside_ramp).unwrap(), 4.0);
+            assert_eq!(rate_for(&layer, bounds, outside_band).unwrap(), 0.0);
+        }
+
+        let custom = test_layer(
+            SpatialAbsorbingGeometryIR::Faces {
+                faces: vec![AbsorbingBoundaryFaceIR::XPlus],
+            },
+            AbsorbingBoundaryFrameIR::Object,
+            AbsorbingBoundaryProfileIR::Custom,
+            Some("u*u*u"),
+        );
+        assert_eq!(rate_for(&custom, bounds, [8.5, 5.0, 5.0]).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn magnetoelastic_abl_sampling_rejects_missing_frame_and_region_semantics() {
+        let mut layer = test_layer(
+            SpatialAbsorbingGeometryIR::Plane {
+                origin: [0.0; 3],
+                normal: [1.0, 0.0, 0.0],
+            },
+            AbsorbingBoundaryFrameIR::Object,
+            AbsorbingBoundaryProfileIR::Linear,
+            None,
+        );
+        assert!(CompiledAblGeometry::compile(&layer, [0.0; 6]).is_err());
+
+        layer.frame = AbsorbingBoundaryFrameIR::Universe;
+        layer.geometry = SpatialAbsorbingGeometryIR::RegionBoundary {
+            region_id: "surface".into(),
+        };
+        assert!(CompiledAblGeometry::compile(&layer, [0.0; 6]).is_err());
+
+        layer.geometry = SpatialAbsorbingGeometryIR::Faces {
+            faces: vec![AbsorbingBoundaryFaceIR::XPlus],
+        };
+        layer.region_id = Some("mask".into());
+        assert!(validate_abl_layer_contract(&layer, 8.0).is_err());
+
+        layer.region_id = None;
+        layer.profile = AbsorbingBoundaryProfileIR::Custom;
+        layer.expression = Some("u*u".into());
+        layer.target_reflection = Some(0.01);
+        assert!(validate_abl_layer_contract(&layer, 8.0).is_err());
     }
 }
 

@@ -1,0 +1,436 @@
+# Magnetoelastyka w Fullmag. Audyt fizyki, obliczeń i Control Room
+
+Stan wejściowy z 15 grudnia 2026 r. obejmuje commit `b2ff3839a2522ba3a1b2bde164db0c31e5aaa46d` z czystego `master`. Numery wierszy w diagnozie odnoszą się do tej wersji. Wyniki po zmianach podano osobno na końcu. Ten dokument jest wewnętrznym raportem. Wspólną definicję modelu zawiera [nota 0700](../physics/0700-shared-magnetoelastic-semantics.md).
+
+## 1. Co może zmienić wynik eksperymentu
+
+1. **P1. Utrata danych mechanicznych w ścieżkach edycji.** Warunek utwierdzenia, źródło fali lub sprężystość interfejsu mogą zniknąć przy odtworzeniu sceny z reprezentacji pośredniej w Rust. Zmienia to problem brzegowy. Ścieżka Python ma osobne adaptery, więc jej pomyślny test nie wykrywa problemu w Rust.
+2. **P1. Niespójność danych etapu.** Użytkownik może zmienić czas Run i utracić krok mechaniczny albo metodę całkowania. Należy sprawdzić zarówno płaską listę etapów, jak i parametry węzła w potoku. Osobnej ochrony wymagają źródło przemieszczenia równowagowego, residuum i skrót pliku w badaniach widmowych.
+3. **P1. Duże odkształcenia.** W ścieżkach liczących energię z tensora Greena–Lagrange’a trzeba sprawdzić, czy siła jest jej pochodną względem pełnego gradientu przemieszczenia. Sam test rozciągania czysto sprężystego nie obejmuje tego członu. Rachunek rozstrzygający podano w sekcji 3.
+4. **P2. Import zmienia stan przełączników.** W Pythonie tekst `"false"` skonwertowany przez `bool` daje `True`. Import tak zapisanej flagi może uruchomić sprzężenie rotacyjne lub kąpiel termiczną. Wadliwy typ trzeba odrzucić z nazwą pola.
+5. **P2. Opis oddziaływań zależy od symetrii.** W modelu heksagonalnym stała B₂ wiąże odkształcenia normalne w płaszczyźnie z magnetyzacją wzdłuż osi c. Opis jako stałej ścinania błędnie sugeruje interpretację kubiczną. Karta obrotu powierzchni pomija rzut na płaszczyznę styczną.
+6. **P2. Koszt próbkowania.** W kodzie CPU powstają lokalne wektory w pętli elementów. CUDA FDM przy odczycie stanu wykonuje także obliczenia wielkości pochodnych. Miarą poprawy będzie liczba zbędnych operacji oraz zgodność wyników. Zmniejszenia czasu ściennego nie da się ustalić ze źródeł.
+
+Priorytet P1 oznacza możliwość obliczenia lub odtworzenia innego zadania fizycznego. P2 obejmuje wadliwe wejścia, niejednoznaczną interpretację i niepotrzebny koszt. Ocenę oparto na kodzie, testach oraz przykładach obliczeniowych. Historyczny [raport kwalifikacji G1–G13](../reports/2026-11-26-magnetoelastic-phonon-qualification-report.md) identyfikuje inne rewizje i binaria. Jego wyniki stanowią punkt odniesienia.
+
+## 2. Zakres i kryteria oceny
+
+Prześledzono drogę od `fm.study` przez obiekt i moduły, scenę, edytowalny skrypt, `ProblemIR`, plan, realizację oraz odczyt wielkości. Za dostępny w UI uznaję parametr widoczny w działającym edytorze, opatrzony właściwą jednostką i zachowywany po zatwierdzeniu. Pole przekazywane w niezmienionej postaci bez kontrolki jest oznaczone oddzielnie. Ocena dotyczy oddziaływań i parametrów modelowania używanych w eksperymencie magnetoelastycznym, włącznie z wymuszeniem elektrycznym i akustycznym.
+
+| Realizacja | Miejsce kontroli | Warunek odbioru |
+| --- | --- | --- |
+| FDM CPU | `crates/fullmag-engine/src/magnetoelastic.rs`, `PrescribedStrainField` oraz `backends/fdm/core/magnetic_overlap.hpp`, `symmetric_mel` | Oddzielnie udokumentować Rust CPU reference i natywną ścieżkę HPC. Sprawdzić znak pola, lokalne Ms, bilans pracy i wariant odkształcenia zadanego. |
+| FDM GPU | `backends/fdm/gpu/cuda/elastodynamics/workspace.cu`, `elasto_compute_h_mel_and_energies` | Potwierdzić CUDA, zgodność rozkładów i odczyt u, prędkości, naprężenia oraz energii w tym samym czasie fizycznym. |
+| FEM CPU | `elastic_operators.cpp`, `project_adjoint_h_mel` i montaż siły | Sprawdzić zgodność interpolacji, wag całkowania i operatora sprzężonego, zerowanie sił i momentów w swobodnej bryle oraz resztę równania. |
+| FEM GPU | `mechanics_kernels.cu`, `quadrature_response_kernel` i montaż obciążenia | Uruchomić na rzeczywistym urządzeniu. Porównać pole, energię i siłę z CPU po uwzględnieniu przestrzeni węzłowej i kwadratury. |
+
+Przy wymuszonym GPU odrzucenie jest wynikiem diagnostycznym. Nie wolno uznać odpowiedzi CPU za wynik GPU. Dla `auto` raport powinien zachować żądanie, wybór i przyczynę zmiany. Sprawdzenie ABI nie wykazuje wykonania jądra.
+
+## 3. Fizyka i rachunki kontrolne
+
+### Energia, pole i ścinanie
+
+Dla unormowanego wektora magnetyzacji m odkształcenie małych przemieszczeń jest symetryczną częścią gradientu u. Wektor inżynierski ma kolejność `[xx, yy, zz, 2yz, 2xz, 2xy]`. W polu wynikowym `eps` zapisywane są składowe tensorowe. Naprężenia styczne w iloczynie z wektorem inżynierskim występują jednokrotnie. Zastosowanie mnożnika 2 po obu stronach daje dwukrotny błąd pracy.
+
+W osiach kryształu kubicznego gęstość energii sprzężenia wynosi `B1 Σ εii (mi² − 1/3) + 2 B2 Σ(i<j) εij mi mj`. Stałe B są w Pa, co jest równoważne J/m³. Pole H w A/m wynosi `−∂e/∂m / (μ0 Ms)`, a pole μ₀H w T wymaga tylko dzielenia ujemnej pochodnej przez Ms. Wartość Ms dotyczy lokalnej domeny magnetycznej. Powietrze i podłoże niemagnetyczne nie mogą wprowadzać dzielenia przez zero. Porównanie z [Vanderveken i in., równanie 3](https://ore.eu/article/view/35) dotyczy konwencji pola w granicy małych odkształceń.
+
+- Dla `B₂ = 6 MJ/m³`, `2εxy = 0,002`, `m = (1,0,0)` i `Ms = 800 kA/m` otrzymujemy `μ₀Hy = −0,015 T`. Dla `m = (1,1,0)/√2` energia ścinania to 6000 J/m³. Zmiana znaku B₂ powinna odwrócić oba wyniki.
+- Przy `ε = aI` różnica między starszą energią zadanego odkształcenia a postacią bezśladową wynosi `B₁a`. Stała niezależna od m nie zmienia pochodnej po m. Równoległa do m część pola także nie daje momentu. Twierdzenie, że całe pole zawsze musi być prostopadłe do m, jest błędne. W elastodynamice pochodna po odkształceniu ma znaczenie, więc nie wolno dowolnie przenosić tej stałej między modelami.
+- Dla `C₁₁ = 200 GPa`, `C₁₂ = 100 GPa`, `C₄₄ = 80 GPa`, `λ₁₀₀ = 20 ppm` i `λ₁₁₁ = −10 ppm` dostajemy `B₁ = −3 MPa`, `B₂ = 2,4 MPa`. Poprawka `ΔKc1 = B₂²/(2C₄₄) − B₁²/(C₁₁−C₁₂)` wynosi −54 J/m³. Przy odniesieniu `stress_free` należy dodać ją raz. Dla `clamped` stała już dotyczy unieruchomionej sieci. To wybór interpretacji parametrów materiału, niezależny od utwierdzenia powierzchni.
+- W heksagonalnej wersji Fullmaga B₁ działa na składowe w płaszczyźnie, łącznie z xy. B₂ mnoży sumę odkształceń xx i yy przez `m₃²−1/3`, B₃ mnoży zz przez ten sam czynnik, B₄ odpowiada za xz i yz. Kontrola B₄ wymaga próbki o niezerowym m₃ i składowej poprzecznej. Odpowiada za to `symmetric_mel`, wiersze 86–96.
+
+### Rotacja i przejście do dużych odkształceń
+
+Wektor początkowej normalnej n₀ ma długość jeden. Pierwsza zmiana kierunku ma postać `δn = −(I−n₀n₀ᵀ)(∇u)ᵀn₀`. Samo rozciąganie wzdłuż normalnej nie pochyla powierzchni. Dla n₀ w osi z pole `u = (γz,0,0)` daje zerowe pochylenie, a `u = (0,0,−θx)` daje `δn = (θ,0,0)`. Pole Barnetta w obracającym się układzie to `−Ω/γ₀` w A/m przy γ₀ w m/(A·s). W układzie laboratoryjnym trzeba uwzględnić transformację pochodnej. W granicy zerowego tłumienia człon żyroskopowy nie może być dodany do LLG drugi raz.
+
+Dla niezależnej kontroli dużego odkształcenia stosujemy `F = I + ∇u`, `E = (FᵀF−I)/2`. Jeżeli energia zależy od E, a `S = ∂e/∂E` jest symetryczne, to `δe = S : sym(FᵀδF) = (F S) : δF`. W obciążeniu w konfiguracji odniesienia musi więc wystąpić `P = F S`. Dla `uₓ = a x`, `m = (1,0,0)` pochodna energii kubicznej po a wynosi `(2/3) B₁(1+a)`. Przy a równym 0,1 i B₁ równym 3 MPa jest to 2,2 MPa. Wartość 2 MPa z liniowego operatora odbiega o 9,09% od wyniku dokładnego. To kontrprzykład dla mieszania miar, a nie pomiar błędu działającego GPU.
+
+### Warunki brzegowe, stabilność i energia
+
+W równaniu pędu liczy się trakcja całkowita. Na idealnym styku ciągłe są przemieszczenie i trakcja, a samo odkształcenie może skakać. Dla interfejsu Schoenberga występuje skok przemieszczenia, sztywność powierzchniowa ma jednostkę Pa/m, a człon lepki Pa·s/m. Problem z dwóch ośrodków należy sprawdzać przez strumień mocy, bo amplituda przemieszczenia i naprężenia mają różne współczynniki transmisji. [Flauger i in.](https://arxiv.org/abs/2509.06007) opisują znaczenie takich warunków w FDM.
+
+W `crates/fullmag-plan/src/mechanics.rs` funkcja `evaluate_multicomponent_fredholm` dostaje odsłonięte powierzchnie i więzy kontaktowe. Geometria prostokąta ograniczającego służy m.in. skalowaniu układu. Dawnego zarzutu całkowania wyłącznie po prostokącie nie przenoszę na obecny kod. Dla koła o promieniu 100 nm trakcja 1 MPa daje 31,416 nN. Kwadrat opisany na kole dałby 40 nN. Numeryczny test siatki powinien porównywać także moment i sprawdzić zbieżność geometryczną. W przypadku dwóch wolnych, rozłącznych brył 3D oczekuje się 12 modów sztywnych, po utwierdzeniu jednej pozostaje sześć.
+
+Dodatnia określoność macierzy sztywności jest warunkiem stabilności energii sprężystej. Dla lepkości wystarcza dodatnia półokreśloność, więc zerowy mod dyssypacji jest dopuszczalny. Dla integracji jawnej w `lower_fdm_mechanics` trzeba sprawdzić ograniczenie CFL po uwzględnieniu lepkości, rozmiarów komórek i układu siatki. Zmniejszenie kroku magnetycznego nie zastępuje testu kroku mechaniki. Przy włączonej kąpieli termicznej bilans deterministyczny zastępuje się kontrolą statystyczną z błędem estymatora. Dla układu bez strat i wymuszeń należy mierzyć dryf sumy energii magnetycznej, sprężystej, kinetycznej i sprzężenia. Stabilność udowodniona dla [konkretnej metody Newmarka i punktu środkowego](https://arxiv.org/abs/2512.01741) nie przenosi się automatycznie na wszystkie integratory Fullmaga.
+
+## 4. Przepływ danych i parametry interfejsu
+
+| Obszar | Co użytkownik może wprowadzić w wersji bazowej | Ryzyko lub brak |
+| --- | --- | --- |
+| Materiał FM i NM | Gęstość w kg/m³, izotropia, symetria kubiczna, heksagonalna, trygonalna, tetragonalna, ortorombowa i ogólne 21 współczynników w Pa, orientacja kryształu | Pozytywność tensora trzeba sprawdzać po przeliczeniu jednostek. Osie należą do obiektu. Nie wolno przypisać magnetostrykcji podłożu NM. |
+| Sprzężenie FM | B₁…B₄, λs, wybór prawa, odniesienie anizotropii, obrót sieci, Barnett i Einstein–de Haas, pochylenie i normalna | Brak wygodnego przeliczenia pary λ₁₀₀ i λ₁₁₁. Oba edytory powinny opisywać wzory zgodnie z prawem materiału. |
+| Lepkość i szum | Brak strat, tłumienie masowe w 1/s, lepkość w Pa·s, Rayleigh w 1/s i s, model łączony, kąpiel w karcie sprężystości | Sprawdzić zgodność flagi modułu oraz temperatury i ziarna. `resolve_thermal_bath` korzysta najpierw z termu ThermalNoise, potem z temperatury zadania. |
+| Brzeg i warstwa | Powierzchnia swobodna, utwierdzenie, przemieszczenie w m, trakcja w Pa, rolka, periodyczność, Lysmer–Kuhlemeyer, ADE-CFS-PML | PML nie jest równoważna warstwie narastającego tłumienia ABL. Zachowanie istniejącej `absorbing_boundary` podczas zmiany materiału nie jest jej edycją. |
+| Wymuszenia | Trakcja IDT, impuls laserowy, fazor trakcji harmonicznej, moduł piezoelektryczny i elektryczne warunki brzegowe | Po zmianie geometrii muszą pozostać poprawne identyfikatory obiektów, powierzchnie, znaki, faza w radianach i jednostki SI. |
+| Run i Relax | Standardowe ustawienia magnetyczne, część pól mechaniki przechowywana w tle | Brakuje jawnego wyboru aktywności, kroku, schematu, solvera, tolerancji, kinematyki i parametrów Newtona. Relax nie dopuszcza elastodynamiki. |
+| Eigenmodes i Frequency response | Standardowe ustawienia widmowe | Trzeba oddzielić włączenie mechaniki i jej tłumienia od magnetyzmu. Plik u₀ wymaga residuum, opcjonalnej kontroli SHA-256 i odniesienia do ε₀, a przekazanie z Relax korzysta z pomiaru solvera. |
+
+### Ścieżki utraty wartości
+
+- `crates/fullmag-authoring/src/builder.rs`, `ScriptBuilderState`, wiersze 1525–1533, oraz `adapters.rs`, `scene_document_from_script_builder`, 84–90. Python w `extract_problem.py` eksportuje `acoustic_drives`, `mechanical_bcs`, `mechanical_interfaces`. Po deserializacji do niepełnego buildera listy są odtwarzane jako puste. Rozwiązaniem są typowane kolekcje i test w obu kierunkach z niepustymi danymi.
+- `crates/fullmag-authoring/src/adapters.rs`, `scene_document_to_script_builder_overrides`, wiersze 948–1056 i 1134–1148. Lista pól rozszerzających etap nie obejmuje ustawień mechaniki. Brak też jawnego przekazania piezoelektryczności i warunków elektrycznych. Istotna jest różnica między brakiem klucza a pustą listą oznaczającą usunięcie.
+- `packages/fullmag-py/src/fullmag/runtime/script_builder/authoring_doc.py`, oba konstruktory dokumentu, 1121 i 1320, oraz `direct_problem.py`, projekcja `doc.mechanics` od 430. Kontrola alternatywnej ścieżki eksportu musi obejmować elektrody i piezoelektryczność.
+- `packages/fullmag-py/src/fullmag/model/mechanics.py`, `Elasticity.from_module_ir` i `MagnetoelasticCoupling.from_module_ir`, 1258 i 1708–1713. Sprawdzić poprawne wartości logiczne, brak klucza, wartość null, liczby i tekst.
+- `apps/control-room/src/modules/inspector/panels/StudyStageAuthoringModel.ts`, `preservedStageMechanicsMetadata`, 1424–1443. Lista pięciu kluczy nie obejmuje m.in. `mechanical_dt`, `mechanical_scheme`, `elastic_rtol`, ustawień nieliniowych ani parametrów sprzężenia widmowego. Test oparty tylko na zagnieżdżonym obiekcie `mechanics` nie odtwarza płaskiego formatu z `extract_stages.py`.
+- `materialElasticSection.tsx` i `MagnetoelasticModuleCard.tsx`. W drugim edytorze skrócone równanie zmiany normalnej nie zeruje składowej równoległej. Jednostki MJ/m³ wymagają konwersji przez milion tylko na granicy prezentacji.
+
+## 5. Plan naprawy i odbioru
+
+1. Uściślić notę fizyczną i opisy G9–G10. Przed zmianą solvera sprawdzić rzeczywistą drogę od energii do siły dla dużych deformacji i dodać test rozciągania. Zablokować wyłącznie te kombinacje, których nie da się policzyć zgodnie z kontraktem. Zachować czystą sprężystość.
+2. Usunąć utratę parametrów na granicach Rust i Python. Sprawdzić niepuste listy, ich jawne wyzerowanie, parametry dodatkowe, ścisłe typy, źródło równowagi i ciągłość identyfikatorów. Porównać ponownie wczytany skrypt z fizyką modelu wejściowego.
+3. Uzupełnić wspólne kontrolki istniejących inspektorów materiału, fizyki i etapów. Uwzględnić tryb płaski i potok, jednostki, ograniczenia solvera, stare dokumenty i stan bez sesji. Zapis ma korzystać z istniejącej transakcji modelu. Zweryfikować zmianę jednego pola przy niezmienionych pozostałych.
+4. Usunąć zbędne alokacje w FEM CPU i obliczenia pochodne przy odczycie stanu FDM GPU. Zachować kolejność składania, wagi i obsługę błędu. Nie przenosić na host danych roboczych CUDA.
+5. Wzmocnić kontrolę zgodności realizacji z żądaniem i test runnera. Wykonać testy Python, TypeScript, DOM, weryfikację dokumentów, budowę i dostępne testy natywne w grupie zadania. Zachować odrębne wyniki z przeglądarki i z GPU.
+
+Wstępny przebieg obejmujący trzy zestawy DSL i siedem zestawów `scripts/test_magnetoelastic_*.py` zakończył się wynikiem **103 zaliczone i 2 błędy**. W raporcie historycznym brakowało kluczy G9/G10. Drugi test szukał kontroli `validate_execution_plan_mechanics_support` w pierwszych 2500 znakach funkcji. Dla `run_planned_problem_with_live_preview_artifact_context` początek wywołania wypada na pozycji 2531, a tworzenie potoku artefaktów na 4634. Dla callbacku to odpowiednio 2250 i 4532. Kryterium powinno badać kolejność semantyczną i wykluczać ścieżkę omijającą walidację.
+
+## 6. Weryfikacja hipotez w solverach
+
+### 6.1. FEM i skończona deformacja z magnetostrykcją, P1
+
+W wersji bazowej selektor kinematyki w `crates/fullmag-plan/src/mechanics.rs`, funkcja `resolve_v22_kinematics_and_nonlinear_solver`, sprawdzał m.in. precyzję i dopuszczalność analizy widmowej. Sam wybór kinematyki nie zapewnia zgodności reszty równania pędu z pochodną energii. W szczególności oddzielne testy magnetostrykcji małych odkształceń i nieliniowej sprężystości bez sprzężenia nie testują ich złożenia.
+
+| Wersja bazowa | Ustalenie | Skutek |
+| --- | --- | --- |
+| `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp`, okolice 1925 i 2084 | Operator sprzężenia używa symetrycznej części gradientu i liniowej funkcji testowej. Rozwiązanie nieliniowej sprężystości nie dodaje wynikającego z niej pełnego członu magnetoelastycznego. | Dla dużego rozciągnięcia praca siły odpowiada innemu prawu niż żądane. |
+| `backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu`, 907–960 i 1009–1035 | Montaż obciążenia i obliczanie pola oraz energii wybierają różne miary odkształcenia. Samo przeniesienie energii na tensor E nie zmienia wariacji siły. | Możliwe naruszenie zasady wzajemności nawet przy poprawnym śladzie wykonania CUDA. |
+| `crates/fullmag-plan/src/mechanics.rs`, `lower_fem_v2_mechanics` | Przed naprawą brakowało warunku dla niezerowego prawa na tym samym materiale, na którym użyto E. | Model przechodził planowanie, choć implementacja nie zapewniała spójnego rozwiązania. |
+
+Dla rozciągnięcia `F₃₃ = 1,1` i lokalnej, stałej pochodnej `S₃₃ = 1 MPa` wkład do nominalnej trakcji wynosi `1,1 MPa`. Pominięty składnik to `0,1 MPa`, czyli 10% wartości liniowej lub 9,09% wartości oczekiwanej. To kontrprzykład rachunkowy. Nie jest pomiarem błędu całego modelu MES.
+
+**Zastosowana granica.** Plan i obie natywne ścieżki FEM odrzucają kombinację Green–Lagrange i aktywnej magnetostrykcji na danym materiale. Stałe zerowe, małe odkształcenia ze sprzężeniem oraz czysto sprężysta deformacja skończona są odrębnymi przypadkami. Komunikat `green_lagrange_incompatible_with_magnetostriction` daje użytkownikowi wybór. Program nie zmniejsza rzędu modelu po cichu. Pełne dopuszczenie tej kombinacji w FEM wymaga wspólnego potencjału, reszty i spójnego operatora stycznego, testu pochodnej po F oraz obrotu z uwzględnieniem obracanych osi. To pozostaje ograniczeniem zakresu solvera.
+
+### 6.2. FDM, naprężenie całkowite i sprężyste, P1
+
+W `backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp`, 722–775 i 827–838, oraz `backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu`, 1602–1655 i okolice 1716, całkowity strumień pędu uwzględnia źródła sprzężone. Przed zmianą migawka PK1 brała ten strumień, podczas gdy PK2 zwracała część sprężystą. Tych dwóch pól nie można było użyć do kontroli wzoru `P = F S`.
+
+Dla niezdeformowanego materiału bez naprężenia wstępnego, `m = (1,0,0)` i `B₁ = 3 MPa`, otrzymujemy wkład magnetoelastyczny `diag(2, −1, −1) MPa`. Sprężyste S i P są zerowe. Zrównanie P sprężystego ze strumieniem całkowitym dałoby błąd 2 MPa na składowej xx. Obecnie do migawki trafia `F S_el`, a równanie pędu zachowuje wszystkie źródła, także rotacyjne. Zmieniono również referencyjną ścieżkę Rust. Test `elastic_pk1_snapshot_tests` rekonstruuje pełne F. Warunki rolkowe na trzech ścianach nie gwarantują diagonalnego gradientu w każdej komórce.
+
+| Pole wynikowe | Składowe i kolejność | Jednostka i interpretacja |
+| --- | --- | --- |
+| `gl_strain` | `xx yy zz yz xz xy` | Bezwymiarowy tensor E. FDM dzieli trzy odkształcenia inżynierskie przez dwa przy eksporcie. FEM dostarcza już składowe tensorowe. |
+| `pk2_stress` | `xx yy zz yz xz xy` | Pa, drugi tensor Pioli–Kirchhoffa, część sprężysta. |
+| `pk1_stress` | `xx xy xz yx yy yz zx zy zz` | Pa, pierwszy tensor Pioli–Kirchhoffa, część sprężysta. Pierwszy indeks dotyczy przestrzeni bieżącej, drugi materiałowej. Symetria nie jest wymagana. |
+
+Weryfikacja obejmuje rejestr wielkości, parser żądania, etap, harmonogram, pobranie danych, opis układu składowych i zapis Zarr. Dla PK1 nie wolno używać interpretacji dziewięciu liczb jako tensora prądu spinowego. Pola są przeznaczone do zapisu na obszarze dużych deformacji. Nazwa w katalogu nie oznacza dostępności podglądu na żywo. Pole `sigma` pozostaje osobną wielkością. Do sprawdzenia warunku brzegowego trzeba użyć odpowiedniej trakcji całkowitej, a nie samego sprężystego PK1.
+
+### 6.3. Pochłanianie fal elastycznych, P1
+
+Dla tłumienia masowego w równaniu `u″ + ηu′ = …` parametr η ma wymiar odwrotności sekundy. Współczynnik Gilberta α jest bezwymiarowy i nie może zastępować η. W środku rampy kwadratowa funkcja profilu daje 0,25, a symetryczna funkcja tanh i wielomian piątego stopnia `6s⁵−15s⁴+10s³` dają 0,5. Dla `s = 0,25` ten wielomian daje 0,103515625, więc jedna próbka w środku nie rozróżnia wszystkich profili.
+
+W wersji bazowej `absorbers_and_drives.rs`, okolice 478 i 623, używał innej funkcji tanh niż kontrakt IR, a wyrażenie użytkownika mogło stać się parabolą. W `crates/fullmag-runner/src/native_fem.rs`, okolice 6540, do FEM przekazywano wykładnik 2 albo 3, z pominięciem właściwej szerokości rampy. Zastąpienie markera obiektu zerem przy wyborze globalnego układu mogło objąć sąsiednie ciało. W `elastic_operators.cpp`, okolice 593, do wyliczenia tłumienia brakowało przez to danych wejściowych.
+
+Dla warstwy o szerokości 100 nm, rampy 80 nm i profilu kwadratowego efektywna długość drogi w jedną stronę to `20 + 80/3 = 46,67 nm`. Przy `v = 5000 m/s` i amplitudowym `R = 0,01` oszacowanie daje `ηmax ≈ 4,934 × 10¹¹ s⁻¹`. Zastąpienie rampy całą szerokością daje długość 33,33 nm. To istotna różnica nawet przy tym samym maksimum tłumienia. Rzeczywiste odbicie zależy również od długości fali, kąta padania, siatki, tłumienia wewnątrz materiału i schematu czasowego. Do jego pomiaru potrzeba osobnych okien dla impulsu padającego i powrotnego.
+
+- **FDM.** Wyrażenie profilu i odległość od geometrii są liczone przy przygotowywaniu wag na ścianach siatki. CPU HPC i CUDA dostają te same tablice przez `native_hpc.rs` i `elastodynamics_binding.rs`. Obsługiwane są ściany, a w układzie globalnym również płaszczyzna, sfera, cylinder i jawna funkcja odległości. Własny profil wymaga jawnego maksimum tłumienia. Niedostępna maska regionalna nie może zostać zastąpiona prostokątem.
+- **FEM.** Warstwa na ścianach używa oddzielnych danych profilu, rampy i wyboru obwiedni. Marker właściciela zachowuje znaczenie także dla obwiedni globalnej. Pola dodano na końcu rozszerzenia deskryptora z kontrolą rozmiaru. Rozmiar elementów historycznej tablicy pozostaje ten sam. CPU i GPU korzystają ze wspólnego montażu operatora. Wyrażenia własne i geometrie inne niż ściany są odrzucane.
+- **Plan i formularz.** Nieaktywna warstwa nie dodaje tłumienia. Dla aktywnej program sprawdza, czy da się zastosować wskazaną geometrię i profil. Warstwy pochłaniające nie zmieniają więzów mechanicznych ani nie rozwiązują problemu niedookreślonej statyki.
+
+## 7. Control Room po zmianach
+
+Przegląd dotyczy parametrów, które wpływają na doświadczenie magnetoelastyczne. Wykaz nie obejmuje niezależnych symulacji transportu i wszystkich pozostałych działów Fullmaga. W części dotyczącej formularzy rozróżniam kontrolkę, zachowanie danych importowanych i wynik decyzji planera.
+
+| Miejsce edycji | Wprowadzane wielkości | Granice i znaczenie |
+| --- | --- | --- |
+| Obiekt i materiał | Rola magnetyczna albo bryła niemagnetyczna, gęstość, osie krystaliczne, sztywność | Podłoże może przenosić naprężenia. Aktywacja magnetostrykcji wymaga ferromagnetyka. Nazwa i wygląd obiektu nie rozstrzygają o sprzężeniu. |
+| Sprężystość | E i ν lub niezależne stałe danej symetrii, pełna macierz przez 21 liczb, kinematyka, Saint-Venant–Kirchhoff i Neo-Hooke | Weryfikacja odtwarzania nazw `trigonal3m`, `tetragonal4mmm` i `anisotropic_voigt21` chroni m.in. niezerowe C₁₄. Model Neo-Hooke’a ma odrębne wymagania izotropii i kinematyki. |
+| Prawo kubiczne | B₁ i B₂ w jednostkach energii na objętość lub λ₁₀₀ i λ₁₁₁ w ppm w edytorze materiału | Wariant λ jest parametryzacją prawa kubicznego. Do modelu trafia jedna para B w Pa. Bez właściwej sztywności przeliczenie nie ma określonej wartości. |
+| Prawo izotropowe i heksagonalne | λs albo cztery stałe B₁…B₄ | Skróty opisujące prawo kubiczne nie obowiązują dla pozostałych symetrii. Odróżniono składowe normalne i ścinające. |
+| Odniesienie i obrót | `stress_free`, `clamped`, obrót sieci, normalna powierzchni, zmiana nachylenia, efekt Barnetta i sprzężenie odwrotne | Utwierdzenie oznacza odniesienie przy ustalonym odkształceniu. Dla pochylenia znaczenie ma składowa styczna. Opcja cienkiej warstwy nie uprawnia do użycia dowolnej dwuwymiarowej dyskretyzacji. |
+| Dyssypacja | Tłumienie masowe, lepkosprężystość, współczynniki Rayleigha, kąpiel termiczna, ABL | Jednostki zależą od operatora. Temperatura materiału i wybór źródła szumu wymagają kontroli w całym zadaniu. Przełącznik kąpieli sam nie ustala temperatury. |
+| Warunki mechaniczne | Obiekt, powierzchnia, wybór więzu, wektor przemieszczenia lub trakcji, ustawienia brzegu otwartego | Trakcja to siła na jednostkę powierzchni. Warunek wymuszonego przemieszczenia odbiera wybrane stopnie swobody. Użytkownik powinien sprawdzić, czy kombinacja więzów pozostawia ruch sztywny. |
+| Obciążenia jednorodne | Siła objętościowa w N/m³, zadane odkształcenie i naprężenie w Pa w Global Physics | Siła działa na objętość referencyjną. Kolejność to xx, yy, zz, yz, xz, xy. W wejściu dla odkształcenia ścinania są podwojone. Obciążenia dotyczą wszystkich domen mechanicznych. |
+| Interfejs Schoenberga | Para obiektów, składowa normalna i dwie styczne, sztywności w Pa/m i współczynniki strat w Pa·s/m | Wymagana rzeczywista powierzchnia kontaktu. Parametry opisują skok na styku. Stała C wewnątrz objętości ma inną jednostkę. |
+| Wymuszenia akustyczne | IDT, środek, kierunek, okres, liczba par, metalizacja, apertura, trakcja, częstotliwość i faza. Laser, naprężenie szczytowe, głębokość absorpcji, promień plamki i czasy. Harmoniczna trakcja zespolona | W `acousticDriveDraft.ts` istnieją oddzielne pola dla części rzeczywistej i urojonej. Edytor obsługuje obwiednie stałe, sinusoidalne, impulsowe, sinc, odcinkowo liniowe i tabelaryczne. Dwa ostatnie warianty wymagają rosnących czasów w sekundach pod kluczem `time_s` i odpowiadających im amplitud. |
+| Piezoelektryczność | Parametry modułu i elektryczne warunki brzegowe | Po edycji muszą pozostać przypisanie do bryły, polaryzacja i potencjały. Test odtworzenia `electric_bcs` nie zastępuje bilansu ładunku i energii w G12. |
+| Run i Relax | Dziedziczenie, wyłączenie, zadane odkształcenie, quasi-statyka, solver i tolerancja. Run obsługuje też dynamikę | Tryby Verlet, IMEX-z i HHT dotyczą FDM. Różnice centralne i uogólniona α dotyczą FEM. Okno pokazuje krok mechaniczny niezależnie od kroku magnetycznego. |
+| Nieliniowość | Miara odkształcenia, liczba przyrostów obciążenia, limit iteracji Newtona, tolerancje względna i bezwzględna | Kontrolki są zależne od trybu. Parametry narzucone na etapie i ustawienia materiału wymagają spójności. |
+| Mody własne i odpowiedź częstotliwościowa | Aktywacja mechaniki, osobne tłumienie, przemieszczenie równowagowe, źródło poprzedniego Relax, residuum, opcjonalny tensor i skrót SHA-256 | Pole u₀ wymaga wiarygodnego stanu równowagi. Wyłączenie usuwa lokalne nadpisania. Zmiana parametrów magnetycznych nie może kasować ustawień tłumienia mechaniki. |
+| Dobór przestrzeni i solvera | Odczyt lub wyprowadzenie z właściwości i siatki | `displacement_order`, `use_taylor_hood_p2_p1` i `use_mixed_up_incompressible` są decyzjami wykonawczymi planera. Nie należy dodawać swobodnych przełączników, które niczego w solverze nie zmieniają. |
+| Wyniki | Energia, przemieszczenie, prędkość, odkształcenia, naprężenia i pola sprzężenia, o ile realizacja je obsługuje | Dla E oraz PK2 oba indeksy są materiałowe. Projekcje symetryczne muszą rozpoznawać taki opis. Dziewięcioskładnikowy PK1 zachowuje wszystkie wpisy w archiwum. Podgląd na żywo i odtwarzanie wyników mają różne ograniczenia. |
+
+### 7.1. Zachowanie danych przy zmianie pojedynczego parametru
+
+Testy wymuszają przejście z niepustej sceny do edytora i z powrotem. Przypadek pustej listy oznacza celowe usunięcie, podczas gdy brak pola może oznaczać dziedziczenie. Dotyczy to zwłaszcza więzów, źródeł, interfejsów, elektrycznych warunków brzegowych oraz danych widmowych. Dla etapu znaczenie mają zarówno klucze zagnieżdżone, jak i starsze klucze płaskie. Użycie `bool("false")` w Pythonie było niebezpieczne, ponieważ aktywowało wyłączoną w zamyśle opcję. Obecnie błędny typ jest sygnalizowany przy imporcie.
+
+Dla powtarzalnej kontroli ręcznej należy ustawić kubiczny materiał z przykładu w sekcji 3, zmienić tylko współczynnik λ₁₁₁, zapisać i ponownie otworzyć model. Następnie należy zmienić wyłącznie czas etapu i porównać dwa eksporty. Oczekiwane różnice to odpowiednio B₂ i czas. Nazwy obiektów, osie, więzy, B₁, tłumienie, kinematyka i parametry obliczeń widmowych powinny być identyczne. Test formularza nie potwierdza jeszcze całej tej sekwencji w uruchomionej przeglądarce.
+
+### 7.2. Koszt obliczeń i pomiar wydajności
+
+- W kilku ścieżkach montażu `elastic_operators.cpp` przeniesiono wektory lokalne poza pętlę po elementach. Zmiana rozmiaru pozostawia pojemność do powtórnego użycia. Przed akumulacją zerowane są wszystkie używane wpisy. Opcjonalny brak prędkości wymaga jawnego wyzerowania, szczególnie przy przeplataniu rozmiarów elementów.
+- W `elasto_reconstruct_and_copy_field_f64` z `workspace.cu` samo odczytanie u lub prędkości nie wymaga kolejnego liczenia naprężeń, pola i energii. Zachowano synchronizację oraz konwersję precyzji. Ta ścieżka dotyczy kopii bieżącego stanu. Pola pochodne dalej wymagają przeliczenia.
+- Pamięć na macierz dziewięciu liczb w FDM CPU jest ponownie używana. W obszarze dużych deformacji przechowuje F do wyliczenia sprężystego P z S przy odczycie. Dla miliona komórek osobna pełna kopia dziewięciu liczb podwójnej precyzji kosztowałaby 72 MB na próbkę. Trzy nowe pola razem mają 21 składowych, czyli 168 MB na milion punktów i próbkę przed kompresją. Warto zapisywać tylko potrzebne pola.
+- Rzetelny pomiar przyspieszenia wymaga porównania na tej samej siatce, z identycznym harmonogramem zapisu, po rozgrzaniu, z osobnymi czasami kroku, montażu, kopiowania i I/O. Należy porównać medianę oraz rozrzut i sprawdzić niezmienność trajektorii przy zmianie listy zapisu. Nie wyprowadzam przyspieszenia procentowego z samej liczby usuniętych wywołań.
+
+## 8. Kierunek obciążenia i zgodność trybu, P1
+
+### 8.1. Kontrprzykład zmierzony na karcie graficznej
+
+W eksperymencie `examples/validation/magnetoelastic_uniform_loads.py` kostka o krawędzi 40 nm ma namagnesowanie wzdłuż osi x i swobodne powierzchnie. Przyjęto `C₁₁ = 269 GPa`, `C₁₂ = 107,7 GPa`, `C₄₄ = 76,4 GPa`, `λ₁₀₀ = 20 ppm` i `λ₁₁₁ = 15 ppm`. Pominięto pole odmagnesowania. Zmiana znaku obciążenia nie zmienia materiału ani zwrotu magnetyzacji.
+
+Dla `T = a(C₁₁ − C₁₂) diag(1, −1/2, −1/2)` i `a = ±10 ppm` otrzymujemy `Tₓₓ = ±1,613 MPa`. Praca zewnętrzna wchodzi do potencjału ze znakiem ujemnym. Rozwiązanie jednorodne to `εₓₓ = λ₁₀₀ + a`. Porównanie sprawdza **każdą komórkę lub element**, z bezwzględną tolerancją `10⁻¹²`. W FEM odkształcenie wynika z niezależnej rekonstrukcji gradientu czterech przemieszczeń węzłowych na każdym tetraedrze. Dla FDM sprawdzany jest zapisany rozkład `eps`.
+
+| Wariant | Dodatni T przed korektą | Ujemny T przed korektą | Wartości oczekiwane |
+| --- | --- | --- | --- |
+| FDM CPU, wariant referencyjny | 30 ppm | 10 ppm | 30 i 10 ppm |
+| FDM GPU, CUDA | **10 ppm** | **30 ppm** | 30 i 10 ppm |
+| FEM CPU | 30 ppm | 10 ppm | 30 i 10 ppm |
+| FEM GPU | 30 ppm | 10 ppm | 30 i 10 ppm |
+
+W `crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs` bilans zawiera `p_drv − p_load`. Most CPU HPC w `native_hpc.rs` przygotowuje ujemne obciążenie. Most CUDA w `elastodynamics_binding.rs` przekazywał dodatnie T do kerneli, które dodają oba wkłady. Zmiana dotyczy tylko statycznego naprężenia zewnętrznego. Niezależne źródła falowe zachowują znak. Błąd bez obciążenia znikał, dlatego wcześniejszy test swobodnej magnetostrykcji G1 nie mógł go wykryć.
+
+### 8.2. Które obciążenia mają sens
+
+| Model wybrany dla etapu | Siła objętościowa | Odkształcenie | Naprężenie |
+| --- | --- | --- | --- |
+| Starszy model jednokierunkowy | Odrzucana | Jedna pozycja | Odrzucane |
+| FDM jednokierunkowe z modułami | Odrzucana | Suma zadanych odkształceń | Odpowiedź materiałowa z rozwiązania `C ε = T` dodawana lokalnie |
+| FEM jednokierunkowe z modułami | Odrzucana | Jedna pozycja i jedno sprzężenie kubiczne | Odrzucane |
+| Małe odkształcenia z rozwiązywaniem przemieszczeń | Tak, po kontroli więzów i wypadkowej | Odrzucane | Tak |
+| Duże odkształcenia z rozwiązywaniem przemieszczeń | Na jednostkę objętości odniesienia | Odrzucane | FDM używa PK2. FEM odrzuca tę kombinację |
+
+W `crates/fullmag-plan/src/mechanics.rs` walidacja uwzględnia rzeczywisty tryb obliczeń po wyborze wariantu widmowego. Etap z jawnym `mechanics="none"` może zachować obciążenia dla następnego etapu. Samo dodanie obciążenia nie włącza modułu sprężystości. Wcześniej wybór pierwszego odkształcenia w modelu starszego typu pomijał kolejne pozycje, a rozwiązywanie przemieszczeń mogło zignorować zadane odkształcenie w FDM. W FEM część błędów wychodziła dopiero przy przekazywaniu danych do solvera.
+
+Dla skończonych odkształceń wkład obciążenia PK2 do pierwszego tensora Pioli wynosi `−F T`. W `backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp` wektor obciążenia stałego zależy od gradientów funkcji kształtu w konfiguracji odniesienia. Używa go także GPU. Dopuszczenie tego przypadku wymaga pochodnej po przemieszczeniu przy składaniu stycznej i testu różnicowego pracy. Ustawienie stałego wektora sił nie realizuje tego kontraktu.
+
+
+## 9. Gdzie można otrzymać pozornie wiarygodny wynik
+
+### 9.1. Przedział krótszy niż 1 fs, P1
+
+W próbie z czasem końcowym 0,5 fs, krokiem wyjściowym 0,5 fs i materiałem neo-Hooke’a zapisano stan początkowy. FDM CPU, FEM CPU i FEM GPU zwróciły powodzenie, po którym ostatnim czasem w tabeli było dokładnie zero. FDM GPU zgłosił błąd. Pomiar dotyczy ścieżek czysto sprężystych. Nie dowodzi takiego zachowania w każdym sprzężonym integratorze.
+
+W `dispatch.rs` oraz obu sterownikach FDM warunek zakończenia uwzględniał `1e-15 * max(1, abs(t_end))`. W interesującej skali czasu jest to stała jedna femtosekunda. Ten sam rodzaj tolerancji przy odczycie zegara mógł pominąć kolejną próbkę. Dla drgań sprężystych z okresem 10 ps różnica zaledwie 0,5 fs może się wydawać mała. Dla symulacji składającej się wyłącznie z takiego kroku pominięto całe obliczenie.
+
+W [harmonogramie](../../crates/fullmag-runner/src/schedules.rs) funkcja `next_elastic_step` wyznacza krok z różnicy pomiędzy końcem a chwilą bieżącą. Domknięcie do zadanej chwili w pobliżu kroku nominalnego dopuszcza jedynie błąd zaokrąglenia ograniczony również względem rozmiaru kroku. Krok, po którym czas nie rośnie, przerywa obliczenie z diagnostyką. Funkcja `elastic_due_through` odpowiada za porównanie terminów zapisu. Test kontroluje też resztę 0,5 fs po 200 fs, brak dodatkowego kroku w chwili końcowej i cztery kolejne interwały zapisu.
+
+### 9.2. Kryterium zatrzymania Newtona, P1
+
+Wartość `newton_atol = 0` jest poprawna w DSL, ProblemIR i planerze. Jej konkretne znaczenie to dopuszczenie przez kryterium absolutne jedynie dokładnego zera residuum. Równolegle działa próg względny. Brak wartości uruchamia domyślną tolerancję `1e-12`. Na wejściu FDM CUDA oraz w adapterze i solverach FEM CPU/GPU porównanie `> 0` zastępowało jawne zero domyślnym progiem. Zmiana samego adaptera nie wystarczała. W drugim miejscu solver ponownie wybierał domyślną wartość.
+
+Kontrprzykład można zaprojektować bez znajomości wyniku numerycznego. Ściana o wymiarach 4 nm na 4 nm pod nominalną trakcją 50 kPa przenosi 0,8 pN. W FEM początkowa norma sił na swobodnych stopniach może być mniejsza od domyślnego 1 pN. Przy zerowym przemieszczeniu otrzymalibyśmy jednak `Pzz = 0`, co oznacza błąd 100%. Przypadek `check_zero_atol` wymaga odzyskania zadanej trakcji z każdego zapisanego punktu z błędem względnym poniżej `1e-6`.
+
+Dodatnia tolerancja ma zależny od dyskretyzacji sposób skalowania. FEM stosuje próg dla normy sił w N. W FDM próg mnożony jest przez `min(1, A_min)`, gdzie używa się liczbowej wartości najmniejszej powierzchni ściany komórki w m², a w płaskim stanie naprężenia powierzchni komórki w płaszczyźnie. Zmiana rozmiaru komórki zmienia więc także ten próg. Zachowano regułę skalowania dla dodatnich wartości i opisano ją przy polu w edytorze. Przy porównywaniu backendów należy porównywać także błąd mierzalnych wielkości fizycznych.
+
+### 9.3. Jak odróżnić wybór GPU od wykonania operatora
+
+Dla obliczenia bez magnetyzacji nie ma kroku LLG, który zwykle zamyka pomiar. Samodzielna ścieżka FEM GPU zwracała wynik ze znacznikiem `fem_native_gpu` bez wykazu wykonanych operatorów. Włączono rejestrowanie dla `fullmag_fem_backend_solve_mech_quasistatic_v1` i `fullmag_fem_backend_step_mech_only_v1`. Przed krokiem ustala się wymagane operatory, a w trakcie kroku zapisuje wywołania wykonane na urządzeniu. Kontrola odrzuca m.in. niezgodność masek obliczeń, nieoznaczony operator, obliczenie na hoście poza przyjętym kontraktem i brak wykonanego kroku. Liczba zatwierdzonych kroków musi zgadzać się z liczbą kroków solvera.
+
+Jeżeli Newton stwierdzi równowagę przed pierwszą poprawką, nie zaszło rozwiązanie liniowe. Nadal wymagane jest potwierdzenie złożenia prawej strony i projekcji. Rozliczenie sprawdza każdą próbę osobno. Samo zsumowanie bitów po całym przebiegu ukryłoby brak operatora w jednym z kroków. W G1 osobno potraktowano początkową równowagę minimizatora. Obowiązuje tam dowód obliczenia pól i redukcji. Dla FDM test G13 wymaga obecności operatora mechanicznego, więc zgodność dwóch masek dotyczących wyłącznie magnetyzacji nie wystarcza.
+
+Wynik licznika `hot_loop_compute` dotyczy transferów zaklasyfikowanych jako obliczeniowe w pętli. Przykładowo odczyt kilku skalarów sterujących zbieżnością, synchronizacja przy wyjściu z kroku i transfer wyniku do zapisu mają inną rolę. Wniosek o całkowitym braku komunikacji host–GPU wymagałby dodatkowego śladu z profilera.
+
+### 9.4. Odczyt tensora i niezależność porównania
+
+Historyczny skrypt wyliczał `P33` jako iloczyn zmierzonego wydłużenia i `S33`. Taki rachunek pozwala kontrolować zależność materiałową, ale nie wykrywa błędu osobnego eksportu PK1. [G13.3b](../../examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py) sprawdza teraz równocześnie wydłużenie z przemieszczenia, odczyt E, S i P, równanie `P33 = λ S33` przy rozciąganiu osiowym, zgodność z przyłożoną trakcją oraz całkę energii. W próbie obróconej o 90° porównuje także energie. Wniosek o obiektywności przy dowolnym obrocie wymaga rachunku dla pełnego tensora.
+
+Istnieją dwa formaty rozmieszczenia liczb. Przykładowo dwie trójki `[1,2,3]` i `[4,5,6]` w zapisie komponentowym dają `[1,4,2,5,3,6]`. Proste podzielenie takiego bufora na kolejne trójki miesza punkty. Poprzedni czytnik G13 sprawdzał układ tylko dla pól magnetycznych. Testy obejmują dwa różne punkty i 3, 6 oraz 9 składowych. Przy jawnym `soa_component_major` czytnik transponuje komponenty, a przy historycznym zapisie mechaniki punkt po punkcie zachowuje kolejność. Zapis `state.zarr` z osiami `sample, value` oraz tablice `fields/*.zarr` z osiami `sample, component, cell` trzeba rozróżniać na podstawie metadanych. Test syntetyczny odczytu nie oznacza, że wszystkie archiwa historyczne były błędne.
+
+### 9.5. Edycja pojedynczego pola
+
+Klawisz Enter w edytorze liczby mógł zatwierdzić wartość dwa razy, gdy po obsłudze klawiatury następowała utrata fokusu. Escape mógł uruchomić zatwierdzenie anulowanej wartości. Sprawdzono liczbę wywołań edycji dla obu zdarzeń. W opisach obciążeń sceny zachowywane są adnotacje `source` i `metadata`. Eksport do ścisłego typu `MechanicalLoad` pomija te dwie adnotacje, a pola fizyczne niezgodne z rodzajem obciążenia wciąż powodują błąd.
+
+## 10. Ustawienia zależne od solvera i granice formularzy
+
+W czasie drugiego przejścia przez parametry w `MechanicalRuntimePolicy` znalazłem jeszcze dwie decyzje o znaczeniu numerycznym. W części starszych przykładów ich wartości były dopisywane bezpośrednio do słownika `problem_meta.runtime_metadata.mechanical_policy` po wyeksportowaniu skryptu.
+
+| Parametr | Efekt | Warunek dostępności i kontroli |
+| --- | --- | --- |
+| `rho_inf` | Promień spektralny metody uogólnionej α w granicy wysokich częstotliwości. Mniejsza wartość silniej tłumi szybkie mody numeryczne | Run z elastodynamiką FEM i schematem uogólnionej α. Zakres domknięty od 0 do 1. Brak wartości daje 0,8. Zero jest pełnoprawnym ustawieniem. Wartość 1 przydaje się w teście zachowania energii bez strat materiałowych. |
+| `mechanical_layout` | Opcjonalna siatka Lebiediewa z czterema przesuniętymi podsiatkami | Przestrzenna siatka referencyjnego FDM CPU, małe odkształcenia, równowaga lub dynamika Verlet. Ograniczenia obejmują m.in. warstwy pochłaniające, szum, trakcję i piezoelektryczność. Automatyczny dobór pozostaje domyślny. |
+| `max_picard_iterations` | Historyczne pole wewnętrzne, domyślnie 50 w quasi-statyce | W FDM CUDA i CPU HPC most używa `max(500, n)` przy ustaleniu limitu solvera liniowego. W FDM CPU reference samo przypisanie do struktury nie dowodzi wpływu na pętlę. W badanym przepływie FEM nie znaleziono odpowiadającego ograniczenia iteracji. Edytor nie oferuje tej liczby jako wspólnego limitu Picarda. |
+| Wiele siatek lub kolejność aproksymacji | Dobór zależy od siatki, ściśliwości i realizacji | Przy standardowej jednej warstwie mechanicznej FDM kondensuje stan naprężenia. Mieszana postać u–p, rząd przemieszczenia i przestrzeń ciśnienia w FEM są konsekwencją wybranego problemu. |
+
+Dla uogólnionej α wzory w `mechanical_state.cpp` dają `αm = (2ρ∞ − 1)/(ρ∞ + 1)` i `αf = ρ∞/(ρ∞ + 1)`. Przy `ρ∞ = 1` oba współczynniki wynoszą 1/2. Przy `ρ∞ = 0` otrzymujemy odpowiednio −1 i 0. Utrata zera zmienia dyskretny model tłumienia. Nie wolno dopasowywać materiałowej stałej strat do symulacji bez sprawdzenia tego ustawienia, kroku i zależności wyniku od zagęszczenia siatki.
+
+W tym zakresie rozróżniam parametry modelu fizycznego, jawne opcje metod numerycznych i wewnętrzne parametry planu. Odpowiedź na pytanie o kompletność formularzy w stanie wejściowym jest przecząca. Po zmianach nadal istnieją funkcje Pythona i wybory wewnętrzne, których edycja z poziomu formularza nie ma kontraktu. Przykładami są funkcje przestrzenne definiowane kodem użytkownika oraz dostrajanie wewnętrznych metod uwarunkowania wstępnego. Występowanie klucza w zserializowanym planie nie daje samo w sobie użytkownikowi niezależnego stopnia swobody.
+
+## 11. Narzucone przemieszczenie, skala błędu i rozpraszanie energii
+
+### 11.1. Ruch podpory przy zerowej sile objętościowej, P1
+
+Dla sześcianu o boku 40 nm można zadać wydłużenie na górnej ścianie. Płaszczyzna dolna jest unieruchomiona, a ściany boczne ograniczają składowe normalne. Jeśli `ε = ΔL/L`, to `Fzz = 1 + ε` i składowa osiowa tensora Greena–Lagrange’a ma wartość `Ezz = ε + ε²/2`. Jest to test naprężenia wywołanego ruchem brzegu, niezależny od sposobu przyłożenia siły w teście trakcji.
+
+| Wielkość zadana | Oczekiwanie | Obserwacja przed naprawą na wersji `e503a64352c834af9a9981ab47b5c5d051a04967` |
+| --- | --- | --- |
+| 1 ppm, czyli 40 fm | `Ezz = 0,0000010000005` | FEM CPU i GPU zwracały zero. FDM spełniał warunek z dokładnością względną lepszą niż `4e-11`. |
+| 10%, czyli 4 nm | `Ezz = 0,105` | FEM CPU przerwał próbę. Certyfikat układu liniowego zgłosił residuum względne `3,150313e8`. |
+| Skrócenie o 120% | Ujemny jakobian, przerwanie obliczeń | FEM CPU zgłosił residuum `2,156586e9`. Przyczyna przerwania nie potwierdzała wykrycia odwróconego elementu. |
+
+Pierwszy błąd wiązał się z testem przemieszczenia na brzegu. Gdy porównaniem rządzi jeden metr, próg `1e-13` dopuszcza błąd 100 fm. Zadany ruch 40 fm mieści się w nim w całości. Po zmianie skala pochodzi od przemieszczenia zadanego w bieżącym przyroście. W wersji CPU uwzględnia też normę bieżącego rozwiązania, aby nie żądać idealnego zera po obrocie układu więzów.
+
+Drugi błąd dotyczył normowania. Dla swobodnych stopni f i narzuconych c równania mają postać `Kff uf = bf − Kfc uc`. Nawet przy `bf = 0` prawa strona po eliminacji może być duża. Zestawienie błędu zaokrąglenia w liczniku z początkowym zerem i stałą `1e-30` w mianowniku tworzyło olbrzymie liczby. Certyfikacja uwzględnia teraz wymuszenie spowodowane przez narzucony ruch. Nadal sprawdza się pierwotne równania równowagi na swobodnych stopniach, po przejściu do lokalnej bazy dla ukośnych prowadnic. Wyznaczenie dodatkowego iloczynu macierzy przez wektor jest potrzebne tylko przy niezerowym przemieszczeniu.
+
+Odpowiednie miejsca implementacji to [solver FEM CPU](../../backends/fem/cpu/mfem/mechanics/quasistatic_mechanics.cpp) i [stan solvera FEM GPU](../../backends/fem/gpu/cuda/mechanics/mechanical_state.cpp). Test negatywny wymaga rozpoznanej diagnostyki odwrócenia. Ogólny błąd Newtona lub słowo „inversion” w nazwie pliku nie może poświadczać wyniku. Dla FEM sprawdzane są też `green_lagrange_active`, liczba iteracji i residuum odczytane z biblioteki natywnej. Mała liczba iteracji jest obserwacją. Do stwierdzenia kwadratowej zbieżności potrzebny jest ciąg błędów kolejnych iteracji.
+
+### 11.2. Ten sam profil ABL, różne całkowanie, P1
+
+Próba kontrolna wykorzystuje impuls na końcu pręta neo-Hooke’a o długości 40 nm. Przy przeciwległym końcu umieszczono warstwę pochłaniającą o szerokości 30 nm i rampie 20 nm z profilem `smootherstep` i parametrem projektowym `target_reflection = 0.1`. W 99 próbkach od chwili późniejszej niż 1,1 czasu trwania impulsu porównano sumę energii kinetycznej i sprężystej. Iloraz ostatniej i pierwszej energii wynosił `3,9047462e-5` na FDM CPU i `3,7141617e-5` na FDM CUDA. To względna różnica około 5,1% względem GPU. Obie realizacje FEM dawały `4,6942519e-4`. Po wyłączeniu tłumienia takiej rozbieżności pomiędzy procesorami tego samego modelu nie było.
+
+Dla kroku prędkości `h = Δt/2` i lokalnej szybkości tłumienia `γ` oznaczmy `x = hγ`. Bez siły przyrostowej [FDM CPU](../../crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs) mnożył prędkość przez `1/(1+x)`, a [CUDA](../../backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu) przez `(1−x/2)/(1+x/2)`. Przy `x = 0,1` daje to odpowiednio 0,909091 i 0,904762. Wyższa energia końcowa CPU jest zgodna z kierunkiem tego efektu. W obu półkrokach zastosowano wspólną regułę Cranka–Nicolsona, również dla dodatkowych stopni swobody na interfejsie. Wymuszenie termiczne zachowuje dotychczasowe miejsce w liczniku.
+
+W regresji porównywane są czasy próbek i maksymalna różnica całego przebiegu energii odniesiona do maksymalnej energii po impulsie. Granica wynosi `1e-8` w obrębie jednej metody przestrzennej. To badanie wykrywa różnice całkowania i brak działania warstwy. Współczynnik odbicia wymaga rozdzielenia fali padającej i odbitej, okien czasowych dobranych do prędkości oraz określenia pasma i kąta padania. Z samego ilorazu energii nie wynika osiągnięcie projektowej wartości 0,1.
+
+## 12. Liczniki kroków i koszt obserwacji
+
+### 12.1. Trzy liczby, których nie należy utożsamiać
+
+1. **Stan początkowy** ma numer 0 i należy do szeregu czasowego. Umożliwia odtworzenie warunku początkowego i policzenie zmiany energii.
+2. **Liczba akceptowanych kroków dynamiki** opisuje liczbę przejść do następnego stanu. W próbie G13.3c odcinek 102,9085586 ps przy nominalnym kroku FDM 68,60570572 fs obejmuje 1500 przejść. Dla FEM przy kroku 228,6856857 fs jest ich 450.
+3. **Zapis pola** zależy od wybranej częstotliwości. W tej próbie wybrano dwa pola i 114 chwil, czyli 228 zapisów. Zmiana liczby pól nie powinna zmieniać czasu rozwiązania równania w sensie fizycznym. Może istotnie wydłużyć czas oczekiwania na pliki.
+
+W [zapisie archiwum](../../crates/fullmag-runner/src/artifacts.rs) `accepted_solver_steps` korzystał z długości listy próbek. W starszym przebiegu otrzymano 1501 i 451. Ostatnie wiersze `scalars.csv` zawierają odpowiednio `step = 1500` i `step = 450`. Zapis wykonania FEM GPU dodatkowo zawiera `accepted_step_count = 450`. Rozróżnienie dotyczy czystej dynamiki mechanicznej. Statyczne rozwiązanie w chwili zerowej dostaje numer 1, ponieważ wymagało rozwiązania równania równowagi.
+
+### 12.2. Zliczanie transferów CUDA, P2
+
+Przykład FDM GPU pokazał 18 352 356 synchronizacji odczytów sterujących i 367 047 120 bajtów w kierunku CPU. Przy 1500 krokach te liczby były sygnałem do sprawdzenia sposobu agregowania. Pełne wektory w pętli obliczeniowej miały oddzielne liczniki. Liczba wywołań przypisana do zapisu pól wynosiła 228, a objętość tego transferu 65 664 bajty.
+
+W [kontekście FDM](../../backends/fdm/include/context.hpp) pola obiektu `Context` opisują pojedynczą próbę. Pola `ExecutionReceiptState` przechowują sumy dla przebiegu. Destruktor `ReceiptSolverPhaseGuard` dodaje do nich stan lokalny. W [C API](../../backends/fdm/api/c_api.cpp) dwie ścieżki samodzielnej mechaniki rozpoczynały próbę bez wyzerowania licznika lokalnego. Dla stałego kosztu k i n kroków prowadzi to do sumowania `k + 2k + ... + nk = kn(n+1)/2`. Dodatkowe odczyty wykonane poza krokiem mogą jeszcze zmieniać ten wynik. Zmiana dotyczy wyłącznie statystyki. Nie wynika z niej przyspieszenie kernela.
+
+### 12.3. Odtworzenie błędu na krótkich odcinkach
+
+Poniższy eksperyment zmienia wyłącznie chwilę końcową. Wszystkie próby kończą się przed pierwszym zapisem okresowym. Przebiegi wykonano dla FDM CUDA w podwójnej precyzji. Przed poprawką widać ponowną akumulację, a w próbach 4 i 8 niewielkie dodatkowe odchylenie.
+
+| Zadane kroki | Zarejestrowane kroki przed poprawką | Odczyty sterujące GPU → CPU w B | Synchronizacje |
+| --- | --- | --- | --- |
+| 1 | 2 | 400 | 20 |
+| 2 | 3 | 1120 | 56 |
+| 4 | 5 | 3616 | 183 |
+| 8 | 9 | 12256 | 615 |
+
+Dla kroku `6,860570571856875e-14 s` wyrażenie `(4dt − 3dt)/dt` obliczone w FP64 daje `1,0000000000000002`. Funkcja wybierająca liczbę podkroków bierze sufit tego ilorazu, więc zamiast jednego kroku wykonywała dwa krótsze. To zmienia także wynik całkowania. Rozdzielono długość kroku przekazywaną solverowi od czasu końcowego raportowanego przez zegar. Przy korekcie błędu zaokrąglenia pierwszy parametr jest ograniczony od góry przez krok nominalny. Reguła nie zaokrągla do zera rzeczywistych reszt ani nie zmienia dopuszczalnej wartości CFL. Regresja sprawdza krok wprost, liczniki dla 1, 2, 4 i 8 kroków oraz zgodność metadanych z końcem przebiegu dla obu metod przestrzennych.
+
+### 12.4. Jak interpretować czasy
+
+Poniższe wartości dotyczą pojedynczej próby bez ABL w wersji `e503a64352c834af9a9981ab47b5c5d051a04967`. Pierwszą kolumnę czasową odczytano z `performance/summary.json`, pole `elapsed_monotonic_ns`. Drugą pobrano z `metadata.json`, pole `artifact_pipeline.field_snapshot_writer_wall_time_ns`. Potok zapisu działa współbieżnie. Odjęcie tych wartości nie daje wiarygodnego czasu samych obliczeń.
+
+| Realizacja | Czas rejestracji przebiegu [s] | Czas zapisów pól [s] | Przejścia w czasie | Zapisy pól |
+| --- | --- | --- | --- | --- |
+| FDM CPU reference | 1,458 | 1,252 | 1500 | 228 |
+| FDM CUDA | 9,133 | 1,462 | 1500 | 228 |
+| FEM CPU | 2,139 | 1,407 | 450 | 228 |
+| FEM CUDA | 3,477 | 1,427 | 450 | 228 |
+
+Ten bardzo mały przykład jest niekorzystny dla GPU. Nie należy dobierać na jego podstawie sprzętu dla większych symulacji. W diagnostyce FDM warto osobno zmierzyć odczyty skalarów sterujących, liczbę wywołań kerneli na krok i wielkość podkroków. Dla CPU koszt zapisu zasłania część korzyści z ograniczenia alokacji podczas montażu. Do badania optymalizacji montażu potrzebny jest dodatkowy przebieg ze znacznie rzadszym zapisem, z tą samą liczbą kroków, tolerancją i zadaniem. W obliczeniach porównawczych należy zachować minimum jeden przebieg z zapisem diagnostycznym.
+
+## 13. Wyniki po poprawkach modelu
+
+Zestaw G1 obejmuje pięć wariantów różniczkowania na każdej z czterech realizacji. Sprawdzono postać kubiczną, wariant heksagonalny ze wszystkimi współczynnikami i oddzielnie z zaburzeniem B₄, wariant trygonalny z C₁₄ oraz obrót osi z wkładem rotacyjnym. Dodatkowe próby sprawdzają równowagę swobodnej bryły, mody bryły sztywnej i obciążenia obu znaków. W wersji `e503a64352c834af9a9981ab47b5c5d051a04967` przeszło 36 kontroli. Każde z ośmiu wymuszeń o niezerowym znaku dało właściwy kierunek i wartość odkształcenia. Odczytywane są archiwa i decyzje wykonania, w tym miejsce obliczeń GPU.
+
+W wersji `76f3afebab4afebddcbfb5d4b13bc64ca43c7c24` testy [G13.3](../../examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py) dały 22 pozytywne wyniki. Zarejestrowano 76 skrótów archiwów. Jedna z kontroli obejmuje 12 niezależnych prób odrzucenia. Obejmuje to cztery przypadki wymuszonego odwrócenia oraz osiem niedozwolonych konfiguracji planera. Nie należy dodawać tych dwunastu do dwudziestu dwóch jako kolejnych grup testów.
+
+| Mierzona wielkość | FDM CPU | FDM CUDA | FEM CPU | FEM CUDA |
+| --- | --- | --- | --- | --- |
+| Maksymalny względny błąd Ezz przy zadanym ruchu 1 ppm | 3,78e-11 | 0 | 2,22e-16 | 4,44e-16 |
+| Maksymalny względny błąd Ezz przy zadanym ruchu 10% | 6,66e-15 | 2,22e-16 | 4,44e-16 | 4,44e-16 |
+| Maksymalny względny błąd P33 przy wymuszeniu siłowym | 1,77e-13 | 1,77e-13 | 1,77e-13 | 1,77e-13 |
+| Maksymalny względny błąd energii przy wymuszeniu siłowym | 2,66e-13 | 2,65e-13 | 2,66e-13 | 2,66e-13 |
+| Dryf energii po impulsie bez tłumienia | 7,69e-5 | 7,69e-5 | 2,39e-4 | 2,39e-4 |
+| Energia końcowa względem początku odcinka swobodnego z ABL | 3,71416e-5 | 3,71416e-5 | 4,69425e-4 | 4,69425e-4 |
+
+Maksymalna różnica przebiegów energii CPU/GPU z ABL po normalizacji wyniosła `1,13e-15` dla FDM i `1,45e-15` dla FEM. Dla sztywnego obrotu największa bezwzględna składowa E wyniosła `8,88e-16`. W wymuszeniu siłowym przetestowano łącznie 48 kombinacji modelu, rozciągnięcia i realizacji. Wymagały one maksymalnie pięciu iteracji w odczytanej diagnostyce FEM. Sonda FDM wykazała do czterech iteracji we własnym zadaniu kontrolnym. Zero w tabeli oznacza dokładną zgodność zapisywanych liczb w tym konkretnym porównaniu. Nie oznacza braku błędu dyskretyzacji w innym zadaniu.
+
+Wyniki dynamiki bez magnetyzacji nie uprawniają do przypisania pełnego parytetu magnetoelastyki przy dużych deformacjach. Próby G1 badają sprzężenie z magnetyzacją w kontrolowanych konfiguracjach, a G13.3 przede wszystkim samą mechanikę skończonych odkształceń. Weryfikacja nowego skończonego prawa magnetostrykcji wymagałaby niezależnego testu obu pochodnych energii przy niezerowych współczynnikach sprzężenia oraz długiego testu wymiany energii.
+
+## 14. Kontrola okna pomocy i pozostałych parametrów modelu
+
+Przejście od definicji oddziaływania do interfejsu ma dwa niezależne etapy. [Katalog menu](../../apps/control-room/src/shared/domain/physics/interactions.ts) wylicza trzynaście identyfikatorów w `BACKEND_INTERACTION_IDS`. [Inspektor](../../apps/control-room/src/modules/inspector/inspectors/objects/physics/PhysicsModuleSpec.tsx) wybiera formularz, miejsce zapisu i osobny opis. Model ma także moduły spoza tej trzynastki, np. piezoelektryczność, szum i warunki okresowe. Samo odczytanie listy identyfikatorów dałoby jednocześnie wyniki fałszywie dodatnie i fałszywie ujemne.
+
+Poniższa kontrola uzupełnia szczegółowe tabele z sekcji 7 i 10. Dla pozostałych oddziaływań obejmuje nazwy parametrów, ich miejsce w edytorze i znaczenie w eksperymencie. Testy solverów opisane w tym raporcie nie kwalifikują osobno transportu, pełnego zbioru metod magnetostatyki ani wszystkich kombinacji tych modułów z ruchem sieci.
+
+| Grupa | Co sprawdzono w kodzie interfejsu | Ryzyko przy interpretacji |
+| --- | --- | --- |
+| Materiał, wymiana | [Material](../../apps/control-room/src/modules/inspector/inspectors/objects/material/materialSections.tsx) udostępnia Ms i tłumienie Gilberta. [Exchange](../../apps/control-room/src/modules/inspector/inspectors/objects/physics/ExchangeAndDmiSpecs.tsx) wskazuje pochodzenie A i prezentuje je w pJ/m. | Włączenie wymiany w badaniu i parametr materiału są różnymi decyzjami. α Gilberta tłumi ruch magnetyzacji. Straty mechaniczne wymagają własnego modelu. |
+| DMI | Wspólna karta wymiany i DMI zawiera współczynniki powierzchniowy, obrócony i objętościowy w mJ/m² oraz normalną dla wariantu międzyfazowego. | Dla pochodnej przestrzennej magnetyzacji stała ma wymiar J/m² także w objętości. Normalna DMI i normalna używana przy pochyleniu powierzchni pełnią odmienne funkcje. |
+| Zeeman, anizotropia jednoosiowa i kubiczna | [Karta parametrów](../../apps/control-room/src/modules/inspector/inspectors/objects/physics/AnisotropyAndZeemanSpecs.tsx) edytuje wektor B, Ku1, Ku2 i oś, Kc1…Kc3 oraz kierunki krystaliczne [100] i [010]. Wartości wyświetlane są domyślnie w mT i kJ/m³. | Pole B i pole H mają inne jednostki. Parametry Ku1 i Ku2 zależą od przyjętej postaci energii. Osie anizotropii i obrót tensora sprężystości trzeba sprawdzić w układzie laboratoryjnym. |
+| Demagnetyzacja, sprzężenie obiektów | [Realizacja i złącza](../../apps/control-room/src/modules/inspector/inspectors/objects/physics/DemagAndCouplingSpecs.tsx) rozróżniają metodę, parę końców, wybór powierzchni, model i stan dopuszczenia. | Wybór metody zależy od dyskretyzacji. Zapis intencji sprzężenia nie przesądza o jego wykonaniu. |
+| Prąd, pole Oersteda i momenty spinowe | Oddzielne inspektory [transportu](../../apps/control-room/src/modules/inspector/panels/transport/CurrentTransportPanel.tsx), [pola Oersteda](../../apps/control-room/src/modules/inspector/panels/transport/OerstedFieldPanel.tsx) i [momentów](../../apps/control-room/src/modules/inspector/inspectors/objects/transport/SpinTorqueCoreSections.tsx) rozróżniają obszar, typ źródła, wiązanie do rozwiązania prądu, geometrię przewodu i wymuszenie czasowe. | Ampery i A/m² dotyczą innych danych. Pole elektryczne w płytce piezoelektrycznej wymaga odpowiednich elektrod i odniesienia potencjału. |
+| Termika i periodyczność | [Karta termiczna i PBC](../../apps/control-room/src/modules/inspector/inspectors/objects/physics/ThermalAndTransportPhysicsSpecs.tsx) udostępnia temperaturę, ziarno, kierunki periodyczne, wariant oddziaływania magnetostatycznego i liczbę obrazów. | Parametry periodyczności pola magnetostatycznego nie opisują mechanicznych więzów na ścianach bryły. |
+| Modelowanie i próbkowanie | [Badanie](../../apps/control-room/src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx) zawiera integrator i tryb kroku. [Run](../../apps/control-room/src/modules/inspector/inspectors/study/stages/RunStageSpec.tsx) wiąże czas, przebiegi pól, zapis tabel i pól wynikowych. | Konfigurację mechaniczną z sekcji 10 trzeba uzgodnić z nadrzędnym krokiem. Zwiększenie częstotliwości zapisu zmienia próbkowanie wyjścia, samo nie zapewnia stabilności integracji. |
+
+### 14.1. Przenoszenie stałych anizotropii z publikacji
+
+Dla `q = m · u` referencyjna [implementacja FDM](../../crates/fullmag-engine/src/fdm/cpu/fields.rs) i [konwencja publiczna](../../public_docs/site/physics/interactions/anisotropy/uniaxial.md) stosują `w = −Ku1 q² − Ku2 q⁴`. Poprzedni opis [klasy Pythona](../../packages/fullmag-py/src/fullmag/model/energy.py) wskazywał `A sin²θ + B sin⁴θ`. Konstruktor i `to_ir` przekazują podane liczby bez przeliczania. Z podstawienia `sin²θ = 1 − q²` wynika `Ku1 = A + 2B`, `Ku2 = −B` oraz stałe przesunięcie energii o `A + B`.
+
+Przy `A = 100 kJ/m³` i `B = −75 kJ/m³` wprowadzamy `Ku1 = −50 kJ/m³` i `Ku2 = 75 kJ/m³`. Dla `q = 0` różnica obu postaci wynosi 25 kJ/m³, dla `q = 1` również 25 kJ/m³. Bez przeliczenia dodatkowe minimum stożkowe przy `q² = 2/3` zmieniłoby stan równowagi i punkt wyjścia dla obliczeń fal. Skorygowano opis w Pythonie i w pomocy dla tego modułu. Wartość `2(Ku1 + 2Ku2)/Ms` w interfejsie odpowiada polu anizotropii wzdłuż dodatniej osi przy `q = 1`. W dowolnym stanie współczynnik wzdłuż osi wynosi `(2Ku1 q + 4Ku2 q³)/Ms`.
+
+### 14.2. Obrót kryształu i pomoc kontekstowa
+
+Formularz sprężystości pokazywał m.in. lepkość, warstwę pochłaniającą i wybór kinematyki, ale pomoc opisywała tylko część stałych. Pomoc dla prawa sprzężenia wyświetlała Pa przy polach w MJ/m³ i nie rozróżniała funkcji B₂ w dwóch prawach. Piezoelektryczność wpadała do opisu ogólnego bez parametrów. [Zaktualizowana pomoc](../../apps/control-room/src/modules/inspector/inspectors/objects/physics/physicsModuleHelp.ts) obejmuje wszystkie trzy moduły, rozdziela tłumienie materiałowe, kąpiel i pochłanianie, podaje jednostkę wprowadzanej wielkości oraz opisuje orientację.
+
+[Walidator IR](../../crates/fullmag-ir/src/validation.rs) wymaga zgodności elementów obu jawnych macierzy z dokładnością bezwzględną `1e-12`. [Planer](../../crates/fullmag-plan/src/mechanics.rs) dziedziczy orientację sprężystości, jeśli nie ma osobnego obrotu modułu piezoelektrycznego. Gdy obrót podano tylko w piezoelektryczności, dotyczy on tensorów elektrycznych. Jeśli celem jest obrót całego kryształu, należy zadać orientację w materiale i sprawdzić wspólne osie. Teraz można też skasować wyłącznie nadpisanie piezoelektryczne. Ponowne włączenie zaczyna od aktualnej orientacji sprężystości. Niespójność obrotów i brak dodatniej określoności przenikalności mają odrębne komunikaty.
+
+## 15. Odbiór zmian i powtarzalność
+
+### 15.1. Który kod wykonano
+
+Końcowy pakiet natywny zbudowano z czystego commita `63ad30144b27f2adf7fad65cfd2c216b60d829f4`. Po tym buildzie zmieniły się jeszcze opisy, kontrolki interfejsu oraz skrypty walidacyjne. Nie zmieniano implementacji solverów Rust, C++ ani CUDA. Skrypt G13.3 wykonano przed wydzieleniem wspólnego czytnika archiwów. Sprawdzono drzewa składniowe wszystkich 78 funkcji przed wydzieleniem i po nim, z uwzględnieniem dodanej pozycji telemetrii piezoelektrycznej. Zestaw G12.1 korzystał już z wydzielonego czytnika. Dodatkowe kontrole przebiegów czasowych i sprzecznych oznaczeń w wynikach widmowych G12 mają testy jednostkowe.
+
+| Element | Identyfikator lub wynik |
+| --- | --- |
+| Grupa Compose | `fullmag-worktree-magnetoelastic-audit-20261215-9d026046922c4ce8`, port lokalny 3479, źródła tylko do odczytu, oddzielny zapis wyników w `examples` |
+| Urządzenie i kompilacja | NVIDIA GeForce RTX 4080 SUPER, CUDA `89-real`, profil `backend-dev`, kompilacja 661,562 s |
+| Budowa i uruchomienie | `c30e8e6fa74e4ee595700ebaeef2f3ce` i `e8814c1a5bd04cd1a17c41b20eb56abb`. Model interfejsu oczekiwał w `waiting_for_solve` z zerową liczbą kroków. Eksperymenty wykonano osobno w tym samym kontenerze backendu. |
+| SHA-256 źródeł pakietu | `aeac221be5672093e477388039a1478b77415c93064061701e26df9f8ab26cfd` |
+| SHA-256 potwierdzenia budowy backendu | `82ed01d3d0367132f034b1b48cdda34739d47a47fcaa356899a1622631b1922b` |
+| `libfullmag_fdm.so.0` | `bc8baaebe097307050f9d40f5192f75b348286bab1393ee2ac31d4aa09b7ea1d` |
+| `libfullmag_fem.so.0` | `ac9a9079ee041a24a762c885a4b7419f648867fc166ac2629bde477d14c12a68` |
+
+Sprawdzono powiązania binarium z obiema bibliotekami z `/opt/fullmag/package/lib` oraz z MFEM 4.10.0, HYPRE 3.1.0, libCEED i cuDSS 0.8.0.10. O miejscu wykonania rozstrzyga dodatkowo zapis rozwiązania w każdym badanym archiwum. Renderowanie w przeglądarce nie dowodzi wykonania CUDA. Recepta `just docker-dev-codegen` po końcowym buildzie odtworzyła typy i specyfikację OpenAPI bez zmian w Git.
+
+### 15.2. Wynik obliczeń
+
+| Próba | Zakres | Wynik |
+| --- | --- | --- |
+| [G1](../../examples/validation/magnetoelastic_g1_variational_fd.py) | 112 archiwów, po 28 na każdą realizację | 36/36 kontroli. Maksymalne błędy względne pochodnych po m i u wyniosły odpowiednio `1,41e-10` i `5,45e-13` po zaokrągleniu w górę. Swobodna bryła dała 20 ppm. Maksymalna względna nadwyżka energii wyniosła `1,011e-29` lub mniej. |
+| [Obciążenia w G1](../../examples/validation/magnetoelastic_uniform_loads.py) | Dwa znaki naprężenia, cztery realizacje | 8/8 w ramach poprzedniego wiersza. Odpowiednio 30 ppm i 10 ppm. Maksymalny bezwzględny błąd odkształcenia poniżej `3,5e-19`. |
+| [G12.1](../../examples/validation/magnetoelastic_g12_piezo_saw.py) | Płytki AlN i ZnO o grubości 80 nm. Wymuszenie napięciem, czujnik przy otwartym obwodzie i elektroda pływająca | 24/24 porównania z modelem jednowymiarowym i 12/12 porównań CPU/GPU. Maksymalny błąd względny `1,17e-14`, największa odczytana norma residuum prawa Gaussa `6,45e-15` po zaokrągleniu w górę. |
+| G12.4 | Sześć przypadków na każdą realizację | 24/24 odrzucone z właściwym rozpoznaniem w jednej zbiorczej kontroli. Obejmuje FP32, przenikalność bez dodatniej określoności, brakujące moduły i niezbilansowany ładunek bez odniesienia potencjału. |
+| G13.3 | 80 archiwów po dodaniu czterech krótkich przebiegów FDM CUDA | 22/22 grupy kontroli, w tym 12 poprawnych odrzuceń. Względna różnica między czterema realizacjami w rozciąganiu do `2,63e-14`. Maksymalne różnice CPU/GPU przebiegów z ABL wyniosły `1,13e-15` w FDM i `1,27e-15` w FEM. |
+| Koniec przedziału 0,5 fs | Po jednym krótkim przebiegu na każdej realizacji | 4/4. Każdy zapis zawiera dwa stany, jeden zaakceptowany krok i ostatni czas `5e-16 s`. |
+
+W G12.1 dla każdego materiału porównano trzy niezależne warunki elektryczne. W pierwszej próbie wymuszono 5 V, w drugiej naprężenie osiowe 100 MPa, w trzeciej ładunek `1e-16 C`. Odczyt dotyczy przemieszczeń, odkształceń, pola i indukcji elektrycznej oraz energii w zakresie właściwym dla danego przypadku. Przed poprawką funkcja `_extract_gauss_residual` przy braku liczby zwracała zero. Odtąd brak, liczba ujemna, wartość logiczna i NaN uniemożliwiają zaliczenie próby. Maksimum z przebiegu czasowego wymaga wartości w każdym wierszu. Nie wolno zastępować całego szeregu ostatnią liczbą z podsumowania. [Wspólny czytnik](../../examples/validation/_mechanical_run_evidence.py) uwzględnia układ składowych wektorów i tensorów, sprawdza wykonanie i wykrywa brak dowodu pracy GPU. W rozpoznaniu widma usunięto możliwość podstawienia żądanego urządzenia przy braku informacji o wykonaniu.
+
+| Kroki zadane i zaakceptowane | Skalary sterujące GPU → CPU w B | Synchronizacje |
+| --- | --- | --- |
+| 1 | 176 | 11 |
+| 2 | 352 | 22 |
+| 4 | 704 | 44 |
+| 8 | 1408 | 88 |
+| 1500 | 264000 | 16500 |
+
+W ostatnim wierszu odczytano liczniki rzeczywistego przebiegu, niezależnie od czterech krótkich prób. Dla tej konfiguracji koszt sterowania na krok jest stały. FEM zarejestrował 450 kroków na CPU i GPU, FDM po 1500. **Nie ma pomiaru przyspieszenia** w warunkach kontrolowanego porównania starego i nowego czasu wykonania. Wynik potwierdza usunięcie podwójnego zliczania i poprawne domknięcie przedziału.
+
+### 15.3. Testy implementacji i przeglądarki
+
+- 232 testy Pythona i 276 podprób w zestawie mechaniki, skryptów i kontraktów uruchamiania. Trzy osobne testy anizotropii oraz 603 porównania transformacji energii i jej pierwszej pochodnej. Zestaw publicznego API objął 11 testów i 8 podprób.
+- 31 testów Rust w `magnetoelastic-contracts` z potwierdzeniem `33562d3f99eb4510928aeefdeaf6fd73`. Dodatkowo 5 testów `magnetoelastic-native-contracts` w `a059d15972fe404fa446ae744312940f` z pakietem zgodnym ze źródłami. Pierwszą próbę tej drugiej kontroli wstrzymała poprawnie różnica w drzewie wejść podczas zapisu nowych wyników. Po przeniesieniu archiwów do katalogu wyników sonda zaakceptowała czysty checkout.
+- 334 testy w 32 plikach frontendu. Po wydzieleniu sekcji orientacji powtórzono 50 testów czterech używających jej zestawów. Przeszły TypeScript, ESLint, reguły architektury i API. React Doctor wskazał osiem ostrzeżeń na wcześniejszych liniach skryptu `verify-airbox-inspector.mjs` dotyczących sekwencyjnych operacji oraz wyszukiwania w tablicach. W zmienionych komponentach aplikacji nie pozostały ostrzeżenia tej kontroli.
+- Próba przeglądarkowa `4380c58b13934f50aeb20b4b630de61e` używała [modelu mieszanego](../../examples/airbox_inspector_mixed.py) i działającego API. Przed poprawką potwierdzenie zmiany nazwy mogło otworzyć dialog o porzuceniu szkicu. Powodem była zmiana etykiety tej samej selekcji. Po poprawce tożsamość węzła DOM, fokus pola notatek i przewinięcie 90 px zachowały się przed wysłaniem, w oczekiwaniu i po odpowiedzi. Zapis i odtworzenie nazwy zwróciły HTTP 200, rewizje 10 i 11. Zmierzono 29 żądań, zero naruszeń. Sprawdzono też odświeżenie korzenia Airbox oraz obecność trzech kontrolek obciążeń z jednostkami i konwencją ścinania. Późniejsze rozszerzenie okna pomocy i edytora osi sprawdzono w DOM oraz kontrolą typów. Nie wykonano interaktywnego zapisu każdej kombinacji materiału i schematu.
+- **Osobne ograniczenia.** Starszy pełny scenariusz jakości Airbox `11776b475ddf49899f12f7080448852c` zatrzymał się na oczekiwaniu na wycofany selektor i wiersz `Inspector kind`. Kontrola jakości siatki tym skryptem pozostaje `NOT VERIFIED`. Szerszy zestaw zgodności modułów Pythona miał 163 poprawne testy i jeden błąd w `test_script_builder_package_compat.py:281`. Funkcja `_fdm_default_cell_from_grid_shape` importuje `_build_shape` z `script_builder.direct_problem`. Naruszenie reguły zależności istniało przed zmianami. Nie zmieniano tu warstwy budowania kształtów. Pełny zestaw hostowy nie stanowi podstawy kwalifikacji, m.in. z powodu różnic wersji Pythona i dostępności zarządzanego CLI.
+
+### 15.4. Odtworzenie i granice wniosków
+
+W grupie Docker przypisanej do badanego checkoutu potrzebny jest działający backend z właściwym pakietem, `FULLMAG_BIN` wskazującym na `/opt/fullmag/package/bin/fullmag-bin`, źródłami Python z `packages/fullmag-py/src` i zapisem w nowym katalogu pod `/opt/fullmag/script-output`. Przed uruchomieniem należy zarezerwować osobny katalog wynikowy. Skrypty używają stałych nazw przypadków. Powtórzenie w istniejącym katalogu grozi zastąpieniem archiwów. Polecenia poniżej dotyczą środowiska backendu i katalogu źródłowego. Zmienna `OUT` oznacza nowo utworzony, pusty katalog.
+
+```sh
+set -eu
+OUT=$(mktemp -d /opt/fullmag/script-output/magnetoelastic-XXXXXXXX)
+export FULLMAG_BIN=/opt/fullmag/package/bin/fullmag-bin
+export PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/source
+python3 -B examples/validation/magnetoelastic_g1_variational_fd.py --out-dir "$OUT/g1" --json-out "$OUT/g1.json"
+python3 -B examples/validation/magnetoelastic_g12_piezo_saw.py --pillar g12_1 --out-dir "$OUT/g12_1" --json-out "$OUT/g12_1.json"
+python3 -B examples/validation/magnetoelastic_g12_piezo_saw.py --pillar g12_4 --out-dir "$OUT/g12_4" --json-out "$OUT/g12_4.json"
+python3 -B examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py --pillar g13_3 --out-dir "$OUT/g13_3" --json-out "$OUT/g13_3.json"
+```
+
+Na hoście WSL w katalogu `results/magnetoelastic-audit-20261215` skonfigurowanego storage są dwie końcowe grupy wyników. Zawierają wejścia `.problem.json`, sąsiednie skrypty `.py`, archiwa `.zarr`, zapisy pomiarów i manifesty. Sprawdzono składnię 220 skryptów odtworzeniowych, skróty ich wejść i drzew wynikowych. Nie wykonano ponownie wszystkich skryptów odtworzeniowych. Archiwa zachowano poza repozytorium.
+
+| Podkatalog | Symulacje | SHA-256 pliku `replay_manifest.json` |
+| --- | --- | --- |
+| `final-aeac221be567` | 112 prób G1, 24 płytki G12.1 i 4 krótkie odcinki | `7300a210fb38c8cf57946dfe9cdd773a44838c83ed4d11098301d0d1aeb94e78` |
+| `g13-aeac221be567` | 80 prób G13.3 z wynikami | `2c44b7f71098d7e5d1a0e5258c83ba0b43d6ddd6cf87313afdd3a9a4b5097f2d` |
+
+**Wniosek praktyczny.** Najpierw należy przejrzeć istniejące eksperymenty FDM CUDA z naprężeniem zewnętrznym, FEM sterowane małym przemieszczeniem oraz porównania ABL między CPU i GPU. Wcześniejszy plik wynikowy może być poprawny strukturalnie mimo błędnej odpowiedzi fizycznej. Przy odtwarzaniu projektu trzeba sprawdzić, czy starszy eksport zachował wszystkie warunki brzegowe, źródła i ustawienia etapów. Brakujących danych nie da się wiarygodnie odzyskać z samych wartości domyślnych.
+
+Pełne G2–G11, G12.2, G12.3, G13.1 i G13.2 na tym pakiecie oraz kwalifikacja wydania pozostają `NOT VERIFIED`. Odrzucenie niedostępnego połączenia modelu i solvera chroni wynik użytkownika. Nie stanowi implementacji brakującego prawa konstytutywnego. Rozszerzenie FEM o nieliniową magnetostrykcję wymaga zdefiniowania energii w jednej konfiguracji odniesienia, implementacji obu pochodnych i spójnej linearyzacji oraz testów rozciągania, obrotu i wymiany energii z aktywnym sprzężeniem.

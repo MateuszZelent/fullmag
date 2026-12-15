@@ -55,6 +55,43 @@ pub(crate) fn is_mechanical_field_name(name: &str) -> bool {
     )
 }
 
+/// Convert FDM's engineering-shear Green-Lagrange Voigt buffer to the public
+/// tensor-shear convention shared with `eps` and the FEM snapshot API.
+pub(crate) fn convert_fdm_gl_strain_to_tensor(values: &mut [f64]) -> Result<(), RunError> {
+    if values.len() % 6 != 0 {
+        return Err(RunError {
+            message: format!(
+                "FDM gl_strain snapshot has {} values; expected a multiple of 6",
+                values.len()
+            ),
+        });
+    }
+    for cell in values.chunks_exact_mut(6) {
+        for shear in &mut cell[3..6] {
+            *shear *= 0.5;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mechanical_output_tests {
+    use super::{convert_fdm_gl_strain_to_tensor, is_mechanical_field_name};
+
+    #[test]
+    fn finite_strain_fields_are_classified_and_fdm_shear_is_public_tensor_shear() {
+        for name in ["gl_strain", "pk1_stress", "pk2_stress"] {
+            assert!(is_mechanical_field_name(name), "{name}");
+        }
+
+        let mut values = [1.0, 2.0, 3.0, 4.0, -6.0, 8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0];
+        convert_fdm_gl_strain_to_tensor(&mut values).unwrap();
+        assert_eq!(values, [1.0, 2.0, 3.0, 2.0, -3.0, 4.0, 9.0, 10.0, 11.0, 6.0, 7.0, 8.0]);
+
+        assert!(convert_fdm_gl_strain_to_tensor(&mut [0.0; 7]).is_err());
+    }
+}
+
 /// Build `PiezoelectricExecutionTelemetry` for FDM runs when piezoelectricity is active.
 pub(crate) fn build_fdm_piezo_telemetry(
     elasto_plan: &FdmElastodynamicsPlanIR,
@@ -250,18 +287,22 @@ pub(crate) fn build_mechanical_field_snapshot(
             revision: rev,
             values: rec.pressure.clone(),
         },
-        "gl_strain" => FieldSnapshot {
-            name: "gl_strain".to_string(),
-            step,
-            time,
-            solver_dt,
-            component_count: 6,
-            component_order: "xx,yy,zz,2yz,2xz,2xy".to_string(),
-            location: "cell".to_string(),
-            scope: "mech_grid".to_string(),
-            revision: rev,
-            values: FieldSnapshot::flatten_vec6(rec.gl_strain_voigt.clone()),
-        },
+        "gl_strain" => {
+            let mut values = FieldSnapshot::flatten_vec6(rec.gl_strain_voigt.clone());
+            convert_fdm_gl_strain_to_tensor(&mut values)?;
+            FieldSnapshot {
+                name: "gl_strain".to_string(),
+                step,
+                time,
+                solver_dt,
+                component_count: 6,
+                component_order: "xx,yy,zz,yz,xz,xy".to_string(),
+                location: "cell".to_string(),
+                scope: "mech_grid".to_string(),
+                revision: rev,
+                values,
+            }
+        }
         "pk2_stress" => FieldSnapshot {
             name: "pk2_stress".to_string(),
             step,
@@ -1933,7 +1974,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
     let mut mech_state = mech_engine.initial_state();
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time_s);
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::CpuMechanics)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::PureMechanics)?;
     let mut steps = Vec::new();
     let wall_start = Instant::now();
 
@@ -2087,17 +2128,15 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         let mut t = start_time_s;
         let mut step_count = 0u64;
         let mut last_dt = dt_nominal;
-        while t + 1.0e-15 * end_time_s.abs().max(1.0) < end_time_s {
-            let dt_step = dt_nominal.min(end_time_s - t);
-            if dt_step <= 0.0 {
-                break;
-            }
+        while let Some((dt_step, next_time)) =
+            crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)?
+        {
             mech_engine
                 .advance_stage_subcycled(&mut mech_state, t, dt_step, None, None, None)
                 .map_err(|e| RunError {
                     message: format!("FDM CPU elastic_only step failed at t={t:.3e}: {e}"),
                 })?;
-            t += dt_step;
+            t = next_time;
             step_count += 1;
             last_dt = dt_step;
 
@@ -2115,12 +2154,13 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                if is_due(t, sched.next_time) {
+                let through = crate::schedules::elastic_due_through(t, sched.every_seconds);
+                if through >= sched.next_time {
                     due_names.push(sched.name.clone());
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_step = Some(step_count);
                     if sched.every_seconds > 0.0 {
-                        while sched.next_time <= crate::schedules::mechanical_due_through(t) {
+                        while sched.next_time <= through {
                             sched.next_time += sched.every_seconds;
                         }
                     } else {

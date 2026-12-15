@@ -70,6 +70,9 @@ SUPPORTED_MECHANICAL_SCHEMES = (
     "generalized_alpha",
 )
 SUPPORTED_ELASTIC_KINEMATICS = ("small_strain", "green_lagrange")
+SUPPORTED_MECHANICAL_LAYOUTS = ("lebedev_4grid",)
+MechanicalLayoutLiteral = Literal["lebedev_4grid"]
+lebedev: MechanicalLayoutLiteral = "lebedev_4grid"
 DEFAULT_QUASISTATIC_MAX_PICARD_ITERATIONS = 50
 DEFAULT_ELASTIC_RTOL = 1e-10
 
@@ -82,6 +85,28 @@ def _normalize_optional_kinematics(value: str | None) -> str | None:
         raise ValueError(
             f"kinematics must be one of {SUPPORTED_ELASTIC_KINEMATICS!r}, got {value!r}"
         )
+    return normalized
+
+
+def _normalize_optional_mechanical_layout(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = require_non_empty(str(value), "mechanical_layout").strip().lower()
+    if normalized not in SUPPORTED_MECHANICAL_LAYOUTS:
+        raise ValueError(
+            f"mechanical_layout must be one of {SUPPORTED_MECHANICAL_LAYOUTS!r}, got {value!r}"
+        )
+    return normalized
+
+
+def _normalize_optional_rho_inf(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError("rho_inf must be a finite float in [0, 1], got bool")
+    normalized = float(value)
+    if not math.isfinite(normalized) or not 0.0 <= normalized <= 1.0:
+        raise ValueError(f"rho_inf must be finite and in [0, 1], got {value!r}")
     return normalized
 
 
@@ -937,6 +962,11 @@ class TimeEvolution:
     newton_rtol: float | None = None
     newton_atol: float | None = None
     load_steps: int | None = None
+    mechanical_layout: MechanicalLayoutLiteral | None = None
+    rho_inf: Annotated[
+        float | None,
+        ParamMeta(unit="1", min=0.0, max=1.0, control="scientific_number"),
+    ] = None
 
     def __init__(
         self,
@@ -961,6 +991,11 @@ class TimeEvolution:
         newton_rtol: float | None = None,
         newton_atol: float | None = None,
         load_steps: int | None = None,
+        mechanical_layout: MechanicalLayoutLiteral | None = None,
+        rho_inf: Annotated[
+            float | None,
+            ParamMeta(unit="1", min=0.0, max=1.0, control="scientific_number"),
+        ] = None,
     ) -> None:
         object.__setattr__(self, "dynamics", dynamics)
         object.__setattr__(self, "outputs", outputs)
@@ -1010,6 +1045,12 @@ class TimeEvolution:
             "load_steps",
             _normalize_optional_positive_int(load_steps, "load_steps"),
         )
+        object.__setattr__(
+            self,
+            "mechanical_layout",
+            _normalize_optional_mechanical_layout(mechanical_layout),
+        )
+        object.__setattr__(self, "rho_inf", _normalize_optional_rho_inf(rho_inf))
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -1065,6 +1106,8 @@ class TimeEvolution:
             newton_rtol=self.newton_rtol,
             newton_atol=self.newton_atol,
             load_steps=self.load_steps,
+            mechanical_layout=self.mechanical_layout,
+            rho_inf=self.rho_inf,
         )
 
     def tableadd(self, expression: object) -> "TimeEvolution":
@@ -1085,6 +1128,8 @@ class TimeEvolution:
             newton_rtol=self.newton_rtol,
             newton_atol=self.newton_atol,
             load_steps=self.load_steps,
+            mechanical_layout=self.mechanical_layout,
+            rho_inf=self.rho_inf,
         )
 
     table_add = tableadd
@@ -1217,6 +1262,7 @@ class Relaxation:
     newton_rtol: float | None = None
     newton_atol: float | None = None
     load_steps: int | None = None
+    mechanical_layout: MechanicalLayoutLiteral | None = None
     torque_tolerance: float | None = field(init=False)
     torque_tolerance_unit: str = field(init=False)
     energy_tolerance: float | None = field(init=False)
@@ -1245,6 +1291,7 @@ class Relaxation:
         newton_rtol: float | None = None,
         newton_atol: float | None = None,
         load_steps: int | None = None,
+        mechanical_layout: MechanicalLayoutLiteral | None = None,
     ) -> None:
         if torque_tolerance_unit not in {"T", "A/m"}:
             raise ValueError("torque_tolerance_unit must be 'T' or 'A/m'")
@@ -1298,6 +1345,11 @@ class Relaxation:
             self,
             "load_steps",
             _normalize_optional_positive_int(load_steps, "load_steps"),
+        )
+        object.__setattr__(
+            self,
+            "mechanical_layout",
+            _normalize_optional_mechanical_layout(mechanical_layout),
         )
         object.__setattr__(self, "torque_tolerance", self.stop.torque_tolerance_apm)
         object.__setattr__(self, "torque_tolerance_unit", torque_tolerance_unit)
@@ -1375,6 +1427,7 @@ class Relaxation:
             newton_rtol=self.newton_rtol,
             newton_atol=self.newton_atol,
             load_steps=self.load_steps,
+            mechanical_layout=self.mechanical_layout,
             table_autosave=TableAutosave(
                 every_steps=every_steps,
                 quantities=quantities,
@@ -1401,6 +1454,7 @@ class Relaxation:
             newton_rtol=self.newton_rtol,
             newton_atol=self.newton_atol,
             load_steps=self.load_steps,
+            mechanical_layout=self.mechanical_layout,
             table_autosave=self._table_autosave.add_expression(expression),
         )
 

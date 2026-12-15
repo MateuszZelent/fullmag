@@ -5210,8 +5210,16 @@ typedef struct fullmag_fem_sponge_abl_desc_v1 {
     uint32_t face_mask;                /* low 6 bits: x-,x+,y-,y+,z-,z+ */
     double thickness_m;
     double max_damping_per_s;
-    double exponent;
+    double exponent;                   /* legacy fallback for ext clients without ABL metadata */
 } fullmag_fem_sponge_abl_desc_v1;
+
+typedef enum fullmag_fem_sponge_abl_profile_v1 {
+    FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_LINEAR = 0u,
+    FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_QUADRATIC = 1u,
+    FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_SMOOTHERSTEP = 2u,
+    FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_LOGARITHMIC = 3u,
+    FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_TANH = 4u
+} fullmag_fem_sponge_abl_profile_v1;
 
 typedef struct fullmag_fem_drive_envelope_desc_v1 {
     uint32_t drive_index;              /* index into desc->acoustic_drives */
@@ -5244,6 +5252,10 @@ typedef struct fullmag_fem_mechanics_ext_v1 {
     const fullmag_fem_mech_load_desc_v1 *loads;
     uint64_t load_count;
     double mech_abs_tol;               /* Task 11 append-only: tau_abs (<= 0 => default 1e-18) */
+    /* Append-only ABL metadata. Full-size clients supply one entry per sponge_abls element. */
+    const double *sponge_abl_ramp_widths_m; /* 0 < ramp_width <= thickness */
+    const uint32_t *sponge_abl_profile_kinds; /* fullmag_fem_sponge_abl_profile_v1 */
+    const uint32_t *sponge_abl_use_global_bbox; /* 0 = owner bbox, 1 = universe bbox; owner region remains independent */
 } fullmag_fem_mechanics_ext_v1;
 
 FULLMAG_FEM_API int fullmag_fem_backend_configure_mechanics_ext_v1(
@@ -5575,6 +5587,24 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_v21_v1(
     double *out_strain, double *out_stress, uint64_t tensor_capacity);
 
 #if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_sponge_abl_desc_v1) == 32,
+              "fullmag_fem_sponge_abl_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fem_sponge_abl_desc_v1) == 8,
+              "fullmag_fem_sponge_abl_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_sponge_abl_desc_v1, exponent) == 24,
+              "exponent offset mismatch");
+static_assert(sizeof(fullmag_fem_mechanics_ext_v1) == 104,
+              "fullmag_fem_mechanics_ext_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_ext_v1) == 8,
+              "fullmag_fem_mechanics_ext_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) == 72,
+              "mech_abs_tol offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_ext_v1, sponge_abl_ramp_widths_m) == 80,
+              "sponge_abl_ramp_widths_m offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_ext_v1, sponge_abl_profile_kinds) == 88,
+              "sponge_abl_profile_kinds offset mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_ext_v1, sponge_abl_use_global_bbox) == 96,
+              "sponge_abl_use_global_bbox offset mismatch");
 static_assert(sizeof(fullmag_fem_region_v21_physics_v1) == 40,
               "fullmag_fem_region_v21_physics_v1 size mismatch");
 static_assert(alignof(fullmag_fem_region_v21_physics_v1) == 8,

@@ -1648,6 +1648,7 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
         "acoustic_drives",
         "mechanical_bcs",
         "mechanical_interfaces",
+        "mechanical_loads",
         "tunnel_barriers",
         "exchange_bias_interfaces",
         "interfacial_anisotropies",
@@ -1657,7 +1658,7 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
             value = builder[collection]
             if not isinstance(value, list):
                 raise ValueError(f"{collection} must be a list when present")
-            if value:
+            if value or collection == "mechanical_loads":
                 document[collection] = copy.deepcopy(value)
     if "fdm" in builder:
         document["study"]["fdm"] = copy.deepcopy(builder.get("fdm"))
@@ -2256,6 +2257,7 @@ def build_builder_from_scene_document(
         "acoustic_drives",
         "mechanical_bcs",
         "mechanical_interfaces",
+        "mechanical_loads",
         "tunnel_barriers",
         "exchange_bias_interfaces",
         "interfacial_anisotropies",
@@ -2543,86 +2545,20 @@ def builder_overrides_from_scene_document(
                     stage.get("eigen_solver_max_linear_iterations"),
                     "SceneDocument.study.stages.eigen_solver_max_linear_iterations",
                 ),
-                **(
-                    {"mechanics": stage.get("mechanics")}
-                    if stage.get("mechanics") is not None
-                    else {}
-                ),
-                **(
-                    {"elastic_rtol": _number_or_none(stage.get("elastic_rtol"))}
-                    if stage.get("elastic_rtol") is not None
-                    else {}
-                ),
-                **(
-                    {"mechanical_solver": stage.get("mechanical_solver")}
-                    if stage.get("mechanical_solver") is not None
-                    else {}
-                ),
-                **(
-                    {"mechanical_scheme": stage.get("mechanical_scheme")}
-                    if stage.get("mechanical_scheme") is not None
-                    else {}
-                ),
-                **(
-                    {"mechanical_dt": _number_or_none(stage.get("mechanical_dt"))}
-                    if stage.get("mechanical_dt") is not None
-                    else {}
-                ),
-                **(
-                    {"kinematics": stage.get("kinematics")}
-                    if stage.get("kinematics") is not None
-                    else {}
-                ),
-                **(
-                    {"newton_max_iterations": int(stage["newton_max_iterations"])}
-                    if stage.get("newton_max_iterations") is not None
-                    else {}
-                ),
-                **(
-                    {"newton_rtol": _number_or_none(stage.get("newton_rtol"))}
-                    if stage.get("newton_rtol") is not None
-                    else {}
-                ),
-                **(
-                    {"newton_atol": _number_or_none(stage.get("newton_atol"))}
-                    if stage.get("newton_atol") is not None
-                    else {}
-                ),
-                **(
-                    {"load_steps": int(stage["load_steps"])}
-                    if stage.get("load_steps") is not None
-                    else {}
-                ),
-                **(
-                    {"eigen_include_mechanics": bool(stage.get("eigen_include_mechanics"))}
-                    if "eigen_include_mechanics" in stage
-                    else {}
-                ),
-                **(
-                    {"eigen_equilibrium_mechanics": copy.deepcopy(stage.get("eigen_equilibrium_mechanics"))}
-                    if stage.get("eigen_equilibrium_mechanics") is not None
-                    else {}
-                ),
-                **(
-                    {"eigen_mechanical_damping_policy": stage.get("eigen_mechanical_damping_policy")}
-                    if stage.get("eigen_mechanical_damping_policy") is not None
-                    else {}
-                ),
-                **(
-                    {"frequency_include_mechanics": bool(stage.get("frequency_include_mechanics"))}
-                    if "frequency_include_mechanics" in stage
-                    else {}
-                ),
-                **(
-                    {"frequency_equilibrium_mechanics": copy.deepcopy(stage.get("frequency_equilibrium_mechanics"))}
-                    if stage.get("frequency_equilibrium_mechanics") is not None
-                    else {}
-                ),
-                **(
-                    {"frequency_mechanical_damping_policy": stage.get("frequency_mechanical_damping_policy")}
-                    if stage.get("frequency_mechanical_damping_policy") is not None
-                    else {}
-                ),
+                **{
+                    key: copy.deepcopy(stage[key])
+                    for key in (
+                        "mechanics", "elastic_rtol", "mechanical_solver", "mechanical_scheme",
+                        "mechanical_dt", "mechanical_layout", "rho_inf", "kinematics",
+                        "newton_max_iterations", "newton_rtol",
+                        "newton_atol", "load_steps", "include_mechanics", "equilibrium_mechanics",
+                        "mechanical_damping_policy", "eigen_include_mechanics",
+                        "eigen_equilibrium_mechanics", "eigen_mechanical_damping_policy",
+                        "frequency_include_mechanics", "frequency_equilibrium_mechanics",
+                        "frequency_mechanical_damping_policy", "frequency_damping_policy",
+                    )
+                    if key in stage
+                },
             }
             for stage in (builder.get("stages") or [])
         ],
@@ -2702,6 +2638,7 @@ def builder_overrides_from_scene_document(
     _copy_present_collection(builder, overrides, "acoustic_drives")
     _copy_present_collection(builder, overrides, "mechanical_bcs")
     _copy_present_collection(builder, overrides, "mechanical_interfaces")
+    _copy_present_collection(builder, overrides, "mechanical_loads")
     _copy_present_collection(builder, overrides, "tunnel_barriers")
     _copy_present_collection(builder, overrides, "exchange_bias_interfaces")
     _copy_present_collection(builder, overrides, "interfacial_anisotropies")

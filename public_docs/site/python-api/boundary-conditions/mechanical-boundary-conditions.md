@@ -18,7 +18,7 @@ Mechanical boundary conditions define how elastic solids are constrained, driven
 their boundaries. In stage-first scripts, attach boundary conditions directly to any magnetic or
 non-magnetic object through `body.mechanical_bc.*` (`MechanicalBoundaryHandle`), or pass explicit
 `fm.MechanicalBoundaryCondition` objects via `study.add_mechanical_bc(...)`. External volumetric
-body forces and Mode 1 prescribed strain/stress loads use `fm.MechanicalLoad`.
+body forces and uniform strain or stress loads use `study.add(fm.MechanicalLoad(...))`.
 
 (python-api-boundary-conditions-mechanical-boundary-conditions-governing-equations)=
 ## Governing equations
@@ -144,6 +144,9 @@ strain_load = fm.MechanicalLoad(
     strain=(1.0e-4, 0.0, 0.0, 0.0, 0.0, 0.0),
 )
 assert len(strain_load.to_ir()["strain"]) == 6
+
+# The wave stage solves for displacement, so apply a force instead of a strain.
+study.add(fm.MechanicalLoad("body_force", f=(0.0, 0.0, -1.0e8)))
 ```
 
 (python-api-boundary-conditions-mechanical-boundary-conditions-problem-ir)=
@@ -153,7 +156,7 @@ assert len(strain_load.to_ir()["strain"]) == 6
   `mechanical_bcs[]`.
 - `"periodic"` emits `{"kind": "periodic", "pair_id": ...}`; `"ade_cfs_pml"` emits
   `{"kind": "ade_cfs_pml", "faces": [...], "width_m": ..., "target_reflection": ..., "f0_hz": ...}`.
-- `MechanicalLoad.to_ir()` emits `{"kind": ...}` plus `"f"`, `"strain"`, or `"stress"`.
+- `study.add(load)` appends to `mechanical_loads[]`. `MechanicalLoad.to_ir()` emits `{"kind": ...}` plus `"f"`, `"strain"`, or `"stress"`.
 
 (python-api-boundary-conditions-mechanical-boundary-conditions-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
@@ -196,9 +199,17 @@ are verified in `magnetoelastic_g1_variational_fd.py` and `magnetoelastic_g2_bil
 (python-api-boundary-conditions-mechanical-boundary-conditions-limitations)=
 ## Limitations and Control Room
 
-Internal FM/NM interfaces are ideally bonded ($\llbracket \mathbf{u} \rrbracket = \mathbf{0}$);
-sliding contact and Schoenberg compliant interfaces are outside v2.0 scope. See
-{doc}`/frontend/capability-register` for Control Room BC inspector support.
+Control Room places uniform loads under Global Physics. A body force acts
+on every mechanical domain and needs a displacement solve. Engineering
+strain uses `[xx, yy, zz, 2yz, 2xz, 2xy]` and is a one-way input. Stress uses
+`[xx, yy, zz, yz, xz, xy]` in Pa. In one-way mode, FDM with elasticity modules
+also supports a stress input through the local compliance. One-way FEM
+requires one strain tensor and a single cubic coupling.
+
+With finite strain, FDM interprets the uniform stress as PK2. FEM rejects
+this combination. Interfaces are bonded by default. A Schoenberg interface
+permits a displacement jump controlled by its normal and tangential
+stiffnesses and damping coefficients.
 
 (python-api-boundary-conditions-mechanical-boundary-conditions-scientific-bibliography)=
 ## Scientific bibliography

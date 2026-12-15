@@ -1733,6 +1733,57 @@ bool validate_fem_mechanics_desc_v1(
     return true;
 }
 
+#if FULLMAG_HAS_CUDA_RUNTIME
+// Standalone elasticity bypasses the magnetic RK and minimizer attempt owners.
+template <typename Compute>
+bool run_pure_gpu_mechanics_attempt(
+    fullmag::fem::Context &ctx, Compute compute, std::string &error
+) {
+    using namespace fullmag::fem;
+    auto &receipt = ctx.gpu_state.execution_receipt;
+    const uint64_t required = gpu_mechanics_required_operator_mask(ctx);
+    const auto previous = gpu_execution_receipt_snapshot(receipt);
+    if (!previous.plan_resolved) {
+        gpu_execution_receipt_resolve_plan(
+            receipt, required, required, 0, 0, FemGpuExecutionClass::DeviceResident,
+            ctx.mfem_context.selected_device_index,
+            static_cast<uint32_t>(ctx.base_plan.precision),
+            static_cast<uint32_t>(ctx.base_plan.integrator));
+    }
+    auto &audit = ctx.transfer_audit.audit;
+    gpu_execution_receipt_begin_attempt(receipt, audit.counters);
+    if (!gpu_execution_receipt_attempt_active(receipt)) {
+        error = "FEM GPU mechanics could not begin device operator accounting";
+        return false;
+    }
+    {
+        TransferAuditScope hot_loop(audit, TransferAuditScopeKind::HotLoop);
+        if (!compute()) {
+            gpu_execution_receipt_fail_attempt(receipt);
+            return false;
+        }
+    }
+    const auto stream = reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        gpu_execution_receipt_fail_attempt(receipt);
+        error = "FEM GPU mechanics stream synchronization failed";
+        return false;
+    }
+    if (audit.hot_loop_violation || !gpu_execution_receipt_update_attempt_transfer(receipt, audit.counters)) {
+        gpu_execution_receipt_fail_attempt(receipt);
+        error = "FEM GPU mechanics violated the device transfer contract";
+        return false;
+    }
+    const bool no_correction = ctx.gpu_mechanics->green_lagrange_active &&
+        ctx.gpu_mechanics->last_newton_iterations == 0;
+    if (!gpu_execution_receipt_commit_mechanics_attempt(receipt, required, no_correction)) {
+        error = "FEM GPU mechanics did not execute the required device operators";
+        return false;
+    }
+    return true;
+}
+#endif
+
 } // namespace
 
 extern "C" {
@@ -9417,23 +9468,17 @@ int fullmag_fem_backend_solve_mech_quasistatic_v1(
     std::string error;
 #if FULLMAG_HAS_CUDA_RUNTIME
     if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
-        if (!fullmag::fem::evaluate_gpu_mechanics_h_mel(
-                handle->context,
-                handle->context.gpu_state.device.magnetization.m,
-                time_s,
-                nullptr,
-                false,
-                false,
-                error)) {
+        if (!run_pure_gpu_mechanics_attempt(handle->context, [&]() {
+                return fullmag::fem::evaluate_gpu_mechanics_h_mel(
+                    handle->context,
+                    handle->context.gpu_state.device.magnetization.m,
+                    time_s,
+                    nullptr,
+                    false,
+                    false,
+                    error);
+            }, error)) {
             fullmag_fem_set_handle_error(handle, error);
-            return FULLMAG_FEM_ERR_INTERNAL;
-        }
-        cudaStream_t stream = reinterpret_cast<cudaStream_t>(
-            handle->context.gpu_state.cuda.compute_stream);
-        if (cudaStreamSynchronize(stream) != cudaSuccess) {
-            fullmag_fem_set_handle_error(
-                handle,
-                "fullmag_fem_backend_solve_mech_quasistatic_v1 CUDA synchronize failed");
             return FULLMAG_FEM_ERR_INTERNAL;
         }
         handle->context.state.current_time = time_s;
@@ -9477,22 +9522,16 @@ int fullmag_fem_backend_step_mech_only_v1(
     if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
         bool used_fpcg = false;
         handle->context.state.current_time = start_time_s;
-        if (!fullmag::fem::advance_gpu_mechanics_elastodynamics(
-                handle->context,
-                handle->context.gpu_state.device.magnetization.m,
-                start_time_s,
-                dt_s,
-                used_fpcg,
-                error)) {
+        if (!run_pure_gpu_mechanics_attempt(handle->context, [&]() {
+                return fullmag::fem::advance_gpu_mechanics_elastodynamics(
+                    handle->context,
+                    handle->context.gpu_state.device.magnetization.m,
+                    start_time_s,
+                    dt_s,
+                    used_fpcg,
+                    error);
+            }, error)) {
             fullmag_fem_set_handle_error(handle, error);
-            return FULLMAG_FEM_ERR_INTERNAL;
-        }
-        cudaStream_t stream = reinterpret_cast<cudaStream_t>(
-            handle->context.gpu_state.cuda.compute_stream);
-        if (cudaStreamSynchronize(stream) != cudaSuccess) {
-            fullmag_fem_set_handle_error(
-                handle,
-                "fullmag_fem_backend_step_mech_only_v1 CUDA synchronize failed");
             return FULLMAG_FEM_ERR_INTERNAL;
         }
         handle->context.state.current_time = start_time_s + dt_s;
@@ -9619,9 +9658,12 @@ int fullmag_fem_backend_configure_mechanics_v22_v1(
     if (ext != nullptr) {
         const size_t min_ext_size =
             offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t);
+        const size_t legacy_ext_size =
+            offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) + sizeof(double);
+        const size_t full_ext_size = sizeof(fullmag_fem_mechanics_ext_v1);
         if (ext->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
-            ext->struct_size < min_ext_size ||
-            ext->struct_size > sizeof(fullmag_fem_mechanics_ext_v1)) {
+            ext->struct_size < min_ext_size || ext->struct_size > full_ext_size ||
+            (ext->struct_size > legacy_ext_size && ext->struct_size < full_ext_size)) {
             fullmag_fem_set_handle_error(
                 handle,
                 "fullmag_fem_backend_configure_mechanics_v22_v1 received unsupported ext abi_version or struct_size");
@@ -9633,6 +9675,15 @@ int fullmag_fem_backend_configure_mechanics_v22_v1(
             fullmag_fem_set_handle_error(
                 handle,
                 "fullmag_fem_backend_configure_mechanics_v22_v1 received null ext array pointer with non-zero count");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (ext->struct_size >= full_ext_size && ext->sponge_abl_count > 0 &&
+            (ext->sponge_abl_ramp_widths_m == nullptr ||
+             ext->sponge_abl_profile_kinds == nullptr ||
+             ext->sponge_abl_use_global_bbox == nullptr)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_v22_v1 received null ABL metadata array with non-zero count");
             return FULLMAG_FEM_ERR_INVALID;
         }
     }
@@ -10183,9 +10234,12 @@ int fullmag_fem_backend_configure_mechanics_piezo_v1(
     if (ext != nullptr) {
         const size_t min_ext_size =
             offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t);
+        const size_t legacy_ext_size =
+            offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) + sizeof(double);
+        const size_t full_ext_size = sizeof(fullmag_fem_mechanics_ext_v1);
         if (ext->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
-            ext->struct_size < min_ext_size ||
-            ext->struct_size > sizeof(fullmag_fem_mechanics_ext_v1)) {
+            ext->struct_size < min_ext_size || ext->struct_size > full_ext_size ||
+            (ext->struct_size > legacy_ext_size && ext->struct_size < full_ext_size)) {
             fullmag_fem_set_handle_error(
                 handle,
                 "fullmag_fem_backend_configure_mechanics_piezo_v1 received unsupported ext abi_version or struct_size");
@@ -10197,6 +10251,15 @@ int fullmag_fem_backend_configure_mechanics_piezo_v1(
             fullmag_fem_set_handle_error(
                 handle,
                 "fullmag_fem_backend_configure_mechanics_piezo_v1 received null ext array pointer with non-zero count");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (ext->struct_size >= full_ext_size && ext->sponge_abl_count > 0 &&
+            (ext->sponge_abl_ramp_widths_m == nullptr ||
+             ext->sponge_abl_profile_kinds == nullptr ||
+             ext->sponge_abl_use_global_bbox == nullptr)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_piezo_v1 received null ABL metadata array with non-zero count");
             return FULLMAG_FEM_ERR_INVALID;
         }
     }

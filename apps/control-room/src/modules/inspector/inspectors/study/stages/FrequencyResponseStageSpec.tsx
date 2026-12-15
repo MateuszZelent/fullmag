@@ -1,5 +1,6 @@
 "use client";
 
+import { stageMechanicsSection } from "./StageMechanicsSection";
 import {
   FileOutput,
   Magnet,
@@ -562,6 +563,7 @@ function FrequencyResponseStageInspectorPanelView({
               : []),
           ],
         },
+        stageMechanicsSection<FrequencyResponseStageSpecDraft>("frequency_response", validationContext?.backend),
         {
           id: "excitation-sweep",
           title: "Harmonic RF Excitation & Frequency Sweep",

@@ -2830,7 +2830,7 @@ bool runtime_quasistatic_solve_green_lagrange_gpu(
     const uint32_t max_iters = std::max(1u, rt.nl_max_iterations);
     const uint32_t load_steps = std::max(1u, rt.nl_load_steps);
     const double rtol = (rt.nl_rtol > 0.0 && std::isfinite(rt.nl_rtol)) ? rt.nl_rtol : 1.0e-10;
-    const double atol = (rt.nl_atol > 0.0 && std::isfinite(rt.nl_atol)) ? rt.nl_atol : 1.0e-12;
+    const double atol = (rt.nl_atol >= 0.0 && std::isfinite(rt.nl_atol)) ? rt.nl_atol : 1.0e-12;
 
     double *d_u_curr = rt.d_u_pred; // isolated working displacement vector (does not alias d_f_lab)
     if (!check_cuda(cudaMemsetAsync(d_u_curr, 0, vec_bytes, stream), "zero nl u_curr", error)) {
@@ -2892,7 +2892,7 @@ bool runtime_quasistatic_solve_green_lagrange_gpu(
         const double force_scale = std::max({rt.h_scalar_pinned[1], rt.h_scalar_pinned[2], 1.0e-30});
         out_rel_r = (force_scale > 1.0e-30) ? (out_free_res / force_scale) : out_free_res;
         out_bc_err = rt.h_scalar_pinned[3];
-        out_bc_ok = (out_bc_err <= 1.0e-13 * std::max(alpha * u_dir_norm, 1.0));
+        out_bc_ok = (out_bc_err <= 1.0e-13 * alpha * u_dir_norm);
         return true;
     };
 
@@ -3614,21 +3614,55 @@ bool configure_gpu_mechanics_from_abi(
     bool use_bbar = false;
     double mech_abs_tol = 1.0e-18;
     std::vector<fullmag_fem_sponge_abl_desc_v1> sponge_abls;
+    std::vector<double> sponge_abl_ramp_widths_m;
+    std::vector<uint32_t> sponge_abl_profile_kinds;
+    std::vector<uint32_t> sponge_abl_use_global_bbox;
     std::vector<DriveEnvelopeRuntimeSpec> env_specs;
     std::unordered_map<uint32_t, DriveEnvelopeRuntimeSpec> env_by_drive;
     std::vector<MechanicalLoadRuntimeSpec> loads;
 
     if (ext != nullptr) {
+        const uint32_t min_ext_size = static_cast<uint32_t>(
+            offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t));
+        const uint32_t legacy_ext_size = static_cast<uint32_t>(
+            offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) + sizeof(double));
+        const uint32_t full_ext_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_ext_v1));
         if (ext->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
-            ext->struct_size < offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t)) {
+            ext->struct_size < min_ext_size || ext->struct_size > full_ext_size ||
+            (ext->struct_size > legacy_ext_size && ext->struct_size < full_ext_size)) {
             error = "FEM GPU mechanics ext descriptor ABI mismatch";
+            return false;
+        }
+        if ((ext->sponge_abl_count > 0u && ext->sponge_abls == nullptr) ||
+            (ext->drive_envelope_count > 0u && ext->drive_envelopes == nullptr) ||
+            (ext->load_count > 0u && ext->loads == nullptr)) {
+            error = "FEM GPU mechanics ext has a null array pointer with a non-zero count";
+            return false;
+        }
+        const bool has_abl_metadata = ext->struct_size >= full_ext_size;
+        if (has_abl_metadata && ext->sponge_abl_count > 0u &&
+            (ext->sponge_abl_ramp_widths_m == nullptr ||
+             ext->sponge_abl_profile_kinds == nullptr ||
+             ext->sponge_abl_use_global_bbox == nullptr)) {
+            error = "FEM GPU SpongeAbl metadata arrays are null with a non-zero count";
             return false;
         }
         use_mitc6 = (ext->use_mitc6_ans_eas != 0u);
         use_bbar = (ext->use_b_bar_sri != 0u);
-        if (ext->struct_size >= sizeof(fullmag_fem_mechanics_ext_v1) &&
+        if (ext->struct_size >= offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) + sizeof(double) &&
             ext->mech_abs_tol > 0.0 && std::isfinite(ext->mech_abs_tol)) {
             mech_abs_tol = ext->mech_abs_tol;
+        }
+        if (has_abl_metadata && ext->sponge_abl_count > 0u) {
+            sponge_abl_ramp_widths_m.assign(
+                ext->sponge_abl_ramp_widths_m,
+                ext->sponge_abl_ramp_widths_m + ext->sponge_abl_count);
+            sponge_abl_profile_kinds.assign(
+                ext->sponge_abl_profile_kinds,
+                ext->sponge_abl_profile_kinds + ext->sponge_abl_count);
+            sponge_abl_use_global_bbox.assign(
+                ext->sponge_abl_use_global_bbox,
+                ext->sponge_abl_use_global_bbox + ext->sponge_abl_count);
         }
         for (uint64_t i = 0; i < ext->sponge_abl_count; ++i) {
             sponge_abls.push_back(ext->sponge_abls[i]);
@@ -3695,7 +3729,7 @@ bool configure_gpu_mechanics_from_abi(
         if (v22->newton_max_iterations > 0u) nl_max_iters = v22->newton_max_iterations;
         if (v22->load_steps > 0u) nl_load_steps = v22->load_steps;
         if (std::isfinite(v22->newton_rtol) && v22->newton_rtol > 0.0) nl_rtol = v22->newton_rtol;
-        if (std::isfinite(v22->newton_atol) && v22->newton_atol > 0.0) nl_atol = v22->newton_atol;
+        if (std::isfinite(v22->newton_atol) && v22->newton_atol >= 0.0) nl_atol = v22->newton_atol;
         for (uint64_t i = 0; i < v22->region_kinematics_count; ++i) {
             const auto &rk = v22->region_kinematics[i];
             if (rk.kinematics > FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE ||
@@ -3832,21 +3866,34 @@ bool configure_gpu_mechanics_from_abi(
             }
         }
         rho_ref_kg_m3 = std::max(rho_ref_kg_m3, mat.density_kg_m3);
-        for (const auto &abl : sponge_abls) {
+        for (size_t abl_index = 0; abl_index < sponge_abls.size(); ++abl_index) {
+            const auto &abl = sponge_abls[abl_index];
+            const double ramp_width = sponge_abl_ramp_widths_m.empty()
+                ? abl.thickness_m : sponge_abl_ramp_widths_m[abl_index];
+            const uint32_t profile_kind = sponge_abl_profile_kinds.empty()
+                ? UINT32_MAX : sponge_abl_profile_kinds[abl_index];
+            const uint32_t use_global_bbox = sponge_abl_use_global_bbox.empty()
+                ? static_cast<uint32_t>(abl.region_marker == 0u)
+                : sponge_abl_use_global_bbox[abl_index];
             if (!std::isfinite(abl.thickness_m) || !(abl.thickness_m > 0.0) ||
+                !std::isfinite(ramp_width) || !(ramp_width > 0.0) || ramp_width > abl.thickness_m ||
                 !std::isfinite(abl.max_damping_per_s) || abl.max_damping_per_s < 0.0 ||
                 !std::isfinite(abl.exponent) || !(abl.exponent > 0.0) ||
-                abl.face_mask == 0u) {
-                error = "FEM GPU SpongeAbl descriptor has invalid thickness, damping, exponent, or face_mask";
+                abl.face_mask == 0u || (abl.face_mask & ~0x3Fu) != 0u ||
+                (profile_kind != UINT32_MAX && profile_kind > FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_TANH) ||
+                use_global_bbox > 1u) {
+                error = "FEM GPU SpongeAbl descriptor has invalid thickness, ramp, damping, profile, exponent, or face_mask";
                 return false;
             }
             if (abl.region_marker == 0u || abl.region_marker == mat.element_marker) {
                 ElasticRegionMaterial::SpongeAblProfile prof{};
                 prof.eta_max_per_s = abl.max_damping_per_s;
                 prof.thickness_m = abl.thickness_m;
+                prof.ramp_width_m = ramp_width;
                 prof.exponent = abl.exponent;
-                prof.face_mask = abl.face_mask & 0x3Fu;
-                prof.use_global_bbox = (abl.region_marker == 0u);
+                prof.profile_kind = profile_kind;
+                prof.face_mask = abl.face_mask;
+                prof.use_global_bbox = (use_global_bbox != 0u);
                 mat.sponge_abls.push_back(prof);
                 mat.has_sponge_abl = true;
             }
@@ -3857,6 +3904,12 @@ bool configure_gpu_mechanics_from_abi(
         if (v22_it != v22_region_map.end()) {
             mat.kinematics = v22_it->second.kinematics;
             mat.constitutive_model = v22_it->second.constitutive_model;
+        }
+        if (mat.kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE &&
+            mat.is_ferromagnet && mat.mel_kind != MagnetostrictionKind::None) {
+            error = "green_lagrange_incompatible_with_magnetostriction: FEM GPU Green-Lagrange mechanics cannot be combined with active magnetostriction (cell_marker=" +
+                    std::to_string(mat.element_marker) + ")";
+            return false;
         }
         mech_markers.push_back(mat.element_marker);
         if (mat.is_ferromagnet) fm_markers.insert(mat.element_marker);
@@ -5528,7 +5581,7 @@ bool advance_gpu_mechanics_elastodynamics(
             const int nv = rt.n_vdofs;
             const uint32_t max_iters = std::max(1u, rt.nl_max_iterations);
             const double rtol = (rt.nl_rtol > 0.0 && std::isfinite(rt.nl_rtol)) ? rt.nl_rtol : 1.0e-10;
-            const double atol = (rt.nl_atol > 0.0 && std::isfinite(rt.nl_atol)) ? rt.nl_atol : 1.0e-12;
+            const double atol = (rt.nl_atol >= 0.0 && std::isfinite(rt.nl_atol)) ? rt.nl_atol : 1.0e-12;
             const double inv_beta_dt2 = 1.0 / (beta * dt_s * dt_s);
             const size_t psi_bytes = rt.pml.enabled
                                          ? (static_cast<size_t>(rt.pml.n_total_qpts) * 9u * sizeof(double))

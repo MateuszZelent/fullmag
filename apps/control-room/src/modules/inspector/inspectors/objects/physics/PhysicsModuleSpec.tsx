@@ -475,7 +475,11 @@ export function PhysicsModuleInspectorPanel({
                   ...buildExchangeAndDmiRows(),
                   ...buildDemagRows(demagOptions, interactionDiscretization),
                   ...buildAnisotropyAndZeemanRows(),
-                  ...buildThermalElasticAndPbcRows(scene.data?.study),
+                  ...buildThermalElasticAndPbcRows(
+                    scene.data?.study,
+                    interactionDiscretization,
+                    scene.data,
+                  ),
                 ],
                 footer: renderCubicAnisotropyFooter,
               },

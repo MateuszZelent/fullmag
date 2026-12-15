@@ -2415,6 +2415,217 @@ fn pack_fem_pml_faces(
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+#[derive(Default)]
+struct PackedFemSpongeAbl {
+    descriptors: Vec<ffi::fullmag_fem_sponge_abl_desc_v1>,
+    ramp_widths_m: Vec<f64>,
+    profile_kinds: Vec<u32>,
+    use_global_bbox: Vec<u32>,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn pack_fem_sponge_abls(
+    absorbing_boundaries: &[fullmag_ir::ResolvedAbsorbingLayerPlanIR],
+    object_to_marker: &HashMap<String, u32>,
+) -> Result<PackedFemSpongeAbl, RunError> {
+    let mut packed = PackedFemSpongeAbl::default();
+    for resolved in absorbing_boundaries {
+        let layer = &resolved.layer;
+        if !layer.enabled {
+            continue;
+        }
+        if !resolved.resolved_max_damping_per_s.is_finite()
+            || resolved.resolved_max_damping_per_s < 0.0
+        {
+            return Err(RunError {
+                message: format!(
+                    "FEM SpongeAbl '{}' has non-finite or negative resolved damping",
+                    layer.layer_id
+                ),
+            });
+        }
+        if resolved.resolved_max_damping_per_s == 0.0 {
+            continue;
+        }
+        if layer.region_id.is_some() {
+            return Err(RunError {
+                message: format!(
+                    "FEM SpongeAbl '{}' region_id masks are unsupported by the native backend",
+                    layer.layer_id
+                ),
+            });
+        }
+        if layer.profile == fullmag_ir::AbsorbingBoundaryProfileIR::Custom
+            || layer.expression.is_some()
+        {
+            return Err(RunError {
+                message: format!(
+                    "FEM SpongeAbl '{}' custom profiles are unsupported by the native backend",
+                    layer.layer_id
+                ),
+            });
+        }
+        if !layer.total_width_m.is_finite()
+            || !(layer.total_width_m > 0.0)
+            || !layer.ramp_width_m.is_finite()
+            || !(layer.ramp_width_m > 0.0)
+            || layer.ramp_width_m > layer.total_width_m
+        {
+            return Err(RunError {
+                message: format!(
+                    "FEM SpongeAbl '{}' has invalid total_width_m or ramp_width_m",
+                    layer.layer_id
+                ),
+            });
+        }
+
+        let mut face_mask = 0u32;
+        match &layer.geometry {
+            fullmag_ir::SpatialAbsorbingGeometryIR::Faces { faces } => {
+                for face in faces {
+                    let bit = match face {
+                        fullmag_ir::AbsorbingBoundaryFaceIR::XMinus => 0u32,
+                        fullmag_ir::AbsorbingBoundaryFaceIR::XPlus => 1u32,
+                        fullmag_ir::AbsorbingBoundaryFaceIR::YMinus => 2u32,
+                        fullmag_ir::AbsorbingBoundaryFaceIR::YPlus => 3u32,
+                        fullmag_ir::AbsorbingBoundaryFaceIR::ZMinus => 4u32,
+                        fullmag_ir::AbsorbingBoundaryFaceIR::ZPlus => 5u32,
+                    };
+                    face_mask |= 1u32 << bit;
+                }
+            }
+            other => {
+                return Err(RunError {
+                    message: format!(
+                        "FEM SpongeAbl '{}' geometry '{other:?}' is unsupported; use cardinal Faces",
+                        layer.layer_id
+                    ),
+                });
+            }
+        }
+        if face_mask == 0 {
+            return Err(RunError {
+                message: format!("FEM SpongeAbl '{}' has an empty face list", layer.layer_id),
+            });
+        }
+        let region_marker = match resolved.object_id.as_deref() {
+            Some(owner) => object_to_marker
+                .get(owner)
+                .copied()
+                .filter(|&marker| marker > 0)
+                .ok_or_else(|| RunError {
+                    message: format!(
+                        "FEM SpongeAbl '{}' targets unknown mechanical object '{owner}'",
+                        layer.layer_id
+                    ),
+                })?,
+            None if layer.frame == fullmag_ir::AbsorbingBoundaryFrameIR::Universe => 0u32,
+            None => {
+                return Err(RunError {
+                    message: format!(
+                        "FEM SpongeAbl '{}' object frame requires an owner",
+                        layer.layer_id
+                    ),
+                });
+            }
+        };
+        let profile_kind = match layer.profile {
+            fullmag_ir::AbsorbingBoundaryProfileIR::Linear => {
+                ffi::FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_LINEAR
+            }
+            fullmag_ir::AbsorbingBoundaryProfileIR::Quadratic => {
+                ffi::FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_QUADRATIC
+            }
+            fullmag_ir::AbsorbingBoundaryProfileIR::Smootherstep => {
+                ffi::FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_SMOOTHERSTEP
+            }
+            fullmag_ir::AbsorbingBoundaryProfileIR::Logarithmic => {
+                ffi::FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_LOGARITHMIC
+            }
+            fullmag_ir::AbsorbingBoundaryProfileIR::Tanh => {
+                ffi::FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_TANH
+            }
+            fullmag_ir::AbsorbingBoundaryProfileIR::Custom => unreachable!("rejected above"),
+        };
+        packed.descriptors.push(ffi::fullmag_fem_sponge_abl_desc_v1 {
+            region_marker,
+            face_mask,
+            thickness_m: layer.total_width_m,
+            max_damping_per_s: resolved.resolved_max_damping_per_s,
+            exponent: 2.0,
+        });
+        packed.ramp_widths_m.push(layer.ramp_width_m);
+        packed.profile_kinds.push(profile_kind);
+        packed.use_global_bbox.push(u32::from(
+            layer.frame == fullmag_ir::AbsorbingBoundaryFrameIR::Universe,
+        ));
+    }
+    Ok(packed)
+}
+
+#[cfg(all(test, any(feature = "fem-gpu", feature = "fem-native")))]
+mod magnetoelastic_abl_contract_tests {
+    use super::*;
+
+    fn layer(profile: fullmag_ir::AbsorbingBoundaryProfileIR) -> fullmag_ir::ResolvedAbsorbingLayerPlanIR {
+        fullmag_ir::ResolvedAbsorbingLayerPlanIR {
+            object_id: Some("owner".to_string()),
+            layer: fullmag_ir::SpatialAbsorbingLayerIR {
+                layer_id: "abl-test".to_string(),
+                name: "ABL test".to_string(),
+                enabled: true,
+                region_id: None,
+                frame: fullmag_ir::AbsorbingBoundaryFrameIR::Universe,
+                total_width_m: 2.0,
+                ramp_width_m: 0.5,
+                max_damping: 1.0,
+                target_reflection: None,
+                profile,
+                expression: None,
+                geometry: fullmag_ir::SpatialAbsorbingGeometryIR::Faces {
+                    faces: vec![fullmag_ir::AbsorbingBoundaryFaceIR::XPlus],
+                },
+            },
+            resolved_max_damping_per_s: 4.0,
+        }
+    }
+
+    #[test]
+    fn magnetoelastic_abl_preserves_profile_ramp_frame_owner_and_rejects_unsupported_masks() {
+        use fullmag_ir::AbsorbingBoundaryProfileIR as Profile;
+        let owner_markers = HashMap::from([("owner".to_string(), 17u32)]);
+        let cases = [
+            (Profile::Linear, ffi::FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_LINEAR),
+            (Profile::Quadratic, ffi::FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_QUADRATIC),
+            (Profile::Smootherstep, ffi::FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_SMOOTHERSTEP),
+            (Profile::Logarithmic, ffi::FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_LOGARITHMIC),
+            (Profile::Tanh, ffi::FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_TANH),
+        ];
+        for (profile, expected_kind) in cases {
+            let packed = pack_fem_sponge_abls(&[layer(profile)], &owner_markers).unwrap();
+            assert_eq!(packed.descriptors[0].region_marker, 17);
+            assert_eq!(packed.ramp_widths_m, [0.5]);
+            assert_eq!(packed.profile_kinds, [expected_kind]);
+            assert_eq!(packed.use_global_bbox, [1]);
+        }
+
+        let mut object_frame = layer(Profile::Smootherstep);
+        object_frame.layer.frame = fullmag_ir::AbsorbingBoundaryFrameIR::Object;
+        let packed = pack_fem_sponge_abls(&[object_frame], &owner_markers).unwrap();
+        assert_eq!(packed.descriptors[0].region_marker, 17);
+        assert_eq!(packed.use_global_bbox, [0]);
+
+        let mut unsupported_region = layer(Profile::Linear);
+        unsupported_region.layer.region_id = Some("subregion".to_string());
+        assert!(pack_fem_sponge_abls(&[unsupported_region], &owner_markers).is_err());
+
+        let mut unsupported_custom = layer(Profile::Custom);
+        unsupported_custom.layer.expression = Some("u ** 2".to_string());
+        assert!(pack_fem_sponge_abls(&[unsupported_custom], &owner_markers).is_err());
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn resolved_drive_target_markers(
     plan: &fullmag_ir::FemPlanIR,
     target: &fullmag_ir::FieldTargetIR,
@@ -6537,67 +6748,11 @@ impl NativeFemBackend {
             }
         }
 
-        // Pack SpongeAbl absorbing boundaries (ext).
-        let mut sponge_abl_descs: Vec<ffi::fullmag_fem_sponge_abl_desc_v1> = Vec::new();
-        for abl in &mech.absorbing_boundaries {
-            if !abl.layer.enabled || abl.resolved_max_damping_per_s <= 0.0 {
-                continue;
-            }
-            let mut face_mask: u32 = 0;
-            match &abl.layer.geometry {
-                fullmag_ir::SpatialAbsorbingGeometryIR::Faces { faces } => {
-                    for face in faces {
-                        let bit = match face {
-                            fullmag_ir::AbsorbingBoundaryFaceIR::XMinus => 0u32,
-                            fullmag_ir::AbsorbingBoundaryFaceIR::XPlus => 1u32,
-                            fullmag_ir::AbsorbingBoundaryFaceIR::YMinus => 2u32,
-                            fullmag_ir::AbsorbingBoundaryFaceIR::YPlus => 3u32,
-                            fullmag_ir::AbsorbingBoundaryFaceIR::ZMinus => 4u32,
-                            fullmag_ir::AbsorbingBoundaryFaceIR::ZPlus => 5u32,
-                        };
-                        face_mask |= 1u32 << bit;
-                    }
-                }
-                other => {
-                    return Err(RunError {
-                        message: format!(
-                            "FEM CPU SpongeAbl geometry '{other:?}' is not supported; use cardinal Faces"
-                        ),
-                    });
-                }
-            }
-            if face_mask == 0 {
-                return Err(RunError {
-                    message: "FEM CPU SpongeAbl absorbing boundary has empty face list".to_string(),
-                });
-            }
-            let region_marker = match (abl.layer.frame, abl.object_id.as_deref()) {
-                (fullmag_ir::AbsorbingBoundaryFrameIR::Universe, _) => 0u32,
-                (fullmag_ir::AbsorbingBoundaryFrameIR::Object, Some(oid)) => {
-                    *object_to_marker.get(oid).ok_or_else(|| RunError {
-                        message: format!(
-                            "FEM CPU SpongeAbl targets unknown mechanical object '{oid}'"
-                        ),
-                    })?
-                }
-                (fullmag_ir::AbsorbingBoundaryFrameIR::Object, None) => 0u32,
-            };
-            let exponent = match abl.layer.profile {
-                fullmag_ir::AbsorbingBoundaryProfileIR::Linear => 1.0,
-                fullmag_ir::AbsorbingBoundaryProfileIR::Quadratic
-                | fullmag_ir::AbsorbingBoundaryProfileIR::Custom => 2.0,
-                fullmag_ir::AbsorbingBoundaryProfileIR::Smootherstep => 3.0,
-                fullmag_ir::AbsorbingBoundaryProfileIR::Logarithmic
-                | fullmag_ir::AbsorbingBoundaryProfileIR::Tanh => 2.0,
-            };
-            sponge_abl_descs.push(ffi::fullmag_fem_sponge_abl_desc_v1 {
-                region_marker,
-                face_mask,
-                thickness_m: abl.layer.total_width_m,
-                max_damping_per_s: abl.resolved_max_damping_per_s,
-                exponent,
-            });
-        }
+        // Pack SpongeAbl descriptors and append-only profile/ramp/frame metadata.
+        let packed_sponge_abls = pack_fem_sponge_abls(
+            &mech.absorbing_boundaries,
+            &object_to_marker,
+        )?;
 
         // Pack static mechanical loads (BodyForce & PrescribedStress; fail closed on PrescribedStrain).
         let mut load_descs: Vec<ffi::fullmag_fem_mech_load_desc_v1> = Vec::new();
@@ -6944,12 +7099,12 @@ impl NativeFemBackend {
             use_b_bar_sri: u32::from(mech.use_b_bar_sri),
             has_explicit_rho_inf: u32::from(mech.rho_inf.is_some()),
             reserved_pad: 0,
-            sponge_abls: if sponge_abl_descs.is_empty() {
+            sponge_abls: if packed_sponge_abls.descriptors.is_empty() {
                 std::ptr::null()
             } else {
-                sponge_abl_descs.as_ptr()
+                packed_sponge_abls.descriptors.as_ptr()
             },
-            sponge_abl_count: sponge_abl_descs.len() as u64,
+            sponge_abl_count: packed_sponge_abls.descriptors.len() as u64,
             drive_envelopes: if drive_env_descs.is_empty() {
                 std::ptr::null()
             } else {
@@ -6963,6 +7118,21 @@ impl NativeFemBackend {
             },
             load_count: load_descs.len() as u64,
             mech_abs_tol: 1.0e-30,
+            sponge_abl_ramp_widths_m: if packed_sponge_abls.ramp_widths_m.is_empty() {
+                std::ptr::null()
+            } else {
+                packed_sponge_abls.ramp_widths_m.as_ptr()
+            },
+            sponge_abl_profile_kinds: if packed_sponge_abls.profile_kinds.is_empty() {
+                std::ptr::null()
+            } else {
+                packed_sponge_abls.profile_kinds.as_ptr()
+            },
+            sponge_abl_use_global_bbox: if packed_sponge_abls.use_global_bbox.is_empty() {
+                std::ptr::null()
+            } else {
+                packed_sponge_abls.use_global_bbox.as_ptr()
+            },
         };
 
         let mut iface_v22_descs: Vec<ffi::fullmag_fem_schoenberg_interface_v1> =

@@ -88,6 +88,50 @@ function setNativeInputValue(input: HTMLInputElement, nextValue: string) {
 }
 
 describe("PiezoelectricModuleCard v2.2 interactive presets & Sylvester SPD check", () => {
+  it("can inherit the elastic orientation, detects conflicting cuts, and keeps SPD independent", async () => {
+    const cut = findPiezoelectricPreset("YZ-LiNbO3")!;
+    const different = findPiezoelectricPreset("128YX-LiNbO3")!;
+    const patch = vi.fn();
+    const value = {
+      eVoigtCPerM2: cut.eVoigtCPerM2,
+      epsilonSUpperFPerM: cut.epsilonSUpperFPerM,
+      freeChargeDensityCPerM3: 0,
+      crystalRotationSo3: cut.crystalRotationSo3,
+    };
+    await act(async () => {
+      root.render(
+        <PiezoelectricModuleCard
+          value={value}
+          elasticRotation={different.crystalRotationSo3}
+          onChange={patch}
+        />,
+      );
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toMatch(/elasticity/i);
+    expect(container.textContent).toContain("εˢ SPD verified");
+    const toggle = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Explicit piezoelectric orientation"]',
+    )!;
+    expect(toggle.checked).toBe(true);
+    await act(async () => toggle.click());
+    expect(patch).toHaveBeenLastCalledWith({ crystalRotationSo3: null });
+
+    await act(async () => {
+      root.render(
+        <PiezoelectricModuleCard
+          value={{ ...value, crystalRotationSo3: null }}
+          elasticRotation={different.crystalRotationSo3}
+          onChange={patch}
+        />,
+      );
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain("Inherits elasticity SO(3)");
+    expect(container.textContent).not.toContain("Aligned with lab axes");
+    await act(async () => toggle.click());
+    expect(patch).toHaveBeenLastCalledWith({ crystalRotationSo3: different.crystalRotationSo3 });
+  });
+
   it("applies verified 5-preset SI tensors, edits e_voigt & rho_free, toggles relative/SI permittivity, and flags non-SPD matrices", async () => {
     const selectedPresets: string[] = [];
     let latestValue: PiezoelectricModuleCardValue = {

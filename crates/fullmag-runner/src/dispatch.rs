@@ -2781,6 +2781,7 @@ pub(crate) fn execute_fem_in_mode<'a>(
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn execute_pure_elastic_native_fem(
     engine: FemEngine,
+    execution_mode: ExecutionMode,
     plan: &FemPlanIR,
     until_seconds: f64,
     outputs: &[OutputIR],
@@ -2801,6 +2802,7 @@ fn execute_pure_elastic_native_fem(
     exec_plan.mfem_device_string = Some(if use_gpu { "cuda" } else { "cpu" }.to_string());
     let mut backend = crate::native_fem::NativeFemBackend::create(&exec_plan)?;
     let (mfem_version, hypre_version) = if use_gpu {
+        backend.set_gpu_execution_request(execution_mode == ExecutionMode::Strict)?;
         let build_info = crate::native_fem::strict_gpu_runtime_build_info()?;
         (Some(build_info.mfem_version), Some(build_info.hypre_version))
     } else {
@@ -2837,7 +2839,7 @@ fn execute_pure_elastic_native_fem(
     for sched in &mut field_schedules {
         sched.next_time = start_time_s;
     }
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::NativeMechanics)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::PureMechanics)?;
     let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
     let mut steps = Vec::new();
     let wall_start = std::time::Instant::now();
@@ -2918,13 +2920,11 @@ fn execute_pure_elastic_native_fem(
         let mut t = start_time_s;
         let mut step_count = 0u64;
         let mut last_dt = dt_nominal;
-        while t + 1.0e-15 * end_time_s.abs().max(1.0) < end_time_s {
-            let dt_step = dt_nominal.min(end_time_s - t);
-            if dt_step <= 0.0 {
-                break;
-            }
+        while let Some((dt_step, next_time)) =
+            crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)?
+        {
             backend.step_mech_only(t, dt_step)?;
-            t += dt_step;
+            t = next_time;
             step_count += 1;
             last_dt = dt_step;
 
@@ -2934,12 +2934,13 @@ fn execute_pure_elastic_native_fem(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                if crate::schedules::is_due(t, sched.next_time) {
+                let through = crate::schedules::elastic_due_through(t, sched.every_seconds);
+                if through >= sched.next_time {
                     due_names.push(sched.name.clone());
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_time = Some(t);
                     if sched.every_seconds > 0.0 {
-                        while sched.next_time <= crate::schedules::mechanical_due_through(t) {
+                        while sched.next_time <= through {
                             sched.next_time += sched.every_seconds;
                         }
                     } else {
@@ -2980,6 +2981,48 @@ fn execute_pure_elastic_native_fem(
     }
     if final_piezo_telemetry != provenance.piezoelectric_telemetry {
         provenance.piezoelectric_telemetry = final_piezo_telemetry;
+        provenance_changed = true;
+    }
+    if mech.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange
+        || !mech.mechanical_interfaces.is_empty()
+    {
+        let raw = backend.get_mechanics_v22_telemetry()?;
+        provenance.fem_mechanics_v22_telemetry = Some(crate::types::FemMechanicsV22Telemetry {
+            green_lagrange_active: raw.green_lagrange_active != 0,
+            schoenberg_interface_count: raw.schoenberg_interface_count,
+            last_newton_iterations: raw.last_newton_iterations,
+            total_newton_iterations: raw.total_newton_iterations,
+            split_interface_dof_count: raw.split_interface_dof_count,
+            last_newton_rel_residual: raw.last_newton_rel_residual,
+            interface_energy_j: raw.interface_energy_j,
+            min_deformation_jacobian: raw.min_deformation_jacobian,
+            max_green_lagrange_strain: raw.max_green_lagrange_strain,
+        });
+        provenance_changed = true;
+    }
+    if use_gpu && steps.last().is_some_and(|step| step.step > 0) {
+        let request = if execution_mode == ExecutionMode::Strict { "strict_device" } else { "gpu" };
+        let mut receipt = backend.gpu_execution_receipt()?.into_provenance(request);
+        receipt.integrator = match mech.time_scheme {
+            fullmag_ir::FemMechanicalTimeSchemeIR::Quasistatic => "quasistatic",
+            fullmag_ir::FemMechanicalTimeSchemeIR::GeneralizedAlpha => "generalized_alpha",
+            fullmag_ir::FemMechanicalTimeSchemeIR::CentralDifference => "central_difference",
+            fullmag_ir::FemMechanicalTimeSchemeIR::PrescribedStrain => unreachable!(),
+        }.into();
+        receipt.cuda_wait_mode = Some(backend.cuda_wait_mode_provenance()?);
+        let completed = steps.last().map_or(0, |step| step.step);
+        if receipt.accepted_step_count != completed {
+            return Err(RunError {
+                message: format!(
+                    "FEM GPU mechanical receipt counted {} of {completed} steps",
+                    receipt.accepted_step_count
+                ),
+            });
+        }
+        receipt.validate_strict_device().map_err(|reason| RunError {
+            message: format!("FEM GPU mechanical receipt rejected: {reason}"),
+        })?;
+        provenance.fem_gpu_execution_receipt = Some(receipt);
         provenance_changed = true;
     }
     if provenance_changed {
@@ -3070,6 +3113,7 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
         }
         return execute_pure_elastic_native_fem(
             engine,
+            execution_mode,
             &normalized_plan,
             until_seconds,
             outputs,

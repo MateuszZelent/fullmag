@@ -169,11 +169,11 @@ function ObjectPhysicsMatrixInspectorPanel({
       }
       if (kind === "magnetoelastic") {
         const role = (sceneObj as Record<string, unknown> | undefined)?.role;
-        if (typeof role === "string" && role !== "magnet") {
+        if (role !== "magnet") {
           return {
             writable: false,
             reason:
-              "Magnetoelastic coupling requires a ferromagnetic (magnet) body; non-magnetic solids support Elasticity only.",
+              "Magnetoelastic coupling requires an explicitly ferromagnetic object (role=magnet); non-magnetic solids and airbox support Elasticity only.",
           };
         }
       }

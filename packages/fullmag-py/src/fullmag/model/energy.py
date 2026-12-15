@@ -656,21 +656,24 @@ class Magnetoelastic:
 class UniaxialAnisotropy:
     """Uniaxial magnetocrystalline anisotropy energy.
 
-    The anisotropy energy density is::
+    With q = m · u = cos(θ) the energy density is::
 
-        e = Ku1 * sin²(θ) + Ku2 * sin⁴(θ)
+        e = -Ku1 * q² - Ku2 * q⁴
 
-    where θ is the angle between the magnetization and the easy axis.
+    For coefficients A and B in A sin²(θ) + B sin⁴(θ), pass
+    ku1=A+2*B and ku2=-B. The energies then differ only by A+B.
+    The input values are stored directly without an angular conversion.
 
     Parameters
     ----------
     ku1 : float
         First-order uniaxial anisotropy constant [J/m³].
-        Positive = easy axis, negative = easy plane.
+        When ku2 is zero, a positive value favors the axis and a negative
+        value favors its perpendicular plane.
     ku2 : float, optional
         Second-order uniaxial anisotropy constant [J/m³].  Default: 0.
     axis : sequence of 3 floats, optional
-        Easy axis direction (unit vector).  Default: (0, 0, 1).
+        Uniaxial symmetry axis (unit vector).  Default: (0, 0, 1).
     """
 
     ku1: float

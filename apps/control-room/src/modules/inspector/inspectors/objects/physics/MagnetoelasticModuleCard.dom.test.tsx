@@ -75,6 +75,11 @@ describe("MagnetoelasticModuleCard v2.1 interactive controls", () => {
       root.render(<Harness />);
     });
 
+    expect(container.textContent).toContain("A/m");
+    expect(container.textContent).toContain("rotating frame");
+    expect(container.textContent).toContain("tangent plane");
+    expect(container.textContent).toContain("J/m");
+
     const barnettSwitch = container.querySelector<HTMLButtonElement>(
       'button[aria-label="Include Barnett gyromagnetic and Einstein-de Haas coupling"]',
     );
