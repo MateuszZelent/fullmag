@@ -4,6 +4,7 @@
 #include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "kernels.hpp"
 #include "../interactions/prescribed_mel.cuh"
+#include "../interactions/dmi_bond_moriya.cuh"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <algorithm>
@@ -604,6 +605,7 @@ __global__ void single_grid_region_scalars_kernel(
     V c3_unit,
     int has_interfacial_dmi,
     double D_interfacial,
+    CurvilinearDmiDeviceParams curvilinear_dmi,
     int has_rotated_interfacial_dmi,
     int has_bulk_dmi,
     double D_bulk,
@@ -697,12 +699,34 @@ __global__ void single_grid_region_scalars_kernel(
             const V myp = read_vec_f64<Scalar>(m_field, yp);
 
             if (has_interfacial_dmi) {
-                const double dmx_dx = (mxp.x - mxm.x) * inv_2dx;
-                const double dmy_dy = (myp.y - mym.y) * inv_2dy;
-                const double dmz_dx = (mxp.z - mxm.z) * inv_2dx;
-                const double dmz_dy = (myp.z - mym.z) * inv_2dy;
-                v[4] += vol_i * D_interfacial *
-                    (m.z * (dmx_dx + dmy_dy) - m.x * dmz_dx - m.y * dmz_dy);
+                if (sizeof(Scalar) == sizeof(double) && curvilinear_dmi.enabled) {
+                    double rx = 0.0, ry = 0.0, rz = 0.0, phi_c = 1.0;
+                    bond_moriya_dmi_residual_fp64(
+                        curvilinear_dmi,
+                        idx,
+                        static_cast<uint32_t>(ix),
+                        static_cast<uint32_t>(iy),
+                        static_cast<uint32_t>(iz),
+                        static_cast<uint32_t>(nx),
+                        static_cast<uint32_t>(ny),
+                        static_cast<uint32_t>(nz),
+                        periodic_x, periodic_y, periodic_z,
+                        2.0 * inv_2dx, 2.0 * inv_2dy, 2.0 * inv_2dz,
+                        static_cast<const Scalar *>(m_field.x),
+                        static_cast<const Scalar *>(m_field.y),
+                        static_cast<const Scalar *>(m_field.z),
+                        active_mask, active_mask != nullptr ? 1 : 0,
+                        region_mask, target_region,
+                        rx, ry, rz, phi_c);
+                    v[4] += cell_volume * 0.5 * (m.x * rx + m.y * ry + m.z * rz);
+                } else {
+                    const double dmx_dx = (mxp.x - mxm.x) * inv_2dx;
+                    const double dmy_dy = (myp.y - mym.y) * inv_2dy;
+                    const double dmz_dx = (mxp.z - mxm.z) * inv_2dx;
+                    const double dmz_dy = (myp.z - mym.z) * inv_2dy;
+                    v[4] += vol_i * D_interfacial *
+                        (m.z * (dmx_dx + dmy_dy) - m.x * dmz_dx - m.y * dmz_dy);
+                }
             }
             if (has_bulk_dmi) {
                 const V mzm = read_vec_f64<Scalar>(m_field, zm);
@@ -1115,6 +1139,7 @@ bool context_snapshot_multilayer_scalars_v1(
                     {c3[0], c3[1], c3[2]},
                     ctx.has_interfacial_dmi ? 1 : 0,
                     ctx.D_interfacial,
+                    make_single_grid_curvilinear_dmi_params(ctx),
                     ctx.has_rotated_interfacial_dmi ? 1 : 0,
                     ctx.has_bulk_dmi ? 1 : 0,
                     ctx.D_bulk,
@@ -1179,6 +1204,7 @@ bool context_snapshot_multilayer_scalars_v1(
                     {c3[0], c3[1], c3[2]},
                     ctx.has_interfacial_dmi ? 1 : 0,
                     ctx.D_interfacial,
+                    make_disabled_curvilinear_dmi_params(),
                     ctx.has_rotated_interfacial_dmi ? 1 : 0,
                     ctx.has_bulk_dmi ? 1 : 0,
                     ctx.D_bulk,

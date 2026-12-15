@@ -4448,6 +4448,18 @@ FULLMAG_FEM_API int fullmag_fem_backend_reconfigure_regional_field_drives(
 
 FULLMAG_FEM_API int fullmag_fem_backend_invalidate_fsal(fullmag_fem_backend *handle);
 
+/* Install or clear a per-node curvilinear interface normal field for
+ * conventional interfacial DMI. Passing all NULL pointers with len == 0 clears
+ * the spatial field and restores the uniform plan normal. When len > 0, len
+ * must match the mesh node count and every vector must be finite with
+ * norm > 1e-8 (normalized on upload). Rebuilds GPU CSR state when allocated. */
+FULLMAG_FEM_API int fullmag_fem_backend_set_dmi_normal_field_v1(
+    fullmag_fem_backend *handle,
+    const double *nx,
+    const double *ny,
+    const double *nz,
+    uint64_t len);
+
 /* Install or clear the append-only CPU stage Oersted callback. Passing NULL
  * clears the hook and invalidates FSAL. The callback is never used by the
  * GPU RK path. */

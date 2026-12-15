@@ -37,6 +37,8 @@ exchange_field_t0_fp64_kernel(
     const double *__restrict__ exch_xp,
     const double *__restrict__ exch_yp,
     const double *__restrict__ exch_zp,
+    const uint8_t *__restrict__ active_mask,
+    int has_active_mask,
     double Ms, double A,
     double inv_dx2, double inv_dy2, double inv_dz2,
     double phi_floor,
@@ -49,9 +51,9 @@ exchange_field_t0_fp64_kernel(
 
     const uint64_t idx = (uint64_t)z * ny * nx + y * nx + x;
 
-    // Skip empty cells
+    // Skip inactive or empty cells
     const double phi0 = volume_fraction[idx];
-    if (phi0 <= 0.0) {
+    if ((has_active_mask && active_mask[idx] == 0) || phi0 <= 0.0) {
         hx[idx] = 0.0;
         hy[idx] = 0.0;
         hz[idx] = 0.0;
@@ -82,10 +84,12 @@ exchange_field_t0_fp64_kernel(
         const double f = face_xm[idx];
         if (f > 0.0 && x > 0) {
             const uint64_t n_idx = idx - 1;
-            const double A_ij = exch_xp ? exch_xp[n_idx] : A;
-            bx += A_ij * f * inv_dx2 * (mx[n_idx] - m0x);
-            by += A_ij * f * inv_dx2 * (my[n_idx] - m0y);
-            bz += A_ij * f * inv_dx2 * (mz[n_idx] - m0z);
+            if ((!has_active_mask || active_mask[n_idx] != 0) && volume_fraction[n_idx] > 0.0) {
+                const double A_ij = exch_xp ? exch_xp[n_idx] : A;
+                bx += A_ij * f * inv_dx2 * (mx[n_idx] - m0x);
+                by += A_ij * f * inv_dx2 * (my[n_idx] - m0y);
+                bz += A_ij * f * inv_dx2 * (mz[n_idx] - m0z);
+            }
         }
     }
     // +x neighbor
@@ -93,10 +97,12 @@ exchange_field_t0_fp64_kernel(
         const double f = face_xp[idx];
         if (f > 0.0 && x + 1 < nx) {
             const uint64_t n_idx = idx + 1;
-            const double A_ij = exch_xp ? exch_xp[idx] : A;
-            bx += A_ij * f * inv_dx2 * (mx[n_idx] - m0x);
-            by += A_ij * f * inv_dx2 * (my[n_idx] - m0y);
-            bz += A_ij * f * inv_dx2 * (mz[n_idx] - m0z);
+            if ((!has_active_mask || active_mask[n_idx] != 0) && volume_fraction[n_idx] > 0.0) {
+                const double A_ij = exch_xp ? exch_xp[idx] : A;
+                bx += A_ij * f * inv_dx2 * (mx[n_idx] - m0x);
+                by += A_ij * f * inv_dx2 * (my[n_idx] - m0y);
+                bz += A_ij * f * inv_dx2 * (mz[n_idx] - m0z);
+            }
         }
     }
     // -y neighbor
@@ -104,10 +110,12 @@ exchange_field_t0_fp64_kernel(
         const double f = face_ym[idx];
         if (f > 0.0 && y > 0) {
             const uint64_t n_idx = idx - nx;
-            const double A_ij = exch_yp ? exch_yp[n_idx] : A;
-            bx += A_ij * f * inv_dy2 * (mx[n_idx] - m0x);
-            by += A_ij * f * inv_dy2 * (my[n_idx] - m0y);
-            bz += A_ij * f * inv_dy2 * (mz[n_idx] - m0z);
+            if ((!has_active_mask || active_mask[n_idx] != 0) && volume_fraction[n_idx] > 0.0) {
+                const double A_ij = exch_yp ? exch_yp[n_idx] : A;
+                bx += A_ij * f * inv_dy2 * (mx[n_idx] - m0x);
+                by += A_ij * f * inv_dy2 * (my[n_idx] - m0y);
+                bz += A_ij * f * inv_dy2 * (mz[n_idx] - m0z);
+            }
         }
     }
     // +y neighbor
@@ -115,10 +123,12 @@ exchange_field_t0_fp64_kernel(
         const double f = face_yp[idx];
         if (f > 0.0 && y + 1 < ny) {
             const uint64_t n_idx = idx + nx;
-            const double A_ij = exch_yp ? exch_yp[idx] : A;
-            bx += A_ij * f * inv_dy2 * (mx[n_idx] - m0x);
-            by += A_ij * f * inv_dy2 * (my[n_idx] - m0y);
-            bz += A_ij * f * inv_dy2 * (mz[n_idx] - m0z);
+            if ((!has_active_mask || active_mask[n_idx] != 0) && volume_fraction[n_idx] > 0.0) {
+                const double A_ij = exch_yp ? exch_yp[idx] : A;
+                bx += A_ij * f * inv_dy2 * (mx[n_idx] - m0x);
+                by += A_ij * f * inv_dy2 * (my[n_idx] - m0y);
+                bz += A_ij * f * inv_dy2 * (mz[n_idx] - m0z);
+            }
         }
     }
     // -z neighbor (3D only)
@@ -126,10 +136,12 @@ exchange_field_t0_fp64_kernel(
         const double f = face_zm[idx];
         if (f > 0.0 && z > 0) {
             const uint64_t n_idx = idx - (uint64_t)ny * nx;
-            const double A_ij = exch_zp ? exch_zp[n_idx] : A;
-            bx += A_ij * f * inv_dz2 * (mx[n_idx] - m0x);
-            by += A_ij * f * inv_dz2 * (my[n_idx] - m0y);
-            bz += A_ij * f * inv_dz2 * (mz[n_idx] - m0z);
+            if ((!has_active_mask || active_mask[n_idx] != 0) && volume_fraction[n_idx] > 0.0) {
+                const double A_ij = exch_zp ? exch_zp[n_idx] : A;
+                bx += A_ij * f * inv_dz2 * (mx[n_idx] - m0x);
+                by += A_ij * f * inv_dz2 * (my[n_idx] - m0y);
+                bz += A_ij * f * inv_dz2 * (mz[n_idx] - m0z);
+            }
         }
     }
     // +z neighbor
@@ -137,10 +149,12 @@ exchange_field_t0_fp64_kernel(
         const double f = face_zp[idx];
         if (f > 0.0 && z + 1 < nz) {
             const uint64_t n_idx = idx + (uint64_t)ny * nx;
-            const double A_ij = exch_zp ? exch_zp[idx] : A;
-            bx += A_ij * f * inv_dz2 * (mx[n_idx] - m0x);
-            by += A_ij * f * inv_dz2 * (my[n_idx] - m0y);
-            bz += A_ij * f * inv_dz2 * (mz[n_idx] - m0z);
+            if ((!has_active_mask || active_mask[n_idx] != 0) && volume_fraction[n_idx] > 0.0) {
+                const double A_ij = exch_zp ? exch_zp[idx] : A;
+                bx += A_ij * f * inv_dz2 * (mx[n_idx] - m0x);
+                by += A_ij * f * inv_dz2 * (my[n_idx] - m0y);
+                bz += A_ij * f * inv_dz2 * (mz[n_idx] - m0z);
+            }
         }
     }
 

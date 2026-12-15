@@ -7,6 +7,7 @@
 
 #include "context.hpp"
 #include "dmi_boundary.cuh"
+#include "dmi_bond_moriya.cuh"
 
 #include <cuda_runtime.h>
 #include <limits>
@@ -156,6 +157,7 @@ __global__ void multilayer_dmi_field_kernel(
     double d_interfacial,
     double d_rotated_interfacial,
     double d_bulk,
+    CurvilinearDmiDeviceParams curvilinear_dmi,
     double inv_2dx_d,
     double inv_2dy_d,
     double inv_2dz_d)
@@ -231,19 +233,38 @@ __global__ void multilayer_dmi_field_kernel(
         missing_xp, missing_xm, missing_yp, missing_ym, missing_zp, missing_zm};
 
     if (has_interfacial_dmi) {
-        const Scalar eff_qx_i =
-            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
-                ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_interfacial * inv_2dx_d)
-                : qx_i;
-        const Scalar eff_qy_i =
-            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
-                ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_interfacial * inv_2dy_d)
-                : qy_i;
-        h0 += eff_qx_i * (mz[xp] - mz[xm]);
-        h1 += eff_qy_i * (mz[yp] - mz[ym]);
-        h2 -= eff_qx_i * (mx[xp] - mx[xm]) + eff_qy_i * (my[yp] - my[ym]);
-        add_interfacial_dmi_boundary_correction_scalar(
-            m0, m1, m2, eff_qx_i, eff_qy_i, missing, h0, h1, h2);
+        if (sizeof(Scalar) == sizeof(double) && curvilinear_dmi.enabled) {
+            double rx = 0.0, ry = 0.0, rz = 0.0, phi_c = 1.0;
+            bond_moriya_dmi_residual_fp64(
+                curvilinear_dmi,
+                idx, ix, iy, iz, nx, ny, nz,
+                periodic_x, periodic_y, periodic_z,
+                2.0 * inv_2dx_d, 2.0 * inv_2dy_d, 2.0 * inv_2dz_d,
+                mx, my, mz,
+                active_mask, active_mask != nullptr ? 1 : 0,
+                nullptr, 0u,
+                rx, ry, rz, phi_c);
+            if (phi_c > 0.0 && ms_i > 0.0) {
+                const double inv_bm = -1.0 / (MU0 * ms_i * phi_c);
+                h0 += static_cast<Scalar>(inv_bm * rx);
+                h1 += static_cast<Scalar>(inv_bm * ry);
+                h2 += static_cast<Scalar>(inv_bm * rz);
+            }
+        } else {
+            const Scalar eff_qx_i =
+                (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                    ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_interfacial * inv_2dx_d)
+                    : qx_i;
+            const Scalar eff_qy_i =
+                (sizeof(Scalar) == sizeof(double) && ms_field != nullptr)
+                    ? static_cast<Scalar>((2.0 / (MU0 * ms_i)) * d_interfacial * inv_2dy_d)
+                    : qy_i;
+            h0 += eff_qx_i * (mz[xp] - mz[xm]);
+            h1 += eff_qy_i * (mz[yp] - mz[ym]);
+            h2 -= eff_qx_i * (mx[xp] - mx[xm]) + eff_qy_i * (my[yp] - my[ym]);
+            add_interfacial_dmi_boundary_correction_scalar(
+                m0, m1, m2, eff_qx_i, eff_qy_i, missing, h0, h1, h2);
+        }
     }
 
     if (has_rotated_interfacial_dmi) {
@@ -483,6 +504,9 @@ bool launch_multilayer_dmi_field_impl(Context &ctx, const char *operation)
             ctx.D_interfacial,
             layer.D_rotated_interfacial,
             ctx.D_bulk,
+            sizeof(Scalar) == sizeof(double)
+                ? make_layer_curvilinear_dmi_params(ctx, layer)
+                : make_disabled_curvilinear_dmi_params(),
             inv_2dx,
             inv_2dy,
             inv_2dz);

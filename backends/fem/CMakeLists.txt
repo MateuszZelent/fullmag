@@ -2184,6 +2184,24 @@ target_include_directories(fem_dmi_contract PRIVATE
 )
 add_test(NAME fem_dmi_contract COMMAND fem_dmi_contract)
 
+add_executable(fem_curvilinear_dmi_contract tests/curvilinear_dmi_contract.cpp)
+target_link_libraries(fem_curvilinear_dmi_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_curvilinear_dmi_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_curvilinear_dmi_contract PRIVATE mfem)
+    endif()
+endif()
+if(FULLMAG_ENABLE_CUDA)
+    target_link_libraries(fem_curvilinear_dmi_contract PRIVATE CUDA::cudart)
+endif()
+target_include_directories(fem_curvilinear_dmi_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+add_test(NAME fem_curvilinear_dmi_contract COMMAND fem_curvilinear_dmi_contract)
+
 if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA)
     add_executable(fem_cuda_csr_dmi_prism_contract tests/cuda_csr_dmi_prism_contract.cpp)
     target_link_libraries(fem_cuda_csr_dmi_prism_contract PRIVATE fullmag_fem CUDA::cudart)

@@ -12,6 +12,7 @@
 #include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "../integrators/prescribed_spin_torques_fp64.cuh"
 #include "dmi_boundary.cuh"
+#include "dmi_bond_moriya.cuh"
 #include "kernels.hpp"
 #include "regional_field_drive.cuh"
 
@@ -428,6 +429,7 @@ __global__ void combine_effective_field_fp64_kernel(
     double D_int,
     double D_rotated,
     double D_bulk,
+    CurvilinearDmiDeviceParams curvilinear_dmi,
     int nx, int ny, int nz,
     int periodic_x, int periodic_y, int periodic_z,
     double inv_2dx, double inv_2dy, double inv_2dz,
@@ -590,21 +592,46 @@ __global__ void combine_effective_field_fp64_kernel(
         const DmiMissingFaces missing{
             missing_xp, missing_xm, missing_yp, missing_ym, missing_zp, missing_zm};
         if (has_interfacial_dmi) {
-            const double mxm = m_x[xm], mzm = m_z[xm];
-            const double mxp = m_x[xp], mzp = m_z[xp];
-            const double myym = m_y[ym], mzym = m_z[ym];
-            const double myyP = m_y[yp], mzyP = m_z[yp];
-            // Interfacial DMI: H_x = D*(dmz/dx), H_y = D*(dmz/dy), H_z = -D*(dmx/dx + dmy/dy)
-            double dmz_dx = (mzp - mzm) * inv_2dx;
-            double dmz_dy = (mzyP - mzym) * inv_2dy;
-            double dmx_dx = (mxp - mxm) * inv_2dx;
-            double dmy_dy = (myyP - myym) * inv_2dy;
+            if (curvilinear_dmi.enabled) {
+                double rx = 0.0, ry = 0.0, rz = 0.0, phi_i = 1.0;
+                bond_moriya_dmi_residual_fp64(
+                    curvilinear_dmi,
+                    static_cast<uint64_t>(idx),
+                    static_cast<uint32_t>(ix),
+                    static_cast<uint32_t>(iy),
+                    static_cast<uint32_t>(iz),
+                    static_cast<uint32_t>(nx),
+                    static_cast<uint32_t>(ny),
+                    static_cast<uint32_t>(nz),
+                    periodic_x, periodic_y, periodic_z,
+                    2.0 * inv_2dx, 2.0 * inv_2dy, 2.0 * inv_2dz,
+                    m_x, m_y, m_z,
+                    active_mask, has_active_mask,
+                    nullptr, 0u,
+                    rx, ry, rz, phi_i);
+                if (phi_i > 0.0) {
+                    const double inv_bm = -1.0 / (mu0 * ms * phi_i);
+                    hx += inv_bm * rx;
+                    hy += inv_bm * ry;
+                    hz += inv_bm * rz;
+                }
+            } else {
+                const double mxm = m_x[xm], mzm = m_z[xm];
+                const double mxp = m_x[xp], mzp = m_z[xp];
+                const double myym = m_y[ym], mzym = m_z[ym];
+                const double myyP = m_y[yp], mzyP = m_z[yp];
+                // Interfacial DMI: H_x = D*(dmz/dx), H_y = D*(dmz/dy), H_z = -D*(dmx/dx + dmy/dy)
+                double dmz_dx = (mzp - mzm) * inv_2dx;
+                double dmz_dy = (mzyP - mzym) * inv_2dy;
+                double dmx_dx = (mxp - mxm) * inv_2dx;
+                double dmy_dy = (myyP - myym) * inv_2dy;
 
-            hx += dmi_pf * D_int * dmz_dx;
-            hy += dmi_pf * D_int * dmz_dy;
-            hz -= dmi_pf * D_int * (dmx_dx + dmy_dy);
-            add_interfacial_dmi_boundary_correction(
-                mx, my, mz, dmi_pf, D_int, inv_2dx, inv_2dy, missing, hx, hy, hz);
+                hx += dmi_pf * D_int * dmz_dx;
+                hy += dmi_pf * D_int * dmz_dy;
+                hz -= dmi_pf * D_int * (dmx_dx + dmy_dy);
+                add_interfacial_dmi_boundary_correction(
+                    mx, my, mz, dmi_pf, D_int, inv_2dx, inv_2dy, missing, hx, hy, hz);
+            }
         }
 
         if (has_rotated_interfacial_dmi) {
@@ -1168,6 +1195,7 @@ static void launch_effective_field_fp64_impl(
         ctx.D_interfacial,
         ctx.D_rotated_interfacial,
         ctx.D_bulk,
+        make_single_grid_curvilinear_dmi_params(ctx),
         static_cast<int>(ctx.nx), static_cast<int>(ctx.ny), static_cast<int>(ctx.nz),
         ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
         0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,
