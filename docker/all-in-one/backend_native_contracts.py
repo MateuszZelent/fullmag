@@ -24,7 +24,9 @@ FEM_DEMAG_POISSON = "fem-demag-poisson"
 FEM_CUDA_ACTIVITY_TRACE = "fem-cuda-activity-trace"
 FEM_K0_MODAL_GPU_ADAPTER_SCALE = "fem-k0-modal-gpu-adapter-scale"
 FEM_CUDA_OERSTED_VECTOR_POTENTIAL = "fem-cuda-oersted-vector-potential"
+FEM_CUDSS_POISSON_BUDGET = "fem-cudss-poisson-budget"
 CONTRACT_TARGETS = {
+    FEM_CUDSS_POISSON_BUDGET: "fem_cudss_poisson_budget_contract",
     FEM_CUDA_OERSTED_VECTOR_POTENTIAL: "fem_oersted_vector_potential_contract",
     FEM_K0_MODAL_GPU_ADAPTER_SCALE: "fem_gpu_k0_modal_petsc_slepc_contract",
     "fem-cuda-bb-exchange-mass": "fem_cuda_bb_exchange_mass_contract",
@@ -728,6 +730,8 @@ def run_contracts(
             command_environment["FULLMAG_GPU_PRODUCTION_SCALE_FOCUSED"] = "1"
         elif contract_id == FEM_CUDA_OERSTED_VECTOR_POTENTIAL:
             command_environment["FULLMAG_OERSTED_REQUIRE_CUDA"] = "1"
+        elif contract_id == FEM_CUDSS_POISSON_BUDGET:
+            command_environment["FULLMAG_CUDSS_POISSON_REQUIRE_CUDA"] = "1"
         prior_library_path = command_environment.get("LD_LIBRARY_PATH", "")
         command_environment["LD_LIBRARY_PATH"] = (
             str(build_lib_dir) + (os.pathsep + prior_library_path if prior_library_path else "")

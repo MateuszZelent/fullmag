@@ -1,5 +1,5 @@
 /*
- * Three-state cuDSS strategy resolver, memory preflight, MAX_VRAM_MIB cap,
+ * GPU cuDSS strategy resolver, memory preflight, MAX_VRAM_MIB cap,
  * atomic FEM/BEM pair preflight, and singular non-SPD rejection contract
  * (docs/physics/0997, eq-direct-memory-budget).
  */
@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -19,6 +20,11 @@
 #if FULLMAG_FEM_CUDSS_POISSON_ENABLED
 #include <cuda_runtime.h>
 #include <mfem.hpp>
+#ifdef MFEM_USE_MPI
+#include "context.hpp"
+#include "cpu/mfem/runtime/mpi_init.hpp"
+#include "gpu/cuda/demag_poisson/hypre_device_solver.hpp"
+#endif
 #endif
 
 namespace {
@@ -131,6 +137,7 @@ void strategy_env_precedence_and_validation()
              GpuDemagSolverStrategy::Auto,
              GpuDemagSolverStrategy::CgAmg,
              GpuDemagSolverStrategy::Cudss,
+             GpuDemagSolverStrategy::CudssFp32,
          }) {
         check(resolve_demag_gpu_solver_strategy(requested, nullptr, effective, error) &&
                   effective == requested,
@@ -154,7 +161,12 @@ void strategy_env_precedence_and_validation()
                   effective == GpuDemagSolverStrategy::CgAmg,
               "env=cg_amg/hypre/off must override requested strategy to CgAmg");
     }
-    for (const char *invalid : {"bogus", "cg amg", "1", "direct"}) {
+    for (const char *override_value : {"auto", "cg_amg", "cudss", "off"}) {
+        check(!resolve_demag_gpu_solver_strategy(
+                  GpuDemagSolverStrategy::CudssFp32, override_value, effective, error),
+              "an environment override must not change FP32 factor precision");
+    }
+    for (const char *invalid : {"cudss_fp32", "bogus", "cg amg", "1", "direct"}) {
         error.clear();
         check(!resolve_demag_gpu_solver_strategy(
                   GpuDemagSolverStrategy::Auto, invalid, effective, error),
@@ -217,11 +229,11 @@ void deterministic_mode_env_validation()
 #if FULLMAG_FEM_CUDSS_POISSON_ENABLED
 
 // Tridiagonal 1D Dirichlet Laplacian: symmetric positive definite.
-std::unique_ptr<mfem::SparseMatrix> laplacian(int n)
+std::unique_ptr<mfem::SparseMatrix> laplacian(int n, double diagonal = 2.0)
 {
     auto matrix = std::make_unique<mfem::SparseMatrix>(n, n);
     for (int i = 0; i < n; ++i) {
-        matrix->Add(i, i, 2.0);
+        matrix->Add(i, i, diagonal);
         if (i > 0) {
             matrix->Add(i, i - 1, -1.0);
         }
@@ -232,6 +244,135 @@ std::unique_ptr<mfem::SparseMatrix> laplacian(int n)
     matrix->Finalize();
     return matrix;
 }
+
+#ifdef MFEM_USE_MPI
+void fp32_factor_refines_against_the_original_fp64_matrix()
+{
+    clear_cudss_env();
+    ensure_mpi_initialized();
+    int device = 0;
+    check(cudaGetDevice(&device) == cudaSuccess, "select CUDA device");
+    mfem::Device cuda_device("cuda", device);
+    constexpr int n = 64;
+    constexpr size_t bytes = n * sizeof(double);
+    // The FP32 factor drops part of the diagonal. Only an FP64 residual
+    // against the original matrix can recover the exact solution.
+    constexpr double diagonal = 2.000000071;
+    auto matrix = laplacian(n, diagonal);
+    Context ctx;
+    auto &policy = ctx.demag.solver;
+    policy.relative_tolerance = 1e-12;
+    policy.max_iterations = 12;
+    policy.has_absolute_tolerance = 0;
+    ctx.poisson_demag.gpu_solver_strategy = GpuDemagSolverStrategy::CudssFp32;
+    ctx.poisson_demag.poisson_bc_op = matrix.get();
+    auto &buffers = ctx.gpu_state.device.demag_poisson;
+    buffers.scalar_dof_count = n;
+    buffers.full_scalar_dof_count = n;
+    check(cudaMalloc(reinterpret_cast<void **>(&buffers.poisson_rhs), bytes) == cudaSuccess &&
+              cudaMalloc(reinterpret_cast<void **>(&buffers.poisson_solution), bytes) == cudaSuccess,
+          "allocate Poisson vectors");
+    GpuDemagPoissonWorkspace workspace;
+    std::string error;
+    auto require = [&](bool ok) { check(ok, error.c_str()); };
+    require(initialize_demag_poisson_hypre_device_solver(ctx, workspace, error));
+    require(initialize_hypre_stream_interop(workspace.stream_interop, error));
+    check(fullmag_cuda_demag_validation_scratch_init(workspace.validation_scratch) == cudaSuccess,
+          "allocate residual scratch");
+    const auto &stats = workspace.direct_solver_stats;
+    check(stats.fp32_factor && stats.factorization_started && stats.estimated_device_peak_bytes > 0 &&
+              workspace.direct_solver && !workspace.preconditioner && !workspace.solver,
+          "FP32 strategy must build only the requested direct solver");
+    check(!solve_demag_cudss_direct(*workspace.direct_solver, nullptr, buffers.poisson_rhs,
+                                     buffers.poisson_solution, error),
+          "FP32 factor must refuse an unrefined solve");
+
+    const auto stream = workspace.stream_interop.hypre_stream;
+    std::vector<double> rhs(n), solution(n);
+    for (const int exponent : {0, -180, 180}) {
+        const double scale = std::ldexp(1.0, exponent);
+        for (int i = 0; i < n; ++i) {
+            rhs[i] = scale * (diagonal - (i > 0) - (i + 1 < n));
+        }
+        check(cudaMemcpyAsync(buffers.poisson_rhs, rhs.data(), bytes,
+                              cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+                  cudaMemsetAsync(buffers.poisson_solution, 0, bytes, stream) == cudaSuccess,
+              "initialize mixed solve");
+        workspace.b_par->HypreWrite();
+        workspace.x_par->HypreWrite();
+        error.clear();
+        require(solve_demag_cudss_refined(ctx, workspace, error));
+        int applications = 0;
+        double residual = 0.0;
+        require(validate_demag_poisson_hypre_device_solve(
+            ctx, workspace, applications, residual, error, false));
+        check(applications >= 2 && applications <= 12 && residual <= policy.relative_tolerance,
+              "mixed solve must report the actual corrections and FP64 residual");
+        check(cudaMemcpy(solution.data(), buffers.poisson_solution, bytes,
+                         cudaMemcpyDeviceToHost) == cudaSuccess, "download refined solution");
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double r = diagonal * solution[i] - (i ? solution[i - 1] : 0.0) -
+                             (i + 1 < n ? solution[i + 1] : 0.0) - rhs[i];
+            sum += (r / scale) * (r / scale);
+            check(std::abs(solution[i] / scale - 1.0) < 1e-9, "check FP64 solution");
+        }
+        check(std::sqrt(sum / 2.0) <= policy.relative_tolerance, "independent FP64 residual");
+        std::printf("cuDSS FP32 scale=2^%d applications=%d relative_residual=%.17g\n",
+                    exponent, applications, residual);
+        require(solve_demag_cudss_refined(ctx, workspace, error));
+        check(workspace.refined_factor_applications == 0, "reuse converged warm start");
+    }
+    check(cudaMemsetAsync(buffers.poisson_rhs, 0, bytes, stream) == cudaSuccess,
+          "clear RHS");
+    workspace.b_par->HypreWrite();
+    require(solve_demag_cudss_refined(ctx, workspace, error));
+    check(cudaStreamSynchronize(stream) == cudaSuccess &&
+              cudaMemcpy(solution.data(), buffers.poisson_solution, bytes,
+                         cudaMemcpyDeviceToHost) == cudaSuccess &&
+              std::all_of(solution.begin(), solution.end(), [](double x) { return x == 0.0; }),
+          "zero RHS must clear the warm start exactly");
+
+    policy.max_iterations = 1;
+    check(cudaMemcpyAsync(buffers.poisson_rhs, rhs.data(), bytes,
+                          cudaMemcpyHostToDevice, stream) == cudaSuccess, "restore RHS");
+    workspace.b_par->HypreWrite();
+    check(!solve_demag_cudss_refined(ctx, workspace, error) && contains(error, "iteration limit"),
+          "one inaccurate FP32 solve must not pass");
+    int applications = 0;
+    double residual = 0.0;
+    check(!validate_demag_poisson_hypre_device_solve(
+              ctx, workspace, applications, residual, error, false),
+          "a failed solve must invalidate the previous certificate");
+
+    rhs.front() = std::numeric_limits<double>::quiet_NaN();
+    check(cudaMemcpyAsync(buffers.poisson_rhs, rhs.data(), bytes,
+                          cudaMemcpyHostToDevice, stream) == cudaSuccess, "upload invalid RHS");
+    workspace.b_par->HypreWrite();
+    check(!solve_demag_cudss_refined(ctx, workspace, error) && contains(error, "RHS norm is nonfinite") &&
+              workspace.refined_factor_applications == 0,
+          "reject a nonfinite RHS before any correction");
+    destroy_demag_poisson_operators(workspace);
+    cudaFree(buffers.poisson_rhs);
+    cudaFree(buffers.poisson_solution);
+    ctx.poisson_demag.poisson_bc_op = nullptr;
+
+    GpuDemagCudssDirectStats capped;
+    GpuDemagCudssResolution resolution;
+    std::shared_ptr<GpuDemagCudssDirectSolver> solver;
+    auto tiny = laplacian(1, 1.0e-42);
+    check(!try_initialize_demag_cudss_direct(GpuDemagSolverStrategy::CudssFp32, *tiny,
+              solver, capped, resolution, error) && contains(error, "diagonal underflows") &&
+              !capped.factorization_started && !solver, "reject a vanishing FP32 diagonal");
+    check(setenv(kDemagCudssDeviceBudgetCapEnv, "1", 1) == 0, "cap FP32 budget");
+    check(!try_initialize_demag_cudss_direct(GpuDemagSolverStrategy::CudssFp32, *matrix,
+              solver, capped, resolution, error) && capped.fp32_factor &&
+              capped.estimated_device_peak_bytes > 1 && !capped.factorization_started &&
+              !solver && resolution.fallback_reason == GpuDemagFallbackReason::None,
+          "reject FP32 memory overrun without fallback or factorization");
+    clear_cudss_env();
+}
+#endif
 
 // Periodic graph Laplacian with zero row sums (exact 1D constant nullspace,
 // mimicking a 3D pure-Neumann periodic Poisson operator without a gauge pin).
@@ -613,8 +754,14 @@ int main()
     three_state_strategy_fallback_and_singular_rejection();
     fem_bem_pair_atomic_budget_and_failure_cleanup();
     deterministic_mode_reproduces_120_solves_bitwise();
+#endif
+#if FULLMAG_FEM_CUDSS_POISSON_ENABLED && defined(MFEM_USE_MPI)
+    fp32_factor_refines_against_the_original_fp64_matrix();
 #else
-    std::printf("SKIP: cuDSS factorization part needs a FEM GPU build with cuDSS\n");
+    const char *required = std::getenv("FULLMAG_CUDSS_POISSON_REQUIRE_CUDA");
+    check(!required || std::strcmp(required, "1") != 0,
+          "GPU refinement contract requires cuDSS and MFEM MPI");
+    std::printf("SKIP: mixed cuDSS contract needs a FEM GPU build with cuDSS and MFEM MPI\n");
 #endif
     std::printf("FEM cuDSS Poisson budget contract PASS\n");
     return 0;

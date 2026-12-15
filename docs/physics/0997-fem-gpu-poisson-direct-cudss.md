@@ -1,8 +1,8 @@
 # FEM GPU. Guarded factor-once direct solve of the demag linear systems (cuDSS)
 
 Status `production auto-policy / VRAM-guarded / pending Phase 2 RTX 4080 SUPER qualification`. Branch
-`codex/fem-core-gpu-p0-20261126` (extending PR #550). The realization is governed by the public three-state policy
-`FemLinearSolverPolicy.gpu_strategy` (`"auto"`, `"cg_amg"`, `"cudss"`, default `"auto"`), delivered at backend
+`codex/fem-core-gpu-p0-20261126` (extending PR #550). The realization is governed by the public policy
+`FemLinearSolverPolicy.gpu_strategy` (`"auto"`, `"cg_amg"`, `"cudss"`, `"cudss_fp32"`, default `"auto"`), delivered at backend
 creation time through `fullmag_fem_plan_desc_v5` and `fullmag_fem_backend_create_v6`.
 
 (problem-statement)=
@@ -20,7 +20,7 @@ PCG call, paced by host-side launches and synchronizations while the GPU stays u
 | Realization | Scope of this note | Evidence |
 |---|---|---|
 | FEM CPU | Not changed; MFEM/hypre CG or GMRES with the existing preconditioners | Source unchanged |
-| FEM GPU | Three-state `auto`/`cg_amg`/`cudss` cuDSS direct solve for open Poisson, PBC-reduced Poisson, and FEM/BEM `(u1, u2)` with VRAM preflight and explicit fallback provenance | PR #550 RTX 5050 measurements for open Poisson; Track B contract tests for `auto`/VRAM/PBC/FEM-BEM (Phase 2 RTX 4080 SUPER A/B pending) |
+| FEM GPU | FP64 `auto`/`cg_amg`/`cudss` for open Poisson, PBC-reduced Poisson, and FEM/BEM `(u1, u2)`. Explicit `cudss_fp32` supports Poisson only. Mixed precision qualification is pending. | PR #550 RTX 5050 measurements for open Poisson; Track B contract tests for `auto`/VRAM/PBC/FEM-BEM (Phase 2 RTX 4080 SUPER A/B pending) |
 | FDM CPU | Not applicable | FDM computes demag by FFT convolution, not by FEM sparse linear systems |
 | FDM GPU | Not applicable | FDM computes demag by FFT convolution, not by FEM sparse linear systems |
 
@@ -60,14 +60,42 @@ L y = P b,\qquad
 L^{\mathsf T}\left(P\tilde{\phi}\right) = y
 ```
 
-Every computed solution is certified with the shared multi-block independent Euclidean residual check (one fused
-pair-norm D2H readback of 16 bytes and one stream synchronization per solve):
+The mixed solver checks every candidate with the shared multi-block independent Euclidean residual check (one fused
+pair-norm D2H readback of 16 bytes and one stream synchronization per check):
 
 ```{math}
 :label: eq-direct-residual
 r = b - K\tilde{\phi},\qquad
 \rho = \frac{\lVert r\rVert_2}{\lVert b\rVert_2} \le \tau_{\mathrm{rel}}
 ```
+
+### Mixed precision for GPU Poisson
+
+For `gpu_strategy="cudss_fp32"`, cuDSS factors the rounded lower triangle once.
+Reject nonfinite entries and FP32 overflow. Set entries below the minimum normal
+FP32 magnitude to zero in the factor input only. Reject a zero diagonal.
+The FP64 HYPRE operator supplies the signed residual $-r=K\tilde{\phi}-b$.
+For each nonzero residual that exceeds the tolerance, use the update
+
+```{math}
+:label: eq-direct-refinement
+F \simeq \mathrm{fl}_{32}(K),\qquad
+s = 2^{-\lfloor\log_2(\lVert r\rVert_2/(1\,\mathrm{A\,m}))\rfloor},\qquad
+\tilde{\phi} \leftarrow \tilde{\phi} -
+s^{-1}\mathrm{fl}_{32}\!\left(F^{-1}\mathrm{fl}_{32}(-s r)\right).
+```
+
+Here the inverse denotes two triangular solves. Power-of-two scaling keeps the correction
+input near unit norm. Widen the correction before rescaling and subtract it in FP64.
+Use the current FP64 potential or the requested fresh zero guess. Check the original
+system after each update. Use at most `max_iterations` corrections per solve. With
+`print_level > 0`, report the ratio of successive residual norms for each correction.
+Accept a finite relative residual within `rtol` or a finite
+absolute residual within `atol` when set. For zero RHS use the exact zero solution.
+In exact correction arithmetic the error propagates by $I-F^{-1}K$. Ill-conditioning
+can destroy positive definiteness after rounding or prevent contraction. Reject failed
+factorizations, nonfinite results, stagnation and exhausted correction budgets. A small
+residual alone does not bound the trajectory error for an ill-conditioned problem.
 
 Factorization starts only when the device-memory peak estimated by cuDSS in the analysis phase fits the device budget
 derived from free device memory and the combined optional caps:
@@ -98,6 +126,10 @@ HYPRE Krylov with explicit provenance.
 
 | Token | Meaning | SI unit |
 |---|---|---|
+| $F$ | Effective SPD matrix represented by the FP32 factors | $\mathrm{m}$ |
+| $s$ | Residual scaling factor | $1$ |
+| $\mathrm{fl}_{32}$ | FP32 rounding or evaluation | $1$ |
+| $I$ | Identity matrix | $1$ |
 | $K$ | SPD demag system matrix: open or reduced Poisson stiffness plus Robin boundary mass, or FEM/BEM $K_{\mathrm{neumann}}$ / $K_{\mathrm{dirichlet}}$, after essential-condition elimination | $\mathrm{m}$ |
 | $A_{\mathrm{full}}$ | Unreduced periodic-domain boundary-conditioned Poisson stiffness/Robin operator | $\mathrm{m}$ |
 | $A_{\mathrm{red}}$ | Periodic equivalence-class reduced Poisson operator $P_{\mathrm{pbc}}^{\mathsf T} A_{\mathrm{full}} P_{\mathrm{pbc}}$ | $\mathrm{m}$ |
@@ -134,13 +166,16 @@ HYPRE Krylov with explicit provenance.
   component and $K_{\mathrm{dirichlet}}$ with all $\partial \Omega_m$ nodes eliminated). A singular matrix such as
   3D-periodic pure Neumann without a gauge pin triggers `CUDSS_DATA_INFO != 0` and **always** fails closed with an
   error — never falling back to HYPRE Krylov, even under `gpu_strategy="auto"`.
-- **Precision and scope:** Real double precision (`FP64`) only, one GPU, one process.
+- **Precision and scope:** One GPU and process. The state, fields, norms and residuals stay FP64.
+  Only `cudss_fp32` rounds the factor matrix and triangular solves. Its memory check uses the
+  FP32 descriptors and actual cuDSS estimate with the same reserve. Indices stay 32-bit.
 - **Memory scaling and WDDM safety:** Factor fill-in grows faster than the mesh. Under `"auto"`, an estimated peak
   exceeding {eq}`eq-direct-memory-budget` or {eq}`eq-direct-fem-bem-pair-budget` releases all analysis handles before
   factorization starts (`factorization_started = false`) and falls back cleanly to HYPRE Krylov with explicit
-  provenance. Under explicit `gpu_strategy="cudss"`, an over-budget estimate fails hard with zero fallback.
-- **Backward stability:** Cholesky with any symmetric permutation is backward stable for SPD matrices, and every solve
-  is certified independently by {eq}`eq-direct-residual`.
+  provenance. Both explicit cuDSS strategies reject an over-budget estimate without fallback.
+- **Residual checks.** Mixed precision always checks {eq}`eq-direct-residual` against the FP64 matrix.
+  FP64 direct solves can skip the independent check on hot stages unless audit mode, an oracle request
+  or an absolute tolerance requires it.
 - **CUDA Graph capture explicitly deferred (Non-Goal P1):** Capturing an RK+`cuDSS` step into a raw CUDA Graph is
   deliberately excluded from this production scope based on the four blockers established in
   `backends/fem/gpu/frequency_domain/modal_cudss_device_graph.cpp`:
@@ -199,12 +234,12 @@ study.stages.add_run(20 * 2e-14, fix_dt=2e-14, integrator="heun")
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | FemLinearSolverPolicy.solver | str | CG | 1 | CG or GMRES | Outer iterative Krylov method (FEM CPU and GPU HYPRE fallback) | FEM CPU/GPU | fem.demag_solver_policy.solver |
-| FemLinearSolverPolicy.preconditioner | str | AMG | 1 | AMG, JACOBI or NONE | Krylov preconditioner (FEM CPU and GPU HYPRE fallback; unused under cudss_direct) | FEM CPU/GPU | fem.demag_solver_policy.preconditioner |
+| FemLinearSolverPolicy.preconditioner | str | AMG | 1 | AMG, JACOBI or NONE | Krylov preconditioner (FEM CPU and GPU HYPRE fallback; unused for both cuDSS strategies) | FEM CPU/GPU | fem.demag_solver_policy.preconditioner |
 | FemLinearSolverPolicy.rtol | float | 1e-8 | 1 | positive finite value | Relative Euclidean residual tolerance certifying every solve | FEM CPU/GPU | fem.demag_solver_policy.rtol |
 | FemLinearSolverPolicy.atol | float \| None | None | $\mathrm{A\,m}$ | None or positive finite value | Optional absolute residual tolerance | FEM CPU/GPU | fem.demag_solver_policy.atol |
-| FemLinearSolverPolicy.max_iterations | int | 500 | 1 | at least 1 | Krylov iteration limit; cuDSS direct solves report one iteration | FEM CPU/GPU | fem.demag_solver_policy.max_iterations |
+| FemLinearSolverPolicy.max_iterations | int | 500 | 1 | at least 1 | Krylov iteration limit or FP32 correction limit | FEM CPU/GPU | fem.demag_solver_policy.max_iterations |
 | FemLinearSolverPolicy.print_level | int | 0 | 1 | non-negative | Linear-solver diagnostics verbosity level | FEM CPU/GPU | fem.demag_solver_policy.print_level |
-| FemLinearSolverPolicy.gpu_strategy | str | auto | 1 | auto, cg_amg, or cudss | GPU demag direct-vs-Krylov selection policy delivered at backend creation time | FEM GPU (ignored on FEM CPU) | fem.demag_solver_policy.gpu_strategy |
+| FemLinearSolverPolicy.gpu_strategy | str | auto | 1 | auto, cg_amg, cudss, or cudss_fp32 | GPU demag direct-vs-Krylov selection policy delivered at backend creation time | FEM GPU (cudss_fp32 requires strict GPU Poisson) | fem.demag_solver_policy.gpu_strategy |
 
 (problem-ir)=
 ## ProblemIR
@@ -218,16 +253,16 @@ The canonical fragment from `fm.FemLinearSolverPolicy(solver="CG", preconditione
 
 Legacy `ProblemIR` JSON payloads that omit `"gpu_strategy"` deserialize cleanly with `"auto"` via
 `#[serde(default = "default_fem_gpu_strategy")]` in `crates/fullmag-ir/src/study.rs`. The planner
-(`crates/fullmag-plan/src/fem.rs`) rejects any value outside `"auto"`, `"cg_amg"`, or `"cudss"`.
+(`crates/fullmag-plan/src/fem.rs`) rejects any value outside `"auto"`, `"cg_amg"`, `"cudss"`, or `"cudss_fp32"`.
 
 (round-trip-and-failure-semantics)=
 ## Round trip and failure semantics
 
 - **Requested intent vs. resolved execution:**
-  - `requested_linear_solver_strategy` records the plan's strategy (`"auto"`, `"cg_amg"`, or `"cudss"`), while
+  - `requested_linear_solver_strategy` records the plan's strategy (`"auto"`, `"cg_amg"`, `"cudss"`, or `"cudss_fp32"`), while
     `linear_solver`, `preconditioner`, `rtol`, and `max_iterations` preserve the Krylov policy.
   - `resolved_linear_solver` records the realization actually initialized by the device GPU demag workspace
-    (`"cudss_direct"` or `"hypre_krylov"`), read back through
+    (`"cudss_direct"`, `"cudss_fp32_refined"` or `"hypre_krylov"`), read back through
     `fullmag_fem_backend_get_gpu_demag_linear_solver_provenance_v1`.
   - `linear_solver_fallback_reason` is populated exclusively when `"auto"` falls back to HYPRE Krylov:
     `"cudss_unavailable"`, `"cudss_factor_exceeds_vram_budget"`, or `"cudss_memory_estimate_unavailable"`.
@@ -245,7 +280,13 @@ Legacy `ProblemIR` JSON payloads that omit `"gpu_strategy"` deserialize cleanly 
   - `FULLMAG_FEM_DEMAG_GPU_DIRECT_SOLVER_DEVICE_BUDGET_BYTES` (bytes) and `FULLMAG_FEM_DEMAG_CUDSS_MAX_VRAM_MIB` (MiB,
     checked for `uint64_t` overflow when multiplied by $2^{20}$) are both validated and combined via $\min$. Malformed
     values (`"0"`, `"-5"`, `"abc"`, overflow) **always** fail hard, even under `gpu_strategy="auto"` or `"cg_amg"`.
-- **Three-state resolution matrix:**
+- **Strategy selection**
+  - `cudss_fp32` selects {eq}`eq-direct-refinement` for explicitly requested strict FEM GPU Poisson
+    time integration and relaxation. Keep `study.device("gpu", precision="double")`.
+    Set `gpu_strategy="cudss_fp32"` in the example above. The same string travels through
+    `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` and script export.
+    Leave `FULLMAG_FEM_DEMAG_GPU_DIRECT_SOLVER` unset. Reject all nonempty overrides, FEM/BEM and CPU selection. An unavailable or over-budget factor
+    fails before solve. No automatic FP32 selection, CPU solve or retry with FP64 is allowed.
   - `cg_amg`: skips cuDSS completely (zero analysis/factorization, zero cuDSS device memory) and runs HYPRE Krylov.
   - `cudss`: fails hard if cuDSS is unavailable at build time, memory estimates are missing, or estimated peak exceeds
     {eq}`eq-direct-memory-budget` / {eq}`eq-direct-fem-bem-pair-budget` (without starting factorization).
@@ -273,7 +314,7 @@ Legacy `ProblemIR` JSON payloads that omit `"gpu_strategy"` deserialize cleanly 
 
 1. Setup reads the boundary-conditioned host matrix (`poisson_bc_op` for open Poisson, `periodic_matrix` for
    PBC-reduced Poisson, or `(neumann_op, dirichlet_op)` for FEM/BEM), extracts the sorted lower triangle, and uploads
-   it once as 32-bit CSR.
+   it once with 32-bit CSR indices. Values use the requested factor precision.
 2. cuDSS `CUDSS_PHASE_ANALYSIS` computes $P$ and the symbolic structure of $L$ (for both $u_1$ and $u_2$ in FEM/BEM
    before either factorization starts).
 3. Memory preflight reads `CUDSS_DATA_MEMORY_ESTIMATES` (entry 0 stable bytes, entry 1 peak bytes in cuDSS 0.8.0.10),
@@ -282,17 +323,21 @@ Legacy `ProblemIR` JSON payloads that omit `"gpu_strategy"` deserialize cleanly 
    destroys the analysis handle(s) cleanly.
 4. For FEM/BEM, if $u_2$ factorization fails after $u_1$ succeeds, `u1_solver` is immediately destroyed so no partial
    solver pair can ever exist.
-5. Each evaluation binds `cudssSetStream` to `workspace.stream_interop.hypre_stream` and executes `CUDSS_PHASE_SOLVE`
+5. Each direct solve or correction binds `cudssSetStream` to `workspace.stream_interop.hypre_stream` and executes `CUDSS_PHASE_SOLVE`
    strictly on device-resident RHS/solution buffers inside the `HypreStreamInterop` event fences.
 6. Shared multi-block certification (`certify_gpu_hypre_demag_residual` + `fullmag_cuda_demag_validation_norm_pair`)
-   computes $r = A\tilde{\phi} - b$ and certifies $\lVert r \rVert_2 / \lVert b \rVert_2 \le \tau_{\mathrm{rel}}$ with
+   computes $-r = K\tilde{\phi} - b$ and certifies $\lVert r \rVert_2 / \lVert b \rVert_2 \le \tau_{\mathrm{rel}}$ with
    a single 16-byte scalar readback and one stream synchronization.
-7. Under `cudss_direct`, HYPRE Krylov/AMG objects are not constructed, and the 2-step Krylov potential predictor
+7. Under `cudss_direct` and `cudss_fp32_refined`, HYPRE Krylov/AMG objects are not constructed, and the 2-step Krylov potential predictor
    (`demag_predictor.hpp`) remains an unallocated zero-overhead no-op.
 
 (implementation-mapping)=
 ## Implementation mapping
 
+- `backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp::solve_demag_cudss_refined`
+  checks FP64 residuals and limits corrections for {eq}`eq-direct-refinement`.
+- `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp::apply_demag_cudss_fp32_correction`
+  applies the scaled triangular solves on the borrowed stream.
 - `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp::resolve_demag_gpu_solver_strategy` resolves plan
   strategy plus `FULLMAG_FEM_DEMAG_GPU_DIRECT_SOLVER` override fail-closed.
 - `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp::resolve_demag_cudss_device_budget` evaluates
@@ -301,7 +346,7 @@ Legacy `ProblemIR` JSON payloads that omit `"gpu_strategy"` deserialize cleanly 
 - `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp::check_demag_cudss_factor_fits` checks
   $\hat{M}_{\mathrm{peak}} \le B$ and formats rejection diagnostics.
 - `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp::try_initialize_demag_cudss_direct` implements the
-  three-state single-matrix strategy resolver (open and PBC-reduced Poisson) with fail-closed `CUDSS_DATA_INFO != 0`.
+  single-matrix strategy resolver (open and PBC-reduced Poisson) with fail-closed `CUDSS_DATA_INFO != 0`.
 - `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp::try_initialize_fem_bem_cudss_pair` implements the
   Context-free atomic two-factor preflight {eq}`eq-direct-fem-bem-pair-budget` and factorization for GPU FEM/BEM.
 - `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp::create_demag_cudss_direct_solver` and
@@ -342,6 +387,12 @@ Legacy `ProblemIR` JSON payloads that omit `"gpu_strategy"` deserialize cleanly 
 4. Phase 2 RTX 4080 SUPER Docker DEV A/B suite (open Poisson 8k/49k, `MAX_VRAM_MIB=32` fallback vs. hard `cudss`,
    GPU FEM/BEM, and PBC-reduced 1D Robin / 2D film).
 
+For the mixed path, test a known SPD system, zero RHS, an insufficient iteration
+budget and a VRAM cap. Compare FP64 and mixed Poisson runs on identical meshes.
+Record device, actual peak estimate, factor applications, residual, field, torque,
+energy and elapsed time. Require the original tolerances and zero fallback.
+Mixed runtime and trajectory qualification remain pending.
+
 **Existing baseline runtime results (PR #550, RTX 5050 8 GB, WSL2, 2026-11-23/24; details in
 `docs/audits/2026-11-24-fem-gpu-cudss-direct-poc.md`):**
 
@@ -364,7 +415,7 @@ Legacy `ProblemIR` JSON payloads that omit `"gpu_strategy"` deserialize cleanly 
 (limitations)=
 ## Limitations
 
-- Single-GPU, single-process, `FP64` only; multi-GPU and Windows native measurements remain outside current evidence.
+- Single-GPU, single-process. The historical measurements cover FP64 only, and multi-GPU and Windows native measurements remain outside current evidence.
 - The memory preflight trusts cuDSS's post-analysis `CUDSS_DATA_MEMORY_ESTIMATES` peak estimate; the analysis phase
   itself runs before cuDSS reports an estimate, so an extreme mesh can still exhaust VRAM during symbolic analysis
   before preflight rejects factorization.
@@ -392,21 +443,23 @@ Legacy `ProblemIR` JSON payloads that omit `"gpu_strategy"` deserialize cleanly 
 
 | Path | Symbol | Responsibility | Lane and evidence |
 |---|---|---|---|
+| `backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp` | `solve_demag_cudss_refined` | FP64 residual and correction control | FEM GPU, qualification pending |
+| `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp` | `apply_demag_cudss_fp32_correction` | Scaled FP32 triangular solves | FEM GPU, qualification pending |
 | `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp` | `resolve_demag_gpu_solver_strategy` | Resolves plan `gpu_strategy` and `FULLMAG_FEM_DEMAG_GPU_DIRECT_SOLVER` override | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp` | `parse_positive_uint64_env` | Validates byte and MiB VRAM budget cap environment variables for {eq}`eq-direct-memory-budget` | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp` | `check_demag_cudss_factor_fits` | Checks $\hat{M}_{\mathrm{peak}} \le B$ and writes over-budget diagnostics | FEM GPU; contract test |
-| `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp` | `try_initialize_demag_cudss_direct` | Three-state single-matrix cuDSS resolver (open & PBC-reduced Poisson, fail-closed non-SPD) | FEM GPU; contract test |
+| `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp` | `try_initialize_demag_cudss_direct` | Single-matrix cuDSS resolver (open & PBC-reduced Poisson, fail-closed non-SPD) | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp` | `try_initialize_fem_bem_cudss_pair` | Context-free atomic two-factor preflight {eq}`eq-direct-fem-bem-pair-budget` for FEM/BEM `(u1, u2)` | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp` | `create_demag_cudss_direct_solver` | Lower CSR, analysis, memory preflight, factorization, status and device bytes | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp` | `solve_demag_cudss_direct` | Triangular solve phase on `hypre_stream` with device-resident RHS and solution | FEM GPU; runtime evidence |
-| `backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp` | `initialize_demag_poisson_hypre_device_solver` | Open and PBC-reduced Poisson three-state solver setup | FEM GPU; contract test |
+| `backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp` | `initialize_demag_poisson_hypre_device_solver` | Open and PBC-reduced Poisson solver setup | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp` | `validate_demag_poisson_hypre_device_solve` | Independent residual certification via shared multi-block `certify_gpu_hypre_demag_residual` | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/poisson.cpp` | `gpu_demag_poisson_linear_solver` | Reports resolved linear solver for Poisson and FEM/BEM workspaces | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/poisson.cpp` | `gpu_demag_linear_solver_provenance` | Reads strategy, resolved solver, fallback reason, and VRAM metrics | FEM GPU; contract test |
 | `backends/fem/gpu/cuda/demag_poisson/stage_compute.cpp` | `compute_device_demag_for_device_stage_impl` | Applies demag solve between `HypreStreamInterop` event fences | FEM GPU; existing owner |
 | `backends/fem/gpu/cuda/demag_poisson/operators.cpp` | `build_p1_demag_operators` | Builds open and periodic-reduced Poisson operators | FEM GPU; existing owner |
 | `backends/fem/gpu/cuda/integrators/rk/rk_plan.cpp` | `gpu_rk_required_operator_mask` | Derives required `DIRECT_SOLVE` vs `PRECONDITIONER` bit from resolved solver | FEM GPU; contract test |
-| `backends/fem/gpu/cuda/runtime/execution_receipt.cpp` | `plan_masks_are_valid` | Rejects conflicting or orphan linear-solve bits | FEM GPU; contract test |
+| `backends/fem/gpu/cuda/runtime/execution_receipt.cpp` | `gpu_execution_receipt_resolve_plan` | Rejects conflicting or orphan linear-solve bits | FEM GPU; contract test |
 | `backends/fem/gpu/frequency_domain/modal_cudss_device_graph.cpp` | `CudssDeviceGraph` | Evidence for P1 non-goal deferral of RK+cuDSS CUDA Graph capture | FEM GPU; design audit |
 | `backends/fem/src/api.cpp` | `fullmag_fem_backend_create_v6` | Creation-time C ABI delivering `gpu_demag_solver_strategy` before demag init | FEM GPU; contract test |
 | `backends/fem/src/api.cpp` | `fullmag_fem_backend_get_gpu_demag_linear_solver_provenance_v1` | C ABI query returning strategy, resolved solver, fallback reason, and VRAM stats | FEM GPU; contract test |

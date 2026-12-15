@@ -13122,6 +13122,11 @@ def _build_problem(
     fem_hint = _resolve_flat_fem_hint()
     if fem_hint is not None:
         disc_kwargs["fem"] = fem_hint
+    elif (
+        s._fem_demag_solver_policy is not None
+        and s._fem_demag_solver_policy.gpu_strategy == "cudss_fp32"
+    ):
+        raise ValueError("gpu_strategy='cudss_fp32' requires explicit FEM GPU Poisson demag")
 
     # Runtime
     rt = RuntimeSelection()

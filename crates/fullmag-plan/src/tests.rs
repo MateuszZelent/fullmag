@@ -8059,6 +8059,104 @@ fn llg_overdamped_relaxation_lowers_to_relaxation_control() {
     }
 }
 
+fn mixed_poisson_gpu_problem() -> ProblemIR {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.backend_policy.requested_backend = BackendTarget::Fem;
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(),
+        serde_json::json!({"device": "gpu"}),
+    );
+    ir.air_box_policy = Some(fullmag_ir::AirBoxPolicyIR {
+        boundary_marker: Some(99),
+        ..Default::default()
+    });
+    attach_unit_fem_domain_mesh(&mut ir);
+    ir.geometry_assets
+        .as_mut()
+        .and_then(|assets| assets.fem_domain_mesh_asset.as_mut())
+        .unwrap()
+        .mesh = Some(certified_airbox_test_mesh(99));
+    ir.energy_terms.push(fullmag_ir::EnergyTermIR::Demag {
+        realization: fullmag_ir::RequestedFemDemagIR::PoissonRobin,
+    });
+    let fem = ir.backend_policy
+        .discretization_hints
+        .as_mut()
+        .and_then(|hints| hints.fem.as_mut())
+        .unwrap();
+    fem.demag_solver_policy = Some(fullmag_ir::FemLinearSolverPolicy {
+        gpu_strategy: "cudss_fp32".into(),
+        rtol: 1e-12,
+        ..Default::default()
+    });
+    ir
+}
+
+#[test]
+fn cudss_fp32_preserves_double_state_for_gpu_poisson_time_evolution_and_relaxation() {
+    let time = mixed_poisson_gpu_problem();
+    let mut relax = time.clone();
+    relax.study = fem_demag_relaxation_policy_ir(
+        fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+    )
+    .study;
+    *relax.energy_terms.last_mut().unwrap() = fullmag_ir::EnergyTermIR::Demag {
+        realization: fullmag_ir::RequestedFemDemagIR::PoissonDirichlet,
+    };
+    for ir in [time, relax] {
+        let BackendPlanIR::Fem(fem) = plan(&ir).expect("GPU Poisson").backend_plan else {
+            panic!("expected FEM plan");
+        };
+        assert_eq!(fem.precision, fullmag_ir::ExecutionPrecision::Double);
+        assert_eq!(fem.demag_solver_policy.unwrap().gpu_strategy, "cudss_fp32");
+    }
+}
+
+#[test]
+fn cudss_fp32_rejects_implicit_gpu_and_studies_without_device_poisson() {
+    let reject = |ir: ProblemIR| {
+        let error = plan(&ir).expect_err("must reject unsupported cudss_fp32");
+        assert!(error.reasons.iter().any(|r| r.contains("cudss_fp32")), "{error:?}");
+    };
+    for device in ["auto", "cpu"] {
+        let mut ir = mixed_poisson_gpu_problem();
+        ir.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": device}),
+        );
+        ir.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".into(),
+            serde_json::json!({"device": "gpu"}),
+        );
+        reject(ir);
+    }
+    let mut ir = mixed_poisson_gpu_problem();
+    ir.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];
+    reject(ir.clone());
+    ir.energy_terms.push(fullmag_ir::EnergyTermIR::Demag {
+        realization: fullmag_ir::RequestedFemDemagIR::FredkinKoehler,
+    });
+    reject(ir);
+    let mut ir = mixed_poisson_gpu_problem();
+    ir.backend_policy.requested_backend = BackendTarget::Auto;
+    reject(ir);
+    let mut ir = mixed_poisson_gpu_problem();
+    ir.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Extended;
+    reject(ir);
+    let mut ir = mixed_poisson_gpu_problem();
+    ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Single;
+    reject(ir);
+    let mut ir = mixed_poisson_gpu_problem();
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(),
+        serde_json::json!({"device": "gpu", "precision": "single"}),
+    );
+    reject(ir);
+    let mut ir = mixed_poisson_gpu_problem();
+    ir.study = fem_eigen_shared_domain_open_airbox_test_problem(false).study;
+    reject(ir);
+}
+
 fn fem_demag_relaxation_policy_ir(algorithm: fullmag_ir::RelaxationAlgorithmIR) -> ProblemIR {
     let mut ir = ProblemIR::bootstrap_example();
     ir.backend_policy.requested_backend = BackendTarget::Fem;

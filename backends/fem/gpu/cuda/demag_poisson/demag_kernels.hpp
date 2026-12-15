@@ -55,6 +55,12 @@ cudaError_t fullmag_cuda_demag_validation_norm(
     double &norm,
     cudaStream_t stream);
 
+cudaError_t demag_scale_residual_fp32(
+    const double *residual, float *rhs, int rows, int exponent, cudaStream_t stream);
+
+cudaError_t demag_subtract_correction_fp64(
+    const float *correction, double *solution, int rows, int exponent, cudaStream_t stream);
+
 /// Device Poisson demag RHS: b = Bx mx + By my + Bz mz.
 void fullmag_cuda_demag_rhs_csr(
     const uint32_t *csr_row_offsets,

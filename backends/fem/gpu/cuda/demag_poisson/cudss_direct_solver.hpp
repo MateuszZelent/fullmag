@@ -3,11 +3,8 @@
 /*
  * Opt-in factor-once direct solve of the strict GPU Poisson demag system (cuDSS).
  *
- * Proof of concept, off unless FULLMAG_FEM_DEMAG_GPU_DIRECT_SOLVER=cudss is set
- * (docs/physics/0997-fem-gpu-poisson-direct-cudss.md). The symmetric positive
- * definite matrix is factored once at setup; each evaluation runs the solve
- * phase on the caller's stream with device-resident right-hand side and
- * solution. Residual certification stays with the caller.
+ * The FP32 factor only supplies corrections. The Poisson workspace checks
+ * every iterate against its original FP64 operator (docs/physics/0997).
  */
 
 #include <cstdint>
@@ -26,6 +23,7 @@ enum class GpuDemagSolverStrategy : uint32_t {
     Auto = 0,
     CgAmg = 1,
     Cudss = 2,
+    CudssFp32 = 3,
 };
 
 enum class GpuDemagFallbackReason : uint32_t {
@@ -74,6 +72,7 @@ struct GpuDemagCudssDirectStats {
     int64_t estimated_device_stable_bytes = 0;
     GpuDemagCudssDeviceBudget budget{};
     bool factorization_started = false;
+    bool fp32_factor = false;
     bool deterministic_mode = false;
 };
 
@@ -168,10 +167,10 @@ bool create_demag_cudss_direct_solver(
     std::string &error);
 
 /*
- * Three-state strategy resolver for a single SPD matrix (open or PBC-reduced
+ * Strategy resolver for a single SPD matrix (open or PBC-reduced
  * Poisson). Under `Auto`, availability or VRAM budget rejection cleanly yields
  * `solver = nullptr` and returns true with an explicit fallback reason; under
- * `Cudss` it fails hard. Non-SPD (`CUDSS_DATA_INFO != 0`) and malformed budget
+ * `Cudss` or `CudssFp32` it fails hard. Non-SPD (`CUDSS_DATA_INFO != 0`) and malformed budget
  * caps always fail hard even under `Auto`.
  */
 bool try_initialize_demag_cudss_direct(
@@ -197,6 +196,15 @@ bool try_initialize_fem_bem_cudss_pair(
     GpuDemagCudssDirectStats &u1_stats,
     GpuDemagCudssDirectStats &u2_stats,
     GpuDemagCudssResolution &resolution,
+    std::string &error);
+
+// The device residual is K*x - b. Update x in FP64 on the borrowed stream.
+bool apply_demag_cudss_fp32_correction(
+    GpuDemagCudssDirectSolver &solver,
+    void *raw_stream,
+    const double *residual,
+    double residual_norm,
+    double *solution,
     std::string &error);
 
 /* Enqueues the solve phase on `raw_stream`: solution = matrix^-1 * rhs. */

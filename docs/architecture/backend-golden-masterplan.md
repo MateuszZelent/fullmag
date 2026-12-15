@@ -1168,6 +1168,11 @@ Własność implementacji:
   albo pod przyszłym jawnym natywnym właścicielem GPU BEM/FMM,
 - ścisłe requesty GPU nie mogą po cichu spadać do CPU Poisson.
 
+The explicit FEM GPU Poisson strategy [`cudss_fp32`](../physics/0997-fem-gpu-poisson-direct-cudss.md)
+uses an FP32 factor and solves for corrections in FP32. The state, residuals and updates
+stay in FP64. The runtime reports `cudss_fp32_refined` only for this path.
+Qualification is pending. The default `auto` strategy does not select mixed precision.
+
 Bieżący Fredkin-Koehler/FEM-BEM ma rozpoznawalny wariant w `ProblemIR`,
 plannerze i native provenance, a istniejący opis capability `Demag` obejmuje
 body-only FK CPU source path. Publiczna capability projection runnera jest

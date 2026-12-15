@@ -42,7 +42,7 @@
       "id": "fem_linear_solver_policy",
       "path": "packages/fullmag-py/src/fullmag/model/discretization.py",
       "symbol": "class FemLinearSolverPolicy",
-      "responsibility": "Owns native FEM Poisson solver tolerances, print_level, and gpu_strategy (auto, cg_amg, cudss)."
+      "responsibility": "Owns native FEM Poisson solver tolerances, print_level, and gpu_strategy (auto, cg_amg, cudss, cudss_fp32)."
     },
     {
       "id": "bb_policy_validation",
