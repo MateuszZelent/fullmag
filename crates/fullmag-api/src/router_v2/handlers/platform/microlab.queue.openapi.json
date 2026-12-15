@@ -147,6 +147,33 @@
                     "minimum": 0
                   }
                 }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["operation", "task_id"],
+                "properties": {
+                  "operation": { "type": "string", "enum": ["cancel"] },
+                  "task_id": { "type": "integer", "minimum": 1 }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["operation", "job_id"],
+                "properties": {
+                  "operation": { "type": "string", "enum": ["cancel_job"] },
+                  "job_id": { "type": "integer", "minimum": 1 }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["operation", "task_id"],
+                "properties": {
+                  "operation": { "type": "string", "enum": ["details"] },
+                  "task_id": { "type": "integer", "minimum": 1 }
+                }
               }
             ]
           }
@@ -336,6 +363,46 @@
                         "null"
                       ]
                     }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["operation", "cancelled", "status"],
+                  "properties": {
+                    "operation": { "type": "string", "enum": ["cancel"] },
+                    "cancelled": { "type": "boolean" },
+                    "status": { "type": "string" },
+                    "message": { "type": "string" }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["operation", "cancelled", "status"],
+                  "properties": {
+                    "operation": { "type": "string", "enum": ["cancel_job"] },
+                    "cancelled": { "type": "boolean" },
+                    "status": { "type": "string" },
+                    "message": { "type": "string" }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["operation", "task_id", "status"],
+                  "properties": {
+                    "operation": { "type": "string", "enum": ["details"] },
+                    "task_id": { "type": "integer", "minimum": 1 },
+                    "status": { "type": "string" },
+                    "state_reason": { "type": "string" },
+                    "exit_code": { "type": "integer" },
+                    "error_summary": { "type": "string" },
+                    "error_details": { "type": "string" },
+                    "stdout_tail": { "type": "string" },
+                    "stderr_tail": { "type": "string" },
+                    "started_at_ms": { "type": "integer", "format": "int64" },
+                    "ended_at_ms": { "type": "integer", "format": "int64" }
                   }
                 }
               ]

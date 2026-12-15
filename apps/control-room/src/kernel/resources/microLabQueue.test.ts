@@ -201,3 +201,52 @@ it("drops unavailable tabs in one update and preserves a pending worker", async 
   expect(save).toHaveBeenCalledExactlyOnceWith([pending]);
   expect(request).toHaveBeenCalledTimes(1);
 });
+
+it("pauses background polling on demand and resumes immediately when unpaused", async () => {
+  request.mockResolvedValue(catalog("PENDING"));
+  queue.attach(42, null);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(request).toHaveBeenCalledTimes(1);
+
+  queue.setPaused(true);
+  expect(queue.snapshot().paused).toBe(true);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(request).toHaveBeenCalledTimes(1);
+
+  queue.setPaused(false);
+  expect(queue.snapshot().paused).toBe(false);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("supports cancel, cancel_job, and untagged or tagged details replies", async () => {
+  request
+    .mockResolvedValueOnce({ status: "CANCELLED", cancelled: true })
+    .mockResolvedValueOnce(catalog("CANCELLED"))
+    .mockResolvedValueOnce({ operation: "cancel_job", status: "CANCELLED", cancelled: true })
+    .mockResolvedValueOnce(catalog("CANCELLED"))
+    .mockResolvedValueOnce({
+      task_id: 42,
+      status: "FAILED",
+      exit_code: 137,
+      state_reason: "OutOfMemory",
+      error_summary: "CUDA out of memory",
+      stderr_tail: "RuntimeError: CUDA out of memory",
+    });
+
+  expect(await queue.cancelTask(42)).toBe(true);
+  expect(request.mock.calls[0]?.[1]).toEqual({ operation: "cancel", task_id: 42 });
+
+  expect(await queue.cancelJob(99)).toBe(true);
+  expect(request.mock.calls[2]?.[1]).toEqual({ operation: "cancel_job", job_id: 99 });
+
+  const details = await queue.fetchTaskDetails(42);
+  expect(details).toMatchObject({
+    operation: "details",
+    task_id: 42,
+    status: "FAILED",
+    exit_code: 137,
+    error_summary: "CUDA out of memory",
+  });
+  expect(queue.snapshot().detailsByTaskId[42]?.stderr_tail).toContain("CUDA out of memory");
+});

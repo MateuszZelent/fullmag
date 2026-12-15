@@ -1,0 +1,40 @@
+{
+  "get": {
+    "tags": ["platform"],
+    "summary": "Check whether encrypted MicroLab host token persistence and 1-click resume are available for this local loopback UI",
+    "responses": {
+      "200": {
+        "description": "Local loopback host vault capability and saved-token status",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["available", "host_token_saved", "can_resume"],
+              "properties": {
+                "available": { "type": "boolean" },
+                "host_token_saved": { "type": "boolean" },
+                "can_resume": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "delete": {
+    "tags": ["platform"],
+    "summary": "Delete any encrypted MicroLab CLI token and /dev/shm grant saved on this local host",
+    "responses": {
+      "204": { "description": "Saved host token and container session grant cleared" },
+      "403": {
+        "description": "Host token persistence is restricted to local loopback Fullmag sessions",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ApiErrorResponse" }
+          }
+        }
+      }
+    }
+  }
+}

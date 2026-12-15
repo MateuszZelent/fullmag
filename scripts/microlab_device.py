@@ -59,7 +59,7 @@ def _vault(action, value=b""):
     if action not in {"load", "save", "forget"}:
         raise DeviceError()
     shell = _powershell()
-    if action == "load" and not Path(shell).is_file():
+    if isinstance(shell, Path) and not shell.is_file():
         return b""
     result = subprocess.run(
         [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
@@ -69,6 +69,53 @@ def _vault(action, value=b""):
     if result.returncode:
         raise DeviceError()
     return result.stdout.strip()
+
+
+def _forget_host_vault(args) -> None:
+    import fullmag_storage
+
+    try:
+        layout = fullmag_storage.resolve_layout(args.repo_root)
+        storage_root = Path(layout["env"]["FULLMAG_PROJECT_STORAGE_ROOT"])
+    except Exception:
+        storage_root = None
+
+    if storage_root is not None and storage_root.is_absolute():
+        user_data_dir = storage_root / "user-data"
+        microlab_dir = user_data_dir / "microlab"
+        enc_file = microlab_dir / "cli-token-v1.enc"
+        if not any(p.is_symlink() for p in (storage_root, user_data_dir, microlab_dir, enc_file)):
+            try:
+                enc_file.unlink()
+            except FileNotFoundError:
+                pass
+
+    try:
+        from docker_dev_up import _discover_group
+
+        if not _local_docker():
+            return
+        group = _discover_group(args)
+        if (group and group.backend_healthy
+                and group.source_root == Path(args.source_root).resolve(strict=True)
+                and re.fullmatch(r"[a-f0-9]{64}", group.backend_id)):
+            subprocess.run(
+                docker_argv(
+                    "exec",
+                    group.backend_id,
+                    "/usr/local/bin/python3",
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import os; p='/dev/shm/fullmag-microlab-v1.json'; "
+                    "os.path.lexists(p) and not os.path.islink(p) and os.unlink(p)",
+                ),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+    except Exception:
+        pass
 
 
 # Exchange the credential through the existing API inside the pinned backend.
@@ -90,8 +137,11 @@ if sys.argv[2:] == ["automatic"] and os.path.exists(path):
     raise SystemExit(0)
 connection = http.client.HTTPConnection("127.0.0.1", 8081, timeout=20)
 connection.request("POST", "/v2/platform/microlab/session",
-                   json.dumps({"cli_token": sys.stdin.buffer.read(513).decode("ascii")}),
-                   {"Content-Type": "application/json"})
+                   json.dumps({"cli_token": sys.stdin.buffer.read(513).decode("ascii"),
+                               "remember_on_host": sys.argv[2:] != ["automatic"]}),
+                   {"Content-Type": "application/json",
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Sec-Fetch-Site": "same-origin"})
 response = connection.getresponse()
 if response.status != 200:
     raise SystemExit(1)
@@ -168,18 +218,19 @@ def main():
     try:
         if args.action == "forget":
             _vault("forget")
+            _forget_host_vault(args)
             print("Saved MicroLab token removed. Sign out of any running instances in Settings.")
             return 0
-        if not sys.stdin.isatty() or not _powershell().is_file():
+        if not sys.stdin.isatty():
             raise DeviceError()
-        print("All local Fullmag DEV builds run by this Windows user will be able to use this token.")
+        print("All local Fullmag builds run by this user on this host will be able to use this token.")
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             enroll(args, getpass.getpass("MicroLab CLI token (hidden): ").encode("ascii"))
-        print("Saved for this Windows user. Enable MicroLab and reload Fullmag.")
+        print("Saved for this local host user. Enable MicroLab and reload Fullmag.")
         return 0
     except (Exception, KeyboardInterrupt):
-        print("MicroLab device login unavailable. Check Windows DPAPI, local DEV and the CLI token.",
+        print("MicroLab device login unavailable. Check local Docker DEV and the CLI token.",
               file=sys.stderr)
         return 1
 

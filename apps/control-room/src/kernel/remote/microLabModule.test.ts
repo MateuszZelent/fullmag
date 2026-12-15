@@ -16,6 +16,7 @@ function installWindow(
   initial: ReadonlyArray<readonly [string, string]> = [],
   blocked = false,
   storageEvents = true,
+  url?: string,
 ): { restore: () => void; state: StorageState } {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
   const values = new Map(initial);
@@ -37,6 +38,9 @@ function installWindow(
     },
   };
   const fakeWindow: Record<string, unknown> = { localStorage, sessionStorage };
+  if (url) {
+    fakeWindow.location = new URL(url);
+  }
   if (storageEvents) {
     fakeWindow.addEventListener = (type: string, listener: (event: StorageEvent) => void) => {
       if (type === "storage") listeners.add(listener);
@@ -86,8 +90,8 @@ describe("microLabModule", () => {
     expect(renderToString(createElement(Probe))).toBe("<span>false</span>");
   });
 
-  it("defaults to false and stores only the explicit true opt-in", () => {
-    const fake = installWindow();
+  it("defaults to false even on localhost and stores only the explicit true opt-in", () => {
+    const fake = installWindow([], false, true, "http://localhost:3281/home");
     restoreWindow = fake.restore;
 
     expect(microLabModule.getSnapshot()).toBe(false);

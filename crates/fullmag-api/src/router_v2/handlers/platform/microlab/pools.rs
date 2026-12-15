@@ -1,0 +1,3613 @@
+//! Autonomous MicroLab parallel headless (`mode: "remote-controlled"`) pool orchestrator.
+//!
+//! Dispatches `M` canonical Fullmag simulation shards (such as `eigensolve` across external
+//! magnetic field `B_ext` points with pre-relaxed state artifacts) over `N` warm MicroLab
+//! worker daemons using dynamic work-stealing, strict GPU lane provenance, confined local
+//! storage I/O, transient tunnel recovery, and automatic Slurm worker teardown.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    extract::{DefaultBodyLimit, Extension, Path as AxumPath},
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, post, MethodRouter},
+    Json,
+};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use super::{
+    assert_session_current, no_store, queue::Partition, registry_unavailable, session_handle,
+    unix_time_ms, workspace, BoxFuture, MicroLabSessions,
+};
+use crate::{error::ApiError, server_mode::ServerDeploymentMode};
+
+const QUEUE_URL: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks/fullmag";
+const TASKS_API_PREFIX: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks";
+const WORKLOAD_ORIGIN: &str = "https://workloads.amucontainers.orion.zfns.eu.org";
+const SESSION_SCOPE_HEADER: &str = "x-fullmag-session-scope";
+
+const MAX_POOLS_IN_REGISTRY: usize = 128;
+const MAX_POOL_WORKERS: usize = 32;
+const MAX_POOL_TASKS: usize = 1000;
+const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+const MAX_INPUT_FILE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_OUTPUT_FILE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_OUTPUT_FILES_PER_SHARD: usize = 512;
+const MAX_SHARD_ATTEMPTS: u32 = 3;
+const MAX_FILE_TREE_DEPTH: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RequestedDevice {
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl RequestedDevice {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FailurePolicy {
+    #[default]
+    ContinueIndependent,
+    StopOnFirstError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PoolStatus {
+    Provisioning,
+    Running,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl PoolStatus {
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ShardStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl ShardStatus {
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PoolControlAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PoolControlRequest {
+    action: PoolControlAction,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PoolInputFile {
+    pub(super) remote_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) content_utf8: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) content_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expected_sha256: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PoolTaskSpec {
+    pub(super) shard_id: String,
+    pub(super) label: String,
+    pub(super) script_source: String,
+    #[serde(default)]
+    pub(super) input_files: Vec<PoolInputFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) parameters: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreatePoolRequest {
+    name: String,
+    project_id: u64,
+    partition: Partition,
+    max_workers: usize,
+    num_cpus: u32,
+    memory_gb: u32,
+    time_limit: String,
+    requested_device: RequestedDevice,
+    #[serde(default)]
+    failure_policy: FailurePolicy,
+    #[serde(default)]
+    output_directory: Option<String>,
+    #[serde(default)]
+    shared_files: Vec<PoolInputFile>,
+    tasks: Vec<PoolTaskSpec>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct PoolOutputFile {
+    pub(super) path: String,
+    pub(super) size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) sha256: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct PoolWorkerStatus {
+    pub(super) slot: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) task_id: Option<u64>,
+    pub(super) status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) current_shard_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) last_error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct PoolShardStatus {
+    pub(super) shard_id: String,
+    pub(super) label: String,
+    pub(super) status: ShardStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) worker_task_id: Option<u64>,
+    pub(super) attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) started_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ended_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) resolved_execution: Option<serde_json::Value>,
+    pub(super) output_files: Vec<PoolOutputFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) error_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) error_details: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct MicroLabPoolSummary {
+    pub(super) pool_id: String,
+    pub(super) name: String,
+    pub(super) status: PoolStatus,
+    pub(super) project_id: u64,
+    pub(super) partition: Partition,
+    pub(super) requested_device: RequestedDevice,
+    pub(super) failure_policy: FailurePolicy,
+    pub(super) max_workers: usize,
+    pub(super) num_cpus: u32,
+    pub(super) memory_gb: u32,
+    pub(super) time_limit: String,
+    pub(super) total_tasks: usize,
+    pub(super) completed_tasks: usize,
+    pub(super) running_tasks: usize,
+    pub(super) failed_tasks: usize,
+    pub(super) queued_tasks: usize,
+    pub(super) output_directory: String,
+    pub(super) created_at_ms: u64,
+    pub(super) updated_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ended_at_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ListPoolsResponse {
+    pub(super) pools: Vec<MicroLabPoolSummary>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct MicroLabPoolDetail {
+    pub(super) pool_id: String,
+    pub(super) name: String,
+    pub(super) status: PoolStatus,
+    pub(super) project_id: u64,
+    pub(super) partition: Partition,
+    pub(super) requested_device: RequestedDevice,
+    pub(super) failure_policy: FailurePolicy,
+    pub(super) max_workers: usize,
+    pub(super) num_cpus: u32,
+    pub(super) memory_gb: u32,
+    pub(super) time_limit: String,
+    pub(super) total_tasks: usize,
+    pub(super) completed_tasks: usize,
+    pub(super) running_tasks: usize,
+    pub(super) failed_tasks: usize,
+    pub(super) queued_tasks: usize,
+    pub(super) output_directory: String,
+    pub(super) workers: Vec<PoolWorkerStatus>,
+    pub(super) shards: Vec<PoolShardStatus>,
+    pub(super) created_at_ms: u64,
+    pub(super) updated_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ended_at_ms: Option<u64>,
+}
+
+#[derive(Clone)]
+pub(super) struct ResolvedStagedFile {
+    pub(super) remote_rel_path: String,
+    pub(super) target_dir: String,
+    pub(super) file_name: String,
+    pub(super) bytes: Arc<Vec<u8>>,
+    pub(super) sha256: String,
+}
+
+#[derive(Clone)]
+struct ResolvedShardSpec {
+    shard_id: String,
+    label: String,
+    script_source: String,
+    script_sha256: String,
+    backend_hint: &'static str,
+    input_files: Vec<ResolvedStagedFile>,
+}
+
+#[derive(Clone)]
+pub(super) struct WorkerGrant {
+    pub(super) ready: bool,
+    pub(super) base_url: String,
+    pub(super) token: String,
+}
+
+pub(super) struct ShardExecutionOutcome {
+    pub(super) resolved_execution: serde_json::Value,
+    pub(super) output_files: Vec<PoolOutputFile>,
+}
+
+#[derive(Debug)]
+pub(super) enum ShardExecError {
+    Transient(String),
+    Deterministic { summary: String, details: String },
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub(super) struct PoolTimingConfig {
+    pub(super) connect_poll_interval: Duration,
+    pub(super) max_connect_polls: usize,
+    pub(super) command_initial_poll: Duration,
+    pub(super) command_max_poll: Duration,
+    pub(super) max_command_polls: usize,
+}
+
+impl Default for PoolTimingConfig {
+    fn default() -> Self {
+        Self {
+            connect_poll_interval: Duration::from_secs(2),
+            max_connect_polls: 900, // up to 30 minutes waiting for Slurm allocation
+            command_initial_poll: Duration::from_millis(150),
+            command_max_poll: Duration::from_secs(2),
+            max_command_polls: 7200,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PoolFsPolicy {
+    allowed_roots: Vec<PathBuf>,
+    default_pool_base: Option<PathBuf>,
+}
+
+impl PoolFsPolicy {
+    pub(super) fn from_env() -> Self {
+        let mut candidates = Vec::new();
+        if let Some(script_out) = std::env::var_os("FULLMAG_SCRIPT_OUTPUT_DIRECTORY")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            candidates.push(script_out);
+        }
+        candidates.push(PathBuf::from("/opt/fullmag/script-output"));
+        if let Some(ws_dir) = std::env::var_os("FULLMAG_WORKSPACE_STATE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            candidates.push(ws_dir);
+        }
+        candidates.push(PathBuf::from("/user-data"));
+        candidates.push(PathBuf::from("/state"));
+        if let Some(storage_root) = std::env::var_os("FULLMAG_PROJECT_STORAGE_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            candidates.push(storage_root.join("user-data"));
+            candidates.push(storage_root.join("results"));
+        }
+        if let Ok(state_dir) = fullmag_workspace::state_dir() {
+            candidates.push(state_dir);
+        }
+
+        let mut allowed_roots = Vec::new();
+        for candidate in candidates {
+            if candidate.is_absolute() && !is_symlink(&candidate) {
+                if let Ok(canon) = fs::canonicalize(&candidate) {
+                    if !allowed_roots.contains(&canon) {
+                        allowed_roots.push(canon);
+                    }
+                }
+            }
+        }
+        let default_pool_base = allowed_roots
+            .first()
+            .map(|root| root.join("microlab-pools"));
+        Self {
+            allowed_roots,
+            default_pool_base,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_tests(roots: Vec<PathBuf>) -> Self {
+        let allowed_roots: Vec<PathBuf> = roots
+            .into_iter()
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .collect();
+        let default_pool_base = allowed_roots
+            .first()
+            .map(|root| root.join("microlab-pools"));
+        Self {
+            allowed_roots,
+            default_pool_base,
+        }
+    }
+
+    fn resolve_confined_read_file(&self, raw_path: &str) -> Result<Vec<u8>, ApiError> {
+        let candidate = PathBuf::from(raw_path.trim());
+        if !candidate.is_absolute() || has_parent_dir(&candidate) || is_symlink(&candidate) {
+            return Err(fs_confinement_error(
+                "Input local_path must be an absolute non-symlink path inside permitted Fullmag user storage.",
+            ));
+        }
+        let canon = fs::canonicalize(&candidate).map_err(|_| {
+            ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "microlab_pool_input_not_found",
+                "A referenced pool input file does not exist or is unreadable.",
+            )
+        })?;
+        if !self.is_within_allowed_roots(&canon) {
+            return Err(fs_confinement_error(
+                "Input local_path is outside permitted Fullmag user storage roots.",
+            ));
+        }
+        read_nofollow_bounded(&canon, MAX_INPUT_FILE_BYTES)
+    }
+
+    fn resolve_confined_output_dir(
+        &self,
+        requested: Option<&str>,
+        pool_id: &str,
+    ) -> Result<PathBuf, ApiError> {
+        let target = match requested.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let path = PathBuf::from(raw);
+                if !path.is_absolute() || has_parent_dir(&path) {
+                    return Err(fs_confinement_error(
+                        "Pool output_directory must be an absolute path without '..' traversal.",
+                    ));
+                }
+                path
+            }
+            None => self
+                .default_pool_base
+                .as_ref()
+                .map(|base| base.join(pool_id))
+                .ok_or_else(|| {
+                    fs_confinement_error("No writable Fullmag user storage root is configured.")
+                })?,
+        };
+
+        for ancestor in target.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if fs::symlink_metadata(ancestor).is_ok() && is_symlink(ancestor) {
+                return Err(fs_confinement_error(
+                    "Pool output_directory cannot traverse symbolic links.",
+                ));
+            }
+        }
+
+        // Find the deepest existing ancestor to verify confinement before creating subdirectories.
+        let mut existing_ancestor = target.as_path();
+        while !existing_ancestor.exists() {
+            existing_ancestor = existing_ancestor.parent().ok_or_else(|| {
+                fs_confinement_error("Pool output_directory has no valid existing parent.")
+            })?;
+        }
+        let canon_ancestor = fs::canonicalize(existing_ancestor).map_err(|_| {
+            fs_confinement_error("Pool output_directory parent could not be resolved.")
+        })?;
+        if !self.is_within_allowed_roots(&canon_ancestor) {
+            return Err(fs_confinement_error(
+                "Pool output_directory must reside inside permitted Fullmag user storage roots.",
+            ));
+        }
+
+        fs::create_dir_all(&target).map_err(|_| {
+            ApiError::with_status_and_code(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "microlab_pool_output_dir_failed",
+                "Fullmag could not create the pool output directory.",
+            )
+        })?;
+        let canon_target = fs::canonicalize(&target).map_err(|_| {
+            fs_confinement_error("Pool output_directory could not be verified after creation.")
+        })?;
+        if !self.is_within_allowed_roots(&canon_target) {
+            return Err(fs_confinement_error(
+                "Resolved pool output_directory escaped permitted Fullmag user storage roots.",
+            ));
+        }
+        Ok(canon_target)
+    }
+
+    fn is_within_allowed_roots(&self, canonical_path: &Path) -> bool {
+        self.allowed_roots
+            .iter()
+            .any(|root| canonical_path.starts_with(root))
+    }
+}
+
+pub(super) trait PoolControlDriver: Send + Sync + 'static {
+    fn enqueue_worker<'a>(
+        &'a self,
+        access_token: &'a str,
+        project_id: u64,
+        name: &'a str,
+        partition: Partition,
+        num_cpus: u32,
+        memory_gb: u32,
+        time_limit: &'a str,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<u64, String>>;
+
+    fn connect_worker<'a>(
+        &'a self,
+        access_token: &'a str,
+        username: &'a str,
+        task_id: u64,
+    ) -> BoxFuture<'a, Result<WorkerGrant, String>>;
+
+    fn cancel_worker<'a>(
+        &'a self,
+        access_token: &'a str,
+        user_id: i64,
+        task_id: u64,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn worker_http_client(&self) -> Result<&reqwest::Client, String>;
+
+    fn validate_worker_url(&self, base_url: &str, username: &str, task_id: u64) -> bool {
+        base_url == format!("{WORKLOAD_ORIGIN}/@{username}/fullmag-worker-{task_id}")
+    }
+}
+
+pub(super) struct ReqwestPoolControlDriver {
+    microlab_client: Result<reqwest::Client, ()>,
+    worker_client: Result<reqwest::Client, ()>,
+}
+
+impl ReqwestPoolControlDriver {
+    pub(super) fn new() -> Self {
+        let build = |https_only: bool| {
+            reqwest::Client::builder()
+                .https_only(https_only)
+                .no_proxy()
+                .redirect(Policy::none())
+                .user_agent("Fullmag-PoolOrchestrator")
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|_| ())
+        };
+        Self {
+            microlab_client: build(true),
+            worker_client: build(true),
+        }
+    }
+
+    fn microlab_client(&self) -> Result<&reqwest::Client, String> {
+        self.microlab_client
+            .as_ref()
+            .map_err(|_| "MicroLab HTTPS client is unavailable.".to_string())
+    }
+}
+
+impl PoolControlDriver for ReqwestPoolControlDriver {
+    fn enqueue_worker<'a>(
+        &'a self,
+        access_token: &'a str,
+        project_id: u64,
+        name: &'a str,
+        partition: Partition,
+        num_cpus: u32,
+        memory_gb: u32,
+        time_limit: &'a str,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<u64, String>> {
+        Box::pin(async move {
+            let client = self.microlab_client()?;
+            let body = serde_json::json!({
+                "operation": "enqueue",
+                "project_id": project_id,
+                "name": name,
+                "mode": "remote-controlled",
+                "scripts": ["worker.py"],
+                "partition": partition,
+                "num_cpus": num_cpus,
+                "memory_gb": memory_gb,
+                "time_limit": time_limit,
+                "request_id": request_id,
+            });
+            let resp = client
+                .post(QUEUE_URL)
+                .bearer_auth(access_token)
+                .header(header::ACCEPT, "application/json")
+                .json(&body)
+                .send()
+                .await
+                .map_err(|_| "Failed to contact MicroLab queue endpoint.".to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("MicroLab enqueue returned HTTP {}.", resp.status()));
+            }
+            let payload: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|_| "MicroLab enqueue returned invalid JSON.".to_string())?;
+            payload["ids"]
+                .as_array()
+                .and_then(|ids| ids.first())
+                .and_then(serde_json::Value::as_u64)
+                .filter(|&id| id > 0)
+                .ok_or_else(|| "MicroLab enqueue did not return a valid task_id.".to_string())
+        })
+    }
+
+    fn connect_worker<'a>(
+        &'a self,
+        access_token: &'a str,
+        username: &'a str,
+        task_id: u64,
+    ) -> BoxFuture<'a, Result<WorkerGrant, String>> {
+        Box::pin(async move {
+            let client = self.microlab_client()?;
+            let resp = client
+                .post(QUEUE_URL)
+                .bearer_auth(access_token)
+                .header(header::ACCEPT, "application/json")
+                .json(&serde_json::json!({
+                    "operation": "connect",
+                    "task_id": task_id,
+                }))
+                .send()
+                .await
+                .map_err(|_| "Failed to poll MicroLab worker tunnel readiness.".to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("MicroLab connect returned HTTP {}.", resp.status()));
+            }
+            let payload: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|_| "MicroLab connect returned invalid JSON.".to_string())?;
+            let ready = payload["ready"]
+                .as_bool()
+                .ok_or_else(|| "MicroLab connect response missing boolean 'ready'.".to_string())?;
+            let base_url = payload["base_url"]
+                .as_str()
+                .ok_or_else(|| "MicroLab connect response missing 'base_url'.".to_string())?
+                .to_owned();
+            let token = payload["token"]
+                .as_str()
+                .ok_or_else(|| "MicroLab connect response missing 'token'.".to_string())?
+                .to_owned();
+            if !self.validate_worker_url(&base_url, username, task_id) {
+                return Err("MicroLab connect returned an untrusted worker URL.".to_string());
+            }
+            if ready {
+                let token_valid = (32..=1024).contains(&token.len())
+                    && token
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+                if !token_valid {
+                    return Err("MicroLab connect returned an invalid worker token.".to_string());
+                }
+            }
+            Ok(WorkerGrant {
+                ready,
+                base_url,
+                token,
+            })
+        })
+    }
+
+    fn cancel_worker<'a>(
+        &'a self,
+        access_token: &'a str,
+        user_id: i64,
+        task_id: u64,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let client = self.microlab_client()?;
+            let bridge = client
+                .post(QUEUE_URL)
+                .bearer_auth(access_token)
+                .header(header::ACCEPT, "application/json")
+                .json(&serde_json::json!({
+                    "operation": "cancel",
+                    "task_id": task_id,
+                }))
+                .send()
+                .await;
+            if let Ok(resp) = bridge {
+                if resp.status().is_success() {
+                    return Ok(());
+                }
+            }
+            let detail = client
+                .get(format!("{TASKS_API_PREFIX}/{task_id}"))
+                .bearer_auth(access_token)
+                .header(header::ACCEPT, "application/json")
+                .send()
+                .await
+                .map_err(|_| "Failed to verify MicroLab worker task ownership.".to_string())?;
+            if !detail.status().is_success() {
+                return Err(format!("Task lookup returned HTTP {}.", detail.status()));
+            }
+            let doc: serde_json::Value = detail
+                .json()
+                .await
+                .map_err(|_| "Invalid task lookup JSON.".to_string())?;
+            if doc["owner_id"].as_i64() != Some(user_id)
+                || doc["application"].as_str() != Some("fullmag")
+            {
+                return Err("Refusing to cancel unowned or non-Fullmag task.".to_string());
+            }
+            let cancel_resp = client
+                .post(format!("{TASKS_API_PREFIX}/{task_id}/cancel"))
+                .bearer_auth(access_token)
+                .header(header::ACCEPT, "application/json")
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .map_err(|_| "Failed to cancel MicroLab worker task.".to_string())?;
+            if cancel_resp.status().is_success() {
+                return Ok(());
+            }
+            if matches!(
+                cancel_resp.status(),
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ) {
+                let del = client
+                    .delete(format!("{TASKS_API_PREFIX}/{task_id}"))
+                    .bearer_auth(access_token)
+                    .send()
+                    .await
+                    .map_err(|_| "Failed to delete MicroLab worker task.".to_string())?;
+                if del.status().is_success() {
+                    return Ok(());
+                }
+            }
+            Err("MicroLab worker cancellation did not succeed.".to_string())
+        })
+    }
+
+    fn worker_http_client(&self) -> Result<&reqwest::Client, String> {
+        self.worker_client
+            .as_ref()
+            .map_err(|_| "Worker HTTP client is unavailable.".to_string())
+    }
+}
+
+struct PoolInner {
+    pool_id: String,
+    owner_id: i64,
+    username: String,
+    access_token: String,
+    name: String,
+    status: PoolStatus,
+    project_id: u64,
+    partition: Partition,
+    requested_device: RequestedDevice,
+    failure_policy: FailurePolicy,
+    max_workers: usize,
+    num_cpus: u32,
+    memory_gb: u32,
+    time_limit: String,
+    output_directory: PathBuf,
+    workers: Vec<PoolWorkerStatus>,
+    shards: Vec<PoolShardStatus>,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+    ended_at_ms: Option<u64>,
+    pause_requested: bool,
+    cancel_requested: bool,
+    stop_claiming: bool,
+}
+
+impl PoolInner {
+    fn summary(&self) -> MicroLabPoolSummary {
+        let (completed, running, failed, queued) = self.counts();
+        MicroLabPoolSummary {
+            pool_id: self.pool_id.clone(),
+            name: self.name.clone(),
+            status: self.status,
+            project_id: self.project_id,
+            partition: self.partition,
+            requested_device: self.requested_device,
+            failure_policy: self.failure_policy,
+            max_workers: self.max_workers,
+            num_cpus: self.num_cpus,
+            memory_gb: self.memory_gb,
+            time_limit: self.time_limit.clone(),
+            total_tasks: self.shards.len(),
+            completed_tasks: completed,
+            running_tasks: running,
+            failed_tasks: failed,
+            queued_tasks: queued,
+            output_directory: self.output_directory.to_string_lossy().into_owned(),
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            ended_at_ms: self.ended_at_ms,
+        }
+    }
+
+    fn detail(&self) -> MicroLabPoolDetail {
+        let (completed, running, failed, queued) = self.counts();
+        MicroLabPoolDetail {
+            pool_id: self.pool_id.clone(),
+            name: self.name.clone(),
+            status: self.status,
+            project_id: self.project_id,
+            partition: self.partition,
+            requested_device: self.requested_device,
+            failure_policy: self.failure_policy,
+            max_workers: self.max_workers,
+            num_cpus: self.num_cpus,
+            memory_gb: self.memory_gb,
+            time_limit: self.time_limit.clone(),
+            total_tasks: self.shards.len(),
+            completed_tasks: completed,
+            running_tasks: running,
+            failed_tasks: failed,
+            queued_tasks: queued,
+            output_directory: self.output_directory.to_string_lossy().into_owned(),
+            workers: self.workers.clone(),
+            shards: self.shards.clone(),
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            ended_at_ms: self.ended_at_ms,
+        }
+    }
+
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        let mut completed = 0;
+        let mut running = 0;
+        let mut failed = 0;
+        let mut queued = 0;
+        for shard in &self.shards {
+            match shard.status {
+                ShardStatus::Completed => completed += 1,
+                ShardStatus::Running => running += 1,
+                ShardStatus::Failed => failed += 1,
+                ShardStatus::Queued => queued += 1,
+                ShardStatus::Cancelled => {}
+            }
+        }
+        (completed, running, failed, queued)
+    }
+
+    fn touch(&mut self) {
+        self.updated_at_ms = unix_time_ms();
+    }
+
+    fn recompute_status(&mut self) {
+        if self.status.is_terminal() {
+            return;
+        }
+        if self.cancel_requested {
+            self.status = PoolStatus::Cancelled;
+            self.ended_at_ms.get_or_insert_with(unix_time_ms);
+            self.touch();
+            return;
+        }
+        let all_terminal = self.shards.iter().all(|s| s.status.is_terminal());
+        if all_terminal {
+            let any_failed = self.shards.iter().any(|s| s.status == ShardStatus::Failed);
+            self.status = if any_failed {
+                PoolStatus::Failed
+            } else {
+                PoolStatus::Completed
+            };
+            self.ended_at_ms.get_or_insert_with(unix_time_ms);
+            self.touch();
+            return;
+        }
+        if self.pause_requested {
+            self.status = PoolStatus::Paused;
+        } else if self
+            .workers
+            .iter()
+            .any(|w| matches!(w.status.as_str(), "ready" | "running"))
+        {
+            self.status = PoolStatus::Running;
+        } else {
+            self.status = PoolStatus::Provisioning;
+        }
+        self.touch();
+    }
+}
+
+struct PoolEntry {
+    inner: Mutex<PoolInner>,
+    shared_files: Arc<Vec<ResolvedStagedFile>>,
+    shard_specs: Arc<Vec<ResolvedShardSpec>>,
+    notify: Notify,
+}
+
+pub(super) struct PoolManager {
+    sessions: Arc<MicroLabSessions>,
+    driver: Arc<dyn PoolControlDriver>,
+    fs_policy: PoolFsPolicy,
+    timings: PoolTimingConfig,
+    pools: Mutex<HashMap<String, Arc<PoolEntry>>>,
+}
+
+impl PoolManager {
+    pub(super) fn new(sessions: Arc<MicroLabSessions>) -> Self {
+        Self {
+            sessions,
+            driver: Arc::new(ReqwestPoolControlDriver::new()),
+            fs_policy: PoolFsPolicy::from_env(),
+            timings: PoolTimingConfig::default(),
+            pools: Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_dependencies(
+        sessions: Arc<MicroLabSessions>,
+        driver: Arc<dyn PoolControlDriver>,
+        fs_policy: PoolFsPolicy,
+        timings: PoolTimingConfig,
+    ) -> Self {
+        Self {
+            sessions,
+            driver,
+            fs_policy,
+            timings,
+            pools: Mutex::default(),
+        }
+    }
+
+    fn ensure_local_mode(&self) -> Result<(), ApiError> {
+        if !self.sessions.vault.is_local_mode()
+            || ServerDeploymentMode::from_env() != Ok(ServerDeploymentMode::Local)
+        {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::FORBIDDEN,
+                "microlab_pool_unavailable",
+                "Autonomous MicroLab pools are available only on local Fullmag deployments.",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(String, i64, String, String), ApiError> {
+        self.ensure_local_mode()?;
+        let handle = session_handle(headers)?;
+        let (session, user) = self.sessions.revalidate_session(&handle).await?;
+        let mut registry = self
+            .sessions
+            .registry
+            .lock()
+            .map_err(|_| registry_unavailable())?;
+        assert_session_current(&mut registry, &handle, &session)?;
+        Ok((
+            handle,
+            user.id,
+            user.username,
+            session.access_token.clone(),
+        ))
+    }
+
+    async fn list_pools(&self, headers: &HeaderMap) -> Result<ListPoolsResponse, ApiError> {
+        let (_, user_id, _, _) = self.authenticate(headers).await?;
+        let entries: Vec<Arc<PoolEntry>> = self
+            .pools
+            .lock()
+            .map_err(|_| pool_registry_error())?
+            .values()
+            .cloned()
+            .collect();
+        let mut summaries = Vec::new();
+        for entry in entries {
+            if let Ok(guard) = entry.inner.lock() {
+                if guard.owner_id == user_id {
+                    summaries.push(guard.summary());
+                }
+            }
+        }
+        summaries.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.pool_id.cmp(&a.pool_id))
+        });
+        Ok(ListPoolsResponse { pools: summaries })
+    }
+
+    async fn get_pool(
+        &self,
+        headers: &HeaderMap,
+        pool_id: &str,
+    ) -> Result<MicroLabPoolDetail, ApiError> {
+        let (_, user_id, _, _) = self.authenticate(headers).await?;
+        let entry = self.lookup_owned_pool(pool_id, user_id)?;
+        let guard = entry.inner.lock().map_err(|_| pool_registry_error())?;
+        Ok(guard.detail())
+    }
+
+    async fn control_pool(
+        &self,
+        headers: &HeaderMap,
+        pool_id: &str,
+        action: PoolControlAction,
+    ) -> Result<MicroLabPoolDetail, ApiError> {
+        let (_, user_id, _, access_token) = self.authenticate(headers).await?;
+        let entry = self.lookup_owned_pool(pool_id, user_id)?;
+        let mut tasks_to_cancel = Vec::new();
+        let detail = {
+            let mut guard = entry.inner.lock().map_err(|_| pool_registry_error())?;
+            guard.access_token = access_token.clone();
+            match action {
+                PoolControlAction::Pause => {
+                    if !guard.status.is_terminal() {
+                        guard.pause_requested = true;
+                        guard.recompute_status();
+                    }
+                }
+                PoolControlAction::Resume => {
+                    if !guard.status.is_terminal() {
+                        guard.pause_requested = false;
+                        guard.recompute_status();
+                    }
+                }
+                PoolControlAction::Cancel => {
+                    if !guard.status.is_terminal() {
+                        guard.cancel_requested = true;
+                        guard.pause_requested = false;
+                        guard.stop_claiming = true;
+                        for shard in &mut guard.shards {
+                            if shard.status == ShardStatus::Queued {
+                                shard.status = ShardStatus::Cancelled;
+                            }
+                        }
+                        for worker in &mut guard.workers {
+                            if let Some(tid) = worker.task_id {
+                                tasks_to_cancel.push(tid);
+                            }
+                            if !matches!(worker.status.as_str(), "released" | "cancelled") {
+                                worker.status = "cancelling".to_string();
+                            }
+                        }
+                        guard.recompute_status();
+                    }
+                }
+            }
+            guard.detail()
+        };
+        entry.notify.notify_waiters();
+
+        if !tasks_to_cancel.is_empty() {
+            let driver = self.driver.clone();
+            let sessions = self.sessions.clone();
+            let entry_clone = entry.clone();
+            tokio::spawn(async move {
+                for tid in tasks_to_cancel {
+                    let _ = driver.cancel_worker(&access_token, user_id, tid).await;
+                }
+                sessions.invalidate_history_cache(user_id);
+                if let Ok(mut guard) = entry_clone.inner.lock() {
+                    for worker in &mut guard.workers {
+                        if worker.status == "cancelling" {
+                            worker.status = "cancelled".to_string();
+                        }
+                    }
+                    guard.touch();
+                }
+            });
+        }
+
+        Ok(detail)
+    }
+
+    async fn create_pool(
+        self: &Arc<Self>,
+        headers: &HeaderMap,
+        req: CreatePoolRequest,
+    ) -> Result<MicroLabPoolDetail, ApiError> {
+        let (_, user_id, username, access_token) = self.authenticate(headers).await?;
+
+        // 1. Validate GPU partition rule (never silently fall back to CPU!).
+        if req.requested_device == RequestedDevice::Gpu && req.partition != Partition::Proxima {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "microlab_gpu_partition_required",
+                "Requested GPU execution requires a GPU-enabled MicroLab partition ('proxima'); Fullmag never falls back silently to CPU.",
+            ));
+        }
+
+        let name = req.name.trim().to_string();
+        if name.is_empty() || name.len() > 128 {
+            return Err(invalid_pool_request(
+                "Pool name must contain 1 to 128 characters.",
+            ));
+        }
+        if req.project_id == 0 {
+            return Err(invalid_pool_request("project_id must be positive."));
+        }
+        if !(1..=MAX_POOL_WORKERS).contains(&req.max_workers) {
+            return Err(invalid_pool_request(
+                "max_workers must be between 1 and 32.",
+            ));
+        }
+        if !(1..=256).contains(&req.num_cpus) || !(1..=2048).contains(&req.memory_gb) {
+            return Err(invalid_pool_request(
+                "num_cpus (1..=256) or memory_gb (1..=2048) is out of range.",
+            ));
+        }
+        if !is_valid_slurm_time_limit(&req.time_limit) {
+            return Err(invalid_pool_request(
+                "time_limit must match HH:MM:SS or D-HH:MM:SS.",
+            ));
+        }
+        if req.tasks.is_empty() || req.tasks.len() > MAX_POOL_TASKS {
+            return Err(invalid_pool_request(
+                "Pool tasks must contain between 1 and 1000 shards.",
+            ));
+        }
+
+        let shared_files = resolve_staged_files(&req.shared_files, &self.fs_policy)?;
+        let mut seen_shard_ids = HashSet::with_capacity(req.tasks.len());
+        let mut shard_specs = Vec::with_capacity(req.tasks.len());
+        let mut initial_shards = Vec::with_capacity(req.tasks.len());
+
+        for task in req.tasks {
+            let shard_id = validate_shard_id(&task.shard_id)?;
+            if !seen_shard_ids.insert(shard_id.clone()) {
+                return Err(invalid_pool_request("Duplicate shard_id in pool tasks."));
+            }
+            let label = task.label.trim().to_string();
+            if label.is_empty() || label.len() > 256 {
+                return Err(invalid_pool_request(
+                    "Each task label must contain 1 to 256 characters.",
+                ));
+            }
+            if task.script_source.trim().is_empty() || task.script_source.len() > MAX_SCRIPT_BYTES {
+                return Err(invalid_pool_request(
+                    "Each task script_source must be non-empty and at most 1 MiB.",
+                ));
+            }
+            let mut input_files = resolve_staged_files(&task.input_files, &self.fs_policy)?;
+            if let Some(params) = task.parameters {
+                let bytes = serde_json::to_vec_pretty(&params).map_err(|_| {
+                    invalid_pool_request("Task parameters could not be serialized.")
+                })?;
+                let sha256 = sha256_hex(&bytes);
+                input_files.push(ResolvedStagedFile {
+                    remote_rel_path: "fullmag_shard_parameters.json".to_string(),
+                    target_dir: String::new(),
+                    file_name: "fullmag_shard_parameters.json".to_string(),
+                    bytes: Arc::new(bytes),
+                    sha256,
+                });
+            }
+            let script_sha256 = sha256_hex(task.script_source.as_bytes());
+            let backend_hint = infer_script_backend(&task.script_source);
+            initial_shards.push(PoolShardStatus {
+                shard_id: shard_id.clone(),
+                label: label.clone(),
+                status: ShardStatus::Queued,
+                worker_task_id: None,
+                attempts: 0,
+                started_at_ms: None,
+                ended_at_ms: None,
+                elapsed_ms: None,
+                resolved_execution: None,
+                output_files: Vec::new(),
+                error_summary: None,
+                error_details: None,
+            });
+            shard_specs.push(ResolvedShardSpec {
+                shard_id,
+                label,
+                script_source: task.script_source,
+                script_sha256,
+                backend_hint,
+                input_files,
+            });
+        }
+
+        let pool_id = Uuid::new_v4().to_string();
+        let output_directory = self
+            .fs_policy
+            .resolve_confined_output_dir(req.output_directory.as_deref(), &pool_id)?;
+
+        let worker_count = req.max_workers.min(shard_specs.len());
+        let workers: Vec<PoolWorkerStatus> = (0..worker_count)
+            .map(|slot| PoolWorkerStatus {
+                slot,
+                task_id: None,
+                status: "enqueueing".to_string(),
+                current_shard_id: None,
+                last_error: None,
+            })
+            .collect();
+
+        let now_ms = unix_time_ms();
+        let entry = Arc::new(PoolEntry {
+            inner: Mutex::new(PoolInner {
+                pool_id: pool_id.clone(),
+                owner_id: user_id,
+                username,
+                access_token,
+                name,
+                status: PoolStatus::Provisioning,
+                project_id: req.project_id,
+                partition: req.partition,
+                requested_device: req.requested_device,
+                failure_policy: req.failure_policy,
+                max_workers: worker_count,
+                num_cpus: req.num_cpus,
+                memory_gb: req.memory_gb,
+                time_limit: req.time_limit,
+                output_directory,
+                workers,
+                shards: initial_shards,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                ended_at_ms: None,
+                pause_requested: false,
+                cancel_requested: false,
+                stop_claiming: false,
+            }),
+            shared_files: Arc::new(shared_files),
+            shard_specs: Arc::new(shard_specs),
+            notify: Notify::new(),
+        });
+
+        {
+            let mut map = self.pools.lock().map_err(|_| pool_registry_error())?;
+            if map.len() >= MAX_POOLS_IN_REGISTRY {
+                prune_finished_pools(&mut map);
+            }
+            if map.len() >= MAX_POOLS_IN_REGISTRY {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "microlab_pool_capacity_reached",
+                    "Too many MicroLab pools are currently retained in memory.",
+                ));
+            }
+            map.insert(pool_id.clone(), entry.clone());
+        }
+
+        let detail = entry
+            .inner
+            .lock()
+            .map_err(|_| pool_registry_error())?
+            .detail();
+
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            manager.run_pool_orchestrator(entry).await;
+        });
+
+        Ok(detail)
+    }
+
+    fn lookup_owned_pool(&self, pool_id: &str, user_id: i64) -> Result<Arc<PoolEntry>, ApiError> {
+        let map = self.pools.lock().map_err(|_| pool_registry_error())?;
+        let entry = map.get(pool_id).cloned().ok_or_else(pool_not_found_error)?;
+        let owner_matches = entry
+            .inner
+            .lock()
+            .map(|g| g.owner_id == user_id)
+            .unwrap_or(false);
+        if !owner_matches {
+            return Err(pool_not_found_error());
+        }
+        Ok(entry)
+    }
+
+    async fn run_pool_orchestrator(self: Arc<Self>, entry: Arc<PoolEntry>) {
+        let worker_count = match entry.inner.lock() {
+            Ok(guard) => guard.workers.len(),
+            Err(_) => return,
+        };
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for slot in 0..worker_count {
+            let manager = Arc::clone(&self);
+            let entry_clone = Arc::clone(&entry);
+            handles.push(tokio::spawn(async move {
+                manager.run_worker_slot(entry_clone, slot).await;
+            }));
+        }
+
+        for handle in handles {
+            let _ = handle.await;
+        }
+
+        // Finalize any remaining queued shards if all worker slots failed to provision.
+        let mut owner_to_invalidate = None;
+        if let Ok(mut guard) = entry.inner.lock() {
+            owner_to_invalidate = Some(guard.owner_id);
+            if !guard.status.is_terminal() {
+                if guard.cancel_requested {
+                    for shard in &mut guard.shards {
+                        if !shard.status.is_terminal() {
+                            shard.status = ShardStatus::Cancelled;
+                        }
+                    }
+                    guard.status = PoolStatus::Cancelled;
+                } else {
+                    let last_worker_err = guard
+                        .workers
+                        .iter()
+                        .find_map(|w| w.last_error.clone())
+                        .unwrap_or_else(|| "No MicroLab workers remained available.".to_string());
+                    for shard in &mut guard.shards {
+                        if shard.status == ShardStatus::Queued {
+                            shard.status = ShardStatus::Failed;
+                            shard.error_summary = Some(last_worker_err.clone());
+                        }
+                    }
+                    let any_failed = guard.shards.iter().any(|s| s.status == ShardStatus::Failed);
+                    guard.status = if any_failed {
+                        PoolStatus::Failed
+                    } else {
+                        PoolStatus::Completed
+                    };
+                }
+                guard.ended_at_ms.get_or_insert_with(unix_time_ms);
+                guard.touch();
+            }
+        }
+        if let Some(uid) = owner_to_invalidate {
+            self.sessions.invalidate_history_cache(uid);
+        }
+    }
+
+    async fn run_worker_slot(&self, entry: Arc<PoolEntry>, slot: usize) {
+        let (
+            pool_id,
+            owner_id,
+            username,
+            access_token,
+            project_id,
+            worker_name,
+            partition,
+            num_cpus,
+            memory_gb,
+            time_limit,
+            requested_device,
+            output_dir,
+        ) = {
+            let Ok(guard) = entry.inner.lock() else {
+                return;
+            };
+            if guard.cancel_requested || guard.stop_claiming {
+                return;
+            }
+            (
+                guard.pool_id.clone(),
+                guard.owner_id,
+                guard.username.clone(),
+                guard.access_token.clone(),
+                guard.project_id,
+                format!(
+                    "{}-w{}",
+                    sanitize_worker_label(&guard.name),
+                    slot.saturating_add(1)
+                ),
+                guard.partition,
+                guard.num_cpus,
+                guard.memory_gb,
+                guard.time_limit.clone(),
+                guard.requested_device,
+                guard.output_directory.clone(),
+            )
+        };
+
+        let request_id = Uuid::new_v4().to_string();
+        let task_id = match self
+            .driver
+            .enqueue_worker(
+                &access_token,
+                project_id,
+                &worker_name,
+                partition,
+                num_cpus,
+                memory_gb,
+                &time_limit,
+                &request_id,
+            )
+            .await
+        {
+            Ok(id) => id,
+            Err(err) => {
+                if let Ok(mut guard) = entry.inner.lock() {
+                    if let Some(w) = guard.workers.get_mut(slot) {
+                        w.status = "failed".to_string();
+                        w.last_error = workspace::redact_and_truncate(Some(err), 256);
+                    }
+                    guard.touch();
+                }
+                return;
+            }
+        };
+
+        self.sessions.invalidate_history_cache(owner_id);
+        let should_cancel_immediately = {
+            let Ok(mut guard) = entry.inner.lock() else {
+                return;
+            };
+            if let Some(w) = guard.workers.get_mut(slot) {
+                w.task_id = Some(task_id);
+                w.status = "waiting_slurm".to_string();
+            }
+            guard.touch();
+            guard.cancel_requested || guard.stop_claiming || !has_queued_shards(&guard)
+        };
+
+        if should_cancel_immediately {
+            let _ = self
+                .driver
+                .cancel_worker(&access_token, owner_id, task_id)
+                .await;
+            self.mark_worker_finished(&entry, slot, "released", None);
+            return;
+        }
+
+        // Wait for Slurm allocation + workload tunnel readiness (`connect -> ready: true`).
+        let mut active_grant: Option<WorkerGrant> = None;
+        for _ in 0..self.timings.max_connect_polls {
+            if self.should_abort_provisioning(&entry) {
+                let _ = self
+                    .driver
+                    .cancel_worker(&access_token, owner_id, task_id)
+                    .await;
+                self.mark_worker_finished(&entry, slot, "released", None);
+                return;
+            }
+            match self
+                .driver
+                .connect_worker(&access_token, &username, task_id)
+                .await
+            {
+                Ok(grant) if grant.ready => {
+                    active_grant = Some(grant);
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if let Ok(mut guard) = entry.inner.lock() {
+                        if let Some(w) = guard.workers.get_mut(slot) {
+                            w.last_error = workspace::redact_and_truncate(Some(err), 256);
+                        }
+                    }
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(self.timings.connect_poll_interval) => {}
+                _ = entry.notify.notified() => {}
+            }
+        }
+
+        let Some(mut grant) = active_grant else {
+            let _ = self
+                .driver
+                .cancel_worker(&access_token, owner_id, task_id)
+                .await;
+            self.mark_worker_finished(
+                &entry,
+                slot,
+                "failed",
+                Some("Timed out waiting for Slurm worker tunnel readiness.".to_string()),
+            );
+            return;
+        };
+
+        if let Ok(mut guard) = entry.inner.lock() {
+            if let Some(w) = guard.workers.get_mut(slot) {
+                w.status = "ready".to_string();
+                w.last_error = None;
+            }
+            guard.recompute_status();
+        }
+
+        // Dynamic work-stealing loop: immediately claim queued shards even while other slots wait on Slurm!
+        loop {
+            let claimed_idx = loop {
+                enum NextAction {
+                    Claim(usize),
+                    WaitPaused,
+                    Exit,
+                }
+                let next = {
+                    let Ok(mut guard) = entry.inner.lock() else {
+                        break None;
+                    };
+                    if guard.cancel_requested || guard.stop_claiming {
+                        NextAction::Exit
+                    } else if guard.pause_requested {
+                        if let Some(w) = guard.workers.get_mut(slot) {
+                            w.status = "paused".to_string();
+                            w.current_shard_id = None;
+                        }
+                        guard.recompute_status();
+                        NextAction::WaitPaused
+                    } else if let Some(idx) = guard
+                        .shards
+                        .iter()
+                        .position(|s| s.status == ShardStatus::Queued)
+                    {
+                        let started = unix_time_ms();
+                        let shard_id = guard.shards[idx].shard_id.clone();
+                        let shard = &mut guard.shards[idx];
+                        shard.status = ShardStatus::Running;
+                        shard.worker_task_id = Some(task_id);
+                        shard.attempts = shard.attempts.saturating_add(1);
+                        shard.started_at_ms = Some(started);
+                        shard.ended_at_ms = None;
+                        shard.elapsed_ms = None;
+                        if let Some(w) = guard.workers.get_mut(slot) {
+                            w.status = "running".to_string();
+                            w.current_shard_id = Some(shard_id);
+                        }
+                        guard.recompute_status();
+                        NextAction::Claim(idx)
+                    } else {
+                        NextAction::Exit
+                    }
+                };
+                match next {
+                    NextAction::Claim(idx) => break Some(idx),
+                    NextAction::WaitPaused => {
+                        entry.notify.notified().await;
+                    }
+                    NextAction::Exit => break None,
+                }
+            };
+
+            let Some(shard_idx) = claimed_idx else {
+                break;
+            };
+
+            let spec = &entry.shard_specs[shard_idx];
+            let shard_out_dir = output_dir.join(&spec.shard_id);
+            let outcome = self
+                .execute_shard_with_worker(
+                    &entry,
+                    &pool_id,
+                    &access_token,
+                    &username,
+                    task_id,
+                    &mut grant,
+                    requested_device,
+                    &entry.shared_files,
+                    spec,
+                    &shard_out_dir,
+                )
+                .await;
+
+            let mut worker_unusable = false;
+            {
+                let Ok(mut guard) = entry.inner.lock() else {
+                    break;
+                };
+                let now = unix_time_ms();
+                let started = guard.shards[shard_idx].started_at_ms.unwrap_or(now);
+                let attempts = guard.shards[shard_idx].attempts;
+                match outcome {
+                    Ok(done) => {
+                        let shard = &mut guard.shards[shard_idx];
+                        shard.status = ShardStatus::Completed;
+                        shard.ended_at_ms = Some(now);
+                        shard.elapsed_ms = Some(now.saturating_sub(started));
+                        shard.resolved_execution = Some(done.resolved_execution);
+                        shard.output_files = done.output_files;
+                        shard.error_summary = None;
+                        shard.error_details = None;
+                        if let Some(w) = guard.workers.get_mut(slot) {
+                            w.status = "ready".to_string();
+                            w.current_shard_id = None;
+                            w.last_error = None;
+                        }
+                    }
+                    Err(ShardExecError::Cancelled) => {
+                        let shard = &mut guard.shards[shard_idx];
+                        shard.status = ShardStatus::Cancelled;
+                        shard.ended_at_ms = Some(now);
+                        shard.elapsed_ms = Some(now.saturating_sub(started));
+                        if let Some(w) = guard.workers.get_mut(slot) {
+                            w.current_shard_id = None;
+                        }
+                    }
+                    Err(ShardExecError::Transient(msg)) => {
+                        let clean_msg =
+                            workspace::redact_and_truncate(Some(msg), 512).unwrap_or_default();
+                        if !guard.cancel_requested && attempts < MAX_SHARD_ATTEMPTS {
+                            // Re-queue shard so a refreshed tunnel or healthy peer worker can steal it.
+                            let shard = &mut guard.shards[shard_idx];
+                            shard.status = ShardStatus::Queued;
+                            shard.error_summary = Some(clean_msg.clone());
+                            if let Some(w) = guard.workers.get_mut(slot) {
+                                w.current_shard_id = None;
+                                w.last_error = Some(clean_msg);
+                            }
+                            if !grant.ready {
+                                worker_unusable = true;
+                            }
+                        } else {
+                            let shard = &mut guard.shards[shard_idx];
+                            shard.status = ShardStatus::Failed;
+                            shard.ended_at_ms = Some(now);
+                            shard.elapsed_ms = Some(now.saturating_sub(started));
+                            shard.error_summary = Some(clean_msg.clone());
+                            shard.error_details = Some(clean_msg.clone());
+                            if guard.failure_policy == FailurePolicy::StopOnFirstError {
+                                guard.stop_claiming = true;
+                                for other in &mut guard.shards {
+                                    if other.status == ShardStatus::Queued {
+                                        other.status = ShardStatus::Cancelled;
+                                    }
+                                }
+                            }
+                            worker_unusable = true;
+                        }
+                    }
+                    Err(ShardExecError::Deterministic { summary, details }) => {
+                        let shard = &mut guard.shards[shard_idx];
+                        shard.status = ShardStatus::Failed;
+                        shard.ended_at_ms = Some(now);
+                        shard.elapsed_ms = Some(now.saturating_sub(started));
+                        shard.error_summary = workspace::redact_and_truncate(Some(summary), 512);
+                        shard.error_details = workspace::redact_and_truncate(Some(details), 8192);
+                        if let Some(w) = guard.workers.get_mut(slot) {
+                            w.status = "ready".to_string();
+                            w.current_shard_id = None;
+                        }
+                        if guard.failure_policy == FailurePolicy::StopOnFirstError {
+                            guard.stop_claiming = true;
+                            for other in &mut guard.shards {
+                                if other.status == ShardStatus::Queued {
+                                    other.status = ShardStatus::Cancelled;
+                                }
+                            }
+                        }
+                    }
+                }
+                guard.recompute_status();
+            }
+            entry.notify.notify_waiters();
+
+            if worker_unusable {
+                break;
+            }
+        }
+
+        // Release/cancel this Slurm worker allocation immediately upon draining or error.
+        let _ = self
+            .driver
+            .cancel_worker(&access_token, owner_id, task_id)
+            .await;
+        self.sessions.invalidate_history_cache(owner_id);
+        let final_worker_state = if entry
+            .inner
+            .lock()
+            .map(|g| g.cancel_requested)
+            .unwrap_or(false)
+        {
+            "cancelled"
+        } else {
+            "released"
+        };
+        self.mark_worker_finished(&entry, slot, final_worker_state, None);
+    }
+
+    fn should_abort_provisioning(&self, entry: &PoolEntry) -> bool {
+        let Ok(guard) = entry.inner.lock() else {
+            return true;
+        };
+        guard.cancel_requested || guard.stop_claiming || !has_queued_shards(&guard)
+    }
+
+    fn mark_worker_finished(
+        &self,
+        entry: &PoolEntry,
+        slot: usize,
+        status: &str,
+        error: Option<String>,
+    ) {
+        if let Ok(mut guard) = entry.inner.lock() {
+            if let Some(w) = guard.workers.get_mut(slot) {
+                w.status = status.to_string();
+                w.current_shard_id = None;
+                if let Some(err) = error {
+                    w.last_error = workspace::redact_and_truncate(Some(err), 256);
+                }
+            }
+            guard.recompute_status();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_shard_with_worker(
+        &self,
+        entry: &PoolEntry,
+        pool_id: &str,
+        access_token: &str,
+        username: &str,
+        task_id: u64,
+        grant: &mut WorkerGrant,
+        requested_device: RequestedDevice,
+        shared_files: &[ResolvedStagedFile],
+        spec: &ResolvedShardSpec,
+        shard_out_dir: &Path,
+    ) -> Result<ShardExecutionOutcome, ShardExecError> {
+        let res = self
+            .execute_shard_once(
+                entry,
+                pool_id,
+                grant,
+                requested_device,
+                shared_files,
+                spec,
+                shard_out_dir,
+            )
+            .await;
+        if let Err(ShardExecError::Transient(_)) = &res {
+            // Refresh tunnel token via `connect` before returning so next retry has a fresh grant.
+            match self
+                .driver
+                .connect_worker(access_token, username, task_id)
+                .await
+            {
+                Ok(refreshed) if refreshed.ready => {
+                    *grant = refreshed;
+                }
+                _ => {
+                    grant.ready = false;
+                }
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_shard_once(
+        &self,
+        entry: &PoolEntry,
+        pool_id: &str,
+        grant: &WorkerGrant,
+        requested_device: RequestedDevice,
+        shared_files: &[ResolvedStagedFile],
+        spec: &ResolvedShardSpec,
+        shard_out_dir: &Path,
+    ) -> Result<ShardExecutionOutcome, ShardExecError> {
+        if self.is_cancelled(entry) {
+            return Err(ShardExecError::Cancelled);
+        }
+        let client = self
+            .driver
+            .worker_http_client()
+            .map_err(ShardExecError::Transient)?;
+        let base_url = grant.base_url.trim_end_matches('/');
+        let token = &grant.token;
+        let mut session_scope: Option<String> = None;
+
+        // 1. Create / replace worker scratch session.
+        let create_resp = send_worker_request(
+            client
+                .post(format!("{base_url}/v2/sessions"))
+                .bearer_auth(token)
+                .header(header::ACCEPT, "application/json")
+                .json(&serde_json::json!({
+                    "name": format!("{pool_id} :: {} ({})", spec.label, spec.shard_id),
+                    "backend": spec.backend_hint,
+                    "device": requested_device.as_str(),
+                    "precision": "double",
+                    "replace_current": true,
+                })),
+            &mut session_scope,
+        )
+        .await?;
+        ensure_worker_success(create_resp, "session create").await?;
+
+        // 2. Verify active session readiness & execution lane provenance (`GET /v2/sessions/current/status`).
+        let mut effective_execution = serde_json::Value::Null;
+        for _ in 0..20 {
+            let mut req = client
+                .get(format!("{base_url}/v2/sessions/current/status"))
+                .bearer_auth(token)
+                .header(header::ACCEPT, "application/json");
+            if let Some(ref scope) = session_scope {
+                req = req.header(SESSION_SCOPE_HEADER, scope);
+            }
+            let resp = send_worker_request(req, &mut session_scope).await?;
+            if resp.status() == StatusCode::NOT_FOUND {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+            let status_doc: serde_json::Value =
+                parse_worker_json(resp, "session status").await?;
+            effective_execution = status_doc["effective_execution"].clone();
+            break;
+        }
+        if effective_execution.is_null() {
+            return Err(ShardExecError::Transient(
+                "Worker session did not publish /v2/sessions/current/status in time.".to_string(),
+            ));
+        }
+
+        // Hard GPU provenance rule: never allow forced GPU to execute on CPU!
+        if requested_device == RequestedDevice::Gpu {
+            let eff_dev = effective_execution["device"].as_str().unwrap_or("");
+            if !eff_dev.eq_ignore_ascii_case("gpu") {
+                return Err(ShardExecError::Deterministic {
+                    summary: "Worker resolved CPU execution when GPU was requested (fail-closed)."
+                        .to_string(),
+                    details: format!(
+                        "requested_device='gpu', worker effective_execution={effective_execution}"
+                    ),
+                });
+            }
+        }
+
+        // 3. Upload shared_files + per-shard input_files + shard.py via `/v2/sessions/current/files/upload`
+        //    and verify every SHA-256 digest!
+        let mut staged_paths = HashSet::new();
+        for staged in shared_files.iter().chain(spec.input_files.iter()) {
+            if self.is_cancelled(entry) {
+                return Err(ShardExecError::Cancelled);
+            }
+            upload_verified_file(
+                client,
+                base_url,
+                token,
+                &mut session_scope,
+                &staged.target_dir,
+                &staged.file_name,
+                staged.bytes.as_slice(),
+                &staged.sha256,
+            )
+            .await?;
+            staged_paths.insert(staged.remote_rel_path.clone());
+        }
+
+        let uploaded_script = upload_verified_file(
+            client,
+            base_url,
+            token,
+            &mut session_scope,
+            "",
+            "shard.py",
+            spec.script_source.as_bytes(),
+            &spec.script_sha256,
+        )
+        .await?;
+        staged_paths.insert("shard.py".to_string());
+
+        // 4. Bind & apply `shard.py` with R3 explicit SHA-256 execution consent.
+        let (binding_id, binding_rev) = bind_worker_script(
+            client,
+            base_url,
+            token,
+            &mut session_scope,
+            &uploaded_script.absolute_path,
+        )
+        .await?;
+
+        let mut apply_req = client
+            .post(format!("{base_url}/v2/sessions/current/model/script/apply"))
+            .bearer_auth(token)
+            .header(header::ACCEPT, "application/json")
+            .json(&serde_json::json!({
+                "source": spec.script_source,
+                "consent": {
+                    "executed_by_user": true,
+                    "script_sha256": spec.script_sha256,
+                    "script_binding_id": binding_id,
+                    "binding_revision": binding_rev,
+                }
+            }));
+        if let Some(ref scope) = session_scope {
+            apply_req = apply_req.header(SESSION_SCOPE_HEADER, scope);
+        }
+        let apply_resp = send_worker_request(apply_req, &mut session_scope).await?;
+        ensure_worker_success(apply_resp, "script apply").await?;
+
+        // 5. Submit `{"kind": "solve"}` and poll thin command status with exponential backoff.
+        let mut resolved_execution = serde_json::json!({
+            "requested_device": requested_device.as_str(),
+            "effective_execution": effective_execution,
+        });
+
+        let mut solve_req = client
+            .post(format!(
+                "{base_url}/v2/sessions/current/simulation/commands"
+            ))
+            .bearer_auth(token)
+            .header(header::ACCEPT, "application/json")
+            .json(&serde_json::json!({ "kind": "solve" }));
+        if let Some(ref scope) = session_scope {
+            solve_req = solve_req.header(SESSION_SCOPE_HEADER, scope);
+        }
+        let solve_resp = send_worker_request(solve_req, &mut session_scope).await?;
+        if solve_resp.status().is_success() {
+            let cmd_doc: serde_json::Value =
+                parse_worker_json(solve_resp, "submit solve").await?;
+            if let Some(err_msg) = cmd_doc["error"].as_str().filter(|s| !s.is_empty()) {
+                return Err(ShardExecError::Deterministic {
+                    summary: err_msg.to_string(),
+                    details: cmd_doc.to_string(),
+                });
+            }
+            let command_id = cmd_doc["command_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ShardExecError::Transient(
+                        "Worker solve submission returned no command_id.".to_string(),
+                    )
+                })?
+                .to_owned();
+
+            let mut delay = self.timings.command_initial_poll;
+            let mut finished = false;
+            for _ in 0..self.timings.max_command_polls {
+                if self.is_cancelled(entry) {
+                    let mut stop_req = client
+                        .post(format!(
+                            "{base_url}/v2/sessions/current/simulation/commands"
+                        ))
+                        .bearer_auth(token)
+                        .json(&serde_json::json!({ "kind": "stop" }));
+                    if let Some(ref scope) = session_scope {
+                        stop_req = stop_req.header(SESSION_SCOPE_HEADER, scope);
+                    }
+                    let _ = stop_req.send().await;
+                    return Err(ShardExecError::Cancelled);
+                }
+
+                let mut poll_req = client
+                    .get(format!(
+                        "{base_url}/v2/sessions/current/simulation/commands/{command_id}"
+                    ))
+                    .bearer_auth(token)
+                    .header(header::ACCEPT, "application/json");
+                if let Some(ref scope) = session_scope {
+                    poll_req = poll_req.header(SESSION_SCOPE_HEADER, scope);
+                }
+                let poll_resp = send_worker_request(poll_req, &mut session_scope).await?;
+                let detail: serde_json::Value =
+                    parse_worker_json(poll_resp, "poll command").await?;
+                let status_str = detail["status"].as_str().unwrap_or("");
+                match status_str.to_ascii_lowercase().as_str() {
+                    "completed" | "succeeded" | "done" => {
+                        if !detail["resolved_execution"].is_null() {
+                            resolved_execution["command_resolved_execution"] =
+                                detail["resolved_execution"].clone();
+                            if requested_device == RequestedDevice::Gpu {
+                                let dev = detail["resolved_execution"]["device"]
+                                    .as_str()
+                                    .or_else(|| {
+                                        detail["resolved_execution"]["effective_device"].as_str()
+                                    })
+                                    .unwrap_or("gpu");
+                                if dev.eq_ignore_ascii_case("cpu") {
+                                    return Err(ShardExecError::Deterministic {
+                                        summary: "Worker command resolved CPU when GPU was requested (fail-closed).".to_string(),
+                                        details: detail["resolved_execution"].to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        if !detail["requested_execution"].is_null() {
+                            resolved_execution["command_requested_execution"] =
+                                detail["requested_execution"].clone();
+                        }
+                        finished = true;
+                        break;
+                    }
+                    "failed" | "error" | "rejected" | "aborted" | "cancelled" => {
+                        let summary = detail["error"]
+                            .as_str()
+                            .or_else(|| detail["completion_status"].as_str())
+                            .unwrap_or("Remote solve command failed.")
+                            .to_string();
+                        return Err(ShardExecError::Deterministic {
+                            summary,
+                            details: detail.to_string(),
+                        });
+                    }
+                    _ => {}
+                }
+
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = entry.notify.notified() => {}
+                }
+                delay = (delay * 2).min(self.timings.command_max_poll);
+            }
+
+            if !finished {
+                return Err(ShardExecError::Transient(
+                    "Timed out polling remote worker solve command.".to_string(),
+                ));
+            }
+        } else {
+            ensure_worker_success(solve_resp, "submit solve").await?;
+        }
+
+        // 6. Download generated output files into `<pool_output_dir>/<shard_id>/`.
+        let output_files = collect_worker_outputs(
+            client,
+            base_url,
+            token,
+            &mut session_scope,
+            &staged_paths,
+            shard_out_dir,
+        )
+        .await?;
+
+        Ok(ShardExecutionOutcome {
+            resolved_execution,
+            output_files,
+        })
+    }
+
+    fn is_cancelled(&self, entry: &PoolEntry) -> bool {
+        entry
+            .inner
+            .lock()
+            .map(|g| g.cancel_requested)
+            .unwrap_or(true)
+    }
+}
+
+struct UploadedFileMeta {
+    absolute_path: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_verified_file(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    session_scope: &mut Option<String>,
+    target_dir: &str,
+    file_name: &str,
+    bytes: &[u8],
+    expected_sha256: &str,
+) -> Result<UploadedFileMeta, ShardExecError> {
+    let (content_type, body) = build_session_upload_multipart(target_dir, file_name, bytes);
+    let mut req = client
+        .post(format!("{base_url}/v2/sessions/current/files/upload"))
+        .bearer_auth(token)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT, "application/json")
+        .body(body);
+    if let Some(ref scope) = *session_scope {
+        req = req.header(SESSION_SCOPE_HEADER, scope);
+    }
+    let resp = send_worker_request(req, session_scope).await?;
+    let doc: serde_json::Value = parse_worker_json(resp, "file upload").await?;
+    let item = doc["uploaded"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| {
+            ShardExecError::Transient("Worker upload returned empty 'uploaded' list.".to_string())
+        })?;
+    let remote_sha = item["sha256"].as_str().unwrap_or("");
+    if !remote_sha.eq_ignore_ascii_case(expected_sha256) {
+        return Err(ShardExecError::Deterministic {
+            summary: format!("SHA-256 mismatch after uploading '{file_name}'."),
+            details: format!("expected {expected_sha256}, worker reported {remote_sha}"),
+        });
+    }
+    let absolute_path = item["absolute_path"]
+        .as_str()
+        .unwrap_or(file_name)
+        .to_owned();
+    Ok(UploadedFileMeta { absolute_path })
+}
+
+async fn bind_worker_script(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    session_scope: &mut Option<String>,
+    server_path: &str,
+) -> Result<(String, u64), ShardExecError> {
+    let mut bind_req = client
+        .post(format!("{base_url}/v2/sessions/current/model/script/bind"))
+        .bearer_auth(token)
+        .header(header::ACCEPT, "application/json")
+        .json(&serde_json::json!({ "server_path": server_path }));
+    if let Some(ref scope) = *session_scope {
+        bind_req = bind_req.header(SESSION_SCOPE_HEADER, scope);
+    }
+    let bind_resp = send_worker_request(bind_req, session_scope).await?;
+    if bind_resp.status().is_success() {
+        let doc: serde_json::Value = parse_worker_json(bind_resp, "script bind").await?;
+        let id = doc["script_binding_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let rev = doc["binding_revision"].as_u64().unwrap_or(0);
+        if !id.is_empty() {
+            return Ok((id, rev));
+        }
+    }
+
+    // Fallback to reading current script binding metadata (`GET /v2/sessions/current/model/script`).
+    let mut get_req = client
+        .get(format!("{base_url}/v2/sessions/current/model/script"))
+        .bearer_auth(token)
+        .header(header::ACCEPT, "application/json");
+    if let Some(ref scope) = *session_scope {
+        get_req = get_req.header(SESSION_SCOPE_HEADER, scope);
+    }
+    let get_resp = send_worker_request(get_req, session_scope).await?;
+    let doc: serde_json::Value = parse_worker_json(get_resp, "get script binding").await?;
+    let id = doc["script_binding_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ShardExecError::Deterministic {
+            summary: "Worker did not return a valid script_binding_id.".to_string(),
+            details: doc.to_string(),
+        })?
+        .to_owned();
+    let rev = doc["binding_revision"].as_u64().unwrap_or(0);
+    Ok((id, rev))
+}
+
+async fn collect_worker_outputs(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    session_scope: &mut Option<String>,
+    staged_paths: &HashSet<String>,
+    shard_out_dir: &Path,
+) -> Result<Vec<PoolOutputFile>, ShardExecError> {
+    let mut pending_dirs = vec![(String::new(), 0usize)];
+    let mut remote_files = Vec::new();
+
+    while let Some((rel_dir, depth)) = pending_dirs.pop() {
+        let url = if rel_dir.is_empty() {
+            format!("{base_url}/v2/sessions/current/files")
+        } else {
+            format!(
+                "{base_url}/v2/sessions/current/files?path={}",
+                percent_encode_query_value(&rel_dir)
+            )
+        };
+        let mut req = client
+            .get(url)
+            .bearer_auth(token)
+            .header(header::ACCEPT, "application/json");
+        if let Some(ref scope) = *session_scope {
+            req = req.header(SESSION_SCOPE_HEADER, scope);
+        }
+        let resp = send_worker_request(req, session_scope).await?;
+        let doc: serde_json::Value = parse_worker_json(resp, "list session files").await?;
+        let Some(entries) = doc["entries"].as_array() else {
+            continue;
+        };
+        for item in entries {
+            let Some(rel_path) = item["relative_path"].as_str() else {
+                continue;
+            };
+            let Ok((subdir, file_name)) = validate_remote_rel_path(rel_path) else {
+                continue;
+            };
+            let kind = item["kind"].as_str().unwrap_or("");
+            let is_dir_like = item["size_bytes"].is_null()
+                || matches!(kind, "dir" | "zarr" | "run_dir")
+                    && item["size_bytes"].as_u64().is_none();
+            if is_dir_like {
+                if depth < MAX_FILE_TREE_DEPTH {
+                    pending_dirs.push((rel_path.to_owned(), depth + 1));
+                }
+                continue;
+            }
+            if staged_paths.contains(rel_path) {
+                continue;
+            }
+            remote_files.push((rel_path.to_owned(), subdir, file_name));
+            if remote_files.len() >= MAX_OUTPUT_FILES_PER_SHARD {
+                break;
+            }
+        }
+        if remote_files.len() >= MAX_OUTPUT_FILES_PER_SHARD {
+            break;
+        }
+    }
+
+    let mut collected = Vec::with_capacity(remote_files.len());
+    if !remote_files.is_empty() {
+        fs::create_dir_all(shard_out_dir).map_err(|err| ShardExecError::Deterministic {
+            summary: "Failed to create shard output directory on local host.".to_string(),
+            details: err.to_string(),
+        })?;
+    }
+
+    for (rel_path, subdir, file_name) in remote_files {
+        let mut req = client
+            .get(format!(
+                "{base_url}/v2/sessions/current/files/download?path={}",
+                percent_encode_query_value(&rel_path)
+            ))
+            .bearer_auth(token);
+        if let Some(ref scope) = *session_scope {
+            req = req.header(SESSION_SCOPE_HEADER, scope);
+        }
+        let mut resp = send_worker_request(req, session_scope).await?;
+        if !resp.status().is_success() {
+            return Err(classify_http_failure(resp, "download artifact").await);
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|err| ShardExecError::Transient(format!("Download interrupted: {err}")))?
+        {
+            if data.len().saturating_add(chunk.len()) > MAX_OUTPUT_FILE_BYTES {
+                return Err(ShardExecError::Deterministic {
+                    summary: format!("Output artifact '{rel_path}' exceeds 256 MiB per-file limit."),
+                    details: rel_path,
+                });
+            }
+            data.extend_from_slice(&chunk);
+        }
+        let digest = sha256_hex(&data);
+        let dest_dir = if subdir.is_empty() {
+            shard_out_dir.to_path_buf()
+        } else {
+            shard_out_dir.join(&subdir)
+        };
+        write_confined_output_atomic(&dest_dir, &file_name, &data).map_err(|err| {
+            ShardExecError::Deterministic {
+                summary: format!("Failed to persist downloaded artifact '{rel_path}'."),
+                details: err.to_string(),
+            }
+        })?;
+        collected.push(PoolOutputFile {
+            path: rel_path,
+            size: data.len() as u64,
+            sha256: Some(digest),
+        });
+    }
+
+    Ok(collected)
+}
+
+async fn send_worker_request(
+    builder: reqwest::RequestBuilder,
+    session_scope: &mut Option<String>,
+) -> Result<reqwest::Response, ShardExecError> {
+    let resp = builder
+        .send()
+        .await
+        .map_err(|err| ShardExecError::Transient(format!("Worker transport error: {err}")))?;
+    if let Some(scope) = resp
+        .headers()
+        .get(SESSION_SCOPE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+    {
+        *session_scope = Some(scope.to_owned());
+    }
+    Ok(resp)
+}
+
+async fn ensure_worker_success(
+    resp: reqwest::Response,
+    stage: &'static str,
+) -> Result<(), ShardExecError> {
+    if resp.status().is_success() {
+        return Ok(());
+    }
+    Err(classify_http_failure(resp, stage).await)
+}
+
+async fn parse_worker_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    stage: &'static str,
+) -> Result<T, ShardExecError> {
+    if !resp.status().is_success() {
+        return Err(classify_http_failure(resp, stage).await);
+    }
+    resp.json::<T>()
+        .await
+        .map_err(|err| ShardExecError::Transient(format!("Invalid JSON during {stage}: {err}")))
+}
+
+async fn classify_http_failure(resp: reqwest::Response, stage: &'static str) -> ShardExecError {
+    let status = resp.status();
+    let is_transient = matches!(
+        status,
+        StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+            | StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::UNAUTHORIZED
+    );
+    let body_text = resp.text().await.unwrap_or_default();
+    let redacted =
+        workspace::redact_and_truncate(Some(body_text), 4096).unwrap_or_else(|| status.to_string());
+    if is_transient {
+        ShardExecError::Transient(format!("Worker {stage} returned HTTP {status}: {redacted}"))
+    } else {
+        let summary = serde_json::from_str::<serde_json::Value>(&redacted)
+            .ok()
+            .and_then(|v| {
+                v["message"]
+                    .as_str()
+                    .or_else(|| v["error"].as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| format!("Worker {stage} failed with HTTP {status}"));
+        ShardExecError::Deterministic {
+            summary,
+            details: redacted,
+        }
+    }
+}
+
+fn build_session_upload_multipart(
+    target_dir: &str,
+    file_name: &str,
+    contents: &[u8],
+) -> (String, Vec<u8>) {
+    let boundary = format!("----FullmagPoolUpload{}", Uuid::new_v4().simple());
+    let mut body = Vec::with_capacity(contents.len() + 512);
+
+    let push_text_field = |buf: &mut Vec<u8>, name: &str, val: &str| {
+        let _ = write!(
+            buf,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n"
+        );
+    };
+
+    push_text_field(&mut body, "conflict_policy", "overwrite");
+    if !target_dir.is_empty() {
+        push_text_field(&mut body, "target_dir", target_dir);
+    }
+    let _ = write!(
+        &mut body,
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    );
+    body.extend_from_slice(contents);
+    let _ = write!(&mut body, "\r\n--{boundary}--\r\n");
+
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+fn resolve_staged_files(
+    specs: &[PoolInputFile],
+    fs_policy: &PoolFsPolicy,
+) -> Result<Vec<ResolvedStagedFile>, ApiError> {
+    if specs.len() > 64 {
+        return Err(invalid_pool_request(
+            "At most 64 staged input files may be attached per pool or shard.",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(specs.len());
+    let mut resolved = Vec::with_capacity(specs.len());
+    for item in specs {
+        let (target_dir, file_name) = validate_remote_rel_path(&item.remote_name)?;
+        let remote_rel_path = if target_dir.is_empty() {
+            file_name.clone()
+        } else {
+            format!("{target_dir}/{file_name}")
+        };
+        if remote_rel_path == "shard.py" || !seen.insert(remote_rel_path.clone()) {
+            return Err(invalid_pool_request(
+                "Duplicate or reserved remote_name in staged input files.",
+            ));
+        }
+
+        let sources = usize::from(item.local_path.is_some())
+            + usize::from(item.content_utf8.is_some())
+            + usize::from(item.content_base64.is_some());
+        if sources != 1 {
+            return Err(invalid_pool_request(
+                "Each PoolInputFile must set exactly one of local_path, content_utf8, or content_base64.",
+            ));
+        }
+
+        let bytes = if let Some(ref utf8) = item.content_utf8 {
+            if utf8.len() > MAX_INPUT_FILE_BYTES {
+                return Err(invalid_pool_request("Inline input file exceeds size limit."));
+            }
+            utf8.as_bytes().to_vec()
+        } else if let Some(ref b64) = item.content_base64 {
+            let decoded = BASE64_STANDARD
+                .decode(b64.trim())
+                .map_err(|_| invalid_pool_request("Invalid base64 in content_base64."))?;
+            if decoded.len() > MAX_INPUT_FILE_BYTES {
+                return Err(invalid_pool_request("Decoded base64 file exceeds size limit."));
+            }
+            decoded
+        } else if let Some(ref local_path) = item.local_path {
+            fs_policy.resolve_confined_read_file(local_path)?
+        } else {
+            unreachable!()
+        };
+
+        let actual_sha = sha256_hex(&bytes);
+        if let Some(ref expected) = item.expected_sha256 {
+            if !expected.trim().eq_ignore_ascii_case(&actual_sha) {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "microlab_pool_input_sha256_mismatch",
+                    "Staged input file SHA-256 did not match expected_sha256.",
+                ));
+            }
+        }
+
+        resolved.push(ResolvedStagedFile {
+            remote_rel_path,
+            target_dir,
+            file_name,
+            bytes: Arc::new(bytes),
+            sha256: actual_sha,
+        });
+    }
+    Ok(resolved)
+}
+
+fn validate_remote_rel_path(raw: &str) -> Result<(String, String), ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 200
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(invalid_pool_request(
+            "remote_name must be a clean relative path without leading '/' or '\\'.",
+        ));
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.is_empty() || segments.len() > 4 {
+        return Err(invalid_pool_request(
+            "remote_name may contain at most 4 relative path segments.",
+        ));
+    }
+    for seg in &segments {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || *seg == ".fullmag"
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(invalid_pool_request(
+                "remote_name contains an unsafe path segment.",
+            ));
+        }
+    }
+    let file_name = (*segments.last().unwrap()).to_owned();
+    let subdir = if segments.len() > 1 {
+        segments[..segments.len() - 1].join("/")
+    } else {
+        String::new()
+    };
+    Ok((subdir, file_name))
+}
+
+fn validate_shard_id(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 96
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(invalid_pool_request(
+            "shard_id must contain 1 to 96 ASCII alphanumeric, '.', '_', or '-' characters.",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn is_valid_slurm_time_limit(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let hms_part = match trimmed.split_once('-') {
+        Some((days, rest)) => {
+            if days.is_empty() || days.len() > 3 || !days.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            rest
+        }
+        None => trimmed,
+    };
+    let parts: Vec<&str> = hms_part.split(':').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn infer_script_backend(source: &str) -> &'static str {
+    let lower = source.to_ascii_lowercase();
+    if lower.contains("backend=\"fdm\"")
+        || lower.contains("backend='fdm'")
+        || lower.contains("fdmgrid")
+    {
+        "fdm"
+    } else {
+        "fem"
+    }
+}
+
+fn sanitize_worker_label(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(36)
+        .collect();
+    if out.trim_matches('-').is_empty() {
+        out = "fullmag-pool".to_string();
+    }
+    out
+}
+
+fn percent_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn has_queued_shards(inner: &PoolInner) -> bool {
+    inner.shards.iter().any(|s| s.status == ShardStatus::Queued)
+}
+
+fn prune_finished_pools(map: &mut HashMap<String, Arc<PoolEntry>>) {
+    let mut terminal_ids: Vec<(u64, String)> = map
+        .iter()
+        .filter_map(|(id, entry)| {
+            let guard = entry.inner.lock().ok()?;
+            guard
+                .status
+                .is_terminal()
+                .then_some((guard.updated_at_ms, id.clone()))
+        })
+        .collect();
+    terminal_ids.sort_by_key(|(ts, _)| *ts);
+    for (_, id) in terminal_ids.into_iter().take(32) {
+        map.remove(&id);
+    }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn read_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|_| {
+        fs_confinement_error("Input file could not be opened safely (symlink or permission denied).")
+    })?;
+    let meta = file.metadata().map_err(|_| {
+        fs_confinement_error("Input file metadata could not be read.")
+    })?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return Err(invalid_pool_request(
+            "Staged input path is not a regular file or exceeds 128 MiB.",
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| fs_confinement_error("Failed reading staged input file."))?;
+    if buf.len() > max_bytes {
+        return Err(invalid_pool_request("Staged input file exceeds 128 MiB."));
+    }
+    Ok(buf)
+}
+
+fn write_confined_output_atomic(
+    dest_dir: &Path,
+    file_name: &str,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    for ancestor in dest_dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if fs::symlink_metadata(ancestor).is_ok() && is_symlink(ancestor) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "output directory ancestor is a symlink",
+            ));
+        }
+    }
+    fs::create_dir_all(dest_dir)?;
+    let target = dest_dir.join(file_name);
+    if fs::symlink_metadata(&target).is_ok() && is_symlink(&target) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "target output file is a symlink",
+        ));
+    }
+    let tmp_path = dest_dir.join(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn fs_confinement_error(message: &'static str) -> ApiError {
+    ApiError::with_status_and_code(
+        StatusCode::FORBIDDEN,
+        "microlab_pool_path_forbidden",
+        message,
+    )
+}
+
+fn invalid_pool_request(message: &'static str) -> ApiError {
+    ApiError::with_status_and_code(
+        StatusCode::BAD_REQUEST,
+        "microlab_pool_request_invalid",
+        message,
+    )
+}
+
+fn pool_not_found_error() -> ApiError {
+    ApiError::with_status_and_code(
+        StatusCode::NOT_FOUND,
+        "microlab_pool_not_found",
+        "The requested MicroLab pool does not exist.",
+    )
+}
+
+fn pool_registry_error() -> ApiError {
+    ApiError::with_status_and_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "microlab_pool_registry_unavailable",
+        "Fullmag cannot access the MicroLab pool registry right now.",
+    )
+}
+
+pub(super) fn routes<S>(manager: Arc<PoolManager>) -> (MethodRouter<S>, MethodRouter<S>, MethodRouter<S>)
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let collection = get(list_pools_handler)
+        .post(create_pool_handler)
+        .route_layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .route_layer(Extension(manager.clone()))
+        .route_layer(axum::middleware::from_fn(no_store));
+
+    let detail = get(get_pool_handler)
+        .route_layer(Extension(manager.clone()))
+        .route_layer(axum::middleware::from_fn(no_store));
+
+    let control = post(control_pool_handler)
+        .route_layer(DefaultBodyLimit::max(16 * 1024))
+        .route_layer(Extension(manager))
+        .route_layer(axum::middleware::from_fn(no_store));
+
+    (collection, detail, control)
+}
+
+async fn list_pools_handler(
+    Extension(manager): Extension<Arc<PoolManager>>,
+    headers: HeaderMap,
+) -> Result<Json<ListPoolsResponse>, ApiError> {
+    manager.list_pools(&headers).await.map(Json)
+}
+
+async fn create_pool_handler(
+    Extension(manager): Extension<Arc<PoolManager>>,
+    headers: HeaderMap,
+    Json(req): Json<CreatePoolRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let created = manager.create_pool(&headers, req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn get_pool_handler(
+    Extension(manager): Extension<Arc<PoolManager>>,
+    headers: HeaderMap,
+    AxumPath(pool_id): AxumPath<String>,
+) -> Result<Json<MicroLabPoolDetail>, ApiError> {
+    manager.get_pool(&headers, &pool_id).await.map(Json)
+}
+
+async fn control_pool_handler(
+    Extension(manager): Extension<Arc<PoolManager>>,
+    headers: HeaderMap,
+    AxumPath(pool_id): AxumPath<String>,
+    Json(req): Json<PoolControlRequest>,
+) -> Result<Json<MicroLabPoolDetail>, ApiError> {
+    manager
+        .control_pool(&headers, &pool_id, req.action)
+        .await
+        .map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{MicroLabAuthenticator, MicroLabUser, UpstreamError, UpstreamToken, SESSION_HEADER};
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        extract::{Multipart, Query, State as AxumState},
+        http::Request,
+        Router,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use tower::ServiceExt;
+
+    const TEST_CLI_TOKEN: &str = "A_valid_cli_token-123";
+    const TEST_USER_ID: i64 = 17;
+
+    struct MockPoolAuth;
+
+    impl MicroLabAuthenticator for MockPoolAuth {
+        fn cli_login<'a>(
+            &'a self,
+            _cli_token: &'a str,
+        ) -> BoxFuture<'a, Result<UpstreamToken, UpstreamError>> {
+            Box::pin(async {
+                Ok(UpstreamToken {
+                    access_token: "mock-pool-access-token".to_string(),
+                    expires_at_ms: unix_time_ms() + 120_000,
+                })
+            })
+        }
+
+        fn current_user<'a>(
+            &'a self,
+            _access_token: &'a str,
+        ) -> BoxFuture<'a, Result<MicroLabUser, UpstreamError>> {
+            Box::pin(async {
+                Ok(MicroLabUser {
+                    id: TEST_USER_ID,
+                    username: "researcher".to_string(),
+                    is_active: true,
+                    requires_two_fa_setup: false,
+                })
+            })
+        }
+
+        fn active_jobs_page<'a>(
+            &'a self,
+            _access_token: &'a str,
+            _skip: usize,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<workspace::ActiveJobsPage, UpstreamError>> {
+            Box::pin(async { Err(UpstreamError::Unavailable) })
+        }
+
+        fn active_tasks_page<'a>(
+            &'a self,
+            _access_token: &'a str,
+            _page: usize,
+            _page_size: usize,
+        ) -> BoxFuture<'a, Result<workspace::ActiveTasksPage, UpstreamError>> {
+            Box::pin(async { Err(UpstreamError::Unavailable) })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockWorkerSessionState {
+        device: String,
+        files: HashMap<String, Vec<u8>>,
+        applied_script: String,
+        solve_failed: Option<String>,
+        hold_solve: bool,
+    }
+
+    struct MockRemoteWorkerServerState {
+        expected_bearer: String,
+        inject_transient_503_once: AtomicBool,
+        hold_solve_mode: AtomicBool,
+        solve_hold_notify: Notify,
+        uploaded_file_names: Mutex<Vec<String>>,
+        session: Mutex<MockWorkerSessionState>,
+    }
+
+    async fn spawn_mock_worker_http_server(
+        expected_bearer: &str,
+    ) -> (String, Arc<MockRemoteWorkerServerState>, tokio::task::JoinHandle<()>) {
+        let state = Arc::new(MockRemoteWorkerServerState {
+            expected_bearer: expected_bearer.to_owned(),
+            inject_transient_503_once: AtomicBool::new(false),
+            hold_solve_mode: AtomicBool::new(false),
+            solve_hold_notify: Notify::new(),
+            uploaded_file_names: Mutex::default(),
+            session: Mutex::default(),
+        });
+
+        let check_auth = |headers: &HeaderMap, expected: &str| -> Result<(), StatusCode> {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == format!("Bearer {expected}") {
+                Ok(())
+            } else {
+                Err(StatusCode::UNAUTHORIZED)
+            }
+        };
+
+        let router = Router::new()
+            .route(
+                "/v2/sessions",
+                post({
+                    let check_auth = check_auth;
+                    move |AxumState(st): AxumState<Arc<MockRemoteWorkerServerState>>,
+                          headers: HeaderMap,
+                          Json(body): Json<serde_json::Value>| async move {
+                        check_auth(&headers, &st.expected_bearer)?;
+                        if st.inject_transient_503_once.swap(false, Ordering::SeqCst) {
+                            return Err(StatusCode::SERVICE_UNAVAILABLE);
+                        }
+                        let mut sess = st.session.lock().unwrap();
+                        sess.device = body["device"].as_str().unwrap_or("cpu").to_owned();
+                        sess.files.clear();
+                        sess.applied_script.clear();
+                        sess.solve_failed = None;
+                        sess.hold_solve = false;
+                        Ok::<_, StatusCode>((
+                            StatusCode::CREATED,
+                            [(SESSION_SCOPE_HEADER, "session=s1&epoch=1&request_scope_epoch=1")],
+                            Json(serde_json::json!({"session_id": "s1"})),
+                        ))
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/current/status",
+                get(
+                    move |AxumState(st): AxumState<Arc<MockRemoteWorkerServerState>>,
+                          headers: HeaderMap| async move {
+                        check_auth(&headers, &st.expected_bearer)?;
+                        let dev = st.session.lock().unwrap().device.clone();
+                        let eff_dev = if dev == "auto" { "gpu".to_string() } else { dev.clone() };
+                        Ok::<_, StatusCode>(Json(serde_json::json!({
+                            "requested_execution": {"backend": "fem", "device": dev, "precision": "double"},
+                            "effective_execution": {"backend": "fem", "device": eff_dev, "precision": "double"},
+                            "fallback": null
+                        })))
+                    },
+                ),
+            )
+            .route(
+                "/v2/sessions/current/files/upload",
+                post(
+                    move |AxumState(st): AxumState<Arc<MockRemoteWorkerServerState>>,
+                          headers: HeaderMap,
+                          mut multipart: Multipart| async move {
+                        check_auth(&headers, &st.expected_bearer)?;
+                        let mut target_dir = String::new();
+                        let mut uploaded = Vec::new();
+                        while let Some(field) = multipart.next_field().await.unwrap() {
+                            let name = field.name().unwrap_or("").to_owned();
+                            if name == "target_dir" {
+                                target_dir = field.text().await.unwrap();
+                            } else if name == "file" {
+                                let fname = field.file_name().unwrap().to_owned();
+                                let data = field.bytes().await.unwrap().to_vec();
+                                let sha = sha256_hex(&data);
+                                let rel = if target_dir.is_empty() {
+                                    fname.clone()
+                                } else {
+                                    format!("{target_dir}/{fname}")
+                                };
+                                st.uploaded_file_names.lock().unwrap().push(rel.clone());
+                                st.session
+                                    .lock()
+                                    .unwrap()
+                                    .files
+                                    .insert(rel.clone(), data.clone());
+                                uploaded.push(serde_json::json!({
+                                    "relative_path": rel,
+                                    "absolute_path": format!("/worker-session/{rel}"),
+                                    "name": fname,
+                                    "size_bytes": data.len(),
+                                    "sha256": sha,
+                                    "kind": "file",
+                                    "invalidated_bound_script": false
+                                }));
+                            }
+                        }
+                        Ok::<_, StatusCode>((
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "session_id": "s1",
+                                "session_dir": "/worker-session",
+                                "uploaded": uploaded,
+                                "session_files_revision": 1
+                            })),
+                        ))
+                    },
+                ),
+            )
+            .route(
+                "/v2/sessions/current/model/script/bind",
+                post(
+                    move |AxumState(st): AxumState<Arc<MockRemoteWorkerServerState>>,
+                          headers: HeaderMap| async move {
+                        check_auth(&headers, &st.expected_bearer)?;
+                        Ok::<_, StatusCode>(Json(serde_json::json!({
+                            "script_binding_id": "bind-1",
+                            "binding_revision": 1,
+                            "script_revision": 1
+                        })))
+                    },
+                ),
+            )
+            .route(
+                "/v2/sessions/current/model/script/apply",
+                post(
+                    move |AxumState(st): AxumState<Arc<MockRemoteWorkerServerState>>,
+                          headers: HeaderMap,
+                          Json(body): Json<serde_json::Value>| async move {
+                        if let Err(code) = check_auth(&headers, &st.expected_bearer) {
+                            return code.into_response();
+                        }
+                        let src = body["source"].as_str().unwrap_or("").to_owned();
+                        if src.contains("RAISE_BUDGET_EXHAUSTED") {
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(serde_json::json!({
+                                    "message": "RelaxHandoffBudgetExhausted: equilibrium did not converge"
+                                })),
+                            )
+                                .into_response();
+                        }
+                        st.session.lock().unwrap().applied_script = src;
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "scene_revision": 1,
+                                "script_revision": 1,
+                                "script_binding_id": "bind-1",
+                                "binding_revision": 1,
+                                "source_sha256": body["consent"]["script_sha256"]
+                            })),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/v2/sessions/current/simulation/commands",
+                post(
+                    move |AxumState(st): AxumState<Arc<MockRemoteWorkerServerState>>,
+                          headers: HeaderMap,
+                          Json(body): Json<serde_json::Value>| async move {
+                        check_auth(&headers, &st.expected_bearer)?;
+                        if body["kind"] == "stop" {
+                            st.hold_solve_mode.store(false, Ordering::SeqCst);
+                            st.solve_hold_notify.notify_waiters();
+                            return Ok::<_, StatusCode>(Json(serde_json::json!({
+                                "accepted": true,
+                                "command_id": "cmd-stop"
+                            })));
+                        }
+                        {
+                            let mut sess = st.session.lock().unwrap();
+                            if sess.applied_script.contains("FAIL_SOLVE") {
+                                sess.solve_failed = Some(
+                                    "EigenSolverError: ARPACK shift-invert breakdown".to_string(),
+                                );
+                            } else if st.hold_solve_mode.load(Ordering::SeqCst) {
+                                sess.hold_solve = true;
+                            } else {
+                                let has_relaxed = sess.files.contains_key("relaxed_state.zarr.zip");
+                                let out = serde_json::to_vec(&serde_json::json!({
+                                    "frequencies_ghz": [4.25, 6.80],
+                                    "used_relaxed_handoff": has_relaxed,
+                                    "script": sess.applied_script,
+                                }))
+                                .unwrap();
+                                sess.files
+                                    .insert("eigen_spectrum.json".to_string(), out);
+                            }
+                        }
+                        Ok(Json(serde_json::json!({
+                            "accepted": true,
+                            "command_id": "cmd-1"
+                        })))
+                    },
+                ),
+            )
+            .route(
+                "/v2/sessions/current/simulation/commands/:command_id",
+                get(
+                    move |AxumState(st): AxumState<Arc<MockRemoteWorkerServerState>>,
+                          headers: HeaderMap| async move {
+                        check_auth(&headers, &st.expected_bearer)?;
+                        let (failed, holding, dev) = {
+                            let sess = st.session.lock().unwrap();
+                            (
+                                sess.solve_failed.clone(),
+                                sess.hold_solve && st.hold_solve_mode.load(Ordering::SeqCst),
+                                sess.device.clone(),
+                            )
+                        };
+                        if holding {
+                            return Ok::<_, StatusCode>(Json(serde_json::json!({
+                                "command_id": "cmd-1",
+                                "status": "running"
+                            })));
+                        }
+                        if let Some(err) = failed {
+                            return Ok(Json(serde_json::json!({
+                                "command_id": "cmd-1",
+                                "status": "failed",
+                                "error": err
+                            })));
+                        }
+                        let resolved_dev = if dev == "auto" { "gpu" } else { dev.as_str() };
+                        Ok(Json(serde_json::json!({
+                            "command_id": "cmd-1",
+                            "status": "completed",
+                            "requested_execution": {"backend": "fem", "device": dev},
+                            "resolved_execution": {"backend": "fem", "device": resolved_dev}
+                        })))
+                    },
+                ),
+            )
+            .route(
+                "/v2/sessions/current/files",
+                get(
+                    move |AxumState(st): AxumState<Arc<MockRemoteWorkerServerState>>,
+                          headers: HeaderMap| async move {
+                        check_auth(&headers, &st.expected_bearer)?;
+                        let sess = st.session.lock().unwrap();
+                        let entries: Vec<serde_json::Value> = sess
+                            .files
+                            .iter()
+                            .map(|(rel, bytes)| {
+                                serde_json::json!({
+                                    "name": rel.rsplit('/').next().unwrap_or(rel),
+                                    "relative_path": rel,
+                                    "absolute_path": format!("/worker-session/{rel}"),
+                                    "kind": "file",
+                                    "size_bytes": bytes.len(),
+                                    "readable": true,
+                                    "writable": true
+                                })
+                            })
+                            .collect();
+                        Ok::<_, StatusCode>(Json(serde_json::json!({
+                            "session_id": "s1",
+                            "session_dir": "/worker-session",
+                            "current_rel_path": "",
+                            "parent_rel_path": null,
+                            "entries": entries,
+                            "total_bytes": 0,
+                            "max_upload_bytes": 104857600,
+                            "session_files_revision": 2
+                        })))
+                    },
+                ),
+            )
+            .route(
+                "/v2/sessions/current/files/download",
+                get(
+                    move |AxumState(st): AxumState<Arc<MockRemoteWorkerServerState>>,
+                          headers: HeaderMap,
+                          Query(q): Query<HashMap<String, String>>| async move {
+                        check_auth(&headers, &st.expected_bearer)?;
+                        let path = q.get("path").cloned().unwrap_or_default();
+                        let bytes = st
+                            .session
+                            .lock()
+                            .unwrap()
+                            .files
+                            .get(&path)
+                            .cloned()
+                            .ok_or(StatusCode::NOT_FOUND)?;
+                        Ok::<_, StatusCode>((
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            bytes,
+                        ))
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), state, handle)
+    }
+
+    struct MockControlDriver {
+        next_task_id: AtomicU64,
+        workers: Mutex<HashMap<u64, (String, String, usize)>>, // task_id -> (base_url, token, polls_until_ready)
+        connect_calls: AtomicUsize,
+        cancelled_tasks: Mutex<Vec<u64>>,
+        http_client: reqwest::Client,
+        endpoints: Vec<(String, String, usize)>,
+    }
+
+    impl MockControlDriver {
+        fn new(endpoints: Vec<(String, String, usize)>) -> Self {
+            Self {
+                next_task_id: AtomicU64::new(1000),
+                workers: Mutex::default(),
+                connect_calls: AtomicUsize::new(0),
+                cancelled_tasks: Mutex::default(),
+                http_client: reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(Policy::none())
+                    .build()
+                    .unwrap(),
+                endpoints,
+            }
+        }
+    }
+
+    impl PoolControlDriver for MockControlDriver {
+        fn enqueue_worker<'a>(
+            &'a self,
+            _access_token: &'a str,
+            _project_id: u64,
+            _name: &'a str,
+            _partition: Partition,
+            _num_cpus: u32,
+            _memory_gb: u32,
+            _time_limit: &'a str,
+            _request_id: &'a str,
+        ) -> BoxFuture<'a, Result<u64, String>> {
+            Box::pin(async move {
+                let idx = (self.next_task_id.fetch_add(1, Ordering::SeqCst) - 1000) as usize;
+                let tid = 1001 + idx as u64;
+                let slot_cfg = self.endpoints[idx % self.endpoints.len()].clone();
+                self.workers.lock().unwrap().insert(tid, slot_cfg);
+                Ok(tid)
+            })
+        }
+
+        fn connect_worker<'a>(
+            &'a self,
+            _access_token: &'a str,
+            _username: &'a str,
+            task_id: u64,
+        ) -> BoxFuture<'a, Result<WorkerGrant, String>> {
+            Box::pin(async move {
+                self.connect_calls.fetch_add(1, Ordering::SeqCst);
+                let mut guard = self.workers.lock().unwrap();
+                let (url, token, remaining) = guard
+                    .get_mut(&task_id)
+                    .ok_or_else(|| "unknown worker task".to_string())?;
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    return Ok(WorkerGrant {
+                        ready: false,
+                        base_url: url.clone(),
+                        token: String::new(),
+                    });
+                }
+                Ok(WorkerGrant {
+                    ready: true,
+                    base_url: url.clone(),
+                    token: token.clone(),
+                })
+            })
+        }
+
+        fn cancel_worker<'a>(
+            &'a self,
+            _access_token: &'a str,
+            _user_id: i64,
+            task_id: u64,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.cancelled_tasks.lock().unwrap().push(task_id);
+                Ok(())
+            })
+        }
+
+        fn worker_http_client(&self) -> Result<&reqwest::Client, String> {
+            Ok(&self.http_client)
+        }
+
+        fn validate_worker_url(&self, base_url: &str, _username: &str, _task_id: u64) -> bool {
+            base_url.starts_with("http://127.0.0.1:")
+        }
+    }
+
+    fn fast_test_timings() -> PoolTimingConfig {
+        PoolTimingConfig {
+            connect_poll_interval: Duration::from_millis(10),
+            max_connect_polls: 100,
+            command_initial_poll: Duration::from_millis(10),
+            command_max_poll: Duration::from_millis(40),
+            max_command_polls: 200,
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_gpu_device_on_cpu_partition_and_unconfined_paths_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(MicroLabSessions::with_authenticator(Arc::new(MockPoolAuth)));
+        let login = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        let driver = Arc::new(MockControlDriver::new(Vec::new()));
+        let manager = Arc::new(PoolManager::with_test_dependencies(
+            sessions,
+            driver,
+            PoolFsPolicy::for_tests(vec![temp.path().to_path_buf()]),
+            fast_test_timings(),
+        ));
+        let (col, det, ctl) = routes(manager);
+        let app = Router::new()
+            .route("/pools", col)
+            .route("/pools/:pool_id", det)
+            .route("/pools/:pool_id/control", ctl);
+
+        // 1) GPU requested on proxima-cpu must fail closed with 400 microlab_gpu_partition_required!
+        let gpu_mismatch = app
+            .clone()
+            .oneshot(
+                Request::post("/pools")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SESSION_HEADER, &login.session_handle)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "eigensolve-gpu-sweep",
+                            "project_id": 44,
+                            "partition": "proxima-cpu",
+                            "max_workers": 2,
+                            "num_cpus": 8,
+                            "memory_gb": 32,
+                            "time_limit": "01:00:00",
+                            "requested_device": "gpu",
+                            "tasks": [{
+                                "shard_id": "b_000",
+                                "label": "B = 0 mT",
+                                "script_source": "import fullmag as fm\n"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gpu_mismatch.status(), StatusCode::BAD_REQUEST);
+        let err_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(gpu_mismatch.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(err_json["code"], "microlab_gpu_partition_required");
+
+        // 2) Path outside permitted user storage root must fail closed with 403!
+        let unconfined = app
+            .oneshot(
+                Request::post("/pools")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SESSION_HEADER, &login.session_handle)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "escape-attempt",
+                            "project_id": 44,
+                            "partition": "proxima",
+                            "max_workers": 1,
+                            "num_cpus": 4,
+                            "memory_gb": 16,
+                            "time_limit": "01:00:00",
+                            "requested_device": "gpu",
+                            "output_directory": "/tmp/unconfined-outside-root",
+                            "tasks": [{
+                                "shard_id": "b_000",
+                                "label": "B = 0 mT",
+                                "script_source": "import fullmag as fm\n"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unconfined.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn work_steals_across_parallel_workers_uploads_relaxed_state_recovers_503_and_releases_slurm() {
+        let temp = tempfile::tempdir().unwrap();
+        let relaxed_path = temp.path().join("relaxed_eq.zarr.zip");
+        fs::write(&relaxed_path, b"FMMRHL01-certified-equilibrium-bundle").unwrap();
+
+        let token_1 = "w1_bearer_token_0123456789abcdef0123456789";
+        let token_2 = "w2_bearer_token_fedcba9876543210fedcba9876";
+        let (url_1, state_1, h1) = spawn_mock_worker_http_server(token_1).await;
+        let (url_2, state_2, h2) = spawn_mock_worker_http_server(token_2).await;
+
+        // Inject one transient 503 on worker 1 to verify automatic tunnel refresh + retry!
+        state_1
+            .inject_transient_503_once
+            .store(true, Ordering::SeqCst);
+
+        // Worker 1 becomes ready immediately (0 connect polls); Worker 2 is staggered (4 polls).
+        let driver = Arc::new(MockControlDriver::new(vec![
+            (url_1, token_1.to_string(), 0),
+            (url_2, token_2.to_string(), 4),
+        ]));
+        let sessions = Arc::new(MicroLabSessions::with_authenticator(Arc::new(MockPoolAuth)));
+        let login = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        let manager = Arc::new(PoolManager::with_test_dependencies(
+            sessions,
+            driver.clone(),
+            PoolFsPolicy::for_tests(vec![temp.path().to_path_buf()]),
+            fast_test_timings(),
+        ));
+        let (col, det, ctl) = routes(manager);
+        let app = Router::new()
+            .route("/pools", col)
+            .route("/pools/:pool_id", det)
+            .route("/pools/:pool_id/control", ctl);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/pools")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SESSION_HEADER, &login.session_handle)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "b-ext-eigensolve-loop",
+                            "project_id": 44,
+                            "partition": "proxima",
+                            "max_workers": 2,
+                            "num_cpus": 8,
+                            "memory_gb": 64,
+                            "time_limit": "02:00:00",
+                            "requested_device": "gpu",
+                            "failure_policy": "continue_independent",
+                            "shared_files": [{
+                                "remote_name": "disk_mesh.msh",
+                                "content_utf8": "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n"
+                            }],
+                            "tasks": [
+                                {
+                                    "shard_id": "field_10mT",
+                                    "label": "B_ext = 10 mT",
+                                    "script_source": "import fullmag as fm\n# B=10mT\n",
+                                    "input_files": [{
+                                        "remote_name": "relaxed_state.zarr.zip",
+                                        "local_path": relaxed_path.to_str().unwrap()
+                                    }],
+                                    "parameters": {"b_ext_mt": 10.0}
+                                },
+                                {
+                                    "shard_id": "field_20mT",
+                                    "label": "B_ext = 20 mT",
+                                    "script_source": "import fullmag as fm\n# B=20mT\n",
+                                    "input_files": [{
+                                        "remote_name": "relaxed_state.zarr.zip",
+                                        "local_path": relaxed_path.to_str().unwrap()
+                                    }]
+                                },
+                                {
+                                    "shard_id": "field_30mT_bad_eq",
+                                    "label": "B_ext = 30 mT (unconverged)",
+                                    "script_source": "RAISE_BUDGET_EXHAUSTED\n"
+                                },
+                                {
+                                    "shard_id": "field_40mT",
+                                    "label": "B_ext = 40 mT",
+                                    "script_source": "import fullmag as fm\n# B=40mT\n",
+                                    "input_files": [{
+                                        "remote_name": "relaxed_state.zarr.zip",
+                                        "local_path": relaxed_path.to_str().unwrap()
+                                    }]
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: serde_json::Value =
+            serde_json::from_slice(&to_bytes(create_resp.into_body(), 32 * 1024).await.unwrap())
+                .unwrap();
+        let pool_id = created["pool_id"].as_str().unwrap().to_owned();
+
+        // Poll GET /pools/{pool_id} until terminal status.
+        let mut final_detail = serde_json::Value::Null;
+        for _ in 0..200 {
+            let poll = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/pools/{pool_id}"))
+                        .header(SESSION_HEADER, &login.session_handle)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(poll.status(), StatusCode::OK);
+            let doc: serde_json::Value =
+                serde_json::from_slice(&to_bytes(poll.into_body(), 64 * 1024).await.unwrap())
+                    .unwrap();
+            let st = doc["status"].as_str().unwrap();
+            if matches!(st, "completed" | "failed" | "cancelled") {
+                final_detail = doc;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 3 shards succeeded (including retry after transient 503!), 1 deterministic failure captured without retry.
+        assert_eq!(final_detail["status"], "failed");
+        assert_eq!(final_detail["completed_tasks"], 3);
+        assert_eq!(final_detail["failed_tasks"], 1);
+        assert_eq!(final_detail["queued_tasks"], 0);
+
+        let shards = final_detail["shards"].as_array().unwrap();
+        assert_eq!(shards[0]["status"], "completed");
+        assert_eq!(
+            shards[0]["resolved_execution"]["requested_device"],
+            "gpu"
+        );
+        assert_eq!(
+            shards[0]["resolved_execution"]["command_resolved_execution"]["device"],
+            "gpu"
+        );
+        assert_eq!(shards[0]["output_files"][0]["path"], "eigen_spectrum.json");
+
+        // Deterministic RelaxHandoffBudgetExhausted failed closed on attempt 1 (zero wasteful retries!).
+        assert_eq!(shards[2]["status"], "failed");
+        assert_eq!(shards[2]["attempts"], 1);
+        assert!(shards[2]["error_summary"]
+            .as_str()
+            .unwrap()
+            .contains("RelaxHandoffBudgetExhausted"));
+
+        // Output files were collected back onto the local host under <output_directory>/<shard_id>/!
+        let out_root = PathBuf::from(final_detail["output_directory"].as_str().unwrap());
+        let spectrum_bytes =
+            fs::read(out_root.join("field_10mT").join("eigen_spectrum.json")).unwrap();
+        let spectrum_json: serde_json::Value = serde_json::from_slice(&spectrum_bytes).unwrap();
+        assert_eq!(spectrum_json["used_relaxed_handoff"], true);
+
+        // Shared mesh + relaxed state were uploaded via multipart with verified SHA-256.
+        let uploaded_w1 = state_1.uploaded_file_names.lock().unwrap().clone();
+        let uploaded_w2 = state_2.uploaded_file_names.lock().unwrap().clone();
+        let all_uploaded: Vec<String> = uploaded_w1.into_iter().chain(uploaded_w2).collect();
+        assert!(all_uploaded.contains(&"disk_mesh.msh".to_string()));
+        assert!(all_uploaded.contains(&"relaxed_state.zarr.zip".to_string()));
+
+        // Both allocated Slurm workers (1001, 1002) were automatically cancelled/released on completion!
+        let mut cancelled = driver.cancelled_tasks.lock().unwrap().clone();
+        cancelled.sort_unstable();
+        cancelled.dedup();
+        assert_eq!(cancelled, vec![1001, 1002]);
+
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn pool_control_cancel_stops_active_worker_cancels_queued_shards_and_tears_down_slurm() {
+        let temp = tempfile::tempdir().unwrap();
+        let token = "w_cancel_bearer_token_0123456789abcdef01234";
+        let (url, state, h) = spawn_mock_worker_http_server(token).await;
+        state.hold_solve_mode.store(true, Ordering::SeqCst);
+
+        let driver = Arc::new(MockControlDriver::new(vec![(url, token.to_string(), 0)]));
+        let sessions = Arc::new(MicroLabSessions::with_authenticator(Arc::new(MockPoolAuth)));
+        let login = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        let manager = Arc::new(PoolManager::with_test_dependencies(
+            sessions,
+            driver.clone(),
+            PoolFsPolicy::for_tests(vec![temp.path().to_path_buf()]),
+            fast_test_timings(),
+        ));
+        let (col, det, ctl) = routes(manager);
+        let app = Router::new()
+            .route("/pools", col)
+            .route("/pools/:pool_id", det)
+            .route("/pools/:pool_id/control", ctl);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/pools")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SESSION_HEADER, &login.session_handle)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "cancellable-pool",
+                            "project_id": 44,
+                            "partition": "proxima-cpu",
+                            "max_workers": 1,
+                            "num_cpus": 4,
+                            "memory_gb": 16,
+                            "time_limit": "01:00:00",
+                            "requested_device": "cpu",
+                            "tasks": [
+                                {"shard_id": "s1", "label": "Shard 1", "script_source": "import fullmag as fm\n"},
+                                {"shard_id": "s2", "label": "Shard 2", "script_source": "import fullmag as fm\n"}
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: serde_json::Value =
+            serde_json::from_slice(&to_bytes(create_resp.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        let pool_id = created["pool_id"].as_str().unwrap().to_owned();
+
+        // Wait until shard 1 enters running state.
+        for _ in 0..100 {
+            let poll = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/pools/{pool_id}"))
+                        .header(SESSION_HEADER, &login.session_handle)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let doc: serde_json::Value =
+                serde_json::from_slice(&to_bytes(poll.into_body(), 16 * 1024).await.unwrap())
+                    .unwrap();
+            if doc["running_tasks"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Send POST /pools/{pool_id}/control {"action": "cancel"}
+        let cancel_resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/pools/{pool_id}/control"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SESSION_HEADER, &login.session_handle)
+                    .body(Body::from(r#"{"action":"cancel"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+        let cancelled_doc: serde_json::Value =
+            serde_json::from_slice(&to_bytes(cancel_resp.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(cancelled_doc["status"], "cancelled");
+        assert_eq!(cancelled_doc["queued_tasks"], 0);
+
+        for _ in 0..50 {
+            if !driver.cancelled_tasks.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(driver.cancelled_tasks.lock().unwrap().contains(&1001));
+
+        h.abort();
+    }
+}

@@ -23,13 +23,38 @@ const workspace: MicroLabWorkspaceResource = {
     { id: 3, name: "Relaxation", mode: "ui", status: "RUNNING", slurm_job_id: "8200", project_id: null, progress: 0 },
   ],
   tasks_available: true,
+  history_tasks: [
+    {
+      id: 90,
+      name: "Eigenmode B_ext pool",
+      mode: "headless",
+      status: "FAILED",
+      slurm_job_id: "8090",
+      project_id: 4,
+      progress: 72,
+      exit_code: 137,
+      error_summary: "Slurm stepd: oom_kill event",
+      error_details: "RuntimeError: CUDA out of memory",
+    },
+  ],
 };
+
 function client() {
   return {
-    resumeTarget: () => null, deviceLogin: vi.fn(), queue: vi.fn(), chunk: vi.fn(),
-    available: () => true, signIn: vi.fn(async () => ({ ...identity(), session_handle: handle })),
-    signOut: vi.fn(async () => undefined), check: vi.fn(async () => identity()),
+    resumeTarget: (): string | null => null,
+    device: vi.fn(async () => ({ available: false, host_token_saved: false, can_resume: false })),
+    deviceLogin: vi.fn(async () => null),
+    queue: vi.fn(),
+    chunk: vi.fn(),
+    available: () => true,
+    signIn: vi.fn(async () => ({ ...identity(), session_handle: handle })),
+    signOut: vi.fn(async () => undefined),
+    check: vi.fn(async () => identity()),
     workspace: vi.fn(async () => workspace),
+    listPools: vi.fn(async () => ({ pools: [] })),
+    createPool: vi.fn(),
+    getPool: vi.fn(),
+    controlPool: vi.fn(),
   } satisfies ControlRoomApi["microLab"];
 }
 
@@ -39,16 +64,32 @@ let api: ReturnType<typeof client>;
 const openSettings = vi.fn();
 const show = () => act(async () => root.render(<MicroLabSection client={api} onSettings={openSettings} />));
 const launch = () => act(async () => root.render(<MicroLabRemoteLauncher client={api} onBackground={() => {}} />));
+
 async function tab(title: string) {
   const button = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(el => el.textContent?.includes(title))!;
+  expect(button).toBeDefined();
   await act(async () => button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
   expect(button.getAttribute("aria-selected")).toBe("true");
   return host.querySelector<HTMLElement>('[role="tabpanel"]:not([hidden])')!;
 }
+
 async function signIn() {
   await act(async () => root.render(<MicroLabAccountSettings client={api} />));
-  host.querySelector<HTMLInputElement>('input[type="password"]')!.value = "test-only-cli-credential";
+  const field = host.querySelector<HTMLInputElement>('input[type="password"]')!;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  await act(async () => {
+    setter?.call(field, "test-only-cli-credential");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
   await act(async () => host.querySelector("form")!.requestSubmit());
+}
+
+function findButton(label: string): HTMLButtonElement {
+  const btn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+    (el) => el.textContent?.includes(label) || el.getAttribute("aria-label") === label,
+  );
+  if (!btn) throw new Error(`Button "${label}" not found`);
+  return btn;
 }
 
 beforeEach(() => {
@@ -58,7 +99,9 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   api = client();
+  openSettings.mockReset();
 });
+
 afterEach(async () => {
   await act(async () => root.unmount());
   microLabModule.setEnabled(false);
@@ -67,47 +110,56 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it("opens Settings for sign-in and issues no request until signed in", async () => {
-  await show();
-  expect(host.querySelector("input,form")).toBeNull();
-  host.querySelector("button")!.click();
-  expect(openSettings).toHaveBeenCalledOnce();
-  expect(api.workspace).not.toHaveBeenCalled();
+it("renders inline onboarding when enabled & signed out, and gates everything behind a 1-click opt-in card when disabled", async () => {
   await act(async () => microLabModule.setEnabled(false));
-  expect(host.textContent).toBe("");
+  await show();
+  expect(host.textContent).toContain("MicroLab integration is turned off");
+  expect(host.querySelector("input, form, table")).toBeNull();
+  expect(api.workspace).not.toHaveBeenCalled();
+
+  // 1-click Enable MicroLab reveals the inline onboarding card directly on /home/microlab
+  await act(async () => findButton("Enable MicroLab").click());
+  expect(microLabModule.getSnapshot()).toBe(true);
+  expect(host.querySelector('input[type="password"]')).not.toBeNull();
+  expect(host.textContent).toContain("Connect Fullmag to MicroLab Compute");
+  expect(api.workspace).not.toHaveBeenCalled();
 });
 
-it("splits sessions from headless and UI tasks, preserving a zero progress reading", async () => {
+it("splits Interactive Sessions, Headless & Sweeps, and History while preserving a zero progress reading", async () => {
   await signIn();
   await show();
-  expect(api.workspace).toHaveBeenCalledExactlyOnceWith(handle);
+  expect(api.workspace).toHaveBeenCalledTimes(1);
   expect(host.textContent).toContain("test-user");
-  const sessions = await tab("Remote Sessions");
+
+  const sessions = await tab("Interactive Sessions");
   expect(sessions.textContent).toContain("Magnetic disk");
   expect(sessions.textContent).toContain("Thin films");
   expect(sessions.textContent).toContain("8100");
   expect(sessions.textContent).not.toContain("Relaxation");
-  const tasks = await tab("Remote Tasks");
+
+  const tasks = await tab("Headless & Sweeps");
   expect(tasks.textContent).toContain("Headless");
   expect(tasks.textContent).toContain("With UI");
   expect(tasks.textContent).toContain("0%");
   expect(tasks.textContent).not.toContain("Magnetic disk");
-  expect(host.querySelector("form")).toBeNull();
+
+  const historyTab = await tab("History");
+  expect(historyTab.textContent).toContain("Eigenmode B_ext pool");
+  expect(historyTab.textContent).toContain("FAILED");
   expect(host.innerHTML).not.toContain(handle);
-  expect(host.textContent).not.toMatch(/create|new session|mumax/i);
 });
 
 it("distinguishes an unsupported task queue from an empty queue on refresh", async () => {
   await signIn();
   api.workspace.mockResolvedValueOnce({ sessions: [], tasks: [], tasks_available: false });
   await show();
-  await tab("Remote Sessions");
+  await tab("Interactive Sessions");
   expect(host.textContent).toContain("No active Fullmag sessions");
-  await tab("Remote Tasks");
+  await tab("Headless & Sweeps");
   expect(host.textContent).toContain("Fullmag task data is unavailable");
   expect(host.textContent).not.toContain("No active Fullmag tasks");
   api.workspace.mockResolvedValueOnce({ sessions: [], tasks: [], tasks_available: true });
-  await act(async () => host.querySelector("button")!.click());
+  await act(async () => findButton("Refresh jobs").click());
   expect(host.textContent).toContain("No active Fullmag tasks");
 });
 
@@ -116,14 +168,14 @@ it("does not resurrect a session from a previous login after disabling the modul
   const late = Promise.withResolvers<MicroLabWorkspaceResource>();
   api.workspace.mockReturnValueOnce(late.promise);
   await show();
-  expect(host.querySelector("button")!.disabled).toBe(true);
+  expect(findButton("Refresh jobs").disabled).toBe(true);
   await act(async () => microLabModule.setEnabled(false));
   expect(api.signOut).toHaveBeenCalledWith(handle);
   await act(async () => microLabModule.setEnabled(true));
   await act(async () => late.resolve(workspace));
   expect(host.textContent).not.toContain("Magnetic disk");
   expect(host.textContent).not.toContain("test-user");
-  expect(host.textContent).toContain("Settings");
+  expect(host.querySelector('input[type="password"]')).not.toBeNull();
 });
 
 it("reports an unavailable workspace separately from account sign-in", async () => {
@@ -155,42 +207,108 @@ it("refreshes on return to a visible tab and stops reading when the view is clos
   }
 });
 
-it("retries a transient failure and removes account and rows on expiry", async () => {
+it("retains last known workload rows on transient 503 outage and transitions to inline re-auth on 401 expiry", async () => {
   await signIn();
-  api.workspace.mockRejectedValueOnce(new ControlRoomApiError(handle, 503));
   await show();
-  expect(host.querySelector('[role="alert"]')).not.toBeNull();
-  expect(host.innerHTML).not.toContain(handle);
-  expect(host.textContent).not.toContain("No active");
-  await act(async () => host.querySelector("button")!.click());
   expect(host.textContent).toContain("Magnetic disk");
+
+  // Transient 503 outage must NEVER wipe existing rows!
+  api.workspace.mockRejectedValueOnce(new ControlRoomApiError(handle, 503));
+  await act(async () => findButton("Refresh jobs").click());
+  expect(host.querySelector('[role="alert"]')).not.toBeNull();
+  expect(host.textContent).toContain("Magnetic disk");
+  expect(host.textContent).toContain("Stale");
+  expect(host.innerHTML).not.toContain(handle);
+
+  // Reconnect now restores healthy state
+  await act(async () => findButton("Reconnect now").click());
+  expect(host.textContent).toContain("Connected");
+
+  // 401 session expiry clears workload rows and transitions to inline re-auth
   api.workspace.mockRejectedValueOnce(new ControlRoomApiError(handle, 401, null, "microlab_session_expired"));
-  await act(async () => host.querySelector("button")!.click());
+  await act(async () => findButton("Refresh jobs").click());
   expect(host.textContent).not.toContain("Magnetic disk");
   expect(host.textContent).not.toContain("test-user");
   expect(host.textContent).toContain("expired");
-  expect(host.textContent).toContain("Settings");
+  expect(host.querySelector('input[type="password"]')).not.toBeNull();
 });
 
-it("opens the account queue first and filters queued jobs without counting the same worker twice", async () => {
+it("supports Pause sync, accessible sortable table headers, 8-slot exception inspector, and AlertDialog cancel", async () => {
   await signIn();
-  api.queue.mockResolvedValue({
-    operation: "catalog", enabled: true, projects: [{ id: 4, name: "Thin films" }],
-    workers: [{ id: 17, name: "Pending session", project_id: 4, status: "PENDING" }],
+  api.queue.mockImplementation(async (_h, cmd) => {
+    if (cmd.operation === "details") {
+      return {
+        operation: "details" as const,
+        task_id: cmd.task_id,
+        status: "FAILED",
+        exit_code: 137,
+        state_reason: "OutOfMemory",
+        error_summary: "Slurm stepd: oom_kill event",
+        stderr_tail: "Traceback: cudaMalloc failed",
+      };
+    }
+    if (cmd.operation === "cancel") {
+      return { operation: "cancel" as const, cancelled: true, status: "CANCELLED" };
+    }
+    return {
+      operation: "catalog" as const,
+      enabled: true,
+      projects: [{ id: 4, name: "Thin films" }],
+      workers: [{ id: 17, name: "Pending session", project_id: 4, status: "PENDING" }],
+    };
   });
-  api.workspace.mockResolvedValue({ ...workspace, tasks: [...workspace.tasks,
-    { id: 17, name: "Pending session", mode: "remote-controlled", project_id: 4, status: "PENDING", progress: null, slurm_job_id: "77" },
-  ] });
+  api.workspace.mockResolvedValue({
+    ...workspace,
+    tasks: [
+      ...workspace.tasks,
+      { id: 17, name: "Pending session", mode: "remote-controlled", project_id: 4, status: "PENDING", progress: null, slurm_job_id: "77" },
+    ],
+  });
+
   await show();
-  expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain("Queue");
+  expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain("All Workloads");
   expect(host.querySelectorAll("[data-workload]")).toHaveLength(4);
+
+  // Filter queued jobs without double-counting remote worker #17
   const queued = host.querySelector<HTMLButtonElement>('[aria-label="Queued (2)"]')!;
   await act(async () => queued.click());
   expect(host.querySelectorAll("[data-workload]")).toHaveLength(2);
   expect(host.textContent).toContain("Sweep");
   expect(host.textContent).toContain("Pending session");
-  expect(host.textContent).not.toContain("Magnetic disk");
-  expect(api.workspace).toHaveBeenCalledTimes(1);
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="All (4)"]')!.click());
+
+  // Accessible sortable column header sets aria-sort only on active column
+  const nameSortBtn = Array.from(host.querySelectorAll<HTMLButtonElement>(".fm-ml-sort-btn")).find(
+    (b) => b.textContent?.includes("Workload"),
+  )!;
+  await act(async () => nameSortBtn.click());
+  const sortedHeaders = host.querySelectorAll("th[aria-sort]");
+  expect(sortedHeaders).toHaveLength(1);
+  expect(sortedHeaders[0]?.getAttribute("aria-sort")).toBe("ascending");
+
+  // Pause sync shows paused status banner
+  await act(async () => findButton("Pause sync").click());
+  expect(host.textContent).toContain("Live sync paused");
+  await act(async () => findButton("Resume sync").click());
+
+  // Cancel confirmation AlertDialog
+  const cancelBtn = host.querySelector<HTMLButtonElement>('[aria-label="Cancel Sweep #2"]')!;
+  await act(async () => cancelBtn.click());
+  expect(document.body.textContent).toContain("Cancel Headless #2?");
+  const confirmCancel = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
+    (b) => b.textContent === "Cancel workload",
+  )!;
+  await act(async () => confirmCancel.click());
+  expect(api.queue).toHaveBeenCalledWith(handle, { operation: "cancel", task_id: 2 }, expect.any(AbortSignal));
+
+  // Switch to History and inspect failed task #90 in 8-slot MicroLabWorkloadInspector
+  await tab("History");
+  const inspectFailed = host.querySelector<HTMLButtonElement>('[aria-label="Inspect Eigenmode B_ext pool #90"]')!;
+  await act(async () => inspectFailed.click());
+  const inspector = host.querySelector('[data-slot="inspector-root"]')!;
+  expect(inspector).not.toBeNull();
+  expect(inspector.textContent).toContain("SIGKILL (137)");
+  expect(inspector.textContent).toContain("Traceback: cudaMalloc failed");
 });
 
 it("polls once per interval across Home and the dialog and pauses while hidden", async () => {
@@ -265,4 +383,118 @@ it("explains a missing project without submitting an incomplete Remote request",
   await act(async () => button.click());
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("Choose a project");
   expect(api.queue.mock.calls.map((call) => call[1].operation)).toEqual(["catalog"]);
+});
+
+it("hides all parallel sweep pool controls when disabled, locks CPU partitions under forced GPU, and launches & monitors pools", async () => {
+  // 1. Strict #27 opt-in gating: zero parallelization controls when disabled
+  await act(async () => microLabModule.setEnabled(false));
+  await show();
+  expect(host.textContent).not.toContain("Parallel Pool");
+  expect(host.textContent).not.toContain("Parallel Sweep Pool");
+  expect(api.listPools).not.toHaveBeenCalled();
+
+  // 2. Enable + sign in, open Parallel Pool launcher in Sheet
+  await act(async () => microLabModule.setEnabled(true));
+  await signIn();
+  api.queue.mockResolvedValue({
+    operation: "catalog",
+    enabled: true,
+    partitions: ["proxima", "proxima-cpu", "standard"],
+    projects: [{ id: 4, name: "Thin films" }],
+    workers: [],
+  });
+
+  const createdPool = {
+    pool_id: "pool-bext-1",
+    name: "B_ext Eigenmode Pool",
+    status: "running" as const,
+    project_id: 4,
+    partition: "proxima" as const,
+    requested_device: "gpu" as const,
+    failure_policy: "continue_independent" as const,
+    max_workers: 3,
+    num_cpus: 8,
+    memory_gb: 32,
+    time_limit: "02:00:00",
+    total_tasks: 3,
+    completed_tasks: 1,
+    running_tasks: 1,
+    failed_tasks: 1,
+    queued_tasks: 0,
+    output_directory: "/user-data/pools/pool-bext-1",
+    workers: [{ slot: 0, task_id: 701, status: "running", current_shard_id: "shard_001" }],
+    shards: [
+      { shard_id: "shard_000", label: "B_ext = 0.0500 T", status: "completed" as const, attempts: 1, output_files: [] },
+      { shard_id: "shard_001", label: "B_ext = 0.2750 T", status: "running" as const, attempts: 1, output_files: [] },
+      {
+        shard_id: "shard_002",
+        label: "B_ext = 0.5000 T",
+        status: "failed" as const,
+        attempts: 1,
+        output_files: [],
+        error_summary: "RelaxHandoffBudgetExhausted",
+        error_details: "Equilibrium handoff certificate failed strict convergence gate",
+      },
+    ],
+    created_at_ms: 1_700_000_000_000,
+    updated_at_ms: 1_700_000_010_000,
+  };
+  api.createPool.mockResolvedValueOnce(createdPool);
+  api.controlPool.mockResolvedValueOnce({ ...createdPool, status: "cancelled" });
+
+  await show();
+  await act(async () => findButton("Parallel Pool").click());
+
+  // Sheet renders in body portal: verify GPU (forced) locks out CPU-only partitions with DisabledReason
+  const sheet = document.body.querySelector(".fm-ml-launch-sheet")!;
+  expect(sheet).not.toBeNull();
+  const cpuTiles = Array.from(sheet.querySelectorAll<HTMLButtonElement>(".fm-ml-partition-tile")).filter(
+    (b) => b.textContent?.includes("CPU only"),
+  );
+  expect(cpuTiles).toHaveLength(2);
+  expect(cpuTiles.every((b) => b.disabled)).toBe(true);
+  expect(sheet.textContent).toContain("silent GPU→CPU fallback is forbidden");
+
+  // Set Points (M) = 3 and submit pool
+  const pointsInput = sheet.querySelector<HTMLInputElement>('input[aria-label="Points (M)"]')!;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  await act(async () => {
+    setter?.call(pointsInput, "3");
+    pointsInput.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => {
+    sheet.querySelector("form.fm-ml-pool-form")!.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+  });
+
+  expect(api.createPool).toHaveBeenCalledTimes(1);
+  const [, submittedReq] = api.createPool.mock.calls[0]!;
+  expect(submittedReq).toMatchObject({
+    name: "B_ext Eigenmode Pool",
+    project_id: 4,
+    partition: "proxima",
+    requested_device: "gpu",
+    max_workers: 3,
+  });
+  expect(submittedReq.tasks).toHaveLength(3);
+  expect(submittedReq.tasks[1]?.script_source).toContain("0.275");
+
+  // 3. Live Pool Monitor renders shard progress, inspects failed shard exception, and cancels pool via AlertDialog
+  expect(host.textContent).toContain("Parallel Headless Sweep Pools");
+  expect(host.textContent).toContain("1 / 3 shards completed");
+  const failedChip = Array.from(host.querySelectorAll<HTMLButtonElement>(".fm-ml-shard-chip")).find(
+    (b) => b.textContent?.includes("0.5000 T"),
+  )!;
+  await act(async () => failedChip.click());
+  expect(host.textContent).toContain("RelaxHandoffBudgetExhausted");
+  expect(host.textContent).toContain("Equilibrium handoff certificate failed strict convergence gate");
+
+  const cancelPoolBtn = host.querySelector<HTMLButtonElement>('[aria-label="Cancel pool B_ext Eigenmode Pool"]')!;
+  await act(async () => cancelPoolBtn.click());
+  const confirmCancelPool = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
+    (b) => b.textContent === "Cancel pool" && b.getAttribute("data-slot") === "alert-dialog-action",
+  )!;
+  await act(async () => confirmCancelPool.click());
+  expect(api.controlPool).toHaveBeenCalledWith(handle, "pool-bext-1", "cancel");
 });

@@ -397,6 +397,7 @@ import type {
   ComputeNodesResource,
   MicroLabLoginResource, MicroLabIdentityResource, MicroLabWorkspaceResource,
   MicroLabCommand, MicroLabQueueReply, MicroLabChunkRequest,
+  MicroLabCreatePoolRequest, MicroLabListPoolsResource, MicroLabPoolControlAction, MicroLabPoolDetail,
   ComputeNodePolicyResource,
   ComputeNodePolicyUpdateRequest,
   PublishExecutionProfileRequest, PublishExecutionProfileResource,
@@ -2109,47 +2110,90 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     resumeTarget: () => this.allowLocalAuthoringPin && isLoopbackApiBase(this.baseUrl) ? this.baseUrl : null,
     available: () => this.allowLocalAuthoringPin && (
       isLoopbackApiBase(this.baseUrl) ||
-      (typeof window !== "undefined" && window.location.protocol === "https:" &&
+      (typeof window !== "undefined" && window.location?.protocol === "https:" &&
         sameApiOrigin(this.baseUrl, window.location.origin))
     ),
-    deviceLogin: async (): Promise<MicroLabLoginResource | null> => {
+    device: async (
+      signal?: AbortSignal,
+    ): Promise<{ readonly available: boolean; readonly host_token_saved: boolean; readonly can_resume: boolean }> => {
+      this.requireMicroLabTarget();
+      if (
+        !this.allowLocalAuthoringPin ||
+        !isLoopbackApiBase(this.baseUrl) ||
+        typeof window === "undefined" ||
+        !window.location?.origin ||
+        !sameApiOrigin(this.baseUrl, window.location.origin)
+      ) {
+        return { available: false, host_token_saved: false, can_resume: false };
+      }
+      const result = await this.transport.GET(
+        "/v2/platform/microlab/device" as never,
+        {
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never,
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<{
+        readonly available: boolean;
+        readonly host_token_saved: boolean;
+        readonly can_resume: boolean;
+      }>(result);
+    },
+    deviceLogin: async (
+      options?: { readonly explicit?: boolean; readonly signal?: AbortSignal },
+    ): Promise<MicroLabLoginResource | null> => {
       this.requireMicroLabTarget();
       if (!this.allowLocalAuthoringPin || !isLoopbackApiBase(this.baseUrl) || typeof window === "undefined" ||
-          !sameApiOrigin(this.baseUrl, window.location.origin)) return null;
+          !window.location?.origin || !sameApiOrigin(this.baseUrl, window.location.origin)) return null;
+      const body = options?.explicit === undefined
+        ? { device_login: true as const }
+        : { device_login: true as const, explicit: options.explicit };
       const result = await this.transport.POST(PLATFORM_MICROLAB_SESSION_PATH, {
-        body: { device_login: true },
+        body: body as never,
         cache: "no-store",
         redirect: "error",
+        signal: options?.signal,
       });
       this.requireApiInstanceCurrent();
       return result.response.status === 204 ? null : readOpenApiResult<MicroLabLoginResource>(result);
     },
-    signIn: async (cliToken: string) => {
+    signIn: async (
+      cliToken: string,
+      options?: { readonly rememberOnHost?: boolean; readonly signal?: AbortSignal },
+    ) => {
       this.requireMicroLabTarget();
+      const body = options?.rememberOnHost === undefined
+        ? { cli_token: cliToken }
+        : { cli_token: cliToken, remember_on_host: options.rememberOnHost };
       const result = await this.transport.POST(PLATFORM_MICROLAB_SESSION_PATH, {
-        body: { cli_token: cliToken },
+        body: body as never,
         cache: "no-store",
         redirect: "error",
+        signal: options?.signal,
       });
       this.requireApiInstanceCurrent();
       return readOpenApiResult<MicroLabLoginResource>(result);
     },
-    check: async (handle: string) => {
+    check: async (handle: string, signal?: AbortSignal) => {
       this.requireMicroLabTarget();
       const result = await this.transport.GET(PLATFORM_MICROLAB_SESSION_PATH, {
         params: { header: { "x-fullmag-microlab-session": handle } },
         cache: "no-store",
         redirect: "error",
+        signal,
       });
       this.requireApiInstanceCurrent();
       return readOpenApiResult<MicroLabIdentityResource>(result);
     },
-    workspace: async (handle: string) => {
+    workspace: async (handle: string, signal?: AbortSignal) => {
       this.requireMicroLabTarget();
       const result = await this.transport.GET(PLATFORM_MICROLAB_WORKSPACE_PATH, {
         params: { header: { "x-fullmag-microlab-session": handle } },
         cache: "no-store",
         redirect: "error",
+        signal,
       });
       this.requireApiInstanceCurrent();
       return readOpenApiResult<MicroLabWorkspaceResource>(result);
@@ -2157,7 +2201,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     queue: async (handle: string, body: MicroLabCommand, signal?: AbortSignal) => {
       this.requireMicroLabTarget();
       const result = await this.transport.POST(PLATFORM_MICROLAB_QUEUE_PATH, {
-        body, params: { header: { "x-fullmag-microlab-session": handle } },
+        body: body as never, params: { header: { "x-fullmag-microlab-session": handle } },
         cache: "no-store", redirect: "error", signal,
       });
       this.requireApiInstanceCurrent();
@@ -2172,15 +2216,108 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       this.requireApiInstanceCurrent();
       return readOpenApiResult<ArrayBuffer>(result);
     },
-    signOut: async (handle: string) => {
+    signOut: async (
+      handle: string | null,
+      options?: { readonly forgetHost?: boolean; readonly signal?: AbortSignal },
+    ) => {
       this.requireMicroLabTarget(true);
+      const params: Record<string, unknown> = {};
+      if (typeof handle === "string" && handle.length > 0) {
+        params.header = { "x-fullmag-microlab-session": handle };
+      }
+      if (options?.forgetHost !== undefined) {
+        params.query = { forget_host: options.forgetHost };
+      }
       const result = await this.transport.DELETE(PLATFORM_MICROLAB_SESSION_PATH, {
+        ...(Object.keys(params).length > 0 ? { params: params as never } : {}),
+        cache: "no-store",
+        redirect: "error",
+        signal: options?.signal,
+      } as never);
+      this.requireApiInstanceCurrent();
+      readOpenApiResult(result);
+    },
+    listPools: async (
+      handle: string,
+      signal?: AbortSignal,
+    ): Promise<MicroLabListPoolsResource> => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.GET("/v2/platform/microlab/pools" as never, {
         params: { header: { "x-fullmag-microlab-session": handle } },
         cache: "no-store",
         redirect: "error",
-      });
+        signal,
+      } as never);
       this.requireApiInstanceCurrent();
-      readOpenApiResult(result);
+      return readOpenApiResult<MicroLabListPoolsResource>(result);
+    },
+    createPool: async (
+      handle: string,
+      body: MicroLabCreatePoolRequest,
+      signal?: AbortSignal,
+    ): Promise<MicroLabPoolDetail> => {
+      this.requireMicroLabTarget();
+      if (body.requested_device === "gpu" && body.partition !== "proxima") {
+        throw new ControlRoomApiError(
+          "GPU execution requires the Proxima GPU partition. CPU-only partitions cannot satisfy forced GPU runs.",
+          400,
+          null,
+          "microlab_gpu_partition_required",
+        );
+      }
+      const result = await this.transport.POST("/v2/platform/microlab/pools" as never, {
+        body: body as never,
+        params: { header: { "x-fullmag-microlab-session": handle } },
+        cache: "no-store",
+        redirect: "error",
+        signal,
+      } as never);
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<MicroLabPoolDetail>(result);
+    },
+    getPool: async (
+      handle: string,
+      poolId: string,
+      signal?: AbortSignal,
+    ): Promise<MicroLabPoolDetail> => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.GET(
+        "/v2/platform/microlab/pools/{pool_id}" as never,
+        {
+          params: {
+            path: { pool_id: poolId },
+            header: { "x-fullmag-microlab-session": handle },
+          },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never,
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<MicroLabPoolDetail>(result);
+    },
+    controlPool: async (
+      handle: string,
+      poolId: string,
+      action: MicroLabPoolControlAction,
+      signal?: AbortSignal,
+    ): Promise<MicroLabPoolDetail> => {
+      this.requireMicroLabTarget();
+      const result = await this.transport.POST(
+        "/v2/platform/microlab/pools/{pool_id}/control" as never,
+        {
+          body: { action } as never,
+          params: {
+            path: { pool_id: poolId },
+            header: { "x-fullmag-microlab-session": handle },
+          },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never,
+      );
+      this.requireApiInstanceCurrent();
+      return readOpenApiResult<MicroLabPoolDetail>(result);
     },
   };
 
