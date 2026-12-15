@@ -3011,12 +3011,14 @@ def build_g13_3d_negative_gate_irs() -> dict[str, dict[str, Any]]:
     return irs
 
 
-def build_g13_3d_inversion_ir(*, engine: str, device: str, l_cube: float = 40.0e-9) -> dict[str, Any]:
-    """Build element-inversion J <= 0 negative-gate IR (u_z(z+) = -1.2 * L => F_33 = -0.2 => J <= 0)."""
+def build_imposed_stretch_ir(
+    *, engine: str, device: str, strain: float, l_cube: float = 40.0e-9
+) -> dict[str, Any]:
+    """Clamp one face and prescribe an axial displacement on the opposite face."""
     n_grid = 2
     dx = l_cube / n_grid
     fm.reset()
-    s = fm.study(f"g13_neg_inversion_{engine}_{device}")
+    s = fm.study(f"g13_imposed_stretch_{engine}_{device}")
     s.engine(engine)
     s.device(device, precision="double")
     s.mode("strict")
@@ -3038,7 +3040,7 @@ def build_g13_3d_inversion_ir(*, engine: str, device: str, l_cube: float = 40.0e
     )
     cube.mechanical_bc.clamped(faces=("z-",))
     cube.mechanical_bc.roller_symmetry(faces=("x-", "x+", "y-", "y+"))
-    cube.mechanical_bc.prescribed_displacement(faces=("z+",), u=(0.0, 0.0, -1.2 * l_cube))
+    cube.mechanical_bc.prescribed_displacement(faces=("z+",), u=(0.0, 0.0, strain * l_cube))
     s.stages.add_relax(
         mechanics="quasistatic",
         mechanical_solver="direct",
@@ -3053,7 +3055,35 @@ def build_g13_3d_inversion_ir(*, engine: str, device: str, l_cube: float = 40.0e
             geom_name, n_grid, n_grid, n_grid, (l_cube, l_cube, l_cube), (0.0, 0.0, 0.0)
         )
         ir["geometry_assets"] = assets
+    if strain > 0.0:
+        ir = _attach_zarr_stage_autosave(
+            ir, stage_id=f"imposed_{engine}_{device}", fields=("u", "gl_strain"),
+            scalars=("E_el",), every_s=1e-12,
+        )
     return ir
+
+
+def build_g13_3d_inversion_ir(*, engine: str, device: str, l_cube: float = 40.0e-9) -> dict[str, Any]:
+    return build_imposed_stretch_ir(engine=engine, device=device, strain=-1.2, l_cube=l_cube)
+
+
+def check_imposed_stretch(work_dir: Path, engine: str, device: str, strain: float) -> dict[str, Any]:
+    tag = "ppm" if strain < 1e-5 else "large"
+    name = f"g13_3b_imposed_{tag}_{engine}_{device}"
+    summary, output = run_problem_direct(
+        build_imposed_stretch_ir(engine=engine, device=device, strain=strain),
+        until_s=1.0e-11, out_dir=work_dir / f"{name}.zarr",
+    )
+    _, proof = extract_lane_and_receipt(output, summary, expected_engine=engine, expected_device=device)
+    expected = strain + 0.5 * strain**2
+    measured = load_field(output, "gl_strain")[:, 2]
+    error = float(np.max(np.abs(measured / expected - 1.0)))
+    if not error < 1.0e-7:
+        raise AssertionError(f"{name}: imposed stretch E33 relative error {error:.3e}")
+    return {
+        "name": name, "sha256": zarr_tree_sha256(output), "execution_receipt": proof,
+        "max_relative_error": error, "strain": strain, "expected_E33": expected,
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4607,11 +4637,13 @@ def run_g13_3(
 
                 # Check Newton-Raphson quadratic convergence if v22 telemetry is published
                 v22_tel = extract_v22_telemetry(out_dir, summary)
+                if engine == "fem" and (not v22_tel or not v22_tel.get("green_lagrange_active")):
+                    raise AssertionError(f"{lane_key}: absent finite-strain Newton telemetry")
                 if v22_tel is not None:
-                    iters = int(v22_tel.get("last_newton_iterations", 0))
-                    rel_res = float(v22_tel.get("last_newton_rel_residual", 0.0))
+                    iters = int(v22_tel["last_newton_iterations"])
+                    rel_res = float(v22_tel["last_newton_rel_residual"])
                     assert 1 <= iters <= 8, (
-                        f"[G13.3b:{lam_tag}:{lane_key}] Non-quadratic Newton iterations={iters} (expected <= 8)"
+                        f"[G13.3b:{lam_tag}:{lane_key}] Unexpected Newton iteration count={iters} (expected <= 8)"
                     )
                     assert rel_res <= 1.0e-10, (
                         f"[G13.3b:{lam_tag}:{lane_key}] Newton rel_res={rel_res:.3e} > 1e-10"
@@ -4653,6 +4685,9 @@ def run_g13_3(
 
         weak_load = check_zero_atol(work_dir, engine, device)
         archives[weak_load["name"]] = weak_load["sha256"]
+        imposed = [check_imposed_stretch(work_dir, engine, device, value) for value in (1e-6, 0.1)]
+        for control in imposed:
+            archives[control["name"]] = control["sha256"]
         lane_stretch_summary[lane_key] = lane_e_map
         cases.append(
             {
@@ -4661,11 +4696,12 @@ def run_g13_3(
                 "geometry": "40nm cube under 1D-constrained and 3D free-lateral finite uniaxial stretch (lambda in [1.05, 1.30])",
                 "boundary_conditions": "traction-controlled z+ (P_33_exact), clamped/roller z-, roller/free lateral faces",
                 "si_parameters": {"E_Pa": NL_E, "nu": NL_NU, "stretch_sweep": list(stretch_sweep)},
-                "observable_definition": "SVK & Neo-Hookean lambda, E_33, P_33=lambda*S_33, and Psi match analytical oracles to <1e-8 with quadratic Newton (iters<=8, rel_res<=1e-10)",
+                "observable_definition": "SVK & Neo-Hookean lambda, E_33, P_33=lambda*S_33, and Psi match analytical oracles to <1e-8 with observed Newton iters<=8 and rel_res<=1e-10",
                 "reference_oracle": {"models": ["svk_1d", "neohookean_1d", "svk_3d_free", "neohookean_3d_free"]},
                 "measured_value": {
                     "curves": measured_curves,
                     "zero_absolute_tolerance": weak_load,
+                    "imposed_stretches": imposed,
                     "max_newton_iterations": max_newton_iters_seen,
                     "max_newton_rel_residual": max_newton_rel_res_seen,
                 },
@@ -4862,7 +4898,10 @@ def run_g13_3(
             ir_inv,
             until_s=1.0e-11,
             out_dir=work_dir / f"g13_3d_neg_inv_{lane_key}.zarr",
-            expected_tokens=("jacobian", "inverted", "inversion", "det(f)", "det_f", "j <=", "non-positive", "newton"),
+            expected_tokens=(
+                "green_lagrange_inverted_element", "non_positive_deformation_jacobian",
+                "element_inversion_negative_jacobian",
+            ),
             label=f"G13.3d:element_inversion:{lane_key}",
         )
 

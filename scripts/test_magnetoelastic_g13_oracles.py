@@ -542,6 +542,14 @@ class TestG13Pillar3GreenLagrangeOracles(unittest.TestCase):
 
 
 class TestG13IrBuildersAndSelfCheck(unittest.TestCase):
+    def test_displacement_control_separates_small_loads_and_inversion(self):
+        for strain in (1e-6, 0.1, -1.2):
+            ir = g13.build_imposed_stretch_ir(engine="fem", device="cpu", strain=strain)
+            bc = next(b for b in ir["mechanical_bcs"] if b["kind"] == "prescribed_displacement")
+            self.assertEqual(bc["u"][2], strain * 40e-9)
+            self.assertEqual(bc["surface"], "inv-cube-id:z+")
+            self.assertEqual(1.0 + strain <= 0.0, strain == -1.2)
+
     def test_subpiconewton_traction_keeps_zero_absolute_cutoff(self):
         for engine, device in g13.ALL_FOUR_LANES:
             with self.subTest(engine=engine, device=device):

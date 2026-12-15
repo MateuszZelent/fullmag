@@ -2892,7 +2892,7 @@ bool runtime_quasistatic_solve_green_lagrange_gpu(
         const double force_scale = std::max({rt.h_scalar_pinned[1], rt.h_scalar_pinned[2], 1.0e-30});
         out_rel_r = (force_scale > 1.0e-30) ? (out_free_res / force_scale) : out_free_res;
         out_bc_err = rt.h_scalar_pinned[3];
-        out_bc_ok = (out_bc_err <= 1.0e-13 * std::max(alpha * u_dir_norm, 1.0));
+        out_bc_ok = (out_bc_err <= 1.0e-13 * alpha * u_dir_norm);
         return true;
     };
 

@@ -13744,6 +13744,7 @@ mod tests {
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
             fem_mechanics_v21_telemetry: None,
+            fem_mechanics_v22_telemetry: None,
             piezoelectric_telemetry: None,
         };
         let unique_suffix = SystemTime::now()
@@ -14671,6 +14672,7 @@ mod tests {
             gpu_selection: None,
             fem_mech_submesh_node_indices: None,
             fem_mechanics_v21_telemetry: None,
+            fem_mechanics_v22_telemetry: None,
             piezoelectric_telemetry: None,
         };
         let unique_suffix = SystemTime::now()

@@ -2981,6 +2981,23 @@ fn execute_pure_elastic_native_fem(
         provenance.piezoelectric_telemetry = final_piezo_telemetry;
         provenance_changed = true;
     }
+    if mech.kinematics == fullmag_ir::ElasticKinematicsIR::GreenLagrange
+        || !mech.mechanical_interfaces.is_empty()
+    {
+        let raw = backend.get_mechanics_v22_telemetry()?;
+        provenance.fem_mechanics_v22_telemetry = Some(crate::types::FemMechanicsV22Telemetry {
+            green_lagrange_active: raw.green_lagrange_active != 0,
+            schoenberg_interface_count: raw.schoenberg_interface_count,
+            last_newton_iterations: raw.last_newton_iterations,
+            total_newton_iterations: raw.total_newton_iterations,
+            split_interface_dof_count: raw.split_interface_dof_count,
+            last_newton_rel_residual: raw.last_newton_rel_residual,
+            interface_energy_j: raw.interface_energy_j,
+            min_deformation_jacobian: raw.min_deformation_jacobian,
+            max_green_lagrange_strain: raw.max_green_lagrange_strain,
+        });
+        provenance_changed = true;
+    }
     if use_gpu && steps.last().is_some_and(|step| step.step > 0) {
         let request = if execution_mode == ExecutionMode::Strict { "strict_device" } else { "gpu" };
         let mut receipt = backend.gpu_execution_receipt()?.into_provenance(request);

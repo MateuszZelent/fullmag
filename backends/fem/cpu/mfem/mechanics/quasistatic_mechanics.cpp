@@ -123,11 +123,13 @@ void extract_component_dense_matrix(
     }
 }
 
-// Compute residual norm ||A x - b||_2 / (||b||_2 + eps) on free DOFs.
+// Check the original free equations, normalized by the load after
+// Dirichlet elimination. An imposed displacement can drive a force-free body.
 double compute_free_relative_residual(
     const mfem::SparseMatrix &a_mat,
     const mfem::Vector &x,
     const mfem::Vector &b,
+    const mfem::Vector &reduced_rhs,
     const std::vector<uint8_t> &ess_mask)
 {
     const int n = a_mat.Height();
@@ -141,7 +143,7 @@ double compute_free_relative_residual(
         }
         const double r = ax(i) - b(i);
         num2 += r * r;
-        den2 += b(i) * b(i);
+        den2 += reduced_rhs(i) * reduced_rhs(i);
     }
     return std::sqrt(num2) / (std::sqrt(den2) + 1e-30);
 }
@@ -1109,7 +1111,7 @@ bool solve_cpu_symmetric_linear_system(
             out_x(d) = (k < ess_vals.size()) ? ess_vals[k] : 0.0;
         }
     }
-    out_rel_residual = compute_free_relative_residual(a_mat, out_x, rhs, ess_mask);
+    out_rel_residual = compute_free_relative_residual(a_mat, out_x, rhs, b_elim, ess_mask);
     const double cert_tol = std::max(policy.rtol * 100.0, 1e-9);
     bool backward_ok = false;
     if (out_rel_residual > cert_tol && std::isfinite(out_rel_residual) && out_rel_residual <= 1e-5) {
@@ -2095,6 +2097,29 @@ bool QuasistaticMechanicsSolver::solve_for_load(
 
     // Certify equilibrium residual on all unconstrained DOFs (in roller-rotated frame if oblique rollers exist,
     // so normal roller reaction forces are excluded while all tangential & interior DOFs are verified!).
+    mfem::Vector reduced_rhs;
+    const mfem::Vector *force_scale = &f_total;
+    if (std::any_of(roller_plan.rotated_ess_vals.begin(), roller_plan.rotated_ess_vals.end(),
+                    [](double value) { return value != 0.0; })) {
+        mfem::Vector lift(n_vdofs);
+        lift = 0.0;
+        for (size_t k = 0; k < roller_plan.rotated_ess_dofs.size(); ++k) {
+            const int d = roller_plan.rotated_ess_dofs[k];
+            if (d >= 0 && d < n_vdofs) {
+                lift(d) = roller_plan.rotated_ess_vals[k];
+            }
+        }
+        if (!roller_plan.node_rotations.empty()) {
+            mfem::Vector lab;
+            rotate_vector_local_to_lab(roller_plan.node_rotations, lift, lab);
+            lift = lab;
+        }
+        reduced_rhs.SetSize(n_vdofs);
+        k_stat->Mult(lift, reduced_rhs);
+        reduced_rhs *= -1.0;
+        reduced_rhs += f_total;
+        force_scale = &reduced_rhs;
+    }
     double max_rel_res = 0.0;
     if (roller_plan.node_rotations.empty()) {
         std::vector<uint8_t> r_ess_mask(static_cast<size_t>(n_vdofs), 0u);
@@ -2103,14 +2128,14 @@ bool QuasistaticMechanicsSolver::solve_for_load(
                 r_ess_mask[static_cast<size_t>(d)] = 1u;
             }
         }
-        max_rel_res = compute_free_relative_residual(*k_stat, out_u_mech, f_total, r_ess_mask);
+        max_rel_res = compute_free_relative_residual(*k_stat, out_u_mech, f_total, *force_scale, r_ess_mask);
     } else {
         mfem::Vector raw_res(n_vdofs);
         k_stat->Mult(out_u_mech, raw_res);
         raw_res -= f_total;
         mfem::Vector rot_res, rot_f;
         rotate_vector_lab_to_local(roller_plan.node_rotations, raw_res, rot_res);
-        rotate_vector_lab_to_local(roller_plan.node_rotations, f_total, rot_f);
+        rotate_vector_lab_to_local(roller_plan.node_rotations, *force_scale, rot_f);
         std::vector<uint8_t> r_ess_mask(static_cast<size_t>(n_vdofs), 0u);
         for (int d : roller_plan.rotated_ess_dofs) {
             if (d >= 0 && d < n_vdofs) {
@@ -2797,7 +2822,7 @@ bool QuasistaticMechanicsSolver::solve_for_load_green_lagrange(
                 out_bc_err,
                 std::abs(ess_vals_step[k] - out_u_rot(solve_ess_dofs[k])));
         }
-        out_bc_ok = (out_bc_err <= 1.0e-13 * std::max(max_abs_ud, 1.0));
+        out_bc_ok = (out_bc_err <= 1.0e-13 * std::max(max_abs_ud, u_vec.Normlinf()));
     };
 
     mfem::Vector u_curr(n_vdofs);

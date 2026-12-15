@@ -5087,6 +5087,19 @@ pub struct FemMechanicsV21Telemetry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FemMechanicsV22Telemetry {
+    pub green_lagrange_active: bool,
+    pub schoenberg_interface_count: u32,
+    pub last_newton_iterations: u32,
+    pub total_newton_iterations: u32,
+    pub split_interface_dof_count: u64,
+    pub last_newton_rel_residual: f64,
+    pub interface_energy_j: f64,
+    pub min_deformation_jacobian: f64,
+    pub max_green_lagrange_strain: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PiezoelectricExecutionTelemetry {
     pub piezo_active: bool,
     pub potential_order: u32,
@@ -5157,6 +5170,9 @@ pub struct ExecutionProvenance {
     /// Barnett gyromagnetic coupling, Nanson shape-rotation activation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_mechanics_v21_telemetry: Option<FemMechanicsV21Telemetry>,
+    /// Final finite-strain and interface diagnostics reported by native FEM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_mechanics_v22_telemetry: Option<FemMechanicsV22Telemetry>,
     /// Native FDM/FEM coupled piezoelectricity telemetry (potential DOFs, electrostatic energy,
     /// electric enthalpy, and Gauss residual norm).
     #[serde(default, skip_serializing_if = "Option::is_none")]

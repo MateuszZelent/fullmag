@@ -6465,6 +6465,7 @@ fn cpu_execution_provenance(plan: &FdmPlanIR) -> Result<ExecutionProvenance, Run
         fem_gpu_minimizer_execution_receipt: None,
         fem_mech_submesh_node_indices: None,
         fem_mechanics_v21_telemetry: None,
+        fem_mechanics_v22_telemetry: None,
         piezoelectric_telemetry: None,
         executed_physics_kinds: if timestep_policy.is_some()
             && (plan.zhang_li_formula_version.is_some()
@@ -6586,6 +6587,7 @@ fn cuda_execution_provenance(
         fem_gpu_minimizer_execution_receipt: None,
         fem_mech_submesh_node_indices: None,
         fem_mechanics_v21_telemetry: None,
+        fem_mechanics_v22_telemetry: None,
         piezoelectric_telemetry: None,
         fdm_gpu_execution_receipt: None,
         fdm_gpu_step_transaction_telemetry: None,
@@ -6739,6 +6741,7 @@ fn fem_gpu_execution_provenance(
         fem_gpu_minimizer_execution_receipt: None,
         fem_mech_submesh_node_indices: None,
         fem_mechanics_v21_telemetry: None,
+        fem_mechanics_v22_telemetry: None,
         piezoelectric_telemetry: None,
         fem_eigen_execution_resolution: None,
         fem_eigen_native_execution_attestation: None,

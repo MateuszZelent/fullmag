@@ -445,6 +445,19 @@ nominal traction of 50 kPa gives a total force of 8e-13 N. With zero
 absolute tolerance, the measured axial PK1 must recover that traction,
 including when the initial unbalanced force falls below the default.
 
+Prescribed displacements are lengths. An imposed strain of 1 ppm over
+40 nm corresponds to 4e-14 m. A convergence check against a reference
+length of one metre would hide that entire increment. At each Newton
+load step, compare the essential displacement mismatch with the scale
+of the prescribed displacement. For a force-free interior with nonzero
+boundary motion, the free equations have effective load
+`b_f - K_fc u_c`. Normalize the residual of the original free equations
+by this reduced right-hand side. Reactions at constrained DOFs are
+excluded. Test positive imposed stretch against
+`E_zz = delta/L + (delta/L)^2 / 2` and reject orientation reversal with
+a deformation-Jacobian diagnostic. A generic linear solve error does not
+demonstrate the latter check.
+
 A positive duration in a pure elastic stage must advance the physical clock,
 including durations below 1 fs. Clip the last step to the remaining interval
 and account for floating-point roundoff relative to the physical time scale.
