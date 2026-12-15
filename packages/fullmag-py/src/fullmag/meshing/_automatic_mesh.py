@@ -956,7 +956,15 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
             targets=proposal_targets, universe=final_universe, pilot_tetrahedra=pilot.n_elements,
             field_probes=pilot_field["probes"], rates=rates,
         )
-    authored_options = workflow.get("mesh_options") or {}
+    raw_authored_options = {
+        **(workflow.get("default_mesh") or {}),
+        **(workflow.get("mesh_options") or {}),
+    }
+    authored_options = {
+        key: value
+        for key, value in raw_authored_options.items()
+        if not (value is None and key in {"algorithm_3d", "optimize_iterations", "optimize_iters"})
+    }
 
     def build_candidate(growth, local_sizes):
         candidate = dict(final_universe)
@@ -966,7 +974,7 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
             local_sizes, candidate, workflow, max(far, reference_hmax), name_by_id, layered_air=film is not None,
         )
         default_options = (
-            {"algorithm_3d": 10, "optimize": "Netgen", "optimize_iterations": 2}
+            {"algorithm_3d": 10, "optimize": "Relocate3D", "optimize_iterations": 2}
             if film is None else {}
         )
         prepared_options = {

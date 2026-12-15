@@ -11728,7 +11728,7 @@ pub(crate) fn scene_mesh_signature(scene: &SceneDocument) -> Value {
             "materials": scene.materials,
             "textures": scene.magnetization_assets,
             "bindings": scene.objects.iter().filter(|object| object.role == "magnet").map(|object| {
-                (&object.id, &object.material_ref, &object.magnetization_ref)
+                (&object.id, &object.material_ref, &object.magnetization_ref, &object.physics_stack)
             }).collect::<Vec<_>>(),
         });
     }

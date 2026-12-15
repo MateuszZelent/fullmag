@@ -190,7 +190,7 @@ study.stages.add_relax(stage_id="prepare", algorithm="projected_gradient_bb", ma
     assert air["gap_cells"] == 4
     assert settings["bodies"] == {}
     assert settings["algorithm_3d"] == 10
-    assert settings["optimize"] == "Netgen" and settings["optimize_iterations"] == 2
+    assert settings["optimize"] == "Relocate3D" and settings["optimize_iterations"] == 2
 
 
 def test_local_settings_are_owner_scoped_and_only_count_realized_fields():
