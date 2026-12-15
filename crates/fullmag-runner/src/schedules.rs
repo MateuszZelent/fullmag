@@ -197,19 +197,22 @@ pub(crate) fn next_elastic_step(
     time: f64,
     end: f64,
     nominal: f64,
-) -> Result<Option<f64>, RunError> {
+) -> Result<Option<(f64, f64)>, RunError> {
     let remaining = end - time;
     if remaining <= 0.0 {
         return Ok(None);
     }
     let rounding = (64.0 * f64::EPSILON * end.abs().max(time.abs())).min(1e-9 * nominal);
-    let dt = if remaining <= nominal + rounding { remaining } else { nominal };
-    if !dt.is_finite() || time + dt <= time {
+    // Keep an exact nominal step below the subcycling cap even when subtracting
+    // two timestamps yields an interval one ulp larger than the cap.
+    let dt = remaining.min(nominal);
+    let next_time = if remaining <= nominal + rounding { end } else { time + dt };
+    if !remaining.is_finite() || !nominal.is_finite() || time + dt <= time {
         return Err(RunError {
             message: format!("elastic time step {dt} s cannot advance the clock at {time} s"),
         });
     }
-    Ok(Some(dt))
+    Ok(Some((dt, next_time)))
 }
 
 pub(crate) fn elastic_due_through(time: f64, period: f64) -> f64 {
@@ -354,9 +357,17 @@ mod tests {
     #[test]
     fn finite_strain_steps_include_short_durations_and_partial_endpoints() {
         let short = 0.5e-15;
-        assert_eq!(next_elastic_step(0.0, short, 1e-13).unwrap(), Some(short));
+        assert_eq!(next_elastic_step(0.0, short, 1e-13).unwrap(), Some((short, short)));
         let end = 2.0e-13 + short;
-        assert_eq!(next_elastic_step(2.0e-13, end, 1e-13).unwrap(), Some(end - 2.0e-13));
+        assert_eq!(
+            next_elastic_step(2.0e-13, end, 1e-13).unwrap(),
+            Some((end - 2.0e-13, end)),
+        );
+        let nominal = 6.860570571856875e-14;
+        let last = 4.0 * nominal;
+        let t = 3.0 * nominal;
+        assert!(last - t > nominal);
+        assert_eq!(next_elastic_step(t, last, nominal).unwrap(), Some((nominal, last)));
         assert_eq!(next_elastic_step(end, end, 1e-13).unwrap(), None);
         assert!(next_elastic_step(1.0, 2.0, 1e-21).is_err());
         let mut next = 0.0;

@@ -3012,6 +3012,32 @@ def build_g13_3d_negative_gate_irs() -> dict[str, dict[str, Any]]:
     return irs
 
 
+def check_fdm_control_accounting(
+    work_dir: Path, ir: dict[str, Any], archives: dict[str, str],
+) -> dict[str, dict[str, int]]:
+    """Compare equal-work prefixes before the first periodic field observation."""
+    dt = float(ir["study"]["dynamics"]["fixed_timestep"])
+    samples: dict[str, dict[str, int]] = {}
+    for steps in (1, 2, 4, 8):
+        key = f"fdm_gpu_counts_{steps}"
+        summary, output = run_problem_direct(ir, until_s=steps * dt, out_dir=work_dir / f"{key}.zarr")
+        extract_lane_and_receipt(output, summary, expected_engine="fdm", expected_device="gpu")
+        metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+        assert metadata["accepted_solver_steps"] == steps, f"{key}: initial row counted as a solver step"
+        receipt = metadata["execution_provenance"]["fdm_gpu_execution_receipt"]
+        transfers = receipt["transfer_counts"]
+        values = {key: transfers[key] for key in (
+            "hot_loop_control_scalar_d2h_bytes", "hot_loop_control_scalar_host_sync_count",
+        )}
+        for counter, value in values.items():
+            assert type(value) is int and value >= 0
+            if steps > 1:
+                assert value == steps * samples["1"][counter], f"{key}: non-linear {counter}={value}"
+        samples[str(steps)] = values
+        archives[key] = zarr_tree_sha256(output)
+    return samples
+
+
 def build_imposed_stretch_ir(
     *, engine: str, device: str, strain: float, l_cube: float = 40.0e-9
 ) -> dict[str, Any]:
@@ -4636,7 +4662,7 @@ def run_g13_3(
                     f"(meas={e_el_meas:.10e}, exact={psi_exact_j:.10e})"
                 )
 
-                # Check Newton-Raphson quadratic convergence if v22 telemetry is published
+                # Record observed iteration counts and residuals. Convergence order requires a trace.
                 v22_tel = extract_v22_telemetry(out_dir, summary)
                 if engine == "fem" and (not v22_tel or not v22_tel.get("green_lagrange_active")):
                     raise AssertionError(f"{lane_key}: absent finite-strain Newton telemetry")
@@ -4792,6 +4818,13 @@ def run_g13_3(
         lane_name, rec_dyn = extract_lane_and_receipt(
             out_dyn, s_dyn, expected_engine=engine, expected_device=device
         )
+        metadata = json.loads((out_dyn / "metadata.json").read_text(encoding="utf-8"))
+        expected_steps = round(t_end / float(ir_dyn["study"]["dynamics"]["fixed_timestep"]))
+        assert metadata["accepted_solver_steps"] == expected_steps, lane_key
+        if engine == "fem" and device == "gpu":
+            receipt = metadata["execution_provenance"]["fem_gpu_execution_receipt"]
+            assert receipt["accepted_step_count"] == expected_steps, lane_key
+        controls = check_fdm_control_accounting(work_dir, ir_dyn, archives) if lane_key == "fdm_gpu" else None
         sha_dyn = zarr_tree_sha256(out_dyn)
         archives[f"g13_3c_nldyn_{lane_key}"] = sha_dyn
 
@@ -4833,6 +4866,8 @@ def run_g13_3(
                     "free_coast_energy_ref_j": e_ref,
                     "free_coast_energy_drift_rel": drift,
                     "peak_abs_gl_strain": peak_gl_strain,
+                    "accepted_solver_steps": expected_steps,
+                    **({"transfer_prefixes": controls} if controls is not None else {}),
                 },
                 "error_norm": drift,
                 "tolerance": drift_tol,

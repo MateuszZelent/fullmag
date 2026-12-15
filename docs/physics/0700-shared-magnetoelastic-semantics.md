@@ -467,6 +467,15 @@ excluded. Test positive imposed stretch against
 a deformation-Jacobian diagnostic. A generic linear solve error does not
 demonstrate the latter check.
 
+A displacement sample at step zero is an initial condition. In pure
+elastodynamics the number of accepted advances excludes this observation.
+The recorded endpoint can snap to the requested end within roundoff, but
+the integration interval must stay at or below its nominal cap. Exceeding
+the cap by one ulp can trigger a second subcycle through the ceiling rule.
+A strict-device receipt counts control transfers per attempt and accumulates
+each attempt once. Equal-work Verlet prefixes with no intermediate field
+output should have linear control read counts and byte totals.
+
 A positive duration in a pure elastic stage must advance the physical clock,
 including durations below 1 fs. Clip the last step to the remaining interval
 and account for floating-point roundoff relative to the physical time scale.

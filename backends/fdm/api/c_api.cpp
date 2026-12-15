@@ -6306,6 +6306,8 @@ int fullmag_fdm_backend_solve_mech_quasistatic_v1(
 #if FULLMAG_HAS_CUDA
     auto *ctx = reinterpret_cast<Context *>(handle);
     if (reject_static_probe_mutation(*ctx, "solve mechanical equilibrium")) return FULLMAG_FDM_ERR_INVALID;
+    // The guard adds the counters for this attempt to the run totals on exit.
+    fullmag_fdm_reset_hot_loop_audit(*ctx);
     ReceiptSolverPhaseGuard receipt_solver_phase(*ctx);
     if (ctx->has_multilayer_plan_v2) {
         if (!context_begin_compute_stream_work(*ctx, "fullmag_fdm_backend_solve_mech_quasistatic_v1")) {
@@ -6407,6 +6409,8 @@ int fullmag_fdm_backend_step_mech_only_v1(
         ctx->last_error = "fullmag_fdm_backend_step_mech_only_v1 requires bound elastodynamics workspace";
         return FULLMAG_FDM_ERR_INVALID;
     }
+    // The guard adds the counters for this attempt to the run totals on exit.
+    fullmag_fdm_reset_hot_loop_audit(*ctx);
     ReceiptSolverPhaseGuard receipt_solver_phase(*ctx);
     if (!elastodynamics::elasto_advance_stage_subcycled(*ctx, start_time_s, dt_s, nullptr, nullptr, nullptr)) {
         return FULLMAG_FDM_ERR_CUDA;

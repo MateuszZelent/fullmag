@@ -2920,9 +2920,11 @@ fn execute_pure_elastic_native_fem(
         let mut t = start_time_s;
         let mut step_count = 0u64;
         let mut last_dt = dt_nominal;
-        while let Some(dt_step) = crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)? {
+        while let Some((dt_step, next_time)) =
+            crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)?
+        {
             backend.step_mech_only(t, dt_step)?;
-            t += dt_step;
+            t = next_time;
             step_count += 1;
             last_dt = dt_step;
 
