@@ -54,6 +54,56 @@ class PreownerProbeStopTests(unittest.TestCase):
                            error='Runtime startup failed; diagnostic API retained: ' + GPU_TIMEOUT)
         self.resume['inputs']['config_sha256'] = digest
 
+    def _exited_frontend(self):
+        state = dict(Running=False, Status='exited', Paused=False, Restarting=False,
+                     OOMKilled=False, Dead=False, Pid=0, ExitCode=0, Error='',
+                     StartedAt=self.resume['frontend_started_at'],
+                     FinishedAt='2026-11-18T06:47:04.123456789Z')
+        return dict(Id=self.resume['frontend_container'], State=state, RestartCount=0, Image='image',
+                    NetworkSettings={'Ports': {}, 'Networks': {'net': {'EndpointID': ''}}})
+
+    def test_only_the_original_clean_frontend_exit_can_be_preserved(self):
+        from docker_volume_preowner_probe_stop import frontend_exit
+        self._configure_timed_out_iteration()
+        mode = self.validate()
+        row = self._exited_frontend()
+        state = row['State']
+        self.assertEqual(frontend_exit(row, mode, self.resume), state['FinishedAt'])
+        self.assertIsNone(frontend_exit(dict(row, State={'Running': True}), mode, self.resume))
+        for field, value in (('Status', 'dead'), ('Running', None), ('Pid', 1), ('ExitCode', 143),
+                             ('Restarting', True), ('Paused', True), ('OOMKilled', True), ('Dead', True),
+                             ('Error', 'runtime failure'), ('StartedAt', '2026-11-18T06:46:41Z'),
+                             ('FinishedAt', None), ('FinishedAt', '0001-01-01T00:00:00Z')):
+            with self.subTest(field=field), self.assertRaises(BuildControlError):
+                frontend_exit(dict(row, State={**state, field: value}), mode, self.resume)
+        for key, value in (('RestartCount', 1), ('Id', '9' * 64), ('NetworkSettings', None),
+                           ('NetworkSettings', {'Ports': {'8082/tcp': ['other']}}),
+                           ('NetworkSettings', {'Ports': {}, 'Networks': {'net': {'EndpointID': 'live'}}})):
+            with self.subTest(field=key), self.assertRaises(BuildControlError):
+                frontend_exit(dict(row, **{key: value}), mode, self.resume)
+        for wrong in ('drained-worker-cgroup-deferred', 'empty-gpu-probe'):
+            with self.assertRaises(BuildControlError):
+                frontend_exit(row, wrong, self.resume)
+        with self.assertRaises(BuildControlError):
+            frontend_exit(row, mode, dict(self.resume, phase='resume'))
+
+    def test_preserved_frontend_never_receives_stop_and_must_match_afterward(self):
+        from unittest.mock import patch
+        import docker_volume_preowner_probe_stop as probe
+        self._configure_timed_out_iteration()
+        row = self._exited_frontend()
+        state = row['State']
+        with patch.object(probe, 'docker_capture') as docker, \
+                patch.object(probe, 'fingerprint', return_value='digest'), \
+                patch.object(probe, 'inspect_container', return_value=row) as inspect:
+            probe.stop_or_verify('frontend', row, state['FinishedAt'])
+            inspect.assert_called_once_with(row['Id'])
+            for change in ({'Running': True}, {'ExitCode': 1}, {'FinishedAt': '2026-11-18T06:47:05Z'}):
+                inspect.return_value = dict(row, State={**state, **change})
+                with self.assertRaises(BuildControlError):
+                    probe.stop_or_verify('frontend', row, state['FinishedAt'])
+            docker.assert_not_called()
+
     def test_only_exact_failed_gpu_iteration_after_successful_development_is_eligible(self):
         self._configure_timed_out_iteration()
         self.assertEqual(self.validate(), 'drained-gpu-timeout')

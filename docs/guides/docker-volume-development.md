@@ -287,8 +287,14 @@ just docker-dev-stop-iteration-gpu-timeout "$attempt" "$iteration_attempt" "$con
 Procedura wymaga obu pierwotnych kontenerów, tego samego zakończonego
 procesu co w zapisie restartu i dokładnego powodu awarii w diagnostyce API.
 Odrzuca start ze skryptem, aktywną sesję, zadania oraz rezerwacje.
+Jeżeli oryginalny frontend zakończył pracę z kodem 0 bez restartu,
+kontroler wymaga odłączonego portu i interfejsu sieciowego. W planie
+zapisuje chwilę zakończenia i weryfikuje ją po zatrzymaniu backendu.
+W tym wariancie nie wysyła sygnału do frontendu. Zmiana stanu wymaga
+nowego podglądu przed wysłaniem pierwszego sygnału.
+
 Po sprawdzeniu planu powtórz polecenie z końcowymi argumentami
-`true "$plan_sha256"`. Kontroler ponownie sprawdzi plan, zatrzyma obie
+`true "$plan_sha256"`. Kontroler ponownie sprawdzi plan, zatrzyma działające
 usługi i porówna stan właściciela, konfigurację, przyczynę awarii oraz
 rejestr rezerwacji z podglądem. Dopiero po `stopped-confirmed` uruchom
 `just docker-dev "$PWD" "$port"` z tym samym profilem urządzeń.

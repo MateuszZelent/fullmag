@@ -435,6 +435,34 @@ def service_pin(actual):
             'started_at': actual['State']['StartedAt'], 'fingerprint': fingerprint(actual)}
 
 
+def clean_exit_time(row):
+    from docker_volume_development_interrupted import _docker_timestamp_ns
+    state = row['State']
+    require(state.get('Status') == 'exited' and state.get('Error') == ''
+            and all(state.get(key) is False for key in ('Running', 'Paused', 'Restarting', 'OOMKilled', 'Dead'))
+            and all(type(x) is int and x == 0 for x in (state.get('Pid'), state.get('ExitCode'), row.get('RestartCount'))),
+            'frontend is not a clean, unrestarted exit')
+    net = row.get('NetworkSettings')
+    require(isinstance(net, dict) and net.get('Ports') == {} and isinstance(net.get('Networks'), dict)
+            and all(isinstance(endpoint, dict) and endpoint.get('EndpointID') == ''
+                    for endpoint in net['Networks'].values()),
+            'exited frontend retains a network endpoint')
+    require(isinstance(state.get('StartedAt'), str) and isinstance(state.get('FinishedAt'), str)
+            and _docker_timestamp_ns(state['FinishedAt']) > _docker_timestamp_ns(state['StartedAt']),
+            'frontend exit did not follow its pinned start')
+    return state['FinishedAt']
+
+
+def frontend_exit(row, mode, origin):
+    if row['State'].get('Running') is True:
+        return None
+    require(mode == 'drained-gpu-timeout' and origin['phase'] == 'iteration'
+            and origin['frontend_container'] == row['Id']
+            and origin['frontend_started_at'] == row['State'].get('StartedAt'),
+            'expected a running or pinned, cleanly exited frontend')
+    return clean_exit_time(row)
+
+
 def assert_consumers(control, operation, ids):
     from docker_volume_unclaimed_cancellation import _project_container_ids, _volume_consumer_ids
     helper = control._assert_live_operation_helper(operation)
@@ -473,11 +501,13 @@ def collect(control, args, selected, operation):
         require(all(resume[role + '_container'] == ids[role] for role in ids),
                 'iteration service identity differs from live Compose')
     actual = {role: inspect_container(identifier) for role, identifier in ids.items()}
+    exited_at = frontend_exit(actual['frontend'], mode, resume)
     for role, row in actual.items():
         validate_source_labels(row, control.identity)
         state = row['State']
         require(row['Image'] == document['services'][role]['image']
-                and state.get('Running') is True and state.get('OOMKilled') is False
+                and (state.get('Running') is True or (role == 'frontend' and exited_at is not None))
+                and state.get('OOMKilled') is False
                 and state.get('Restarting') is False
                 and state.get('StartedAt') == resume[role + '_started_at'], 'service incarnation differs')
         images = json.loads(docker_capture('image', 'inspect', row['Image']).stdout)
@@ -489,7 +519,7 @@ def collect(control, args, selected, operation):
                 and mounts[target].get('Name') == control.volume
                 for target in ('/build', '/opt/fullmag/control', '/opt/fullmag/runtime-control', '/host-ledger')),
             'private native/build/control mounts differ')
-    _validate_network(actual, ids, control.project)
+    _validate_network(actual, ids, control.project, allow_stopped_frontend=exited_at is not None)
     assert_consumers(control, operation, ids)
     live_probe = (drained_probe if mode in DRAINED_REASONS else gpu_probe)(mode, live=True)
     result = docker_capture('exec', ids['backend'], 'python3', '-I', '-B', '-c', live_probe, timeout=60)
@@ -517,6 +547,8 @@ def collect(control, args, selected, operation):
             'admission': admission, 'guest': guest,
             'controller_sha256': sha(Path(__file__).read_bytes()),
             'probe_sha256': sha(live_probe.encode()), 'native_drained': False}
+    if exited_at is not None:
+        plan['frontend_exited_at'] = exited_at
     return plan, actual
 
 
@@ -549,6 +581,22 @@ def verify_preserved(control, backend, expected, *, mode='empty-gpu-probe'):
     require(result.returncode == 0, 'read-only preservation probe failed')
     require(json.loads(result.stdout) == expected,
             'preserved native control/fence/ledger differs from the live diagnostic')
+
+
+def stop_or_verify(role, original, frontend_exited_at):
+    if role == 'frontend' and frontend_exited_at is not None:
+        after = inspect_container(original['Id'])
+        require(service_pin(after) == service_pin(original)
+                and clean_exit_time(after) == frontend_exited_at,
+                'previously exited frontend changed')
+        return
+    docker_capture('stop', '--time', '-1', original['Id'], timeout=60)
+    after = inspect_container(original['Id'])
+    state = after['State']
+    require(service_pin(after) == service_pin(original)
+            and state.get('Running') is False and state.get('Pid') == 0
+            and state.get('ExitCode') in ({0} if role == 'backend' else {0, 143})
+            and state.get('OOMKilled') is False, 'graceful stop is not confirmed')
 
 
 def stop(args):
@@ -597,14 +645,7 @@ def stop(args):
         control.write(journal_path, journal)
         operation['daemon_pending'] = True
         for role in ('backend', 'frontend'):
-            original = actual[role]
-            docker_capture('stop', '--time', '-1', original['Id'], timeout=60)
-            after = inspect_container(original['Id'])
-            state = after['State']
-            require(service_pin(after) == service_pin(original)
-                    and state.get('Running') is False and state.get('Pid') == 0
-                    and state.get('ExitCode') in ({0} if role == 'backend' else {0, 143})
-                    and state.get('OOMKilled') is False, 'graceful stop is not confirmed')
+            stop_or_verify(role, actual[role], plan.get('frontend_exited_at'))
         verify_preserved(control, actual['backend'], plan['guest']['preserved'], mode=plan['mode'])
         journal.update(state='stopped-confirmed', data_preserved=True)
         control.write(journal_path, journal)
