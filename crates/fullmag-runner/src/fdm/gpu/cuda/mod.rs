@@ -37,6 +37,17 @@ pub(crate) fn canonical_fdm_time(plan: &fullmag_ir::FdmPlanIR, solver_time_s: f6
     // At small positive origins, adding the origin back to the rounded
     // interval may land one representable number to either side of a pulse.
     // For a boundary within [start, 2*start] subtraction is exact.
+    if start > 0.0 && solver_time_s > start {
+        if let Some(expression) = &plan.slonczewski_time_expression {
+            let edges = &expression.event_times_s;
+            let i = edges.partition_point(|&event| event - start < solver_time_s);
+            if let Some(&edge) = edges.get(i) {
+                if edge - start == solver_time_s {
+                    return edge;
+                }
+            }
+        }
+    }
     if start > 0.0 && solver_time_s > start
         && crate::schedules::FieldScheduleClock::for_fdm(plan).is_mechanical()
     {

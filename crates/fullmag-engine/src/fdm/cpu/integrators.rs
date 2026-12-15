@@ -1412,6 +1412,20 @@ impl ExchangeLlgProblem {
         })
     }
 
+    /// On a one-ULP interval an interior stage can round onto either edge.
+    /// Use the value approached from *inside* the current integration step.
+    fn rk45_interior_time(&self, start: f64, dt: f64, evaluation: f64) -> FieldTime {
+        if evaluation == start {
+            return FieldTime::outgoing(start);
+        }
+        let end = self.step_end_time(start, dt);
+        if evaluation >= end && end > start {
+            FieldTime::incoming(end)
+        } else {
+            evaluation.into()
+        }
+    }
+
     /// The scheduler splits mechanical steps at pulse edges. Sample only
     /// incoming endpoint derivatives from the left. Accepted fields use the
     /// exact time, and the next step starts with the newly switched source.
@@ -2753,18 +2767,19 @@ impl ExchangeLlgProblem {
                 }
             }
             self.restore_frozen_reference(&mut bufs.m_stage[..n]);
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (1.0 / 5.0) * dt);
             self.effective_field_into_ws_at_time(
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                t0 + (1.0 / 5.0) * dt,
+                stage_time,
             );
             self.llg_rhs_from_fields_with_direct_torques_at_time_into(
                 &bufs.m_stage[..n],
                 &bufs.h_eff[..n],
                 &mut bufs.k[1][..n],
-                t0 + (1.0 / 5.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -2793,18 +2808,19 @@ impl ExchangeLlgProblem {
                 }
             }
             self.restore_frozen_reference(&mut bufs.m_stage[..n]);
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (3.0 / 10.0) * dt);
             self.effective_field_into_ws_at_time(
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                t0 + (3.0 / 10.0) * dt,
+                stage_time,
             );
             self.llg_rhs_from_fields_with_direct_torques_at_time_into(
                 &bufs.m_stage[..n],
                 &bufs.h_eff[..n],
                 &mut bufs.k[2][..n],
-                t0 + (3.0 / 10.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -2839,18 +2855,19 @@ impl ExchangeLlgProblem {
                 }
             }
             self.restore_frozen_reference(&mut bufs.m_stage[..n]);
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (4.0 / 5.0) * dt);
             self.effective_field_into_ws_at_time(
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                t0 + (4.0 / 5.0) * dt,
+                stage_time,
             );
             self.llg_rhs_from_fields_with_direct_torques_at_time_into(
                 &bufs.m_stage[..n],
                 &bufs.h_eff[..n],
                 &mut bufs.k[3][..n],
-                t0 + (4.0 / 5.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -2896,18 +2913,19 @@ impl ExchangeLlgProblem {
                 }
             }
             self.restore_frozen_reference(&mut bufs.m_stage[..n]);
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (8.0 / 9.0) * dt);
             self.effective_field_into_ws_at_time(
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                t0 + (8.0 / 9.0) * dt,
+                stage_time,
             );
             self.llg_rhs_from_fields_with_direct_torques_at_time_into(
                 &bufs.m_stage[..n],
                 &bufs.h_eff[..n],
                 &mut bufs.k[4][..n],
-                t0 + (8.0 / 9.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -3209,18 +3227,19 @@ impl ExchangeLlgProblem {
                     bufs.soa.m0.z[i] + dt * A21 * bufs.soa.k[0].z[i],
                 ])
             })?;
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (1.0 / 5.0) * dt);
             self.effective_field_into_soa_ws_at_time(
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + (1.0 / 5.0) * dt,
+                stage_time,
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
                 &bufs.soa.h_eff,
                 &mut bufs.soa.k[1],
-                t0 + (1.0 / 5.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -3231,18 +3250,19 @@ impl ExchangeLlgProblem {
                     bufs.soa.m0.z[i] + dt * (A31 * bufs.soa.k[0].z[i] + A32 * bufs.soa.k[1].z[i]),
                 ])
             })?;
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (3.0 / 10.0) * dt);
             self.effective_field_into_soa_ws_at_time(
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + (3.0 / 10.0) * dt,
+                stage_time,
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
                 &bufs.soa.h_eff,
                 &mut bufs.soa.k[2],
-                t0 + (3.0 / 10.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -3262,18 +3282,19 @@ impl ExchangeLlgProblem {
                             + A43 * bufs.soa.k[2].z[i]),
                 ])
             })?;
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (4.0 / 5.0) * dt);
             self.effective_field_into_soa_ws_at_time(
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + (4.0 / 5.0) * dt,
+                stage_time,
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
                 &bufs.soa.h_eff,
                 &mut bufs.soa.k[3],
-                t0 + (4.0 / 5.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -3296,18 +3317,19 @@ impl ExchangeLlgProblem {
                             + A54 * bufs.soa.k[3].z[i]),
                 ])
             })?;
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (8.0 / 9.0) * dt);
             self.effective_field_into_soa_ws_at_time(
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + (8.0 / 9.0) * dt,
+                stage_time,
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
                 &bufs.soa.h_eff,
                 &mut bufs.soa.k[4],
-                t0 + (8.0 / 9.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -4171,18 +4193,19 @@ impl ExchangeLlgProblem {
                     bufs.soa.m0.z[i] + dt * A21 * bufs.soa.k[0].z[i],
                 ])
             })?;
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (1.0 / 5.0) * dt);
             self.effective_field_into_soa_ws_at_time(
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + (1.0 / 5.0) * dt,
+                stage_time,
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
                 &bufs.soa.h_eff,
                 &mut bufs.soa.k[1],
-                t0 + (1.0 / 5.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -4193,18 +4216,19 @@ impl ExchangeLlgProblem {
                     bufs.soa.m0.z[i] + dt * (A31 * bufs.soa.k[0].z[i] + A32 * bufs.soa.k[1].z[i]),
                 ])
             })?;
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (3.0 / 10.0) * dt);
             self.effective_field_into_soa_ws_at_time(
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + (3.0 / 10.0) * dt,
+                stage_time,
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
                 &bufs.soa.h_eff,
                 &mut bufs.soa.k[2],
-                t0 + (3.0 / 10.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -4224,18 +4248,19 @@ impl ExchangeLlgProblem {
                             + A43 * bufs.soa.k[2].z[i]),
                 ])
             })?;
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (4.0 / 5.0) * dt);
             self.effective_field_into_soa_ws_at_time(
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + (4.0 / 5.0) * dt,
+                stage_time,
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
                 &bufs.soa.h_eff,
                 &mut bufs.soa.k[3],
-                t0 + (4.0 / 5.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 
@@ -4258,18 +4283,19 @@ impl ExchangeLlgProblem {
                             + A54 * bufs.soa.k[3].z[i]),
                 ])
             })?;
+            let stage_time = self.rk45_interior_time(t0, dt, t0 + (8.0 / 9.0) * dt);
             self.effective_field_into_soa_ws_at_time(
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                t0 + (8.0 / 9.0) * dt,
+                stage_time,
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
                 &bufs.soa.h_eff,
                 &mut bufs.soa.k[4],
-                t0 + (8.0 / 9.0) * dt,
-                TimeEvaluationSide::Exact,
+                stage_time.seconds,
+                stage_time.side,
             )?;
             rhs_evals.record();
 

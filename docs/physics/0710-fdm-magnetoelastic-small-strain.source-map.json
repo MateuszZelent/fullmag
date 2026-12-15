@@ -280,6 +280,30 @@
       "responsibility": "Check signed continuous and gated currents in a coupled CPU step."
     },
     {
+      "id": "source-fdm-cpu-switch-test",
+      "path": "crates/fullmag-engine/src/fdm/shared/terms.rs",
+      "symbol": "current_limits_do_not_move_a_stage_across_a_nearby_event",
+      "responsibility": "Check time-expression samples on either side of a representable edge."
+    },
+    {
+      "id": "source-fdm-cpu-interior",
+      "path": "crates/fullmag-engine/src/fdm/cpu/integrators.rs",
+      "symbol": "rk45_interior_time",
+      "responsibility": "Select the value inside the RK45 interval when a fractional stage rounds to an edge."
+    },
+    {
+      "id": "source-fdm-cuda-current-edge",
+      "path": "backends/fdm/include/context.hpp",
+      "symbol": "context_slonczewski_time_factor",
+      "responsibility": "Compare current events and stages in the same local CUDA time frame."
+    },
+    {
+      "id": "source-fdm-cuda-current-edge-test",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
+      "symbol": "prescribed_cuda_does_not_apply_current_one_ulp_early",
+      "responsibility": "Compare a step ending at a current switch with the next step."
+    },
+    {
       "id": "source-fdm-gpu-incoming",
       "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
       "symbol": "context_uses_mechanical_grid",

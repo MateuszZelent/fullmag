@@ -280,26 +280,12 @@ static void copy_field_d2d(DeviceVectorField &dst, const DeviceVectorField &src,
  */
 
 static double slonczewski_time_factor(const Context &ctx, double evaluation_time, uint64_t stage_id) {
-    if (ctx.slonczewski_time_program.empty()) return 1.0;
-    double physical_time = ctx.slonczewski_time_origin_s + evaluation_time;
-    const double tolerance = 8.0 * DBL_EPSILON * std::abs(physical_time);
-    const auto upper = std::lower_bound(
-        ctx.slonczewski_time_events_s.begin(), ctx.slonczewski_time_events_s.end(),
-        physical_time);
-    auto event = upper;
-    if (upper != ctx.slonczewski_time_events_s.begin()) {
-        const auto previous = upper - 1;
-        if (upper == ctx.slonczewski_time_events_s.end() ||
-            std::abs(*previous - physical_time) <= std::abs(*upper - physical_time)) {
-            event = previous;
-        }
-    }
-    if (event != ctx.slonczewski_time_events_s.end() && std::abs(*event - physical_time) <= tolerance) {
-        if (stage_id == 1) physical_time = std::nextafter(*event, INFINITY);
-        if (stage_id == 6 || stage_id == 7) physical_time = std::nextafter(*event, -INFINITY);
-    }
-    return fullmag_time_expression_eval(
-        ctx.slonczewski_time_program.data(), ctx.slonczewski_time_program.size(), physical_time);
+    // Integration stops at the next event. A fractional stage rounded
+    // onto either endpoint must see the current inside this interval.
+    const auto limit = stage_id == 1 || (stage_id < 6 && evaluation_time == ctx.current_time)
+        ? SlonczewskiEventLimit::RightLimit
+        : SlonczewskiEventLimit::LeftLimit;
+    return context_slonczewski_time_factor(ctx, evaluation_time, limit);
 }
 
 static bool compute_rhs_into(Context &ctx, DeviceVectorField &rhs_out,

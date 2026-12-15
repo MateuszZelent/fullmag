@@ -2769,6 +2769,17 @@ enum class SlonczewskiEventLimit {
     LeftLimit,
 };
 
+// Compare against the same stage-local projection used by the scheduler.
+// Adding the origin back can round a distinct substep onto a switch.
+inline double next_local_current_event(const Context &ctx, double start) {
+    const auto &events = ctx.slonczewski_time_events_s;
+    const double origin = ctx.slonczewski_time_origin_s;
+    const auto next = std::upper_bound(
+        events.begin(), events.end(), start,
+        [origin](double t, double event) { return t < event - origin; });
+    return next != events.end() ? *next - origin : INFINITY;
+}
+
 inline double context_slonczewski_time_factor(
     const Context &ctx,
     double evaluation_time,
@@ -2776,29 +2787,23 @@ inline double context_slonczewski_time_factor(
 {
     if (ctx.slonczewski_time_program.empty()) return 1.0;
     double physical_time = ctx.slonczewski_time_origin_s + evaluation_time;
-    if (event_limit != SlonczewskiEventLimit::None &&
-        !ctx.slonczewski_time_events_s.empty()) {
-        const double tolerance =
-            8.0 * std::numeric_limits<double>::epsilon() * std::abs(physical_time);
-        const auto upper = std::lower_bound(
-            ctx.slonczewski_time_events_s.begin(),
-            ctx.slonczewski_time_events_s.end(),
-            physical_time);
-        auto event = upper;
-        if (upper != ctx.slonczewski_time_events_s.begin()) {
-            const auto previous = upper - 1;
-            if (upper == ctx.slonczewski_time_events_s.end() ||
-                std::abs(*previous - physical_time) <= std::abs(*upper - physical_time)) {
-                event = previous;
-            }
-        }
-        if (event != ctx.slonczewski_time_events_s.end() &&
-            std::abs(*event - physical_time) <= tolerance) {
+    const auto &events = ctx.slonczewski_time_events_s;
+    if (!events.empty()) {
+        const double origin = ctx.slonczewski_time_origin_s;
+        const auto next = std::lower_bound(
+            events.begin(), events.end(), evaluation_time,
+            [origin](double event, double t) { return event - origin < t; });
+        if (next != events.end() && *next - origin == evaluation_time) {
+            physical_time = *next;
             if (event_limit == SlonczewskiEventLimit::RightLimit) {
-                physical_time = std::nextafter(*event, INFINITY);
+                physical_time = std::nextafter(*next, INFINITY);
             } else if (event_limit == SlonczewskiEventLimit::LeftLimit) {
-                physical_time = std::nextafter(*event, -INFINITY);
+                physical_time = std::nextafter(*next, -INFINITY);
             }
+        } else if (next != events.end() && *next == physical_time) {
+            physical_time = std::nextafter(physical_time, -INFINITY);
+        } else if (next != events.begin() && *(next - 1) == physical_time) {
+            physical_time = std::nextafter(physical_time, INFINITY);
         }
     }
     return fullmag_time_expression_eval(
@@ -2815,8 +2820,7 @@ inline bool context_stt_params_at_stage_time(
 {
     out_stt = stt_params_from_ctx(ctx);
     if (!ctx.slonczewski_time_program.empty()) {
-        out_stt.stt_cpp_pf *=
-            context_slonczewski_time_factor(ctx, evaluation_time, event_limit);
+        out_stt.stt_cpp_pf *= context_slonczewski_time_factor(ctx, evaluation_time, event_limit);
         if (!std::isfinite(out_stt.stt_cpp_pf)) {
             ctx.last_error =
                 "Slonczewski time expression produced a non-finite current at an RK stage";

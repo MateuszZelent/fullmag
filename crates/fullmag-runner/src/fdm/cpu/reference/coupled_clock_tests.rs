@@ -374,6 +374,15 @@ fn check_spin_torques(prescribed: bool) {
         event_times_s: vec![on, off],
     });
     check(&stt, 3, -rate * (off - on));
+    // The full representable step before the current starts has zero area,
+    // even when a fractional RK stage rounds to the right endpoint.
+    let mut before = stt.clone();
+    before.time_stage.start_time_s = on.next_down();
+    let interval = on - before.time_stage.start_time_s;
+    before.fixed_timestep = Some(interval);
+    let zero = execute_reference_fdm(&before, interval, &[], None, None).unwrap();
+    assert_eq!(zero.result.steps.last().unwrap().time, on);
+    assert_eq!(zero.result.final_magnetization, before.initial_magnetization);
     stt.slonczewski_active_mask = Some(vec![false]);
     check(&stt, 3, 0.0);
 

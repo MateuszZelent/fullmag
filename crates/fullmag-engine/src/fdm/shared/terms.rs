@@ -73,29 +73,20 @@ impl SlonczewskiTimeExpression {
                 "Slonczewski time expression received a non-finite physical time",
             ));
         }
-        let tolerance = 8.0 * f64::EPSILON * time_seconds.abs();
-        let lower = self.event_times_s.partition_point(|event| *event < time_seconds);
-        let before = lower
-            .checked_sub(1)
-            .and_then(|index| self.event_times_s.get(index));
-        let after = self.event_times_s.get(lower);
-        let event = match (before, after) {
-            (Some(before), Some(after)) => Some(if (time_seconds - *before).abs()
-                <= (time_seconds - *after).abs()
-            {
-                before
-            } else {
-                after
-            }),
-            (Some(before), None) => Some(before),
-            (None, Some(after)) => Some(after),
-            (None, None) => None,
-        }
-        .filter(|event| (**event - time_seconds).abs() <= tolerance);
-        let evaluation_time = match (event, side) {
-            (Some(event), TimeEvaluationSide::LeftLimit) => event.next_down(),
-            (Some(event), TimeEvaluationSide::RightLimit) => event.next_up(),
-            _ => time_seconds,
+        // Only a stage at the declared switch needs a one-sided value.
+        // A distinct time, even one representable number away, is physical.
+        let at_switch = || {
+            let i = self.event_times_s.partition_point(|&event| event < time_seconds);
+            self.event_times_s.get(i) == Some(&time_seconds)
+        };
+        let evaluation_time = if side != TimeEvaluationSide::Exact && at_switch() {
+            match side {
+                TimeEvaluationSide::LeftLimit => time_seconds.next_down(),
+                TimeEvaluationSide::RightLimit => time_seconds.next_up(),
+                TimeEvaluationSide::Exact => time_seconds,
+            }
+        } else {
+            time_seconds
         };
         let value = fullmag_expr::eval_time_program(&self.program.code, evaluation_time);
         if !value.is_finite() {
@@ -430,6 +421,23 @@ mod time_expression_tests {
             expression.evaluate(270.0e-9, TimeEvaluationSide::RightLimit).unwrap(),
             0.0,
         );
+    }
+
+    #[test]
+    fn current_limits_do_not_move_a_stage_across_a_nearby_event() {
+        let expression = SlonczewskiTimeExpression::compile(&pulse_expression()).unwrap();
+        for (edge, before, after) in [(70.0e-9_f64, 0.0, 1.0), (270.0e-9, 1.0, 0.0)] {
+            // k1 starts at a distinct instant before the switch. Conversely,
+            // k6 and k7 can end a distinct interval just after that switch.
+            assert_eq!(
+                expression.evaluate(edge.next_down(), TimeEvaluationSide::RightLimit).unwrap(),
+                before,
+            );
+            assert_eq!(
+                expression.evaluate(edge.next_up(), TimeEvaluationSide::LeftLimit).unwrap(),
+                after,
+            );
+        }
     }
 
     #[test]

@@ -1199,7 +1199,9 @@ fn cap_cuda_step_to_drive_event(
     proposed_dt_s: f64,
     drive_events_s: &[f64],
 ) -> f64 {
-    if FieldScheduleClock::for_fdm(plan).is_mechanical() {
+    if FieldScheduleClock::for_fdm(plan).is_mechanical()
+        || plan.slonczewski_time_expression.is_some()
+    {
         // The schedule contains both stage boundaries. The caller already
         // clipped to the original duration, which can retain more precision
         // than subtracting two rounded absolute times.

@@ -253,6 +253,13 @@ public:
 inline double context_step_end_time(
     const Context &ctx, double start, double dt, Context::MechanicalGrid *pending = nullptr)
 {
+    if (!ctx.slonczewski_time_events_s.empty()) {
+        const double next = next_local_current_event(ctx, start);
+        if (next - start == dt || start + dt == next) {
+            if (pending) *pending = {};
+            return next;
+        }
+    }
     if (!context_uses_mechanical_clock(ctx)) {
         return start + dt;
     }

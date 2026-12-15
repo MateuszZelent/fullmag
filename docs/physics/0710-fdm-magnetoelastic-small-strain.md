@@ -671,7 +671,17 @@ diagnostic leaves the spin trajectory unchanged. Do not convert them
 again as fields. Use the incoming and outgoing limits of a declared
 current event for the last and first stages, respectively. A sample at
 the exact event still uses the authored value. Pure damping relaxation
-excludes these drives. The RK45 paths with persistent or temporary
+excludes these drives.
+
+The side of a current event is selected only at the declared time.
+For example, the RK45 interval from the immediate predecessor of
+$t_\mathrm{on}$ to $t_\mathrm{on}$ has zero pulse area. All stages
+must see zero current, including those whose rounded times land on
+an endpoint. Project a CUDA event onto the local clock before
+comparing stage times. Forming the absolute sum first can round a
+distinct interior stage to the switch.
+
+The RK45 paths with persistent or temporary
 structure-of-arrays storage must evaluate the same current at all seven
 stages. This includes prescribed strain with no moving lattice.
 
@@ -880,6 +890,10 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `rk45_step_soa_state_buf_with_endpoint_policy` | Evaluate the current and field with the same Runge-Kutta stage times. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs` | `coupled_fdm_prescribed_strain_tracks_the_current_window` | Check the integrated current when the strain is prescribed. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs` | `coupled_fdm_direct_torques_advance_the_lattice_coupled_spin` | Check signed continuous and gated currents in a coupled CPU step. | `source` |
+| `crates/fullmag-engine/src/fdm/shared/terms.rs` | `current_limits_do_not_move_a_stage_across_a_nearby_event` | Check time-expression samples on either side of a representable edge. | `source` |
+| `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `rk45_interior_time` | Select the value inside the RK45 interval when a fractional stage rounds to an edge. | `source` |
+| `backends/fdm/include/context.hpp` | `context_slonczewski_time_factor` | Compare current events and stages in the same local CUDA time frame. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `prescribed_cuda_does_not_apply_current_one_ulp_early` | Compare a step ending at a current switch with the next step. | `source` |
 | `backends/fdm/gpu/cuda/integrators/fsal_policy.hpp` | `context_uses_mechanical_grid` | Identify fixed mechanical steps that advance the committed grid. | `source` |
 | `backends/fdm/gpu/cuda/runtime/context.cu` | `evaluate_regional_field_drive_host_multiplier` | Apply pulse limits to host-precomputed regional multipliers. | `source` |
 | `backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh` | `regional_field_drive_multiplier` | Apply the same limits beyond the precomputed drive capacity. | `source` |

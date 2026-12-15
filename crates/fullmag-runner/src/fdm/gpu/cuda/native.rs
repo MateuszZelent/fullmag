@@ -6772,6 +6772,53 @@ mod tests {
     }
 
     #[test]
+    fn prescribed_cuda_does_not_apply_current_one_ulp_early() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping prescribed current edge test: CUDA is unavailable");
+            return;
+        }
+        let on = 1.0e-9_f64;
+        let start = on.next_down();
+        let h = on - start;
+        let mut plan = prescribed_adaptive_plan(ExecutionPrecision::Double, h);
+        plan.fixed_timestep = Some(h);
+        plan.adaptive_timestep = None;
+        plan.time_stage.start_time_s = start;
+        plan.material.damping = 0.0;
+        plan.static_external_field_xyz = None;
+        plan.mel_uniform_strain = Some([0.0; 6]);
+        plan.current_density = Some([0.0, 0.0, 1.0e11]);
+        plan.stt_spin_polarization = Some([0.0, 1.0, 0.0]);
+        plan.stt_degree = Some(0.4);
+        plan.stt_lambda = Some(1.0);
+        plan.stt_thickness = Some(plan.cell_size[2]);
+        plan.slonczewski_formula_version = Some("slonczewski.fullmag.v2".into());
+        plan.slonczewski_stack_normal = Some([0.0, 0.0, 1.0]);
+        plan.slonczewski_active_mask = Some(vec![true; 9]);
+        plan.slonczewski_time_expression = Some(fullmag_ir::TimeExpressionIR {
+            source: "heaviside(t - t_on)".into(),
+            constants: [("t_on".into(), on)].into_iter().collect(),
+            event_times_s: vec![on],
+        });
+        let mut backend = NativeFdmBackend::create(&plan).unwrap();
+        assert_eq!(backend.step(h).unwrap().time, h);
+        assert_eq!(backend.copy_m(9).unwrap(), plan.initial_magnetization);
+        assert_eq!(backend.step(h).unwrap().time, 2.0 * h);
+        assert!(backend.copy_m(9).unwrap().iter().all(|v| v[1] < 0.0));
+
+        // Now let the *local* clock itself reach the predecessor. k4 and k5
+        // round to the event even before adding the physical offset.
+        plan.time_stage.start_time_s = 0.0;
+        plan.fixed_timestep = Some(start);
+        let mut local = NativeFdmBackend::create(&plan).unwrap();
+        assert_eq!(local.step(start).unwrap().time, start);
+        assert_eq!(local.step(h).unwrap().time, on);
+        assert_eq!(local.copy_m(9).unwrap(), plan.initial_magnetization);
+        assert_eq!(local.step(h).unwrap().time, on.next_up());
+        assert!(local.copy_m(9).unwrap().iter().all(|v| v[1] < 0.0));
+    }
+
+    #[test]
     fn prescribed_pulse_commits_the_full_rotation_on_cuda() {
         if !single_layer_cuda_available() {
             eprintln!("skipping prescribed pulse test: CUDA is unavailable");

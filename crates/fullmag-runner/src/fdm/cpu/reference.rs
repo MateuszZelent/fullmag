@@ -2721,7 +2721,9 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             };
             // Preserve the actual physical instant when the rounded interval
             // cannot reproduce it by addition. Periodic samples are not events.
-            let mechanical_event = if mechanical_clock && spin_transport.is_none() {
+            let exact_drive_clock = spin_transport.is_none()
+                && (mechanical_clock || plan.slonczewski_time_expression.is_some());
+            let mechanical_event = if exact_drive_clock {
                 time_events.next_after(step_start_time_s)
             } else {
                 None
@@ -2729,7 +2731,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             problem.set_next_mechanical_event(mechanical_event);
             let dt_step = transport_step_end.map_or_else(
                 || {
-                    if mechanical_clock && spin_transport.is_none() {
+                    if exact_drive_clock {
                         let proposed = dt.min(remaining);
                         return mechanical_event.map_or(proposed, |t| proposed.min(t - step_start_time_s));
                     }
