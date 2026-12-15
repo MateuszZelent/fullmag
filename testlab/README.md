@@ -9,6 +9,11 @@ obowiązuje czas badania `timeout_s`. Ponowne odpytywanie o stan lub kolejne
 żądanie przygotowania w tej samej próbie nie odnawia limitu. Operator może
 anulować próbę również podczas przygotowania.
 
+Jeśli przygotowanie zakończy się po anulowaniu lub błędzie etapu budowania,
+Hub sprawdzi właściciela środowiska, commit i stan wykonania. Gdy obliczenia
+nie ruszyły i zwolniono rezerwacje, Hub zleci provisionerowi sprzątanie
+tej próby. Status i historia próby pozostaną bez zmian.
+
 ## Tryby wdrożenia
 
 1. **Centralny Hub natywnie na Windows (zalecane dla zespołu)**:

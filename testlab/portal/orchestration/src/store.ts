@@ -1442,6 +1442,41 @@ function mapProvisionJobRow(row: Record<string, unknown>): ProvisionJobRecord {
   };
 }
 
+// A checkout may finish after the worker stopped polling. Trust only the exact
+// slot, network and workspace recorded by its provisioner, never an arbitrary
+// target from a different owner. The provisioner rechecks live references.
+function lateSolverCleanupPayload(row: Record<string, unknown>): Record<string, unknown> | null {
+  const slot = mapProvisionSlotRow(row);
+  const id = slot.leased_attempt_id;
+  const sha = slot.current_commit_sha;
+  const project = slot.compose_project;
+  const req = parsePlainJsonObject(row.payload_json);
+  const res = parsePlainJsonObjectOrNull(row.result_json);
+  if (!id || !/^att_[a-zA-Z0-9_-]{1,44}$/.test(id) || !sha || !/^[a-f0-9]{40}$/.test(sha)) return null;
+  if (!/^valid-slot-[1-6]$/.test(slot.slot_id) ||
+      !new RegExp(`^fullmag-worktree-${slot.slot_id}-[a-f0-9]{16}$`).test(project)) return null;
+  if ((req.mode !== "reuse_or_build" && req.mode !== "rebuild") || req.needs_frontend !== false ||
+      req.recorder_session_id != null || req.target_commit !== sha ||
+      !row.claimed_by_worker_id || req.worker_id !== row.claimed_by_worker_id) return null;
+  if (!res || res.slot_id !== slot.slot_id || res.compose_project !== project || res.commit_sha !== sha ||
+      res.backend_container !== `${project}-backend-1` || res.ephemeral_dir !== `/tmp/testlab-ephemeral-${id}` ||
+      (res.attached_network !== `${project}_fullmag` && res.attached_network !== `${project}_default`) ||
+      typeof res.attached_container !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/.test(res.attached_container)) {
+    return null;
+  }
+  return {
+    mode: "cleanup",
+    reason: "LATE_SOLVER_CHECKOUT",
+    worker_id: req.worker_id,
+    checkout_id: slot.slot_id,
+    needs_frontend: false,
+    backend_container: res.backend_container,
+    ephemeral_dir: res.ephemeral_dir,
+    attached_network: res.attached_network,
+    attached_container: res.attached_container,
+  };
+}
+
 function mapProvisionSlotRow(row: Record<string, unknown>): ProvisionSlotRecord {
   return {
     node_id: String(row.node_id),
@@ -21309,6 +21344,48 @@ export class TestLabStore {
       return null;
     }
     return null;
+  }
+
+  enqueueLateSolverCheckoutCleanup(): void {
+    this.runInTransaction(() => {
+      // Start with the small slot registry, not the history of failed runs.
+      // Checking all three durable records on each tick handles any arrival order
+      // (including Hub restarts). Any other job fences execution or prior cleanup.
+      const rows = this.db.prepare(
+        `SELECT s.*, a.claimed_by_worker_id, j.payload_json, j.result_json
+           FROM provision_slots s
+          CROSS JOIN run_attempts a ON a.attempt_id = s.leased_attempt_id
+          CROSS JOIN provision_jobs j INDEXED BY idx_provision_jobs_attempt ON j.attempt_id = a.attempt_id
+          WHERE s.state = 'leased' AND s.leased_recorder_session_id IS NULL
+            AND a.mode = 'solver_headless' AND a.status IN ('failed', 'cancelled')
+            AND a.allocated_node_id = s.node_id AND a.requested_commit_sha = s.current_commit_sha
+            AND a.target_execution_id IS NULL AND a.lease_token IS NULL
+            AND j.node_id = s.node_id AND j.requested_commit_sha = s.current_commit_sha
+            AND j.lane = 'build_up' AND j.status = 'completed'
+            AND (j.slot_id IS NULL OR j.slot_id = s.slot_id)
+            AND EXISTS (SELECT 1 FROM attempt_stages b WHERE b.attempt_id = a.attempt_id
+                         AND b.stage_key = 'checkout_build' AND b.status IN ('failed', 'cancelled'))
+            AND EXISTS (SELECT 1 FROM attempt_stages e WHERE e.attempt_id = a.attempt_id
+                         AND e.stage_key = 'execution' AND e.status = 'skipped')
+            AND NOT EXISTS (SELECT 1 FROM resource_reservations r
+                             WHERE r.attempt_id = a.attempt_id AND r.status <> 'released')
+            AND NOT EXISTS (SELECT 1 FROM provision_jobs p
+                             WHERE p.attempt_id = a.attempt_id AND p.job_id <> j.job_id)`,
+      ).all() as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        const payload = lateSolverCleanupPayload(row);
+        if (!payload) continue;
+        this.enqueueProvisionJob({
+          attempt_id: String(row.leased_attempt_id),
+          node_id: String(row.node_id),
+          lane: "cleanup",
+          priority: 100,
+          slot_id: String(row.slot_id),
+          requested_commit_sha: String(row.current_commit_sha),
+          payload,
+        });
+      }
+    });
   }
 
   expireStaleProvisionLeases(referenceNowIso?: string): {

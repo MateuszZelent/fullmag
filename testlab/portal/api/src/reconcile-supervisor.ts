@@ -255,6 +255,7 @@ export class ReconcileSupervisorLoop {
   private async runTickInternal(referenceNowIso?: string): Promise<ReconcileSupervisorTickResult> {
     this.store.transitionExpiredLeasesToReconciling(referenceNowIso);
     const expiredProvision = this.store.expireStaleProvisionLeases(referenceNowIso);
+    this.store.enqueueLateSolverCheckoutCleanup();
 
     let dispatchedReconcileJobs = expiredProvision.spawned_reconcile_jobs.length;
     let alertsSent = 0;
