@@ -60,7 +60,7 @@ describe("ConnectRemoteBackendDialog MicroLab opt-in", () => {
     microLabModule.setEnabled(true);
     const client = {
       available: () => true,
-      resumeTarget: () => null,
+      resumeTarget: () => null, deviceLogin: vi.fn(),
       signIn: vi.fn(), signOut: vi.fn(), check: vi.fn(),
       workspace: vi.fn(), queue: vi.fn(), chunk: vi.fn(),
     };

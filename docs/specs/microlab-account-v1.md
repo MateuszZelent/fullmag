@@ -17,6 +17,41 @@
    i sam token CLI pozostają bez zmian. Token można unieważnić w ustawieniach MicroLabu.
    Jeżeli token trafił do rozmowy, logu lub zrzutu ekranu, unieważnij go i utwórz nowy.
 
+## Zapamiętanie konta w lokalnych buildach Windows i WSL
+
+Logowanie z pola w aplikacji działa w bieżącym API. Żeby nowe lokalne buildy
+korzystały ze wspólnego tokenu, uruchom w katalogu działającego Fullmaga
+`just microlab-login`. Wklej nowy token do ukrytego monitu terminala.
+Polecenie weryfikuje go przez API tego checkoutu. Po powodzeniu włącz moduł
+w ustawieniach i odśwież okno. Na kolejnym porcie wystarczy włączenie modułu.
+Korzystaj z tej opcji wyłącznie na prywatnym komputerze i z zaufanymi źródłami.
+
+Windows PowerShell używa DPAPI w zakresie `CurrentUser`. Plik
+`%LOCALAPPDATA%\Fullmag\MicroLab\cli-token-v1.dpapi` jest wspólny dla sesji
+Windows i WSL uruchomionych z tego samego konta Windows. Procesy działające
+z jego uprawnieniami mogą odszyfrować plik. WSL wymaga obsługi programów Windows.
+Przy braku DPAPI pozostaje formularz w aplikacji.
+
+Po zapamiętaniu konta uruchomienie lokalnego interfejsu przez `just docker-dev`
+próbuje zalogować nowy backend, także przed otwarciem przeglądarki. Uruchomienie
+w trybie headless pomija logowanie na komputerze.
+Launcher sprawdza lokalny endpoint Dockera oraz tożsamość zarejestrowanej
+grupy i jej uruchomionych usług. Podaje token przez standardowe wejście
+procesu wewnątrz backendu. Kod każdego uruchamianego checkoutu otrzymuje
+dostęp do tokenu. Token nie trafia do argumentów, zmiennych środowiska,
+konfiguracji Compose ani wolumenu. Backend zachowuje JWT w pamięci, a w
+prywatnym dla kontenera `/dev/shm` pozostają tylko numer portu i identyfikator
+sesji. Po uruchomieniu modułu klient z tego samego lokalnego adresu i portu
+może wznowić logowanie, jeśli MicroLab potwierdzi ważność konta. Przy zmianie
+konta Fullmag odrzuca zapisane karty poprzedniej osoby.
+
+**Sign out** usuwa bieżące logowanie w tym backendzie, także dla okien
+używających jego identyfikatora. Odświeżenie nie loguje ponownie. Wygaśnięcie
+dostępu wymaga zalogowania. Nowy backend może ponownie użyć zapamiętanego
+tokenu. Żeby to wyłączyć, uruchom `just microlab-forget` i wyloguj się
+w już działających instancjach. Unieważnienie tokenu CLI w MicroLabie
+to oddzielna operacja.
+
 ## Uruchamianie i wznawianie Remote
 
 1. Po włączeniu modułu wybierz **Remote** w Home lub **+ Remote** na pasku kart.
@@ -40,7 +75,8 @@
    komputerze i pod tym samym adresem lokalnego Fullmaga aplikacja ponownie
    sprawdzi konto, wróci do oczekiwania albo otworzy ostatni model. Wznowienie
    używa dotychczasowego zadania, bez ponownego zlecenia i bez tworzenia modelu.
-   Dostęp wymaga nadal działającej instancji lokalnego API i ważnego logowania.
+   Dostęp wymaga ważnego logowania. Po restarcie API potrzebne jest także
+   zapamiętane logowanie na tym komputerze i zgodność identyfikatora konta.
 6. **Disconnect** lub zamknięcie samej karty usuwa ją z listy do wznowienia.
    Aby wrócić, otwórz **Remote** i wybierz istniejące zadanie. Zatrzymanie
    zasobów przed limitem czasu wymaga zakończenia zadania w MicroLabie.
@@ -136,6 +172,7 @@ istniejące uwierzytelnienie API Fullmaga. Token CLI nie zastępuje wartości
 | Metoda | Co przekazuje klient | Co robi Fullmag |
 | --- | --- | --- |
 | `POST` | Obiekt JSON z jedynym polem `cli_token` | Wysyła token do `POST /api/v1/auth/cli-login`, następnie weryfikuje JWT przez `GET /api/v1/auth/me`. Zwraca `user_id`, `username`, `expires_at_ms` i losowy `session_handle`. |
+| `POST` | `{"device_login":true}` wyłącznie z lokalnego interfejsu DEV | Sprawdza przydzielony port, pochodzenie żądania i dostęp przez `auth/me`. Bez ważnego powiązania zwraca `204`. |
 | `GET` | Nagłówek `x-fullmag-microlab-session` z identyfikatorem logowania | Ponownie wywołuje `auth/me`, sprawdza tożsamość oraz stan konta i zwraca dane konta bez identyfikatora logowania. |
 | `DELETE` | Ten sam nagłówek | Usuwa tylko wskazany wpis. Powtórzenie z poprawnie sformatowanym identyfikatorem zwraca `signed_out: true`. |
 
@@ -166,8 +203,8 @@ Limit wynosi 512 równoczesnych wpisów na router.
 ## Weryfikacja integracji
 
 - Przy wyłączonym module sprawdź HOME, paletę poleceń, Remote backend oraz
-  listę połączeń. Włączenie ma odsłonić zakładkę, a sama aktywacja nie powinna
-  powodować logowania ani pobierania danych. Wyłącz moduł z innej karty
+  listę połączeń. Włączenie ma odsłonić zakładkę. Bez zapamiętanego
+  logowania lokalna próba wznowienia ma zwrócić `204` bez wywołania MicroLabu. Wyłącz moduł z innej karty
   podczas odczytu. Sprawdź powrót do Overview i odrzucenie spóźnionej odpowiedzi.
 - W środowisku testowym użyj wydzielonego konta i osobnego, odwoływalnego tokenu.
   Porównaj nazwę konta po zalogowaniu z profilem MicroLabu.

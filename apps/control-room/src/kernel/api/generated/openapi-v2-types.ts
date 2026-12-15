@@ -1239,7 +1239,7 @@ export interface paths {
         /** Check the current MicroLab identity and access */
         get: operations["platform_get_platform_microlab_session"];
         put?: never;
-        /** Sign in to MicroLab with a CLI token */
+        /** Sign in to MicroLab with a CLI token or resume a local DEV login */
         post: operations["platform_post_platform_microlab_session"];
         /** Discard the Fullmag session without revoking the MicroLab CLI token */
         delete: operations["platform_delete_platform_microlab_session"];
@@ -32459,6 +32459,9 @@ export interface operations {
                 "application/json": {
                     /** Format: password */
                     cli_token: string;
+                } | {
+                    /** @enum {boolean} */
+                    device_login: true;
                 };
             };
         };
@@ -32480,7 +32483,14 @@ export interface operations {
                     };
                 };
             };
-            /** @description Invalid CLI token format */
+            /** @description No current device login for this local DEV origin */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid login request */
             400: {
                 headers: {
                     [name: string]: unknown;

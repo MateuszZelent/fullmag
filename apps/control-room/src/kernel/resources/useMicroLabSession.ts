@@ -24,6 +24,12 @@ const formatHint = "Enter the CLI token from MicroLab settings.";
 function failureMessage(error: unknown, operation: "login" | "check" | "workspace" = "login"): string {
   const checking = operation !== "login";
   if (error instanceof ControlRoomApiError) {
+    if (error.code === "API_UNAVAILABLE") {
+      return "The Fullmag API is unavailable. If Fullmag is starting, wait for it to finish, then reload this page.";
+    }
+    if (error.code === "microlab_upstream_unavailable" || error.code === "microlab_upstream_timeout") {
+      return "MicroLab is temporarily unavailable. Try again in a moment.";
+    }
     if (error.code === "unauthorized") return "Check your connection to the Fullmag API and try again.";
     if (error.code === "API_INSTANCE_MISMATCH") return "The Fullmag API restarted. Reopen Fullmag to sign in.";
     if (error.code === "microlab_two_fa_setup_required") {
@@ -157,22 +163,37 @@ class AccountSession {
     this.#publish({ ...signedOut, pending: "check" });
     const saved = await resume.read();
     if (revision !== this.#revision) return;
-    if (!saved) {
-      this.#publish(signedOut);
-      return;
-    }
     if (!microLabModule.getSnapshot()) {
       await resume.forget();
       return;
     }
     try {
-      const account = await this.client.check(saved.handle);
-      if (revision !== this.#revision) return;
-      if (account.user_id !== saved.userId || saved.expires <= Date.now()) {
-        this.#clear(expired);
+      if (saved) {
+        try {
+          const account = await this.client.check(saved.handle);
+          if (revision !== this.#revision) return;
+          if (account.user_id !== saved.userId || saved.expires <= Date.now()) {
+            this.#clear(expired);
+            return;
+          }
+          this.#accept(saved.handle, account, saved.tabs);
+          return;
+        } catch (error) {
+          if (revision !== this.#revision) return;
+          // A restarted local API has lost its handle registry. Never replace
+          // an upstream denial, logout or expiry with a fresh CLI exchange.
+          if (!(error instanceof ControlRoomApiError) || error.status !== 401 ||
+              error.code !== "microlab_session_invalid") throw error;
+        }
+      }
+      const account = await this.client.deviceLogin();
+      if (revision !== this.#revision || !microLabModule.getSnapshot()) return;
+      if (!account || (saved && (account.user_id !== saved.userId || saved.expires <= Date.now()))) {
+        if (saved) this.#clear(expired);
+        else this.#publish(signedOut);
         return;
       }
-      this.#accept(saved.handle, account, saved.tabs);
+      this.#accept(account.session_handle, account, saved?.tabs);
     } catch (error) {
       if (revision !== this.#revision) return;
       const message = failureMessage(error, "check");
@@ -222,7 +243,7 @@ class AccountSession {
   // Home and the launcher may be visible together. They share one poller.
   #viewers = 0;
   #timer?: ReturnType<typeof setInterval>;
-  #poll = () => {
+  #refreshVisible = () => {
     if (document.visibilityState === "hidden") return;
     void this.refreshWorkspace();
     // Pending connections have their own faster, tab-independent watcher.
@@ -232,13 +253,13 @@ class AccountSession {
   watchActivity() {
     if (++this.#viewers === 1) {
       void this.refreshActivity();
-      this.#timer = setInterval(this.#poll, 15_000);
-      document.addEventListener("visibilitychange", this.#poll);
+      this.#timer = setInterval(this.#refreshVisible, 15_000);
+      document.addEventListener("visibilitychange", this.#refreshVisible);
     }
     return () => {
       if (--this.#viewers === 0) {
         clearInterval(this.#timer);
-        document.removeEventListener("visibilitychange", this.#poll);
+        document.removeEventListener("visibilitychange", this.#refreshVisible);
       }
     };
   }

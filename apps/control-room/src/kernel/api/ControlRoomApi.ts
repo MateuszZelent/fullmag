@@ -2112,6 +2112,18 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       (typeof window !== "undefined" && window.location.protocol === "https:" &&
         sameApiOrigin(this.baseUrl, window.location.origin))
     ),
+    deviceLogin: async (): Promise<MicroLabLoginResource | null> => {
+      this.requireMicroLabTarget();
+      if (!this.allowLocalAuthoringPin || !isLoopbackApiBase(this.baseUrl) || typeof window === "undefined" ||
+          !sameApiOrigin(this.baseUrl, window.location.origin)) return null;
+      const result = await this.transport.POST(PLATFORM_MICROLAB_SESSION_PATH, {
+        body: { device_login: true },
+        cache: "no-store",
+        redirect: "error",
+      });
+      this.requireApiInstanceCurrent();
+      return result.response.status === 204 ? null : readOpenApiResult<MicroLabLoginResource>(result);
+    },
     signIn: async (cliToken: string) => {
       this.requireMicroLabTarget();
       const result = await this.transport.POST(PLATFORM_MICROLAB_SESSION_PATH, {

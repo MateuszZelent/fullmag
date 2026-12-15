@@ -25,6 +25,29 @@ describe("MicroLab through the Fullmag API", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it("probes only an enabled same-origin loopback client for a device grant", async () => {
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(null, { status: 204, headers: { "x-api-contract-version": "1.0.0" } }));
+    const baseUrl = "http://127.0.0.1:3281";
+    vi.stubGlobal("window", { location: new URL(baseUrl) });
+    try {
+      const current = new ControlRoomApi({ baseUrl, fetchImpl });
+      const foreign = new ControlRoomApi({ baseUrl: "http://127.0.0.1:3282", fetchImpl, allowLocalAuthoringPin: true });
+      await expect(foreign.microLab.deviceLogin()).resolves.toBeNull();
+      microLabModule.setEnabled(false);
+      await expect(current.microLab.deviceLogin()).rejects.toMatchObject({ status: 403 });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      microLabModule.setEnabled(true);
+      await expect(current.microLab.deviceLogin()).resolves.toBeNull();
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      const [, init] = fetchImpl.mock.calls[0]!;
+      expect(init?.method).toBe("POST");
+      expect(await new Response(init?.body).json()).toEqual({ device_login: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps Fullmag auth separate and sends only the handle after login", async () => {
     const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
       const result = init?.method === "POST"

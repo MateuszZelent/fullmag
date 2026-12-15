@@ -69597,19 +69597,38 @@
           "content": {
             "application/json": {
               "schema": {
-                "additionalProperties": false,
-                "properties": {
-                  "cli_token": {
-                    "format": "password",
-                    "pattern": "^[A-Za-z0-9_-]{16,512}$",
-                    "type": "string",
-                    "writeOnly": true
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "cli_token": {
+                        "format": "password",
+                        "pattern": "^[A-Za-z0-9_-]{16,512}$",
+                        "type": "string",
+                        "writeOnly": true
+                      }
+                    },
+                    "required": [
+                      "cli_token"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "device_login": {
+                        "enum": [
+                          true
+                        ],
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "device_login"
+                    ],
+                    "type": "object"
                   }
-                },
-                "required": [
-                  "cli_token"
-                ],
-                "type": "object"
+                ]
               }
             }
           },
@@ -69649,8 +69668,11 @@
             },
             "description": "Verified identity and in-memory session handle"
           },
+          "204": {
+            "description": "No current device login for this local DEV origin"
+          },
           "400": {
-            "description": "Invalid CLI token format"
+            "description": "Invalid login request"
           },
           "401": {
             "content": {
@@ -69678,7 +69700,7 @@
             "description": "MicroLab timed out"
           }
         },
-        "summary": "Sign in to MicroLab with a CLI token",
+        "summary": "Sign in to MicroLab with a CLI token or resume a local DEV login",
         "tags": [
           "platform"
         ]

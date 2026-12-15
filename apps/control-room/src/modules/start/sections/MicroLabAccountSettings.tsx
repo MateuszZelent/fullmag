@@ -92,7 +92,8 @@ export function MicroLabAccountPanel({ client }: { readonly client: MicroLabClie
             </Button>
           </div>
           <p className="fm-start-account__note" id={`${id}-help`}>
-            Use a token from amucontainers.orion.zfns.eu.org. On this device, Remote tabs can reopen while your sign-in is valid. Sign out on shared computers.
+            Use a token from amucontainers.orion.zfns.eu.org. Remote tabs can reopen while your sign-in is valid.
+            {client.resumeTarget?.() && <> For all trusted Windows or WSL Docker builds, run <code>just microlab-login</code> in your terminal, then reload. Use <code>just microlab-forget</code> to remove the saved token.</>}
           </p>
         </form>
       )}

@@ -26,7 +26,7 @@ const workspace: MicroLabWorkspaceResource = {
 };
 function client() {
   return {
-    resumeTarget: () => null, queue: vi.fn(), chunk: vi.fn(),
+    resumeTarget: () => null, deviceLogin: vi.fn(), queue: vi.fn(), chunk: vi.fn(),
     available: () => true, signIn: vi.fn(async () => ({ ...identity(), session_handle: handle })),
     signOut: vi.fn(async () => undefined), check: vi.fn(async () => identity()),
     workspace: vi.fn(async () => workspace),
