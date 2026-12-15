@@ -1102,6 +1102,7 @@ export class SlotPoolManager {
           `fullmagvalid-${slot.slotId}`,
           "--remove-worktree",
           "--allow-unmerged",
+          "--remove-retired-control-volume",
         ],
         { cwd: this.mainRepo },
       );
@@ -1198,15 +1199,23 @@ export class SlotPoolManager {
     let frontendHttpOk = false;
     if (needsUi) {
       const frontendContainer = `${composeProject}-frontend-1`;
+      // Do not follow the `/` -> `/workspace` redirect here: following it triggers cold Next.js
+      // dev compilation of the full workspace bundle and times out short readiness probes.
       const pyFrontendProbe = [
-        "import urllib.request",
-        'with urllib.request.urlopen("http://127.0.0.1:8080/", timeout=5) as resp:',
+        "import http.client",
+        'conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=15)',
+        "try:",
+        '    conn.request("GET", "/", headers={"Host": "127.0.0.1:8080", "Connection": "close"})',
+        "    resp = conn.getresponse()",
+        "    resp.read(64)",
         "    print(resp.status)",
+        "finally:",
+        "    conn.close()",
       ].join("\n");
       const feProbe = await this.execCommand(
         "docker",
-        ["exec", frontendContainer, "python3", "-c", pyFrontendProbe],
-        { cwd: this.mainRepo, timeoutMs: 10_000 },
+        ["exec", frontendContainer, "/usr/local/bin/python3", "-c", pyFrontendProbe],
+        { cwd: this.mainRepo, timeoutMs: 20_000 },
       );
       const status = Number(feProbe.stdout.trim());
       frontendHttpOk = feProbe.exitCode === 0 && status >= 200 && status < 400;

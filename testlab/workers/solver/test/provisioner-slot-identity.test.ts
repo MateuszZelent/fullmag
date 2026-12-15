@@ -221,3 +221,24 @@ test("a failed identity lookup on restart preserves the existing checkout for re
   assert.equal(pool.getSlot(slotId)?.state, "quarantined_blocked");
   assert.ok(!calls.some(c => c.includes("close") || c.includes("remove") || c.includes("exec")));
 });
+
+test("default frontend readiness probe uses non-redirecting HTTPConnection so cold Next.js redirects do not time out", async (t) => {
+  const { pool, calls } = fixture(t);
+  const origExec = pool.execCommand;
+  pool.execCommand = async (bin: string, args: string[], opts?: { cwd?: string; timeoutMs?: number }) => {
+    if (bin === "docker" && args[0] === "exec" && args[1] === project + "-frontend-1") {
+      calls.push([bin, ...args]);
+      return { exitCode: 0, stdout: "307\n", stderr: "" };
+    }
+    return origExec(bin, args, opts);
+  };
+  const lease = await pool.acquireSlot({ attemptId: "ui-1", commitSha: sha, needsUi: true });
+  assert.equal(lease.frontendUrl, "http://" + project + "-frontend-1:8080");
+  const feProbe = calls.find(c => c[0] === "docker" && c[1] === "exec" && c[2] === project + "-frontend-1");
+  assert.ok(feProbe, "Expected frontend readiness docker exec probe");
+  const script = feProbe[feProbe.length - 1] ?? "";
+  assert.ok(
+    script.includes("http.client.HTTPConnection") && !script.includes("urllib.request.urlopen"),
+    `Expected non-redirecting HTTPConnection probe, got: ${script}`,
+  );
+});

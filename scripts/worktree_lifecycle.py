@@ -34,6 +34,9 @@ FULLMAG_DEV_IMAGE_REPOS = (
 DEV_INPUT_TAG_RE = re.compile(r"^inputs-[a-f0-9]+$")
 KEEP_STORAGE_RE = re.compile(r"^[1-9][0-9]*(?:[KMGT]?B)$", re.IGNORECASE)
 EPHEMERAL_CATEGORIES = ("builds", "runtimes", "runs", "tmp")
+_NO_SUCH_CONTAINER_RE = re.compile(
+    r"^(?:Error(?: response from daemon)?: )?No such (?:object|container): .+$"
+)
 
 
 class LifecycleError(RuntimeError):
@@ -148,6 +151,117 @@ def _check_close_owner(layout, task_id: str, owner: str, purpose: str) -> None:
         raise LifecycleError("Closing requires a reason")
 
 
+def _valid_retirement_receipt(receipt: object, control_vol: str) -> bool:
+    if not isinstance(receipt, str):
+        return False
+    prefix = f"docker-volume://{control_vol}/"
+    if not receipt.startswith(prefix):
+        return False
+    rel = receipt[len(prefix):]
+    if rel == "cache-retirement/result.json":
+        return True
+    parts = rel.split("/")
+    return (
+        rel.endswith("/cache-retirement/result.json")
+        and not rel.startswith("/")
+        and all(part not in ("", ".", "..") for part in parts)
+    )
+
+
+def _docker_all_mounted_volumes() -> set[str]:
+    """Fail-closed inspection of named volumes mounted by any container (running or stopped)."""
+    for attempt in range(3):
+        ids = _docker("ps", "-a", "-q").stdout.split()
+        if not ids:
+            return set()
+        inspected = _docker("inspect", *ids, allow_failure=True)
+        if inspected.returncode == 0:
+            try:
+                docs = json.loads(inspected.stdout)
+            except ValueError as error:
+                raise LifecycleError(f"Docker container mount inspection returned invalid JSON: {error}") from error
+            if not isinstance(docs, list):
+                raise LifecycleError("Docker container mount inspection did not return a JSON list")
+            mounted: set[str] = set()
+            for doc in docs:
+                if not isinstance(doc, dict):
+                    raise LifecycleError("Docker container mount inspection returned a non-object entry")
+                for mount in doc.get("Mounts") or []:
+                    if isinstance(mount, dict) and mount.get("Type") == "volume" and isinstance(mount.get("Name"), str):
+                        mounted.add(mount["Name"])
+            return mounted
+        stderr_lines = [line.strip() for line in inspected.stderr.splitlines() if line.strip()]
+        if attempt < 2 and stderr_lines and all(_NO_SUCH_CONTAINER_RE.match(line) for line in stderr_lines):
+            continue
+        detail = inspected.stderr.strip() or inspected.stdout.strip() or f"exit {inspected.returncode}"
+        raise LifecycleError(f"Could not inspect Docker container mounts: {detail}")
+    raise LifecycleError("Could not inspect Docker container mounts after retries")
+
+
+def _remove_retired_control_volume(compose_project: str, record: dict[str, Any]) -> str | None:
+    """Remove only the exact BuildControl volume after confirmed worktree cache retirement."""
+    if not compose_project.startswith(WORKTREE_PROJECT_PREFIX):
+        raise LifecycleError(f"Refusing control volume removal outside worktree prefix: {compose_project!r}")
+    retirement = record.get("docker_cache_retirement")
+    if (
+        record.get("state") != "completed"
+        or not isinstance(retirement, dict)
+        or retirement.get("state") != "succeeded"
+        or retirement.get("compose_project") != compose_project
+    ):
+        raise LifecycleError("Cannot remove control volume without confirmed completed cache retirement")
+    if _list_group_containers(compose_project):
+        raise LifecycleError(f"Cannot remove retired control volume while containers exist for {compose_project}")
+
+    from bootstrap_docker_toolchain import CONTROL_ROOT, CONTROL_VOLUME_SCHEMA, control_volume_name
+    from docker_named_volume_safety import DockerNamedVolumeSafetyError, validate_local_named_volume
+
+    control_vol = control_volume_name(compose_project)
+    if not control_vol or control_vol.startswith("fullmag-shared-") or compose_project not in control_vol:
+        raise LifecycleError(f"Refusing unexpected control volume name: {control_vol!r}")
+
+    insp = _docker("volume", "inspect", control_vol, allow_failure=True)
+    if insp.returncode != 0:
+        listed = [
+            line.strip()
+            for line in _docker("volume", "ls", "--format", "{{.Name}}").stdout.splitlines()
+            if line.strip()
+        ]
+        if control_vol in listed:
+            raise LifecycleError(f"Retired control volume {control_vol} could not be inspected")
+        return None
+    if retirement.get("mode") == "no-docker-state":
+        raise LifecycleError(
+            f"Refusing to remove unexpected control volume {control_vol} after no-docker-state retirement without a retirement receipt"
+        )
+    if not _valid_retirement_receipt(retirement.get("receipt"), control_vol):
+        raise LifecycleError(f"Cannot remove control volume {control_vol} without a matching cache-retirement receipt")
+    try:
+        docs = json.loads(insp.stdout)
+    except ValueError as error:
+        raise LifecycleError(f"Retired control volume inspection returned invalid JSON: {error}") from error
+    if not isinstance(docs, list) or len(docs) != 1 or not isinstance(docs[0], dict):
+        raise LifecycleError(f"Retired control volume identity is ambiguous: {control_vol}")
+    doc = docs[0]
+    try:
+        validate_local_named_volume(doc, control_vol)
+    except DockerNamedVolumeSafetyError as error:
+        raise LifecycleError(f"Retired control volume backing failed safety validation: {error}") from error
+    labels = doc.get("Labels") or {}
+    if (
+        not isinstance(labels, dict)
+        or labels.get("com.fullmag.compose.project") != compose_project
+        or labels.get("com.fullmag.toolchain.control.project") != compose_project
+        or labels.get("com.fullmag.toolchain.control.schema") != CONTROL_VOLUME_SCHEMA
+        or labels.get("com.fullmag.toolchain.control.mount") != CONTROL_ROOT
+    ):
+        raise LifecycleError(f"Control volume ownership/labels differ from {compose_project}: {control_vol}")
+    if control_vol in _docker_all_mounted_volumes():
+        raise LifecycleError(f"Refusing to remove retired control volume still mounted by a container: {control_vol}")
+    _docker("volume", "rm", control_vol)
+    return control_vol
+
+
 def close_worktree(
     repo_root: str | Path,
     task_id: str,
@@ -160,8 +274,13 @@ def close_worktree(
     retirement_helper_image: str | None = None,
     retirement_resume: str | None = None,
     cleanup_ephemera: bool = True,
+    remove_retired_control_volume: bool = False,
 ) -> dict[str, Any]:
     """Close one non-main worktree end-to-end: stop/rm group containers, retire volumes/images, clean ephemera, optionally remove worktree."""
+    if remove_retired_control_volume and not remove_worktree:
+        raise LifecycleError("--remove-retired-control-volume requires --remove-worktree")
+    if remove_retired_control_volume and not remove_containers:
+        raise LifecycleError("--remove-retired-control-volume requires container removal")
     layout = storage.resolve_layout(repo_root)
     if storage._is_main_checkout(layout):
         raise LifecycleError("worktree-close cannot target the main checkout")
@@ -197,6 +316,7 @@ def close_worktree(
 
         worktree_removed = False
         branch_deleted: str | None = None
+        removed_control_volume: str | None = None
         if remove_worktree:
             main_repo = _find_main_repo(layout["repo_root"])
             wt_path = Path(layout["repo_root"]).resolve()
@@ -211,6 +331,8 @@ def close_worktree(
                     raise LifecycleError(
                         f"Refusing to remove worktree {wt_path} with {ahead_out} commit(s) not merged into {base}"
                     )
+            if remove_retired_control_volume:
+                removed_control_volume = _remove_retired_control_volume(compose_project, record)
             _git(main_repo, "worktree", "remove", str(wt_path))
             worktree_removed = True
             if branch:
@@ -228,6 +350,8 @@ def close_worktree(
         "registry_record": record,
         "worktree_removed": worktree_removed,
         "branch_deleted": branch_deleted,
+        "retired_control_volume_removed": removed_control_volume is not None,
+        "removed_control_volume": removed_control_volume,
         "disk_before": disk_before,
         "disk_after": disk_after,
     }
@@ -726,6 +850,11 @@ def main(argv: list[str] | None = None) -> int:
     p_close.add_argument("--retirement-helper-image")
     p_close.add_argument("--retirement-resume")
     p_close.add_argument("--no-cleanup-ephemera", action="store_true")
+    p_close.add_argument(
+        "--remove-retired-control-volume",
+        action="store_true",
+        help="after confirmed retirement and --remove-worktree, also remove the exact retired BuildControl volume (for reusable ephemeral runner slots)",
+    )
 
     p_gc = sub.add_parser("gc", help="Audit (default dry-run) or reclaim merged clean worktrees and orphaned fullmag-worktree-* artifacts")
     p_gc.add_argument("--repo-root", default=str(SCRIPT_DIR.parent))
@@ -751,6 +880,7 @@ def main(argv: list[str] | None = None) -> int:
                 retirement_helper_image=args.retirement_helper_image,
                 retirement_resume=args.retirement_resume,
                 cleanup_ephemera=not args.no_cleanup_ephemera,
+                remove_retired_control_volume=args.remove_retired_control_volume,
             )
         elif args.command == "gc":
             payload = gc_worktrees(args.repo_root, apply=args.apply)
