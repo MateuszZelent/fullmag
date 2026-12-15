@@ -9619,9 +9619,12 @@ int fullmag_fem_backend_configure_mechanics_v22_v1(
     if (ext != nullptr) {
         const size_t min_ext_size =
             offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t);
+        const size_t legacy_ext_size =
+            offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) + sizeof(double);
+        const size_t full_ext_size = sizeof(fullmag_fem_mechanics_ext_v1);
         if (ext->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
-            ext->struct_size < min_ext_size ||
-            ext->struct_size > sizeof(fullmag_fem_mechanics_ext_v1)) {
+            ext->struct_size < min_ext_size || ext->struct_size > full_ext_size ||
+            (ext->struct_size > legacy_ext_size && ext->struct_size < full_ext_size)) {
             fullmag_fem_set_handle_error(
                 handle,
                 "fullmag_fem_backend_configure_mechanics_v22_v1 received unsupported ext abi_version or struct_size");
@@ -9633,6 +9636,15 @@ int fullmag_fem_backend_configure_mechanics_v22_v1(
             fullmag_fem_set_handle_error(
                 handle,
                 "fullmag_fem_backend_configure_mechanics_v22_v1 received null ext array pointer with non-zero count");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (ext->struct_size >= full_ext_size && ext->sponge_abl_count > 0 &&
+            (ext->sponge_abl_ramp_widths_m == nullptr ||
+             ext->sponge_abl_profile_kinds == nullptr ||
+             ext->sponge_abl_use_global_bbox == nullptr)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_v22_v1 received null ABL metadata array with non-zero count");
             return FULLMAG_FEM_ERR_INVALID;
         }
     }
@@ -10183,9 +10195,12 @@ int fullmag_fem_backend_configure_mechanics_piezo_v1(
     if (ext != nullptr) {
         const size_t min_ext_size =
             offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t);
+        const size_t legacy_ext_size =
+            offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) + sizeof(double);
+        const size_t full_ext_size = sizeof(fullmag_fem_mechanics_ext_v1);
         if (ext->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
-            ext->struct_size < min_ext_size ||
-            ext->struct_size > sizeof(fullmag_fem_mechanics_ext_v1)) {
+            ext->struct_size < min_ext_size || ext->struct_size > full_ext_size ||
+            (ext->struct_size > legacy_ext_size && ext->struct_size < full_ext_size)) {
             fullmag_fem_set_handle_error(
                 handle,
                 "fullmag_fem_backend_configure_mechanics_piezo_v1 received unsupported ext abi_version or struct_size");
@@ -10197,6 +10212,15 @@ int fullmag_fem_backend_configure_mechanics_piezo_v1(
             fullmag_fem_set_handle_error(
                 handle,
                 "fullmag_fem_backend_configure_mechanics_piezo_v1 received null ext array pointer with non-zero count");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (ext->struct_size >= full_ext_size && ext->sponge_abl_count > 0 &&
+            (ext->sponge_abl_ramp_widths_m == nullptr ||
+             ext->sponge_abl_profile_kinds == nullptr ||
+             ext->sponge_abl_use_global_bbox == nullptr)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_piezo_v1 received null ABL metadata array with non-zero count");
             return FULLMAG_FEM_ERR_INVALID;
         }
     }

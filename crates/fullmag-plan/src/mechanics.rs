@@ -1653,13 +1653,83 @@ fn crystal_axes_from_rotation(r: &Mat3) -> [[f64; 3]; 3] {
     [c1, c2, c3]
 }
 
+fn validate_elastic_absorber(
+    layer: &fullmag_ir::SpatialAbsorbingLayerIR,
+    backend: fullmag_ir::BackendTarget,
+) -> Result<(), PlanError> {
+    use fullmag_ir::{AbsorbingBoundaryFrameIR, BackendTarget, SpatialAbsorbingGeometryIR};
+    if !layer.enabled {
+        return Ok(());
+    }
+    let fail = |reason: &str| PlanError {
+        reasons: vec![format!("elastic_abl_unsupported: layer '{}': {reason}", layer.layer_id)],
+    };
+    if layer.region_id.is_some()
+        || matches!(layer.geometry, SpatialAbsorbingGeometryIR::RegionBoundary { .. })
+    {
+        return Err(fail("mechanical region masks and region boundaries require a resolved region distance"));
+    }
+    if !matches!(layer.geometry, SpatialAbsorbingGeometryIR::Faces { .. }) {
+        if backend == BackendTarget::Fem {
+            return Err(fail("FEM mechanical absorbers support cardinal faces only"));
+        }
+        if layer.frame == AbsorbingBoundaryFrameIR::Object {
+            return Err(fail("use the universe frame for non-face FDM mechanical absorbers"));
+        }
+    }
+    if layer.profile == AbsorbingBoundaryProfileIR::Custom {
+        if backend == BackendTarget::Fem {
+            return Err(fail("FEM mechanical absorbers require a built-in profile"));
+        }
+        if layer.target_reflection.is_some() {
+            return Err(fail("specify max_damping in 1/s for a custom profile"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn magnetoelastic_abl_rejects_unrepresentable_profiles_and_region_masks() {
+    use fullmag_ir::{AbsorbingBoundaryFrameIR, BackendTarget, SpatialAbsorbingGeometryIR};
+    let mut layer = fullmag_ir::SpatialAbsorbingLayerIR {
+        layer_id: "band".into(), name: "test".into(), enabled: true, region_id: None,
+        frame: AbsorbingBoundaryFrameIR::Universe, total_width_m: 1e-7, ramp_width_m: 6e-8,
+        max_damping: 1e11, target_reflection: None,
+        profile: AbsorbingBoundaryProfileIR::Custom, expression: Some("u*u*u".into()),
+        geometry: SpatialAbsorbingGeometryIR::Faces { faces: vec![fullmag_ir::AbsorbingBoundaryFaceIR::XPlus] },
+    };
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fem).is_err());
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fdm).is_ok());
+    layer.max_damping = 0.0;
+    layer.target_reflection = Some(0.01);
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fdm).is_err());
+    layer.profile = AbsorbingBoundaryProfileIR::Tanh;
+    layer.expression = None;
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fem).is_ok());
+    layer.geometry = SpatialAbsorbingGeometryIR::Expression { expression: "x".into() };
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fdm).is_ok());
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fem).is_err());
+    layer.frame = AbsorbingBoundaryFrameIR::Object;
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fdm).is_err());
+    layer.frame = AbsorbingBoundaryFrameIR::Universe;
+    layer.region_id = Some("only-film".into());
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fdm).is_err());
+    layer.enabled = false;
+    assert!(validate_elastic_absorber(&layer, BackendTarget::Fem).is_ok());
+}
+
 fn resolve_absorbing_layers(
     problem: &ProblemIR,
     rows: &[MaterialBuildRow],
-) -> Vec<ResolvedAbsorbingLayerPlanIR> {
+    backend: fullmag_ir::BackendTarget,
+) -> Result<Vec<ResolvedAbsorbingLayerPlanIR>, PlanError> {
     let mut out = Vec::new();
     for (module, row) in problem.elasticity_modules.iter().zip(rows.iter()) {
         if let Some(layer) = &module.absorbing_boundary {
+            if !layer.enabled {
+                continue;
+            }
+            validate_elastic_absorber(layer, backend)?;
             let resolved_max_damping_per_s = if let Some(refl) = layer.target_reflection {
                 let profile_integral = match layer.profile {
                     AbsorbingBoundaryProfileIR::Quadratic => 1.0 / 3.0,
@@ -1685,7 +1755,7 @@ fn resolve_absorbing_layers(
             });
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -6103,7 +6173,7 @@ pub(crate) fn lower_fdm_mechanics(
 
     let acoustic_drives = resolve_acoustic_drives(problem)?;
     let (thermal_temperature_k, thermal_rng_seed) = resolve_thermal_bath(problem);
-    let absorbing_layers = resolve_absorbing_layers(problem, &rows);
+    let absorbing_layers = resolve_absorbing_layers(problem, &rows, fullmag_ir::BackendTarget::Fdm)?;
 
     let mut delta_kc1_by_object = BTreeMap::new();
     let mut cubic_axes_by_object = BTreeMap::new();
@@ -6393,6 +6463,31 @@ pub(crate) fn lower_fem_v2_mechanics(
         &mut materials,
         force_spectral_quasistatic,
     )?;
+    let has_finite_strain_magnetostriction = materials.iter().any(|mat| {
+        if !mat.is_ferromagnet || mat.kinematics != ElasticKinematicsIR::GreenLagrange {
+            return false;
+        }
+        match mat.magnetostriction_law.as_ref() {
+            Some(MagnetostrictionLawIR::Cubic { b1, b2, .. }) => *b1 != 0.0 || *b2 != 0.0,
+            Some(MagnetostrictionLawIR::Isotropic { lambda_s, .. }) => *lambda_s != 0.0,
+            Some(MagnetostrictionLawIR::Hexagonal {
+                b1_pa,
+                b2_pa,
+                b3_pa,
+                b4_pa,
+                ..
+            }) => *b1_pa != 0.0 || *b2_pa != 0.0 || *b3_pa != 0.0 || *b4_pa != 0.0,
+            None => false,
+        }
+    });
+    if has_finite_strain_magnetostriction {
+        return Err(PlanError {
+            reasons: vec![
+                "green_lagrange_incompatible_with_magnetostriction: FEM Green-Lagrange mechanics cannot be combined with active magnetostriction; use small_strain kinematics or disable the coupling"
+                    .to_string(),
+            ],
+        });
+    }
     let propagated_axes_by_mat: Vec<Option<[[f64; 3]; 2]>> =
         rows.iter().map(|r| r.propagated_cubic_axes).collect();
     if materials.is_empty() {
@@ -7114,7 +7209,7 @@ pub(crate) fn lower_fem_v2_mechanics(
 
     let acoustic_drives = resolve_acoustic_drives(problem)?;
     let (thermal_temperature_k, thermal_rng_seed) = resolve_thermal_bath(problem);
-    let absorbing_boundaries = resolve_absorbing_layers(problem, &rows);
+    let absorbing_boundaries = resolve_absorbing_layers(problem, &rows, fullmag_ir::BackendTarget::Fem)?;
     let mech_object_ids: Vec<String> = materials.iter().map(|m| m.object_id.clone()).collect();
 
     // Synthesize backward-compatible primary body/material/law fields from first FM (or first) object.

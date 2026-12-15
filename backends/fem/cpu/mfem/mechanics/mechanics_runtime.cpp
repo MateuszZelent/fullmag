@@ -2660,9 +2660,26 @@ bool configure_cpu_mechanics_from_abi(
     if (ext_opt != nullptr) {
         const uint32_t min_ext_size = static_cast<uint32_t>(
             offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t));
+        const uint32_t legacy_ext_size = static_cast<uint32_t>(
+            offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) + sizeof(double));
+        const uint32_t abl_meta_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_ext_v1));
         if (ext_opt->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
-            ext_opt->struct_size < min_ext_size) {
+            ext_opt->struct_size < min_ext_size || ext_opt->struct_size > abl_meta_size ||
+            (ext_opt->struct_size > legacy_ext_size && ext_opt->struct_size < abl_meta_size)) {
             error = "FEM mechanics extension descriptor ABI version/size mismatch";
+            return false;
+        }
+        if ((ext_opt->sponge_abl_count > 0u && ext_opt->sponge_abls == nullptr) ||
+            (ext_opt->drive_envelope_count > 0u && ext_opt->drive_envelopes == nullptr) ||
+            (ext_opt->load_count > 0u && ext_opt->loads == nullptr)) {
+            error = "FEM mechanics extension has a null array pointer with a non-zero count";
+            return false;
+        }
+        if (ext_opt->struct_size >= abl_meta_size && ext_opt->sponge_abl_count > 0u &&
+            (ext_opt->sponge_abl_ramp_widths_m == nullptr ||
+             ext_opt->sponge_abl_profile_kinds == nullptr ||
+             ext_opt->sponge_abl_use_global_bbox == nullptr)) {
+            error = "FEM SpongeAbl metadata arrays are null with a non-zero count";
             return false;
         }
     }
@@ -2862,6 +2879,12 @@ bool configure_cpu_mechanics_from_abi(
             mat.kinematics = v22_it->second.kinematics;
             mat.constitutive_model = v22_it->second.constitutive_model;
         }
+        if (mat.kinematics == FULLMAG_FEM_KINEMATICS_GREEN_LAGRANGE &&
+            mat.is_ferromagnet && mat.mel_kind != MagnetostrictionKind::None) {
+            error = "green_lagrange_incompatible_with_magnetostriction: FEM Green-Lagrange mechanics cannot be combined with active magnetostriction (cell_marker=" +
+                    std::to_string(mat.element_marker) + ")";
+            return false;
+        }
         mech_markers.push_back(mat.element_marker);
         if (mat.is_ferromagnet) {
             fm_markers.insert(mat.element_marker);
@@ -2870,22 +2893,35 @@ bool configure_cpu_mechanics_from_abi(
     }
 
     // Apply optional SpongeAbl profiles from ext_opt onto matching ElasticRegionMaterial(s).
-    if (ext_opt != nullptr && ext_opt->sponge_abl_count > 0u && ext_opt->sponge_abls != nullptr) {
+    if (ext_opt != nullptr && ext_opt->sponge_abl_count > 0u) {
+        const bool has_abl_metadata = ext_opt->struct_size >= sizeof(fullmag_fem_mechanics_ext_v1);
         for (uint64_t i = 0; i < ext_opt->sponge_abl_count; ++i) {
             const auto &sab = ext_opt->sponge_abls[i];
+            const double ramp_width = has_abl_metadata ? ext_opt->sponge_abl_ramp_widths_m[i] : sab.thickness_m;
+            const uint32_t profile_kind = has_abl_metadata
+                ? ext_opt->sponge_abl_profile_kinds[i]
+                : UINT32_MAX;
+            const uint32_t use_global_bbox = has_abl_metadata
+                ? ext_opt->sponge_abl_use_global_bbox[i]
+                : static_cast<uint32_t>(sab.region_marker == 0u);
             if (!std::isfinite(sab.thickness_m) || !(sab.thickness_m > 0.0) ||
+                !std::isfinite(ramp_width) || !(ramp_width > 0.0) || ramp_width > sab.thickness_m ||
                 !std::isfinite(sab.max_damping_per_s) || sab.max_damping_per_s < 0.0 ||
                 !std::isfinite(sab.exponent) || !(sab.exponent > 0.0) ||
-                sab.face_mask == 0u) {
-                error = "FEM SpongeAbl descriptor has invalid thickness, damping, exponent, or face_mask";
+                sab.face_mask == 0u || (sab.face_mask & ~0x3fu) != 0u ||
+                (profile_kind != UINT32_MAX && profile_kind > FULLMAG_FEM_SPONGE_ABL_PROFILE_V1_TANH) ||
+                use_global_bbox > 1u) {
+                error = "FEM SpongeAbl descriptor has invalid thickness, ramp, damping, profile, exponent, or face_mask";
                 return false;
             }
             ElasticRegionMaterial::SpongeAblProfile prof{};
             prof.eta_max_per_s = sab.max_damping_per_s;
             prof.thickness_m = sab.thickness_m;
+            prof.ramp_width_m = ramp_width;
             prof.exponent = sab.exponent;
-            prof.face_mask = sab.face_mask & 0x3fu;
-            prof.use_global_bbox = (sab.region_marker == 0u);
+            prof.profile_kind = profile_kind;
+            prof.face_mask = sab.face_mask;
+            prof.use_global_bbox = (use_global_bbox != 0u);
 
             bool matched_any = false;
             for (auto &mat : rt->materials) {

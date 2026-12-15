@@ -605,7 +605,7 @@ impl FdmCpuElastodynamicsEngine {
     ) -> Result<Self, EngineError> {
         let grid = StaggeredVirieuxGrid::build(plan, periodic_axes)?;
         let vert_ops = VerticalImexOperators::build(&grid);
-        let abl = PerObjectAblDamping::build(plan, &grid);
+        let abl = PerObjectAblDamping::build(plan, &grid)?;
         let pml = AdeCfsPmlEngine::build(plan, &grid)?;
         let drives = AcousticDriveEvaluator::build(plan, &grid)?;
         let thermal = ThermalMechanicalBath::build(plan, &grid);

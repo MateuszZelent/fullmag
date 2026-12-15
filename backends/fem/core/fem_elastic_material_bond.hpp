@@ -115,7 +115,9 @@ struct ElasticRegionMaterial {
     struct SpongeAblProfile {
         double eta_max_per_s = 0.0;
         double thickness_m = 0.0;
-        double exponent = 2.0;
+        double ramp_width_m = 0.0;
+        double exponent = 2.0; // legacy power profile for direct/older internal callers
+        uint32_t profile_kind = UINT32_MAX; // UINT32_MAX selects the legacy power profile
         uint32_t face_mask = 0u; // bit 0..5 = x-, x+, y-, y+, z-, z+
         bool use_global_bbox = false;
     };

@@ -91,6 +91,41 @@ fn generate_gpu_execution_receipt_abi_assertions(out_dir: &std::path::Path) {
 fn generate_mechanics_abi_v1_assertions(out_dir: &std::path::Path) {
     let structs: &[(&str, usize, usize, &[(&str, usize)])] = &[
         (
+            "fullmag_fem_sponge_abl_desc_v1",
+            32,
+            8,
+            &[
+                ("region_marker", 0),
+                ("face_mask", 4),
+                ("thickness_m", 8),
+                ("max_damping_per_s", 16),
+                ("exponent", 24),
+            ],
+        ),
+        (
+            "fullmag_fem_mechanics_ext_v1",
+            104,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("use_mitc6_ans_eas", 8),
+                ("use_b_bar_sri", 12),
+                ("has_explicit_rho_inf", 16),
+                ("reserved_pad", 20),
+                ("sponge_abls", 24),
+                ("sponge_abl_count", 32),
+                ("drive_envelopes", 40),
+                ("drive_envelope_count", 48),
+                ("loads", 56),
+                ("load_count", 64),
+                ("mech_abs_tol", 72),
+                ("sponge_abl_ramp_widths_m", 80),
+                ("sponge_abl_profile_kinds", 88),
+                ("sponge_abl_use_global_bbox", 96),
+            ],
+        ),
+        (
             "fullmag_fem_elastic_region_desc_v1",
             472,
             8,
