@@ -225,7 +225,6 @@ pub(crate) fn mechanical_due_through(time_s: f64) -> f64 {
 pub(crate) enum FieldScheduleClock {
     Solver,
     CpuMechanics,
-    NativeMechanics,
     PureMechanics,
 }
 
@@ -237,29 +236,19 @@ impl FieldScheduleClock {
         time_s: f64,
         first_sample: bool,
     ) -> bool {
-        let (admit_through, advance_through) = match self {
-            Self::Solver => {
-                let through = time_s + autosave_time_tolerance(period_s);
-                (through, through)
-            }
-            Self::CpuMechanics => {
-                let through = mechanical_due_through(time_s);
-                (through, through)
-            }
-            Self::NativeMechanics => (time_s + OUTPUT_TIME_TOLERANCE, mechanical_due_through(time_s)),
-            Self::PureMechanics => {
-                let through = elastic_due_through(time_s, period_s);
-                (through, through)
-            }
+        let through = match self {
+            Self::Solver => time_s + autosave_time_tolerance(period_s),
+            Self::CpuMechanics => mechanical_due_through(time_s),
+            Self::PureMechanics => elastic_due_through(time_s, period_s),
         };
-        if admit_through < *next {
+        if through < *next {
             return false;
         }
         // Mechanical producers anchor the first periodic deadline to the initialized state.
         let initial_mechanical = self != Self::Solver && first_sample && time_s == *next;
         *next += period_s;
         if !initial_mechanical {
-            while *next <= advance_through {
+            while *next <= through {
                 *next += period_s;
             }
         }
@@ -344,22 +333,22 @@ mod tests {
         let mut native = origin;
         for (next, clock) in [
             (&mut cpu, FieldScheduleClock::CpuMechanics),
-            (&mut native, FieldScheduleClock::NativeMechanics),
+            (&mut native, FieldScheduleClock::PureMechanics),
         ] {
             assert!(clock.advance_autosave_if_due(next, period, origin, true));
             assert_eq!(*next, origin + period);
         }
         assert!(FieldScheduleClock::CpuMechanics.advance_autosave_if_due(&mut cpu, period, early, false));
-        assert!(!FieldScheduleClock::NativeMechanics.advance_autosave_if_due(&mut native, period, early, false));
-        assert!(FieldScheduleClock::NativeMechanics.advance_autosave_if_due(&mut native, period, origin + period, false));
+        assert!(!FieldScheduleClock::PureMechanics.advance_autosave_if_due(&mut native, period, early, false));
+        assert!(FieldScheduleClock::PureMechanics.advance_autosave_if_due(&mut native, period, origin + period, false));
         assert_eq!(cpu, native);
 
         let sub_fs = 0.25e-15;
         let mut next = 0.0;
-        assert!(FieldScheduleClock::NativeMechanics.advance_autosave_if_due(&mut next, sub_fs, 0.0, true));
+        assert!(FieldScheduleClock::PureMechanics.advance_autosave_if_due(&mut next, sub_fs, 0.0, true));
         assert_eq!(next, sub_fs);
-        assert!(FieldScheduleClock::NativeMechanics.advance_autosave_if_due(&mut next, sub_fs, sub_fs, false));
-        assert!(next > mechanical_due_through(sub_fs));
+        assert!(FieldScheduleClock::PureMechanics.advance_autosave_if_due(&mut next, sub_fs, sub_fs, false));
+        assert_eq!(next, 2.0 * sub_fs);
     }
 
     #[test]

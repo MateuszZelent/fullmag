@@ -160,7 +160,10 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'fullmag-runner', '--features', 'cuda,fem-gpu', '--lib', '--', '--test-threads=1',
              '--exact', '--nocapture',
              'native_fem::magnetoelastic_abl_contract_tests::magnetoelastic_abl_preserves_profile_ramp_frame_owner_and_rejects_unsupported_masks',
-             'schedules::tests::finite_strain_steps_include_short_durations_and_partial_endpoints'),
+             'schedules::tests::finite_strain_steps_include_short_durations_and_partial_endpoints',
+             'schedules::tests::mechanical_field_clocks_preserve_initial_and_distinct_catch_up_rules',
+             'artifact_pipeline::tests::duplicate_mechanical_initial_field_does_not_consume_the_next_deadline',
+             'artifact_pipeline::tests::field_autosave_filters_on_the_producer_clock_and_publishes_physical_time'),
         ),
         "magnetoelastic-contracts": tuple(
             ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',

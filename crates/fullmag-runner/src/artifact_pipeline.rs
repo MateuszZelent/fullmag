@@ -4574,7 +4574,7 @@ mod tests {
         let period = 1e-18;
         let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
             .expect("start autosave");
-        runtime.field_clock = FieldScheduleClock::NativeMechanics;
+        runtime.field_clock = FieldScheduleClock::PureMechanics;
         for (step, time) in [(0, 0.0), (0, 0.0), (1, period), (1, period)] {
             runtime
                 .append_field_values("m", step, time, period, time, &[0.0, 0.0, 1.0])
@@ -4602,9 +4602,14 @@ mod tests {
             (FieldArtifactStorage::Zarr, None),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
-            (FieldArtifactStorage::Json, Some(FieldScheduleClock::NativeMechanics)),
+            (FieldArtifactStorage::Json, Some(FieldScheduleClock::PureMechanics)),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::CpuMechanics)),
         ] {
+            let due = if absolute_clock == Some(FieldScheduleClock::PureMechanics) {
+                period
+            } else {
+                due
+            };
             let early = if absolute_clock == Some(FieldScheduleClock::CpuMechanics) {
                 period - 2e-15
             } else {
