@@ -58,6 +58,9 @@
         "source-fdm-bounded-decision",
         "source-fdm-gpu-policy",
         "source-fdm-gpu-budget",
+        "source-fdm-gpu-incoming",
+        "source-fdm-gpu-region-host",
+        "source-fdm-gpu-region-device",
         "source-fdm-pulse-time",
         "source-fdm-pulse-endpoint",
         "test-fdm-prescribed-checkpoint",
@@ -205,6 +208,24 @@
       "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
       "symbol": "mechanical_batch_limit",
       "responsibility": "Bound the number of advances before an observation or a terminal transaction."
+    },
+    {
+      "id": "source-fdm-gpu-incoming",
+      "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
+      "symbol": "context_uses_mechanical_grid",
+      "responsibility": "Identify fixed mechanical steps for the committed grid and incoming pulse evaluation."
+    },
+    {
+      "id": "source-fdm-gpu-region-host",
+      "path": "backends/fdm/gpu/cuda/runtime/context.cu",
+      "symbol": "evaluate_regional_field_drive_host_multiplier",
+      "responsibility": "Apply pulse limits to host-precomputed regional multipliers."
+    },
+    {
+      "id": "source-fdm-gpu-region-device",
+      "path": "backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh",
+      "symbol": "regional_field_drive_multiplier",
+      "responsibility": "Apply the same limits beyond the precomputed drive capacity."
     },
     {
       "id": "source-fdm-pulse-time",

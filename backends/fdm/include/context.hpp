@@ -77,6 +77,7 @@ struct RegionalFieldDriveHostMultipliers {
     double value[FULLMAG_FDM_MAX_HOST_MULTIPLIER_DRIVES] = {};
     double precomputed[kMaxPrecomputedRegionalDriveMultipliers] = {};
     uint32_t precomputed_count = 0;
+    uint32_t pulse_left_limit = 0;
 };
 
 // Fixed-size CUDA transfer pool for observable snapshots.  The solver never
@@ -699,6 +700,7 @@ struct Context {
     bool regional_field_drive_time_dependent = false;
     // True when any uploaded drive can jump discontinuously (PULSE or HOST_MULTIPLIER).
     bool regional_field_drive_has_discontinuity = false;
+    bool regional_pulse_left_limit = false;
     uint64_t regional_field_drive_point_count = 0;
     // Host copies of drive parameters/knots for once-per-stage host multiplier precomputation.
     std::vector<RegionalFieldDriveParams> regional_field_drive_params_host;

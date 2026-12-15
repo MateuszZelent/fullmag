@@ -929,7 +929,10 @@ static void launch_coupled_dp45_step_fp32(
             n, dt_f, A61, A62, A63, A64, A65);
         if (!advance_stage_mechanics(C[4], C[5], dt)) return;
         if (!is_quasistatic && !refresh_h_mel_for_current_m(context_step_end_time(ctx, step_start_time, dt))) return;
-        if (!compute_rhs_into_fp32(ctx, ctx.k6, n, grid, gamma_bar_f, alpha_f, context_step_end_time(ctx, step_start_time, dt))) return;
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!compute_rhs_into_fp32(ctx, ctx.k6, n, grid, gamma_bar_f, alpha_f, context_step_end_time(ctx, step_start_time, dt))) return;
+        }
         if (abort_step_from_tmp(ctx)) return;
 
         if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_hermite_m1, stream) ||
@@ -1205,8 +1208,11 @@ void launch_dp45_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             static_cast<const float*>(ctx.k5.x), static_cast<const float*>(ctx.k5.y), static_cast<const float*>(ctx.k5.z),
             static_cast<float*>(ctx.m.x), static_cast<float*>(ctx.m.y), static_cast<float*>(ctx.m.z),
             n, dt_f, A61, A62, A63, A64, A65, nullptr);
-        if (!compute_rhs_into_fp32(ctx, ctx.k6, n, grid, gamma_bar_f, alpha_f,
-                                   context_step_end_time(ctx, step_start_time, dt))) return;
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!compute_rhs_into_fp32(ctx, ctx.k6, n, grid, gamma_bar_f, alpha_f,
+                                       context_step_end_time(ctx, step_start_time, dt))) return;
+        }
         if (abort_step_from_tmp(ctx)) return;
 
         dp45_rk_stage_5_fp32_kernel<<<grid, 256>>>(

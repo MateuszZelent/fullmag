@@ -6903,6 +6903,9 @@ static double evaluate_regional_field_drive_host_multiplier(
         return params.offset + std::sin(
             two_pi * params.frequency_hz * time_s + params.phase_rad);
     case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE:
+        if (host.pulse_left_limit) {
+            return time_s > params.t_on_s && time_s <= params.t_off_s ? 1.0 : 0.0;
+        }
         return time_s >= params.t_on_s && time_s < params.t_off_s ? 1.0 : 0.0;
     case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PIECEWISE_LINEAR: {
         if (piecewise_points.empty() || params.point_count == 0) return 0.0;
@@ -6943,6 +6946,7 @@ RegionalFieldDriveHostMultipliers context_regional_field_drive_host_multipliers(
     double evaluation_time_s)
 {
     RegionalFieldDriveHostMultipliers host;
+    host.pulse_left_limit = ctx.regional_pulse_left_limit ? 1u : 0u;
     const size_t count = ctx.regional_field_drive_host_programs.size();
     for (size_t slot = 0; slot < count; ++slot) {
         const auto &program = ctx.regional_field_drive_host_programs[slot];

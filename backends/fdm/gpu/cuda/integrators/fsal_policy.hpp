@@ -214,12 +214,33 @@ inline void context_stage_pending_fsal(Context &ctx, double dt) {
     ctx.pending_fsal_precision_identity = static_cast<uint32_t>(ctx.precision) + 1;
 }
 
+inline bool context_uses_mechanical_grid(const Context &ctx) {
+    return !ctx.adaptive_enabled && (ctx.has_magnetoelastic || ctx.has_elastodynamics_v1);
+}
+
+// Limit only the incoming derivative. Accepted-state fields, including
+// the right-hand FSAL endpoint, must observe the newly switched source.
+class IncomingRegionalPulse {
+    Context &ctx;
+    const bool previous;
+public:
+    explicit IncomingRegionalPulse(Context &context)
+        : ctx(context), previous(context.regional_pulse_left_limit)
+    {
+        ctx.regional_pulse_left_limit = context_uses_mechanical_grid(ctx) &&
+            ctx.regional_field_drive_has_discontinuity;
+    }
+    ~IncomingRegionalPulse() { ctx.regional_pulse_left_limit = previous; }
+    IncomingRegionalPulse(const IncomingRegionalPulse &) = delete;
+    IncomingRegionalPulse &operator=(const IncomingRegionalPulse &) = delete;
+};
+
 // Endpoint RHS evaluations and FSAL publication must refer to the same
 // representable instant. Only a committed fixed step advances the grid.
 inline double context_step_end_time(
     const Context &ctx, double start, double dt, Context::MechanicalGrid *pending = nullptr)
 {
-    if (ctx.adaptive_enabled || !(ctx.has_magnetoelastic || ctx.has_elastodynamics_v1)) {
+    if (!context_uses_mechanical_grid(ctx)) {
         return start + dt;
     }
     auto grid = ctx.mechanical_grid;
@@ -276,7 +297,7 @@ inline void context_commit_accepted_step(Context &ctx) {
     if (!ctx.accepted_step_pending) return;
     ctx.step_count = ctx.pending_step_count;
     ctx.current_time = ctx.pending_time;
-    if (!ctx.adaptive_enabled && (ctx.has_magnetoelastic || ctx.has_elastodynamics_v1)) {
+    if (context_uses_mechanical_grid(ctx)) {
         ctx.mechanical_grid = ctx.pending_mechanical_grid;
     }
     ctx.current_dt = ctx.pending_dt;

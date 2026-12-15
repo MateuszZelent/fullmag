@@ -192,6 +192,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'fdm::gpu::cuda::execute::adaptive_batch_tests::mechanical_batch_caps_launches_at_the_estimated_work_to_the_boundary',
              'fdm::gpu::cuda::execute::adaptive_batch_tests::prescribed_strain_keeps_subattosecond_drive_edges',
              'fdm::gpu::cuda::execute::adaptive_batch_tests::mechanical_cuda_rejects_unrepresentable_time_and_retains_cylinder_edges',
+             'fdm::gpu::cuda::native::tests::prescribed_fixed_pulse_commits_the_full_rotation_on_cuda',
              'fdm::gpu::cuda::native::tests::prescribed_rk45_stage_end_keeps_policy_and_committed_prefix_on_cuda',
              'fdm::gpu::cuda::execute::adaptive_batch_tests::batch_stops_at_earliest_future_output_boundary',
              'fdm::gpu::cuda::execute::adaptive_batch_tests::batch_without_outputs_targets_stage_end',

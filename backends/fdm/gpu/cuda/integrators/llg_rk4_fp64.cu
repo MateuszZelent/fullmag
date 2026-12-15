@@ -300,8 +300,11 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
             }
         }
     }
-    if (!compute_rhs_into(ctx, ctx.k4, n, grid, gamma_bar, alpha,
-                          context_step_end_time(ctx, step_start_time, dt), 4)) return;
+    {
+        const IncomingRegionalPulse incoming(ctx);
+        if (!compute_rhs_into(ctx, ctx.k4, n, grid, gamma_bar, alpha,
+                              context_step_end_time(ctx, step_start_time, dt), 4)) return;
+    }
     if (abort_step_from_tmp(ctx, false)) return;
 
     // Final: m_new = normalize(m0 + dt/6*(k1 + 2k2 + 2k3 + k4))

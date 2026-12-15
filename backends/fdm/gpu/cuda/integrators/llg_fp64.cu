@@ -579,10 +579,13 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     }
     // --- Step 5: Compute k2 = RHS(m_pred, H_eff_pred) ---
     // Store k2 in h_ex (reuse buffer after H_eff has been formed in work)
-    if (!compute_heun_stage_rhs_fp64(
-            ctx, ctx.h_ex, n, grid, gamma_bar, alpha, context_step_end_time(ctx, step_start_time, dt), 2,
-            SlonczewskiEventLimit::LeftLimit, "minimize fp64 LLG RHS launch")) {
-        return;
+    {
+        const IncomingRegionalPulse incoming(ctx);
+        if (!compute_heun_stage_rhs_fp64(
+                ctx, ctx.h_ex, n, grid, gamma_bar, alpha, context_step_end_time(ctx, step_start_time, dt), 2,
+                SlonczewskiEventLimit::LeftLimit, "minimize fp64 LLG RHS launch")) {
+            return;
+        }
     }
 
     // --- Step 6: Corrector: m_new = normalize(m_orig + 0.5·dt·(k1 + k2)) ---

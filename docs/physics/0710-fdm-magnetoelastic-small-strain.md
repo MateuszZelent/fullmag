@@ -620,6 +620,15 @@ multiple objects, relaxation or adaptive stepping. The public FDM CUDA
 planner rejects time-dependent cylinders for every integrator. A prescribed
 regional magnetic pulse remains available on both devices.
 
+For a fixed step on CUDA, use the incoming pulse value in Heun stage 2,
+classical RK4 stage 4 and Dormand–Prince stage 6. The right endpoint
+in Bogacki–Shampine stage 4 and Dormand–Prince stage 7 has zero weight
+in the accepted state and keeps the outgoing value. This rule must
+hold for precomputed multipliers and for drives evaluated on device.
+Compare pulse boundaries in the same absolute clock used to split
+the step. Subtracting a nonzero origin from a rounded endpoint can
+otherwise move it to the opposite side of the discontinuity.
+
 A time evolution must advance the absolute publication clock.
 For example, a stage of $10^{-22}$ s starting at one second cannot
 represent two distinct absolute times in binary64 and must be rejected.
@@ -791,6 +800,9 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_step_rk45_stage_end_v1` | Isolate a short physical RK45 endpoint from earlier accepted steps. | `source` |
 | `backends/fdm/gpu/cuda/runtime/adaptive_controller.cuh` | `evaluate_adaptive_error_policy_loop_device` | Keep the error test and proposal bounds for a single physical endpoint. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `mechanical_batch_limit` | Bound the number of advances before an observation or a terminal transaction. | `source` |
+| `backends/fdm/gpu/cuda/integrators/fsal_policy.hpp` | `context_uses_mechanical_grid` | Identify fixed mechanical steps for the committed grid and incoming pulse evaluation. | `source` |
+| `backends/fdm/gpu/cuda/runtime/context.cu` | `evaluate_regional_field_drive_host_multiplier` | Apply pulse limits to host-precomputed regional multipliers. | `source` |
+| `backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh` | `regional_field_drive_multiplier` | Apply the same limits beyond the precomputed drive capacity. | `source` |
 | `crates/fullmag-engine/src/fdm/shared/terms.rs` | `FieldTime` | Distinguish the two pulse limits at one physical instant. | `source` |
 | `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `endpoint_field_time` | Evaluate incoming derivatives at the left limit in prescribed-strain integration. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `accepted_fdm_step_checkpoint_resumes_exactly_after_process_death` | Verify accepted steps and the restored absolute sampling cursor after process loss. | `test` |

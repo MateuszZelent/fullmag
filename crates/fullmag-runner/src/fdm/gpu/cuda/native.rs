@@ -851,7 +851,7 @@ fn native_regional_field_drive_payload(
     let mut descriptors = Vec::with_capacity(specs.len());
 
     for spec in specs {
-        let (drive_id, field_xyz, field_scale, waveform, time_origin) = match spec {
+        let (drive_id, field_xyz, field_scale, waveform, mut time_origin) = match spec {
             NativeDriveSpec::Regional(resolved) => (
                 resolved.drive.id.as_str(),
                 resolved.field_xyz.as_slice(),
@@ -910,6 +910,16 @@ fn native_regional_field_drive_payload(
             fullmag_ir::TimeDependenceIR::Pulse { t_on, t_off } => {
                 t_on_s = *t_on;
                 t_off_s = *t_off;
+                // The event scheduler rounds each edge on the absolute stage
+                // clock. Compare the same two numbers in both CUDA evaluators.
+                if time_origin == fullmag_ir::FieldTimeOriginIR::StageLocal
+                    && crate::schedules::FieldScheduleClock::for_fdm(plan).is_mechanical()
+                {
+                    let origin = plan.time_stage.waveform_origin_time_s();
+                    t_on_s += origin;
+                    t_off_s += origin;
+                    time_origin = fullmag_ir::FieldTimeOriginIR::Absolute;
+                }
                 (
                     ffi::fullmag_fdm_regional_field_drive_waveform::FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE,
                     Vec::new(),
@@ -6755,6 +6765,85 @@ mod tests {
             norm_tolerance: None,
         });
         plan
+    }
+
+    #[test]
+    fn prescribed_fixed_pulse_commits_the_full_rotation_on_cuda() {
+        if !single_layer_cuda_available() {
+            eprintln!("skipping prescribed pulse test: CUDA is unavailable");
+            return;
+        }
+        let h = 1.0e-13;
+        let h_y = 1.0e-3 / crate::MU0;
+        let drive = fullmag_ir::RegionalFieldDriveIR {
+            id: "pulse".into(),
+            name: "Pulse".into(),
+            kind: fullmag_ir::FieldDriveKindIR::Regional,
+            enabled: true,
+            target: fullmag_ir::FieldTargetIR::Global {},
+            amplitude_b_t: 1.0e-3,
+            direction: [0.0, 1.0, 0.0],
+            spatial_profile: fullmag_ir::FieldSpatialProfileIR::Uniform {},
+            waveform: fullmag_ir::TimeDependenceIR::Pulse { t_on: 0.25 * h, t_off: 0.75 * h },
+            time_origin: fullmag_ir::FieldTimeOriginIR::StageLocal,
+            activation: fullmag_ir::DriveActivationIR::AllTimeEvolution {},
+            migration: None,
+        };
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            for method in [
+                IntegratorChoice::Heun,
+                IntegratorChoice::Rk4,
+                IntegratorChoice::Rk23,
+                IntegratorChoice::Rk45,
+            ] {
+                // A drive beyond slot 31 uses the on-device waveform evaluator.
+                for (start, padding) in [(0.0, 0), (2.3e-10, 32)] {
+                    let mut plan = prescribed_adaptive_plan(precision, h);
+                    plan.material.damping = 0.0;
+                    plan.static_external_field_xyz = None;
+                    plan.mel_uniform_strain = Some([0.0; 6]);
+                    plan.integrator = Some(method);
+                    plan.fixed_timestep = Some(h);
+                    plan.adaptive_timestep = None;
+                    plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+                    plan.time_stage.start_time_s = start;
+                    for i in 0..=padding {
+                        let mut term = drive.clone();
+                        term.id = format!("pulse-{i}");
+                        let amplitude = if i == padding { h_y } else { 0.0 };
+                        plan.regional_field_drive_bases.push(
+                            fullmag_ir::ResolvedRegionalFieldDriveBasisIR {
+                                drive: term.clone(),
+                                field_xyz: vec![[0.0, amplitude, 0.0]; 9],
+                                projection_signature: term.id.clone(),
+                            },
+                        );
+                        plan.field_drives.push(term);
+                    }
+                    let mut solver = NativeFdmBackend::create(&plan).unwrap();
+                    let on = start + 0.25 * h;
+                    let off = start + 0.75 * h;
+                    let theta = plan.gyromagnetic_ratio * h_y * (off - on);
+                    for (dt, field, angle) in [
+                        (on - start, h_y, 0.0),
+                        (off - on, 0.0, theta),
+                        (start + h - off, 0.0, theta),
+                    ] {
+                        solver.step(dt).unwrap();
+                        solver.snapshot_step_stats(plan.grid.cells).unwrap();
+                        for v in solver.copy_m(9).unwrap() {
+                            let tol = if precision == ExecutionPrecision::Single { 1e-10 } else { 1e-13 };
+                            assert!((v[2] + angle.sin()).abs() < tol,
+                                "{precision:?} {method:?} padding={padding} mz={} angle={angle}", v[2]);
+                        }
+                        for v in solver.copy_h_eff(9).unwrap() {
+                            assert!((v[1] - field).abs() < 1e-4,
+                                "{precision:?} {method:?} padding={padding} Hy={} expected={field}", v[1]);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

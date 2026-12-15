@@ -1054,7 +1054,10 @@ static void launch_coupled_dp45_step_fp64(
             n, dt, A61, A62, A63, A64, A65);
         if (!advance_stage_mechanics(C[4], C[5], dt)) return;
         if (!is_quasistatic && !refresh_h_mel_for_current_m(context_step_end_time(ctx, step_start_time, dt))) return;
-        if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha, context_step_end_time(ctx, step_start_time, dt), 6, true, stream)) return;
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha, context_step_end_time(ctx, step_start_time, dt), 6, true, stream)) return;
+        }
         if (abort_step_from_tmp(ctx)) return;
 
         if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_hermite_m1, stream) ||
@@ -1349,8 +1352,11 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             static_cast<const double*>(ctx.k5.x), static_cast<const double*>(ctx.k5.y), static_cast<const double*>(ctx.k5.z),
             static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
             n, dt, A61, A62, A63, A64, A65, nullptr);
-        if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha,
-                              context_step_end_time(ctx, step_start_time, dt), 6)) return;
+        {
+            const IncomingRegionalPulse incoming(ctx);
+            if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha,
+                                  context_step_end_time(ctx, step_start_time, dt), 6)) return;
+        }
         if (abort_step_from_tmp(ctx)) return;
 
         // 5th-order solution: y5 = m0 + dt*(B1*k1 + B3*k3 + B4*k4 + B5*k5 + B6*k6)

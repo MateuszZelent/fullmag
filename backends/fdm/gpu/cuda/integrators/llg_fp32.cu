@@ -549,24 +549,27 @@ void launch_heun_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         launch_demag_field_fp32(ctx);
     }
     // Step 5: k2 = RHS(m_pred, H_eff_pred) → store in h_ex
-    if (fuse_local_pipeline) {
-        if (!launch_effective_field_and_base_llg_rhs_fp32(
-                ctx, context_step_end_time(ctx, step_start_time, dt), ctx.h_ex, nullptr)) return;
-    } else {
-        launch_effective_field_fp32(ctx, context_step_end_time(ctx, step_start_time, dt));
+    {
+        const IncomingRegionalPulse incoming(ctx);
+        if (fuse_local_pipeline) {
+            if (!launch_effective_field_and_base_llg_rhs_fp32(
+                    ctx, context_step_end_time(ctx, step_start_time, dt), ctx.h_ex, nullptr)) return;
+        } else {
+            launch_effective_field_fp32(ctx, context_step_end_time(ctx, step_start_time, dt));
+            if (abort_step_from_tmp(ctx, false)) return;
+            llg_rhs_fp32_kernel<<<grid, BLOCK_SIZE>>>(
+                (const float*)ctx.m.x, (const float*)ctx.m.y, (const float*)ctx.m.z,
+                (const float*)ctx.work.x, (const float*)ctx.work.y, (const float*)ctx.work.z,
+                (float*)ctx.h_ex.x, (float*)ctx.h_ex.y, (float*)ctx.h_ex.z,
+                n, gamma_bar_f, alpha_f, ctx.disable_precession ? 1 : 0,
+                stt_params_from_ctx(ctx), sot_params_from_ctx(ctx),
+                ctx.alpha_field, ctx.gamma);
+            context_note_local_pipeline_unfused_rhs(ctx);
+            fullmag_fdm_note_llg_rhs_torque_device_launch(
+                ctx, "minimize fp32 LLG RHS launch");
+        }
         if (abort_step_from_tmp(ctx, false)) return;
-        llg_rhs_fp32_kernel<<<grid, BLOCK_SIZE>>>(
-            (const float*)ctx.m.x, (const float*)ctx.m.y, (const float*)ctx.m.z,
-            (const float*)ctx.work.x, (const float*)ctx.work.y, (const float*)ctx.work.z,
-            (float*)ctx.h_ex.x, (float*)ctx.h_ex.y, (float*)ctx.h_ex.z,
-            n, gamma_bar_f, alpha_f, ctx.disable_precession ? 1 : 0,
-            stt_params_from_ctx(ctx), sot_params_from_ctx(ctx),
-            ctx.alpha_field, ctx.gamma);
-        context_note_local_pipeline_unfused_rhs(ctx);
-        fullmag_fdm_note_llg_rhs_torque_device_launch(
-            ctx, "minimize fp32 LLG RHS launch");
     }
-    if (abort_step_from_tmp(ctx, false)) return;
 
     // Step 6: corrector → m
     heun_corrector_fp32_kernel<<<grid, BLOCK_SIZE>>>(
