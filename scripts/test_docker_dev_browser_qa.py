@@ -1448,6 +1448,17 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
                                                   payload["probe_url"], sources)
 
         self.assertEqual(parse(payload), payload)
+        with_analysis = deepcopy(payload)
+        analysis = "POST /v2/sessions/current/model/script/analyze"
+        with_analysis["request_counts"][analysis] = 1
+        with_analysis["measured_requests"] += 1
+        self.assertEqual(parse(with_analysis), with_analysis)
+        for path, count in ((analysis, 17), (analysis.replace("/analyze", "/apply"), 1)):
+            invalid = deepcopy(payload)
+            invalid["request_counts"][path] = count
+            invalid["measured_requests"] += count
+            with self.subTest(path=path, count=count), self.assertRaises(qa.BuildControlError):
+                parse(invalid)
         cases = [
             ("foreign session", lambda value: value["session"].update(name="unrelated")),
             ("foreign command", lambda value: value["request_counts"].update({"POST /v2/sessions/current/simulation/commands": 1})),

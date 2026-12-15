@@ -49,6 +49,13 @@ function setNativeInputValue(input: HTMLInputElement, nextValue: string) {
 }
 
 describe("MechanicalLoadsSection", () => {
+  it("explains all SI units and shear conventions before the first load is added", async () => {
+    await act(async () => root.render(<MechanicalLoadsSection loads={[]} onPatch={vi.fn()} />));
+    expect(container.textContent).toContain("N/m³");
+    expect(container.textContent).toContain("2yz");
+    expect(container.textContent).toContain("in Pa");
+  });
+
   it("edits, adds, and removes uniform loads through complete collection patches", async () => {
     const patches: JsonValue[][] = [];
     const initial: JsonValue[] = [

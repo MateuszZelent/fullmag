@@ -194,7 +194,7 @@ export function MechanicalLoadsSection({
           Loads are spatially uniform and expressed in the global coordinate frame. They apply to all mechanical domains.
         </p>
         <p>
-          Body force f is force per volume and requires a solved mechanical model. Prescribed stress supplies a global stress tensor. With Green–Lagrange kinematics this is PK2 and requires FDM.
+          Body force f acts per unit volume (N/m³) and requires a solved mechanical model. Prescribed stress supplies a global stress tensor. With Green–Lagrange kinematics this is PK2 and requires FDM.
           Prescribed strain is used only with One-way / Prescribed strain mechanics. One-way FEM requires one strain tensor and a single cubic coupling. One-way FDM with elasticity modules also converts stress into strain.
         </p>
         <p>

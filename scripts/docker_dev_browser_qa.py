@@ -3103,6 +3103,9 @@ def _parse_inspector_ack_result(output, public_url, browser_url, expected_source
         elif key == "POST /v2/sessions/current/visualization/client-acks":
             if count > 16:
                 raise BuildControlError("Inspector ACK visualization acknowledgements exceeded their bound")
+        elif key == "POST /v2/sessions/current/model/script/analyze":
+            if count > 16:
+                raise BuildControlError("Inspector ACK script analysis requests exceeded their bound")
         else:
             raise BuildControlError("Inspector ACK reported an unrelated mutation")
     measured = payload.get("measured_requests")

@@ -94,6 +94,26 @@ function deadline(promise, milliseconds, message) {
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
+async function checkAirboxRefresh(page) {
+  const airbox = page.locator('.fm-explorer [role="treeitem"][data-node-id="model:airbox"]');
+  await airbox.click({ timeout: 30_000 });
+  const panel = page.locator('[data-inspector-owner="airbox-overview"]');
+  await panel.waitFor({ state: "visible", timeout: 15_000 });
+  const root = await panel.elementHandle();
+  const path = "/v2/sessions/current/meshing/meshes/shared-domain/manifest";
+  const [response] = await Promise.all([
+    page.waitForResponse((response) =>
+      response.request().method() === "GET" && new URL(response.url()).pathname === path),
+    page.evaluate((path) => window.__FULLMAG_CONTROL_ROOM_AUDIT__.invalidateResource(path, Date.now() + 1), path),
+  ]);
+  assert(response.ok(), "Airbox manifest refresh failed");
+  await response.finished();
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  assert(await root.evaluate((el) => el.isConnected && el === document.querySelector('[data-inspector-owner="airbox-overview"]')),
+    "Manifest refresh replaced the Airbox inspector");
+  await root.dispose();
+}
+
 export async function runInspectorAck() {
   assert.equal(process.env.CONTROL_ROOM_BROWSER_QA_SCENARIO, "inspector-ack", "Managed Inspector ACK admission is required");
   const upstreamUrl = process.env.CONTROL_ROOM_URL;
@@ -119,6 +139,7 @@ export async function runInspectorAck() {
   const receipts = [];
   let totalRequests = 0;
   let phase = "startup";
+  let cancelledHealthReads = 0;
   let measured = false;
   let measuredRequests = 0;
   let proxy, browser, context, page;
@@ -185,7 +206,7 @@ export async function runInspectorAck() {
       })),
       opacity_animations: root.getAnimations({ subtree: true })
         .filter((animation) => animation.effect?.getKeyframes().some((frame) => "opacity" in frame)).length,
-      scroll: root.querySelector(".fm-inspector__content .fm-scroll-area__viewport").scrollTop,
+      scroll: root.querySelector("[data-slot=inspector-scroll]").scrollTop,
     }));
   }
 
@@ -196,6 +217,9 @@ export async function runInspectorAck() {
       args: ["--no-sandbox", "--disable-dev-shm-usage", "--enable-unsafe-swiftshader", "--use-angle=swiftshader-webgl"],
     });
     context = await browser.newContext({ viewport: { width: 1440, height: 780 }, serviceWorkers: "block" });
+    await context.addInitScript(() => {
+      window.__FULLMAG_CONFIG__ = { ...window.__FULLMAG_CONFIG__, enableAuditHooks: true };
+    });
     page = await context.newPage();
     page.setDefaultTimeout(10_000);
     page.on("pageerror", (error) => { if (errors.length < 16) errors.push(boundedMessage(error)); });
@@ -205,6 +229,11 @@ export async function runInspectorAck() {
     page.on("requestfinished", (request) => { if (request === commitRequest) commitSettled = true; });
     page.on("requestfailed", (request) => {
       if (request === commitRequest) commitSettled = true;
+      if (phase === "startup" && request.method() === "GET" && request.failure()?.errorText === "net::ERR_ABORTED"
+        && new URL(request.url()).pathname === "/v2/platform/health") {
+        cancelledHealthReads += 1;
+        return;
+      }
       if (phase !== "teardown" && errors.length < 16) errors.push("Request failed: " + new URL(request.url()).pathname);
     });
     page.on("response", (response) => {
@@ -239,8 +268,10 @@ export async function runInspectorAck() {
               commitForwarded = true;
             }
           } else {
-            assert(method === "POST" && path === "/v2/sessions/current/visualization/client-acks",
-              "Inspector ACK refused an unrelated mutation");
+            // The editor posts buffers for syntax analysis without applying a model change.
+            const allowedPost = path === "/v2/sessions/current/visualization/client-acks"
+              || path === "/v2/sessions/current/model/script/analyze";
+            assert(method === "POST" && allowedPost, "Inspector ACK refused an unrelated mutation");
           }
         }
         await route.continue();
@@ -262,6 +293,18 @@ export async function runInspectorAck() {
     original = objects[0].name;
     generated = original + "_ui_ack_" + randomUUID();
     objectPath = "/v2/sessions/current/model/objects/" + encodeURIComponent(objectId);
+    await checkAirboxRefresh(page);
+    // Check access to uniform loads without adding anything to the waiting FEM model.
+    const globalPhysics = page.locator('.fm-explorer [role="treeitem"][data-node-id="model:physics:global"]');
+    await globalPhysics.click({ timeout: Math.min(30_000, timerBudget()) });
+    const loads = page.getByTestId("mechanical-loads-section");
+    await loads.waitFor({ state: "visible", timeout: Math.min(30_000, timerBudget()) });
+    const controls = ["Add Uniform body force", "Add Prescribed strain", "Add Prescribed stress"];
+    await Promise.all(controls.map((label) => loads.getByRole("button", { name: label, exact: true })
+      .waitFor({ state: "visible", timeout: Math.min(10_000, timerBudget()) })));
+    const legend = await loads.textContent();
+    assert(legend.includes("N/m³") && legend.includes("2yz") && legend.includes("Pa"),
+      `Missing mechanical units or engineering shear in ${legend.slice(0, 620)}`);
     await page.getByRole("treeitem", { name: original, exact: true }).waitFor({ timeout: Math.min(60_000, timerBudget()) });
     await page.getByRole("treeitem", { name: original, exact: true }).click();
     inspector = page.locator(".fm-inspector");
@@ -270,22 +313,46 @@ export async function runInspectorAck() {
     assert.equal(await name.inputValue(), original);
     await readPinnedScene();
     marker = await inspector.elementHandle();
+    await name.fill(generated);
+    await inspector.locator("[data-slot=inspector-scroll]").evaluate((element) => { element.scrollTop = 90; });
+    // Finish intentional edit and scroll transitions before measuring the mutation itself.
+    await inspector.evaluate(async (root) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await Promise.allSettled(root.getAnimations({ subtree: true })
+        .filter((animation) => Number.isFinite(animation.effect?.getTiming().iterations))
+        .map((animation) => animation.finished));
+    });
     baseline = await snapshot();
-    assert(baseline.fields.length > 0);
+    assert(baseline.fields.length > 0 && baseline.scroll > 0);
+    assert.equal(baseline.opacity_animations, 0);
+    if (cancelledHealthReads) {
+      assert(cancelledHealthReads <= 4, "Too many cancelled startup health reads");
+      const health = await api("/v2/platform/health", { scoped: false });
+      assert.equal(health.body.status, "ok");
+      assert.equal(health.body.active_session, true);
+    }
     measured = true;
     resetInspectorDocumentBudget(budget, "ack-apply");
     phase = "commit";
-    await name.fill(generated);
     const responsePromise = page.waitForResponse((response) => response.request() === commitRequest, { timeout: 15_000 });
     // Keep the response rejection observed even if an earlier assertion fails.
     responsePromise.catch(() => undefined);
-    await inspector.locator(".fm-inspector__action-bar").getByRole("button", { name: "Apply", exact: true }).click();
+    await inspector.locator("[data-slot=inspector-commit-bar]").getByRole("button", { name: /^Apply(?:\s+Ctrl\s*↵)?$/ }).click();
     await deadline(heldRequest, 10_000, "No object PATCH submitted");
-    await notes.focus();
-    await inspector.locator(".fm-inspector__content .fm-scroll-area__viewport").evaluate((element) => { element.scrollTop = 90; });
+    const notesField = await notes.elementHandle();
+    assert(notesField, "Missing Notes input during the mutation");
+    await notesField.evaluate((element) => element.focus({ preventScroll: true }));
+    assert(await notesField.evaluate((element) => element === document.activeElement),
+      "Pending mutation rejected focus in Notes");
     pending = await snapshot();
+    assert.equal(pending.scroll, baseline.scroll);
     assert.deepEqual(pending.fields, baseline.fields);
-    assert.equal(pending.opacity_animations, 0);
+    if (pending.opacity_animations !== 0) {
+      const targets = await inspector.evaluate((root) => root.getAnimations({ subtree: true })
+        .filter((animation) => animation.effect?.getKeyframes().some((frame) => "opacity" in frame))
+        .map((animation) => animation.effect?.target?.className));
+      assert.fail("Unexpected pending opacity animation on " + JSON.stringify(targets));
+    }
     assert(pending.scroll > 0, "Inspector ACK needs a nonzero scroll position");
     assert(await marker.evaluate((element) => element === document.querySelector(".fm-inspector")));
     phase = "ack";
@@ -294,10 +361,22 @@ export async function runInspectorAck() {
     const committed = await response.json();
     assert(response.ok(), "The real object commit was not acknowledged");
     receipts.push({ phase: "commit", status: response.status(), revision: revision(committed) });
-    await page.getByRole("treeitem", { name: generated, exact: true }).waitFor();
+    const readback = await readPinnedScene();
+    assert.equal(objectInScene(readback.scene, objectId).name, generated);
+    const updatedObject = page.locator(
+      `.fm-explorer [role="treeitem"][data-node-id="model:object:${objectId}"][aria-label="${generated}"]`,
+    );
+    await updatedObject.waitFor({ state: "visible", timeout: Math.min(15_000, timerBudget()) });
+    assert.equal(await updatedObject.count(), 1);
     nodePreserved = await marker.evaluate((element) => element === document.querySelector(".fm-inspector"));
-    focusPreserved = await notes.evaluate((element) => element === document.activeElement);
-    assert(nodePreserved && focusPreserved, "Inspector ACK lost its node or focus");
+    const focus = await notesField.evaluate((element) => ({
+      connected: element.isConnected, focused: element === document.activeElement,
+      active: document.activeElement?.outerHTML.slice(0, 190),
+      dialog: document.querySelector('[role="dialog"],[role="alertdialog"]')?.textContent?.slice(0, 180),
+      hiddenBy: element.closest('[inert],[aria-hidden="true"]')?.className,
+    }));
+    focusPreserved = focus.connected && focus.focused;
+    assert(nodePreserved && focusPreserved, "Inspector ACK lost its node or focus " + JSON.stringify(focus));
     ack = await snapshot();
     assert.deepEqual(ack.fields, baseline.fields);
     assert.equal(ack.opacity_animations, 0);
