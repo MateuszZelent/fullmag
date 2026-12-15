@@ -4,6 +4,7 @@ import { BookOpen, Copy, Download } from "lucide-react";
 import { useState } from "react";
 
 import { Button } from "@/shared/ui/Button";
+import { DisabledReason } from "@/shared/ui/DisabledReason";
 import {
   Tooltip,
   TooltipContent,
@@ -20,6 +21,7 @@ import { buildTemplateProjectSource, type ProjectCreator } from "../model/script
 import { startScreenStore } from "../model/startScreenState";
 import { estimateFor, templateScript, templateScriptFileName, type StudyTemplate } from "../model/templates";
 import type { ComputeProbeState } from "../model/types";
+import { TemplateArtwork } from "../sections/TemplateArtwork";
 import { CreateProjectAction } from "../ui/CreateProjectAction";
 import { SolverBadge } from "../ui/SolverBadge";
 import { StartInspectorTemplateFrame } from "./StartScreenInspectorSpecs";
@@ -64,6 +66,18 @@ export function TemplateDetails({
     setMessage((await copyScript(script)) ? null : "The clipboard is not available here.");
   };
 
+  const createButton = (
+    <Button
+      className="fm-start-inspector__open"
+      disabled={!create.available || busy}
+      onClick={() => void createScript()}
+      type="button"
+      variant="primary"
+    >
+      {busy ? "Waiting for the Save dialog…" : "Create script from template…"}
+    </Button>
+  );
+
   return (
     <StartInspectorTemplateFrame
       ariaLabel="Template details"
@@ -85,20 +99,25 @@ export function TemplateDetails({
       footer={
         <>
           <div className="fm-start-inspector__foot">
-            <Button
-              className="fm-start-inspector__open"
-              disabled={!create.available || busy}
-              onClick={() => void createScript()}
-              type="button"
-              variant="primary"
-            >
-              {busy ? "Waiting for the Save dialog…" : "Create script from template…"}
-            </Button>
+            {!create.available && create.reason ? (
+              <DisabledReason className="flex flex-1" reason={create.reason}>
+                {createButton}
+              </DisabledReason>
+            ) : (
+              createButton
+            )}
           </div>
           {create.reason ? (
             <p className="fm-start-inspector__note fm-start-inspector__footnote">{create.reason}</p>
           ) : null}
         </>
+      }
+      preview={
+        <TemplateArtwork
+          solver={template.solver}
+          templateId={template.id}
+          variant="preview"
+        />
       }
       specId="start.template"
       title={template.name}

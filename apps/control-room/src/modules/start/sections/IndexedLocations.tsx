@@ -7,7 +7,9 @@ import { useOptionalKernel } from "@/kernel/KernelContext";
 import { useOptionalRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
 import { Button } from "@/shared/ui/Button";
 import { Checkbox } from "@/shared/ui/Checkbox";
+import { DisabledReason } from "@/shared/ui/DisabledReason";
 import { Input } from "@/shared/ui/Input";
+import { OverflowText } from "@/shared/ui/OverflowText";
 
 import {
   ALL_KINDS,
@@ -114,15 +116,61 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
     else setScanFailure(outcome.failure);
   };
 
+  const pathEmpty = path.trim() === "";
+  const addFolderButton = (
+    <Button disabled={pathEmpty} size="sm" type="submit" variant="secondary">
+      <Plus aria-hidden="true" size={14} />
+      Add folder
+    </Button>
+  );
+
+  const saveDisabled = !dirty || saving;
+  const saveButton = (
+    <Button
+      disabled={saveDisabled}
+      onClick={() => void save()}
+      size="sm"
+      type="button"
+      variant="primary"
+    >
+      <Save aria-hidden="true" size={14} />
+      {saving ? "Saving…" : "Save locations"}
+    </Button>
+  );
+
+  const scanDisabled = workspace.scanning || dirty;
+  const scanButton = (
+    <Button
+      aria-busy={workspace.scanning}
+      disabled={scanDisabled}
+      onClick={() => void scan()}
+      size="sm"
+      title={dirty ? "Save the locations first" : "Scan the indexed folders now"}
+      type="button"
+      variant="secondary"
+    >
+      <RefreshCw aria-hidden="true" size={14} />
+      {workspace.scanning ? "Scanning…" : "Scan now"}
+    </Button>
+  );
+
   return (
-    <section aria-labelledby={`${baseId}-title`} className="fm-start-section" data-section="indexed-locations">
-      <h2 className="fm-start-section__title" id={`${baseId}-title`}>
-        Indexed locations
-      </h2>
-      <p className="fm-start-inspector__note">
-        Fullmag lists the projects (.fms), scripts (.py) and result folders (.zarr) it finds in these
-        folders.
-      </p>
+    <section
+      aria-labelledby={`${baseId}-title`}
+      className="fm-start-section fm-ref-card fm-settings-locations"
+      data-section="indexed-locations"
+    >
+      <div className="fm-ref-card__head">
+        <div>
+          <h2 className="fm-ref-card__title" id={`${baseId}-title`}>
+            Indexed locations
+          </h2>
+          <p className="fm-ref-card__subtitle">
+            Fullmag lists the projects (<code>.fms</code>), scripts (<code>.py</code>) and result
+            folders (<code>.zarr</code>) it finds in these folders.
+          </p>
+        </div>
+      </div>
 
       {roots.state.kind === "loading" ? (
         <p className="fm-start-inspector__note" role="status">
@@ -146,9 +194,7 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
         <ul aria-label="Indexed folders" className="fm-start-roots">
           {current.map((root) => (
             <li className="fm-start-roots__item" key={root.path}>
-              <span className="fm-start-roots__path" title={root.path}>
-                {root.path}
-              </span>
+              <OverflowText className="fm-start-roots__path">{root.path}</OverflowText>
               <span
                 aria-label={`Kinds indexed in ${root.path}`}
                 className="fm-start-roots__kinds"
@@ -158,7 +204,9 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
                   <label className="fm-start-roots__check" key={kind}>
                     <Checkbox
                       checked={root.kinds.includes(kind)}
-                      onChange={() => edit(updateRoot(current, root.path, (r) => toggleKind(r, kind)))}
+                      onChange={() =>
+                        edit(updateRoot(current, root.path, (r) => toggleKind(r, kind)))
+                      }
                     />
                     {KIND_LABEL[kind]}
                   </label>
@@ -168,7 +216,12 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
                 <Checkbox
                   checked={root.recursive}
                   onChange={() =>
-                    edit(updateRoot(current, root.path, (r) => ({ ...r, recursive: !r.recursive })))
+                    edit(
+                      updateRoot(current, root.path, (r) => ({
+                        ...r,
+                        recursive: !r.recursive,
+                      })),
+                    )
                   }
                 />
                 Subfolders
@@ -177,7 +230,12 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
                 <Checkbox
                   checked={root.enabled}
                   onChange={() =>
-                    edit(updateRoot(current, root.path, (r) => ({ ...r, enabled: !r.enabled })))
+                    edit(
+                      updateRoot(current, root.path, (r) => ({
+                        ...r,
+                        enabled: !r.enabled,
+                      })),
+                    )
                   }
                 />
                 Enabled
@@ -186,7 +244,6 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
                 aria-label={`Remove ${root.path}`}
                 onClick={() => edit(removeRoot(current, root.path))}
                 size="icon"
-                title="Remove from the list"
                 type="button"
                 variant="ghost"
               >
@@ -199,7 +256,7 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
 
       {roots.state.kind === "ready" ? (
         <form
-          className="fm-start-addpath"
+          className="fm-start-addpath fm-settings-addpath"
           onSubmit={(event) => {
             event.preventDefault();
             add(path);
@@ -212,15 +269,19 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
               aria-invalid={problem !== null}
               autoComplete="off"
               onChange={(event) => setPath(event.target.value)}
+              placeholder="/home/user/simulations"
               spellCheck={false}
               type="text"
               value={path}
             />
           </label>
-          <Button disabled={path.trim() === ""} size="sm" type="submit" variant="secondary">
-            <Plus aria-hidden="true" size={14} />
-            Add folder
-          </Button>
+          {pathEmpty ? (
+            <DisabledReason reason="Enter an absolute folder path to add.">
+              {addFolderButton}
+            </DisabledReason>
+          ) : (
+            addFolderButton
+          )}
           {canBrowseServer || picker ? (
             <Button onClick={() => void browse()} size="sm" type="button" variant="secondary">
               <FolderOpen aria-hidden="true" size={14} />
@@ -236,22 +297,24 @@ export function IndexedLocations({ workspace }: IndexedLocationsProps) {
       ) : null}
 
       <div className="fm-start-roots__actions">
-        <Button disabled={!dirty || saving} onClick={() => void save()} size="sm" type="button" variant="primary">
-          <Save aria-hidden="true" size={14} />
-          {saving ? "Saving…" : "Save locations"}
-        </Button>
-        <Button
-          aria-busy={workspace.scanning}
-          disabled={workspace.scanning || dirty}
-          onClick={() => void scan()}
-          size="sm"
-          title={dirty ? "Save the locations first" : "Scan the indexed folders now"}
-          type="button"
-          variant="secondary"
-        >
-          <RefreshCw aria-hidden="true" size={14} />
-          {workspace.scanning ? "Scanning…" : "Scan now"}
-        </Button>
+        {saveDisabled ? (
+          <DisabledReason
+            reason={
+              saving
+                ? "Saving indexed locations…"
+                : "Modify indexed folders above before saving."
+            }
+          >
+            {saveButton}
+          </DisabledReason>
+        ) : (
+          saveButton
+        )}
+        {dirty ? (
+          <DisabledReason reason="Save the locations first.">{scanButton}</DisabledReason>
+        ) : (
+          scanButton
+        )}
         {saved ? (
           <span className="fm-start-inspector__note" role="status">
             Locations saved.

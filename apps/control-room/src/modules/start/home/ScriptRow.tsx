@@ -9,6 +9,7 @@ import { formatOpened, shortenPath } from "../model/recentIndex";
 import { displayPath, folderOf, formatLines, runChip } from "../model/scriptRowModel";
 import type { WorkspaceItem, WorkspaceItemId } from "../model/workspaceItems";
 import { StatusPill } from "../ui/StatusPill";
+import { FilenameLabel } from "./filenameParts";
 import { scriptRowDomId } from "./ScriptRow.model";
 
 export interface ScriptRowProps {
@@ -55,7 +56,7 @@ function ScriptRowImpl({
       </span>
       <span className="fm-start-row__main">
         <span className="fm-start-row__name">
-          <span className="fm-start-row__name-text">{item.name}</span>
+          <FilenameLabel className="fm-start-row__name-text" value={item.name} />
           {item.pinned ? <span className="fm-start-visually-hidden">, pinned</span> : null}
         </span>
         <span className="fm-start-row__path" title={path}>

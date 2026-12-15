@@ -1,10 +1,10 @@
 "use client";
 
 import { cva } from "class-variance-authority";
-
 import type { Ref } from "react";
 
 import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
+import { DisabledReason } from "@/shared/ui/DisabledReason";
 
 import { SectionHeader } from "../ui/SectionHeader";
 import { LAUNCH_TILES } from "./LaunchTiles.model";
@@ -52,7 +52,7 @@ export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: 
           const nameId = `fm-start-tile-${tile.id}-name`;
           const descriptionId = `fm-start-tile-${tile.id}-desc`;
           const footId = `fm-start-tile-${tile.id}-foot`;
-          return (
+          const button = (
             <button
               aria-describedby={`${descriptionId} ${footId}`}
               aria-keyshortcuts={tile.keys}
@@ -61,10 +61,9 @@ export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: 
               data-command-id={tile.commandId}
               data-disabled={reason !== null ? "true" : undefined}
               disabled={reason !== null}
-              key={tile.id}
+              key={reason === null ? tile.id : undefined}
               onClick={() => onRunCommand(tile.commandId)}
               ref={index === focusIndex ? initialFocusRef : undefined}
-              title={reason ?? undefined}
               type="button"
             >
               <span className="fm-start-tile__top">
@@ -78,7 +77,6 @@ export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: 
               <span className="fm-start-tile__desc" id={descriptionId}>
                 {remote ? "Queue a PCSS session or connect to a Fullmag server." : tile.description}
               </span>
-              {/* The shortcut sits in the foot so the title keeps the full row. */}
               <span className="fm-start-tile__foot">
                 <span
                   className="fm-start-tile__foot-text"
@@ -87,13 +85,24 @@ export function LaunchTiles({ disabledReasons, initialFocusRef, onRunCommand }: 
                 >
                   {reason ?? (remote ? "MicroLab · CPU · GPU" : tile.foot)}
                 </span>
-                {tile.shortcut ? (
+                {tile.shortcut && reason === null ? (
                   <kbd aria-hidden="true" className="fm-start-kbd">
                     {tile.shortcut}
                   </kbd>
                 ) : null}
               </span>
             </button>
+          );
+          return reason !== null ? (
+            <DisabledReason
+              className="fm-start-tile-reason-wrap"
+              key={tile.id}
+              reason={reason}
+            >
+              {button}
+            </DisabledReason>
+          ) : (
+            button
           );
         })}
       </div>

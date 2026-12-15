@@ -1,10 +1,12 @@
 import { Copy, Download } from "lucide-react";
 
+import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
+import { DisabledReason } from "@/shared/ui/DisabledReason";
 import { keyedOccurrences } from "@/shared/utils/keyedOccurrences";
 
-import { importSaveState, type ScriptSaver } from "../model/scriptOpen";
 import type { Mx3Translation } from "../model/mx3Import";
+import { importSaveState, type ScriptSaver } from "../model/scriptOpen";
 import { buildMx3ProjectSource, type ProjectCreator } from "../model/scriptProject";
 import { CreateProjectAction } from "../ui/CreateProjectAction";
 
@@ -42,13 +44,35 @@ export function Mx3ImportReport({
 }: Mx3ImportReportProps) {
   const { supported, unsupported } = translation;
   const save = importSaveState(saver);
+  const saveButton = (
+    <Button
+      disabled={!save.available || busy}
+      onClick={onCreate}
+      type="button"
+      variant="primary"
+    >
+      {busy ? "Waiting for the Save dialog…" : "Save translated script…"}
+    </Button>
+  );
+
   return (
-    <section aria-label="Import report" className="fm-start-report">
-      <h2 className="fm-start-report__title">Import report: {fileName}</h2>
-      <p className="fm-start-inspector__note">
-        {plural(supported.length, "statement")} translated, {plural(unsupported.length, "statement")} not
-        translated. Nothing is written until you confirm.
-      </p>
+    <section aria-label="Import report" className="fm-authoring-card fm-start-report">
+      <div className="fm-authoring-card__head">
+        <div className="fm-authoring-card__copy">
+          <h2 className="fm-authoring-card__title">Import report: {fileName}</h2>
+          <p className="fm-authoring-card__desc">
+            {plural(supported.length, "statement")} translated,{" "}
+            {plural(unsupported.length, "statement")} not translated. Nothing is written until you
+            confirm.
+          </p>
+        </div>
+        <div className="fm-authoring-card__badges">
+          <Badge variant="success">{supported.length} mapped</Badge>
+          <Badge variant={unsupported.length > 0 ? "warning" : "secondary"}>
+            {unsupported.length} unmapped
+          </Badge>
+        </div>
+      </div>
 
       {unsupported.length > 0 ? (
         <>
@@ -56,27 +80,38 @@ export function Mx3ImportReport({
             The statements below are not in the translated script, so the Fullmag model differs from
             the mumax3 original. The same list is written at the top of the script.
           </p>
-          <table className="fm-start-formats fm-start-report__unsupported">
-            <caption className="fm-start-visually-hidden">Statements that were not translated</caption>
-            <thead>
-              <tr>
-                <th scope="col">Line</th>
-                <th scope="col">Statement</th>
-                <th scope="col">Reason</th>
-              </tr>
-            </thead>
-            <tbody>
-              {keyedOccurrences(unsupported, ({ line, text, reason }) =>
-                JSON.stringify([line, text, reason]),
-              ).map(({ item, key }) => (
-                <tr key={key}>
-                  <th scope="row">{item.line > 0 ? item.line : "n/a"}</th>
-                  <td className="fm-start-formats__ext">{item.text}</td>
-                  <td>{item.reason}</td>
+          <div
+            aria-labelledby="fm-mx3-unsupported-caption"
+            className="fm-authoring-table-region"
+            role="region"
+            tabIndex={0}
+          >
+            <table className="fm-authoring-table fm-start-formats fm-start-report__unsupported">
+              <caption className="fm-start-visually-hidden" id="fm-mx3-unsupported-caption">
+                Statements that were not translated
+              </caption>
+              <thead>
+                <tr>
+                  <th scope="col">Line</th>
+                  <th scope="col">Statement</th>
+                  <th scope="col">Reason</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {keyedOccurrences(unsupported, ({ line, text, reason }) =>
+                  JSON.stringify([line, text, reason]),
+                ).map(({ item, key }) => (
+                  <tr key={key}>
+                    <th scope="row">{item.line > 0 ? item.line : "n/a"}</th>
+                    <td className="fm-start-formats__ext" data-label="Statement">
+                      {item.text}
+                    </td>
+                    <td data-label="Reason">{item.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </>
       ) : (
         <p className="fm-start-inspector__note">Every statement in the source was translated.</p>
@@ -84,33 +119,32 @@ export function Mx3ImportReport({
 
       {!translation.runnable ? (
         <p className="fm-start-notice fm-start-notice--warning" role="alert">
-          The script is incomplete and stops when run: {translation.blockers.join("; ")}. You can still save it and finish it by hand.
+          The script is incomplete and stops when run: {translation.blockers.join("; ")}. You can
+          still save it and finish it by hand.
         </p>
       ) : null}
 
       {supported.length > 0 ? (
-        <details className="fm-start-report__translated">
+        <details className="fm-authoring-details fm-start-report__translated">
           <summary>Translated statements ({supported.length})</summary>
-          <ul className="fm-start-report__list">
-            {supported.map((entry) => (
-              <li className="fm-start-formats__ext" key={entry}>
-                {entry}
-              </li>
-            ))}
-          </ul>
+          <div className="fm-authoring-details__body">
+            <ul className="fm-start-report__list">
+              {supported.map((entry) => (
+                <li className="fm-start-formats__ext" key={entry}>
+                  {entry}
+                </li>
+              ))}
+            </ul>
+          </div>
         </details>
       ) : null}
 
       <div className="fm-start-report__actions">
-        <Button
-          disabled={!save.available || busy}
-          onClick={onCreate}
-          title={save.reason ?? undefined}
-          type="button"
-          variant="primary"
-        >
-          {busy ? "Waiting for the Save dialog…" : "Save translated script…"}
-        </Button>
+        {!save.available && save.reason ? (
+          <DisabledReason reason={save.reason}>{saveButton}</DisabledReason>
+        ) : (
+          saveButton
+        )}
         <Button onClick={onSave} type="button" variant="secondary">
           <Download aria-hidden="true" size={12} /> Download script
         </Button>

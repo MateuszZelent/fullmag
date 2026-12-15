@@ -3,6 +3,7 @@ import { hydrateRoot } from "react-dom/client";
 import { renderToStaticMarkup, renderToString } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ThemeProvider } from "@/design/theme/ThemeProvider";
 import { installSimulationPreparationTestDom } from "@/kernel/layout/simulationPreparationTestDom.test-support";
 
 import type { WorkspaceItemsController } from "../model/useWorkspaceItems";
@@ -106,9 +107,12 @@ describe("IndexedLocations", () => {
     }
   });
 
-  it("starts with Save disabled (nothing changed) and Scan now enabled", () => {
+  it("starts with Save disabled (nothing changed), wraps disabled controls in DisabledReason, and Scan now enabled", () => {
     const html = render();
     expect(openingTagOf(html, "Save locations")).toContain(' disabled=""');
+    expect(openingTagOf(html, "Add folder")).toContain(' disabled=""');
+    expect(html).toContain('data-disabled-reason=""');
+    expect(html).toContain('data-slot="overflow-text"');
     expect(openingTagOf(html, "Scan now")).not.toContain(' disabled=""');
     expect(openingTagOf(html, "Scan now")).toContain('title="Scan the indexed folders now"');
   });
@@ -148,9 +152,16 @@ describe("SettingsSection", () => {
     forget: vi.fn(async () => undefined),
   };
 
+  const renderSettings = (props: Partial<Parameters<typeof SettingsSection>[0]> = {}) =>
+    renderToStaticMarkup(
+      <ThemeProvider>
+        <SettingsSection recent={recent} {...props} />
+      </ThemeProvider>,
+    );
+
   it("shows only the MicroLab opt-in before compute preferences during server rendering", () => {
     const microLab = { resumeTarget: () => null, deviceLogin: vi.fn(), queue: vi.fn(), chunk: vi.fn(), available: () => true, workspace: vi.fn(), check: vi.fn(), signIn: vi.fn(), signOut: vi.fn() };
-    const html = renderToStaticMarkup(<SettingsSection recent={recent} microLab={microLab} />);
+    const html = renderSettings({ microLab });
     expect(html).toContain("Enable MicroLab");
     expect(html).not.toContain("MicroLab CLI token");
     expect(html).not.toContain("amucontainers");
@@ -158,28 +169,33 @@ describe("SettingsSection", () => {
   });
 
   it("shows Indexed locations when the backend serves the database", () => {
-    const html = renderToStaticMarkup(<SettingsSection recent={recent} workspace={workspace()} />);
+    const html = renderSettings({ workspace: workspace() });
     expect(html).toContain("Indexed locations");
     expect(html).not.toContain("Scanned locations");
   });
 
-  it("groups compute overview, resources, and profiles in the existing Settings page", () => {
-    const html = renderToStaticMarkup(<SettingsSection recent={recent} />);
+  it("organizes Settings into 4 glass cards with accessible compute tabs and ThemeSwitcher", () => {
+    const html = renderSettings();
 
+    expect(html).toContain('role="tablist"');
     expect(html).toContain('aria-label="Compute settings sections"');
     expect(html).toContain('data-value="overview"');
     expect(html).toContain('data-value="resources"');
     expect(html).toContain('data-value="profiles"');
-    expect(html).toContain('aria-checked="true"');
+    expect(html).toContain('data-value="limits"');
+    expect(html).toContain('aria-selected="true"');
     expect(html).toContain('data-execution-profiles="mock"');
+    expect(html).toContain("Appearance &amp; recent lists");
+    expect(html).toContain("Color theme");
+    expect(html).toContain('aria-label="Color theme:');
   });
 
   it("keeps the desktop's Scanned locations without it", () => {
-    const html = renderToStaticMarkup(
-      <SettingsSection recent={recent} workspace={workspace({ state: { kind: "unavailable", reason: "x" } })} />,
-    );
+    const html = renderSettings({
+      workspace: workspace({ state: { kind: "unavailable", reason: "x" } }),
+    });
     expect(html).toContain("Scanned locations");
     expect(html).not.toContain("Indexed locations");
-    expect(renderToStaticMarkup(<SettingsSection recent={recent} />)).toContain("Scanned locations");
+    expect(renderSettings()).toContain("Scanned locations");
   });
 });

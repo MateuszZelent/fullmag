@@ -7,6 +7,7 @@ import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
 import { useExecutionProfilesResource } from "@/kernel/resources/useExecutionProfilesResource";
 import type { ComputeProbeController } from "../model/types";
 import { Button } from "@/shared/ui/Button";
+import { DisabledReason } from "@/shared/ui/DisabledReason";
 import { safeRandomUuid } from "@/shared/utils/safeRandomUuid";
 import { Input } from "@/shared/ui/Input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
@@ -156,35 +157,74 @@ function ProfileEditor({ executionAvailability, resource, canPublish, onPublish 
       {resource.data ? <p className="fm-start-compute-settings__intro">{resource.data.entries.length} saved versions · catalogue revision {resource.data.revision}</p> : null}
       {!draft ? <>
         <div className="fm-start-profiles__actions">
-          <Button disabled={!ready || !canPublish} onClick={() => begin()} size="sm">Create profile</Button>
+          {!ready || !canPublish ? (
+            <DisabledReason
+              reason={
+                !canPublish
+                  ? "Publishing profiles is available only in the local Fullmag desktop app."
+                  : "Refresh the execution profile catalogue before creating a profile."
+              }
+            >
+              <Button disabled onClick={() => begin()} size="sm">Create profile</Button>
+            </DisabledReason>
+          ) : (
+            <Button onClick={() => begin()} size="sm">Create profile</Button>
+          )}
         </div>
         {resource.data?.entries.length ? <ul className="fm-start-profiles__list">
-          {[...resource.data.entries].reverse().map((entry) => <li key={entry.client_intent_id}>
-            <div><strong>{entry.profile.profile_id}</strong><span>Version {entry.profile.version}</span>
-              {entry.profile.description ? <p>{entry.profile.description}</p> : null}
-              <ProfileInspection profile={entry.profile} />
-            </div>
-            <div className="fm-start-profiles__list-actions">
+          {[...resource.data.entries].reverse().map((entry) => {
+            const actionDisabled = !ready || !canPublish;
+            const actionReason = !canPublish
+              ? "Publishing profiles is available only in the local Fullmag desktop app."
+              : "Refresh the execution profile catalogue first.";
+            const duplicateButton = (
               <Button
                 aria-label={`Duplicate ${entry.profile.profile_id} ${entry.profile.version}`}
-                disabled={!ready || !canPublish}
+                disabled={actionDisabled}
                 onClick={() => beginDuplicate(entry.profile)}
                 size="sm"
                 variant="secondary"
               >
                 Duplicate
               </Button>
+            );
+            const newVersionButton = (
               <Button
                 aria-label={`New version of ${entry.profile.profile_id} ${entry.profile.version}`}
-                disabled={!ready || !canPublish}
+                disabled={actionDisabled}
                 onClick={() => begin(entry.profile)}
                 size="sm"
                 variant="secondary"
               >
                 New version
               </Button>
-            </div>
-          </li>)}
+            );
+            return (
+              <li key={entry.client_intent_id}>
+                <div>
+                  <div className="fm-start-profiles__item-head">
+                    <strong>{entry.profile.profile_id}</strong>
+                    <span className="fm-start-profiles__version">Version {entry.profile.version}</span>
+                  </div>
+                  {entry.profile.description ? <p>{entry.profile.description}</p> : null}
+                  <ProfileInspection profile={entry.profile} />
+                </div>
+                <div className="fm-start-profiles__list-actions">
+                  {actionDisabled ? (
+                    <>
+                      <DisabledReason reason={actionReason}>{duplicateButton}</DisabledReason>
+                      <DisabledReason reason={actionReason}>{newVersionButton}</DisabledReason>
+                    </>
+                  ) : (
+                    <>
+                      {duplicateButton}
+                      {newVersionButton}
+                    </>
+                  )}
+                </div>
+              </li>
+            );
+          })}
         </ul> : ready ? <p className="fm-start-compute-settings__intro">No profiles yet. Create a version to save your preferred solver settings.</p> : null}
       </> : <form onSubmit={(event) => { event.preventDefault(); apply(); }}>
         <fieldset className="fm-start-profiles__fields" disabled={locked || !canPublish}>
