@@ -54,9 +54,11 @@ it("opens a single ephemeral tab only when the running worker has a tunnel and d
     .mockResolvedValueOnce(access)
     .mockResolvedValueOnce(catalog("RUNNING"));
   expect(await queue.enqueue(command, null)).toBe(true);
+  expect(queue.snapshot().waiting).toEqual([42]);
   await vi.advanceTimersByTimeAsync(6000);
   expect(remoteBackends.getSnapshot().activeRemoteId).toBeNull();
   await vi.advanceTimersByTimeAsync(6000);
+  expect(queue.snapshot().waiting).toEqual([]);
   const { connections, activeRemoteId } = remoteBackends.getSnapshot();
   expect(connections).toHaveLength(1);
   expect(connections[0]).toMatchObject({

@@ -8,6 +8,7 @@ import type { MicroLabWorkspaceResource } from "@/kernel/api/apiTypes";
 import { microLabModule } from "@/kernel/remote/microLabModule";
 
 import { MicroLabAccountSettings } from "./MicroLabAccountSettings";
+import { MicroLabRemoteLauncher } from "./MicroLabQueuePanel";
 import { MicroLabSection } from "./MicroLabSection";
 
 const identity = () => ({ user_id: 7, username: "test-user", expires_at_ms: Date.now() + 60_000 });
@@ -37,6 +38,13 @@ let host: HTMLDivElement;
 let api: ReturnType<typeof client>;
 const openSettings = vi.fn();
 const show = () => act(async () => root.render(<MicroLabSection client={api} onSettings={openSettings} />));
+const launch = () => act(async () => root.render(<MicroLabRemoteLauncher client={api} onBackground={() => {}} />));
+async function tab(title: string) {
+  const button = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(el => el.textContent?.includes(title))!;
+  await act(async () => button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
+  expect(button.getAttribute("aria-selected")).toBe("true");
+  return host.querySelector<HTMLElement>('[role="tabpanel"]:not([hidden])')!;
+}
 async function signIn() {
   await act(async () => root.render(<MicroLabAccountSettings client={api} />));
   host.querySelector<HTMLInputElement>('input[type="password"]')!.value = "test-only-cli-credential";
@@ -55,6 +63,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   microLabModule.setEnabled(false);
   host.remove();
+  localStorage.clear();
   vi.unstubAllGlobals();
 });
 
@@ -73,17 +82,17 @@ it("splits sessions from headless and UI tasks, preserving a zero progress readi
   await show();
   expect(api.workspace).toHaveBeenCalledExactlyOnceWith(handle);
   expect(host.textContent).toContain("test-user");
-  const sessions = host.querySelector('[aria-labelledby="fm-microlab-sessions"]')!;
-  const tasks = host.querySelector('[aria-labelledby="fm-microlab-tasks"]')!;
+  const sessions = await tab("Remote Sessions");
   expect(sessions.textContent).toContain("Magnetic disk");
   expect(sessions.textContent).toContain("Thin films");
   expect(sessions.textContent).toContain("8100");
   expect(sessions.textContent).not.toContain("Relaxation");
+  const tasks = await tab("Remote Tasks");
   expect(tasks.textContent).toContain("Headless");
   expect(tasks.textContent).toContain("With UI");
   expect(tasks.textContent).toContain("0%");
   expect(tasks.textContent).not.toContain("Magnetic disk");
-  expect(host.querySelector("form, input")).toBeNull();
+  expect(host.querySelector("form")).toBeNull();
   expect(host.innerHTML).not.toContain(handle);
   expect(host.textContent).not.toMatch(/create|new session|mumax/i);
 });
@@ -92,7 +101,9 @@ it("distinguishes an unsupported task queue from an empty queue on refresh", asy
   await signIn();
   api.workspace.mockResolvedValueOnce({ sessions: [], tasks: [], tasks_available: false });
   await show();
+  await tab("Remote Sessions");
   expect(host.textContent).toContain("No active Fullmag sessions");
+  await tab("Remote Tasks");
   expect(host.textContent).toContain("Fullmag task data is unavailable");
   expect(host.textContent).not.toContain("No active Fullmag tasks");
   api.workspace.mockResolvedValueOnce({ sessions: [], tasks: [], tasks_available: true });
@@ -161,12 +172,56 @@ it("retries a transient failure and removes account and rows on expiry", async (
   expect(host.textContent).toContain("Settings");
 });
 
+it("opens the account queue first and filters queued jobs without counting the same worker twice", async () => {
+  await signIn();
+  api.queue.mockResolvedValue({
+    operation: "catalog", enabled: true, projects: [{ id: 4, name: "Thin films" }],
+    workers: [{ id: 17, name: "Pending session", project_id: 4, status: "PENDING" }],
+  });
+  api.workspace.mockResolvedValue({ ...workspace, tasks: [...workspace.tasks,
+    { id: 17, name: "Pending session", mode: "remote-controlled", project_id: 4, status: "PENDING", progress: null, slurm_job_id: "77" },
+  ] });
+  await show();
+  expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain("Queue");
+  expect(host.querySelectorAll("[data-workload]")).toHaveLength(4);
+  const queued = host.querySelector<HTMLButtonElement>('[aria-label="Queued (2)"]')!;
+  await act(async () => queued.click());
+  expect(host.querySelectorAll("[data-workload]")).toHaveLength(2);
+  expect(host.textContent).toContain("Sweep");
+  expect(host.textContent).toContain("Pending session");
+  expect(host.textContent).not.toContain("Magnetic disk");
+  expect(api.workspace).toHaveBeenCalledTimes(1);
+});
+
+it("polls once per interval across Home and the dialog and pauses while hidden", async () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  try {
+    await signIn();
+    await act(async () => root.render(<><MicroLabSection client={api} onSettings={openSettings} />
+      <MicroLabRemoteLauncher client={api} onBackground={() => {}} /></>));
+    expect(api.workspace).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(api.workspace).toHaveBeenCalledTimes(2);
+    visibility.mockReturnValue("hidden");
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(api.workspace).toHaveBeenCalledTimes(2);
+    await act(async () => root.render(null));
+    visibility.mockReturnValue("visible");
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(api.workspace).toHaveBeenCalledTimes(2);
+  } finally {
+    visibility.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("offers both ways to queue work only after a supported catalog reply", async () => {
   await signIn();
   api.queue.mockResolvedValue({
     operation: "catalog", enabled: true, workers: [], projects: [{ id: 8, name: "Thin films" }],
   });
-  await show();
+  await launch();
   expect(host.textContent).toContain("Queue Remote session");
   expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toBe(
     "https://amucontainers.orion.zfns.eu.org/dashboard/jobs/create?template=fullmag.template&project=8",
@@ -185,7 +240,7 @@ it("keeps Proxima CPU in the WebUI link and the Remote submission", async () => 
     operation: "catalog", enabled: true, workers: [], partitions: ["proxima-cpu", "standard"],
     projects: [{ id: 8, name: "Thin films" }],
   });
-  await show();
+  await launch();
   expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toContain("partition=proxima-cpu");
   expect(host.textContent).not.toContain("H100");
   expect(host.querySelector('[aria-label="PCSS partition"]')).not.toBeNull();
@@ -204,7 +259,7 @@ it("explains a missing project without submitting an incomplete Remote request",
     operation: "catalog", enabled: true, workers: [], partitions: ["standard"],
     projects: [{ id: 8, name: "Thin films" }, { id: 9, name: "Coils" }],
   });
-  await show();
+  await launch();
   const button = host.querySelector<HTMLButtonElement>('.fm-queue-form button[type="submit"]')!;
   expect(button.disabled).toBe(false);
   await act(async () => button.click());

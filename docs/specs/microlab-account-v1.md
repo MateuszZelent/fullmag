@@ -11,7 +11,8 @@
 4. **Check access** ponownie sprawdza konto. Kiedy serwer nie odpowiada,
    panel oznacza dostęp jako niepotwierdzony i pozwala ponowić próbę lub się wylogować.
 5. Przejdź do **Home → MicroLab** po lewej stronie. **Refresh** ponawia odczyt
-   aktywnych sesji i zadań. Dane odświeżają się też przy ponownym pokazaniu karty.
+   aktywnych sesji i zadań. Gdy widzisz panel, lista odświeża się co 15 sekund
+   oraz po powrocie do karty. Otwarcie formularza nie dubluje odświeżania.
 6. **Sign out** w Settings usuwa bieżące powiązanie w Fullmagu. Pozostałe logowania, obliczenia
    i sam token CLI pozostają bez zmian. Token można unieważnić w ustawieniach MicroLabu.
    Jeżeli token trafił do rozmowy, logu lub zrzutu ekranu, unieważnij go i utwórz nowy.
@@ -24,11 +25,15 @@
 2. Wybierz **Remote session**, projekt z dostępnym katalogiem scratch i partycję.
    **Standard CPU** oraz **Proxima CPU** używają obrazu CPU. **Proxima · 1 × H100**
    wymaga GPU. MicroLab zwraca dostępne partycje wraz z listą projektów.
+   Wpisz fragment nazwy, np. `lodz` dla Łodzi. Strzałki zmieniają zaznaczenie,
+   Enter zatwierdza projekt, a Escape zamyka listę.
 3. Podaj nazwę, liczbę CPU, RAM i limit czasu. **PCSS only** zachowuje wyniki
    w `workspace/scratch/fullmag_scratch`. **PCSS + local folder…** dodatkowo kopiuje
    gotowe wyniki do wskazanego katalogu. Po ponownym otwarciu programu wskaż go
    ponownie, żeby wznowić kopiowanie. Dane na PCSS pozostają na miejscu.
-4. Kliknij **Queue Remote session** raz. Możesz zamknąć formularz. Kiedy Slurm
+4. Kliknij **Queue Remote session** raz. W oknie oczekiwania widzisz,
+   czy zadanie jest w kolejce, startuje, czy czeka na połączenie. Możesz zamknąć
+   formularz i wrócić przez **View status**. Kiedy Slurm
    przydzieli zasoby, a MicroLab przygotuje połączenie, Fullmag otworzy kartę.
    Możesz utworzyć model lub otworzyć model, który już działa w tej sesji.
 5. Zamknięcie okna pozostawia zadanie na PCSS. W tym samym profilu na tym samym
@@ -59,9 +64,13 @@ Token CLI służy wyłącznie do logowania w panelu konta MicroLab. Operacje
 na modelach przez `/v2/sessions` dotyczą przydzielonego już serwera.
 
 Przeglądarka przechowuje wybór dla swojego profilu i adresu Fullmaga. Karty pod
-tym samym adresem synchronizują go przez zdarzenia `storage`. Jedynym zapisem
-modułu w `localStorage` jest `fullmag.modules.microlab.enabled.v1=true`. Wyłączenie
-usuwa tę wartość. Gdy przeglądarka blokuje magazyn, wybór działa w bieżącym
+tym samym adresem synchronizują go przez zdarzenia `storage`. Wyłączenie usuwa
+flagę `fullmag.modules.microlab.enabled.v1` z `localStorage`. Formularz zapamiętuje
+osobno dla każdego konta i trybu ostatnie poprawne parametry pod kluczem
+`fullmag.microlab.launch.v1.<user_id>.<mode>`. Są to numer projektu, partycja,
+CPU, RAM i limit czasu. Przy otwarciu ponownie sprawdza projekt i partycję
+w aktualnym katalogu. Reset usuwa preferencje danego trybu. Ścieżki, treści
+skryptów, nazwy zadań i poświadczenia pozostają poza tym wpisem. Gdy przeglądarka blokuje magazyn, wybór działa w bieżącym
 oknie. Ustawienie dotyczy widoczności funkcji. Dostęp do danych konta nadal
 wymaga logowania i sprawdzenia uprawnień przez MicroLab.
 
@@ -90,12 +99,18 @@ składnika i nie zawęża uprawnień JWT po stronie MicroLabu.
 Logowanie przez przeglądarkę z dodatkowym 2FA i ograniczonym tokenem wymaga
 odrębnego kontraktu po stronie MicroLabu.
 
-## Co oznaczają obie listy
+## Widoki aktywności w HOME
+
+Po otwarciu MicroLaba widać **Queue**. Liczniki dotyczą własnych zadań
+Fullmaga. Wpisz nazwę, numer Slurm lub nazwę projektu i zawęź listę filtrem
+stanu, np. **Queued**. To samo zlecenie Remote może wystąpić w katalogu
+połączeń i wśród zadań. Po połączeniu danych jest liczone jeden raz.
 
 | Lista | Znaczenie i źródło |
 | --- | --- |
-| **Interactive sessions** | Aktywne kontenery z interfejsem Fullmaga. Przydział zasobów Slurm może obsługiwać wiele sesji modeli. Podgląd pokazuje nazwę, stan, projekt, numer zadania, partycję, zasoby i limit czasu. |
-| **Tasks** | Zlecenia pojedynczych obliczeń z interfejsem (**With UI**) lub bez niego (**Headless**). Oba rodzaje kończą się po obliczeniach. Podgląd pokazuje także dostępny postęp. |
+| **Remote Sessions** | Aktywne kontenery z interfejsem Fullmaga. Przydział zasobów Slurm może obsługiwać wiele sesji modeli. Podgląd pokazuje nazwę, stan, projekt, numer zadania, partycję, zasoby i limit czasu. |
+| **Remote Tasks** | Zlecenia pojedynczych obliczeń z interfejsem (**With UI**) lub bez niego (**Headless**). Oba rodzaje kończą się po obliczeniach. Podgląd pokazuje także dostępny postęp. |
+| **Queue** | Wspólna lista wszystkich aktywnych sesji i zadań Fullmaga tego użytkownika, w tym oczekujących na przydział. |
 
 Control Room odczytuje [zasób aktywności](../../crates/fullmag-api/src/router_v2/handlers/platform/microlab.workspace.openapi.json)
 przez `GET /v2/platform/microlab/workspace` z nagłówkiem `x-fullmag-microlab-session`.

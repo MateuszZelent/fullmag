@@ -52,11 +52,14 @@ export function resolveRemoteBackendViewMode(
   return "lobby";
 }
 
+export type RemoteLaunchTarget = "headless" | "remote-controlled" | number;
+
 export interface RemoteBackendsSnapshot {
   readonly connections: readonly RemoteBackendConnection[];
   readonly activeRemoteId: string | null;
   readonly activationGeneration: number;
   readonly dialogOpen: boolean;
+  readonly launchTarget?: RemoteLaunchTarget;
 }
 
 export interface RemoteBackendTestResult {
@@ -281,24 +284,24 @@ export const remoteBackends = {
     return SERVER_SNAPSHOT;
   },
 
-  openDialog(): void {
+  openDialog(launchTarget?: RemoteLaunchTarget): void {
     ensureHydrated();
     if (snapshot.dialogOpen) return;
-    snapshot = { ...snapshot, dialogOpen: true };
+    snapshot = { ...snapshot, dialogOpen: true, launchTarget };
     emit();
   },
 
   closeDialog(): void {
     ensureHydrated();
     if (!snapshot.dialogOpen) return;
-    snapshot = { ...snapshot, dialogOpen: false };
+    snapshot = { ...snapshot, dialogOpen: false, launchTarget: undefined };
     emit();
   },
 
   setDialogOpen(open: boolean): void {
     ensureHydrated();
     if (snapshot.dialogOpen === open) return;
-    snapshot = { ...snapshot, dialogOpen: open };
+    snapshot = { ...snapshot, dialogOpen: open, launchTarget: undefined };
     emit();
   },
 

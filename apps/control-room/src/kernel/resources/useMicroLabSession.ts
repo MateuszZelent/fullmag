@@ -215,6 +215,33 @@ class AccountSession {
 
   check = () => this.#read("check");
   refreshWorkspace = () => this.#read("workspace");
+  refreshActivity = async () => {
+    await Promise.all([this.refreshWorkspace(), this.queue?.refresh()]);
+  };
+
+  // Home and the launcher may be visible together. They share one poller.
+  #viewers = 0;
+  #timer?: ReturnType<typeof setInterval>;
+  #poll = () => {
+    if (document.visibilityState === "hidden") return;
+    void this.refreshWorkspace();
+    // Pending connections have their own faster, tab-independent watcher.
+    if (!this.queue?.snapshot().waiting.length) void this.queue?.refresh();
+  };
+
+  watchActivity() {
+    if (++this.#viewers === 1) {
+      void this.refreshActivity();
+      this.#timer = setInterval(this.#poll, 15_000);
+      document.addEventListener("visibilitychange", this.#poll);
+    }
+    return () => {
+      if (--this.#viewers === 0) {
+        clearInterval(this.#timer);
+        document.removeEventListener("visibilitychange", this.#poll);
+      }
+    };
+  }
 
   async #read(operation: "check" | "workspace") {
     const handle = this.#handle;
@@ -291,16 +318,8 @@ export function useMicroLabWorkspace(client: MicroLabClient) {
   const session = forClient(client);
   const state = useSyncExternalStore(session.subscribe, session.snapshot, () => signedOut);
   const ready = state.account !== null && state.pending !== "check";
-  useEffect(() => {
-    if (!ready) return;
-    void session.refreshWorkspace();
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") void session.refreshWorkspace();
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [ready, session]);
-  return { ...state, refresh: session.refreshWorkspace, queue: session.queue };
+  useEffect(() => ready ? session.watchActivity() : undefined, [ready, session]);
+  return { ...state, refresh: session.refreshActivity, queue: session.queue };
 }
 
 // The outer shell survives Home, local sessions and remote tab switches.

@@ -9,6 +9,8 @@ type Catalog = Extract<MicroLabQueueReply, { operation: "catalog" }>;
 type Snapshot = {
   catalog: Catalog | null;
   pending: boolean;
+  waiting: readonly number[];
+  lastRemoteId?: number;
   status: string | null;
   copying: string | null;
 };
@@ -19,7 +21,7 @@ type Transfer = {
   busy?: boolean;
 };
 const unavailable = "MicroLab queue unavailable. Refresh to try again.";
-const initial: Snapshot = { catalog: null, pending: false, status: null, copying: null };
+const initial: Snapshot = { waiting: [], catalog: null, pending: false, status: null, copying: null };
 
 // Lives with the authenticated local API, independently of the visible tab.
 export class MicroLabQueue {
@@ -90,7 +92,7 @@ export class MicroLabQueue {
   snapshot = () => this.#state;
   #patch(changes: Partial<Snapshot>) {
     if (this.#closed) return;
-    this.#state = { ...this.#state, ...changes };
+    this.#state = { ...this.#state, ...changes, waiting: [...this.#waiting] };
     for (const listener of this.#listeners) listener();
   }
   async #command(command: MicroLabCommand) {
@@ -114,10 +116,11 @@ export class MicroLabQueue {
       )
         throw new Error("Invalid task count");
       if (command.mode === "remote-controlled") {
+        this.#patch({ lastRemoteId: result.ids[0]! });
         await this.attach(result.ids[0]!, folder);
       } else
         this.#patch({
-          status: `Queued ${result.ids.length} independent tasks. MicroLab IDs: ${result.ids.join(", ")}`,
+          status: `Queued ${result.ids.length} ${result.ids.length === 1 ? "task" : "independent tasks"}. MicroLab IDs: ${result.ids.slice(0, 4).join(", ")}${result.ids.length > 4 ? "…" : ""}`,
         });
       return true;
     } catch {
@@ -155,6 +158,8 @@ export class MicroLabQueue {
     const prior = this.#active.get(worker.id);
     if (prior && remoteBackends.getSnapshot().connections.some((c) => c.id === prior)) {
       this.#waiting.delete(worker.id);
+      this.#patch({ status: `Connected to Remote #${worker.id}.` });
+      remoteBackends.closeDialog();
       remoteBackends.activate(prior);
       return;
     }

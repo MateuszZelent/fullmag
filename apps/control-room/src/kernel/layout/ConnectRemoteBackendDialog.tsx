@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useSyncExternalStore } from "react";
-import { CheckCircle2, Eye, EyeOff, Globe, Loader2, Server, ShieldAlert } from "lucide-react";
+import { CheckCircle2, Eye, EyeOff, Globe, Loader2, Server, ShieldAlert, X } from "lucide-react";
 
 import {
   getBridgedDesktopOrigin,
@@ -66,18 +66,21 @@ function RemoteLauncher({ client, onOpenChange }: {
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent className="fm-remote-launcher">
         <DialogHeader>
-          <DialogTitle>Remote · MicroLab</DialogTitle>
-          <DialogDescription>Start a job on PCSS or reconnect to an existing session.</DialogDescription>
-        </DialogHeader>
-        <div className="fm-dialog__body">
-          <MicroLabRemoteLauncher client={client} />
-        </div>
-        <DialogFooter>
-          <Button type="button" variant="ghost" onClick={() => setManual(true)}>
+          <span className="fm-ml-logo"><Server size={19} aria-hidden="true" /></span>
+          <div>
+            <DialogTitle>Remote · MicroLab</DialogTitle>
+            <DialogDescription>Run Fullmag on PCSS</DialogDescription>
+          </div>
+          <Button type="button" variant="ghost" size="sm" onClick={() => setManual(true)}>
             Connect to an existing server
           </Button>
-          <DialogClose asChild><Button type="button">Close</Button></DialogClose>
-        </DialogFooter>
+          <DialogClose asChild><Button type="button" variant="ghost" size="icon" aria-label="Close">
+            <X size={17} aria-hidden="true" />
+          </Button></DialogClose>
+        </DialogHeader>
+        <div className="fm-dialog__body">
+          <MicroLabRemoteLauncher client={client} onBackground={() => onOpenChange(false)} />
+        </div>
       </DialogContent>
     </Dialog>
   );

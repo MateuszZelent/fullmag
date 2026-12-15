@@ -715,7 +715,7 @@ export function StartScreen({ kernel }: ModuleProps) {
       ? (results.state.items.find((item) => item.id === selectedResultId) ?? null)
       : null;
   const showInspector =
-    section !== "docs" &&
+    section !== "docs" && section !== "microlab" &&
     (section !== "home" || Boolean(selectedEntry || selectedScript || selectedResult));
   const isCompact = useSyncExternalStore(
     subscribeStartInspectorLayout,
