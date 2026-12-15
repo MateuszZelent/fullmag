@@ -144,12 +144,16 @@ function changeMechanicalMode(values: JsonObject, nextMode: string): JsonObject 
       next = clearMechanicalSetting(next, key);
     }
     next = clearMechanicalSetting(next, "mechanical_solver");
+    next = clearMechanicalSetting(next, "mechanical_layout");
   }
   return next;
 }
 
 function changeMechanicalScheme(values: JsonObject, nextScheme: string): JsonObject {
   let next = editMechanicalSetting(values, "mechanical_scheme", nextScheme);
+  if (nextScheme !== "auto" && nextScheme !== "verlet") {
+    next = clearMechanicalSetting(next, "mechanical_layout");
+  }
   if (nextScheme !== "auto" && nextScheme !== "generalized_alpha") {
     next = clearMechanicalSetting(next, "rho_inf");
   }
@@ -167,6 +171,9 @@ function changeMechanicalLayout(values: JsonObject, nextLayout: string): JsonObj
 
 function changeMechanicalKinematics(values: JsonObject, nextKinematics: string): JsonObject {
   let next = editMechanicalSetting(values, "kinematics", nextKinematics === "inherit" ? null : nextKinematics);
+  if (nextKinematics === "green_lagrange") {
+    next = clearMechanicalSetting(next, "mechanical_layout");
+  }
   if (nextKinematics === "small_strain") {
     for (const key of newtonKeys) {
       if (readMechanicalSetting(values, key) != null) next = editMechanicalSetting(next, key, null);
@@ -370,11 +377,13 @@ function DynamicMechanicsFields({ backend, kind, values, scheme, onChange }: {
   onChange: Props["onChange"];
 }) {
   const options = Object.fromEntries(supportedSchemes(backend).map((id) => [id, schemes[id]!]));
-  const usesFemGeneralizedAlpha = kind === "run" && backend === "fem" &&
-    (scheme === "auto" || scheme === "generalized_alpha");
+  const displayedScheme = backend === "fem" && scheme === "verlet" ? "central_difference" : scheme;
+  const usesFemGeneralizedAlpha = kind === "run" && backend !== "fdm" &&
+    (scheme === "auto" || scheme === "generalized_alpha") &&
+    (readMechanicalSetting(values, "mechanical_layout") == null || readMechanicalSetting(values, "rho_inf") != null);
   return (
     <>
-      <Choice label="Time integration" value={scheme} options={{ auto: "Automatic", ...options }}
+      <Choice label="Time integration" value={displayedScheme} options={{ auto: "Automatic", ...options }}
         onChange={(next) => onChange(changeMechanicalScheme(values, next))} />
       <MechanicalValueField values={values} keyName="mechanical_dt"
         label="Mechanical time step (s)" placeholder="Automatic, or e.g. 25 fs" onChange={onChange} />
@@ -386,7 +395,8 @@ function DynamicMechanicsFields({ backend, kind, values, scheme, onChange }: {
       )}
       {usesFemGeneralizedAlpha && (
         <p className="text-fm-muted">
-          FEM uses Generalized-α for Automatic integration. Leave empty for the backend default 0.8;
+          {backend !== "fem" && "Setting ρ∞ requires FEM. Leave it empty for automatic selection with FDM. "}
+          FEM uses Generalized-α for Automatic integration. Leave empty for the backend default 0.8.
           0 gives the strongest high-frequency numerical damping and 1 gives none. Dimensionless, range [0, 1].
         </p>
       )}
@@ -405,7 +415,7 @@ function MechanicalLayoutField({ values, onChange }: { values: JsonObject; onCha
         lebedev_4grid: "Lebedev 4-grid · reference FDM CPU",
       }} onChange={(next) => onChange(changeMechanicalLayout(values, next))} />
       <p className="text-fm-muted">
-        Lebedev is limited to 3D reference FDM CPU (not FDM GPU or native HPC); the planner and runner check
+        Lebedev is limited to 3D reference FDM CPU (not FDM GPU or native HPC). The planner and runner check
         compatibility. For dynamics it requires Verlet and does not support PML, elastic ABL, FDT, piezoelectricity,
         or traction. Use with small-strain mechanics.
       </p>
@@ -474,10 +484,15 @@ function TimeMechanics({ kind, backend, values, onChange }: Props) {
   const mode = mechanicsMode(values);
   const dynamic = mode === "elastodynamics";
   const scheme = String(readMechanicalSetting(values, "mechanical_scheme") ?? "auto");
+  const allowLayout = backend !== "fem" && (mode === "quasistatic" || dynamic || mode === "inherit")
+    && readMechanicalSetting(values, "kinematics") !== "green_lagrange"
+    && readMechanicalSetting(values, "rho_inf") == null && (!dynamic || scheme === "auto" || scheme === "verlet");
   return (
     <>
       <MechanicalModelField kind={kind} mode={mode} values={values} onChange={onChange} />
-      <MechanicalLayoutField values={values} onChange={onChange} />
+      {(allowLayout || readMechanicalSetting(values, "mechanical_layout") != null) && (
+        <MechanicalLayoutField values={values} onChange={onChange} />
+      )}
       {mode === "prescribed_strain" && (
         <p className="text-fm-muted">Uses the prescribed engineering strain load. No elastic displacement is solved.</p>
       )}

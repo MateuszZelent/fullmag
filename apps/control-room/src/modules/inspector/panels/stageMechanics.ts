@@ -193,7 +193,7 @@ export function stageMechanicsValues(
   }
   if (mode === "elastodynamics" && typeof scheme === "string" && scheme !== "auto") {
     if ((backend === "fdm" && FEM_SCHEMES.includes(scheme)) ||
-        (backend === "fem" && FDM_SCHEMES.includes(scheme))) {
+        (backend === "fem" && scheme !== "verlet" && FDM_SCHEMES.includes(scheme))) {
       throw new Error(scheme + " is unavailable for " + backend.toUpperCase() + " mechanics.");
     }
     if ((scheme === "verlet" || scheme === "central_difference") &&

@@ -182,6 +182,35 @@ describe("Mechanics section", () => {
     expect(output().mechanics).not.toHaveProperty("rho_inf");
   });
 
+  it("accepts imported Verlet as a FEM central difference scheme without changing its spelling", () => {
+    act(() => root.render(<Fixture kind="run" backend="fem" initial={{
+      mechanics: "elastodynamics", mechanical_scheme: "verlet",
+    }} />));
+    expect(output().mechanical_scheme).toBe("verlet");
+    expect(host.querySelector('button[aria-label="Time integration"]')?.textContent).toContain("central_difference");
+    expect(host.textContent).not.toContain("Mechanical layout");
+  });
+
+  it("makes an imported FEM spectral radius editable under automatic backend selection", () => {
+    act(() => root.render(<Fixture kind="run" backend="auto" initial={{
+      mechanics: { kind: "elastodynamics", scheme: "auto", rho_inf: 0.6 },
+    }} />));
+    expect(host.textContent).toContain("requires FEM");
+    expect(host.querySelector('button[aria-label="Mechanical layout"]')).toBeNull();
+    change("High-frequency spectral radius ρ∞ [0–1]", "");
+    expect(output().mechanics).not.toHaveProperty("rho_inf");
+    expect(host.querySelector('button[aria-label="Mechanical layout"]')).not.toBeNull();
+  });
+
+  it.each(["none", "prescribed_strain"])("clears Lebedev when switching to %s", (model) => {
+    act(() => root.render(<Fixture kind="run" initial={{
+      mechanics: "quasistatic", mechanical_layout: "lebedev_4grid",
+    }} />));
+    choose("Mechanical model", model);
+    expect(output()).not.toHaveProperty("mechanical_layout");
+    expect(host.querySelector('button[aria-label="Mechanical layout"]')).toBeNull();
+  });
+
   it("validates the FEM spectral radius range", () => {
     expect(() => stageMechanicsValues({
       kind: "run", preservedMechanics: { mechanics: "elastodynamics", rho_inf: 1.01 },

@@ -106,6 +106,29 @@ describe("MechanicalLoadsSection", () => {
     expect(patches.at(-1)?.[0]).toMatchObject({ kind: "body_force", f: [1250, 0, 0] });
   });
 
+  it("keeps the surviving input when the preceding load of the same kind is removed", async () => {
+    function Harness() {
+      const [loads, setLoads] = useState<JsonValue[]>([
+        { kind: "body_force", f: [1, 0, 0] },
+        { kind: "body_force", f: [2, 0, 0] },
+      ]);
+      return <MechanicalLoadsSection loads={loads}
+        onPatch={(patch) => setLoads(patch.mechanical_loads as JsonValue[])} />;
+    }
+
+    await act(async () => root.render(<Harness />));
+    const remaining = container.querySelector<HTMLInputElement>('input[aria-label="Mechanical load 2 x"]')!;
+    const remove = container.querySelector<HTMLButtonElement>('[aria-label="Remove mechanical load 1"]')!;
+    await act(async () => {
+      remaining.focus();
+      setNativeInputValue(remaining, "25");
+      remove.click();
+    });
+    expect(container.querySelector('input[aria-label="Mechanical load 1 x"]')).toBe(remaining);
+    expect(document.activeElement).toBe(remaining);
+    expect(remaining.value).toBe("25");
+  });
+
   it("shows the distinct strain and stress shear orders and edits stress in pascals", async () => {
     const patches: JsonValue[][] = [];
     const loads: JsonValue[] = [

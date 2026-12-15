@@ -1,6 +1,7 @@
 "use client";
 
 import type { JsonObject, JsonValue } from "@/kernel/api/apiTypes";
+import { useEditableRowKeys } from "@/shared/utils/useEditableRowKeys";
 import { Button } from "@/shared/ui/Button";
 import { NumericDraftInput } from "@/shared/ui/NumericDraftInput";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
@@ -116,8 +117,10 @@ function MechanicalLoadRow({
   loads,
   index,
   onPatch,
+  onRemove,
 }: {
   rawLoad: JsonValue;
+  onRemove: () => void;
   loads: readonly JsonValue[];
   index: number;
   onPatch: MechanicalLoadPatchHandler;
@@ -154,7 +157,7 @@ function MechanicalLoadRow({
         </div>
         <Button size="sm" type="button" variant="ghost"
           aria-label={`Remove mechanical load ${index + 1}`}
-          onClick={() => onPatch(buildDeleteMechanicalLoadMergePatch(loads, index), `Remove uniform load ${index + 1}`)}>
+          onClick={onRemove}>
           Remove
         </Button>
       </div>
@@ -183,6 +186,7 @@ export function MechanicalLoadsSection({
   loads: readonly JsonValue[];
   onPatch: MechanicalLoadPatchHandler;
 }) {
+  const rowKeys = useEditableRowKeys(loads.map((load) => String(rawRecord(load)?.kind ?? "unknown")));
   return (
     <div className="flex flex-col gap-3" data-testid="mechanical-loads-section">
       <div className="flex flex-col gap-1 text-xs text-[var(--fm-text-muted)]">
@@ -203,8 +207,12 @@ export function MechanicalLoadsSection({
       ) : (
         <div className="flex flex-col gap-2">
           {loads.map((rawLoad, index) => (
-            <MechanicalLoadRow key={`${index}:${String(rawRecord(rawLoad)?.kind ?? "unknown")}`} rawLoad={rawLoad}
-              loads={loads} index={index} onPatch={onPatch} />
+            <MechanicalLoadRow key={rowKeys.keys[index]} rawLoad={rawLoad}
+              loads={loads} index={index} onPatch={onPatch}
+              onRemove={() => {
+                rowKeys.remove(index);
+                onPatch(buildDeleteMechanicalLoadMergePatch(loads, index), `Remove uniform load ${index + 1}`);
+              }} />
           ))}
         </div>
       )}
@@ -212,7 +220,10 @@ export function MechanicalLoadsSection({
         {MECHANICAL_LOAD_KINDS.map((kind) => (
           <Button key={kind} size="sm" type="button" variant="secondary"
             aria-label={`Add ${MECHANICAL_LOAD_KIND_LABELS[kind]}`}
-            onClick={() => onPatch(buildAddMechanicalLoadMergePatch(loads, kind), `Add ${kind}`)}>
+            onClick={() => {
+              rowKeys.append(kind);
+              onPatch(buildAddMechanicalLoadMergePatch(loads, kind), `Add ${kind}`);
+            }}>
             Add {MECHANICAL_LOAD_KIND_LABELS[kind]}
           </Button>
         ))}
