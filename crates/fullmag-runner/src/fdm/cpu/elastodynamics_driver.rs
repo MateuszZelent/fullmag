@@ -611,8 +611,17 @@ fn compute_coupled_llg_rhs(
     m: &[Vector3],
     h_eff: &[Vector3],
     pure_damping: bool,
-) -> (Vec<Vector3>, f64) {
+    field_time: fullmag_engine::fdm::FieldTime,
+) -> Result<(Vec<Vector3>, f64), RunError> {
     let (mut rhs, mut max_rhs) = compute_llg_rhs_from_heff(problem, m, h_eff, pure_damping);
+    if !pure_damping {
+        if let Some(max) = problem
+            .add_coupled_direct_torques(m, field_time, &mut rhs)
+            .map_err(|e| RunError { message: e.to_string() })?
+        {
+            max_rhs = max;
+        }
+    }
     if !is_quasistatic && !pure_damping && mech_engine.has_any_barnett() {
         mech_engine.add_barnett_direct_torque_mag(
             mech_state,
@@ -636,7 +645,7 @@ fn compute_coupled_llg_rhs(
             max_rhs = max_rhs.max((dm[0] * dm[0] + dm[1] * dm[1] + dm[2] * dm[2]).sqrt());
         }
     }
-    (rhs, max_rhs)
+    Ok((rhs, max_rhs))
 }
 
 fn normalize_active_spins(problem: &ExchangeLlgProblem, m: &mut [Vector3]) {
@@ -1211,7 +1220,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             &m,
             &init_obs.effective_field,
             pure_damping_relax,
-        );
+            state.time_seconds.into(),
+        )?;
         last_piezo_scalars = (
             init_mech.e_elec,
             init_mech.h_piezo,
@@ -1295,7 +1305,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m,
                         &obs0.effective_field,
                         pure_damping_relax,
-                    );
+                        fullmag_engine::fdm::FieldTime::outgoing(t0),
+                    )?;
                     let mut m_pred = m.clone();
                     for i in 0..m.len() {
                         m_pred[i][0] += dt_step * k1[i][0];
@@ -1348,7 +1359,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m_pred,
                         &obs1.effective_field,
                         pure_damping_relax,
-                    );
+                        fullmag_engine::fdm::FieldTime::incoming(next_time),
+                    )?;
                     let mut m_next = m.clone();
                     for i in 0..m.len() {
                         m_next[i][0] += 0.5 * dt_step * (k1[i][0] + k2[i][0]);
@@ -1433,7 +1445,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m,
                         &obs1.effective_field,
                         pure_damping_relax,
-                    );
+                        fullmag_engine::fdm::FieldTime::outgoing(t0),
+                    )?;
                     let mut m2 = m.clone();
                     for i in 0..m.len() {
                         for a in 0..3 {
@@ -1483,7 +1496,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m2,
                         &obs2.effective_field,
                         pure_damping_relax,
-                    );
+                        (t0 + 0.5 * dt_step).into(),
+                    )?;
                     let mut m3 = m.clone();
                     for i in 0..m.len() {
                         for a in 0..3 {
@@ -1509,7 +1523,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m3,
                         &obs3.effective_field,
                         pure_damping_relax,
-                    );
+                        (t0 + 0.5 * dt_step).into(),
+                    )?;
                     let mut m4 = m.clone();
                     for i in 0..m.len() {
                         for a in 0..3 {
@@ -1559,7 +1574,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         &m4,
                         &obs4.effective_field,
                         pure_damping_relax,
-                    );
+                        fullmag_engine::fdm::FieldTime::incoming(next_time),
+                    )?;
                     let mut m_next = m.clone();
                     for i in 0..m.len() {
                         for a in 0..3 {
@@ -1649,11 +1665,11 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                                       t_eval: f64,
                                       dm_out: &mut [[f64; 3]]|
                          -> Result<(), EngineError> {
+                            let field_time = crate::time_events::coupled_trial_field_time(
+                                t_eval, t0, dt_try, next_time,
+                            );
                             let (obs_s, _, _) = eval_coupled_fields_and_energies(
-                                &problem, &mut ws, eng, st, &mapping, m_in,
-                                crate::time_events::coupled_trial_field_time(
-                                    t_eval, t0, dt_try, next_time,
-                                ),
+                                &problem, &mut ws, eng, st, &mapping, m_in, field_time,
                             )
                             .map_err(|e| EngineError::new(e.message))?;
                             let (rhs_v, _) = compute_coupled_llg_rhs(
@@ -1665,7 +1681,9 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                                 m_in,
                                 &obs_s.effective_field,
                                 pure_damping_relax,
-                            );
+                                field_time,
+                            )
+                            .map_err(|e| EngineError::new(e.message))?;
                             dm_out.copy_from_slice(&rhs_v);
                             Ok(())
                         };
@@ -1799,7 +1817,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 &m,
                 &obs.effective_field,
                 pure_damping_relax,
-            );
+                state.time_seconds.into(),
+            )?;
             last_piezo_scalars = (
                 mech_e.e_elec,
                 mech_e.h_piezo,

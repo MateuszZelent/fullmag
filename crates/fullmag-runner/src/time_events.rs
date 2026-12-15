@@ -69,6 +69,8 @@ pub(crate) fn coupled_trial_field_time(
 ) -> fullmag_engine::fdm::FieldTime {
     if evaluation == start + dt && evaluation > start {
         fullmag_engine::fdm::FieldTime::incoming(end)
+    } else if evaluation == start {
+        fullmag_engine::fdm::FieldTime::outgoing(start)
     } else {
         evaluation.into()
     }

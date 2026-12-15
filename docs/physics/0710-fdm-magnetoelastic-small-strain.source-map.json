@@ -256,6 +256,30 @@
       "responsibility": "Check rotation, edge fields and adaptive execution for both CUDA precisions."
     },
     {
+      "id": "source-fdm-coupled-drive",
+      "path": "crates/fullmag-engine/src/fdm/shared/problem.rs",
+      "symbol": "add_coupled_direct_torques",
+      "responsibility": "Apply direct torques at the physical stage time with the final spin constraint."
+    },
+    {
+      "id": "source-fdm-cpu-stage-current",
+      "path": "crates/fullmag-engine/src/fdm/cpu/integrators.rs",
+      "symbol": "rk45_step_soa_state_buf_with_endpoint_policy",
+      "responsibility": "Evaluate the current and field with the same Runge-Kutta stage times."
+    },
+    {
+      "id": "source-fdm-cpu-fixed-current",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs",
+      "symbol": "coupled_fdm_prescribed_strain_tracks_the_current_window",
+      "responsibility": "Check the integrated current when the strain is prescribed."
+    },
+    {
+      "id": "source-fdm-cpu-current-spin",
+      "path": "crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs",
+      "symbol": "coupled_fdm_direct_torques_advance_the_lattice_coupled_spin",
+      "responsibility": "Check signed continuous and gated currents in a coupled CPU step."
+    },
+    {
       "id": "source-fdm-gpu-incoming",
       "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
       "symbol": "context_uses_mechanical_grid",

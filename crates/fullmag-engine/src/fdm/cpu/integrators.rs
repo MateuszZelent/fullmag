@@ -4154,7 +4154,13 @@ impl ExchangeLlgProblem {
                 bufs.soa.k[0].copy_from(&fsal);
             } else {
                 self.effective_field_into_soa_ws_at_time(&bufs.soa.m0, ws, &mut bufs.soa.h_eff, t0);
-                self.llg_rhs_soa_into(&bufs.soa.m0, &bufs.soa.h_eff, &mut bufs.soa.k[0]);
+                self.llg_rhs_soa_into_at_time(
+                    &bufs.soa.m0,
+                    &bufs.soa.h_eff,
+                    &mut bufs.soa.k[0],
+                    t0,
+                    TimeEvaluationSide::RightLimit,
+                )?;
                 rhs_evals.record();
             }
 
@@ -4171,7 +4177,13 @@ impl ExchangeLlgProblem {
                 &mut bufs.soa.h_eff,
                 t0 + (1.0 / 5.0) * dt,
             );
-            self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[1]);
+            self.llg_rhs_soa_into_at_time(
+                &bufs.soa.m_stage,
+                &bufs.soa.h_eff,
+                &mut bufs.soa.k[1],
+                t0 + (1.0 / 5.0) * dt,
+                TimeEvaluationSide::Exact,
+            )?;
             rhs_evals.record();
 
             soa_try_fill(&mut bufs.soa.m_stage, n, |i| {
@@ -4187,7 +4199,13 @@ impl ExchangeLlgProblem {
                 &mut bufs.soa.h_eff,
                 t0 + (3.0 / 10.0) * dt,
             );
-            self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[2]);
+            self.llg_rhs_soa_into_at_time(
+                &bufs.soa.m_stage,
+                &bufs.soa.h_eff,
+                &mut bufs.soa.k[2],
+                t0 + (3.0 / 10.0) * dt,
+                TimeEvaluationSide::Exact,
+            )?;
             rhs_evals.record();
 
             soa_try_fill(&mut bufs.soa.m_stage, n, |i| {
@@ -4212,7 +4230,13 @@ impl ExchangeLlgProblem {
                 &mut bufs.soa.h_eff,
                 t0 + (4.0 / 5.0) * dt,
             );
-            self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[3]);
+            self.llg_rhs_soa_into_at_time(
+                &bufs.soa.m_stage,
+                &bufs.soa.h_eff,
+                &mut bufs.soa.k[3],
+                t0 + (4.0 / 5.0) * dt,
+                TimeEvaluationSide::Exact,
+            )?;
             rhs_evals.record();
 
             soa_try_fill(&mut bufs.soa.m_stage, n, |i| {
@@ -4240,7 +4264,13 @@ impl ExchangeLlgProblem {
                 &mut bufs.soa.h_eff,
                 t0 + (8.0 / 9.0) * dt,
             );
-            self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[4]);
+            self.llg_rhs_soa_into_at_time(
+                &bufs.soa.m_stage,
+                &bufs.soa.h_eff,
+                &mut bufs.soa.k[4],
+                t0 + (8.0 / 9.0) * dt,
+                TimeEvaluationSide::Exact,
+            )?;
             rhs_evals.record();
 
             soa_try_fill(&mut bufs.soa.m_stage, n, |i| {
@@ -4271,7 +4301,13 @@ impl ExchangeLlgProblem {
                 &mut bufs.soa.h_eff,
                 self.endpoint_field_time(t0, dt),
             );
-            self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[5]);
+            self.llg_rhs_soa_into_at_time(
+                &bufs.soa.m_stage,
+                &bufs.soa.h_eff,
+                &mut bufs.soa.k[5],
+                self.step_end_time(t0, dt),
+                TimeEvaluationSide::LeftLimit,
+            )?;
             rhs_evals.record();
 
             soa_try_fill(&mut bufs.soa.m_stage, n, |i| {
@@ -4303,7 +4339,13 @@ impl ExchangeLlgProblem {
                 &mut bufs.soa.h_eff,
                 self.endpoint_field_time(t0, dt),
             );
-            self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[6]);
+            self.llg_rhs_soa_into_at_time(
+                &bufs.soa.m_stage,
+                &bufs.soa.h_eff,
+                &mut bufs.soa.k[6],
+                self.step_end_time(t0, dt),
+                TimeEvaluationSide::LeftLimit,
+            )?;
             rhs_evals.record();
 
             let error = self.max_error_norm_soa_buf(

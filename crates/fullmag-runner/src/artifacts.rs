@@ -3061,9 +3061,9 @@ pub(crate) fn is_non_zero_mpi_rank() -> bool {
     false
 }
 
-/// Scalar sampling may omit steps. A coupled FDM terminal row carries the
+/// Scalar sampling may omit steps. A dynamic FDM terminal row carries the
 /// cumulative accepted index, including any advances before a recovery.
-fn coupled_fdm_step_count(
+fn fdm_step_count(
     rows: &[StepStats],
     trace: Option<&[StepStats]>,
     resumed_at: u64,
@@ -3231,15 +3231,18 @@ pub(crate) fn write_artifacts(
         fem_gpu_relaxation_qualification: &fem_gpu_relaxation_qualification,
         executed,
         accepted_solver_steps: {
-            let mechanical_fdm = match &plan.backend_plan {
+            let count_fdm_advances = match &plan.backend_plan {
                 BackendPlanIR::Fdm(fdm) => {
-                    fdm.elastodynamics.is_some() || fdm.mel_uniform_strain.is_some()
+                    fdm.elastodynamics.is_some()
+                        || fdm.mel_uniform_strain.is_some()
+                        || (fdm.time_stage.study_kind == fullmag_ir::StudyKindIR::TimeEvolution
+                            && fdm.relaxation.is_none())
                 }
                 BackendPlanIR::FdmMultilayer(fdm) => fdm.elastodynamics.is_some(),
                 _ => false,
             };
-            if mechanical_fdm {
-                coupled_fdm_step_count(
+            if count_fdm_advances {
+                fdm_step_count(
                     &executed.result.steps,
                     diagnostic_steps.as_deref(),
                     solver_resume.map_or(0, |resume| resume.step),
@@ -11754,15 +11757,15 @@ mod tests {
     #[test]
     fn coupled_fdm_counts_advances_instead_of_sampled_rows() {
         let row = |step| StepStats { step, ..StepStats::default() };
-        let count = |rows: &[StepStats]| coupled_fdm_step_count(rows, None, 0).unwrap();
+        let count = |rows: &[StepStats]| fdm_step_count(rows, None, 0).unwrap();
         assert_eq!(count(&[]), 0);
         assert_eq!(count(&[row(0)]), 0);
         assert_eq!(count(&[row(0), row(1)]), 1);
         assert_eq!(count(&[row(1)]), 1);
         assert_eq!(count(&[row(0), row(8), row(13)]), 13);
-        assert_eq!(coupled_fdm_step_count(&[row(13)], None, 8).unwrap(), 5);
-        assert_eq!(coupled_fdm_step_count(&[], Some(&[row(8), row(9)]), 7).unwrap(), 2);
-        assert!(coupled_fdm_step_count(&[row(6)], None, 7).is_err());
+        assert_eq!(fdm_step_count(&[row(13)], None, 8).unwrap(), 5);
+        assert_eq!(fdm_step_count(&[], Some(&[row(8), row(9)]), 7).unwrap(), 2);
+        assert!(fdm_step_count(&[row(6)], None, 7).is_err());
     }
 
     #[test]

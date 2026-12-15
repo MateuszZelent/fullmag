@@ -31,6 +31,11 @@ impl FieldTime {
         Self { seconds, side: TimeEvaluationSide::LeftLimit }
     }
 
+    /// Select the first derivative after a declared current event.
+    pub fn outgoing(seconds: f64) -> Self {
+        Self { seconds, side: TimeEvaluationSide::RightLimit }
+    }
+
     pub(crate) fn pulse(self, on: f64, off: f64) -> f64 {
         let active = match self.side {
             TimeEvaluationSide::LeftLimit => self.seconds > on && self.seconds <= off,

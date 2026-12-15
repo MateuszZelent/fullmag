@@ -204,6 +204,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_prescribed_strain_respects_adaptive_endpoint_policy',
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_prescribed_strain_separates_drive_edges_from_sampling_periods',
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_regional_pulse_delivers_the_full_spin_rotation',
+             'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_direct_torques_advance_the_lattice_coupled_spin',
+             'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_prescribed_strain_tracks_the_current_window',
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_rounded_difference_keeps_the_authored_pulse_edges',
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_cylinder_pulse_delivers_the_full_spin_rotation',
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_prescribed_strain_observes_cylinder_pulse_edges',

@@ -3356,10 +3356,21 @@ mod native_impl {
             let target_end = mechanical_stage_end(start_time, until_seconds, plan.relaxation.is_some())?;
             let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
             let compute_single_rhs =
-                |hnd: &NativeCpuHpcHandle, m_in: &[Vector3], h_eff: &[Vector3]|
+                |hnd: &NativeCpuHpcHandle,
+                 m_in: &[Vector3],
+                 h_eff: &[Vector3],
+                 field_time: fullmag_engine::fdm::FieldTime|
                  -> Result<(Vec<Vector3>, f64), RunError> {
                     let (mut rhs, mut max_rhs) =
                         compute_llg_rhs(&problem, m_in, h_eff, pure_damping_relax);
+                    if !pure_damping_relax {
+                        if let Some(max) = problem
+                            .add_coupled_direct_torques(m_in, field_time, &mut rhs)
+                            .map_err(|e| RunError { message: e.to_string() })?
+                        {
+                            max_rhs = max;
+                        }
+                    }
                     if hnd.has_any_barnett && !is_quasistatic && !pure_damping_relax {
                         let omega_mech = hnd.copy_omega_lat_dot()?;
                         let omega_mag = map_barnett_omega_mech_to_mag(
@@ -3374,7 +3385,10 @@ mod native_impl {
 
             let (init_obs, _, init_mech) =
                 eval_coupled(&m, state.time_seconds.into(), &mut ws, &mut handle)?;
-            let (_, init_dm) = compute_single_rhs(&handle, &m, &init_obs.effective_field)?;
+            let (_, init_dm) = compute_single_rhs(
+                &handle, &m, &init_obs.effective_field,
+                state.time_seconds.into(),
+            )?;
             let init_stats =
                 make_stats(0, state.time_seconds, 0.0, 0, &m, &init_obs, init_mech, init_dm);
             artifacts.record_scalar(&init_stats)?;
@@ -3436,7 +3450,7 @@ mod native_impl {
             let mut completion_metrics = RelaxationCompletionMetrics::default();
             let mut fsal_k1: Option<Vec<Vector3>> = None;
 
-            let drive_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(
+            let mut drive_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(
                 &plan.field_drives,
                 &plan.solved_antenna_drive_bases,
                 start_time,
@@ -3444,6 +3458,12 @@ mod native_impl {
                 target_end,
                 &[],
                 0.0,
+            );
+            crate::time_events::extend_absolute_time_expression_events(
+                &mut drive_events,
+                plan.slonczewski_time_expression.as_ref(),
+                start_time,
+                target_end,
             );
             while let Some((mut h, mut next_time, boundary)) =
                 drive_events.next_coupled_interval(plan, state.time_seconds, target_end, dt)?
@@ -3463,7 +3483,10 @@ mod native_impl {
                             handle.snapshot_save()?;
                         }
                         let (obs1, _, _) = eval_coupled(&m, t0.into(), &mut ws, &mut handle)?;
-                        let (k1, _) = compute_single_rhs(&handle, &m, &obs1.effective_field)?;
+                        let (k1, _) = compute_single_rhs(
+                            &handle, &m, &obs1.effective_field,
+                            fullmag_engine::fdm::FieldTime::outgoing(t0),
+                        )?;
                         let mut m_pred: Vec<Vector3> = m
                             .iter()
                             .zip(&k1)
@@ -3474,7 +3497,10 @@ mod native_impl {
                         let (obs2, _, _) = eval_coupled(
                             &m_pred, fullmag_engine::fdm::FieldTime::incoming(next_time), &mut ws, &mut handle,
                         )?;
-                        let (k2, _) = compute_single_rhs(&handle, &m_pred, &obs2.effective_field)?;
+                        let (k2, _) = compute_single_rhs(
+                            &handle, &m_pred, &obs2.effective_field,
+                            fullmag_engine::fdm::FieldTime::incoming(next_time),
+                        )?;
                         let mut m_next: Vec<Vector3> = (0..m.len())
                             .map(|i| {
                                 [
@@ -3524,7 +3550,10 @@ mod native_impl {
                             handle.snapshot_save()?;
                         }
                         let (obs1, _, _) = eval_coupled(&m, t0.into(), &mut ws, &mut handle)?;
-                        let (k1, _) = compute_single_rhs(&handle, &m, &obs1.effective_field)?;
+                        let (k1, _) = compute_single_rhs(
+                            &handle, &m, &obs1.effective_field,
+                            fullmag_engine::fdm::FieldTime::outgoing(t0),
+                        )?;
                         let mut m2: Vec<Vector3> = m
                             .iter()
                             .zip(&k1)
@@ -3539,7 +3568,10 @@ mod native_impl {
                         normalize_active_spins(&problem, &mut m2);
                         step_sync(&mut handle, t0, 0.5 * h, &m, &m2, Some(&k1))?;
                         let (obs2, _, _) = eval_coupled(&m2, (t0 + 0.5 * h).into(), &mut ws, &mut handle)?;
-                        let (k2, _) = compute_single_rhs(&handle, &m2, &obs2.effective_field)?;
+                        let (k2, _) = compute_single_rhs(
+                            &handle, &m2, &obs2.effective_field,
+                            (t0 + 0.5 * h).into(),
+                        )?;
                         let mut m3: Vec<Vector3> = m
                             .iter()
                             .zip(&k2)
@@ -3553,7 +3585,10 @@ mod native_impl {
                             .collect();
                         normalize_active_spins(&problem, &mut m3);
                         let (obs3, _, _) = eval_coupled(&m3, (t0 + 0.5 * h).into(), &mut ws, &mut handle)?;
-                        let (k3, _) = compute_single_rhs(&handle, &m3, &obs3.effective_field)?;
+                        let (k3, _) = compute_single_rhs(
+                            &handle, &m3, &obs3.effective_field,
+                            (t0 + 0.5 * h).into(),
+                        )?;
                         let mut m4: Vec<Vector3> = m
                             .iter()
                             .zip(&k3)
@@ -3566,7 +3601,10 @@ mod native_impl {
                         let (obs4, _, _) = eval_coupled(
                             &m4, fullmag_engine::fdm::FieldTime::incoming(next_time), &mut ws, &mut handle,
                         )?;
-                        let (k4, _) = compute_single_rhs(&handle, &m4, &obs4.effective_field)?;
+                        let (k4, _) = compute_single_rhs(
+                            &handle, &m4, &obs4.effective_field,
+                            fullmag_engine::fdm::FieldTime::incoming(next_time),
+                        )?;
                         let mut m_next: Vec<Vector3> = (0..m.len())
                             .map(|i| {
                                 [
@@ -3661,7 +3699,7 @@ mod native_impl {
                                 );
                                 let (obs_s, _, _) = eval_coupled(m_in, field_time, &mut ws, hnd)?;
                                 let (rhs_v, _) =
-                                    compute_single_rhs(hnd, m_in, &obs_s.effective_field)?;
+                                    compute_single_rhs(hnd, m_in, &obs_s.effective_field, field_time)?;
                                 dm_out.copy_from_slice(&rhs_v);
                                 Ok(())
                             };
@@ -3772,7 +3810,10 @@ mod native_impl {
                 let wall_ns = wall_t.elapsed().as_nanos() as u64;
                 let (obs_n, _, mech_n) =
                     eval_coupled(&m, state.time_seconds.into(), &mut ws, &mut handle)?;
-                let (_, dm_n) = compute_single_rhs(&handle, &m, &obs_n.effective_field)?;
+                let (_, dm_n) = compute_single_rhs(
+                    &handle, &m, &obs_n.effective_field,
+                    state.time_seconds.into(),
+                )?;
                 let mut stats_n = make_stats(
                     step_count,
                     state.time_seconds,

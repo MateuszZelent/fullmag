@@ -306,6 +306,100 @@ fn coupled_fdm_regional_pulse_delivers_the_full_spin_rotation() {
 }
 
 #[test]
+fn coupled_fdm_direct_torques_advance_the_lattice_coupled_spin() {
+    check_spin_torques(false);
+}
+
+#[test]
+fn coupled_fdm_prescribed_strain_tracks_the_current_window() {
+    check_spin_torques(true);
+}
+
+fn check_spin_torques(prescribed: bool) {
+    // With no field, alpha = 0, Lambda = 1, p = y and m(0) = x the
+    // Slonczewski solution is (sech(a t), -tanh(a t), 0). A damping-like
+    // SOT with xi_DL = P has the opposite sign for these chosen currents.
+    let h = 2.0_f64.powi(-47);
+    let mut plan = coupled_test_plan(h);
+    plan.integrator = Some(fullmag_ir::IntegratorChoice::Rk45);
+    plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+    plan.enable_exchange = false;
+    plan.enable_demag = false;
+    plan.external_field = None;
+    plan.material.damping = 0.0;
+    if prescribed {
+        plan.elastodynamics = None;
+        plan.mel_uniform_strain = Some([0.0; 6]);
+        plan.mel_b1 = Some(3.0e6);
+        plan.mel_b2 = Some(1.0e6);
+    } else {
+        plan.elastodynamics.as_mut().unwrap().materials_voigt_lab[0].magnetostriction_law = None;
+    }
+    let j = 1.0e11;
+    let p = 0.4;
+    let thickness = plan.cell_size[2];
+    let rate = (plan.gyromagnetic_ratio / crate::MU0) * (1.054_571_817e-34 / 1.602_176_634e-19)
+        * j * p / (2.0 * plan.material.saturation_magnetisation * thickness);
+    let check = |plan: &FdmPlanIR, count: u64, angle: f64| {
+        let verify = |run: crate::types::ExecutedRun| {
+            let m = run.result.final_magnetization[0];
+            assert_eq!(run.result.steps.last().unwrap().step, count);
+            assert!((m[0] - angle.cosh().recip()).abs() < 1e-13, "{m:?}");
+            assert!((m[1] - angle.tanh()).abs() < 1e-13, "{m:?}, expected {}", angle.tanh());
+            assert!(m[2].abs() < 1e-13, "{m:?}");
+        };
+        verify(execute_reference_fdm(plan, h, &[], None, None).unwrap());
+        #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+        if !prescribed {
+            verify(crate::fdm::cpu::native_hpc::execute_native_hpc_fdm(
+                plan, h, &[], None, None, None,
+            ).unwrap());
+        }
+    };
+
+    let mut stt = plan.clone();
+    stt.current_density = Some([0.0, 0.0, j]);
+    stt.stt_spin_polarization = Some([0.0, 1.0, 0.0]);
+    stt.stt_degree = Some(p);
+    stt.stt_lambda = Some(1.0);
+    stt.stt_thickness = Some(thickness);
+    stt.slonczewski_formula_version = Some("slonczewski.fullmag.v2".into());
+    stt.slonczewski_stack_normal = Some([0.0, 0.0, 1.0]);
+    stt.slonczewski_active_mask = Some(vec![true]);
+    check(&stt, 1, -rate * h);
+    let (on, off) = (h / 4.0, 0.75 * h);
+    stt.slonczewski_time_expression = Some(fullmag_ir::TimeExpressionIR {
+        source: "heaviside(t - t_on) - heaviside(t - t_off)".into(),
+        constants: [("t_on".into(), on), ("t_off".into(), off)].into_iter().collect(),
+        event_times_s: vec![on, off],
+    });
+    check(&stt, 3, -rate * (off - on));
+    stt.slonczewski_active_mask = Some(vec![false]);
+    check(&stt, 3, 0.0);
+
+    plan.sot_formula_version = Some("prescribed_sot.fullmag.v1".into());
+    plan.sot_xi_dl = Some(p);
+    plan.sot_xi_fl = Some(0.0);
+    plan.sot_sigma = Some([0.0, 1.0, 0.0]);
+    plan.sot_thickness = Some(thickness);
+    plan.sot_target = Some(fullmag_ir::RegionRefIR {
+        object_id: "magnet".into(),
+        region_id: None,
+    });
+    plan.sot_active_mask = Some(vec![true]);
+    for (current, value) in [(j, 1.0), (-j, 0.5), (j, 0.0)] {
+        plan.sot_current_density = Some(current);
+        plan.sot_envelope = Some(fullmag_ir::TimeEnvelopeIR::Constant { value });
+        plan.sot_drive = Some(fullmag_ir::PrescribedSotV1DriveIR::SignedScalar {
+            current_density_apm2: current,
+            sigma_hat: [0.0, 1.0, 0.0],
+            envelope: plan.sot_envelope.clone(),
+        });
+        check(&plan, 1, rate * h * (current / j) * value);
+    }
+}
+
+#[test]
 fn coupled_fdm_rounded_difference_keeps_the_authored_pulse_edges() {
     // The representable difference does not round-trip to the authored
     // instant. Exercise reconstruction on either side of the discontinuity.

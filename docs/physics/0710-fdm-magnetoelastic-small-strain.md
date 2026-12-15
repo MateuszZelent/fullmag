@@ -661,6 +661,43 @@ are accepted states. Report CUDA graph execution only when the device
 actually launched a graph. A time-dependent drive requires host control
 of the CUDA steps so its waveform can follow the changing stage time.
 
+For single-grid coupled CPU dynamics evaluate the magnetic derivative
+as the sum of the LLG term for the total field, the enabled direct
+spin torques and the applicable lattice rotation term. Use the same
+Gilbert conversion, masks and current conventions as
+[the spin torque model](0960-spin-torque-sign-units-and-prescribed-sot.md).
+STT and SOT are rates in $\mathrm{s}^{-1}$, so adding them only to a
+diagnostic leaves the spin trajectory unchanged. Do not convert them
+again as fields. Use the incoming and outgoing limits of a declared
+current event for the last and first stages, respectively. A sample at
+the exact event still uses the authored value. Pure damping relaxation
+excludes these drives. The RK45 paths with persistent or temporary
+structure-of-arrays storage must evaluate the same current at all seven
+stages. This includes prescribed strain with no moving lattice.
+
+When comparing a driven sample with a control without mechanics,
+count accepted time advances on both sides. A table containing only
+the initial and final rows can describe one step or three. For a
+single-grid time evolution use the accepted trace, or subtract the
+resumed step index from the last accepted index when no trace exists.
+
+An independent sign check fixes $\mathbf m(0)=\hat x$,
+$\mathbf p=\hat y$, $\alpha=\epsilon'=0$, $\Lambda=1$,
+$\mathbf H_\mathrm{eff}=0$ and positive normal current density $J$.
+For Slonczewski v2 with polarization degree $P$ and free-layer
+thickness $d$ in metres the solution after an active interval $T$ is
+
+$$
+a=\frac{\gamma_0}{\mu_0}\frac{\hbar JP}{2eM_s d},\qquad
+\mathbf m(T)=(\operatorname{sech}(aT),-\tanh(aT),0).
+$$
+
+For prescribed SOT v1 with $\xi_\mathrm{DL}=P$,
+$\xi_\mathrm{FL}=0$ and $\boldsymbol\sigma=\hat y$ the sign of $m_y$
+is positive. The masked control remains at $\hat x$. A rectangular
+current on $[h/4,3h/4)$ gives $T=h/2$. Require both the correct
+trajectory and all three accepted subintervals.
+
 A time evolution must advance the absolute publication clock.
 For example, a stage of $10^{-22}$ s starting at one second cannot
 represent two distinct absolute times in binary64 and must be rejected.
@@ -839,6 +876,10 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `backends/fdm/include/context.hpp` | `context_get_adaptive_execution_telemetry_v1` | Distinguish graph launches from host-controlled CUDA steps. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs` | `coupled_fdm_regional_pulse_delivers_the_full_spin_rotation` | Check the angular impulse with prescribed strain and a moving lattice. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `prescribed_pulse_commits_the_full_rotation_on_cuda` | Check rotation, edge fields and adaptive execution for both CUDA precisions. | `source` |
+| `crates/fullmag-engine/src/fdm/shared/problem.rs` | `add_coupled_direct_torques` | Apply direct torques at the physical stage time with the final spin constraint. | `source` |
+| `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `rk45_step_soa_state_buf_with_endpoint_policy` | Evaluate the current and field with the same Runge-Kutta stage times. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs` | `coupled_fdm_prescribed_strain_tracks_the_current_window` | Check the integrated current when the strain is prescribed. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs` | `coupled_fdm_direct_torques_advance_the_lattice_coupled_spin` | Check signed continuous and gated currents in a coupled CPU step. | `source` |
 | `backends/fdm/gpu/cuda/integrators/fsal_policy.hpp` | `context_uses_mechanical_grid` | Identify fixed mechanical steps that advance the committed grid. | `source` |
 | `backends/fdm/gpu/cuda/runtime/context.cu` | `evaluate_regional_field_drive_host_multiplier` | Apply pulse limits to host-precomputed regional multipliers. | `source` |
 | `backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh` | `regional_field_drive_multiplier` | Apply the same limits beyond the precomputed drive capacity. | `source` |

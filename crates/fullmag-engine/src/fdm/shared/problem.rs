@@ -245,6 +245,34 @@ impl ExchangeLlgProblem {
         }
     }
 
+    /// Add spin torques to a coupled solver's field-derived LLG rate in 1/s.
+    /// Return the updated maximum only when the rate has changed.
+    pub fn add_coupled_direct_torques(
+        &self,
+        magnetization: &[Vector3],
+        time: FieldTime,
+        rhs: &mut [Vector3],
+    ) -> Result<Option<f64>> {
+        if self.terms.zhang_li_stt.is_none()
+            && self.terms.slonczewski_stt.is_none()
+            && self.terms.sot.is_none()
+        {
+            return Ok(None);
+        }
+        if magnetization.len() != self.grid.cell_count() || rhs.len() != magnetization.len() {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "coupled spin torques require one magnetization and rate per cell",
+            ));
+        }
+        let multiplier = self.slonczewski_current_multiplier_at_time(time.seconds, time.side)?;
+        self.direct_torques_add_into_with_slonczewski_multiplier(magnetization, rhs, multiplier);
+        if let Some(frozen) = self.frozen_spins() {
+            frozen.mask_final_rhs(rhs);
+        }
+        Ok(Some(crate::vector::max_norm(rhs)))
+    }
+
     pub(crate) fn has_slonczewski_time_expression(&self) -> bool {
         self.slonczewski_time_expression.is_some()
     }
