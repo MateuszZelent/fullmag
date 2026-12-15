@@ -37,6 +37,7 @@ import {
 } from "@/shared/domain/physics/interactions";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 
+import { mechanicsModuleHelp, type ModuleHelpContent } from "./physicsModuleHelp";
 import { commitObjectInteractionMutation } from "../../../panels/PhysicsInteractionPanel.model";
 import type { SceneObjectItem as SceneObject } from "../../../panels/model-roots/SpecInspectorHost";
 
@@ -440,24 +441,15 @@ export function activeLaneOperationIdForModule(
   }
 }
 
-export interface ModuleHelpContent {
-  title: string;
-  description: string;
-  scope: string;
-  storage: string;
-  docsPage?: string;
-  fields: readonly {
-    id: string;
-    label: string;
-    unit?: string | null;
-    description: string;
-  }[];
-}
+export type { ModuleHelpContent } from "./physicsModuleHelp";
 
 export function buildModuleHelpContent(
   kind: string,
   objectId: string | null,
 ): ModuleHelpContent {
+  const mechanics = mechanicsModuleHelp(kind);
+  if (mechanics) return mechanics;
+
   const knownSpec: InteractionSpec | undefined = findInteractionSpec(
     kind as PhysicsInteractionId,
     objectId,
@@ -631,6 +623,7 @@ export interface PhysicsModuleDraft {
   piezoEpsilonSUpperFPerM: PermittivityUpper6;
   piezoFreeChargeDensityCPerM3: number;
   piezoCrystalRotationSo3: Matrix3x3 | null;
+  piezoElasticRotation?: Matrix3x3 | null;
   rawPiezoelectricParams: JsonObject | null;
   c11: number;
   c12: number;

@@ -215,6 +215,8 @@ export function validateDraftPiezoelectricModule(
     | "piezoEVoigtCPerM2"
     | "piezoEpsilonSUpperFPerM"
     | "piezoFreeChargeDensityCPerM3"
+    | "crystalRotationSo3"
+    | "piezoCrystalRotationSo3"
   >,
 ): string | null {
   if (!draft.piezoelectricEnabled) return null;
@@ -225,6 +227,8 @@ export function validateDraftPiezoelectricModule(
     return "Coupled piezoelectricity requires an active elasticity module on this object.";
   }
   return validatePiezoelectricModuleDraft({
+    crystalRotationSo3: draft.piezoCrystalRotationSo3,
+    elasticRotation: draft.crystalRotationSo3,
     eVoigtCPerM2: draft.piezoEVoigtCPerM2,
     epsilonSUpperFPerM: draft.piezoEpsilonSUpperFPerM,
     freeChargeDensityCPerM3: draft.piezoFreeChargeDensityCPerM3,

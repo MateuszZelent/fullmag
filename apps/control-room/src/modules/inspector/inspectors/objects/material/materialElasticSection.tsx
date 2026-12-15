@@ -515,6 +515,7 @@ export function buildElasticAndMagnetoelasticSection(
         validate: (_v, d) => validateDraftPiezoelectricModule(d),
         render: (ctx) => (
           <PiezoelectricModuleCard
+            elasticRotation={ctx.draft.crystalRotationSo3}
             value={{
               eVoigtCPerM2: ctx.draft.piezoEVoigtCPerM2,
               epsilonSUpperFPerM: ctx.draft.piezoEpsilonSUpperFPerM,

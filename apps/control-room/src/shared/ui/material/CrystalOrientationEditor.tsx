@@ -17,6 +17,9 @@ export interface CrystalOrientationEditorProps {
   readonly onChange: (next: Matrix3x3 | null) => void;
   readonly disabled?: boolean;
   readonly readOnly?: boolean;
+  readonly toggleLabel?: string;
+  readonly inheritedRotation?: Matrix3x3 | null;
+  readonly inheritedLabel?: string;
 }
 
 const ROW_LABELS = ["x\u0302_lab", "y\u0302_lab", "z\u0302_lab"] as const;
@@ -35,6 +38,9 @@ export function CrystalOrientationEditor({
   onChange,
   disabled = false,
   readOnly = false,
+  toggleLabel = "Custom crystal orientation (SO(3))",
+  inheritedRotation,
+  inheritedLabel = "Aligned with lab axes (Identity I₃)",
 }: CrystalOrientationEditorProps) {
   const presetSelectId = useId();
   const [millerX, setMillerX] = useState<[string, string, string]>(["1", "-1", "0"]);
@@ -52,11 +58,8 @@ export function CrystalOrientationEditor({
     setMillerError(null);
     setEditingCells({});
     if (value === null) {
-      onChange([
-        [...IDENTITY_3X3[0]],
-        [...IDENTITY_3X3[1]],
-        [...IDENTITY_3X3[2]],
-      ]);
+      const initial = inheritedRotation ?? IDENTITY_3X3;
+      onChange([[...initial[0]], [...initial[1]], [...initial[2]]]);
     } else {
       onChange(null);
     }
@@ -145,19 +148,19 @@ export function CrystalOrientationEditor({
         {!readOnly ? (
           <label className="so3-toggle">
             <input
-              aria-label="Custom crystal orientation (SO(3))"
+              aria-label={toggleLabel}
               checked={value !== null}
               disabled={disabled}
               type="checkbox"
               onChange={handleToggleEnabled}
             />
-            <span>Custom crystal orientation (SO(3))</span>
+            <span>{toggleLabel}</span>
           </label>
         ) : (
           <span className="so3-readonly-label">Crystal orientation (SO(3))</span>
         )}
         {value === null ? (
-          <span className="so3-identity-note">Aligned with lab axes (Identity I&#x2083;)</span>
+          <span className="so3-identity-note">{inheritedLabel}</span>
         ) : null}
       </div>
 

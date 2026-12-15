@@ -435,6 +435,11 @@ export function hydratePhysicsModuleBaseline(input: {
       parsePermittivityUpper6(params.epsilon_s_upper_f_per_m) ?? defaultPermittivityUpper6(),
     piezoFreeChargeDensityCPerM3: readFinite(params.free_charge_density_c_per_m3, 0),
     piezoCrystalRotationSo3: parseCrystalRotationSo3(params.crystal_rotation_so3) ?? null,
+    piezoElasticRotation: moduleKind === "piezoelectricity"
+      ? parseCrystalRotationSo3(
+          findSceneMechanicsModule(scene, objectId ?? sceneObj?.id, "elasticity")?.crystal_rotation_so3,
+        )
+      : null,
     rawPiezoelectricParams: moduleKind === "piezoelectricity" ? clonedRawParams : null,
     c11: readFinite(stiffnessRec?.c11_pa ?? params.c11, 269e9),
     c12: readFinite(stiffnessRec?.c12_pa ?? params.c12, 107.7e9),
@@ -582,6 +587,8 @@ export function evaluatePhysicsModuleConflictOrLaneError(
   }
   if (d.moduleKind === "piezoelectricity" && d.present && d.enabled) {
     const piezoError = validatePiezoelectricModuleDraft({
+      crystalRotationSo3: d.piezoCrystalRotationSo3,
+      elasticRotation: d.piezoElasticRotation,
       eVoigtCPerM2: d.piezoEVoigtCPerM2,
       epsilonSUpperFPerM: d.piezoEpsilonSUpperFPerM,
       freeChargeDensityCPerM3: d.piezoFreeChargeDensityCPerM3,

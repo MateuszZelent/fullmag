@@ -18,10 +18,12 @@ import {
   type PermittivityUpper6,
   type PiezoelectricPresetSpec,
   type PiezoEVoigt3x6,
+  validatePiezoelectricOrientation,
 } from "@/shared/domain/physics/piezoelectricPresets";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
+import { CrystalOrientationEditor } from "@/shared/ui/material/CrystalOrientationEditor";
 import {
   Select,
   SelectContent,
@@ -39,6 +41,7 @@ export interface PiezoelectricModuleCardValue {
 
 export interface PiezoelectricModuleCardProps {
   readonly value: PiezoelectricModuleCardValue;
+  readonly elasticRotation?: Matrix3x3 | null;
   readonly onChange?: (patch: Partial<PiezoelectricModuleCardValue>) => void;
   readonly onSelectPreset?: (preset: PiezoelectricPresetSpec) => void;
   readonly readOnly?: boolean;
@@ -48,6 +51,7 @@ type PermittivityDisplayMode = "relative" | "si";
 
 export function PiezoelectricModuleCard({
   value,
+  elasticRotation,
   onChange,
   onSelectPreset,
   readOnly = false,
@@ -59,7 +63,8 @@ export function PiezoelectricModuleCard({
   const chargeError = !Number.isFinite(value.freeChargeDensityCPerM3)
     ? "Free charge density ρ_free must be a finite number [C/m³]."
     : null;
-  const activeError = spd.error ?? chargeError;
+  const activeError = spd.error ?? chargeError ??
+    validatePiezoelectricOrientation(value.crystalRotationSo3, elasticRotation);
   const errorId = `${baseId}-error`;
 
   const matchedPreset = matchPiezoelectricPresetId(
@@ -69,11 +74,6 @@ export function PiezoelectricModuleCard({
   );
 
   const disabled = readOnly || !onChange;
-
-  const parseFinite = (raw: string, fallback: number): number => {
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) ? parsed : fallback;
-  };
 
   const handlePresetChange = (presetId: string) => {
     const preset = findPiezoelectricPreset(presetId);
@@ -129,7 +129,7 @@ export function PiezoelectricModuleCard({
           <span>Coupled Piezoelectricity (IEEE 176)</span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          {activeError ? (
+          {!spd.valid ? (
             <Badge variant="danger">
               <ShieldAlert aria-hidden="true" className="mr-1 h-3 w-3" />
               SPD check failed
@@ -285,22 +285,54 @@ export function PiezoelectricModuleCard({
         </div>
       </fieldset>
 
-      {/* Free volume charge density + crystal orientation summary */}
+      <PiezoelectricChargeAndOrientation
+        value={value}
+        elasticRotation={elasticRotation}
+        onChange={onChange}
+        readOnly={readOnly}
+        chargeErrorId={chargeError ? errorId : undefined}
+      />
+      {activeError ? (
+        <div
+          className="flex items-start gap-1.5 rounded-[var(--fm-radius-sm)] border border-[var(--fm-status-err)]/40 bg-[var(--fm-surface-1)] px-2 py-1.5 text-xs text-[var(--fm-status-err)]"
+          id={errorId}
+          role="alert"
+        >
+          <ShieldAlert aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>{activeError}</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function parseFinite(raw: string, fallback: number): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function PiezoelectricChargeAndOrientation({
+  value, elasticRotation, onChange, readOnly, chargeErrorId,
+}: PiezoelectricModuleCardProps & { readonly chargeErrorId?: string }) {
+  const inputId = useId();
+  const disabled = readOnly || !onChange;
+  return (
+    <div role="group" aria-label="Piezoelectric charge and crystal axes" className="flex flex-col gap-2">
       <div className="grid grid-cols-2 items-end gap-2 text-xs">
         <div className="flex flex-col gap-1">
           <label
             className="text-[var(--fm-text-muted)]"
-            htmlFor={`${baseId}-rho-free`}
+            htmlFor={inputId}
           >
             Free charge density ρ_free [C/m³]
           </label>
           <Input
-            aria-describedby={chargeError ? errorId : undefined}
-            aria-invalid={chargeError ? "true" : "false"}
+            aria-describedby={chargeErrorId}
+            aria-invalid={chargeErrorId ? "true" : "false"}
             aria-label="Free volume charge density C/m^3"
             className="font-mono text-xs"
             disabled={disabled}
-            id={`${baseId}-rho-free`}
+            id={inputId}
             inputMode="decimal"
             step="any"
             type="number"
@@ -325,16 +357,15 @@ export function PiezoelectricModuleCard({
         </div>
       </div>
 
-      {activeError ? (
-        <div
-          className="flex items-start gap-1.5 rounded-[var(--fm-radius-sm)] border border-[var(--fm-status-err)]/40 bg-[var(--fm-surface-1)] px-2 py-1.5 text-xs text-[var(--fm-status-err)]"
-          id={errorId}
-          role="alert"
-        >
-          <ShieldAlert aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{activeError}</span>
-        </div>
-      ) : null}
+      <CrystalOrientationEditor
+        value={value.crystalRotationSo3 ?? null}
+        disabled={disabled}
+        readOnly={readOnly}
+        inheritedRotation={elasticRotation}
+        inheritedLabel="Uses the elastic crystal axes, or the lab axes if no cut is set."
+        toggleLabel="Explicit piezoelectric orientation"
+        onChange={(crystalRotationSo3) => onChange?.({ crystalRotationSo3 })}
+      />
     </div>
   );
 }

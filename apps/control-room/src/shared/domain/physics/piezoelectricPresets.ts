@@ -1,5 +1,9 @@
 import type { JsonObject, JsonValue, SceneResource } from "@/kernel/api/apiTypes";
-import type { Matrix3x3 } from "@/shared/domain/material/elasticMath";
+import {
+  analyzeCrystalRotationSo3,
+  type Matrix3x3,
+  SO3_TOLERANCE,
+} from "@/shared/domain/material/elasticMath";
 
 /** CODATA 2018 vacuum permittivity ε₀ [F/m], matching `packages/fullmag-py/src/fullmag/model/mechanics.py`. */
 export const EPSILON_0_F_PER_M = 8.8541878128e-12;
@@ -294,7 +298,27 @@ export function analyzePermittivitySpd(
   return { valid: true, delta1, delta2, delta3, error: null };
 }
 
+export function validatePiezoelectricOrientation(
+  rotation: Matrix3x3 | null | undefined,
+  elasticRotation: Matrix3x3 | null | undefined,
+): string | null {
+  if (!rotation) return null;
+  const analysis = analyzeCrystalRotationSo3(rotation);
+  if (!analysis.valid) return analysis.error ?? "Invalid piezoelectric crystal rotation.";
+  if (
+    elasticRotation &&
+    rotation.some((row, i) =>
+      row.some((value, j) => Math.abs(value - elasticRotation[i]![j]!) > SO3_TOLERANCE),
+    )
+  ) {
+    return "The piezoelectric orientation must match elasticity. Clear the explicit orientation to inherit the elastic crystal axes.";
+  }
+  return null;
+}
+
 export function validatePiezoelectricModuleDraft(input: {
+  readonly crystalRotationSo3?: Matrix3x3 | null;
+  readonly elasticRotation?: Matrix3x3 | null;
   readonly eVoigtCPerM2: PiezoEVoigt3x6;
   readonly epsilonSUpperFPerM: PermittivityUpper6;
   readonly freeChargeDensityCPerM3: number;
@@ -321,7 +345,7 @@ export function validatePiezoelectricModuleDraft(input: {
   ) {
     return "Free volume charge density ρ_free must be a finite number [C/m³].";
   }
-  return null;
+  return validatePiezoelectricOrientation(input.crystalRotationSo3, input.elasticRotation);
 }
 
 export function parsePiezoEVoigt3x6(raw: unknown): PiezoEVoigt3x6 | null {

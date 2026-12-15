@@ -275,6 +275,19 @@ describe("Magnetoelastic v2.2 Control Room UI (Finite Strain, Piezoelectricity, 
     const lnDraft = buildBaselineMaterialDraft("linbo3", "YZ-LiNbO3 Substrate", scene);
     expect(lnDraft.piezoelectricEnabled).toBe(true);
     expect(validateDraftPiezoelectricModule(lnDraft)).toBeNull();
+    expect(validateDraftPiezoelectricModule({
+      ...lnDraft,
+      crystalRotationSo3: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+      piezoCrystalRotationSo3: [[0, 0, 1], [1, 0, 0], [0, 1, 0]],
+    })).toMatch(/elasticity/i);
+    expect(validateDraftPiezoelectricModule({
+      ...lnDraft,
+      piezoCrystalRotationSo3: [[1, 0, 0], [0, 1, 0], [0, 0, -1]],
+    })).toMatch(/rotation|determinant/i);
+    expect(validateDraftPiezoelectricModule({
+      ...lnDraft,
+      piezoCrystalRotationSo3: null,
+    })).toBeNull();
     expect(buildMaterialHeaderFacts(lnDraft).some((f) => f.id === "piezoelectric")).toBe(true);
 
     const piezoIr = buildCanonicalPiezoelectricModuleIR("linbo3", {

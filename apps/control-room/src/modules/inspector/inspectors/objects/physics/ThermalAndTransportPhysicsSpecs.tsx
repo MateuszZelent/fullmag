@@ -414,6 +414,7 @@ export function buildThermalElasticAndPbcRows(
       showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "piezoelectricity",
       render: ({ draft: d, setField }) => (
         <PiezoelectricModuleCard
+          elasticRotation={d.piezoElasticRotation}
           value={{
             eVoigtCPerM2: d.piezoEVoigtCPerM2,
             epsilonSUpperFPerM: d.piezoEpsilonSUpperFPerM,

@@ -12,6 +12,7 @@ import {
 } from "./physicsModuleHydration";
 import {
   activeLaneOperationIdForModule,
+  buildModuleHelpContent,
   readObjectInteractionState,
 } from "./physicsShared";
 import {
@@ -433,5 +434,34 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     expect(
       evaluatePhysicsModuleConflictOrLaneError(badRhoDraft, "fem", null, undefined, {}),
     ).toMatch(/density/i);
+  });
+});
+
+describe("mechanics interaction help", () => {
+  it("explains the coefficients in the units of the editor and distinguishes hexagonal coupling", () => {
+    const help = buildModuleHelpContent("magnetoelastic", "film");
+    const b2 = help.fields.find((field) => field.id === "b2");
+    expect(b2?.description).toMatch(/cubic.*shear/i);
+    expect(b2?.description).toMatch(/hexagonal.*basal/i);
+    expect(b2?.unit).toBe("MJ/m³");
+    expect(help.fields.map(({ id }) => id)).toEqual(expect.arrayContaining([
+      "anisotropy_reference", "include_lattice_rotation", "shape_normal",
+    ]));
+  });
+
+  it("separates mechanical losses from the bath and explains electrical and orientation inputs", () => {
+    const elastic = buildModuleHelpContent("elasticity", "slab");
+    const piezo = buildModuleHelpContent("piezoelectricity", "slab");
+    expect(elastic.fields.map(({ id }) => id)).toEqual(expect.arrayContaining([
+      "kinematics", "damping", "thermal_bath_enabled", "absorbing_boundary", "crystal_rotation_so3",
+    ]));
+    expect(piezo.fields.map(({ unit }) => unit)).toEqual(expect.arrayContaining(["C/m²", "F/m", "C/m³"]));
+    expect(piezo.fields.find(({ id }) => id === "crystal_rotation_so3")?.description).toMatch(/inherit/i);
+    expect(piezo.docsPage).toBeTruthy();
+    for (const kind of ["magnetoelastic", "elasticity", "piezoelectricity"]) {
+      const fields = buildModuleHelpContent(kind, "slab").fields;
+      expect(new Set(fields.map(({ id }) => id)).size).toBe(fields.length);
+      expect(fields.every(({ label, description }) => label.length > 0 && description.length > 0)).toBe(true);
+    }
   });
 });
