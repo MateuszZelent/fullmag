@@ -1750,14 +1750,18 @@ bool run_pure_gpu_mechanics_attempt(
             static_cast<uint32_t>(ctx.base_plan.precision),
             static_cast<uint32_t>(ctx.base_plan.integrator));
     }
-    gpu_execution_receipt_begin_attempt(receipt, ctx.transfer_audit.audit);
+    auto &audit = ctx.transfer_audit.audit;
+    gpu_execution_receipt_begin_attempt(receipt, audit.counters);
     if (!gpu_execution_receipt_attempt_active(receipt)) {
         error = "FEM GPU mechanics could not begin device operator accounting";
         return false;
     }
-    if (!compute()) {
-        gpu_execution_receipt_fail_attempt(receipt);
-        return false;
+    {
+        TransferAuditScope hot_loop(audit, TransferAuditScopeKind::HotLoop);
+        if (!compute()) {
+            gpu_execution_receipt_fail_attempt(receipt);
+            return false;
+        }
     }
     const auto stream = reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
     if (cudaStreamSynchronize(stream) != cudaSuccess) {
@@ -1765,7 +1769,7 @@ bool run_pure_gpu_mechanics_attempt(
         error = "FEM GPU mechanics stream synchronization failed";
         return false;
     }
-    if (!gpu_execution_receipt_update_attempt_transfer(receipt, ctx.transfer_audit.audit)) {
+    if (audit.hot_loop_violation || !gpu_execution_receipt_update_attempt_transfer(receipt, audit.counters)) {
         gpu_execution_receipt_fail_attempt(receipt);
         error = "FEM GPU mechanics violated the device transfer contract";
         return false;
