@@ -5,7 +5,7 @@ import csv
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -188,6 +188,472 @@ def extract_lane_and_receipt(
                     f"Non-zero GPU step_device_allocation_count={step_allocs} in {out_dir} ({key})"
                 )
     return lane, receipt
+
+
+_SPECTRAL_ENGINE_IDS = {
+    ("fdm", "cpu"): {"fdm_cpu_native_hpc", "fdm_cpu_reference"},
+    ("fdm", "gpu"): {"fdm_cuda"},
+    ("fem", "cpu"): {"fem_cpu_native"},
+    ("fem", "gpu"): {"fem_native_gpu"},
+}
+
+
+def _validate_spectral_device_name(
+    provenance: dict[str, Any], *, expected_device: str, required: bool
+) -> None:
+    value = provenance.get("device_name")
+    if value is None:
+        if required:
+            raise ValueError("Missing actual CUDA device name in FEM eigen provenance")
+        return
+    if not isinstance(value, str):
+        raise ValueError("Invalid execution device_name")
+    name = value.strip()
+    folded = name.casefold()
+    placeholders = {
+        "", "gpu", "gpu 0", "gpu 0 (default)", "cuda", "cuda device", "cuda:0",
+        "nvidia", "nvidia gpu", "nvidia gpu 0", "unknown", "unknown device", "none", "n/a",
+        "not available", "unavailable",
+    }
+    if expected_device == "gpu":
+        if folded in placeholders or folded.startswith(("gpu device", "cuda device")) or "cpu" in folded:
+            raise ValueError("Missing actual CUDA device name or CPU device reported for GPU execution")
+    elif any(token in folded for token in ("gpu", "cuda", "nvidia", "geforce", "quadro", "tesla")):
+        raise ValueError("CPU spectral execution reports a GPU device name")
+
+
+def _spectral_lane(engine_id: str) -> str:
+    return {
+        "fdm_cpu_reference": "fdm_cpu_reference",
+        "fdm_cpu_native_hpc": "fdm_cpu_native_hpc",
+        "fdm_cuda": "fdm_gpu_cuda",
+        "fem_cpu_native": "fem_cpu_native",
+        "fem_native_gpu": "fem_native_gpu",
+    }[engine_id]
+
+
+def _spectral_finite_number(value: Any, label: str, *, positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"Invalid spectral {label}: {value!r}")
+    result = float(value)
+    if positive and result <= 0.0:
+        raise ValueError(f"Invalid spectral {label}: {value!r}")
+    if not positive and result < 0.0:
+        raise ValueError(f"Invalid spectral {label}: {value!r}")
+    return result
+
+
+def _spectral_solver_model(backend: str, device: str, kind: str) -> str:
+    if backend == "fdm" and kind == "frequency_response":
+        return ("fdm_virieux_harmonic_balance_3d_gpu_cudss_c64f" if device == "gpu"
+                else "fdm_virieux_harmonic_balance_3d_cpu_mkl_pardiso_mtype13")
+    if backend == "fdm" and kind == "eigenmodes":
+        return ("fdm_virieux_floquet_1d_gpu_cusolver_xgeev" if device == "gpu"
+                else "fdm_virieux_floquet_1d_cpu_mkl_zgeev")
+    if backend == "fem" and kind == "frequency_response":
+        return ("coupled_magnon_polaron_cudss_c64f" if device == "gpu"
+                else "coupled_magnon_polaron_mkl_pardiso_mtype13")
+    if backend == "fem" and kind == "eigenmodes":
+        return ("coupled_magnon_polaron_gpu_cudss_block_ritz" if device == "gpu"
+                else "coupled_magnon_polaron_cpu_slepc_gnhep")
+    raise ValueError(f"Unsupported spectral solver mapping: {backend}/{device}/{kind}")
+
+
+def _validate_spectral_cudss(document: dict[str, Any], label: str) -> None:
+    status = document.get("cudss_npivots_status")
+    value = document.get("cudss_npivots_max")
+    if value is None:
+        value = document.get("cudss_npivots_total")
+    if status not in (None, "measured", "not_applicable", "unsupported"):
+        raise ValueError(f"Unknown cuDSS pivot status in {label}: {status!r}")
+    if status == "measured":
+        if type(value) is not int or value < 0:
+            raise ValueError(f"Invalid measured cuDSS pivot count in {label}")
+    elif value is not None:
+        raise ValueError(f"Unexpected cuDSS pivot count for {status!r} in {label}")
+
+
+def _validate_spectral_gpu_flags(
+    documents: list[tuple[str, dict[str, Any]]], expected: bool, *, required: bool = False
+) -> None:
+    for label, document in documents:
+        if (required or "used_gpu" in document) and document.get("used_gpu") is not expected:
+            raise ValueError(f"Missing or conflicting used_gpu in {label}")
+        _validate_spectral_cudss(document, label)
+
+
+def _load_g13_spectrum(out_dir: Path) -> dict[str, Any]:
+    path = out_dir / "eigen/spectrum.v2.json"
+    if not path.is_file():
+        raise ValueError(f"Missing current eigen spectrum v2 artifact in {out_dir}")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict) or value.get("schema_version") != "eigen_spectrum.v2":
+        raise ValueError(f"Malformed current eigen spectrum v2 artifact at {path}")
+    return value
+
+
+def _g13_modes(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    modes = payload.get("modes")
+    samples = payload.get("samples")
+    if not isinstance(modes, list) or not modes:
+        raise ValueError("Eigen spectrum has no modes")
+    if any(not isinstance(mode, dict) for mode in modes):
+        raise ValueError("Eigen spectrum contains a malformed mode")
+    if samples is not None:
+        if not isinstance(samples, list) or len(samples) != 1 or not isinstance(samples[0], dict):
+            raise ValueError("G13 spectral plan requires exactly one k sample")
+        sample_modes = samples[0].get("modes")
+        if (not isinstance(sample_modes, list) or len(sample_modes) != len(modes)
+                or any(not isinstance(mode, dict) for mode in sample_modes)):
+            raise ValueError("Eigen spectrum root and sample mode counts differ")
+        if modes != sample_modes:
+            raise ValueError("Eigen spectrum root modes differ from the measured k sample")
+        return sample_modes
+    return modes
+
+
+def _validate_g13_eigen_spectrum(
+    out_dir: Path,
+    payload: dict[str, Any],
+    manifest: dict[str, Any] | None,
+    provenance: dict[str, Any],
+    *,
+    backend: str,
+    device: str,
+    engine_id: str,
+    mode_count: int,
+) -> None:
+    if payload.get("backend_engine_id") != engine_id:
+        raise ValueError("Eigen spectrum backend_engine_id differs from the resolved engine")
+    if manifest is not None and manifest.get("backend_engine_id") != engine_id:
+        raise ValueError("Eigen manifest backend_engine_id differs from the resolved engine")
+    expected_kind = (
+        "coupled_magnon_polaron_modal_eigen" if backend == "fem"
+        else "fdm_coupled_floquet_1d_modal_eigen"
+    )
+    artifacts = manifest.get("artifacts") if isinstance(manifest, dict) else None
+    if (manifest is None or manifest.get("solve_kind") != expected_kind or not isinstance(artifacts, dict)
+            or artifacts.get("spectrum_v2_path") != "eigen/spectrum.v2.json"
+            or artifacts.get("solver_diagnostics_path") != "eigen/diagnostics/solver.v1.json"
+            or payload.get("coupled_mechanics") is not True):
+        raise ValueError("Eigen manifest does not describe the current planned spectral artifact")
+    solver = provenance.get("resolved_linear_solver")
+    if not isinstance(solver, str) or not solver.strip():
+        raise ValueError("Missing resolved_linear_solver for spectral eigen run")
+    models = [("spectrum", payload)]
+    if manifest is not None:
+        models.append(("frequency-domain manifest", manifest))
+    for label, document in models:
+        model = document.get("solver_model")
+        if model is not None and model != solver:
+            raise ValueError(f"{label} solver_model differs from resolved_linear_solver")
+    _validate_spectral_gpu_flags(models, device == "gpu")
+    exact = _spectral_solver_model(backend, device, "eigenmodes")
+    if solver != exact:
+        raise ValueError(f"Unexpected spectral solver model {solver!r}; expected {exact!r}")
+    lower_solver = solver.lower()
+    if device == "gpu":
+        if (provenance.get("uses_cuda_kernels") is not True
+                or "gpu" not in lower_solver
+                or not any(token in lower_solver for token in ("cuda", "cudss", "cusolver"))):
+            raise ValueError("GPU spectral eigen lacks executed CUDA kernels or a GPU solver model")
+    elif provenance.get("uses_cuda_kernels") is True or "gpu" in lower_solver or "cudss" in lower_solver:
+        raise ValueError("CPU eigen metadata reports a GPU solver or CUDA kernels")
+    if backend == "fdm":
+        if type(payload.get("used_gpu")) is not bool or payload["used_gpu"] is not (device == "gpu"):
+            raise ValueError("FDM spectrum used_gpu differs from the requested device")
+    modes = _g13_modes(payload)
+    observed_count = payload.get("mode_count")
+    if type(observed_count) is not int or observed_count != len(modes):
+        raise ValueError("Eigen spectrum mode_count differs from the modes array")
+    if observed_count != mode_count:
+        raise ValueError(f"Eigen spectrum mode_count {observed_count} differs from plan count {mode_count}")
+    for index, mode in enumerate(modes):
+        frequency = mode.get("frequency_hz")
+        if frequency is None:
+            omega = mode.get("omega_re_rad_s", mode.get("omega_rad_s"))
+            frequency = (
+                None if omega is None
+                else _spectral_finite_number(omega, f"mode {index} angular frequency", positive=True) / (2.0 * math.pi)
+            )
+        _spectral_finite_number(frequency, f"mode {index} frequency", positive=True)
+        residual = _spectral_finite_number(mode.get("max_block_residual"), f"mode {index} residual")
+        if residual > 1.0e-8:
+            raise ValueError(f"Eigen mode residual exceeds the G13 tolerance: {residual!r}")
+    diagnostics_path = out_dir / "eigen/diagnostics/solver.v1.json"
+    if not diagnostics_path.is_file():
+        raise ValueError("Missing current eigen solver.v1 diagnostics artifact")
+    diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+    if not isinstance(diagnostics, dict) or diagnostics.get("backend_engine_id") != engine_id:
+        raise ValueError("Eigen solver diagnostics backend_engine_id differs from the resolved engine")
+    if diagnostics.get("status") != "ready":
+        raise ValueError("Eigen solver diagnostics are not ready")
+    if diagnostics.get("solver_model") is not None and diagnostics["solver_model"] != solver:
+        raise ValueError("Eigen solver diagnostics solver_model differs from execution provenance")
+    if diagnostics.get("coupled_mechanics") is not True:
+        raise ValueError("Eigen solver diagnostics are not coupled to mechanics")
+    _validate_spectral_gpu_flags(
+        [("eigen solver diagnostics", diagnostics)], device == "gpu", required=backend == "fdm"
+    )
+
+
+def _g13_response_paths(out_dir: Path) -> tuple[Path, Path]:
+    v1 = out_dir / "response/magnetic_response_sweep.v1.json"
+    v2 = out_dir / "response/magnetic_response_sweep.v2.json"
+    if not v1.is_file() or not v2.is_file():
+        raise ValueError(f"G13 requires current frequency-response v1 and v2 artifacts in {out_dir}")
+    return v1, v2
+
+
+def _validate_g13_complex_zarr(out_dir: Path, point: dict[str, Any], index: int) -> None:
+    complex_field = point.get("u_complex")
+    relative = complex_field.get("zarr_array_path") if isinstance(complex_field, dict) else None
+    if not isinstance(relative, str) or not relative or "\\" in relative:
+        raise ValueError(f"Frequency point {index} has no safe u_complex Zarr path")
+    path = Path(relative)
+    if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
+        raise ValueError(f"Frequency point {index} has an unsafe u_complex Zarr path")
+    root = out_dir.resolve(strict=True)
+    target = (out_dir / path).resolve(strict=True)
+    if target != root and root not in target.parents:
+        raise ValueError(f"Frequency point {index} u_complex Zarr path escapes its run")
+    layout_path = target / ".zarray"
+    if not layout_path.is_file():
+        raise ValueError(f"Frequency point {index} is missing its u_complex Zarr layout")
+    layout = json.loads(layout_path.read_text(encoding="utf-8"))
+    shape = layout.get("shape") if isinstance(layout, dict) else None
+    if (not isinstance(shape, list) or len(shape) < 2 or any(type(dim) is not int or dim <= 0 for dim in shape)
+            or shape[-1] != 2 or layout.get("dtype") != "<f8"):
+        raise ValueError(f"Frequency point {index} has an invalid complex Zarr shape")
+    declared_shape = complex_field.get("shape")
+    if declared_shape is not None and declared_shape != shape:
+        raise ValueError(f"Frequency point {index} Zarr shape differs from its declared field shape")
+    chunk = target / ".".join("0" for _ in shape)
+    expected_bytes = math.prod(shape) * 8
+    if not chunk.is_file() or chunk.stat().st_size != expected_bytes:
+        raise ValueError(f"Frequency point {index} complex Zarr chunk differs from its declared shape")
+
+
+def _validate_g13_frequency_response(
+    out_dir: Path,
+    manifest: dict[str, Any] | None,
+    provenance: dict[str, Any],
+    *,
+    backend: str,
+    device: str,
+    engine_id: str,
+    expected_frequencies_hz: list[float],
+) -> dict[str, Any]:
+    v1_path, v2_path = _g13_response_paths(out_dir)
+    v1 = json.loads(v1_path.read_text(encoding="utf-8"))
+    v2 = json.loads(v2_path.read_text(encoding="utf-8"))
+    if not isinstance(v1, dict) or v1.get("schema_version") != "magnetic_response_sweep.v1":
+        raise ValueError("Invalid frequency-response v1 schema")
+    if not isinstance(v2, dict) or v2.get("schema_version") != "magnetic_response_sweep.v2":
+        raise ValueError("Invalid frequency-response v2 schema")
+    if v2.get("status") != "completed":
+        raise ValueError("Frequency-response v2 status is not completed")
+    if v2.get("complete") is not True:
+        raise ValueError("Frequency-response v2 complete flag is not true")
+    if v2.get("interrupted") is not False:
+        raise ValueError("Frequency-response v2 interrupted flag is not false")
+    if manifest is None or manifest.get("status") != "ready":
+        raise ValueError("Frequency-response manifest is not ready")
+    if manifest.get("backend_engine_id") != engine_id:
+        raise ValueError("Frequency-response manifest backend_engine_id differs from execution")
+    artifacts = manifest.get("artifacts")
+    if (not isinstance(artifacts, dict)
+            or artifacts.get("response_sweep_v1_path") != "response/magnetic_response_sweep.v1.json"
+            or artifacts.get("response_sweep_v2_path") != "response/magnetic_response_sweep.v2.json"):
+        raise ValueError("Frequency-response manifest does not bind the current v1/v2 artifacts")
+    expected_kind = (
+        "fdm_coupled_3d_harmonic_balance_response" if backend == "fdm"
+        else "coupled_magnon_polaron_driven_response"
+    )
+    if manifest.get("solve_kind") != expected_kind:
+        raise ValueError("Frequency-response manifest has an unexpected solve kind")
+    if device == "gpu" and provenance.get("uses_cuda_kernels") is not True:
+        raise ValueError("GPU frequency-response evidence does not prove executed CUDA kernels")
+    if device == "cpu" and provenance.get("uses_cuda_kernels") is True:
+        raise ValueError("CPU frequency-response provenance reports CUDA kernels")
+    solver = provenance.get("resolved_linear_solver")
+    exact = _spectral_solver_model(backend, device, "frequency_response")
+    if not isinstance(solver, str) or not solver.strip() or solver != exact:
+        raise ValueError(f"Unexpected frequency-response resolved_linear_solver: {solver!r}")
+    for label, document in (("v1 sweep", v1), ("v2 sweep", v2)):
+        if document.get("backend_engine_id") != engine_id:
+            raise ValueError(f"Frequency-response {label} backend_engine_id differs from execution")
+        if document.get("solver_model") != solver:
+            raise ValueError(f"Frequency-response {label} solver_model differs from resolved_linear_solver")
+        if document.get("coupled_mechanics") is not True:
+            raise ValueError(f"Frequency-response {label} is not marked as coupled mechanics")
+    if manifest.get("solver_model") is not None and manifest["solver_model"] != solver:
+        raise ValueError("Frequency-response manifest solver_model differs from execution")
+    _validate_spectral_gpu_flags(
+        [("frequency-response v1", v1), ("frequency-response v2", v2)], device == "gpu", required=True
+    )
+    _validate_spectral_gpu_flags([("frequency-response manifest", manifest)], device == "gpu")
+    for label, document in (("v1 sweep", v1), ("v2 sweep", v2)):
+        points = document.get("points")
+        if not isinstance(points, list) or len(points) != len(expected_frequencies_hz):
+            raise ValueError(f"Frequency-response {label} point count differs from the plan")
+        point_count = document.get("point_count")
+        if point_count is not None and (type(point_count) is not int or point_count != len(points)):
+            raise ValueError(f"Frequency-response {label} point_count differs from points")
+        for index, (point, expected_frequency) in enumerate(zip(points, expected_frequencies_hz)):
+            if not isinstance(point, dict):
+                raise ValueError(f"Malformed frequency-response point {index}")
+            actual = _spectral_finite_number(point.get("frequency_hz"), f"point {index} frequency", positive=True)
+            if not math.isclose(actual, expected_frequency, rel_tol=2e-12, abs_tol=0.0):
+                raise ValueError(f"Frequency-response point {index} frequency differs from the plan")
+            residual = _spectral_finite_number(point.get("max_block_residual"), f"point {index} residual")
+            if residual > 1.0e-8:
+                raise ValueError(f"Frequency-response residual exceeds the G13 tolerance: {residual!r}")
+            _validate_g13_complex_zarr(out_dir, point, index)
+    if type(v1.get("point_count")) is not int or v1["point_count"] != len(expected_frequencies_hz):
+        raise ValueError("Frequency-response v1 point_count differs from the plan")
+    # The v1 and v2 serializers describe one run; bind the exact paired spectral samples.
+    for index, (point_v1, point_v2) in enumerate(zip(v1["points"], v2["points"])):
+        if (point_v1["frequency_hz"] != point_v2["frequency_hz"]
+                or point_v1["max_block_residual"] != point_v2["max_block_residual"]
+                or point_v1.get("u_complex") != point_v2.get("u_complex")):
+            raise ValueError(f"Frequency-response v1/v2 point {index} differs")
+    return v2
+
+
+def extract_spectral_lane_and_receipt(
+    out_dir: Path,
+    summary: dict[str, Any],
+    *,
+    problem_ir: dict[str, Any],
+    expected_engine: str,
+    expected_device: str,
+    spectral_kind: str,
+    expected_mode_count: int | None = None,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Validate the native artifacts for the explicitly selected G13 spectral run."""
+    if expected_engine not in ("fdm", "fem") or expected_device not in ("cpu", "gpu"):
+        raise ValueError("Invalid expected spectral engine or device")
+    if spectral_kind not in ("eigenmodes", "frequency_response"):
+        raise ValueError("Invalid G13 spectral kind")
+    if not isinstance(problem_ir, dict) or not isinstance(summary, dict) or summary.get("status") != "completed":
+        raise ValueError(f"{out_dir}: missing completed spectral plan or run summary")
+    study = problem_ir.get("study")
+    if not isinstance(study, dict) or study.get("kind") != spectral_kind:
+        raise ValueError(f"{out_dir}: spectral type differs from the authored plan")
+    runtime = ((problem_ir.get("problem_meta") or {}).get("runtime_metadata") or {}).get("runtime_selection")
+    if not isinstance(runtime, dict):
+        raise ValueError(f"{out_dir}: spectral plan is missing runtime selection")
+    expected_precision = runtime.get("execution_precision")
+    expected_mode = runtime.get("execution_mode")
+    if (runtime.get("backend") != expected_engine or runtime.get("device") != expected_device
+            or expected_precision != "double" or expected_mode != "strict"):
+        raise ValueError(f"{out_dir}: spectral plan differs from the expected strict FP64 lane")
+    metadata_path = out_dir / "metadata.json"
+    if not metadata_path.is_file():
+        raise ValueError(f"{out_dir}: missing metadata for spectral run")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict) or metadata.get("status") != "completed":
+        raise ValueError(f"{out_dir}: spectral metadata status is not completed")
+    provenance = metadata.get("execution_provenance")
+    if not isinstance(provenance, dict):
+        raise ValueError(f"{out_dir}: missing spectral execution provenance")
+    resolution = provenance.get("execution_resolution")
+    if not isinstance(resolution, dict) or resolution.get("fallback_occurred") is not False:
+        raise ValueError(f"{out_dir}: missing exact spectral execution resolution or fallback occurred")
+    expected_resolution = {
+        "backend": expected_engine, "device": expected_device, "precision": "double", "mode": "strict",
+    }
+    for request_name in ("authored_request", "effective_request", "resolved_execution"):
+        request = resolution.get(request_name)
+        if not isinstance(request, dict) or any(request.get(k) != v for k, v in expected_resolution.items()):
+            raise ValueError(f"{out_dir}: {request_name} differs from the spectral plan")
+    engine_id = provenance.get("execution_engine")
+    if engine_id not in _SPECTRAL_ENGINE_IDS[(expected_engine, expected_device)]:
+        raise ValueError(f"{out_dir}: execution engine does not match the requested spectral lane")
+    _validate_spectral_device_name(
+        provenance, expected_device=expected_device,
+        required=(expected_engine == "fem" and expected_device == "gpu" and spectral_kind == "eigenmodes"),
+    )
+    if provenance.get("precision") != "double":
+        raise ValueError(f"{out_dir}: spectral execution is not double precision")
+    if "lossy_fallback_used" in metadata and metadata["lossy_fallback_used"] is not False:
+        raise ValueError(f"{out_dir}: lossy execution fallback is reported")
+    if "fallback_occurred" in provenance and provenance["fallback_occurred"] is not False:
+        raise ValueError(f"{out_dir}: execution provenance reports a fallback")
+    solver = provenance.get("resolved_linear_solver")
+    if not isinstance(solver, str) or not solver.strip():
+        raise ValueError(f"{out_dir}: missing resolved_linear_solver for spectral run")
+    manifest_path = out_dir / "frequency_domain/manifest.v1.json"
+    manifest = None
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError(f"{out_dir}: malformed frequency-domain manifest")
+    receipt: dict[str, Any] = {
+        "execution_engine": engine_id,
+        "resolved_engine_id": provenance.get("resolved_engine_id") or summary.get("resolved_engine_id"),
+        "resolved_realization": provenance.get("resolved_realization"),
+        "resolved_execution": resolution.get("resolved_execution"),
+        "resolved_linear_solver": solver,
+        "device_name": provenance.get("device_name"),
+        "precision": "double",
+        "fallback_occurred": False,
+    }
+    if spectral_kind == "eigenmodes":
+        spectrum = _load_g13_spectrum(out_dir)
+        planned_count = study.get("count")
+        if type(planned_count) is not int or planned_count <= 0:
+            raise ValueError(f"{out_dir}: eigenmode plan has no positive count")
+        if expected_mode_count is not None and expected_mode_count != planned_count:
+            raise ValueError(f"{out_dir}: requested mode count differs from the authored plan")
+        _validate_g13_eigen_spectrum(
+            out_dir, spectrum, manifest, provenance, backend=expected_engine, device=expected_device,
+            engine_id=engine_id, mode_count=planned_count,
+        )
+        return _spectral_lane(str(engine_id)), receipt, spectrum
+    raw_frequencies = (study.get("frequencies_hz") or {}).get("values_hz")
+    if not isinstance(raw_frequencies, list) or not raw_frequencies:
+        raise ValueError(f"{out_dir}: frequency-response plan has no frequencies")
+    frequencies = [_spectral_finite_number(value, "planned frequency", positive=True) for value in raw_frequencies]
+    response = _validate_g13_frequency_response(
+        out_dir, manifest, provenance, backend=expected_engine, device=expected_device,
+        engine_id=engine_id, expected_frequencies_hz=frequencies,
+    )
+    return _spectral_lane(str(engine_id)), receipt, response
+
+
+def extract_spectral_response_pair(
+    free: tuple[Path, dict[str, Any], dict[str, Any]],
+    clamped: tuple[Path, dict[str, Any], dict[str, Any]],
+    *,
+    expected_engine: str,
+    expected_device: str,
+    frequencies_hz: Sequence[float],
+) -> tuple[str, dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Bind the two independent scattering drives to the same lane and frequency grid."""
+    if free[0].resolve() == clamped[0].resolve():
+        raise ValueError("Free and clamped responses require distinct output paths")
+    receipts = {}
+    points = {}
+    lane = None
+    for boundary, (folder, problem, summary) in (("free", free), ("clamped", clamped)):
+        current, receipt, sweep = extract_spectral_lane_and_receipt(
+            folder, summary, problem_ir=problem, expected_engine=expected_engine,
+            expected_device=expected_device, spectral_kind="frequency_response",
+        )
+        if lane is not None and current != lane:
+            raise ValueError("Free and clamped execution lanes differ")
+        lane = current
+        receipts[boundary] = receipt
+        points[boundary] = sweep["points"]
+        if len(points[boundary]) != len(frequencies_hz) or any(
+            not math.isclose(point["frequency_hz"], expected, rel_tol=2e-12, abs_tol=0.0)
+            for point, expected in zip(points[boundary], frequencies_hz)
+        ):
+            raise ValueError(f"{boundary} sweep differs from the scattering frequency grid")
+    assert lane is not None
+    return lane, receipts, points["free"], points["clamped"]
 
 
 _MAGNETIC_PLANAR_FIELDS = frozenset(

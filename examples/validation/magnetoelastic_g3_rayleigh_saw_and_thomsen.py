@@ -851,7 +851,8 @@ def run_g3(work_dir: Path) -> dict[str, Any]:
             )
             print(
                 f"  PASS {abs_kind.upper()} theta={int(angle_deg):2d} deg ({res_r['lane']}): "
-                f"R_max_band={res_r['R_max_in_band']:.3e}, R_f0={res_r['R_at_f0']:.3e}, R_TD={res_r['R_time_domain_L2']:.3e} (<1e-3)"
+                f"R_max_band={res_r['R_max_in_band']:.3e} < 1e-3, "
+                f"R_f0={res_r['R_at_f0']:.3e}, R_TD={res_r['R_time_domain_L2']:.3e} (diagnostic)"
             )
 
     # 5. Cross-lane native PML & ABL verification probes (FDM CPU, FEM CPU, FEM GPU: Central Difference & Gen-alpha)

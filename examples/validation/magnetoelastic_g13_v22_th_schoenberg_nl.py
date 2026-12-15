@@ -73,10 +73,12 @@ import numpy as np
 if __package__:
     from ._mechanical_run_evidence import (
         _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame, extract_lane_and_receipt,
+        extract_spectral_lane_and_receipt, extract_spectral_response_pair,
     )
 else:
     from _mechanical_run_evidence import (
         _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame, extract_lane_and_receipt,
+        extract_spectral_lane_and_receipt, extract_spectral_response_pair,
     )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -650,44 +652,6 @@ def load_table_rows(out_dir: Path) -> list[dict[str, float]]:
                 rows_out.append(row_d)
             return rows_out
     raise AssertionError(f"Missing Zarr table in {out_dir}")
-
-
-def _read_spectrum_modes(out_dir: Path) -> list[dict[str, Any]]:
-    candidates: list[Path] = [
-        out_dir / "eigen" / "spectrum.v2.json",
-        out_dir / "eigen" / "spectrum.v3.json",
-        out_dir / "eigen" / "spectrum.json",
-        out_dir / "spectrum.v2.json",
-    ]
-    candidates.extend(sorted(out_dir.rglob("spectrum.v2.json")))
-    candidates.extend(sorted(out_dir.rglob("spectrum.json")))
-    for spec_path in candidates:
-        if spec_path.is_file():
-            payload = json.loads(spec_path.read_text(encoding="utf-8"))
-            if "samples" in payload and isinstance(payload["samples"], list) and payload["samples"]:
-                modes: list[dict[str, Any]] = []
-                for si, sample in enumerate(payload["samples"]):
-                    s_idx = int(sample.get("sample_index", si))
-                    for m in sample.get("modes", []):
-                        mc = dict(m)
-                        mc.setdefault("sample_index", s_idx)
-                        modes.append(mc)
-                return modes
-            if "modes" in payload and isinstance(payload["modes"], list):
-                return list(payload["modes"])
-    raise AssertionError(f"Missing eigen spectrum JSON in {out_dir}")
-
-
-def _read_response_sweep(out_dir: Path) -> dict[str, Any]:
-    for cand in (
-        out_dir / "response" / "magnetic_response_sweep.v1.json",
-        out_dir / "frequency_response" / "response.v1.json",
-        out_dir / "frequency_response" / "response.json",
-        out_dir / "response.v1.json",
-    ):
-        if cand.is_file():
-            return json.loads(cand.read_text(encoding="utf-8"))
-    raise AssertionError(f"Missing frequency response sweep JSON in {out_dir}")
 
 
 def _load_complex_zarr_array(out_dir: Path, zarr_rel_path: str) -> np.ndarray:
@@ -3040,20 +3004,21 @@ def run_g13_1(
 
         out_dir = work_dir / f"g13_1a_plate_fem_{dev}"
         summary, out_dir = run_problem_direct(ir, until_s=None, out_dir=out_dir)
-        lane_name, receipt = extract_lane_and_receipt(
-            out_dir, summary, expected_engine="fem", expected_device=dev
+        lane_name, receipt, spectrum = extract_spectral_lane_and_receipt(
+            out_dir, summary, problem_ir=ir, expected_engine="fem", expected_device=dev,
+            spectral_kind="eigenmodes", expected_mode_count=8,
         )
         sha = zarr_tree_sha256(out_dir)
         archives[f"g13_1a_plate_fem_{dev}"] = sha
 
-        modes = sorted(_read_spectrum_modes(out_dir), key=_mode_freq_hz)
+        modes = sorted(spectrum["modes"], key=_mode_freq_hz)
         assert len(modes) >= 3, f"[G13.1a:fem_{dev}] Expected >= 3 physical modes, got {len(modes)}"
         # Zero spurious pressure modes: every mode must be real, positive, low-residual, and >= 0.95*f_A0
         max_res = 0.0
         for m in modes[:4]:
             w_re = _mode_omega_re(m)
             w_im = _mode_omega_im(m)
-            res = float(m.get("max_block_residual", 0.0))
+            res = float(m["max_block_residual"])
             max_res = max(max_res, res)
             assert w_re > 0.95 * (2.0 * math.pi * f_a0_ref), (
                 f"[G13.1a:fem_{dev}] Spurious low-frequency/pressure mode detected: {m}"
@@ -3169,10 +3134,11 @@ def run_g13_1(
     assert mech_lock.get("use_taylor_hood_p2_p1") is False, mech_lock
     out_lock = work_dir / "g13_1a_neg_tet4_nu0p475"
     s_lock, out_lock = run_problem_direct(ir_lock, until_s=None, out_dir=out_lock)
-    lane_lock, rec_lock = extract_lane_and_receipt(
-        out_lock, s_lock, expected_engine="fem", expected_device=neg_dev
+    lane_lock, rec_lock, spectrum = extract_spectral_lane_and_receipt(
+        out_lock, s_lock, problem_ir=ir_lock, expected_engine="fem", expected_device=neg_dev,
+        spectral_kind="eigenmodes", expected_mode_count=8,
     )
-    modes_lock = sorted(_read_spectrum_modes(out_lock), key=_mode_freq_hz)
+    modes_lock = sorted(spectrum["modes"], key=_mode_freq_hz)
     oracle_lock = oracle_elastomer_plate_modes(
         thickness_m=d_plate, kx_rad_m=kx_plate, mu_pa=MU_ELASTOMER, nu=0.475, rho_kg_m3=RHO_ELASTOMER
     )
@@ -3248,14 +3214,15 @@ def run_g13_1(
         assert mech_eig.get("use_taylor_hood_p2_p1") is True, mech_eig
         out_eig = work_dir / f"g13_1b_eig_fem_{dev}"
         s_eig, out_eig = run_problem_direct(ir_eig, until_s=None, out_dir=out_eig)
-        lane_eig, rec_eig = extract_lane_and_receipt(
-            out_eig, s_eig, expected_engine="fem", expected_device=dev
+        lane_eig, rec_eig, spectrum = extract_spectral_lane_and_receipt(
+            out_eig, s_eig, problem_ir=ir_eig, expected_engine="fem", expected_device=dev,
+            spectral_kind="eigenmodes", expected_mode_count=8,
         )
         sha_eig = zarr_tree_sha256(out_eig)
         archives[f"g13_1b_eig_fem_{dev}"] = sha_eig
 
         modes_c = sorted(
-            (m for m in _read_spectrum_modes(out_eig) if _mode_freq_hz(m) > 1.0e6),
+            (m for m in spectrum["modes"] if _mode_freq_hz(m) > 1.0e6),
             key=_mode_freq_hz,
         )
         assert modes_c, f"[G13.1b:eig:fem_{dev}] No positive coupled modes returned"
@@ -3265,7 +3232,7 @@ def run_g13_1(
             key=lambda m: float(m.get("mode_hybridization_index", 0.5)),
         )
         f_eig = _mode_freq_hz(target_mode)
-        eig_res = float(target_mode.get("max_block_residual", 0.0))
+        eig_res = float(target_mode["max_block_residual"])
         assert eig_res <= 1.0e-8, f"[G13.1b:eig:fem_{dev}] Coupled modal residual {eig_res:.3e} > 1e-8"
         coupled_eig_by_dev[dev] = f_eig
 
@@ -3288,13 +3255,13 @@ def run_g13_1(
         )
         out_fr = work_dir / f"g13_1b_fr_fem_{dev}"
         s_fr, out_fr = run_problem_direct(ir_fr, until_s=None, out_dir=out_fr)
-        lane_fr, rec_fr = extract_lane_and_receipt(
-            out_fr, s_fr, expected_engine="fem", expected_device=dev
+        lane_fr, rec_fr, sw = extract_spectral_lane_and_receipt(
+            out_fr, s_fr, problem_ir=ir_fr, expected_engine="fem", expected_device=dev,
+            spectral_kind="frequency_response",
         )
         sha_fr = zarr_tree_sha256(out_fr)
         archives[f"g13_1b_fr_fem_{dev}"] = sha_fr
 
-        sw = _read_response_sweep(out_fr)
         if dev == "gpu" and sw.get("cudss_npivots_status") == "measured":
             assert int(sw["cudss_npivots_max"]) == 0, (
                 f"[G13.1b:fr:fem_gpu] Non-zero cuDSS zero pivots: {sw['cudss_npivots_max']}"
@@ -3747,6 +3714,8 @@ def run_g13_2(
         measured_rt: dict[str, Any] = {}
         last_receipt = {}
         last_sha = ""
+        receipts_by_configuration: dict[str, dict[str, Any]] = {}
+        hashes_by_configuration: dict[str, dict[str, str]] = {}
         lane_name = ""
         rt_vec: list[complex] = []
 
@@ -3787,17 +3756,21 @@ def run_g13_2(
                 out_free = work_dir / f"g13_2b_{pol}_{damp_tag}_free_{lane_key}"
                 out_clamp = work_dir / f"g13_2b_{pol}_{damp_tag}_clamped_{lane_key}"
                 s_f, out_free = run_problem_direct(ir_free, until_s=None, out_dir=out_free)
-                _, out_clamp = run_problem_direct(ir_clamp, until_s=None, out_dir=out_clamp)
-                lane_name, receipt = extract_lane_and_receipt(
-                    out_free, s_f, expected_engine=engine, expected_device=device
+                s_c, out_clamp = run_problem_direct(ir_clamp, until_s=None, out_dir=out_clamp)
+                lane_name, pair, pts_f, pts_c = extract_spectral_response_pair(
+                    (out_free, ir_free, s_f), (out_clamp, ir_clamp, s_c),
+                    expected_engine=engine, expected_device=device, frequencies_hz=freqs_w,
                 )
                 sha_f = zarr_tree_sha256(out_free)
+                sha_c = zarr_tree_sha256(out_clamp)
                 archives[f"g13_2b_{pol}_{damp_tag}_{lane_key}"] = sha_f
-                last_receipt = receipt
+                archives[f"g13_2b_{pol}_{damp_tag}_free_{lane_key}"] = sha_f
+                archives[f"g13_2b_{pol}_{damp_tag}_clamped_{lane_key}"] = sha_c
+                configuration = f"{pol}_{damp_tag}"
+                receipts_by_configuration[configuration] = pair
+                hashes_by_configuration[configuration] = {"free": sha_f, "clamped": sha_c}
+                last_receipt = pair["free"]
                 last_sha = sha_f
-
-                pts_f = _read_response_sweep(out_free)["points"]
-                pts_c = _read_response_sweep(out_clamp)["points"]
 
                 for fi, f_hz in enumerate(freqs_w):
                     omega = 2.0 * math.pi * f_hz
@@ -3895,7 +3868,9 @@ def run_g13_2(
                 "passed": True,
                 "resolved_execution_lane": lane_name,
                 "execution_receipt": last_receipt,
+                "execution_receipt_by_configuration": receipts_by_configuration,
                 "zarr_archive_sha256": last_sha,
+                "zarr_archive_sha256_by_configuration": hashes_by_configuration,
             }
         )
         print(
@@ -3925,7 +3900,7 @@ def run_g13_2(
                     "passed": True,
                     "resolved_execution_lane": f"{backend}_cpu + {backend}_gpu",
                     "execution_receipt": {"parity_pair": [f"{backend}_cpu", f"{backend}_gpu"]},
-                    "zarr_archive_sha256": archives[f"g13_2b_P_damped_{backend}_gpu"],
+                    "zarr_archive_sha256": archives[f"g13_2b_P_damped_free_{backend}_gpu"],
                 }
             )
 
@@ -3984,13 +3959,14 @@ def run_g13_2(
             ir_flq = s.to_ir(stage_index=0, include_geometry_assets=False)
             out_flq = work_dir / f"g13_2b_floquet_fdm_{dev}"
             s_flq, out_flq = run_problem_direct(ir_flq, until_s=None, out_dir=out_flq)
-            lane_flq, rec_flq = extract_lane_and_receipt(
-                out_flq, s_flq, expected_engine="fdm", expected_device=dev
+            lane_flq, rec_flq, spectrum = extract_spectral_lane_and_receipt(
+                out_flq, s_flq, problem_ir=ir_flq, expected_engine="fdm", expected_device=dev,
+                spectral_kind="eigenmodes", expected_mode_count=6,
             )
             sha_flq = zarr_tree_sha256(out_flq)
             archives[f"g13_2b_floquet_fdm_{dev}"] = sha_flq
             modes_flq = sorted(
-                (m for m in _read_spectrum_modes(out_flq) if _mode_freq_hz(m) > 1.0e6),
+                (m for m in spectrum["modes"] if _mode_freq_hz(m) > 1.0e6),
                 key=_mode_freq_hz,
             )
             f1_meas = _mode_freq_hz(modes_flq[0])
@@ -4043,6 +4019,8 @@ def run_g13_2(
         last_receipt = {}
         last_sha = ""
         lane_name = ""
+        receipts_by_thickness = {}
+        hashes_by_thickness = {}
         for h_val in h_sweep:
             ir_f, nodes_th = build_g13_2c_thin_layer_fr_ir(
                 engine=engine,
@@ -4072,17 +4050,22 @@ def run_g13_2(
             out_f = work_dir / f"g13_2c_{h_tag}_free_{lane_key}"
             out_c = work_dir / f"g13_2c_{h_tag}_clamped_{lane_key}"
             s_f, out_f = run_problem_direct(ir_f, until_s=None, out_dir=out_f)
-            _, out_c = run_problem_direct(ir_c, until_s=None, out_dir=out_c)
-            lane_name, receipt = extract_lane_and_receipt(
-                out_f, s_f, expected_engine=engine, expected_device=device
+            s_c, out_c = run_problem_direct(ir_c, until_s=None, out_dir=out_c)
+            lane_name, pair, pts_f, pts_c = extract_spectral_response_pair(
+                (out_f, ir_f, s_f), (out_c, ir_c, s_c),
+                expected_engine=engine, expected_device=device, frequencies_hz=[f_thin_test],
             )
             sha_f = zarr_tree_sha256(out_f)
+            sha_c = zarr_tree_sha256(out_c)
+            receipts_by_thickness[h_tag] = pair
+            hashes_by_thickness[h_tag] = {"free": sha_f, "clamped": sha_c}
             archives[f"g13_2c_{h_tag}_{lane_key}"] = sha_f
-            last_receipt = receipt
+            archives[f"g13_2c_{h_tag}_free_{lane_key}"] = sha_f
+            archives[f"g13_2c_{h_tag}_clamped_{lane_key}"] = sha_c
+            last_receipt = pair["free"]
             last_sha = sha_f
 
-            pt_f = _read_response_sweep(out_f)["points"][0]
-            pt_c = _read_response_sweep(out_c)["points"][0]
+            pt_f, pt_c = pts_f[0], pts_c[0]
             u1 = _load_complex_zarr_array(out_f, pt_f["u_complex"]["zarr_array_path"])
             u2 = _load_complex_zarr_array(out_c, pt_c["u_complex"]["zarr_array_path"])
             l_tot_h = l_wave_a + h_val + l_wave_b
@@ -4117,7 +4100,7 @@ def run_g13_2(
             diffs_vs_schoenberg.append(max(abs(sc["R"] - ora_schoen_thin["R"]), abs(sc["T"] - ora_schoen_thin["T"])))
             diffs_vs_thin_oracle.append(max(abs(sc["R"] - ora_thin["R"]), abs(sc["T"] - ora_thin["T"])))
 
-        assert diffs_vs_schoenberg[-1] < diffs_vs_schoenberg[0] and diffs_vs_schoenberg[-1] < 0.03, (
+        assert all(b < a for a, b in zip(diffs_vs_schoenberg, diffs_vs_schoenberg[1:])) and diffs_vs_schoenberg[-1] < 0.03, (
             f"[G13.2c:{lane_key}] Thin-layer failed to converge to Schoenberg as h->0: {diffs_vs_schoenberg}"
         )
         cases.append(
@@ -4140,6 +4123,8 @@ def run_g13_2(
                 "tolerance": 0.03,
                 "passed": True,
                 "resolved_execution_lane": lane_name,
+                "execution_receipt_by_thickness": receipts_by_thickness,
+                "zarr_archive_sha256_by_thickness": hashes_by_thickness,
                 "execution_receipt": last_receipt,
                 "zarr_archive_sha256": last_sha,
             }
