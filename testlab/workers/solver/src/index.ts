@@ -1624,7 +1624,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
         ctx.appendLog(
           "execution",
-          `[CLEANUP] Ostrzeżenie: niepełne sprzątanie (${targetDir ?? "brak katalogu"}, sieć ${targetNetwork ?? "brak"}): ${msg}`,
+          `[CLEANUP] Nie potwierdzono zwolnienia zasobów (${targetDir ?? "brak katalogu"}, sieć ${targetNetwork ?? "brak"}). ${msg}`,
           "stderr",
         );
       }

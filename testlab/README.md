@@ -24,6 +24,12 @@ wykonawca mógł już zacząć obliczenia. Odczyty Git podczas sprawdzania
 środowisk i pobierania listy zmian odbywają się asynchronicznie, aby
 provisioner mógł w tym czasie odnawiać dzierżawy.
 
+Po zakończeniu wykonania worker czeka do 20 s na potwierdzenie zwolnienia
+zasobów. Ten limit obejmuje złożenie zlecenia oraz odczyty statusu. Jeśli
+podczas odłączania sieci zginie odpowiedź, worker ponawia tylko odczyt
+statusu tego samego zadania. Pojedynczy odczyt trwa najwyżej 3 s. Brak
+potwierdzenia po 20 s pozostawia ostrzeżenie w dzienniku próby.
+
 Hub zapisuje duże listy zmian Git i odpowiedzi `git_diff_files` w SQLite
 z kompresją gzip, jeśli skraca to zapis. Dotyczy to nowych i aktualizowanych
 wpisów o wielkości od 4 KiB do 4 MiB. Hub nadal odczytuje poprzedni format

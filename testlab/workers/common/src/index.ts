@@ -84,6 +84,7 @@ export class WorkerProtocolClient {
     method: string,
     route: string,
     payload?: unknown,
+    signal?: AbortSignal,
   ): Promise<{ status: number; data: T | null }> {
     const headers: Record<string, string> = {
       Accept: "application/json",
@@ -98,6 +99,7 @@ export class WorkerProtocolClient {
     const response = await fetch(`${this.baseUrl}${route}`, {
       method,
       headers,
+      signal,
       body: payload !== undefined ? JSON.stringify(payload) : undefined,
     });
 
@@ -222,11 +224,13 @@ export class WorkerProtocolClient {
       attached_network?: string | null;
       attached_container?: string | null;
     },
+    signal?: AbortSignal,
   ): Promise<{ job_id: string; status: string }> {
     const { data } = await this.requestJson<{ job: { job_id: string; status: string } }>(
       "POST",
       `/api/workers/attempts/${encodeURIComponent(attemptId)}/provision`,
       input,
+      signal,
     );
     return data!.job;
   }
@@ -234,6 +238,7 @@ export class WorkerProtocolClient {
   async getProvisionJob(
     attemptId: string,
     jobId: string,
+    signal?: AbortSignal,
   ): Promise<{
     job_id: string;
     status: "pending" | "running" | "ready" | "failed";
@@ -250,6 +255,8 @@ export class WorkerProtocolClient {
     }>(
       "GET",
       `/api/workers/attempts/${encodeURIComponent(attemptId)}/provision/${encodeURIComponent(jobId)}`,
+      undefined,
+      signal,
     );
     return data!.job;
   }
