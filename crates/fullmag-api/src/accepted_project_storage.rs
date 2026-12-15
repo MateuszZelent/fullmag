@@ -291,18 +291,26 @@ impl AcceptedProjectStorage {
                     .open(self.data_root.join("run.json"))?;
                 file.write_all(&serde_json::to_vec_pretty(&descriptor)?)?;
                 file.sync_all()?;
-                // The final-state artifact is an editable/reproducible output;
-                // the store still owns the authoritative accepted state/CAS.
-                let final_state = attempt_dir.join("solver").join("m_final.json");
-                if final_state.is_file() {
+                // Current workers keep the state at the attempt root. Also
+                // accept nested receipts, publishing just one field to solver/.
+                let name = crate::accepted_study_worker::RUNNER_FINAL_STATE_FILE;
+                let nested = Path::new("solver").join(name);
+                for source in [Path::new(name), nested.as_path()] {
+                    match fs::symlink_metadata(attempt_dir.join(source)) {
+                        Ok(meta) if meta.is_file() => {}
+                        Ok(_) => bail!("expected a regular final magnetization file"),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    }
                     let solver = self.data_root.join("solver");
                     fs::create_dir(&solver)?;
                     fullmag_runner::project_storage::copy_owned_artifact(
                         attempt_dir,
-                        Path::new("solver/m_final.json"),
-                        &solver.join("m_final.json"),
+                        source,
+                        &solver.join(name),
                     )
                     .map_err(anyhow::Error::msg)?;
+                    break;
                 }
                 self.lease
                     .publish_directory(&self.data_root)
@@ -443,6 +451,36 @@ mod tests {
         assert!(leaf.join("run.json").is_file());
         assert_eq!(fs::read(leaf.join("solver/m_final.json")).unwrap(), b"{}");
         assert!(attempt.join("solver/m_final.json").is_file());
+    }
+
+    #[test]
+    fn publishes_the_runner_final_state_without_copying_private_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut storage, leaf) = reserve(dir.path());
+        let attempt = dir.path().join("attempt");
+        fs::create_dir_all(attempt.join("solver")).unwrap();
+        let source = attempt.join(crate::accepted_study_worker::RUNNER_FINAL_STATE_FILE);
+        fs::write(&source, b"actual state").unwrap();
+        fs::write(attempt.join("solver/private.json"), b"private").unwrap();
+        storage.finish(true, &attempt).unwrap();
+        assert_eq!(fs::read(leaf.join("solver/m_final.json")).unwrap(), b"actual state");
+        assert_eq!(fs::read(source).unwrap(), b"actual state");
+        assert!(!leaf.join("solver/private.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_state_link_cannot_publish_an_unrelated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut storage, leaf) = reserve(dir.path());
+        let attempt = dir.path().join("attempt");
+        fs::create_dir(&attempt).unwrap();
+        let outside = dir.path().join("private.json");
+        fs::write(&outside, b"private").unwrap();
+        std::os::unix::fs::symlink(outside, attempt.join("m_final.json")).unwrap();
+        assert!(storage.finish(true, &attempt).is_err());
+        assert!(!leaf.join("solver/m_final.json").exists());
+        assert_eq!(read_run_manifest(&leaf).unwrap().unwrap().status, "failed");
     }
 
     #[test]
