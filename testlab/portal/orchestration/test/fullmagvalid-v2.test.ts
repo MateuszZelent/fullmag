@@ -24,6 +24,56 @@ function withStore<T>(fn: (store: TestLabStore) => T): T {
   }
 }
 
+describe("Hub lease supervisor history queries", () => {
+  it("uses the time cursor for master outcomes and the run index for GPU events", (t) => {
+    withStore((store) => {
+      const scenario_id = "supervisor-history";
+      store.syncDeclarativeCatalog([{
+        scenario_id, title: "Supervisor history", goal: "Keep lease supervision responsive",
+        mode: "solver_headless", target: "fullmag-repo-unit", profile: "repo-unit-isolated",
+        test_level: "unit", purposes: ["pr_gate"], product_area: "storage_build",
+        evidence_tier: "source_unit", execution_adapter: "repo_command", repo_suite_key: "supervisor-history",
+        steps: [{ step_id: "s1", action: "Run" }],
+        assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+      }]);
+      const runs = ["master", "refs/heads/master", "origin/master", "unrelated"].map((ref_name, index) =>
+        store.ingestExternalReport({
+          scenario_id, provider: "github_actions", external_run_id: String(1000 + index),
+          ref_name, commit_sha: String(index + 1).repeat(40), verdict: "passed",
+          cases: [{ name: "history", status: "passed" }],
+        }).run,
+      );
+      const db = store["db"];
+      // Equal timestamps must still use insertion order, not the randomly assigned run ID.
+      db.exec("UPDATE lab_runs SET created_at = '2026-01-01T00:00:00.000Z'");
+      const fault = runs[0]!.attempts[0]!.attempt_id;
+      const clean = runs[1]!.attempts[0]!.attempt_id;
+      db.prepare(`UPDATE run_attempts SET status = 'failed', verdict = 'infra_error',
+                  allocated_gpu_uuid = 'GPU-test', allocated_node_id = 'eos' WHERE attempt_id IN (?, ?)`)
+        .run(fault, clean);
+      db.prepare(`INSERT INTO attempt_events (event_id, lab_run_id, attempt_id, seq, event_type, message, created_at)
+                  VALUES ('fault', ?, ?, 999, 'warning', 'Xid 79', '2026-01-01T00:00:01.000Z')`)
+        .run(runs[0]!.lab_run_id, fault);
+      const prepare = t.mock.method(db, "prepare");
+      const outcomes = store.listRecentMasterRunOutcomes(2);
+      const faults = store.listRecentGpuHardwareFaultAttempts();
+      const queries = prepare.mock.calls.map(call => call.arguments[0]);
+      prepare.mock.restore();
+      assert.deepEqual(outcomes.map(row => row.lab_run_id), [runs[2]!.lab_run_id, runs[1]!.lab_run_id]);
+      assert.deepEqual(faults.map(row => row.attempt_id), [fault]);
+      const recentSql = queries.find(sql => /FROM lab_runs\b/i.test(sql));
+      const eventsSql = queries.find(sql => /(?:FROM|JOIN) attempt_events\b/i.test(sql));
+      assert.ok(recentSql && eventsSql);
+      const explain = (sql: string, value: string | number) =>
+        db.prepare("EXPLAIN QUERY PLAN " + sql).all(value).map(row => row.detail).join("\n");
+      assert.match(explain(recentSql, 2), /USING INDEX idx_lab_runs_cursor/);
+      const plan = explain(eventsSql, fault);
+      assert.match(plan, /SEARCH .*USING INDEX idx_events_run_seq/);
+      assert.doesNotMatch(plan, /USE TEMP B-TREE/);
+    });
+  });
+});
+
 describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", () => {
   it("matches repository globs accurately and classifies current / stale_unrelated / needs_rerun", () => {
     assert.equal(matchesGlobPattern("crates/fullmag-engine/src/llg.rs", "crates/fullmag-engine/**"), true);

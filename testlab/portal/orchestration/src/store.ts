@@ -21856,9 +21856,11 @@ export class TestLabStore {
   private detectAttemptHardwareFaultInternal(attemptId: string): string | null {
     const events = this.db
       .prepare(
-        `SELECT message FROM attempt_events
-          WHERE attempt_id = ?
-          ORDER BY seq DESC
+        `SELECT e.message
+           FROM run_attempts a
+           JOIN attempt_events e ON e.lab_run_id = a.lab_run_id AND e.attempt_id = a.attempt_id
+          WHERE a.attempt_id = ?
+          ORDER BY e.seq DESC
           LIMIT 20`,
       )
       .all(attemptId) as Array<{ message: string }>;
