@@ -325,8 +325,13 @@ import {
   PLATFORM_COMPUTE_PREVIEW_PATH,
   PLATFORM_COMPUTE_NODES_PATH,
   PLATFORM_MICROLAB_SESSION_PATH,
+  PLATFORM_MICROLAB_DEVICE_PATH,
   PLATFORM_MICROLAB_WORKSPACE_PATH,
-  PLATFORM_MICROLAB_QUEUE_PATH, PLATFORM_MICROLAB_CHUNK_PATH,
+  PLATFORM_MICROLAB_QUEUE_PATH,
+  PLATFORM_MICROLAB_CHUNK_PATH,
+  PLATFORM_MICROLAB_POOLS_PATH,
+  PLATFORM_MICROLAB_POOL_DETAIL_PATH,
+  PLATFORM_MICROLAB_POOL_CONTROL_PATH,
   PLATFORM_COMPUTE_NODE_POLICY_PATH,
   PLATFORM_HEALTH_PATH,
   PLATFORM_INSTANCES_PATH,
@@ -2127,7 +2132,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         return { available: false, host_token_saved: false, can_resume: false };
       }
       const result = await this.transport.GET(
-        "/v2/platform/microlab/device" as never,
+        PLATFORM_MICROLAB_DEVICE_PATH,
         {
           cache: "no-store",
           redirect: "error",
@@ -2242,7 +2247,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       signal?: AbortSignal,
     ): Promise<MicroLabListPoolsResource> => {
       this.requireMicroLabTarget();
-      const result = await this.transport.GET("/v2/platform/microlab/pools" as never, {
+      const result = await this.transport.GET(PLATFORM_MICROLAB_POOLS_PATH, {
         params: { header: { "x-fullmag-microlab-session": handle } },
         cache: "no-store",
         redirect: "error",
@@ -2265,7 +2270,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           "microlab_gpu_partition_required",
         );
       }
-      const result = await this.transport.POST("/v2/platform/microlab/pools" as never, {
+      const result = await this.transport.POST(PLATFORM_MICROLAB_POOLS_PATH, {
         body: body as never,
         params: { header: { "x-fullmag-microlab-session": handle } },
         cache: "no-store",
@@ -2282,7 +2287,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     ): Promise<MicroLabPoolDetail> => {
       this.requireMicroLabTarget();
       const result = await this.transport.GET(
-        "/v2/platform/microlab/pools/{pool_id}" as never,
+        PLATFORM_MICROLAB_POOL_DETAIL_PATH,
         {
           params: {
             path: { pool_id: poolId },
@@ -2304,7 +2309,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     ): Promise<MicroLabPoolDetail> => {
       this.requireMicroLabTarget();
       const result = await this.transport.POST(
-        "/v2/platform/microlab/pools/{pool_id}/control" as never,
+        PLATFORM_MICROLAB_POOL_CONTROL_PATH,
         {
           body: { action } as never,
           params: {
