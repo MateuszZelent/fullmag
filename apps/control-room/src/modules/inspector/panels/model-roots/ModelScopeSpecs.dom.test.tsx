@@ -577,6 +577,50 @@ describe("ModelScopeSpecs (Task 13)", () => {
     expect(rebindBtn).not.toBeNull();
   });
 
+  it("commits uniform loads against the displayed revision and publishes only to the same client and session", async () => {
+    mocks.sceneSessionScopeKey = "session-1";
+    mounted = mountWave4TestElement(
+      <GlobalPhysicsScopeInspectorPanel
+        selection={makeSelection("physics.scope.global", "model:physics:global", "Global Physics")}
+      />,
+    );
+    const add = findElement(mounted.host, (el) =>
+      el.tagName === "BUTTON" && el.getAttribute("aria-label") === "Add Prescribed stress");
+    expect(add).not.toBeNull();
+    await act(async () => {
+      add?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(mocks.commitTransaction).toHaveBeenCalledWith(
+      {
+        kind: "merge_patch",
+        base_revision: 7,
+        merge_patch: { mechanical_loads: [{ kind: "prescribed_stress", stress: [0, 0, 0, 0, 0, 0] }] },
+      },
+      { sessionScopeKey: "session-1" },
+    );
+    expect(mocks.publishCommittedSceneResource).toHaveBeenCalledWith(
+      expect.anything(), { revision: 8 }, 8, undefined, true, "session-1", "model-scope-client",
+    );
+  });
+
+  it("shows a rejected load transaction without publishing the draft", async () => {
+    mocks.sceneSessionScopeKey = "session-1";
+    mocks.commitTransaction.mockRejectedValueOnce(new Error("Scene revision changed"));
+    mounted = mountWave4TestElement(
+      <GlobalPhysicsScopeInspectorPanel
+        selection={makeSelection("physics.scope.global", "model:physics:global", "Global Physics")}
+      />,
+    );
+    const add = findElement(mounted.host, (el) =>
+      el.tagName === "BUTTON" && el.getAttribute("aria-label") === "Add Prescribed strain");
+    expect(add).not.toBeNull();
+    await act(async () => {
+      add?.dispatchEvent(new TestEvent("click", { bubbles: true }));
+    });
+    expect(mounted.host.textContent).toContain("Scene revision changed");
+    expect(mocks.publishCommittedSceneResource).not.toHaveBeenCalled();
+  });
+
   it("matches backend external_field to Zeeman in GlobalPhysicsScopeInspectorPanel and invalidates PHYSICS_GRAPH_RESOURCE_KEY on toggle", async () => {
     const prevModules = mocks.physicsGraphModules;
     try {

@@ -66,6 +66,7 @@ export function NumericDraftInput({
   const [draft, setDraft] = useState<string>(formattedProp);
   const [focused, setFocused] = useState(false);
   const [invalid, setInvalid] = useState(false);
+  const keyboardBlur = useRef(false);
   const lastPropRef = useRef<string>(formattedProp);
 
   useEffect(() => {
@@ -118,20 +119,26 @@ export function NumericDraftInput({
 
   const handleBlur = (event: FocusEvent<HTMLInputElement>) => {
     setFocused(false);
-    commitDraft(draft);
+    if (!keyboardBlur.current) commitDraft(draft);
     onBlur?.(event);
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter") {
+    if (event.key === "Enter" || event.key === "Escape") {
       event.preventDefault();
-      commitDraft(draft);
-      event.currentTarget.blur();
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      setDraft(formattedProp);
-      setInvalid(false);
-      event.currentTarget.blur();
+      // blur() dispatches synchronously, before React applies the new draft.
+      keyboardBlur.current = true;
+      try {
+        if (event.key === "Enter") {
+          commitDraft(draft);
+        } else {
+          setDraft(formattedProp);
+          setInvalid(false);
+        }
+        event.currentTarget.blur();
+      } finally {
+        keyboardBlur.current = false;
+      }
     }
     onKeyDown?.(event);
   };
