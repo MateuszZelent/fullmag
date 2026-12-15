@@ -601,6 +601,8 @@ class BuildAttemptWindowTests(unittest.TestCase):
                     lock.close()
             self.assertEqual(len(list(attempts.iterdir())), count)
             self.assertFalse((attempts / token).exists())
+            if phase == "verification" and count == 128 and blocker is None:
+                self.assertIn("Verification attempt limit (128) reached", result.stdout)
             return result.returncode
 
     @unittest.skipUnless(control.os.name == "posix", "Linux helper shell admission")
@@ -608,6 +610,16 @@ class BuildAttemptWindowTests(unittest.TestCase):
         for count, allowed in ((63, True), (64, True), (127, True), (128, False)):
             with self.subTest(count=count):
                 self.assertEqual(self._admission("toolchain", count) == 0, allowed)
+
+    @unittest.skipUnless(control.os.name == "posix", "Linux helper shell admission")
+    def test_verification_admits_long_sequences_without_releasing_prior_attempts(self):
+        for count, allowed in ((63, True), (64, True), (127, True), (128, False)):
+            with self.subTest(count=count):
+                self.assertEqual(self._admission("verification", count) == 0, allowed)
+        for blocker in ("active", "closing", "dangling-closing", "lock"):
+            with self.subTest(blocker=blocker):
+                self.assertNotEqual(self._admission("verification", 64, blocker), 0)
+        self.assertNotIn("verification", control.CACHE_ONLY_PHASES)
 
     @unittest.skipUnless(control.os.name == "posix", "Linux helper shell admission")
     def test_other_phase_windows_are_unchanged(self):
@@ -627,6 +639,7 @@ class BuildAttemptWindowTests(unittest.TestCase):
 
     def test_receipt_reports_the_phase_specific_attempt_limit(self):
         for phase, limit in (("toolchain", 128), ("iteration", 128),
+                             ("verification", 128),
                              ("image-dev", 64), ("image-backend", 64),
                              ("development", 64), ("recreate-services", 64)):
             instance = self._control()
