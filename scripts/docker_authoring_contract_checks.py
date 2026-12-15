@@ -159,7 +159,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev', '-p',
              'fullmag-runner', '--features', 'cuda,fem-gpu', '--lib', '--', '--test-threads=1',
              '--exact', '--nocapture',
-             'native_fem::magnetoelastic_abl_contract_tests::magnetoelastic_abl_preserves_profile_ramp_frame_owner_and_rejects_unsupported_masks'),
+             'native_fem::magnetoelastic_abl_contract_tests::magnetoelastic_abl_preserves_profile_ramp_frame_owner_and_rejects_unsupported_masks',
+             'schedules::tests::finite_strain_steps_include_short_durations_and_partial_endpoints'),
         ),
         "magnetoelastic-contracts": tuple(
             ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',

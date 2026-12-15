@@ -412,6 +412,19 @@ requires a single cubic coupling and one prescribed strain. One-way modular
 FDM superposes strains and stresses using the local positive-definite stiffness.
 The legacy coupling has a single strain slot.
 
+A positive duration in a pure elastic stage must advance the physical clock,
+including durations below 1 fs. Clip the last step to the remaining interval
+and account for floating-point roundoff relative to the physical time scale.
+Output scheduling and termination of time integration are separate decisions.
+
+In pure FEM GPU mechanics, a completed step must record the observed device
+operators and any transfers or fallback through the native execution receipt.
+The mechanical RHS is mandatory. A nonlinear step can satisfy its convergence
+criterion at the first residual check. Such a step has no linear correction
+and must not claim one. Retain the union of validated operators over accepted
+steps. Label the actual mechanical scheme independently of the LLG integrator.
+An initial sample without a step cannot certify device execution.
+
 **Elastic absorbing layers.** The added mass-proportional damping rate is
 $\Delta\eta_{\mathrm{ABL}}=\eta_{\max}p(s)$ in $\mathrm{s}^{-1}$ inside a band of
 width $L$ (m). Let $d$ be the inward distance from the outer face, $0\leq d\leq L$.

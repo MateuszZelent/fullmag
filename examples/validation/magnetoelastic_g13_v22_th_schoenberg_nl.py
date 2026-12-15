@@ -345,6 +345,22 @@ def extract_lane_and_receipt(
                     "executed_host_operator_mask", "executed_unknown_operator_mask",
                 ))):
             raise AssertionError(f"Missing or inconsistent {backend} GPU operator accounting for {out_dir}")
+        # FDM bits 19–22 select mechanical integrators and solvers. FEM bit
+        # 13 is RHS/projection, also required for zero-correction Newton steps.
+        if backend == "fdm" and not executed & (0b1111 << 19):
+            raise AssertionError(f"No FDM mechanical device operator for {out_dir}")
+        if backend == "fem" and (
+            not executed & (1 << 13)
+            or gpu.get("requested") != "strict_device"
+            or gpu.get("execution_class") != "device_resident"
+            or type(gpu.get("accepted_step_count")) is not int
+            or gpu["accepted_step_count"] <= 0
+            or any(gpu.get(key) != 0 for key in (
+                "failed_attempt_count", "hot_loop_compute_h2d_bytes",
+                "hot_loop_compute_d2h_bytes", "hot_loop_compute_host_sync_count",
+            ))
+        ):
+            raise AssertionError(f"No valid FEM mechanical device step for {out_dir}")
 
     receipt: dict[str, Any] = {
         "execution_engine": prov.get("execution_engine"),
@@ -643,10 +659,12 @@ def _decode_zarr_field_frame(
 ) -> np.ndarray:
     if cc == 1:
         return arr.reshape(-1)
-    if name in _MAGNETIC_PLANAR_FIELDS:
+    if zattrs.get("storage_layout") in ("planar", "soa_component_major"):
+        return arr.reshape(cc, -1).T.copy()
+    if name in _MAGNETIC_PLANAR_FIELDS and not zattrs.get("storage_layout"):
         prov = zattrs.get("provenance") if isinstance(zattrs.get("provenance"), dict) else {}
         exec_eng = str(prov.get("execution_engine") or zattrs.get("execution_engine") or "")
-        if zattrs.get("storage_layout") == "planar" or (exec_eng and exec_eng != "cpu_reference"):
+        if exec_eng and exec_eng != "cpu_reference":
             return arr.reshape(cc, -1).T.copy()
     return arr.reshape(-1, cc)
 

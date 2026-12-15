@@ -313,6 +313,43 @@ void gpu_execution_receipt_commit_attempt(FemGpuExecutionReceiptRuntimeState &st
     clear_attempt(state);
 }
 
+bool gpu_execution_receipt_commit_mechanics_attempt(
+    FemGpuExecutionReceiptRuntimeState &state,
+    uint64_t planned,
+    bool converged_without_correction) {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    constexpr uint64_t rhs = FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION;
+    constexpr uint64_t solves = FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE |
+        FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG | FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG;
+    constexpr uint64_t mechanics = rhs | solves | FEM_GPU_OPERATOR_PIEZO_GAUSS_SOLVE;
+    const uint64_t required = converged_without_correction ? planned & ~solves : planned;
+    const uint64_t previous = state.executed_device_operator_mask;
+    const uint64_t original = state.required_operator_mask;
+    const bool valid_plan = state.attempt_active && state.plan_resolved &&
+        state.execution_class == FemGpuExecutionClass::DeviceResident &&
+        (planned & rhs) != 0 && (planned & ~mechanics) == 0 &&
+        (original == planned || original == (planned & ~solves)) &&
+        state.resolved_device_operator_mask == original &&
+        plan_masks_are_valid(planned, planned, 0, 0, state.execution_class);
+    // Compare the current attempt in isolation. An earlier successful solve
+    // must never cover for a missing operator on the next step.
+    state.required_operator_mask = state.resolved_device_operator_mask = required;
+    if (!valid_plan || !attempt_is_valid(state)) {
+        state.required_operator_mask = state.resolved_device_operator_mask = original;
+        state.fallback_count += state.attempt_fallback_count;
+        ++state.failed_attempt_count;
+        state.accounting_valid = false;
+        state.execution_class = FemGpuExecutionClass::Unknown;
+        clear_attempt(state);
+        return false;
+    }
+    state.executed_device_operator_mask = previous | state.attempt_device_operator_mask;
+    state.required_operator_mask = state.resolved_device_operator_mask = previous | required;
+    ++state.accepted_step_count;
+    clear_attempt(state);
+    return true;
+}
+
 bool gpu_execution_receipt_commit_static_probe(FemGpuExecutionReceiptRuntimeState &state) {
     std::lock_guard<std::mutex> lock(state.mutex);
     constexpr uint64_t required = FEM_GPU_OPERATOR_LLG_RHS | FEM_GPU_OPERATOR_REDUCTIONS;

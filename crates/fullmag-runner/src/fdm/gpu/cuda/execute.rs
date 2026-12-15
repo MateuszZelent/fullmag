@@ -1441,7 +1441,7 @@ fn execute_pure_elastic_fdm_gpu(
     };
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_field_schedules(outputs)?;
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::NativeMechanics)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::PureMechanics)?;
     for sched in &mut field_schedules {
         sched.next_time = start_time_s;
     }
@@ -1560,11 +1560,7 @@ fn execute_pure_elastic_fdm_gpu(
         let mut t = start_time_s;
         let mut step_count = 0u64;
         let mut last_dt = dt_nominal;
-        while t + 1.0e-15 * end_time_s.abs().max(1.0) < end_time_s {
-            let dt_step = dt_nominal.min(end_time_s - t);
-            if dt_step <= 0.0 {
-                break;
-            }
+        while let Some(dt_step) = crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)? {
             backend.step_mech_only(t, dt_step)?;
             t += dt_step;
             step_count += 1;
@@ -1582,12 +1578,13 @@ fn execute_pure_elastic_fdm_gpu(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                if is_due(t, sched.next_time) {
+                let through = crate::schedules::elastic_due_through(t, sched.every_seconds);
+                if through >= sched.next_time {
                     due_names.push(sched.name.clone());
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_time = Some(t);
                     if sched.every_seconds > 0.0 {
-                        while sched.next_time <= crate::schedules::mechanical_due_through(t) {
+                        while sched.next_time <= through {
                             sched.next_time += sched.every_seconds;
                         }
                     } else {

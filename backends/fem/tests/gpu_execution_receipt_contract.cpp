@@ -20,6 +20,33 @@ void check(bool condition, const char *message) {
 
 using namespace fullmag::fem;
 
+void pure_mechanics_validates_each_newton_correction() {
+    constexpr uint64_t rhs = FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION;
+    constexpr uint64_t full = rhs | FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE;
+    FemGpuExecutionReceiptRuntimeState state{};
+    gpu_execution_receipt_resolve_plan(
+        state, full, full, 0, 0, FemGpuExecutionClass::DeviceResident, 0,
+        FULLMAG_FEM_PRECISION_DOUBLE, FULLMAG_FEM_INTEGRATOR_HEUN);
+    for (const uint64_t required : {rhs, full, rhs}) {
+        gpu_execution_receipt_begin_attempt(state);
+        gpu_execution_receipt_note_device(state, required);
+        check(gpu_execution_receipt_commit_mechanics_attempt(state, full, required == rhs),
+              "the residual-only path must not claim a linear correction");
+        const auto snapshot = gpu_execution_receipt_snapshot(state);
+        const uint64_t expected = snapshot.accepted_step_count == 1 ? rhs : full;
+        check(snapshot.executed_device_operator_mask == expected &&
+                  snapshot.required_operator_mask == expected,
+              "native mechanics must accumulate the observed operator union");
+    }
+    gpu_execution_receipt_begin_attempt(state);
+    gpu_execution_receipt_note_device(state, rhs);
+    check(!gpu_execution_receipt_commit_mechanics_attempt(state, full, false),
+          "earlier operator evidence must not hide a missing Newton solve");
+    const auto rejected = gpu_execution_receipt_snapshot(state);
+    check(!rejected.accounting_valid && rejected.accepted_step_count == 3,
+          "incomplete mechanics must not advance the accepted count");
+}
+
 void static_probe_requires_all_device_fields_and_no_advance() {
     constexpr uint64_t fields = FEM_GPU_OPERATOR_LLG_RHS |
         FEM_GPU_OPERATOR_EXCHANGE | FEM_GPU_OPERATOR_REDUCTIONS;
@@ -907,6 +934,7 @@ void public_abi_v1_rejects_invalid_handshake_without_writing_output() {
 } // namespace
 
 int main() {
+    pure_mechanics_validates_each_newton_correction();
     static_probe_requires_all_device_fields_and_no_advance();
     accepted_device_attempt_publishes_complete_receipt();
     committed_transfer_snapshot_is_scoped_to_the_current_attempt();

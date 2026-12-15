@@ -94,6 +94,19 @@ def _synthetic_1d_schoenberg_slab_field(
 
 
 class TestGateG13CliAndMeshes(unittest.TestCase):
+    def test_mechanics_frames_follow_explicit_storage_layout(self) -> None:
+        for name, count in (("u", 3), ("gl_strain", 6), ("pk2_stress", 6), ("pk1_stress", 9)):
+            points = np.arange(2 * count, dtype=float).reshape(2, count)
+            with self.subTest(field=name):
+                np.testing.assert_array_equal(
+                    g13._decode_zarr_field_frame(points.T.ravel(), name, count,
+                                                  {"storage_layout": "soa_component_major"}),
+                    points,
+                )
+                np.testing.assert_array_equal(
+                    g13._decode_zarr_field_frame(points.ravel(), name, count, {}), points,
+                )
+
     def test_execution_evidence_cannot_be_filled_from_expected_lane(self) -> None:
         with tempfile.TemporaryDirectory() as path:
             out = Path(path)
@@ -116,9 +129,9 @@ class TestGateG13CliAndMeshes(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 check()
             prov["fdm_gpu_execution_receipt"] = {
-                "accounting_valid": True, "fallback_count": 0, "required_operator_mask": 12,
-                "executed_device_operator_mask": 12, "executed_host_operator_mask": 0,
-                "executed_unknown_operator_mask": 0, "resolved_device_operator_mask": 12,
+                "accounting_valid": True, "fallback_count": 0, "required_operator_mask": 1 << 21,
+                "executed_device_operator_mask": 1 << 21, "executed_host_operator_mask": 0,
+                "executed_unknown_operator_mask": 0, "resolved_device_operator_mask": 1 << 21,
                 "resolved_host_operator_mask": 0, "resolved_unknown_operator_mask": 0,
                 "precision": "double", "resolved": "device_resident", "executed": "cuda_fdm",
             }
@@ -134,6 +147,14 @@ class TestGateG13CliAndMeshes(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         check()
                     gpu[key] = good
+            gpu = prov["fdm_gpu_execution_receipt"]
+            for key in ("required_operator_mask", "executed_device_operator_mask", "resolved_device_operator_mask"):
+                gpu[key] = 12  # A consistent mask with no mechanical operator is not proof.
+            metadata.write_text(json.dumps({"execution_provenance": prov}))
+            with self.assertRaises(AssertionError):
+                check()
+            for key in ("required_operator_mask", "executed_device_operator_mask", "resolved_device_operator_mask"):
+                gpu[key] = 1 << 21
             prov["execution_engine"] = "cpu_reference"
             metadata.write_text(json.dumps({"execution_provenance": prov}))
             with self.assertRaises(AssertionError):

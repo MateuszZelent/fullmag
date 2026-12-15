@@ -191,6 +191,31 @@ pub(crate) fn autosave_time_tolerance(period_s: f64) -> f64 {
     (period_s.abs() * 1e-9).max(OUTPUT_TIME_TOLERANCE)
 }
 
+/// A femtosecond can be a complete elastic stage. Never use an output
+/// scheduling tolerance to decide whether to integrate the final interval.
+pub(crate) fn next_elastic_step(
+    time: f64,
+    end: f64,
+    nominal: f64,
+) -> Result<Option<f64>, RunError> {
+    let remaining = end - time;
+    if remaining <= 0.0 {
+        return Ok(None);
+    }
+    let rounding = (64.0 * f64::EPSILON * end.abs().max(time.abs())).min(1e-9 * nominal);
+    let dt = if remaining <= nominal + rounding { remaining } else { nominal };
+    if !dt.is_finite() || time + dt <= time {
+        return Err(RunError {
+            message: format!("elastic time step {dt} s cannot advance the clock at {time} s"),
+        });
+    }
+    Ok(Some(dt))
+}
+
+pub(crate) fn elastic_due_through(time: f64, period: f64) -> f64 {
+    time + (64.0 * f64::EPSILON * time.abs()).min(1e-9 * period)
+}
+
 pub(crate) fn mechanical_due_through(time_s: f64) -> f64 {
     time_s + 1e-15 * time_s.abs().max(1.0)
 }
@@ -201,6 +226,7 @@ pub(crate) enum FieldScheduleClock {
     Solver,
     CpuMechanics,
     NativeMechanics,
+    PureMechanics,
 }
 
 impl FieldScheduleClock {
@@ -221,6 +247,10 @@ impl FieldScheduleClock {
                 (through, through)
             }
             Self::NativeMechanics => (time_s + OUTPUT_TIME_TOLERANCE, mechanical_due_through(time_s)),
+            Self::PureMechanics => {
+                let through = elastic_due_through(time_s, period_s);
+                (through, through)
+            }
         };
         if admit_through < *next {
             return false;
@@ -330,6 +360,24 @@ mod tests {
         assert_eq!(next, sub_fs);
         assert!(FieldScheduleClock::NativeMechanics.advance_autosave_if_due(&mut next, sub_fs, sub_fs, false));
         assert!(next > mechanical_due_through(sub_fs));
+    }
+
+    #[test]
+    fn finite_strain_steps_include_short_durations_and_partial_endpoints() {
+        let short = 0.5e-15;
+        assert_eq!(next_elastic_step(0.0, short, 1e-13).unwrap(), Some(short));
+        let end = 2.0e-13 + short;
+        assert_eq!(next_elastic_step(2.0e-13, end, 1e-13).unwrap(), Some(end - 2.0e-13));
+        assert_eq!(next_elastic_step(end, end, 1e-13).unwrap(), None);
+        assert!(next_elastic_step(1.0, 2.0, 1e-21).is_err());
+        let mut next = 0.0;
+        for i in 0..=4 {
+            let time = i as f64 * short;
+            assert!(FieldScheduleClock::PureMechanics.advance_autosave_if_due(
+                &mut next, short, time, i == 0,
+            ));
+            assert!(next > time && next <= time + 1.01 * short);
+        }
     }
 
     #[test]

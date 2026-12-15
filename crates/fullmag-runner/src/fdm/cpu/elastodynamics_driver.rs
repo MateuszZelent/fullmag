@@ -1974,7 +1974,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
     let mut mech_state = mech_engine.initial_state();
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time_s);
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::CpuMechanics)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::PureMechanics)?;
     let mut steps = Vec::new();
     let wall_start = Instant::now();
 
@@ -2128,11 +2128,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         let mut t = start_time_s;
         let mut step_count = 0u64;
         let mut last_dt = dt_nominal;
-        while t + 1.0e-15 * end_time_s.abs().max(1.0) < end_time_s {
-            let dt_step = dt_nominal.min(end_time_s - t);
-            if dt_step <= 0.0 {
-                break;
-            }
+        while let Some(dt_step) = crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)? {
             mech_engine
                 .advance_stage_subcycled(&mut mech_state, t, dt_step, None, None, None)
                 .map_err(|e| RunError {
@@ -2156,12 +2152,13 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                if is_due(t, sched.next_time) {
+                let through = crate::schedules::elastic_due_through(t, sched.every_seconds);
+                if through >= sched.next_time {
                     due_names.push(sched.name.clone());
                     last_sampled_steps[idx] = Some(step_count);
                     sched.last_sampled_step = Some(step_count);
                     if sched.every_seconds > 0.0 {
-                        while sched.next_time <= crate::schedules::mechanical_due_through(t) {
+                        while sched.next_time <= through {
                             sched.next_time += sched.every_seconds;
                         }
                     } else {
