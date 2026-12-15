@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -89,6 +89,36 @@ function handoff(t: TestContext, rejectAt: "heartbeat" | "complete" | "after-acc
   const refs = () => networkRegistry.getActiveAttempts(worker, network);
   return { start, events, refs, pool, attemptToSlot };
 }
+
+test("startup preserves network owners when Docker cannot establish membership", async (t) => {
+  const { worktreePath } = fixture(t);
+  const stateFile = path.join(path.dirname(path.dirname(worktreePath)), "attachments.json");
+  const runner = "runner-solver-1", network = project + "_fullmag";
+  let reply = { exitCode: 0, stdout: "", stderr: "" };
+  const registry = () => new RefcountedNetworkRegistry({ stateFile, dockerExec: async () => reply });
+  const first = registry();
+  await first.attach(runner, network, "att_still_active");
+  const before = readFileSync(stateFile);
+  for (const result of [
+    { exitCode: 124, stdout: "", stderr: "timeout" },
+    { exitCode: 1, stdout: "", stderr: "Cannot connect to Docker" },
+    ...["not-json", "[]", "[{}]", '[{"Containers":null}]', '[{"Containers":{"id":{}}}]',
+      '[{"Name":"other","Containers":{}}]'].map(stdout => ({ exitCode: 0, stdout, stderr: "" })),
+  ]) {
+    reply = result;
+    const restarted = registry();
+    await restarted.reconcileOnStartup();
+    assert.deepEqual(restarted.getActiveAttempts(runner, network), ["att_still_active"]);
+    assert.deepEqual(readFileSync(stateFile), before);
+  }
+  reply = { exitCode: 0, stdout: JSON.stringify([{ Name: network, Containers: {} }]), stderr: "" };
+  await registry().reconcileOnStartup();
+  assert.deepEqual(registry().getActiveAttempts(runner, network), []);
+  await registry().attach(runner, network, "att_other");
+  reply = { exitCode: 1, stdout: "", stderr: "Error: No such network: " + network };
+  await registry().reconcileOnStartup();
+  assert.deepEqual(registry().getActiveAttempts(runner, network), []);
+});
 
 test("a lease rejected after building never attaches the runner or creates an execution directory", async (t) => {
   const ctx = handoff(t, "heartbeat");

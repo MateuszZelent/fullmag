@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -8,6 +8,18 @@ import { fileURLToPath } from "node:url";
 
 const server = new URL("../../../adapters/fullmag-provisioner/server.mjs", import.meta.url);
 const wrapper = new URL("../../../deploy/remote-runner/start-provisioner.mjs", import.meta.url);
+
+function isolatedProvisionerEnv(temp: string) {
+  // PATH alone cannot isolate os.homedir() or the sibling worktree directory.
+  const repo = path.join(temp, "fullmag");
+  mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  writeFileSync(path.join(repo, "scripts", "docker_dev.py"), "");
+  return {
+    PATH: "", HOME: temp, USERPROFILE: temp,
+    FULLMAG_MAIN_REPO: repo,
+    FULLMAGVALID_NETWORK_STATE_FILE: path.join(temp, "attachments.json"),
+  };
+}
 
 test("both provisioner entry points send a heartbeat and parser imports stay idle", () => {
   const temp = mkdtempSync(path.join(os.tmpdir(), "provisioner-entrypoints-"));
@@ -34,10 +46,9 @@ test("both provisioner entry points send a heartbeat and parser imports stay idl
       };
     `);
     const env = {
-      PATH: "",
+      ...isolatedProvisionerEnv(temp),
       FMV_RUNNER_ENV_FILE: envFile,
       FMV_PROVISIONER_ENV_FILE: path.join(temp, "absent.env"),
-      FULLMAG_MAIN_REPO: path.join(temp, "absent-repo"),
       FULLMAGVALID_NODE_ID: "test-node",
     };
     for (const entry of [server, wrapper]) {
@@ -81,7 +92,7 @@ test("provisioner keeps sending heartbeats while a long docker_dev.py build is r
       let claimed = false;
       childProcess.execFileSync = (_cmd, args) => {
         if (Array.isArray(args) && args.includes("worktree") && args.includes("list")) {
-          return "worktree " + ${JSON.stringify(temp)} + "\\nHEAD 1111111111111111111111111111111111111111\\nbranch refs/heads/master\\n";
+          return "worktree " + process.env.FULLMAG_MAIN_REPO + "\\nHEAD 1111111111111111111111111111111111111111\\nbranch refs/heads/master\\n";
         }
         return "";
       };
@@ -135,10 +146,9 @@ test("provisioner keeps sending heartbeats while a long docker_dev.py build is r
     `);
     const stdout = execFileSync(process.execPath, ["--import", preload, fileURLToPath(server)], {
       env: {
-        PATH: "",
+        ...isolatedProvisionerEnv(temp),
         FULLMAGVALID_HUB_URL: hub,
         FULLMAGVALID_PROVISIONER_TOKEN: token,
-        FULLMAG_MAIN_REPO: temp,
         FULLMAGVALID_NODE_ID: "test-node",
         FULLMAG_PROVISIONER_HEARTBEAT_MS: "200",
         FULLMAG_PROVISIONER_POLL_MS: "50",
@@ -254,8 +264,8 @@ test("snapshot refresh never holds up claims and coalesces overlapping scans", (
     `;
     const output = execFileSync(process.execPath, ["--input-type=module", "--eval", script], {
       env: {
-        PATH: "", FULLMAG_MAIN_REPO: temp, FULLMAGVALID_HUB_URL: "https://hub.invalid",
-        FULLMAGVALID_NETWORK_STATE_FILE: path.join(temp, "attachments.json"),
+        ...isolatedProvisionerEnv(temp),
+        FULLMAGVALID_HUB_URL: "https://hub.invalid",
       }, encoding: "utf8", timeout: 5000,
     });
     assert.deepEqual(JSON.parse(output.trim().split("\n").at(-1)!), {
@@ -416,10 +426,9 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
     `);
     const stdout = execFileSync(process.execPath, ["--import", preload, fileURLToPath(server)], {
       env: {
-        PATH: "",
+        ...isolatedProvisionerEnv(temp),
         FULLMAGVALID_HUB_URL: hub,
         FULLMAGVALID_PROVISIONER_TOKEN: token,
-        FULLMAG_MAIN_REPO: temp,
         FULLMAGVALID_NODE_ID: "test-node",
         FULLMAG_PROVISIONER_HEARTBEAT_MS: "5000",
         TESTLAB_PROVISIONER_POLL_MS: "50",
