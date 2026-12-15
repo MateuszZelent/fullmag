@@ -159,6 +159,7 @@ from fullmag.model.mechanics import (
     MagnetoelasticMaterial,
     MassProportionalDamping,
     MechanicalBoundaryCondition,
+    MechanicalLoad,
     ObjectElasticityModule,
     ObjectMagnetoelasticModule,
     ObjectPiezoelectricModule,
@@ -3767,6 +3768,7 @@ class _WorldState:
     _acoustic_drives: list[AcousticDrive] = field(default_factory=list)
     _mechanical_bcs: list[MechanicalBoundaryCondition] = field(default_factory=list)
     _mechanical_interfaces: list[SchoenbergInterface] = field(default_factory=list)
+    _mechanical_loads: list[MechanicalLoad] = field(default_factory=list)
     _electric_bcs: list[ElectricBoundary] = field(default_factory=list)
     _couplings: CouplingRegistry = field(default_factory=CouplingRegistry)
     _exchange_bias_interfaces: list[ExchangeBiasInterface] = field(default_factory=list)
@@ -8572,7 +8574,7 @@ class StudyBuilder:
         return self
 
     def add(self, component: object) -> object:
-        """Attach an MTJ interface, tunnel barrier, coupling, or external circuit."""
+        """Attach an MTJ component, mechanical interface, or external mechanical load."""
         if isinstance(component, ExchangeBiasInterface):
             if any(existing.id == component.id for existing in _state._exchange_bias_interfaces):
                 raise ValueError(f"duplicate ExchangeBiasInterface id {component.id!r}")
@@ -8606,10 +8608,13 @@ class StudyBuilder:
             return component
         if isinstance(component, SchoenbergInterface):
             return self.mechanical_interfaces.add(component)
+        if isinstance(component, MechanicalLoad):
+            _state._mechanical_loads.append(component)
+            return component
         raise TypeError(
             "study.add(...) expects ExchangeBiasInterface, InterfacialAnisotropy, "
             "TunnelBarrierInterface, ExternalCircuit, InterlayerExchangeCoupling, "
-            f"FrozenSpins, or SchoenbergInterface, got {type(component).__name__}"
+            f"FrozenSpins, SchoenbergInterface, or MechanicalLoad, got {type(component).__name__}"
         )
 
     def new_vector_mask(
@@ -13497,6 +13502,7 @@ def _build_problem(
         geometry_asset_cache=s._geometry_asset_cache,
         mechanical_bcs=tuple(s._mechanical_bcs),
         mechanical_interfaces=tuple(s._mechanical_interfaces),
+        mechanical_loads=tuple(s._mechanical_loads),
         elasticity_modules=tuple(elasticity_modules),
         magnetoelastic_modules=tuple(magnetoelastic_modules),
         piezoelectric_modules=tuple(piezoelectric_modules),

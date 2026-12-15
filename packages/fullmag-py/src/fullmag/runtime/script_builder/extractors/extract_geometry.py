@@ -160,6 +160,7 @@ def _script_api_surface(
         or bool(problem.acoustic_drives)
         or bool(problem.mechanical_bcs)
         or bool(problem.mechanical_interfaces)
+        or bool(problem.mechanical_loads)
         or any(role == "solid" for role in problem.auxiliary_geometry_roles.values())
         or any(
             isinstance(overrides.get(key), list) and len(overrides[key]) > 0  # type: ignore[arg-type]
@@ -171,6 +172,7 @@ def _script_api_surface(
                 "acoustic_drives",
                 "mechanical_bcs",
                 "mechanical_interfaces",
+                "mechanical_loads",
             )
         )
         or (

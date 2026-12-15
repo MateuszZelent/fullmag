@@ -437,6 +437,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "mechanical_interfaces": copy.deepcopy(
             list(mechanics.get("mechanical_interfaces") or [])
         ),
+        "mechanical_loads": copy.deepcopy(list(mechanics.get("mechanical_loads") or [])),
         "piezoelectric_modules": copy.deepcopy(
             list(mechanics.get("piezoelectric_modules") or [])
         ),
@@ -4325,6 +4326,7 @@ def materialize_loaded_problem(
         Elasticity,
         MagnetoelasticCoupling,
         MechanicalBoundaryCondition,
+        MechanicalLoad,
         SchoenbergInterface,
         ObjectPiezoelectricModule,
         ElectricBoundary,
@@ -4962,6 +4964,8 @@ def materialize_loaded_problem(
         for iface in builder.get("mechanical_interfaces") or []:
             if isinstance(iface, Mapping):
                 study.add_mechanical_interface(SchoenbergInterface.from_ir(iface))
+        for load in builder.get("mechanical_loads") or []:
+            study.add(MechanicalLoad.from_ir(load))
         for mod in builder.get("piezoelectric_modules") or []:
             if not isinstance(mod, Mapping):
                 continue

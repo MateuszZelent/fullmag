@@ -63,6 +63,7 @@ _SCENE_DOCUMENT_FIELDS = frozenset(
         "acoustic_drives",
         "mechanical_bcs",
         "mechanical_interfaces",
+        "mechanical_loads",
         "tunnel_barriers",
         "exchange_bias_interfaces",
         "interfacial_anisotropies",

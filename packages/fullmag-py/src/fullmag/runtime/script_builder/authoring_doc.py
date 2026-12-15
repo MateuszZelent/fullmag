@@ -1172,6 +1172,7 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
             "mechanical_interfaces": _copy_dict_list(
                 scene_map.get("mechanical_interfaces")
             ),
+            "mechanical_loads": _copy_dict_list(scene_map.get("mechanical_loads")),
             "piezoelectric_modules": _copy_dict_list(
                 scene_map.get("piezoelectric_modules")
             ),
@@ -1375,6 +1376,7 @@ def authoring_doc_from_builder_draft(
             "mechanical_interfaces": _copy_dict_list(
                 merged.get("mechanical_interfaces")
             ),
+            "mechanical_loads": _copy_dict_list(merged.get("mechanical_loads")),
             "piezoelectric_modules": _copy_dict_list(
                 merged.get("piezoelectric_modules")
             ),
