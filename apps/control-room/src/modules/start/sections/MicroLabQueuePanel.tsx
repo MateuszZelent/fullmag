@@ -11,6 +11,7 @@ import { Button } from "@/shared/ui/Button";
 
 import { MicroLabAccountPanel } from "./MicroLabAccountSettings";
 import { activity, type Workload } from "./microLabActivity";
+import { JobTimeline } from "./MicroLabJobDetails";
 import { MicroLabJobs } from "./MicroLabJobs";
 import { MicroLabLaunchForm } from "./MicroLabLaunchForm";
 import type { Mode } from "./microLabPreferences";
@@ -45,7 +46,8 @@ function Panel({ queue, user, workspace, refresh, busy, onBackground }: {
   const [target, setTarget] = useState(() => remoteBackends.getSnapshot().launchTarget ?? waiting.at(-1));
   const [submitted, setSubmitted] = useState(false);
   const [mode, setMode] = useState<Mode>(target === "headless" ? "headless" : "remote-controlled");
-  const { active, recent } = activity(workspace, catalog);
+  const { active, history } = activity(workspace, catalog);
+  const ended = typeof target === "number" && history.find(row => row.kind === "Remote" && row.id === target);
   const focus = typeof target === "number" && waiting.includes(target) ? target : null;
   const job = active.find(row => row.kind === "Remote" && row.id === focus);
   function open(id: number) {
@@ -55,7 +57,13 @@ function Panel({ queue, user, workspace, refresh, busy, onBackground }: {
   return (
     <div className="fm-ml-split">
       <div className="fm-ml-config">
-        {focus ? (
+        {ended ? (
+          <section className="fm-ml-ended">
+            <h2>Remote #{ended.id} · {ended.status}</h2>
+            <MicroLabJobs jobs={[ended]} queue={queue} waiting={waiting} view={open} compact empty={null} />
+            <Button type="button" onClick={() => setTarget(undefined)}>New request</Button>
+          </section>
+        ) : focus ? (
           <Waiting job={job} id={focus} onBackground={onBackground} newRequest={() => setTarget(undefined)} />
         ) : !catalog ? (
           <p className="fm-ml-note" role="status">{status || "Loading projects and partitions…"}</p>
@@ -80,10 +88,10 @@ function Panel({ queue, user, workspace, refresh, busy, onBackground }: {
         <MicroLabJobs jobs={active} queue={queue} waiting={waiting} view={open} compact
           empty={workspace?.tasks_available ? "No active Fullmag jobs." : !workspace && busy ? "Loading your jobs…" : null} />
         {workspace?.tasks_available === false && <p className="fm-ml-note">No task data reported by MicroLab.</p>}
-        {recent.length > 0 && (
+        {history.length > 0 && (
           <details className="fm-ml-history">
-            <summary>Recent Remote sessions ({recent.length})</summary>
-            <MicroLabJobs jobs={recent} queue={queue} waiting={waiting} view={open} compact empty={null} />
+            <summary>Recent activity ({history.length})</summary>
+            <MicroLabJobs jobs={history} queue={queue} waiting={waiting} view={open} compact empty={null} />
           </details>
         )}
         <p className="fm-ml-footnote">{mode === "headless" && !focus
@@ -122,10 +130,11 @@ function Waiting({ id, job, onBackground, newRequest }: {
         <CircuitBoard size={19} />
       </div>
       <div role="status" aria-atomic="true">
-        <h2>{paused ? "Session paused" : connecting ? "Connecting to Fullmag" : starting ? "Starting your session" : "Waiting for PCSS"}</h2>
+        <h2>{job?.record?.next_retry_at ? "Retry scheduled" : paused ? "Session paused" : connecting ? "Connecting to Fullmag" : starting ? "Starting your session" : "Waiting for PCSS"}</h2>
         <p>{job?.name ?? "Remote session"} · #{id}</p>
-        <p>{[job?.project, job?.slurm && `Slurm ${job.slurm}`].filter(Boolean).join(" · ")}</p>
+        <p>{[job?.project, job?.resources, job?.slurm && `Slurm ${job.slurm}`].filter(Boolean).join(" · ")}</p>
       </div>
+      {job && <JobTimeline job={job} />}
       <ol>
         {["Queued", "Starting", "Connecting"].map((stage, index) => (
           <li key={stage} aria-current={index === step ? "step" : undefined} data-done={index < step}>

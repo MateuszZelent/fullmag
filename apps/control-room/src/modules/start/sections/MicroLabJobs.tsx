@@ -8,6 +8,7 @@ import type { MicroLabQueue } from "@/kernel/resources/microLabQueue";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
 
+import { JobLog, JobTimeline } from "./MicroLabJobDetails";
 import { matches, type Phase, type Workload } from "./microLabActivity";
 
 const subscribe = () => () => {};
@@ -37,15 +38,19 @@ type JobActions = {
   view: (id: number) => void;
 };
 
-function Row({ job, waiting, view, pick }: Omit<JobActions, "queue"> & {
+function Row({ job, waiting, view, pick, queue, snapshot }: JobActions & {
+  snapshot: ReturnType<MicroLabQueue["snapshot"]>;
   job: Workload;
   pick?: (id: number) => void;
 }) {
   const Icon = icons[job.kind];
+  const web = job.kind === "WebUI" && job.phase === "Running" && job.record && job.slurm;
+  const joining = !!web && snapshot.joining.includes(job.id);
+  const error = web && snapshot.joinError?.jobId === job.id ? snapshot.joinError.message : null;
   const canOpen = job.kind === "Remote" && ["Running", "Queued", "Starting"].includes(job.phase);
   const action = waiting.includes(job.id) ? "View status" : job.phase === "Running" ? "Open Remote" : "Open when ready";
   return (
-    <li className="fm-ml-row" data-workload={job.kind} data-phase={job.phase}>
+    <li className="fm-ml-row" data-workload={job.kind} data-phase={job.phase} data-failed={job.phase === "Ended" && !["COMPLETED", "CANCELLED"].includes(job.status)}>
       <span className="fm-ml-row__symbol"><Icon size={17} aria-hidden="true" /></span>
       <div className="fm-ml-row__name">
         <strong title={job.name}>{job.name}</strong>
@@ -57,23 +62,34 @@ function Row({ job, waiting, view, pick }: Omit<JobActions, "queue"> & {
         {job.slurm && <span>Slurm {job.slurm}</span>}
       </div>
       <div className="fm-ml-row__state">
-        <strong title={job.status}><i aria-hidden="true" />{job.phase === "Ended" || job.phase === "Other" ? job.status :
+        <strong title={job.status}><i aria-hidden="true" />{job.record?.next_retry_at ? "Retry scheduled" : job.phase === "Ended" || job.phase === "Other" ? job.status :
           job.phase}</strong>
         {job.progress != null && <span className="fm-ml-progress">
           <progress value={job.progress} max={100} aria-label={`${job.name} progress`} />{job.progress}%
         </span>}
       </div>
-      {job.kind === "Remote" && (canOpen || pick) && (
+      {web && <div className="fm-ml-row__actions">
+        <Button size="sm" type="button" disabled={joining} onClick={() => void queue.join({
+          jobId: job.id, slurmJobId: web, name: job.name,
+        })}>
+          {joining ? "Connecting…" : snapshot.joined.includes(job.id) ? "Open tab" : "Connect"}
+          <ArrowUpRight size={13} aria-hidden="true" />
+        </Button>
+      </div>}
+      {job.kind === "Remote" && (canOpen || (pick && job.slurm)) && (
         <div className="fm-ml-row__actions">
           {canOpen && <Button size="sm" type="button" onClick={() => view(job.id)}>
             {action}<ArrowUpRight size={13} aria-hidden="true" />
           </Button>}
-          {pick && <Button size="icon" type="button" variant="ghost" title="Copy or resume results in a local folder"
+          {pick && job.slurm && <Button size="icon" type="button" variant="ghost" title="Copy or resume results in a local folder"
             aria-label={`Copy or resume results for ${job.name} #${job.id}`} onClick={() => pick(job.id)}>
             <FolderDown size={15} aria-hidden="true" />
           </Button>}
         </div>
       )}
+      {job.record && <JobLog job={job} queue={queue} />}
+      <JobTimeline job={job} />
+      {error && <p className="fm-ml-row__error" role="alert">{error}</p>}
     </li>
   );
 }
@@ -85,6 +101,7 @@ export function MicroLabJobs({ jobs, empty, compact = false, ...actions }: JobAc
   empty: string | null;
   compact?: boolean;
 }) {
+  const snapshot = useSyncExternalStore(actions.queue.subscribe, actions.queue.snapshot, actions.queue.snapshot);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Phase | null>(null);
   const size = compact ? 6 : 20;
@@ -123,7 +140,7 @@ export function MicroLabJobs({ jobs, empty, compact = false, ...actions }: JobAc
       </div>
       <ul className="fm-ml-list">
         {visible.slice(0, limit).map(job =>
-          <Row key={job.key} job={job} waiting={actions.waiting} view={actions.view} pick={canCopy ? pick : undefined} />)}
+          <Row key={job.key + ":" + job.slurm} job={job} {...actions} snapshot={snapshot} pick={canCopy ? pick : undefined} />)}
       </ul>
       {visible.length === 0 && <p className="fm-ml-note" role="status">No jobs match these filters.</p>}
       {visible.length > limit && <Button size="sm" type="button" onClick={() => setLimit(limit + size)}>

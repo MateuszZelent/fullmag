@@ -51,7 +51,7 @@
 .fm-ml-list:empty { display: none; }
 .fm-ml-row {
   display: grid; align-items: center; gap: 6px 14px;
-  grid-template-columns: 35px minmax(0, 1fr) minmax(90px, .39fr) minmax(90px, .35fr) 177px;
+  grid-template-columns: 35px minmax(0, 1fr) minmax(94px, .45fr) minmax(90px, .38fr) auto auto;
   padding: 15px 16px; overflow-wrap: anywhere;
 }
 .fm-ml-row + .fm-ml-row { border-top: 1px solid var(--ml-line); }
@@ -67,19 +67,51 @@
 .fm-ml-row[data-phase="Starting"] .fm-ml-row__state strong { color: var(--ml-blue); }
 .fm-ml-row__state i { flex: none; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid currentColor; }
 .fm-ml-row[data-phase="Running"] i { background: currentColor; }
-.fm-ml-row__actions { justify-self: end; }
+.fm-ml-row__actions { grid-column: 5; grid-row: 1; justify-self: end; flex-wrap: wrap; }
+.fm-ml-row .fm-ml-log-toggle { grid-column: 6; grid-row: 1; justify-self: end; }
+.fm-ml-row .fm-ml-log-toggle[aria-expanded="true"] { color: var(--ml-blue); background: var(--ml-tint); }
+.fm-ml-row[data-failed="true"] .fm-ml-row__state strong, .fm-ml-cause { color: var(--fm-danger-text); }
+.fm-ml-row__error, .fm-ml-log, .fm-ml-timeline { grid-column: 2 / -1; min-width: 0; }
+.fm-ml-timeline {
+  grid-row: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 15px;
+  color: var(--ml-meta); font-size: var(--fm-font-size-xs); margin-top: 3px;
+}
+.fm-ml-timeline svg { margin-inline-end: -9px; }
+.fm-ml-timeline :is(strong, time) { color: var(--fm-text-secondary); font-weight: 500; }
+.fm-ml-timeline .fm-ml-left strong { color: var(--ml-blue); font-weight: 650; }
+.fm-ml-cause::first-letter { text-transform: uppercase; }
+.fm-ml-log {
+  grid-row: 4; display: grid; gap: 8px; padding: 12px; margin-block: 6px;
+  border: 1px solid var(--ml-line); border-radius: var(--fm-radius-lg); background: var(--ml-quiet);
+}
+.fm-ml-log header { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.fm-ml-log pre {
+  max-height: 16rem; min-width: 0; margin: 0; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: var(--fm-font-size-xs)/1.55 var(--fm-font-mono); background: var(--fm-bg-panel); user-select: text;
+  border-radius: 6px; overflow: auto; overscroll-behavior: contain;
+}
+.fm-ml-ended { display: grid; gap: 14px; padding: 24px; min-width: 0; }
+.fm-ml-ended > button { justify-self: start; }
+.fm-ml-history h2 { font-size: var(--fm-font-size-md); font-weight: 600; padding-block: 14px; }
+.fm-ml-history h2 span { color: var(--ml-meta); margin-inline-start: 4px; }
+.fm-ml-wait .fm-ml-timeline { justify-content: center; }
 .fm-ml-progress { display: flex; align-items: center; gap: 5px; }
 .fm-ml-progress progress { accent-color: var(--fm-success); height: 6px; width: 46px; }
 .fm-ml .fm-ml-empty { display: grid; justify-items: center; padding: 48px 16px; border-block: 1px solid var(--ml-line); gap: 12px; text-align: center; color: var(--ml-meta); }
 .fm-ml-history { margin-top: 12px; border-top: 1px solid var(--ml-line); }
 .fm-ml-history summary { cursor: pointer; color: var(--fm-text-secondary); padding-block: 14px; }
-@container fm-jobs (width < 620px) {
+@container fm-jobs (width < 770px) {
   .fm-ml-row { grid-template-columns: 30px minmax(0,1fr) auto; gap: 5px 10px; padding: 14px; }
   .fm-ml-row__symbol { width: 30px; height: 30px; align-self: start; }
   .fm-ml-row__name { grid-column: 2; }
   .fm-ml-row .fm-ml-row__identity { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
   .fm-ml-row__state { grid-row: 1; grid-column: 3; align-self: start; }
-  .fm-ml-row__actions { grid-column: 2 / -1; justify-self: start; margin-top: 4px; }
+  .fm-ml-row__actions { grid-column: 2 / -1; grid-row: 4; justify-self: start; margin-top: 4px; }
+  .fm-ml-row:has(.fm-ml-log-toggle) .fm-ml-row__actions { grid-column: 2; }
+  .fm-ml-row .fm-ml-log-toggle { grid-row: 4; grid-column: 3; }
+  .fm-ml-row .fm-ml-timeline { grid-row: 3; }
+  .fm-ml-log { grid-column: 1 / -1; grid-row: 6; }
+  .fm-ml-row__error { grid-row: 5; }
   .fm-ml-search, .fm-ml .fm-ml-search input { width: 100%; }
   .fm-ml-filters button { padding-inline: 7px; }
 }

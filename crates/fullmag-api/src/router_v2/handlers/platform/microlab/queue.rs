@@ -64,6 +64,15 @@ enum Command {
     Connect {
         task_id: u64,
     },
+    ConnectSession {
+        job_id: u64,
+        slurm_job_id: String,
+    },
+    Log {
+        target: Target,
+        id: u64,
+        slurm_job_id: Option<String>,
+    },
     Results {
         task_id: u64,
         cursor: u64,
@@ -82,6 +91,41 @@ struct Worker {
     status: String,
     project_id: u64,
 }
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Target {
+    Session,
+    Task,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Mode {
+    Remote,
+    RemoteControlled,
+    Headless,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Activity {
+    id: u64,
+    mode: Mode,
+    name: String,
+    status: String,
+    project_id: u64,
+    partition: String,
+    slurm_job_id: Option<String>,
+    created_at: Option<String>,
+    submitted_at: Option<String>,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    expires_at: Option<String>,
+    time_limit: String,
+    retry_count: u32,
+    next_retry_at: Option<String>,
+    error_code: Option<String>,
+    exit_code: Option<i32>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct File {
     path: String,
@@ -94,6 +138,8 @@ enum Reply {
     Catalog {
         projects: Vec<Project>,
         workers: Vec<Worker>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<Vec<Activity>>,
         enabled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         partitions: Option<Vec<Partition>>,
@@ -105,6 +151,20 @@ enum Reply {
         ready: bool,
         base_url: String,
         token: String,
+    },
+    ConnectSession {
+        slurm_job_id: String,
+        base_url: String,
+        token: String,
+    },
+    Log {
+        target: Target,
+        id: u64,
+        slurm_job_id: Option<String>,
+        diagnostic: String,
+        stdout: String,
+        stderr: String,
+        truncated: bool,
     },
     Results {
         files: Vec<File>,
@@ -120,6 +180,13 @@ struct ChunkRequest {
     offset: u64,
 }
 
+fn valid_grant(token: &str) -> bool {
+    (32..=1024).contains(&token.len())
+        && token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
 fn compatible(command: &Command, reply: &Reply, username: &str) -> bool {
     match (command, reply) {
         (
@@ -132,13 +199,51 @@ fn compatible(command: &Command, reply: &Reply, username: &str) -> bool {
         ) => {
             base_url == &format!("{WORKLOAD}/@{username}/fullmag-worker-{task_id}")
                 && if *ready {
-                    (32..=1024).contains(&token.len())
-                        && token
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+                    valid_grant(token)
                 } else {
                     token.is_empty()
                 }
+        }
+        (
+            Command::ConnectSession {
+                job_id,
+                slurm_job_id,
+            },
+            Reply::ConnectSession {
+                slurm_job_id: allocation,
+                base_url,
+                token,
+            },
+        ) => {
+            *job_id > 0
+                && allocation == slurm_job_id
+                && !allocation.is_empty()
+                && allocation.bytes().all(|c| c.is_ascii_digit())
+                && base_url == &format!("{WORKLOAD}/@{username}/fullmag-session-{job_id}")
+                && valid_grant(token)
+        }
+        (
+            Command::Log {
+                target,
+                id,
+                slurm_job_id,
+            },
+            Reply::Log {
+                target: kind,
+                id: record,
+                slurm_job_id: allocation,
+                diagnostic,
+                stdout,
+                stderr,
+                ..
+            },
+        ) => {
+            target == kind
+                && id == record
+                && slurm_job_id == allocation
+                && diagnostic.len() <= 4096
+                && stdout.len() <= 65536
+                && stderr.len() <= 65536
         }
         (Command::Catalog {}, Reply::Catalog { .. })
         | (Command::Results { .. }, Reply::Results { .. })
@@ -252,6 +357,33 @@ mod tests {
         settings["partition"] = "elsewhere".into();
         assert!(serde_json::from_value::<Command>(settings).is_err());
     }
+    #[test]
+    fn webui_grant_pins_owner_container_and_allocation() {
+        let cmd = Command::ConnectSession {
+            job_id: 42,
+            slurm_job_id: "117".into(),
+        };
+        let reply = |base_url: String, allocation: &str| Reply::ConnectSession {
+            base_url,
+            slurm_job_id: allocation.into(),
+            token: "x".repeat(48),
+        };
+        let url = format!("{WORKLOAD}/@alice/fullmag-session-42");
+        assert!(compatible(&cmd, &reply(url.clone(), "117"), "alice"));
+        assert!(!compatible(&cmd, &reply(url.clone(), "117"), "bob"));
+        assert!(!compatible(&cmd, &reply(url.clone(), "118"), "alice"));
+        assert!(!compatible(
+            &cmd,
+            &reply(url.replace("session", "worker"), "117"),
+            "alice"
+        ));
+        assert!(!compatible(
+            &cmd,
+            &reply(url.replace("42", "43"), "117"),
+            "alice"
+        ));
+    }
+
     #[test]
     fn restricts_the_grant_to_its_host_owner_and_task() {
         let command = Command::Connect { task_id: 42 };

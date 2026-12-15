@@ -32314,6 +32314,18 @@ export interface operations {
                     /** @enum {string} */
                     operation: "results";
                     task_id: number;
+                } | {
+                    job_id: number;
+                    /** @enum {string} */
+                    operation: "connect_session";
+                    slurm_job_id: string;
+                } | {
+                    id: number;
+                    /** @enum {string} */
+                    operation: "log";
+                    slurm_job_id: string | null;
+                    /** @enum {string} */
+                    target: "session" | "task";
                 };
             };
         };
@@ -32325,6 +32337,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        activity?: {
+                            created_at: string | null;
+                            error_code: string | null;
+                            exit_code: number | null;
+                            expires_at: string | null;
+                            finished_at: string | null;
+                            id: number;
+                            /** @enum {string} */
+                            mode: "remote" | "remote-controlled" | "headless";
+                            name: string;
+                            next_retry_at: string | null;
+                            partition: string;
+                            project_id: number;
+                            retry_count: number;
+                            slurm_job_id: string | null;
+                            started_at: string | null;
+                            status: string;
+                            submitted_at: string | null;
+                            time_limit: string;
+                        }[];
                         enabled: boolean;
                         /** @enum {string} */
                         operation: "catalog";
@@ -32358,6 +32390,23 @@ export interface operations {
                         next_cursor: number | null;
                         /** @enum {string} */
                         operation: "results";
+                    } | {
+                        base_url: string;
+                        /** @enum {string} */
+                        operation: "connect_session";
+                        slurm_job_id: string;
+                        token: string;
+                    } | {
+                        diagnostic: string;
+                        id: number;
+                        /** @enum {string} */
+                        operation: "log";
+                        slurm_job_id: string | null;
+                        stderr: string;
+                        stdout: string;
+                        /** @enum {string} */
+                        target: "session" | "task";
+                        truncated: boolean;
                     };
                 };
             };

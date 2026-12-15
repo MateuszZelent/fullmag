@@ -70,15 +70,15 @@ function MicroLabHeader({ message, children }: { readonly message: string; reado
 
 function Dashboard({ queue, workspace }: { queue: MicroLabQueue; workspace?: MicroLabWorkspaceResource }) {
   const { catalog, status, copying, waiting } = useSyncExternalStore(queue.subscribe, queue.snapshot, queue.snapshot);
-  const { active, recent } = activity(workspace, catalog);
+  const { active, recent, recentTasks, history } = activity(workspace, catalog);
   const sessions = active.filter(row => row.kind === "Remote" || row.kind === "WebUI");
   const tasks = active.filter(row => row.kind === "Headless" || row.kind === "With UI");
   const views = [
-    { id: "sessions", label: "Remote Sessions", icon: Monitor, jobs: sessions, empty: "No active Fullmag sessions.",
+    { id: "sessions", label: "Remote Sessions", icon: Monitor, jobs: sessions, past: recent, empty: "No active Fullmag sessions.",
       description: "Interactive sessions in Fullmag or the PCSS WebUI." },
-    { id: "tasks", label: "Remote Tasks", icon: Layers, jobs: tasks, empty: "No active Fullmag tasks.",
+    { id: "tasks", label: "Remote Tasks", icon: Layers, jobs: tasks, past: recentTasks, empty: "No active Fullmag tasks.",
       description: "Headless and UI tasks release resources when the calculation ends." },
-    { id: "queue", label: "Queue", icon: ListFilter, jobs: active, empty: "No active jobs on this account.",
+    { id: "queue", label: "Queue", icon: ListFilter, jobs: active, past: history, empty: "No active jobs on this account.",
       description: "All active Fullmag sessions and tasks on PCSS." },
   ];
   const actions = {
@@ -98,7 +98,7 @@ function Dashboard({ queue, workspace }: { queue: MicroLabQueue; workspace?: Mic
             </TabsTrigger>
           ))}
         </TabsList>
-        {views.map(({ id, description, jobs, empty }) => (
+        {views.map(({ id, description, jobs, empty, past }) => (
           <TabsContent key={id} value={id}>
             <div className="fm-ml-view">
               <div className="fm-ml-view__heading">
@@ -116,11 +116,11 @@ function Dashboard({ queue, workspace }: { queue: MicroLabQueue; workspace?: Mic
               {id !== "sessions" && workspace?.tasks_available === false &&
                 <p className="fm-ml-note" role="status">Fullmag task data is unavailable from MicroLab.</p>}
               <MicroLabJobs jobs={jobs} empty={workspace && (id === "sessions" || workspace.tasks_available) ? empty : null} {...actions} />
-              {id === "sessions" && recent.length > 0 && (
-                <details className="fm-ml-history">
-                  <summary>Recent Remote sessions ({recent.length})</summary>
-                  <MicroLabJobs jobs={recent} empty={null} {...actions} />
-                </details>
+              {past.length > 0 && (
+                <section className="fm-ml-history" aria-label="Recent activity">
+                  <h2>Recent {id === "queue" ? "activity" : id} <span>{past.length}</span></h2>
+                  <MicroLabJobs jobs={past} empty={null} {...actions} />
+                </section>
               )}
             </div>
           </TabsContent>

@@ -111,13 +111,13 @@ export function MicroLabLaunchForm({ queue, user, catalog, mode, pending, onMode
         </div>
         {!catalog.projects.length && <p role="status">No projects with accessible scratch storage are available for this account.</p>}
         <div className="fm-ml-field">
-          <span>PCSS partition</span>
+          <span>Queue · PCSS <span className="fm-ml-hint">/ Slurm partition</span></span>
           <RadioGroup orientation="horizontal" aria-label="PCSS partition" className="fm-ml-partitions"
             value={partition ?? ""} onValueChange={value => update({ partition: choices.find(item => item === value) ?? null })}>
             {choices.map(item => (
               <RadioGroupItem value={item} key={item} tabIndex={partition === item || (!partition && choices[0] === item) ? 0 : -1}>
                 {item === "proxima" ? <Gpu aria-hidden="true" size={19} /> : <Cpu aria-hidden="true" size={19} />}
-                <strong>{item === "standard" ? "Standard" : "Proxima"}</strong>
+                <strong>{item === "standard" ? "Standard" : item === "proxima-cpu" ? "Proxima CPU" : "Proxima"}</strong>
                 <small>{item === "proxima" ? "1 × H100 GPU" : "CPU only"}</small>
               </RadioGroupItem>
             ))}
