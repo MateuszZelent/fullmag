@@ -1042,6 +1042,14 @@ class BuildControl:
         return code
 
 
+def _volume_build_tag(project, repository, digest):
+    # Compose labels each export with its project, even for identical inputs.
+    # Worktree tags share the parent alias namespace retired by worktree-close.
+    # Keep the main checkout's existing tags for cleanup helpers and cache trim.
+    prefix = "" if project == "fullmag-master" else project + "-"
+    return f"fullmag/{prefix}{repository}:inputs-{digest[:24]}"
+
+
 def build_volume_toolchain(repo):
     """Build the canonical dependency Dockerfile without host staging/receipts."""
     import fullmag_storage as storage
@@ -1095,7 +1103,7 @@ def build_volume_toolchain(repo):
                        "target": build["target"]}
     cuda_target = receipt_dev_cuda_target({"inputs": source_identity}, required=True)
     digest = build_input_digest(source_identity)
-    service["image"] = "fullmag/fem-gpu-toolchain:inputs-" + digest[:24]
+    service["image"] = _volume_build_tag(control.project, "fem-gpu-toolchain", digest)
     with control.operation("toolchain", source_identity,
                            minimum_free_bytes=MIN_FREE_CONTROL_BYTES) as operation:
         operation["receipt"].update(state="building", source_commit=storage.git(repo, "rev-parse", "HEAD"),
@@ -1116,7 +1124,9 @@ def build_volume_toolchain(repo):
             control.build(operation, configured, "fem-gpu-toolchain")
         if inputs() != manifest:
             raise BuildControlError("Dependency inputs changed during BuildKit build")
-        image = json.loads(docker_capture("image", "inspect", previous["image_id"] if cached else service["image"]).stdout)
+        # A cached pre-isolation image may never have had the new project tag.
+        reference = previous["image_id"] if cached else service["image"]
+        image = json.loads(docker_capture("image", "inspect", reference).stdout)
         if len(image) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", image[0].get("Id", "")):
             raise BuildControlError("Toolchain has no immutable image identity")
         # The image-owned manifest is observed through an isolated helper;
@@ -1139,7 +1149,7 @@ def build_volume_toolchain(repo):
                 or declared.get("libceed", {}).get("cuda_architecture") != expected_cuda["FULLMAG_LIBCEED_CUDA_ARCHITECTURE"]):
             raise BuildControlError("Built dependency manifest does not attest the selected DEV CUDA target")
         control.write("toolchain/dependency-versions.json", installed)
-        operation["receipt"].update(state="succeeded", image=service["image"], image_id=image[0]["Id"],
+        operation["receipt"].update(state="succeeded", image=reference, image_id=image[0]["Id"],
                                     installed_manifest_sha256=hashlib.sha256(installed_run.stdout).hexdigest(),
                                     manifest_path="toolchain/dependency-versions.json",
                                     source_digest=digest, compose_project=identity["project_name"])
@@ -1182,7 +1192,7 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
         if helper_source_binding is not None:
             identity["helper_source"] = helper_source_binding
         digest = build_input_digest(identity)
-        tag = "fullmag/development-" + kind + ":inputs-" + digest[:24]
+        tag = _volume_build_tag(control.project, "development-" + kind, digest)
         parent_digest = parent[7:] if parent.startswith("sha256:") else parent
         parent_ref = "fullmag/" + control.project + "-base:sha-" + parent_digest
         arguments = {"FULLMAG_DOCKER_HELPERS": "docker/all-in-one/"}
@@ -1245,7 +1255,8 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
                     or len(parent_documents) != 1
                     or parent_documents[0].get("Id") != parent):
                 raise BuildControlError("Runtime image inputs changed during BuildKit build")
-            image = json.loads(docker_capture("image", "inspect", previous["image_id"] if cached else tag).stdout)
+            reference = previous["image_id"] if cached else tag
+            image = json.loads(docker_capture("image", "inspect", reference).stdout)
             if len(image) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", image[0].get("Id", "")):
                 raise BuildControlError("Runtime image has no immutable identity")
             labels = image[0].get("Config", {}).get("Labels", {})
@@ -1258,7 +1269,7 @@ def build_volume_runtime_images(repo, control, toolchain, *, helper_source_bindi
                 except helper_source.HelperSourceError as error:
                     raise BuildControlError("Runtime image helper-source labels differ: " + str(error)) from error
             parent = image[0]["Id"]
-            operation["receipt"].update(state="succeeded", source_digest=digest, image=tag,
+            operation["receipt"].update(state="succeeded", source_digest=digest, image=reference,
                                         image_id=parent)
             if helper_source_binding is not None:
                 operation["receipt"]["helper_source"] = helper_source_binding

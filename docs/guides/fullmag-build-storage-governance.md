@@ -436,6 +436,13 @@ oraz niezależną grupę Docker Compose `fullmag-worktree-<worktree_id>` z włas
 portem loopback. Główny checkout `<project-root>/fullmag` pozostaje referencyjnym
 `master` i nie jest współdzielonym miejscem równoległych edycji.
 
+W Docker DEV każde worktree publikuje obrazy `fem-gpu-toolchain`, `development-dev`
+i `development-backend` pod tagami `fullmag/<projekt-compose>-<obraz>:inputs-<skrót>`.
+Dzięki temu dwie grupy budujące te same źródła zachowują własne etykiety aż do
+weryfikacji obrazu. Główny checkout zachowuje nazwy `fullmag/<obraz>:inputs-<skrót>`.
+Przy ponownym użyciu obrazu kontroler sprawdza jego niezmienny identyfikator
+i zapisuje go w polu `image` receiptu. Starsze obrazy nie wymagają zmiany tagu.
+
 Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
 
 1. **`just worktree-close <task_id> <owner> <purpose>`** (`scripts/worktree_lifecycle.py close`)
