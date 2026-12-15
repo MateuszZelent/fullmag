@@ -116,6 +116,50 @@ def _independent_1d_fem_bloch_saw(
     return float(math.sqrt(max(float(evals[0]), 0.0)) / k)
 
 
+class MechanicalArchiveEvidenceTests(unittest.TestCase):
+    def test_gauss_norm_requires_a_finite_nonnegative_measurement(self):
+        for row in ({}, {"gauss_residual_norm": math.nan}, {"gauss_residual_norm": -0.5},
+                    {"gauss_residual_norm": False}):
+            with self.subTest(row=row), self.assertRaises(AssertionError):
+                g12._extract_gauss_residual(row, {}, None)
+        self.assertEqual(g12._extract_gauss_residual({"gauss_residual_norm": 0.0}, {}, None), 0.0)
+        self.assertEqual(g12._extract_gauss_residual(
+            {}, {"piezoelectric_telemetry": {"gauss_residual_norm": 2e-14}}, None,
+        ), 2e-14)
+
+    def test_soa_electromechanical_components_are_decoded_before_node_remapping(self):
+        data = np.array([11., 12., 21., 22., 31., 32.])
+        for name in ("u", "e_field", "d_field"):
+            with self.subTest(name=name):
+                actual = g12._decode_zarr_field_frame(data, name, 3, {"storage_layout": "soa_component_major"})
+                np.testing.assert_array_equal(actual, [[11., 21., 31.], [12., 22., 32.]])
+
+    def test_spectral_evidence_disagrees_with_request_or_device(self):
+        for device in ("gpu", ""):
+            with self.subTest(device=device), tempfile.TemporaryDirectory() as tmp:
+                summary = {"resolved_engine_id": "cpu_reference", "device": device}
+                with self.assertRaises(AssertionError):
+                    g12.extract_lane_and_receipt(
+                        Path(tmp), summary, expected_engine="fdm", expected_device="gpu",
+                    )
+
+    def test_gauss_time_series_needs_a_measurement_at_every_time(self):
+        self.assertEqual(g12._max_gauss_residual([
+            {"gauss_residual_norm": 3e-15}, {"gauss_residual_norm": 1e-14},
+        ]), 1e-14)
+        with self.assertRaises(AssertionError):
+            g12._max_gauss_residual([{"gauss_residual_norm": 1e-15}, {}])
+
+    def test_requested_device_never_substitutes_for_archive_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("plate.zarr", "spectrum"):
+                with self.subTest(name=name), self.assertRaises(AssertionError):
+                    g12.extract_lane_and_receipt(
+                        Path(tmp) / name, {"status": "completed"},
+                        expected_engine="fem", expected_device="gpu",
+                    )
+
+
 class StrohSawOracleTests(unittest.TestCase):
     def test_stroh_8x8_yz_linbo3_and_128yx_linbo3_textbook_benchmarks(self) -> None:
         yz = g12.solve_stroh_saw("YZ-LiNbO3")
