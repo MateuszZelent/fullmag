@@ -192,3 +192,142 @@ W `crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs` bilans zaw
 W `crates/fullmag-plan/src/mechanics.rs` walidacja uwzględnia rzeczywisty tryb obliczeń po wyborze wariantu widmowego. Etap z jawnym `mechanics="none"` może zachować obciążenia dla następnego etapu. Samo dodanie obciążenia nie włącza modułu sprężystości. Wcześniej wybór pierwszego odkształcenia w modelu starszego typu pomijał kolejne pozycje, a rozwiązywanie przemieszczeń mogło zignorować zadane odkształcenie w FDM. W FEM część błędów wychodziła dopiero przy przekazywaniu danych do solvera.
 
 Dla skończonych odkształceń wkład obciążenia PK2 do pierwszego tensora Pioli wynosi `−F T`. W `backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp` wektor obciążenia stałego zależy od gradientów funkcji kształtu w konfiguracji odniesienia. Używa go także GPU. Dopuszczenie tego przypadku wymaga pochodnej po przemieszczeniu przy składaniu stycznej i testu różnicowego pracy. Ustawienie stałego wektora sił nie realizuje tego kontraktu.
+
+
+## 9. Gdzie można otrzymać pozornie wiarygodny wynik
+
+### 9.1. Przedział krótszy niż 1 fs, P1
+
+W próbie z czasem końcowym 0,5 fs, krokiem wyjściowym 0,5 fs i materiałem neo-Hooke’a zapisano stan początkowy. FDM CPU, FEM CPU i FEM GPU zwróciły powodzenie, po którym ostatnim czasem w tabeli było dokładnie zero. FDM GPU zgłosił błąd. Pomiar dotyczy ścieżek czysto sprężystych. Nie dowodzi takiego zachowania w każdym sprzężonym integratorze.
+
+W `dispatch.rs` oraz obu sterownikach FDM warunek zakończenia uwzględniał `1e-15 * max(1, abs(t_end))`. W interesującej skali czasu jest to stała jedna femtosekunda. Ten sam rodzaj tolerancji przy odczycie zegara mógł pominąć kolejną próbkę. Dla drgań sprężystych z okresem 10 ps różnica zaledwie 0,5 fs może się wydawać mała. Dla symulacji składającej się wyłącznie z takiego kroku pominięto całe obliczenie.
+
+W [harmonogramie](../../crates/fullmag-runner/src/schedules.rs) funkcja `next_elastic_step` wyznacza krok z różnicy pomiędzy końcem a chwilą bieżącą. Domknięcie do zadanej chwili w pobliżu kroku nominalnego dopuszcza jedynie błąd zaokrąglenia ograniczony również względem rozmiaru kroku. Krok, po którym czas nie rośnie, przerywa obliczenie z diagnostyką. Funkcja `elastic_due_through` odpowiada za porównanie terminów zapisu. Test kontroluje też resztę 0,5 fs po 200 fs, brak dodatkowego kroku w chwili końcowej i cztery kolejne interwały zapisu.
+
+### 9.2. Kryterium zatrzymania Newtona, P1
+
+Wartość `newton_atol = 0` jest poprawna w DSL, ProblemIR i planerze. Jej konkretne znaczenie to dopuszczenie przez kryterium absolutne jedynie dokładnego zera residuum. Równolegle działa próg względny. Brak wartości uruchamia domyślną tolerancję `1e-12`. Na wejściu FDM CUDA oraz w adapterze i solverach FEM CPU/GPU porównanie `> 0` zastępowało jawne zero domyślnym progiem. Zmiana samego adaptera nie wystarczała. W drugim miejscu solver ponownie wybierał domyślną wartość.
+
+Kontrprzykład można zaprojektować bez znajomości wyniku numerycznego. Ściana o wymiarach 4 nm na 4 nm pod nominalną trakcją 50 kPa przenosi 0,8 pN. W FEM początkowa norma sił na swobodnych stopniach może być mniejsza od domyślnego 1 pN. Przy zerowym przemieszczeniu otrzymalibyśmy jednak `Pzz = 0`, co oznacza błąd 100%. Przypadek `check_zero_atol` wymaga odzyskania zadanej trakcji z każdego zapisanego punktu z błędem względnym poniżej `1e-6`.
+
+Dodatnia tolerancja ma zależny od dyskretyzacji sposób skalowania. FEM stosuje próg dla normy sił w N. W FDM próg mnożony jest przez `min(1, A_min)`, gdzie używa się liczbowej wartości najmniejszej powierzchni ściany komórki w m², a w płaskim stanie naprężenia powierzchni komórki w płaszczyźnie. Zmiana rozmiaru komórki zmienia więc także ten próg. Zachowano regułę skalowania dla dodatnich wartości i opisano ją przy polu w edytorze. Przy porównywaniu backendów należy porównywać także błąd mierzalnych wielkości fizycznych.
+
+### 9.3. Jak odróżnić wybór GPU od wykonania operatora
+
+Dla obliczenia bez magnetyzacji nie ma kroku LLG, który zwykle zamyka pomiar. Samodzielna ścieżka FEM GPU zwracała wynik ze znacznikiem `fem_native_gpu` bez wykazu wykonanych operatorów. Włączono rejestrowanie dla `fullmag_fem_backend_solve_mech_quasistatic_v1` i `fullmag_fem_backend_step_mech_only_v1`. Przed krokiem ustala się wymagane operatory, a w trakcie kroku zapisuje wywołania wykonane na urządzeniu. Kontrola odrzuca m.in. niezgodność masek obliczeń, nieoznaczony operator, obliczenie na hoście poza przyjętym kontraktem i brak wykonanego kroku. Liczba zatwierdzonych kroków musi zgadzać się z liczbą kroków solvera.
+
+Jeżeli Newton stwierdzi równowagę przed pierwszą poprawką, nie zaszło rozwiązanie liniowe. Nadal wymagane jest potwierdzenie złożenia prawej strony i projekcji. Rozliczenie sprawdza każdą próbę osobno. Samo zsumowanie bitów po całym przebiegu ukryłoby brak operatora w jednym z kroków. W G1 osobno potraktowano początkową równowagę minimizatora. Obowiązuje tam dowód obliczenia pól i redukcji. Dla FDM test G13 wymaga obecności operatora mechanicznego, więc zgodność dwóch masek dotyczących wyłącznie magnetyzacji nie wystarcza.
+
+Wynik licznika `hot_loop_compute` dotyczy transferów zaklasyfikowanych jako obliczeniowe w pętli. Przykładowo odczyt kilku skalarów sterujących zbieżnością, synchronizacja przy wyjściu z kroku i transfer wyniku do zapisu mają inną rolę. Wniosek o całkowitym braku komunikacji host–GPU wymagałby dodatkowego śladu z profilera.
+
+### 9.4. Odczyt tensora i niezależność porównania
+
+Historyczny skrypt wyliczał `P33` jako iloczyn zmierzonego wydłużenia i `S33`. Taki rachunek pozwala kontrolować zależność materiałową, ale nie wykrywa błędu osobnego eksportu PK1. [G13.3b](../../examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py) sprawdza teraz równocześnie wydłużenie z przemieszczenia, odczyt E, S i P, równanie `P33 = λ S33` przy rozciąganiu osiowym, zgodność z przyłożoną trakcją oraz całkę energii. W próbie obróconej o 90° porównuje także energie. Wniosek o obiektywności przy dowolnym obrocie wymaga rachunku dla pełnego tensora.
+
+Istnieją dwa formaty rozmieszczenia liczb. Przykładowo dwie trójki `[1,2,3]` i `[4,5,6]` w zapisie komponentowym dają `[1,4,2,5,3,6]`. Proste podzielenie takiego bufora na kolejne trójki miesza punkty. Poprzedni czytnik G13 sprawdzał układ tylko dla pól magnetycznych. Testy obejmują dwa różne punkty i 3, 6 oraz 9 składowych. Przy jawnym `soa_component_major` czytnik transponuje komponenty, a przy historycznym zapisie mechaniki punkt po punkcie zachowuje kolejność. Zapis `state.zarr` z osiami `sample, value` oraz tablice `fields/*.zarr` z osiami `sample, component, cell` trzeba rozróżniać na podstawie metadanych. Test syntetyczny odczytu nie oznacza, że wszystkie archiwa historyczne były błędne.
+
+### 9.5. Edycja pojedynczego pola
+
+Klawisz Enter w edytorze liczby mógł zatwierdzić wartość dwa razy, gdy po obsłudze klawiatury następowała utrata fokusu. Escape mógł uruchomić zatwierdzenie anulowanej wartości. Sprawdzono liczbę wywołań edycji dla obu zdarzeń. W opisach obciążeń sceny zachowywane są adnotacje `source` i `metadata`. Eksport do ścisłego typu `MechanicalLoad` pomija te dwie adnotacje, a pola fizyczne niezgodne z rodzajem obciążenia wciąż powodują błąd.
+
+## 10. Ustawienia zależne od solvera i granice formularzy
+
+W czasie drugiego przejścia przez parametry w `MechanicalRuntimePolicy` znalazłem jeszcze dwie decyzje o znaczeniu numerycznym. W części starszych przykładów ich wartości były dopisywane bezpośrednio do słownika `problem_meta.runtime_metadata.mechanical_policy` po wyeksportowaniu skryptu.
+
+| Parametr | Efekt | Warunek dostępności i kontroli |
+| --- | --- | --- |
+| `rho_inf` | Promień spektralny metody uogólnionej α w granicy wysokich częstotliwości. Mniejsza wartość silniej tłumi szybkie mody numeryczne | Run z elastodynamiką FEM i schematem uogólnionej α. Zakres domknięty od 0 do 1. Brak wartości daje 0,8. Zero jest pełnoprawnym ustawieniem. Wartość 1 przydaje się w teście zachowania energii bez strat materiałowych. |
+| `mechanical_layout` | Opcjonalna siatka Lebiediewa z czterema przesuniętymi podsiatkami | Przestrzenna siatka referencyjnego FDM CPU, małe odkształcenia, równowaga lub dynamika Verlet. Ograniczenia obejmują m.in. warstwy pochłaniające, szum, trakcję i piezoelektryczność. Automatyczny dobór pozostaje domyślny. |
+| `max_picard_iterations` | Historyczne pole wewnętrzne, domyślnie 50 w quasi-statyce | W FDM CUDA i CPU HPC most używa `max(500, n)` przy ustaleniu limitu solvera liniowego. W FDM CPU reference samo przypisanie do struktury nie dowodzi wpływu na pętlę. W badanym przepływie FEM nie znaleziono odpowiadającego ograniczenia iteracji. Edytor nie oferuje tej liczby jako wspólnego limitu Picarda. |
+| Wiele siatek lub kolejność aproksymacji | Dobór zależy od siatki, ściśliwości i realizacji | Przy standardowej jednej warstwie mechanicznej FDM kondensuje stan naprężenia. Mieszana postać u–p, rząd przemieszczenia i przestrzeń ciśnienia w FEM są konsekwencją wybranego problemu. |
+
+Dla uogólnionej α wzory w `mechanical_state.cpp` dają `αm = (2ρ∞ − 1)/(ρ∞ + 1)` i `αf = ρ∞/(ρ∞ + 1)`. Przy `ρ∞ = 1` oba współczynniki wynoszą 1/2. Przy `ρ∞ = 0` otrzymujemy odpowiednio −1 i 0. Utrata zera zmienia dyskretny model tłumienia. Nie wolno dopasowywać materiałowej stałej strat do symulacji bez sprawdzenia tego ustawienia, kroku i zależności wyniku od zagęszczenia siatki.
+
+W tym zakresie rozróżniam parametry modelu fizycznego, jawne opcje metod numerycznych i wewnętrzne parametry planu. Odpowiedź na pytanie o kompletność formularzy w stanie wejściowym jest przecząca. Po zmianach nadal istnieją funkcje Pythona i wybory wewnętrzne, których edycja z poziomu formularza nie ma kontraktu. Przykładami są funkcje przestrzenne definiowane kodem użytkownika oraz dostrajanie wewnętrznych metod uwarunkowania wstępnego. Występowanie klucza w zserializowanym planie nie daje samo w sobie użytkownikowi niezależnego stopnia swobody.
+
+## 11. Narzucone przemieszczenie, skala błędu i rozpraszanie energii
+
+### 11.1. Ruch podpory przy zerowej sile objętościowej, P1
+
+Dla sześcianu o boku 40 nm można zadać wydłużenie na górnej ścianie. Płaszczyzna dolna jest unieruchomiona, a ściany boczne ograniczają składowe normalne. Jeśli `ε = ΔL/L`, to `Fzz = 1 + ε` i składowa osiowa tensora Greena–Lagrange’a ma wartość `Ezz = ε + ε²/2`. Jest to test naprężenia wywołanego ruchem brzegu, niezależny od sposobu przyłożenia siły w teście trakcji.
+
+| Wielkość zadana | Oczekiwanie | Obserwacja przed naprawą na wersji `e503a64352c834af9a9981ab47b5c5d051a04967` |
+| --- | --- | --- |
+| 1 ppm, czyli 40 fm | `Ezz = 0,0000010000005` | FEM CPU i GPU zwracały zero. FDM spełniał warunek z dokładnością względną lepszą niż `4e-11`. |
+| 10%, czyli 4 nm | `Ezz = 0,105` | FEM CPU przerwał próbę. Certyfikat układu liniowego zgłosił residuum względne `3,150313e8`. |
+| Skrócenie o 120% | Ujemny jakobian, przerwanie obliczeń | FEM CPU zgłosił residuum `2,156586e9`. Przyczyna przerwania nie potwierdzała wykrycia odwróconego elementu. |
+
+Pierwszy błąd wiązał się z testem przemieszczenia na brzegu. Gdy porównaniem rządzi jeden metr, próg `1e-13` dopuszcza błąd 100 fm. Zadany ruch 40 fm mieści się w nim w całości. Po zmianie skala pochodzi od przemieszczenia zadanego w bieżącym przyroście. W wersji CPU uwzględnia też normę bieżącego rozwiązania, aby nie żądać idealnego zera po obrocie układu więzów.
+
+Drugi błąd dotyczył normowania. Dla swobodnych stopni f i narzuconych c równania mają postać `Kff uf = bf − Kfc uc`. Nawet przy `bf = 0` prawa strona po eliminacji może być duża. Zestawienie błędu zaokrąglenia w liczniku z początkowym zerem i stałą `1e-30` w mianowniku tworzyło olbrzymie liczby. Certyfikacja uwzględnia teraz wymuszenie spowodowane przez narzucony ruch. Nadal sprawdza się pierwotne równania równowagi na swobodnych stopniach, po przejściu do lokalnej bazy dla ukośnych prowadnic. Wyznaczenie dodatkowego iloczynu macierzy przez wektor jest potrzebne tylko przy niezerowym przemieszczeniu.
+
+Odpowiednie miejsca implementacji to [solver FEM CPU](../../backends/fem/cpu/mfem/mechanics/quasistatic_mechanics.cpp) i [stan solvera FEM GPU](../../backends/fem/gpu/cuda/mechanics/mechanical_state.cpp). Test negatywny wymaga rozpoznanej diagnostyki odwrócenia. Ogólny błąd Newtona lub słowo „inversion” w nazwie pliku nie może poświadczać wyniku. Dla FEM sprawdzane są też `green_lagrange_active`, liczba iteracji i residuum odczytane z biblioteki natywnej. Mała liczba iteracji jest obserwacją. Do stwierdzenia kwadratowej zbieżności potrzebny jest ciąg błędów kolejnych iteracji.
+
+### 11.2. Ten sam profil ABL, różne całkowanie, P1
+
+Próba kontrolna wykorzystuje impuls na końcu pręta neo-Hooke’a o długości 40 nm. Przy przeciwległym końcu umieszczono warstwę pochłaniającą o szerokości 30 nm i rampie 20 nm z profilem `smootherstep` i parametrem projektowym `target_reflection = 0.1`. W 99 próbkach od chwili późniejszej niż 1,1 czasu trwania impulsu porównano sumę energii kinetycznej i sprężystej. Iloraz ostatniej i pierwszej energii wynosił `3,9047462e-5` na FDM CPU i `3,7141617e-5` na FDM CUDA. To względna różnica około 5,1% względem GPU. Obie realizacje FEM dawały `4,6942519e-4`. Po wyłączeniu tłumienia takiej rozbieżności pomiędzy procesorami tego samego modelu nie było.
+
+Dla kroku prędkości `h = Δt/2` i lokalnej szybkości tłumienia `γ` oznaczmy `x = hγ`. Bez siły przyrostowej [FDM CPU](../../crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs) mnożył prędkość przez `1/(1+x)`, a [CUDA](../../backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu) przez `(1−x/2)/(1+x/2)`. Przy `x = 0,1` daje to odpowiednio 0,909091 i 0,904762. Wyższa energia końcowa CPU jest zgodna z kierunkiem tego efektu. W obu półkrokach zastosowano wspólną regułę Cranka–Nicolsona, również dla dodatkowych stopni swobody na interfejsie. Wymuszenie termiczne zachowuje dotychczasowe miejsce w liczniku.
+
+W regresji porównywane są czasy próbek i maksymalna różnica całego przebiegu energii odniesiona do maksymalnej energii po impulsie. Granica wynosi `1e-8` w obrębie jednej metody przestrzennej. To badanie wykrywa różnice całkowania i brak działania warstwy. Współczynnik odbicia wymaga rozdzielenia fali padającej i odbitej, okien czasowych dobranych do prędkości oraz określenia pasma i kąta padania. Z samego ilorazu energii nie wynika osiągnięcie projektowej wartości 0,1.
+
+## 12. Liczniki kroków i koszt obserwacji
+
+### 12.1. Trzy liczby, których nie należy utożsamiać
+
+1. **Stan początkowy** ma numer 0 i należy do szeregu czasowego. Umożliwia odtworzenie warunku początkowego i policzenie zmiany energii.
+2. **Liczba akceptowanych kroków dynamiki** opisuje liczbę przejść do następnego stanu. W próbie G13.3c odcinek 102,9085586 ps przy nominalnym kroku FDM 68,60570572 fs obejmuje 1500 przejść. Dla FEM przy kroku 228,6856857 fs jest ich 450.
+3. **Zapis pola** zależy od wybranej częstotliwości. W tej próbie wybrano dwa pola i 114 chwil, czyli 228 zapisów. Zmiana liczby pól nie powinna zmieniać czasu rozwiązania równania w sensie fizycznym. Może istotnie wydłużyć czas oczekiwania na pliki.
+
+W [zapisie archiwum](../../crates/fullmag-runner/src/artifacts.rs) `accepted_solver_steps` korzystał z długości listy próbek. W starszym przebiegu otrzymano 1501 i 451. Ostatnie wiersze `scalars.csv` zawierają odpowiednio `step = 1500` i `step = 450`. Zapis wykonania FEM GPU dodatkowo zawiera `accepted_step_count = 450`. Rozróżnienie dotyczy czystej dynamiki mechanicznej. Statyczne rozwiązanie w chwili zerowej dostaje numer 1, ponieważ wymagało rozwiązania równania równowagi.
+
+### 12.2. Zliczanie transferów CUDA, P2
+
+Przykład FDM GPU pokazał 18 352 356 synchronizacji odczytów sterujących i 367 047 120 bajtów w kierunku CPU. Przy 1500 krokach te liczby były sygnałem do sprawdzenia sposobu agregowania. Pełne wektory w pętli obliczeniowej miały oddzielne liczniki. Liczba wywołań przypisana do zapisu pól wynosiła 228, a objętość tego transferu 65 664 bajty.
+
+W [kontekście FDM](../../backends/fdm/include/context.hpp) pola obiektu `Context` opisują pojedynczą próbę. Pola `ExecutionReceiptState` przechowują sumy dla przebiegu. Destruktor `ReceiptSolverPhaseGuard` dodaje do nich stan lokalny. W [C API](../../backends/fdm/api/c_api.cpp) dwie ścieżki samodzielnej mechaniki rozpoczynały próbę bez wyzerowania licznika lokalnego. Dla stałego kosztu k i n kroków prowadzi to do sumowania `k + 2k + ... + nk = kn(n+1)/2`. Dodatkowe odczyty wykonane poza krokiem mogą jeszcze zmieniać ten wynik. Zmiana dotyczy wyłącznie statystyki. Nie wynika z niej przyspieszenie kernela.
+
+### 12.4. Odtworzenie błędu na krótkich odcinkach
+
+Poniższy eksperyment zmienia wyłącznie chwilę końcową. Wszystkie próby kończą się przed pierwszym zapisem okresowym. Przebiegi wykonano dla FDM CUDA w podwójnej precyzji. Przed poprawką widać ponowną akumulację, a w próbach 4 i 8 niewielkie dodatkowe odchylenie.
+
+| Zadane kroki | Zarejestrowane kroki przed poprawką | Odczyty sterujące GPU → CPU w B | Synchronizacje |
+| --- | --- | --- | --- |
+| 1 | 2 | 400 | 20 |
+| 2 | 3 | 1120 | 56 |
+| 4 | 5 | 3616 | 183 |
+| 8 | 9 | 12256 | 615 |
+
+Dla kroku `6,860570571856875e-14 s` wyrażenie `(4dt − 3dt)/dt` obliczone w FP64 daje `1,0000000000000002`. Funkcja wybierająca liczbę podkroków bierze sufit tego ilorazu, więc zamiast jednego kroku wykonywała dwa krótsze. To zmienia także wynik całkowania. Rozdzielono długość kroku przekazywaną solverowi od czasu końcowego raportowanego przez zegar. Przy korekcie błędu zaokrąglenia pierwszy parametr jest ograniczony od góry przez krok nominalny. Reguła nie zaokrągla do zera rzeczywistych reszt ani nie zmienia dopuszczalnej wartości CFL. Regresja sprawdza krok wprost, liczniki dla 1, 2, 4 i 8 kroków oraz zgodność metadanych z końcem przebiegu dla obu metod przestrzennych.
+
+### 12.3. Jak interpretować czasy
+
+Poniższe wartości dotyczą pojedynczej próby bez ABL w wersji `e503a64352c834af9a9981ab47b5c5d051a04967`. Pierwszą kolumnę czasową odczytano z `performance/summary.json`, pole `elapsed_monotonic_ns`. Drugą pobrano z `metadata.json`, pole `artifact_pipeline.field_snapshot_writer_wall_time_ns`. Potok zapisu działa współbieżnie. Odjęcie tych wartości nie daje wiarygodnego czasu samych obliczeń.
+
+| Realizacja | Czas rejestracji przebiegu [s] | Czas zapisów pól [s] | Przejścia w czasie | Zapisy pól |
+| --- | --- | --- | --- | --- |
+| FDM CPU reference | 1,458 | 1,252 | 1500 | 228 |
+| FDM CUDA | 9,133 | 1,462 | 1500 | 228 |
+| FEM CPU | 2,139 | 1,407 | 450 | 228 |
+| FEM CUDA | 3,477 | 1,427 | 450 | 228 |
+
+Ten bardzo mały przykład jest niekorzystny dla GPU. Nie należy dobierać na jego podstawie sprzętu dla większych symulacji. W diagnostyce FDM warto osobno zmierzyć odczyty skalarów sterujących, liczbę wywołań kerneli na krok i wielkość podkroków. Dla CPU koszt zapisu zasłania część korzyści z ograniczenia alokacji podczas montażu. Do badania optymalizacji montażu potrzebny jest dodatkowy przebieg ze znacznie rzadszym zapisem, z tą samą liczbą kroków, tolerancją i zadaniem. W obliczeniach porównawczych należy zachować minimum jeden przebieg z zapisem diagnostycznym.
+
+## 13. Wyniki po poprawkach modelu
+
+Zestaw G1 obejmuje pięć wariantów różniczkowania na każdej z czterech realizacji. Sprawdzono postać kubiczną, wariant heksagonalny ze wszystkimi współczynnikami i oddzielnie z zaburzeniem B₄, wariant trygonalny z C₁₄ oraz obrót osi z wkładem rotacyjnym. Dodatkowe próby sprawdzają równowagę swobodnej bryły, mody bryły sztywnej i obciążenia obu znaków. W wersji `e503a64352c834af9a9981ab47b5c5d051a04967` przeszło 36 kontroli. Każde z ośmiu wymuszeń o niezerowym znaku dało właściwy kierunek i wartość odkształcenia. Odczytywane są archiwa i decyzje wykonania, w tym miejsce obliczeń GPU.
+
+W wersji `76f3afebab4afebddcbfb5d4b13bc64ca43c7c24` testy [G13.3](../../examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py) dały 22 pozytywne wyniki. Zarejestrowano 76 skrótów archiwów. Jedna z kontroli obejmuje 12 niezależnych prób odrzucenia. Obejmuje to cztery przypadki wymuszonego odwrócenia oraz osiem niedozwolonych konfiguracji planera. Nie należy dodawać tych dwunastu do dwudziestu dwóch jako kolejnych grup testów.
+
+| Mierzona wielkość | FDM CPU | FDM CUDA | FEM CPU | FEM CUDA |
+| --- | --- | --- | --- | --- |
+| Maksymalny względny błąd Ezz przy zadanym ruchu 1 ppm | 3,78e-11 | 0 | 2,22e-16 | 4,44e-16 |
+| Maksymalny względny błąd Ezz przy zadanym ruchu 10% | 6,66e-15 | 2,22e-16 | 4,44e-16 | 4,44e-16 |
+| Maksymalny względny błąd P33 przy wymuszeniu siłowym | 1,77e-13 | 1,77e-13 | 1,77e-13 | 1,77e-13 |
+| Maksymalny względny błąd energii przy wymuszeniu siłowym | 2,66e-13 | 2,65e-13 | 2,66e-13 | 2,66e-13 |
+| Dryf energii po impulsie bez tłumienia | 7,69e-5 | 7,69e-5 | 2,39e-4 | 2,39e-4 |
+| Energia końcowa względem początku odcinka swobodnego z ABL | 3,71416e-5 | 3,71416e-5 | 4,69425e-4 | 4,69425e-4 |
+
+Maksymalna różnica przebiegów energii CPU/GPU z ABL po normalizacji wyniosła `1,13e-15` dla FDM i `1,45e-15` dla FEM. Dla sztywnego obrotu największa bezwzględna składowa E wyniosła `8,88e-16`. W wymuszeniu siłowym przetestowano łącznie 48 kombinacji modelu, rozciągnięcia i realizacji. Wymagały one maksymalnie pięciu iteracji w odczytanej diagnostyce FEM. Sonda FDM wykazała do czterech iteracji we własnym zadaniu kontrolnym. Zero w tabeli oznacza dokładną zgodność zapisywanych liczb w tym konkretnym porównaniu. Nie oznacza braku błędu dyskretyzacji w innym zadaniu.
+
+Wyniki dynamiki bez magnetyzacji nie uprawniają do przypisania pełnego parytetu magnetoelastyki przy dużych deformacjach. Próby G1 badają sprzężenie z magnetyzacją w kontrolowanych konfiguracjach, a G13.3 przede wszystkim samą mechanikę skończonych odkształceń. Weryfikacja nowego skończonego prawa magnetostrykcji wymagałaby niezależnego testu obu pochodnych energii przy niezerowych współczynnikach sprzężenia oraz długiego testu wymiany energii.
