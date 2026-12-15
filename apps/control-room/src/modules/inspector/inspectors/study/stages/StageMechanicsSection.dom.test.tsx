@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, useState } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -8,15 +9,59 @@ import type { JsonObject } from "@/kernel/api/apiTypes";
 import { stageMechanicsValues, type MechanicalStage } from "../../../panels/stageMechanics";
 import { StageMechanicsEditor } from "./StageMechanicsEditor";
 
+vi.mock("@/shared/ui/Select", async () => {
+  const React = await import("react");
+  const SelectContext = React.createContext<{
+    value?: string;
+    onValueChange?: (next: string) => void;
+  }>({});
+  return {
+    Select: ({ children, value, onValueChange }: {
+      children?: ReactNode;
+      value?: string;
+      onValueChange?: (next: string) => void;
+    }) => (
+      <SelectContext.Provider value={{ value, onValueChange }}>
+        <div>{children}</div>
+      </SelectContext.Provider>
+    ),
+    SelectContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+    SelectItem: ({ children, value, disabled }: {
+      children?: ReactNode;
+      value: string;
+      disabled?: boolean;
+    }) => {
+      const context = React.useContext(SelectContext);
+      return (
+        <button data-select-value={value} disabled={disabled} role="option" type="button"
+          aria-selected={context.value === value} onClick={() => context.onValueChange?.(value)}>
+          {children}
+        </button>
+      );
+    },
+    SelectTrigger: ({ children, ...props }: ComponentProps<"button">) => (
+      <button type="button" {...props}>{children}</button>
+    ),
+    SelectValue: () => {
+      const context = React.useContext(SelectContext);
+      return <span>{context.value ?? ""}</span>;
+    },
+  };
+});
+
 let root: Root;
 let host: HTMLDivElement;
 
-function Fixture({ kind, initial }: { kind: MechanicalStage; initial: JsonObject }) {
+function Fixture({ kind, initial, backend = "fdm" }: {
+  kind: MechanicalStage;
+  initial: JsonObject;
+  backend?: string;
+}) {
   const [values, setValues] = useState(initial);
   return (
     <>
-      <StageMechanicsEditor backend="fdm" kind={kind} values={values} onChange={setValues} />
-      <output>{JSON.stringify(stageMechanicsValues({ kind, preservedMechanics: values }))}</output>
+      <StageMechanicsEditor backend={backend} kind={kind} values={values} onChange={setValues} />
+      <output>{JSON.stringify(stageMechanicsValues({ kind, preservedMechanics: values }, backend))}</output>
     </>
   );
 }
@@ -32,6 +77,14 @@ function change(label: string, value: string) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
+}
+
+function choose(label: string, value: string) {
+  const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]');
+  expect(trigger).not.toBeNull();
+  const option = host.querySelector<HTMLButtonElement>('button[role="option"][data-select-value="' + value + '"]');
+  expect(option).not.toBeNull();
+  act(() => option!.click());
 }
 
 describe("Mechanics section", () => {
@@ -97,6 +150,95 @@ describe("Mechanics section", () => {
     change("Elastic relative tolerance", "3e-12");
     expect(output().elastic_rtol).toBe(3e-12);
     expect(host.textContent).not.toContain("Mechanical time step");
+  });
+
+  it.each(["auto", "generalized_alpha"])(
+    "retains an explicit FEM spectral radius of zero for %s and clears both copies when emptied",
+    (scheme) => {
+      const initial = {
+        mechanics: { kind: "elastodynamics", scheme, rho_inf: 0.6, future: 4 },
+        mechanical_scheme: scheme, rho_inf: 0.4,
+      };
+      act(() => root.render(<Fixture kind="run" backend="fem" initial={initial} />));
+      const input = host.querySelector<HTMLInputElement>('input[aria-label="High-frequency spectral radius ρ∞ [0–1]"]')!;
+      expect(input.value).toBe("0.6");
+      expect(host.textContent).toContain("backend default 0.8");
+      change("High-frequency spectral radius ρ∞ [0–1]", "0");
+      expect(output().mechanics.rho_inf).toBe(0);
+      expect(output().rho_inf).toBe(0);
+      change("High-frequency spectral radius ρ∞ [0–1]", "");
+      expect(output().mechanics).toEqual({ kind: "elastodynamics", scheme, future: 4 });
+      expect(output()).not.toHaveProperty("rho_inf");
+    },
+  );
+
+  it("hides and removes the FEM spectral radius for central difference", () => {
+    act(() => root.render(<Fixture kind="run" backend="fem" initial={{
+      mechanics: { kind: "elastodynamics", scheme: "central_difference", rho_inf: 0.7 },
+      mechanical_scheme: "central_difference", rho_inf: 0.7,
+    }} />));
+    expect(host.querySelector('input[aria-label="High-frequency spectral radius ρ∞ [0–1]"]')).toBeNull();
+    expect(output()).not.toHaveProperty("rho_inf");
+    expect(output().mechanics).not.toHaveProperty("rho_inf");
+  });
+
+  it("validates the FEM spectral radius range", () => {
+    expect(() => stageMechanicsValues({
+      kind: "run", preservedMechanics: { mechanics: "elastodynamics", rho_inf: 1.01 },
+    }, "fem")).toThrow("rho_inf must lie between 0 and 1.");
+  });
+
+  it("preserves a legacy Picard iteration limit without exposing a control for it", () => {
+    const saved = stageMechanicsValues({ kind: "run", rawStage: {
+      mechanics: "quasistatic", max_picard_iterations: 31,
+    } });
+    expect(saved.max_picard_iterations).toBe(31);
+    act(() => root.render(<Fixture kind="run" initial={saved} />));
+    expect(host.textContent).not.toContain("Picard");
+  });
+
+  it("warns that FEM Green-Lagrange kinematics cannot be magnetoelastically coupled", () => {
+    act(() => root.render(<Fixture kind="run" backend="fem" initial={{
+      mechanics: "quasistatic", kinematics: "green_lagrange",
+    }} />));
+    expect(host.textContent).toContain("FEM does not support magnetoelastic coupling with this kinematics.");
+  });
+
+  it("canonicalizes the Lebedev import alias and removes all copies for the default layout", () => {
+    const initial = {
+      mechanics: { kind: "quasistatic_elasticity", mechanical_layout: "lebedev", future: 4 },
+      mechanical_layout: "lebedev",
+    };
+    act(() => root.render(<Fixture kind="run" initial={initial} />));
+    expect(output().mechanics.mechanical_layout).toBe("lebedev_4grid");
+    expect(output().mechanical_layout).toBe("lebedev_4grid");
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Mechanical layout"]')!.textContent)
+      .toContain("lebedev_4grid");
+    expect(host.textContent).toContain("reference FDM CPU");
+    expect(host.textContent).toContain("not FDM GPU or native HPC");
+    expect(host.textContent).toContain("3D");
+    expect(host.textContent).toContain("Verlet");
+    expect(host.textContent).toContain("elastic ABL");
+    choose("Mechanical layout", "default");
+    expect(output().mechanics).toEqual({ kind: "quasistatic_elasticity", future: 4 });
+    expect(output()).not.toHaveProperty("mechanical_layout");
+  });
+
+  it("keeps nested metadata while switching mode and clears stale dynamic settings", () => {
+    act(() => root.render(<Fixture kind="run" initial={{
+      mechanics: {
+        kind: "elastodynamics", scheme: "auto", mechanical_dt: 1e-14, rho_inf: 0.4,
+        mechanical_layout: "lebedev", max_picard_iterations: 31, future: 4,
+      },
+    }} />));
+    choose("Mechanical model", "quasistatic");
+    expect(output().mechanics).toEqual({
+      kind: "quasistatic_elasticity", mechanical_layout: "lebedev_4grid",
+      max_picard_iterations: 31, future: 4,
+    });
+    expect(output()).not.toHaveProperty("mechanical_dt");
+    expect(output()).not.toHaveProperty("mechanical_scheme");
+    expect(output()).not.toHaveProperty("rho_inf");
   });
 
   it.each(["eigenmodes", "frequency_response"] as const)("keeps %s magnetic damping independent", (kind) => {

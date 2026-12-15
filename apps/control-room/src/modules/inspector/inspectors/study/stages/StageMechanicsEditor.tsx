@@ -9,7 +9,8 @@ import { Switch } from "@/shared/ui/Switch";
 
 import {
   asMechanicalRecord, FDM_SCHEMES, MECHANICAL_MODE_LABELS, FEM_SCHEMES, mechanicsMode, PREVIOUS_RELAX,
-  editMechanicalSetting, newtonKeys, readMechanicalSetting, spectralFieldsFor, type MechanicalStage,
+  clearMechanicalSetting, editMechanicalSetting, newtonKeys, readMechanicalSetting, spectralFieldsFor,
+  type MechanicalStage,
 } from "../../../panels/stageMechanics";
 
 type Props = {
@@ -29,6 +30,9 @@ type EntryProps = {
   value: JsonValue | undefined;
   onChange: (value: string) => void;
   placeholder?: string;
+  min?: number;
+  max?: number;
+  step?: number | "any";
 };
 type SpectralFieldKeys = ReturnType<typeof spectralFieldsFor>;
 
@@ -98,33 +102,67 @@ function updateMechanicalText(
   onChange(editMechanicalSetting(values, key, text.trim() ? text : null));
 }
 
+function updateOptionalMechanicalText(
+  values: JsonObject,
+  onChange: Props["onChange"],
+  key: string,
+  text: string,
+) {
+  onChange(text.trim()
+    ? editMechanicalSetting(values, key, text)
+    : clearMechanicalSetting(values, key));
+}
+
 function changeMechanicalMode(values: JsonObject, nextMode: string): JsonObject {
-  const read = (key: string) => readMechanicalSetting(values, key);
-  const next: JsonObject = { ...values, mechanics: nextMode === "inherit" ? null : nextMode };
-  if (nextMode !== "elastodynamics") {
-    if (read("mechanical_dt") != null) next.mechanical_dt = null;
-    if (read("mechanical_scheme") != null) next.mechanical_scheme = "auto";
-  }
-  if (nextMode !== "quasistatic" && read("elastic_rtol") != null) next.elastic_rtol = null;
-  if (nextMode === "none" || nextMode === "prescribed_strain") {
-    if (read("mechanical_solver") != null) next.mechanical_solver = "auto";
-    for (const key of ["kinematics", ...newtonKeys]) {
-      if (read(key) != null) next[key] = null;
+  const nested = asMechanicalRecord(values.mechanics);
+  let next: JsonObject = { ...values };
+  if (nextMode === "inherit") {
+    next.mechanics = null;
+    for (const key of [
+      "mechanical_dt", "mechanical_layout", "rho_inf", "mechanical_scheme", "mechanical_solver",
+      "elastic_rtol", "kinematics", ...newtonKeys, "max_picard_iterations",
+    ]) {
+      const current = readMechanicalSetting(values, key);
+      if (current !== undefined) next[key] = current;
     }
+  } else if (nested) {
+    next.mechanics = {
+      ...nested,
+      kind: nextMode === "quasistatic" ? "quasistatic_elasticity" : nextMode,
+    };
   } else {
-    for (const key of ["kinematics", "mechanical_solver", ...newtonKeys]) {
-      if (read(key) != null) next[key] = read(key)!;
+    next.mechanics = nextMode;
+  }
+  if (nextMode !== "elastodynamics") {
+    for (const key of ["rho_inf", "mechanical_dt", "mechanical_scheme"]) {
+      next = clearMechanicalSetting(next, key);
     }
+  }
+  if (nextMode !== "quasistatic") next = clearMechanicalSetting(next, "elastic_rtol");
+  if (nextMode === "none" || nextMode === "prescribed_strain") {
+    for (const key of ["kinematics", ...newtonKeys]) {
+      next = clearMechanicalSetting(next, key);
+    }
+    next = clearMechanicalSetting(next, "mechanical_solver");
   }
   return next;
 }
 
 function changeMechanicalScheme(values: JsonObject, nextScheme: string): JsonObject {
   let next = editMechanicalSetting(values, "mechanical_scheme", nextScheme);
+  if (nextScheme !== "auto" && nextScheme !== "generalized_alpha") {
+    next = clearMechanicalSetting(next, "rho_inf");
+  }
   if (nextScheme === "verlet" || nextScheme === "central_difference") {
     next = editMechanicalSetting(next, "mechanical_solver", "auto");
   }
   return next;
+}
+
+function changeMechanicalLayout(values: JsonObject, nextLayout: string): JsonObject {
+  return nextLayout === "default"
+    ? clearMechanicalSetting(values, "mechanical_layout")
+    : editMechanicalSetting(values, "mechanical_layout", "lebedev_4grid");
 }
 
 function changeMechanicalKinematics(values: JsonObject, nextKinematics: string): JsonObject {
@@ -169,7 +207,7 @@ function Choice({ label, value, options, onChange }: ChoiceProps) {
   );
 }
 
-function Entry({ label, value, onChange, placeholder }: EntryProps) {
+function Entry({ label, value, onChange, placeholder, min, max, step }: EntryProps) {
   return (
     <label className="grid gap-1">
       <span>{label}</span>
@@ -177,6 +215,10 @@ function Entry({ label, value, onChange, placeholder }: EntryProps) {
         aria-label={label}
         autoComplete="off"
         className="font-mono"
+        type={min !== undefined || max !== undefined ? "number" : undefined}
+        min={min}
+        max={max}
+        step={step}
         placeholder={placeholder}
         value={String(value ?? "")}
         onChange={(event) => onChange(event.target.value)}
@@ -320,20 +362,53 @@ function MechanicalModelField({ kind, mode, values, onChange }: {
   );
 }
 
-function DynamicMechanicsFields({ backend, values, scheme, onChange }: {
+function DynamicMechanicsFields({ backend, kind, values, scheme, onChange }: {
   backend?: string;
+  kind: MechanicalStage;
   values: JsonObject;
   scheme: string;
   onChange: Props["onChange"];
 }) {
   const options = Object.fromEntries(supportedSchemes(backend).map((id) => [id, schemes[id]!]));
+  const usesFemGeneralizedAlpha = kind === "run" && backend === "fem" &&
+    (scheme === "auto" || scheme === "generalized_alpha");
   return (
     <>
       <Choice label="Time integration" value={scheme} options={{ auto: "Automatic", ...options }}
         onChange={(next) => onChange(changeMechanicalScheme(values, next))} />
       <MechanicalValueField values={values} keyName="mechanical_dt"
         label="Mechanical time step (s)" placeholder="Automatic, or e.g. 25 fs" onChange={onChange} />
+      {usesFemGeneralizedAlpha && (
+        <Entry label="High-frequency spectral radius ρ∞ [0–1]" value={readMechanicalSetting(values, "rho_inf")}
+          min={0} max={1} step="any"
+          placeholder="Backend default: 0.8"
+          onChange={(text) => updateOptionalMechanicalText(values, onChange, "rho_inf", text)} />
+      )}
+      {usesFemGeneralizedAlpha && (
+        <p className="text-fm-muted">
+          FEM uses Generalized-α for Automatic integration. Leave empty for the backend default 0.8;
+          0 gives the strongest high-frequency numerical damping and 1 gives none. Dimensionless, range [0, 1].
+        </p>
+      )}
       <p className="text-fm-muted">The elastic time step is separate from the magnetic step. Explicit schemes must satisfy the elastic stability limit.</p>
+    </>
+  );
+}
+
+function MechanicalLayoutField({ values, onChange }: { values: JsonObject; onChange: Props["onChange"] }) {
+  const stored = readMechanicalSetting(values, "mechanical_layout");
+  const layout = stored === "lebedev" ? "lebedev_4grid" : String(stored ?? "default");
+  return (
+    <>
+      <Choice label="Mechanical layout" value={layout} options={{
+        default: "Backend default (no explicit layout)",
+        lebedev_4grid: "Lebedev 4-grid · reference FDM CPU",
+      }} onChange={(next) => onChange(changeMechanicalLayout(values, next))} />
+      <p className="text-fm-muted">
+        Lebedev is limited to 3D reference FDM CPU (not FDM GPU or native HPC); the planner and runner check
+        compatibility. For dynamics it requires Verlet and does not support PML, elastic ABL, FDT, piezoelectricity,
+        or traction. Use with small-strain mechanics.
+      </p>
     </>
   );
 }
@@ -358,7 +433,8 @@ function NewtonMechanicsFields({ values, onChange }: { values: JsonObject; onCha
   );
 }
 
-function MechanicalSolverAndKinematics({ values, mode, dynamic, onChange }: {
+function MechanicalSolverAndKinematics({ backend, values, mode, dynamic, onChange }: {
+  backend?: string;
   values: JsonObject;
   mode: string;
   dynamic: boolean;
@@ -383,7 +459,10 @@ function MechanicalSolverAndKinematics({ values, mode, dynamic, onChange }: {
         onChange={(next) => onChange(changeMechanicalKinematics(values, next))} />
       {showNewton && (
         <>
-          <p className="text-fm-muted">Finite strain requires double precision. FEM supports this model for elasticity without magnetostriction.</p>
+          <p className="text-fm-muted">
+            Green–Lagrange finite-strain mechanics requires double precision.
+            {backend === "fem" && " FEM does not support magnetoelastic coupling with this kinematics."}
+          </p>
           <NewtonMechanicsFields values={values} onChange={onChange} />
         </>
       )}
@@ -398,15 +477,18 @@ function TimeMechanics({ kind, backend, values, onChange }: Props) {
   return (
     <>
       <MechanicalModelField kind={kind} mode={mode} values={values} onChange={onChange} />
+      <MechanicalLayoutField values={values} onChange={onChange} />
       {mode === "prescribed_strain" && (
         <p className="text-fm-muted">Uses the prescribed engineering strain load. No elastic displacement is solved.</p>
       )}
-      {dynamic && <DynamicMechanicsFields backend={backend} values={values} scheme={scheme} onChange={onChange} />}
+      {dynamic && (
+        <DynamicMechanicsFields backend={backend} kind={kind} values={values} scheme={scheme} onChange={onChange} />
+      )}
       {mode === "quasistatic" && (
         <MechanicalValueField values={values} keyName="elastic_rtol"
           label="Elastic relative tolerance" placeholder="1e-10" onChange={onChange} />
       )}
-      <MechanicalSolverAndKinematics values={values} mode={mode} dynamic={dynamic} onChange={onChange} />
+      <MechanicalSolverAndKinematics backend={backend} values={values} mode={mode} dynamic={dynamic} onChange={onChange} />
     </>
   );
 }

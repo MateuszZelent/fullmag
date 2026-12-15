@@ -16,8 +16,9 @@ export type MechanicalStage = "run" | "relax" | "eigenmodes" | "frequency_respon
 const spectralFields = ["include_mechanics", "equilibrium_mechanics", "mechanical_damping_policy"];
 const mechanicsKeys = [
   "mechanics", "displacement_order", "use_taylor_hood_p2_p1", "use_mixed_up_incompressible",
-  "mechanical_solver", "mechanical_scheme", "mechanical_dt", "elastic_rtol", "kinematics",
-  "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
+  "mechanical_solver", "mechanical_scheme", "mechanical_dt", "mechanical_layout", "rho_inf",
+  "elastic_rtol", "kinematics",
+  "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps", "max_picard_iterations",
   ...spectralFields,
   ...spectralFields.flatMap((field) => ["eigen_" + field, "frequency_" + field]),
 ];
@@ -60,7 +61,8 @@ export function editMechanicalSetting(values: JsonObject, key: string, value: Js
   const next = { ...values };
   const nested = asMechanicalRecord(values.mechanics);
   const fields = nested ? nestedKeys(nested, key) : [];
-  if (nested && !fields.length && !(key in values) && (key === "mechanical_dt" || key === "elastic_rtol")) {
+  if (nested && !fields.length && !(key in values) &&
+      ["mechanical_dt", "mechanical_layout", "rho_inf", "elastic_rtol"].includes(key)) {
     fields.push(nestedAliases[key] ?? key);
   }
   if (nested && fields.length) {
@@ -69,6 +71,21 @@ export function editMechanicalSetting(values: JsonObject, key: string, value: Js
     next.mechanics = updated;
   }
   if (!fields.length || key in values) next[key] = value;
+  return next;
+}
+
+/** Remove every authored copy while retaining unrelated nested mechanics metadata. */
+export function clearMechanicalSetting(values: JsonObject, key: string): JsonObject {
+  const next = { ...values };
+  delete next[key];
+  const nested = asMechanicalRecord(values.mechanics);
+  if (nested) {
+    const updated = { ...nested };
+    delete updated[key];
+    const alias = nestedAliases[key];
+    if (alias) delete updated[alias];
+    next.mechanics = updated;
+  }
   return next;
 }
 
@@ -95,9 +112,12 @@ function numberField(values: JsonObject, key: string, integer = false) {
   const value = time
     ? time.parseStatus === "valid" ? time.parsedSI : null
     : text ? Number(text) : null;
-  const allowZero = key === "newton_atol" || key === "elastic_residual_norm";
+  const allowZero = key === "newton_atol" || key === "elastic_residual_norm" || key === "rho_inf";
   if (value === null || !Number.isFinite(value) || (allowZero ? value < 0 : value <= 0)) {
     throw new Error(key + " must be " + (allowZero ? "non-negative" : "positive") + " and finite.");
+  }
+  if (key === "rho_inf" && value > 1) {
+    throw new Error("rho_inf must lie between 0 and 1.");
   }
   if (integer && (!Number.isInteger(value) || value > 0xffff_ffff)) {
     throw new Error(key + " must be an integer from 1 to 4294967295.");
@@ -126,14 +146,15 @@ export function stageMechanicsValues(
   draft: { kind: string; preservedMechanics?: JsonObject; rawStage?: JsonObject },
   backend?: string,
 ): JsonObject {
-  const values = draft.preservedMechanics === undefined
+  let values = draft.preservedMechanics === undefined
     ? preservedStageMechanicsMetadata(draft.rawStage)
     : structuredClone(draft.preservedMechanics);
   if (draft.kind === "frequency_response" || draft.kind === "eigenmodes") {
-    const keys = spectralFieldsFor(values, draft.kind);
-    const enabled = values[keys.enabled];
-    const state = values[keys.equilibrium];
-    const damping = values[keys.damping];
+    const stageValues = clearMechanicalSetting(clearMechanicalSetting(values, "rho_inf"), "mechanical_layout");
+    const keys = spectralFieldsFor(stageValues, draft.kind);
+    const enabled = stageValues[keys.enabled];
+    const state = stageValues[keys.equilibrium];
+    const damping = stageValues[keys.damping];
     if (enabled != null && typeof enabled !== "boolean") {
       throw new Error("include_mechanics must be boolean.");
     }
@@ -148,15 +169,28 @@ export function stageMechanicsValues(
       if (!record) throw new Error("Invalid mechanical equilibrium state.");
       certifyEquilibrium(record);
     }
-    return values;
+    return stageValues;
   }
-  if (draft.kind !== "run" && draft.kind !== "relax") return values;
+  if (draft.kind !== "run" && draft.kind !== "relax") {
+    return clearMechanicalSetting(clearMechanicalSetting(values, "rho_inf"), "mechanical_layout");
+  }
   const mode = mechanicsMode(values);
   if (mode === "elastodynamics" && draft.kind === "relax") {
     throw new Error("Relax supports quasistatic mechanics or prescribed strain, without elastic time integration.");
   }
   const scheme = readMechanicalSetting(values, "mechanical_scheme");
   const solver = readMechanicalSetting(values, "mechanical_solver");
+  const usesFemGeneralizedAlpha = draft.kind === "run" && mode === "elastodynamics" &&
+    backend !== "fdm" && (scheme == null || scheme === "auto" || scheme === "generalized_alpha");
+  if (!usesFemGeneralizedAlpha) values = clearMechanicalSetting(values, "rho_inf");
+  const layout = readMechanicalSetting(values, "mechanical_layout");
+  if (layout == null) {
+    values = clearMechanicalSetting(values, "mechanical_layout");
+  } else if (layout === "lebedev" || layout === "lebedev_4grid") {
+    values = editMechanicalSetting(values, "mechanical_layout", "lebedev_4grid");
+  } else {
+    throw new Error("mechanical_layout must be lebedev_4grid when explicitly set.");
+  }
   if (mode === "elastodynamics" && typeof scheme === "string" && scheme !== "auto") {
     if ((backend === "fdm" && FEM_SCHEMES.includes(scheme)) ||
         (backend === "fem" && FDM_SCHEMES.includes(scheme))) {
@@ -167,11 +201,11 @@ export function stageMechanicsValues(
       throw new Error("Use automatic solver selection with an explicit mechanical scheme.");
     }
   }
-  for (const key of ["mechanical_dt", "elastic_rtol", "newton_rtol", "newton_atol"]) numberField(values, key);
+  for (const key of ["mechanical_dt", "elastic_rtol", "newton_rtol", "newton_atol", "rho_inf"]) numberField(values, key);
   for (const key of ["newton_max_iterations", "load_steps"]) numberField(values, key, true);
   const nested = asMechanicalRecord(values.mechanics);
   if (nested) {
-    for (const key of ["mechanical_dt", "elastic_rtol", "picard_tolerance", "newton_rtol", "newton_atol"]) {
+    for (const key of ["mechanical_dt", "elastic_rtol", "picard_tolerance", "newton_rtol", "newton_atol", "rho_inf"]) {
       numberField(nested, key);
     }
     for (const key of ["newton_max_iterations", "load_steps"]) numberField(nested, key, true);

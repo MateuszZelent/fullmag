@@ -60,6 +60,18 @@ electric boundary conditions, and compliant mechanical interfaces. The editors v
 parameter ranges before applying changes. See the
 {doc}`physics and numerics references </physics/index>` for model details and solver support.
 
+In **Global Physics → Uniform mechanical loads**, a body force in N/m³ acts
+throughout the mechanical domains. Use a boundary condition for a traction
+in Pa on a single face. A uniform prescribed strain uses engineering shear
+components in the order `xx, yy, zz, 2yz, 2xz, 2xy`. For a prescribed stress,
+use `xx, yy, zz, yz, xz, xy` in Pa. Specify strain for one-way coupling.
+For a displacement solve, choose a body force or a supported stress load.
+
+To shape an IDT or electrode drive with samples, enter times in seconds in
+strictly increasing order and supply one amplitude per time. Check the
+target object and face after a geometry change. For a compliant interface,
+use stiffness per unit area in Pa/m and damping in Pa·s/m.
+
 ## Python interoperability
 
 Control Room edits supported settings through the session API and keeps them aligned with the Python

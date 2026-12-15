@@ -41,6 +41,25 @@ stage** as the equilibrium source for the eigenmodes.
 | `save_state` | State checkpoint artifact key |
 | `change_device` | Runtime compute device switch (`cpu` / `gpu`) between stages |
 
+### Choose the mechanical model
+
+Open **Mechanics** on a Run or Relax stage. Leave the mode inherited to use
+the study settings. Selecting **None** disables mechanics only on this stage.
+A prescribed strain affects the magnetic system without solving for displacement.
+Quasistatic elasticity solves force balance. To propagate waves, use a Run
+stage with elastodynamics and check the mechanical time step in seconds.
+
+For FEM generalized alpha, the high-frequency spectral radius controls numerical
+damping. The default is 0.8. A value of 1 removes high-frequency numerical
+damping. Use 0 for the strongest damping. This setting is independent of
+viscous material losses. For FDM, keep automatic grid selection unless the
+model needs the four-grid Lebedev discretization on the reference CPU.
+
+For coupled eigenmodes or frequency response, turn on mechanics, choose the
+mechanical damping policy and check the source of the equilibrium displacement.
+If you changed the geometry, material or loads, recompute the equilibrium
+before reusing it for the spectrum.
+
 ## Apply changes and run again
 
 1. Select the initial state for the stage. Check whether it comes from
