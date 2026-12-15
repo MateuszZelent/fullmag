@@ -230,7 +230,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             for package, filters in (
                 ('fullmag-authoring', ('mechanical_constraints_drives_and_interfaces',
                                        'scene_mechanics_survive_builder', 'magnetoelastic')),
-                ('fullmag-engine', ('elastic_pk1_snapshot_tests', 'magnetoelastic::tests', 'magnetoelastic_abl')),
+                ('fullmag-engine', ('elastic_pk1_snapshot_tests', 'magnetoelastic::tests', 'magnetoelastic_abl',
+                                    'normal_dashpot_tests', 'split_traction_tests')),
                 ('fullmag-plan', ('magnetoelastic', 'explicit_stage_mechanics_none')),
                 ('fullmag-quantities', ('magnetoelastic',)),
                 ('fullmag-runner', ('finite_strain', 'green_lagrange', 'coupled_fdm', 'table_store_',

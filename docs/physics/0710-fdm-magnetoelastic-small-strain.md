@@ -223,6 +223,80 @@ unconditionally stable stiff $\mathcal{O}(\Delta t)$ convergence when $\Delta t\
 
 ---
 
+#### Normal damping at a split mechanical face
+
+A [linear-slip interface](https://www.math.purdue.edu/~santos/research/fracture_references/jasa_shoenberg_80.pdf)
+transmits traction while permitting a displacement jump. For the normal component
+Fullmag uses a spring in parallel with a viscous element. Its traction is
+$K_N(u_+-u_-)+D_N(v_+-v_-)$. The spring belongs to the conservative force.
+On an active, free internal face of area $A_f$ the two positive lumped masses
+$m_-$ and $m_+$ carry distinct velocities. During the purely viscous part, equal
+and opposite forces give $\dot w=-\lambda_N w$ for $w=v_+-v_-$.
+
+```{math}
+:label: eq-fdm-normal-slip
+\begin{aligned}
+ \lambda_N &= A_f D_N (1/m_- + 1/m_+),\qquad \tau=\Delta t/2,\\
+ \Delta w &= -w\,\operatorname{expm1}(-\lambda_N \tau),\\
+ v_-' &= v_- + \frac{m_+}{m_-+m_+}\Delta w,\qquad
+ v_+' = v_+ - \frac{m_-}{m_-+m_+}\Delta w .
+\end{aligned}
+```
+
+This update conserves the total normal momentum. Relative kinetic energy is
+multiplied by $\exp(-2\lambda_N\tau)$. For $D_N=0$ the velocities are unchanged.
+The form using `expm1` retains precision for weak damping. Strong damping
+contracts the relative velocity without reversing it. The limit of the isolated
+viscous update does not remove the bulk or interface spring CFL restriction.
+Resolve the relaxation time $1/\lambda_N$ to measure fast transients.
+
+In the v2.2 FDM Verlet path, apply the exact viscous update for $\tau$ before
+the first mechanical half-kick and again after the second. Between them perform
+the half-kick, full displacement drift and half-kick. Velocities at the start
+of the drift therefore already include the first viscous update. This is a
+[symmetric splitting](https://epubs.siam.org/doi/10.1137/0705041). For a smooth
+elastic system with only normal interface damping the local time error is
+$O(\Delta t^3)$. This order statement excludes nonsmooth drive corners,
+viscous tangential slip and additional bulk damping. Tangential slip is a
+separate auxiliary variable. Normal viscosity alone must leave the elastic
+tangential equilibrium equations active.
+
+#### Tangential slip and shear viscosity
+
+In the small-strain, grid-aligned diagonal case, let $s$ be the tangential
+jump at an edge, $h_f$ the grid spacing along the interface normal and
+$\gamma_b$ the engineering shear strain across the edge before subtracting
+the jump. The bulk shear strain is $\gamma_b-s/h_f$. With harmonic shear
+modulus $\mu_e$ and Kelvin–Voigt viscosity $\eta_e$, equality of the bulk and
+interface tractions gives the following local backward Euler update.
+
+```{math}
+:label: eq-fdm-tangential-slip
+\begin{aligned}
+ D_* &= D_T+\eta_e/h_f, & K_* &= K_T+\mu_e/h_f,\\
+ \dot s^{n+1} &= \frac{\mu_e\gamma_b+\eta_e\dot\gamma_b-K_*s^n}
+                       {D_*+\Delta t K_*}, &
+ s^{n+1} &= s^n+\Delta t\,\dot s^{n+1}.
+\end{aligned}
+```
+
+Here the strain comes from the updated displacement and the shear rate from
+the drift velocity. For $D_*>0$ advance $s$ once after the drift. Re-evaluating
+forces at the same time leaves that history intact. For $D_*=0$ the constraint
+is algebraic. Solve it together with the ghost equations, keeping viscous jumps
+in the force residual and projecting out only their corrections. An interface
+with $D_T=0$ can still carry viscous history when $\eta_e>0$.
+This scalar update does not give a second-order guarantee for mixed damping
+or for finite strains.
+
+For an acoustic surface traction with normal and tangential components, the
+split-grid residual contains the tangential work on ghost edges. The subsequent
+face load adds the normal component once. For a linear system driven about
+rest, the sum of the three separate component responses must equal the response
+to the vector load. Count each load once in quasistatic, Verlet and HHT assembly.
+
+---
+
 ### 2.4 Quasistatic rotational curvature on rigid motions
 
 Let $Q_s$ contain the orthonormal, boundary-compatible translations and rotations of
@@ -339,6 +413,20 @@ e_{\text{el},c} = \frac{1}{2}\boldsymbol{\varepsilon}_{V,c}^{\mathsf{T}}\mathbf{
 | $\lambda_{\text{split},c}$ | volumetric bulk split modulus extracted into mixed pressure | $\mathrm{Pa}$ |
 | $\alpha_p$ | diagonal congruence pressure scaling factor $\mu_{\text{ref}}/h_{\text{ref}}$ | $\mathrm{Pa\,m^{-1}}$ |
 | $\mathbf{C}_{pp}$ | diagonal pressure compliance matrix $V_c / \lambda_{\text{split},c}$ | $\mathrm{m^3\,Pa^{-1}}$ |
+| $K_N$ | normal interface stiffness per unit area | $\mathrm{Pa\,m^{-1}}$ |
+| $D_N$ | passive normal interface viscosity per unit area | $\mathrm{Pa\,s\,m^{-1}}$ |
+| $A_f$ | area of a split mechanical face | $\mathrm{m^2}$ |
+| $m_-,m_+$ | lumped masses on the two sides of the face | $\mathrm{kg}$ |
+| $w$ | normal velocity on the positive side minus that on the negative side | $\mathrm{m\,s^{-1}}$ |
+| $\lambda_N$ | decay rate of the isolated normal velocity jump | $\mathrm{s^{-1}}$ |
+| $\tau$ | half of one mechanical time step | $\mathrm{s}$ |
+| $s$ | tangential displacement jump at the edge | $\mathrm{m}$ |
+| $h_f$ | normal cell spacing of the edge | $\mathrm{m}$ |
+| $\gamma_b$ | engineering shear strain before removing the jump | $1$ |
+| $\mu_e$ | harmonic shear modulus at the edge | $\mathrm{Pa}$ |
+| $\eta_e$ | effective shear viscosity at the edge | $\mathrm{Pa\,s}$ |
+| $K_T,K_*$ | tangential interface and combined shear stiffness per unit area | $\mathrm{Pa\,m^{-1}}$ |
+| $D_T,D_*$ | tangential interface and combined viscosity per unit area | $\mathrm{Pa\,s\,m^{-1}}$ |
 
 ---
 
@@ -405,6 +493,9 @@ e_{\text{el},c} = \frac{1}{2}\boldsymbol{\varepsilon}_{V,c}^{\mathsf{T}}\mathbf{
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
+| `study.mechanical_interfaces.add_schoenberg.d_n` | `float` | `0.0` | $\mathrm{Pa\,s\,m^{-1}}$ | finite and nonnegative | normal viscous traction per unit jump in normal velocity | FDM CPU/GPU, FEM CPU/GPU | `mechanical_interfaces[].d_n_pa_s_per_m` |
+| `study.mechanical_interfaces.add_schoenberg.d_t1` | `float` | `0.0` | $\mathrm{Pa\,s\,m^{-1}}$ | finite and nonnegative | viscous shear traction per unit jump rate in tangent 1 | FDM CPU/GPU, FEM CPU/GPU | `mechanical_interfaces[].d_t1_pa_s_per_m` |
+| `study.mechanical_interfaces.add_schoenberg.d_t2` | `float` | `0.0` | $\mathrm{Pa\,s\,m^{-1}}$ | finite and nonnegative | viscous shear traction per unit jump rate in tangent 2 | FDM CPU/GPU, FEM CPU/GPU | `mechanical_interfaces[].d_t2_pa_s_per_m` |
 | `study.solver.fix_dt` | `float \| None` | `None` | $\mathrm{s}$ | positive finite value for fixed stepping | proposed magnetic macro step | FDM CPU/GPU | `study.dynamics.fixed_timestep` |
 | `study.stages.add_run.until` | `float` | `required` | $\mathrm{s}$ | positive finite duration | duration from the stage start | FDM CPU/GPU | stage duration passed separately to the direct runner |
 | `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `none, prescribed_strain, quasistatic, or elastodynamics` | mechanical execution mode for the FDM run stage | FDM CPU/GPU (validated) | `FdmPlanIR.elastodynamics.mode` |
@@ -457,6 +548,16 @@ study.stages.add_run(
 
 (fdm-mel-problem-ir)=
 ## 6. ProblemIR
+
+The argument `d_n` in `study.mechanical_interfaces.add_schoenberg(...)` maps
+to `mechanical_interfaces[].d_n_pa_s_per_m`. It must be finite and nonnegative
+and defaults to zero. The normal stiffness `k_n` maps to `k_n_pa_per_m`
+and must be positive. Projection onto a grid face uses the corresponding
+diagonal entries of the viscosity and stiffness tensors in the laboratory frame.
+Set `d_t` for equal tangential viscosities or set `d_t1` and `d_t2` independently.
+The latter map to `d_t1_pa_s_per_m` and `d_t2_pa_s_per_m`. Unspecified tangential
+viscosities default to zero. `KelvinVoigtDamping` supplies bulk viscosity via
+`elasticity_modules[].damping.viscosity_voigt_pa_s` in Pa s.
 
 `ProblemIR` remains identical to `0700`; FDM lowering populates `FdmPlanIR.elastodynamics` (and
 `FdmMultilayerPlanIR.elastodynamics`) with `FdmElastodynamicsPlanIR` (`docs/specs/problem-ir-magnetoelastic-v1.md`),
@@ -836,6 +937,20 @@ wired into `demag_fp64.cu`, `demag_fp32.cu`, `single_layer_bb.cu`, `multilayer_b
 (fdm-mel-validation)=
 ## 10. Validation
 
+- **Split normal face.** Compare both the conservative and damped G13.2d
+  pulse responses at every table time. Require the same sample count and
+  matching clocks, then bound the maximum CPU/GPU difference in energy and
+  displacement relative to the corresponding peak by $10^{-9}$. Resolve a
+  separate one-dimensional chain with half-cell masses on each side of the
+  interface. Compare against matrix exponentials for the linear parts of the
+  drive and halve the time step to check convergence.
+- **Tangential response.** With uniform shear excitation along a principal
+  tangent, compare the response with damping only in the normal and unused
+  tangent directions to the reference without interface damping. Excite the
+  damped tangent separately and check the rate against continuity of traction.
+  Repeat with nonzero bulk viscosity and verify that force refresh preserves slip.
+  Check superposition of three orthogonal tractions on a periodic bilayer.
+
 - **Coupled clock:** In G1, G2, G4, G7, G8 and G10 check the final step, time and Zarr fields for
   a fixed $10^{-22}\,\mathrm{s}$ Heun step of equal duration before interpreting
   the fields. Also check a partial final interval, an intervening sample deadline,
@@ -901,6 +1016,13 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 
 | Path | Symbol | Responsibility | Evidence status |
 |---|---|---|---|
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs` | `step_v22_verlet_substep` | Compose the split-face viscous steps around reference FDM Verlet. | `source` |
+| `backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp` | `cpu_hpc_v22_verlet_substep` | Advance split faces and tangential jumps in the native CPU integrator. | `source` |
+| `backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu` | `elasto_v22_verlet_substep_gpu` | Apply the two normal damping steps on the CUDA stream. | `source` |
+| `examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py` | `run_g13_2` | Check lossless and damped interface dynamics on CPU and GPU. | `source` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs` | `update_viscous_edge_slips` | Advance viscous tangential jumps once per drift. | `source` |
+| `backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu` | `k_v22_verlet_viscous_edge_slip` | Include viscous bulk traction in the CUDA edge update. | `source` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `AcousticDriveEvaluator` | Compile and evaluate acoustic surface loads on faces and ghost edges. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `record_due_outputs_with_extra_fields_and_vortex` | Use the accepted magnetic time when sampling prescribed strain and stress. | `implemented` |
 | `crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs` | `execute_reference_fdm_multilayer_with_checkpoint` | Schedule the reference multilayer magnetic and mechanical outputs. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `execute_reference_fdm_with_terminal_context_and_vortex` | Split prescribed-strain steps at forcing events and enforce the accepted clock. | `source` |

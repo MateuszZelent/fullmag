@@ -2239,12 +2239,9 @@ impl AcousticDriveEvaluator {
         Ok(())
     }
 
-    /// Add dynamic normal surface traction forces AND tangential ghost-edge traction work
-    /// at time `t_s` onto `(fx, fy, fz)`.
-    pub fn add_face_forces(
+    /// Add only the normal forces when the residual already includes ghost-edge work.
+    pub(super) fn add_normal_face_forces(
         &self,
-        grid: &StaggeredVirieuxGrid,
-        ghost_tractions: &DynamicGhostTractions,
         t_s: f64,
         fx: &mut [f64],
         fy: &mut [f64],
@@ -2286,6 +2283,21 @@ impl AcousticDriveEvaluator {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Add dynamic normal surface traction forces AND tangential ghost-edge traction work
+    /// at time `t_s` onto `(fx, fy, fz)`.
+    pub fn add_face_forces(
+        &self,
+        grid: &StaggeredVirieuxGrid,
+        ghost_tractions: &DynamicGhostTractions,
+        t_s: f64,
+        fx: &mut [f64],
+        fy: &mut [f64],
+        fz: &mut [f64],
+    ) -> Result<(), EngineError> {
+        self.add_normal_face_forces(t_s, fx, fy, fz)?;
         if self.has_ghost_tractions
             && ghost_tractions.t_p_on_q.len() == grid.ghost_edges.len()
             && ghost_tractions.t_q_on_p.len() == grid.ghost_edges.len()

@@ -3689,3 +3689,90 @@ mod elastic_pk1_snapshot_tests {
         assert!((actual[8] - total_pk1_zz).abs() > 0.5 * (f[2][2] * s_mel[2]).abs());
     }
 }
+
+#[cfg(test)]
+mod split_traction_tests {
+    use super::*;
+
+    fn response(traction: [f64; 3]) -> StaggeredMechanicalState {
+        let c = isotropic_mat6(70e9, 0.3);
+        let mut plan = make_base_plan(
+            [2, 2, 4], [1e-8; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+            FdmMechanicalModeIR::VerletSubcycled,
+            vec![
+                make_material_plan(1, "bot", false, 2700.0, &c, MechanicalDampingIR::None, None, false, false),
+                make_material_plan(2, "top", false, 2700.0, &c, MechanicalDampingIR::None, None, false, false),
+            ],
+            [vec![1; 8], vec![2; 8]].concat(),
+        );
+        let k_n = 2.0e18;
+        let k_t = 1.0e18;
+        plan.mechanical_interfaces.push(fullmag_ir::ResolvedMechanicalInterfacePlanIR {
+            id: "if0".into(),
+            object_a: "bot".into(),
+            object_b: "top".into(),
+            material_id_a: 1,
+            material_id_b: 2,
+            normal_lab: [0.0, 0.0, 1.0],
+            tangent1_lab: [1.0, 0.0, 0.0],
+            tangent2_lab: [0.0, 1.0, 0.0],
+            k_principal_pa_per_m: [k_n, k_t, k_t],
+            d_principal_pa_s_per_m: [0.0; 3],
+            k_lab_upper6_pa_per_m: [k_t, 0.0, 0.0, k_t, 0.0, k_n],
+            d_lab_upper6_pa_s_per_m: [0.0; 6],
+            fdm_axis: Some(2),
+            contact_face_count: 4,
+        });
+        plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+            surface: "z-".into(),
+            object_id: None,
+            bc: MechanicalBoundaryConditionIR::Clamped { surface: "z-".into() },
+        });
+        plan.acoustic_drives.push(ResolvedAcousticDrivePlanIR {
+            drive_id: "mixed".into(),
+            object_id: "top".into(),
+            geometry_name: "top".into(),
+            drive: AcousticDriveIR::IdtSurfaceTraction {
+                drive_id: "mixed".into(),
+                object_id: "top".into(),
+                surface: "z+".into(),
+                center_m: [-4.9e-7, 1.0e-8, 4.0e-8],
+                direction: [1.0, 0.0, 0.0],
+                pitch_m: 2.0e-6,
+                finger_pairs: 1,
+                metallization_ratio: 0.5,
+                aperture_m: 2.0e-7,
+                traction_amplitude_pa: traction,
+                frequency_hz: 1.0,
+                phase_rad: 0.0,
+                envelope: None,
+            },
+        });
+        let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [true, true, false]).unwrap();
+        let dt = 5.0e-14;
+        engine.mechanical_dt = Some(dt);
+        let mut state = engine.initial_state();
+        for n in 0..12 {
+            engine.advance_stage_subcycled(&mut state, n as f64 * dt, dt, None, None, None).unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn mixed_idt_traction_superposes_normal_and_shear_drives() {
+        let x = response([1.0e7, 0.0, 0.0]);
+        let y = response([0.0, 1.0e7, 0.0]);
+        let z = response([0.0, 0.0, 1.0e7]);
+        let both = response([1.0e7; 3]);
+        for (u, a, b, c) in [
+            (&both.ux, &x.ux, &y.ux, &z.ux),
+            (&both.uy, &x.uy, &y.uy, &z.uy),
+            (&both.uz, &x.uz, &y.uz, &z.uz),
+        ] {
+            let peak = u.iter().map(|x| x.abs()).fold(0.0, f64::max);
+            assert!(peak > 0.0);
+            let error = (0..u.len()).map(|i| (u[i] - a[i] - b[i] - c[i]).abs()).fold(0.0, f64::max);
+            assert!(error < 1e-11 * peak, "mixed traction relative error {}", error / peak);
+        }
+    }
+}

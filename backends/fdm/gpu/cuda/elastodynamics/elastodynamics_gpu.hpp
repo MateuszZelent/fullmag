@@ -636,6 +636,7 @@ struct DeviceSchoenbergEdgeSlip {
     double h_axis;
     double k_slip;
     double d_slip;
+    double bulk_drag;  // Kelvin-Voigt shear viscosity divided by the normal spacing.
 };
 
 struct DeviceV22State {
@@ -643,7 +644,8 @@ struct DeviceV22State {
     bool has_schoenberg = false;
     bool has_green_lagrange = false;
     bool has_offdiag_interface = false;
-    bool has_viscous_interface = false;
+    bool has_normal_dashpot = false;
+    bool has_viscous_slip = false;
     uint32_t kinematics = FULLMAG_FDM_KINEMATICS_SMALL_STRAIN;
     uint32_t newton_max_iterations = 25u;
     uint32_t load_steps = 1u;

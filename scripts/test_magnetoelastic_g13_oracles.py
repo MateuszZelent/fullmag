@@ -320,6 +320,25 @@ class TestG13Pillar2SchoenbergOracles(unittest.TestCase):
         self.assertTrue(math.isclose(ora["jump_un_m"], sigma0 / k_n, rel_tol=1e-15))
         self.assertTrue(math.isclose(ora["jump_ut_m"], tau0 / k_t, rel_tol=1e-15))
 
+    def test_schoenberg_parity_checks_both_traces_on_the_same_clock(self) -> None:
+        clock = np.array([0.0, 1.0e-12, 2.0e-12])
+        energy = np.array([0.0, 2.0e-20, 1.0e-20])
+        u = np.zeros((3, 2, 3))
+        u[2, 0, 2] = 4.0e-12
+        trace = (clock, energy, u)
+        original = {"lossless": trace, "damped": trace}
+        self.assertEqual(max(g13.schoenberg_dynamic_parity(original, original).values()), 0.0)
+
+        for label, bad in (
+            ("cropped", (clock[:-1], energy[:-1], u[:-1])),
+            ("clock", (clock * 1.0001, energy, u)),
+            ("energy", (clock, energy * 0.996, u)),
+            ("displacement", (clock, energy, -u)),
+            ("nonfinite", (clock, energy, u * np.nan)),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(AssertionError, "damped"):
+                g13.schoenberg_dynamic_parity(original, {"lossless": trace, "damped": bad})
+
     def test_schoenberg_rt_unitarity_absorption_and_thin_layer_convergence(self) -> None:
         props = g13.isotropic_from_e_nu(g13.ISO_E, g13.ISO_NU, g13.ISO_RHO)
         k_t = 2.0e17

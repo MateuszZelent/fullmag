@@ -3471,6 +3471,33 @@ def _measure_static_interface_jump(
     }
 
 
+_SchoenbergTrace = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+def schoenberg_dynamic_parity(
+    cpu: dict[str, _SchoenbergTrace], gpu: dict[str, _SchoenbergTrace],
+) -> dict[str, float]:
+    """Compare every periodic sample, including the response to a viscous interface."""
+    errors = {}
+    for case in ("lossless", "damped"):
+        ta, ea, ua = cpu[case]
+        tb, eb, ub = gpu[case]
+        label = f"[G13.2d:{case}]"
+        assert ta.ndim == 1 and len(ta) > 0 and ta.shape == tb.shape, f"{label} clock length differs"
+        assert np.all(np.diff(ta) > 0) and np.all(np.diff(tb) > 0), f"{label} non-increasing clock"
+        assert np.all(np.isfinite(ta)) and np.all(np.isfinite(tb)), f"{label} nonfinite time"
+        assert np.allclose(ta, tb, rtol=2e-12, atol=0.0), f"{label} sample times differ"
+        for field, a, b in (("energy", ea, eb), ("displacement", ua, ub)):
+            assert a.shape == b.shape and len(a) == len(ta), f"{label} {field} sample shape differs"
+            assert np.all(np.isfinite(a)) and np.all(np.isfinite(b)), f"{label} nonfinite {field}"
+            scale = max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
+            assert scale > 0.0, f"{label} no {field} response"
+            error = float(np.max(np.abs(a - b))) / scale
+            assert error < 1.0e-9, f"{label} {field} CPU/GPU relative difference {error:.6e} >= 1e-9"
+            errors[f"{case}_{field}"] = error
+    return errors
+
+
 def run_g13_2(
     work_dir: Path,
     lanes: tuple[tuple[str, str], ...],
@@ -4145,7 +4172,7 @@ def run_g13_2(
 
     # ── G13.2d: Time-Domain Schoenberg Lossless Conservation (D=0) & Passive Decay (D>0) ──
     d_n_dyn = 0.25 * props["Z_L"]
-    lane_schoen_dyn_e0: dict[str, np.ndarray] = {}
+    dynamic_traces: dict[str, dict[str, _SchoenbergTrace]] = {}
     for engine, device in lanes:
         lane_key = f"{engine}_{device}"
         ir_d0, t_pulse_s, t_end_s = build_g13_2d_schoenberg_dynamics_ir(
@@ -4169,7 +4196,6 @@ def run_g13_2(
         drift_d0 = float(np.max(np.abs(e_free0 - e_free0[0])) / e_free0[0])
         tol_d0 = 1.0e-5 if engine == "fem" else 1.0e-3
         assert drift_d0 < tol_d0, f"[G13.2d:lossless:{lane_key}] Schoenberg lossless drift {drift_d0:.3e} >= {tol_d0:.1e}"
-        lane_schoen_dyn_e0[lane_key] = e_d0
 
         ir_dp, _, _ = build_g13_2d_schoenberg_dynamics_ir(
             engine=engine, device=device, k_n=k_n, k_t=k_t, d_n=d_n_dyn
@@ -4184,7 +4210,12 @@ def run_g13_2(
         rows_dp = load_table_rows(out_dp)
         ts_dp = np.array([r["t"] for r in rows_dp], dtype=np.float64)
         e_dp = np.array([r["e_el"] + r["e_kin_el"] for r in rows_dp], dtype=np.float64)
+        dynamic_traces[lane_key] = {
+            "lossless": (ts_d0, e_d0, np.stack(load_all_frames(out_d0, "u"))),
+            "damped": (ts_dp, e_dp, np.stack(load_all_frames(out_dp, "u"))),
+        }
         e_free_dp = e_dp[ts_dp > 1.1 * t_pulse_s]
+        assert len(e_free_dp) >= 10 and e_free_dp[0] > 0.0 and np.all(e_free_dp >= 0.0)
         assert float(e_free_dp[-1]) < 0.95 * float(e_free_dp[0]), (
             f"[G13.2d:damped:{lane_key}] Expected passive Schoenberg viscous decay, "
             f"got E_end={e_free_dp[-1]:.3e} vs E_start={e_free_dp[0]:.3e}"
@@ -4214,27 +4245,29 @@ def run_g13_2(
         )
 
     for backend in ("fdm", "fem"):
-        if f"{backend}_cpu" in lane_schoen_dyn_e0 and f"{backend}_gpu" in lane_schoen_dyn_e0:
-            a, b = lane_schoen_dyn_e0[f"{backend}_cpu"], lane_schoen_dyn_e0[f"{backend}_gpu"]
-            n_min = min(len(a), len(b))
-            par = float(np.max(np.abs(a[:n_min] - b[:n_min])) / max(float(np.max(np.abs(a[:n_min]))), 1.0e-30))
-            assert par < 1.0e-9, f"[G13.2d:{backend}] Dynamic Schoenberg CPU<->GPU parity {par:.3e} >= 1e-9"
+        if f"{backend}_cpu" in dynamic_traces and f"{backend}_gpu" in dynamic_traces:
+            errors = schoenberg_dynamic_parity(dynamic_traces[f"{backend}_cpu"], dynamic_traces[f"{backend}_gpu"])
+            par = max(errors.values())
             cases.append(
                 {
                     "case_id": f"g13_2d_schoenberg_dynamic_cpu_gpu_parity_{backend}",
                     "pillar": "g13_2",
                     "geometry": "Schoenberg dynamic bilayer",
                     "boundary_conditions": "same as G13.2d",
-                    "si_parameters": {"K_n_N_m3": k_n},
-                    "observable_definition": f"CPU<->GPU parity of lossless Schoenberg dynamic energy on {backend}",
+                    "si_parameters": {"K_n_N_m3": k_n, "D_n_Pa_s_m": [0.0, d_n_dyn]},
+                    "observable_definition": f"Peak-normalized energy and displacement differences on aligned lossless and damped {backend} traces",
                     "reference_oracle": 0.0,
-                    "measured_value": {"max_rel_diff": par},
+                    "measured_value": {"max_rel_diff": par, **errors},
                     "error_norm": par,
                     "tolerance": 1.0e-9,
                     "passed": True,
                     "resolved_execution_lane": f"{backend}_cpu + {backend}_gpu",
                     "execution_receipt": {"parity_pair": [f"{backend}_cpu", f"{backend}_gpu"]},
                     "zarr_archive_sha256": archives[f"g13_2d_lossless_{backend}_gpu"],
+                    "zarr_archive_sha256_by_trace": {
+                        f"{mode}_{device}": archives[f"g13_2d_{mode}_{backend}_{device}"]
+                        for mode in ("lossless", "damped") for device in ("cpu", "gpu")
+                    },
                 }
             )
 

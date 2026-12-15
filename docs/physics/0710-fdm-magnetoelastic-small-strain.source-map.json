@@ -29,6 +29,8 @@
     }
   ],
   "equations": [
+    {"id": "eq-fdm-normal-slip", "symbols": ["normal_interface_k", "normal_interface_d", "normal_face_area", "normal_face_mass", "normal_velocity_jump", "normal_relaxation_rate", "interface_half_step"], "sources": ["source-fdm-split-verlet-rust", "source-fdm-split-verlet-native", "source-fdm-split-verlet-cuda", "source-fdm-g13-interface"]},
+    {"id": "eq-fdm-tangential-slip", "symbols": ["interface_jump_s", "interface_normal_h", "interface_gamma_b", "interface_mu_e", "interface_eta_e", "interface_k_t", "interface_d_t"], "sources": ["source-fdm-split-verlet-native", "source-fdm-slip-rust", "source-fdm-slip-gpu", "source-fdm-normal-load"]},
     {
       "id": "eq-fdm-coupled-clock",
       "symbols": [
@@ -140,6 +142,20 @@
     }
   ],
   "symbols": [
+    {"id": "normal_interface_k", "latex": "$K_N$", "meaning": "normal interface stiffness per unit area", "si_unit": "$\\mathrm{Pa\\,m^{-1}}$"},
+    {"id": "normal_interface_d", "latex": "$D_N$", "meaning": "passive normal interface viscosity per unit area", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$"},
+    {"id": "normal_face_area", "latex": "$A_f$", "meaning": "area of a split mechanical face", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "normal_face_mass", "latex": "$m_-,m_+$", "meaning": "lumped masses on the two sides of the face", "si_unit": "$\\mathrm{kg}$"},
+    {"id": "normal_velocity_jump", "latex": "$w$", "meaning": "normal velocity on the positive side minus that on the negative side", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "normal_relaxation_rate", "latex": "$\\lambda_N$", "meaning": "decay rate of the isolated normal velocity jump", "si_unit": "$\\mathrm{s^{-1}}$"},
+    {"id": "interface_half_step", "latex": "$\\tau$", "meaning": "half of one mechanical time step", "si_unit": "$\\mathrm{s}$"},
+    {"id": "interface_jump_s", "latex": "$s$", "meaning": "tangential displacement jump at the edge", "si_unit": "$\\mathrm{m}$"},
+    {"id": "interface_normal_h", "latex": "$h_f$", "meaning": "normal cell spacing of the edge", "si_unit": "$\\mathrm{m}$"},
+    {"id": "interface_gamma_b", "latex": "$\\gamma_b$", "meaning": "engineering shear strain before removing the jump", "si_unit": "$1$"},
+    {"id": "interface_mu_e", "latex": "$\\mu_e$", "meaning": "harmonic shear modulus at the edge", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "interface_eta_e", "latex": "$\\eta_e$", "meaning": "effective shear viscosity at the edge", "si_unit": "$\\mathrm{Pa\\,s}$"},
+    {"id": "interface_k_t", "latex": "$K_T,K_*$", "meaning": "tangential interface and combined shear stiffness per unit area", "si_unit": "$\\mathrm{Pa\\,m^{-1}}$"},
+    {"id": "interface_d_t", "latex": "$D_T,D_*$", "meaning": "tangential interface and combined viscosity per unit area", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$"},
     {"id": "stage_time", "latex": "$t_n$", "meaning": "time of the last accepted state", "si_unit": "$\\mathrm{s}$"},
     {"id": "stage_end", "latex": "$T$", "meaning": "requested stage end on the same clock", "si_unit": "$\\mathrm{s}$"},
     {"id": "proposal", "latex": "$h_n$", "meaning": "positive proposed macro step before clipping", "si_unit": "$\\mathrm{s}$"},
@@ -171,6 +187,13 @@
     {"id": "C_pp_fdm", "latex": "$\\mathbf{C}_{pp}$", "meaning": "diagonal pressure compliance matrix $V_c / \\lambda_{\\text{split},c}$", "si_unit": "$\\mathrm{m^3\\,Pa^{-1}}$"}
   ],
   "sources": [
+    {"id": "source-fdm-split-verlet-rust", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs", "symbol": "step_v22_verlet_substep", "responsibility": "Compose the split-face viscous steps around reference FDM Verlet."},
+    {"id": "source-fdm-split-verlet-native", "path": "backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp", "symbol": "cpu_hpc_v22_verlet_substep", "responsibility": "Advance split faces and tangential jumps in the native CPU integrator."},
+    {"id": "source-fdm-split-verlet-cuda", "path": "backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu", "symbol": "elasto_v22_verlet_substep_gpu", "responsibility": "Apply the two normal damping steps on the CUDA stream."},
+    {"id": "source-fdm-g13-interface", "path": "examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py", "symbol": "run_g13_2", "responsibility": "Check lossless and damped interface dynamics on CPU and GPU."},
+    {"id": "source-fdm-slip-rust", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs", "symbol": "update_viscous_edge_slips", "responsibility": "Advance viscous tangential jumps once per drift."},
+    {"id": "source-fdm-slip-gpu", "path": "backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu", "symbol": "k_v22_verlet_viscous_edge_slip", "responsibility": "Include viscous bulk traction in the CUDA edge update."},
+    {"id": "source-fdm-normal-load", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs", "symbol": "AcousticDriveEvaluator", "responsibility": "Compile and evaluate acoustic surface loads on faces and ghost edges."},
     {
       "id": "source-fdm-prescribed-clock",
       "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
@@ -774,6 +797,9 @@
   ],
   "public_api": {
     "parameters": [
+      {"python": "study.mechanical_interfaces.add_schoenberg.d_n", "type": "float", "default": "0.0", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$", "validation": "finite and nonnegative", "meaning": "normal viscous traction per unit jump in normal velocity", "backend_support": "FDM CPU/GPU, FEM CPU/GPU", "problem_ir": "mechanical_interfaces[].d_n_pa_s_per_m"},
+      {"python": "study.mechanical_interfaces.add_schoenberg.d_t1", "type": "float", "default": "0.0", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$", "validation": "finite and nonnegative", "meaning": "viscous shear traction per unit jump rate in tangent 1", "backend_support": "FDM CPU/GPU, FEM CPU/GPU", "problem_ir": "mechanical_interfaces[].d_t1_pa_s_per_m"},
+      {"python": "study.mechanical_interfaces.add_schoenberg.d_t2", "type": "float", "default": "0.0", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$", "validation": "finite and nonnegative", "meaning": "viscous shear traction per unit jump rate in tangent 2", "backend_support": "FDM CPU/GPU, FEM CPU/GPU", "problem_ir": "mechanical_interfaces[].d_t2_pa_s_per_m"},
       {
         "python": "study.solver.fix_dt",
         "type": "float | None",
