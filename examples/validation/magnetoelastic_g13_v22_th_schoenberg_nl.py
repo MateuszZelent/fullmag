@@ -73,12 +73,12 @@ import numpy as np
 if __package__:
     from ._mechanical_run_evidence import (
         _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame, extract_lane_and_receipt,
-        extract_spectral_lane_and_receipt, extract_spectral_response_pair,
+        bind_spectral_input, extract_spectral_lane_and_receipt, extract_spectral_response_pair,
     )
 else:
     from _mechanical_run_evidence import (
         _MAGNETIC_PLANAR_FIELDS, _decode_zarr_field_frame, extract_lane_and_receipt,
-        extract_spectral_lane_and_receipt, extract_spectral_response_pair,
+        bind_spectral_input, extract_spectral_lane_and_receipt, extract_spectral_response_pair,
     )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -461,6 +461,8 @@ def run_problem_direct(
     out_dir: Path,
 ) -> tuple[dict[str, Any], Path]:
     out_dir.parent.mkdir(parents=True, exist_ok=True)
+    if ir["study"]["kind"] in ("eigenmodes", "frequency_response"):
+        ir = bind_spectral_input(ir)
     if out_dir.exists():
         shutil.rmtree(out_dir)
     ir_path = out_dir.parent / f"{out_dir.stem}.problem.json"

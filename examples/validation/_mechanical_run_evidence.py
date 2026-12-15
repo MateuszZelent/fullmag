@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -500,6 +501,54 @@ def _validate_g13_frequency_response(
     return v2
 
 
+_SPECTRAL_INPUT_KEY = "g13_spectral_input_sha256"
+
+
+def bind_spectral_input(problem: dict[str, Any]) -> dict[str, Any]:
+    """Attach the digest of the complete G13 input without modifying the original model."""
+    meta = problem.get("problem_meta")
+    runtime = meta.get("runtime_metadata") if isinstance(meta, dict) else None
+    if not isinstance(runtime, dict):
+        raise ValueError("Missing G13 input metadata")
+    # Hash the JSON input with just its own digest omitted. This also checks saved, already bound inputs.
+    clean = dict(runtime)
+    previous = clean.pop(_SPECTRAL_INPUT_KEY, None)
+    bound = {**problem, "problem_meta": {**meta, "runtime_metadata": clean}}
+    encoded = json.dumps(bound, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    if _SPECTRAL_INPUT_KEY in runtime and previous != digest:
+        raise ValueError("G13 spectral input was changed after binding")
+    clean[_SPECTRAL_INPUT_KEY] = digest
+    return bound
+
+
+def _check_spectral_input(problem: dict[str, Any], metadata: dict[str, Any]) -> str:
+    expected = bind_spectral_input(problem)["problem_meta"]["runtime_metadata"][_SPECTRAL_INPUT_KEY]
+    meta = metadata.get("problem_meta")
+    runtime = meta.get("runtime_metadata") if isinstance(meta, dict) else None
+    if not isinstance(runtime, dict) or runtime.get(_SPECTRAL_INPUT_KEY) != expected:
+        raise ValueError("Missing or mismatched G13 spectral input digest")
+    return expected
+
+
+def _g13_top_boundary(metadata: dict[str, Any], backend: str) -> str | None:
+    """Read the resolved mechanical boundary for G13.2 from the solver plan."""
+    plan = (metadata.get("execution_plan") or {}).get("backend_plan") or {}
+    mechanics = plan.get("elastodynamics" if backend == "fdm" else "mechanical_plan") or {}
+    top = []
+    for item in mechanics.get("boundary_conditions") or []:
+        if not isinstance(item, dict) or (backend == "fdm" and not isinstance(item.get("bc"), dict)):
+            raise ValueError("Malformed resolved mechanical boundary condition")
+        bc = item["bc"] if backend == "fdm" else item
+        if bc.get("surface") == "slab-b-id:z+":
+            if backend == "fdm" and (item.get("object_id"), item.get("surface")) != ("slab-b-id", "z+"):
+                raise ValueError("Inconsistent resolved FDM boundary target")
+            top.append(bc.get("kind"))
+    if len(top) > 1:
+        raise ValueError("Multiple resolved conditions for the same G13 boundary")
+    return top[0] if top else None
+
+
 def extract_spectral_lane_and_receipt(
     out_dir: Path,
     summary: dict[str, Any],
@@ -615,6 +664,14 @@ def extract_spectral_lane_and_receipt(
             diagnostics, spectrum, manifest, provenance, backend=expected_engine, device=expected_device,
             engine_id=engine_id, mode_count=planned_count,
         )
+        receipt["input_sha256"] = _check_spectral_input(problem_ir, metadata)
+        if generation.is_immutable():
+            owner = generation.producer
+            producer_meta = metadata["problem_meta"]["runtime_metadata"]
+            if owner is None or any(
+                producer_meta.get("producer_" + key) != value for key, value in vars(owner).items()
+            ):
+                raise ValueError(f"{out_dir}: generation producer differs from the published metadata")
         generation.ensure_current()
         receipt["generation_id"] = generation.generation_id
         receipt["generation_marker_sha256"] = generation.marker_sha256
@@ -628,9 +685,28 @@ def extract_spectral_lane_and_receipt(
         out_dir, manifest, provenance, backend=expected_engine, device=expected_device,
         engine_id=engine_id, expected_frequencies_hz=frequencies,
     )
+    receipt["input_sha256"] = _check_spectral_input(problem_ir, metadata)
+    receipt["resolved_top_boundary"] = _g13_top_boundary(metadata, expected_engine)
     if capture(out_dir) is not None:
         raise ValueError(f"{out_dir}: generation appeared during response validation")
     return lane, receipt, response
+
+
+def _scattering_medium(problem: dict[str, Any]) -> dict[str, Any]:
+    """Compare both scattering inputs except for job labels and the driven face."""
+    medium = {key: value for key, value in problem.items() if key != "problem_meta"}
+    medium["mechanical_bcs"] = [
+        bc for bc in problem["mechanical_bcs"] if bc.get("surface") != "slab-b-id:z+"
+    ]
+    assets = problem.get("geometry_assets") or {}
+    if "fem_domain_mesh_asset" in assets:
+        # G13 gives the two realizations different mesh names. Coordinates, elements
+        # and periodic identifications must still match.
+        domain = dict(assets["fem_domain_mesh_asset"])
+        domain.pop("mesh_name", None)
+        domain["mesh"] = {k: v for k, v in domain["mesh"].items() if k != "mesh_name"}
+        medium["geometry_assets"] = {**assets, "fem_domain_mesh_asset": domain}
+    return medium
 
 
 def extract_spectral_response_pair(
@@ -652,6 +728,15 @@ def extract_spectral_response_pair(
             folder, summary, problem_ir=problem, expected_engine=expected_engine,
             expected_device=expected_device, spectral_kind="frequency_response",
         )
+        # G13.2 varies only the top face of the second slab. Matching frequency grids
+        # and execution devices cannot distinguish a reversed or repeated excitation.
+        role = "traction_free" if boundary == "free" else "clamped"
+        bcs = problem.get("mechanical_bcs")
+        if not isinstance(bcs, list) or not all(isinstance(bc, dict) for bc in bcs):
+            raise ValueError(f"Missing mechanical boundary conditions for the {boundary} response")
+        top = [bc.get("kind") for bc in bcs if bc.get("surface") == "slab-b-id:z+"]
+        if top != [role] or receipt["resolved_top_boundary"] != role:
+            raise ValueError(f"Incorrect boundary condition for the {boundary} response")
         if lane is not None and current != lane:
             raise ValueError("Free and clamped execution lanes differ")
         lane = current
@@ -662,6 +747,13 @@ def extract_spectral_response_pair(
             for point, expected in zip(points[boundary], frequencies_hz)
         ):
             raise ValueError(f"{boundary} sweep differs from the scattering frequency grid")
+    first, second = _scattering_medium(free[1]), _scattering_medium(clamped[1])
+    if first != second:
+        keys = sorted(
+            key for key in first.keys() | second.keys()
+            if key not in first or key not in second or first[key] != second[key]
+        )
+        raise ValueError(f"Free and clamped media or meshes differ in {keys}")
     assert lane is not None
     return lane, receipts, points["free"], points["clamped"]
 

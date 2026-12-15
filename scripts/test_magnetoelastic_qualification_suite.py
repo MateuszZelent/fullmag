@@ -299,11 +299,19 @@ class G13SpectralEvidenceTests(unittest.TestCase):
         )
         payloads = {name: (out / name).read_bytes() for name in names if (out / name).is_file()}
         owner = {"run_id": "run-test", "stage_id": "stage-001", "stage_kind": kind} if immutable else None
+        if owner is not None:
+            metadata = json.loads(payloads["metadata.json"])
+            runtime = metadata["problem_meta"]["runtime_metadata"]
+            for key, value in owner.items():
+                runtime.setdefault("producer_" + key, value)
+            payloads["metadata.json"] = json.dumps(metadata).encode()
         return install_generation(out, SCHEMA_V2 if immutable else SCHEMA_V1, payloads, owner)[0]
 
     @staticmethod
     def _fixture(root: Path, *, backend: str, device: str, kind: str,
-                 frequencies: tuple[float, ...] = (4.5e9, 7.5e9, 11.5e9)) -> tuple[Path, dict[str, object], dict[str, object], str]:
+                 frequencies: tuple[float, ...] = (4.5e9, 7.5e9, 11.5e9),
+                 top_bc: str = "traction_free", density: float = 2700.0, mesh_scale: float = 1.0,
+                 ) -> tuple[Path, dict[str, object], dict[str, object], str]:
         engine_id = {
             ("fdm", "cpu"): "fdm_cpu_native_hpc", ("fdm", "gpu"): "fdm_cuda",
             ("fem", "cpu"): "fem_cpu_native", ("fem", "gpu"): "fem_native_gpu",
@@ -332,12 +340,16 @@ class G13SpectralEvidenceTests(unittest.TestCase):
         }
         out = root / "run.zarr"
         out.mkdir(parents=True)
-        (out / "metadata.json").write_text(json.dumps({"status": "completed", "execution_provenance": provenance}))
         plan: dict[str, object] = {
             "problem_meta": {"runtime_metadata": {"runtime_selection": {
                 "backend": backend, "device": device, "execution_precision": "double", "execution_mode": "strict",
             }}},
             "study": {"kind": kind},
+            "mechanical_bcs": [{"surface": "slab-b-id:z+", "kind": top_bc}],
+            "elasticity_modules": [{"density_kg_m3": density}],
+            "geometry_assets": {"fem_domain_mesh_asset": {"mesh": {
+                "mesh_name": root.name, "nodes": [[0.0, 0.0, mesh_scale]],
+            }}} if backend == "fem" else None,
         }
         if kind == "eigenmodes":
             plan["study"]["count"] = 2
@@ -417,6 +429,21 @@ class G13SpectralEvidenceTests(unittest.TestCase):
                 "response_sweep_v1_path": "response/magnetic_response_sweep.v1.json",
                 "response_sweep_v2_path": "response/magnetic_response_sweep.v2.json",
             }
+        import hashlib
+
+        canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        runtime = {"g13_spectral_input_sha256": hashlib.sha256(canonical.encode()).hexdigest()}
+        (out / "metadata.json").write_text(json.dumps({
+            "status": "completed", "execution_provenance": provenance,
+            "problem_meta": {"runtime_metadata": runtime},
+            "execution_plan": {"backend_plan": {
+                "mechanical_plan" if backend == "fem" else "elastodynamics": {
+                    "boundary_conditions": plan["mechanical_bcs"] if backend == "fem" else [
+                        {"object_id": "slab-b-id", "surface": "z+", "bc": plan["mechanical_bcs"][0]}
+                    ]
+                }
+            }},
+        }))
         fd = out / "frequency_domain"
         fd.mkdir()
         (fd / "manifest.v1.json").write_text(json.dumps(manifest))
@@ -494,6 +521,14 @@ class G13SpectralEvidenceTests(unittest.TestCase):
             wrong = self._publish_modes(out, immutable=True, kind="frequency_response")
             with self.assertRaisesRegex(ValueError, "producer"):
                 read_modes()
+            original = (out / "metadata.json").read_bytes()
+            different = json.loads(original)
+            different["problem_meta"]["runtime_metadata"]["producer_run_id"] = "run-unrelated"
+            (out / "metadata.json").write_text(json.dumps(different))
+            self._publish_modes(out, immutable=True)
+            with self.assertRaisesRegex(ValueError, "producer"):
+                read_modes()
+            (out / "metadata.json").write_bytes(original)
             current = self._publish_modes(out, immutable=True)
             self.assertNotEqual(wrong, current)
             (out / "metadata.json").write_bytes(b"stale")
@@ -514,6 +549,7 @@ class G13SpectralEvidenceTests(unittest.TestCase):
                 return self._fixture(
                     Path(directory) / name, backend="fem", device="cpu",
                     kind="frequency_response", frequencies=(frequency,),
+                    top_bc="traction_free" if name == "free" else "clamped",
                 )[:3]
 
             free = fixture("free")
@@ -531,10 +567,79 @@ class G13SpectralEvidenceTests(unittest.TestCase):
                 pair(free)
             with self.assertRaisesRegex(ValueError, "frequency"):
                 pair(fixture("shifted", 7.6e9))
+            # A second execution can be individually valid and still come from a different model.
+            other = self._fixture(
+                Path(directory) / "other", backend="fem", device="cpu", kind="frequency_response",
+                frequencies=(7.5e9,), top_bc="clamped", density=3900.0,
+            )
+            with self.assertRaisesRegex(ValueError, "elasticity_modules"):
+                pair(other[:3])
+            other_mesh = self._fixture(
+                Path(directory) / "mesh", backend="fem", device="cpu", kind="frequency_response",
+                frequencies=(7.5e9,), top_bc="clamped", mesh_scale=1.1,
+            )
+            with self.assertRaisesRegex(ValueError, "mesh"):
+                pair(other_mesh[:3])
+            with self.assertRaisesRegex(ValueError, "boundary"):
+                extract_spectral_response_pair(
+                    clamped, free, expected_engine="fem", expected_device="cpu", frequencies_hz=[7.5e9],
+                )
+            with self.assertRaisesRegex(ValueError, "input"):
+                extract_spectral_response_pair(
+                    (clamped[0], free[1], clamped[2]), (free[0], clamped[1], free[2]),
+                    expected_engine="fem", expected_device="cpu", frequencies_hz=[7.5e9],
+                )
+            meta = clamped[0] / "metadata.json"
+            original = meta.read_bytes()
+            mismatch = json.loads(original)
+            mismatch["execution_plan"]["backend_plan"]["mechanical_plan"]["boundary_conditions"][0]["kind"] = "traction_free"
+            meta.write_text(json.dumps(mismatch))
+            with self.assertRaisesRegex(ValueError, "boundary"):
+                pair(clamped)
+            meta.write_bytes(original)
             doc = clamped[0] / "response/magnetic_response_sweep.v2.json"
             doc.write_text(json.dumps({**json.loads(doc.read_bytes()), "interrupted": True}))
             with self.assertRaisesRegex(ValueError, "interrupted"):
                 pair(clamped)
+
+    def test_spectral_evidence_is_bound_to_the_actual_input(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        for kind in ("eigenmodes", "frequency_response"):
+            with self.subTest(kind=kind), TemporaryDirectory() as directory:
+                out, plan, summary, _ = self._fixture(Path(directory), backend="fem", device="cpu", kind=kind)
+
+                def verify():
+                    return extract_spectral_lane_and_receipt(
+                        out, summary, problem_ir=plan, expected_engine="fem", expected_device="cpu",
+                        spectral_kind=kind,
+                    )
+
+                verify()
+                plan["elasticity_modules"][0]["density_kg_m3"] = 3100.0
+                with self.assertRaisesRegex(ValueError, "input"):
+                    verify()
+                plan["elasticity_modules"][0]["density_kg_m3"] = 2700.0
+                evidence = json.loads((out / "metadata.json").read_bytes())
+                digest = evidence["problem_meta"]["runtime_metadata"].pop("g13_spectral_input_sha256")
+                self.assertEqual(verify()[1]["input_sha256"], digest)
+                (out / "metadata.json").write_text(json.dumps(evidence))
+                if kind == "eigenmodes":
+                    self._publish_modes(out)
+                with self.assertRaisesRegex(ValueError, "input"):
+                    verify()
+
+    def test_bound_spectral_input_is_stable_and_rejects_stale_digests(self) -> None:
+        from examples.validation._mechanical_run_evidence import bind_spectral_input
+
+        original = {"study": {"kind": "eigenmodes"}, "problem_meta": {"runtime_metadata": {}},
+                    "geometry_assets": {"nodes": [[0, 0, 0]]}}
+        bound = bind_spectral_input(original)
+        self.assertEqual(original["problem_meta"]["runtime_metadata"], {})
+        self.assertEqual(bound, bind_spectral_input(json.loads(json.dumps(bound, sort_keys=True))))
+        bound["geometry_assets"] = {"nodes": [[1, 0, 0]]}
+        with self.assertRaisesRegex(ValueError, "input"):
+            bind_spectral_input(bound)
 
     def test_spectral_override_is_limited_to_the_explicit_g13_call_sites(self) -> None:
         source = Path(__file__).parents[1] / "examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py"
