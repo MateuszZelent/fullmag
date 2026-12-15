@@ -40,16 +40,18 @@ interface PersistedUpdateStatusFile {
   finished_at?: string | null;
   target_sha?: string | null;
   failed_target_sha?: string | null;
+  build_rejected?: boolean;
   error?: string | null;
   backup_path?: string | null;
   scheduler_retry_at?: string;
 }
 
-function rolledBackCommit(status: PersistedUpdateStatusFile): string | null {
+function rejectedHubCommit(status: PersistedUpdateStatusFile): string | null {
+  // A slow backup can succeed on a later commit even with identical sources.
+  // Only a rollback or an explicit package rejection needs a new Hub diff.
+  if (status.state !== "rolled_back" && !(status.state === "failed" && status.build_rejected === true)) return null;
   const sha = status.failed_target_sha ?? status.target_sha;
-  return status.state === "rolled_back" && typeof sha === "string" && COMMIT_SHA_RE.test(sha)
-    ? sha.toLowerCase()
-    : null;
+  return typeof sha === "string" && COMMIT_SHA_RE.test(sha) ? sha.toLowerCase() : null;
 }
 
 function interruptedUpdateError(persisted: PersistedUpdateStatusFile): string {
@@ -188,7 +190,7 @@ export class HubUpdaterController {
   }
 
   getUpdateDiffBaseShas(): string[] {
-    return [this.getInstalledCommitSha(), rolledBackCommit(this.readPersistedStatus())].filter(
+    return [this.getInstalledCommitSha(), rejectedHubCommit(this.readPersistedStatus())].filter(
       (sha) => sha !== null,
     );
   }
@@ -346,16 +348,17 @@ export class HubUpdaterController {
       }
     }
 
-    // The installed-to-head diff still includes the rejected build after a rollback.
+    // The installed-to-head diff still includes the rejected build.
     // Require a second, complete comparison before automatically deploying again.
-    const rolledBackSha = rolledBackCommit(persisted);
-    if (autoUpdateEligible && remoteSha && rolledBackSha) {
-      const sinceRollback = this.store.getCommitDiff(rolledBackSha, remoteSha);
+    const rejectedSha = rejectedHubCommit(persisted);
+    if (autoUpdateEligible && remoteSha && rejectedSha) {
+      const sinceRejection = this.store.getCommitDiff(rejectedSha, remoteSha);
       autoUpdateEligible =
-        sinceRollback?.status === "ahead" &&
-        findImpactingFiles(sinceRollback.changed_files, HUB_WATCH_PATHS).length > 0;
+        sinceRejection?.status === "ahead" &&
+        findImpactingFiles(sinceRejection.changed_files, HUB_WATCH_PATHS).length > 0;
       if (!autoUpdateEligible) {
-        updateReason = `Po wycofaniu wersji ${rolledBackSha.slice(0, 8)} Hub czeka na potwierdzoną zmianę w testlab/. Możesz ponowić aktualizację ręcznie.`;
+        const reason = persisted.state === "rolled_back" ? "Po wycofaniu" : "Po błędzie budowania";
+        updateReason = `${reason} wersji ${rejectedSha.slice(0, 8)} Hub czeka na potwierdzoną zmianę w testlab/. Możesz ponowić aktualizację ręcznie.`;
       }
     }
 
@@ -509,7 +512,7 @@ export class HubUpdaterController {
   /**
    * Called after each completed remote sync cycle. Triggers automatic Hub self-update ONLY when:
    * - updater is supported and auto_update_enabled is explicitly turned on by admin,
-   * - the target branch has testlab changes since installation and any last rollback,
+   * - the target branch has testlab changes since installation and any rejected build,
    * - no update is currently running,
    * - queue is idle (when auto_update_only_when_idle=true),
    * - this exact target SHA has not already failed/rolled back (prevents retry loops).

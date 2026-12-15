@@ -531,6 +531,22 @@ function Confirm-StagedHub([string]$Path) {
         @(Get-ChildItem -LiteralPath $scope -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) {
         throw "Staged Hub contains missing or non-portable npm workspace packages."
     }
+}
+
+function Invoke-HubPackageBuild([string]$Path) {
+    # Only a compiler or packaging failure rejects this source tree. Downloads,
+    # npm ci, NTFS permissions and the rollback reserve can recover independently.
+    $script:BuildRejected = $false
+    try {
+        Invoke-NativeChecked { & $npmCmd run build } "npm run build in app-next failed" | Out-Null
+        Confirm-StagedHub -Path $Path
+    } catch {
+        $script:BuildRejected = $true
+        throw
+    }
+}
+
+function Reset-HubStagingPermissions([string]$Path) {
     # Normalize ACLs in staging while the current Hub is still serving.
     Invoke-NativeChecked {
         & icacls $Path /reset /T /C /Q /L
@@ -949,6 +965,7 @@ function Save-UpdateStatus([string]$State, [string]$ErrorText = $null, [bool]$Fi
         finished_at       = if ($Finished) { $nowIso } else { $null }
         target_sha        = $script:TargetSha
         failed_target_sha = $script:FailedTargetSha
+        build_rejected    = $State -eq "failed" -and $script:BuildRejected
         error             = $ErrorText
         backup_path       = $script:BackupPath
     }
@@ -999,6 +1016,7 @@ try {
     $script:BackupPath = $null
     $script:ActiveZipPath = $null
     $script:RollbackVerified = $false
+    $script:BuildRejected = $false
     $script:StagingCreated = $false
     $script:FailedTargetSha = if ($existingStatus -and $existingStatus.failed_target_sha) { [string]$existingStatus.failed_target_sha } else { $null }
 
@@ -1176,14 +1194,14 @@ try {
         Write-UpdaterLog "npm ci finished in $([Math]::Round($ciWatch.Elapsed.TotalSeconds, 1))s; starting npm run build..."
         Save-UpdateStatus -State "building"
         $buildWatch = [System.Diagnostics.Stopwatch]::StartNew()
-        Invoke-NativeChecked { & $npmCmd run build } "npm run build in app-next failed" | Out-Null
+        Invoke-HubPackageBuild -Path $appNextDir
         $buildWatch.Stop()
         Write-UpdaterLog "npm run build finished in $([Math]::Round($buildWatch.Elapsed.TotalSeconds, 1))s."
     } finally {
         Pop-Location
     }
 
-    Confirm-StagedHub -Path $appNextDir
+    Reset-HubStagingPermissions -Path $appNextDir
 
     $buildStamp = [ordered]@{
         commit_sha          = $targetSha
