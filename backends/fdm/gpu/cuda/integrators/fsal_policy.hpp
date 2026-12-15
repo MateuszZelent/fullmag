@@ -3,6 +3,7 @@
 
 #include "context.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -202,7 +203,7 @@ inline void context_stage_pending_fsal(Context &ctx, double dt) {
     }
     ctx.fsal_pending = true;
     ctx.pending_fsal_accepted_state_revision = ctx.accepted_state_revision + 1;
-    ctx.pending_fsal_accepted_time_bits = fsal_double_bits(ctx.current_time + dt);
+    ctx.pending_fsal_accepted_time_bits = fsal_double_bits(ctx.pending_time);
     ctx.pending_fsal_accepted_dt_bits = fsal_double_bits(dt);
     ctx.pending_fsal_source_revision = ctx.rhs_source_revision;
     ctx.pending_fsal_field_revision = ctx.rhs_field_revision;
@@ -213,10 +214,29 @@ inline void context_stage_pending_fsal(Context &ctx, double dt) {
     ctx.pending_fsal_precision_identity = static_cast<uint32_t>(ctx.precision) + 1;
 }
 
+// Endpoint RHS evaluations and FSAL publication must refer to the same
+// representable instant. Only a committed fixed step advances the grid.
+inline double context_step_end_time(
+    const Context &ctx, double start, double dt, Context::MechanicalGrid *pending = nullptr)
+{
+    if (ctx.adaptive_enabled || !(ctx.has_magnetoelastic || ctx.has_elastodynamics_v1)) {
+        return start + dt;
+    }
+    auto grid = ctx.mechanical_grid;
+    if (dt != grid.dt || start != std::fma(static_cast<double>(grid.steps), dt, grid.origin)) {
+        grid = {start, dt, 0};
+    }
+    ++grid.steps;
+    const double end = std::fma(static_cast<double>(grid.steps), dt, grid.origin);
+    if (pending) *pending = grid;
+    return end > start && std::isfinite(end) ? end : start + dt;
+}
+
 inline void context_stage_accepted_step(Context &ctx, double dt) {
     ctx.accepted_step_pending = true;
     ctx.pending_step_count = ctx.step_count + 1;
-    ctx.pending_time = ctx.current_time + dt;
+    ctx.pending_time = context_step_end_time(
+        ctx, ctx.current_time, dt, &ctx.pending_mechanical_grid);
     ctx.pending_dt = dt;
 }
 
@@ -256,6 +276,9 @@ inline void context_commit_accepted_step(Context &ctx) {
     if (!ctx.accepted_step_pending) return;
     ctx.step_count = ctx.pending_step_count;
     ctx.current_time = ctx.pending_time;
+    if (!ctx.adaptive_enabled && (ctx.has_magnetoelastic || ctx.has_elastodynamics_v1)) {
+        ctx.mechanical_grid = ctx.pending_mechanical_grid;
+    }
     ctx.current_dt = ctx.pending_dt;
     ++ctx.accepted_step_index;
     ++ctx.accepted_state_revision;

@@ -1053,8 +1053,8 @@ static void launch_coupled_dp45_step_fp64(
             static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
             n, dt, A61, A62, A63, A64, A65);
         if (!advance_stage_mechanics(C[4], C[5], dt)) return;
-        if (!is_quasistatic && !refresh_h_mel_for_current_m(step_start_time + dt)) return;
-        if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha, step_start_time + dt, 6, true, stream)) return;
+        if (!is_quasistatic && !refresh_h_mel_for_current_m(context_step_end_time(ctx, step_start_time, dt))) return;
+        if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha, context_step_end_time(ctx, step_start_time, dt), 6, true, stream)) return;
         if (abort_step_from_tmp(ctx)) return;
 
         if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_hermite_m1, stream) ||
@@ -1082,7 +1082,7 @@ static void launch_coupled_dp45_step_fp64(
             ? ws->adaptive_u_rtol
             : std::max(ctx.adaptive_rtol, std::max(ctx.adaptive_atol, 1.0e-12));
         if (is_quasistatic) {
-            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, stream)) return;
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, context_step_end_time(ctx, step_start_time, dt), false, stream)) return;
         } else {
             if (!elastodynamics::elasto_advance_hermite_corrector_on_stages(
                     ctx, step_start_time, dt, C, 6u,
@@ -1091,11 +1091,11 @@ static void launch_coupled_dp45_step_fp64(
                     atol_u, rtol_u, eta_u, stream)) {
                 return;
             }
-            if (!refresh_h_mel_for_current_m(step_start_time + dt)) return;
+            if (!refresh_h_mel_for_current_m(context_step_end_time(ctx, step_start_time, dt))) return;
         }
 
         /* Stage 7 (FSAL): k7 = f(t + dt, m_next, mech_corr) */
-        if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha, step_start_time + dt, 7, true, stream)) return;
+        if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha, context_step_end_time(ctx, step_start_time, dt), 7, true, stream)) return;
         if (abort_step_from_tmp(ctx)) return;
 
         double dt_next = dt;
@@ -1350,7 +1350,7 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
             n, dt, A61, A62, A63, A64, A65, nullptr);
         if (!compute_rhs_into(ctx, ctx.k6, n, grid, gamma_bar, alpha,
-                              step_start_time + dt, 6)) return;
+                              context_step_end_time(ctx, step_start_time, dt), 6)) return;
         if (abort_step_from_tmp(ctx)) return;
 
         // 5th-order solution: y5 = m0 + dt*(B1*k1 + B3*k3 + B4*k4 + B5*k5 + B6*k6)
@@ -1368,7 +1368,7 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (!ctx.adaptive_enabled) {
             if (context_can_stage_fsal(ctx) || ctx.gpu_transport_rhs.active) {
                 if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                                      step_start_time + dt, 7)) return;
+                                      context_step_end_time(ctx, step_start_time, dt), 7)) return;
                 if (abort_step_from_tmp(ctx)) return;
                 launch_project_frozen_fp64(ctx, nullptr);
                 context_stage_fsal_accepted_step(ctx, dt);
@@ -1394,7 +1394,7 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         // Stage 7 (FSAL): compute k7 = RHS(y5) — this becomes k1 for next step
         if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                              step_start_time + dt, 7)) return;
+                              context_step_end_time(ctx, step_start_time, dt), 7)) return;
         if (abort_step_from_tmp(ctx)) return;
 
         // Error estimate

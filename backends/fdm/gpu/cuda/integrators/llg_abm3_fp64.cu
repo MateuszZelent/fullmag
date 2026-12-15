@@ -281,7 +281,7 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         // k2 = RHS(m_pred)
         if (!compute_abm3_rhs_fp64(
                 ctx, ctx.h_ex, n, grid, gamma_bar, alpha,
-                step_start_time + dt, 2, SlonczewskiEventLimit::LeftLimit)) return;
+                context_step_end_time(ctx, step_start_time, dt), 2, SlonczewskiEventLimit::LeftLimit)) return;
 
         // Corrector: m_new = normalize(m_orig + 0.5·dt·(k1 + k2))
         heun_corrector_fp64_kernel<<<grid, 256>>>(
@@ -305,7 +305,7 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         // and ctx.work stay valid for endpoint_field_cache & diagnostics.
         if (!compute_abm3_rhs_fp64(
                 ctx, ctx.k1, n, grid, gamma_bar, alpha,
-                step_start_time + dt, 3, SlonczewskiEventLimit::RightLimit,
+                context_step_end_time(ctx, step_start_time, dt), 3, SlonczewskiEventLimit::RightLimit,
                 GpuTransportStageRole::EndpointCandidate)) return;
 
         context_stage_accepted_step(ctx, dt);
@@ -350,7 +350,7 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     // Evaluate RHS at predicted point (the ONLY new RHS eval)
     if (!compute_abm3_rhs_fp64(
             ctx, ctx.k1, n, grid, gamma_bar, alpha,
-            step_start_time + dt, 1, SlonczewskiEventLimit::LeftLimit)) return;
+            context_step_end_time(ctx, step_start_time, dt), 1, SlonczewskiEventLimit::LeftLimit)) return;
 
     // AM3 corrector: m = normalize(m_orig + dt·(5/12·f* + 8/12·f_n - 1/12·f_{n-1}))
     abm3_corrector_kernel<<<grid, 256>>>(
@@ -377,7 +377,7 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     // ctx.h_ex, ctx.h_demag, and ctx.work for endpoint_field_cache).
     if (!compute_abm3_rhs_fp64(
             ctx, ctx.k1, n, grid, gamma_bar, alpha,
-            step_start_time + dt, 2, SlonczewskiEventLimit::RightLimit,
+            context_step_end_time(ctx, step_start_time, dt), 2, SlonczewskiEventLimit::RightLimit,
             GpuTransportStageRole::EndpointCandidate)) return;
 
     context_stage_accepted_step(ctx, dt);

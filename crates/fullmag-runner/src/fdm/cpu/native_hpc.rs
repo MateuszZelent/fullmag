@@ -2941,9 +2941,10 @@ mod native_impl {
         let mut m = initial_magnetization.clone();
         let start_time = state.time_seconds;
         let mut field_schedules = collect_field_schedules(outputs, start_time);
-        artifacts.start_field_schedule(start_time, FieldScheduleClock::Mechanics)?;
+        artifacts.start_field_schedule(start_time, FieldScheduleClock::Mechanics(start_time))?;
         let mut steps: Vec<StepStats> = Vec::new();
         let mut step_count = 0u64;
+        let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
         let mut last_dt = 0.0_f64;
 
         let eval_coupled = |m_eval: &[Vector3],
@@ -3380,7 +3381,7 @@ mod native_impl {
 
             let mut due0 = Vec::new();
             for sched in &mut field_schedules {
-                if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                if FieldScheduleClock::Mechanics(start_time).advance_autosave_if_due(
                     &mut sched.next_time, sched.every_seconds, state.time_seconds,
                 ) {
                     due0.push(sched.name.clone());
@@ -3741,7 +3742,11 @@ mod native_impl {
                     IntegratorChoice::Abm3 => unreachable!(),
                 }
 
-                state.time_seconds = next_time;
+                state.time_seconds = if plan.adaptive_timestep.is_none() {
+                    mechanical_grid.advance(t0, h, next_time, target_end)
+                } else {
+                    next_time
+                };
                 step_count += 1;
                 last_dt = h;
                 let wall_ns = wall_t.elapsed().as_nanos() as u64;
@@ -3768,7 +3773,7 @@ mod native_impl {
 
                 let mut due = Vec::new();
                 for sched in &mut field_schedules {
-                    if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                    if FieldScheduleClock::Mechanics(start_time).advance_autosave_if_due(
                         &mut sched.next_time, sched.every_seconds, state.time_seconds,
                     ) {
                         due.push(sched.name.clone());
@@ -4137,9 +4142,10 @@ mod native_impl {
             ArtifactRecorder::in_memory(initial_provenance)
         };
         let mut field_schedules = collect_field_schedules(outputs, start_time);
-        artifacts.start_field_schedule(start_time, FieldScheduleClock::Mechanics)?;
+        artifacts.start_field_schedule(start_time, FieldScheduleClock::Mechanics(start_time))?;
         let mut steps: Vec<StepStats> = Vec::new();
         let mut step_count = 0u64;
+        let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
         let mut last_dt = 0.0_f64;
 
         if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
@@ -4402,7 +4408,7 @@ mod native_impl {
 
         let mut due0 = Vec::new();
         for sched in &mut field_schedules {
-            if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+            if FieldScheduleClock::Mechanics(start_time).advance_autosave_if_due(
                 &mut sched.next_time, sched.every_seconds, cur_time,
             ) {
                 due0.push(sched.name.clone());
@@ -4742,7 +4748,7 @@ mod native_impl {
                 IntegratorChoice::Abm3 => unreachable!(),
             }
 
-            cur_time = next_time;
+            cur_time = mechanical_grid.advance(t0, h, next_time, target_end);
             step_count += 1;
             last_dt = h;
             let wall_ns = wall_t.elapsed().as_nanos() as u64;
@@ -4796,7 +4802,7 @@ mod native_impl {
 
             let mut due = Vec::new();
             for sched in &mut field_schedules {
-                if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                if FieldScheduleClock::Mechanics(start_time).advance_autosave_if_due(
                     &mut sched.next_time, sched.every_seconds, cur_time,
                 ) {
                     due.push(sched.name.clone());

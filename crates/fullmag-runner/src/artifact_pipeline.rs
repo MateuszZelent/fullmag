@@ -1208,7 +1208,9 @@ impl StageAutosaveWriter {
 }
 
 struct StageAutosaveRuntime {
+    // CUDA can schedule fields relative to a nonzero published table origin.
     field_clock: FieldScheduleClock,
+    table_clock: FieldScheduleClock,
     state: AutosaveTargetState,
     writer: StageAutosaveWriter,
     table: Option<TableStore>,
@@ -1292,6 +1294,7 @@ impl StageAutosaveRuntime {
             table,
             fields,
             field_clock: FieldScheduleClock::Solver,
+            table_clock: FieldScheduleClock::Solver,
             relaxation_clock,
             last_stats: None,
             completion_target: None,
@@ -1320,7 +1323,7 @@ impl StageAutosaveRuntime {
         let Some(table) = self.table.as_mut() else {
             return Ok(());
         };
-        if !table.append_if_due_on_clock(stats, self.field_clock)? {
+        if !table.append_if_due_on_clock(stats, self.table_clock)? {
             return Ok(());
         }
         let values = table
@@ -2568,7 +2571,8 @@ fn writer_loop(
         match job {
             ArtifactJob::FieldScheduleStart { origin_s, clock } => {
                 if let Some(runtime) = stage_autosave.as_mut() {
-                    runtime.field_clock = clock;
+                    runtime.field_clock = clock.at_origin(origin_s);
+                    runtime.table_clock = clock;
                     for cadence in runtime.fields.values_mut() {
                         cadence.next_time_s = origin_s;
                     }
@@ -4565,7 +4569,7 @@ mod tests {
         let period = 1e-18;
         let mut runtime = StageAutosaveRuntime::new(output.path(), physical_field_autosave_config(period))
             .expect("start autosave");
-        runtime.field_clock = FieldScheduleClock::Mechanics;
+        runtime.field_clock = FieldScheduleClock::Mechanics(0.0);
         for (step, time) in [(0, 0.0), (0, 0.0), (1, period), (1, period)] {
             runtime
                 .append_field_values("m", step, time, period, time, &[0.0, 0.0, 1.0])
@@ -4593,10 +4597,10 @@ mod tests {
             (FieldArtifactStorage::Zarr, None),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
-            (FieldArtifactStorage::Json, Some(FieldScheduleClock::Mechanics)),
-            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Mechanics)),
+            (FieldArtifactStorage::Json, Some(FieldScheduleClock::Mechanics(origin))),
+            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Mechanics(origin))),
         ] {
-            let due = if absolute_clock == Some(FieldScheduleClock::Mechanics) {
+            let due = if absolute_clock == Some(FieldScheduleClock::Mechanics(origin)) {
                 period
             } else {
                 due

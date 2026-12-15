@@ -2839,7 +2839,7 @@ fn execute_pure_elastic_native_fem(
     for sched in &mut field_schedules {
         sched.next_time = start_time_s;
     }
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::Mechanics)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::Mechanics(start_time_s))?;
     let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
     let mut steps = Vec::new();
     let wall_start = std::time::Instant::now();
@@ -2896,7 +2896,7 @@ fn execute_pure_elastic_native_fem(
         steps.push(stats0);
         let mut due_init = Vec::new();
         for (idx, sched) in field_schedules.iter_mut().enumerate() {
-            if crate::schedules::FieldScheduleClock::Mechanics.advance_autosave_if_due(
+            if crate::schedules::FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
                 &mut sched.next_time, sched.every_seconds, start_time_s,
             ) {
                 due_init.push(sched.name.clone());
@@ -2915,12 +2915,13 @@ fn execute_pure_elastic_native_fem(
 
         let mut t = start_time_s;
         let mut step_count = 0u64;
+        let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
         let mut last_dt = dt_nominal;
         while let Some((dt_step, next_time)) =
             crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)?
         {
             backend.step_mech_only(t, dt_step)?;
-            t = next_time;
+            t = mechanical_grid.advance(t, dt_step, next_time, end_time_s);
             step_count += 1;
             last_dt = dt_step;
 
@@ -2930,7 +2931,7 @@ fn execute_pure_elastic_native_fem(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                if crate::schedules::FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                if crate::schedules::FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
                     &mut sched.next_time, sched.every_seconds, t,
                 ) {
                     due_names.push(sched.name.clone());
@@ -4639,7 +4640,7 @@ fn execute_native_fem(
         ArtifactRecorder::in_memory(provenance.clone())
     };
     let clock = FieldScheduleClock::for_fem(plan);
-    if clock == FieldScheduleClock::Mechanics {
+    if clock.is_mechanical() {
         artifacts.start_field_schedule(plan.time_stage.start_time_s, clock)?;
     }
     artifacts.track_fem_field_samples(field_schedules.iter().map(|schedule| schedule.name.as_str()));

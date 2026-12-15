@@ -908,6 +908,11 @@ struct Context {
     uint64_t pending_fsal_projection_policy_identity = 0;
     uint32_t pending_fsal_integrator_identity = 0;
     uint32_t pending_fsal_precision_identity = 0;
+    struct MechanicalGrid {
+        double origin = 0.0;
+        double dt = 0.0;
+        uint64_t steps = 0;
+    } mechanical_grid, pending_mechanical_grid, gpu_transport_pre_step_mechanical_grid;
     bool accepted_step_pending = false;
     uint64_t pending_step_count = 0;
     double pending_time = 0.0;

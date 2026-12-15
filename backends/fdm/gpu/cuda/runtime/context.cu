@@ -3692,6 +3692,7 @@ static void capture_pre_step_metadata(Context &ctx) {
     ctx.gpu_transport_pre_step_accepted_step_index = ctx.accepted_step_index;
     ctx.gpu_transport_pre_step_accepted_state_revision = ctx.accepted_state_revision;
     ctx.gpu_transport_pre_step_current_time = ctx.current_time;
+    ctx.gpu_transport_pre_step_mechanical_grid = ctx.mechanical_grid;
     ctx.gpu_transport_pre_step_current_dt = ctx.current_dt;
     ctx.gpu_transport_pre_step_adaptive_has_previous_error =
         ctx.adaptive_has_previous_error;
@@ -3705,6 +3706,7 @@ static void restore_pre_step_metadata(Context &ctx) {
     ctx.accepted_step_index = ctx.gpu_transport_pre_step_accepted_step_index;
     ctx.accepted_state_revision = ctx.gpu_transport_pre_step_accepted_state_revision;
     ctx.current_time = ctx.gpu_transport_pre_step_current_time;
+    ctx.mechanical_grid = ctx.gpu_transport_pre_step_mechanical_grid;
     ctx.current_dt = ctx.gpu_transport_pre_step_current_dt;
     ctx.trial_dt = 0.0;
     ctx.fsal_valid = false;

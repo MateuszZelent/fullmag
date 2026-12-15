@@ -1778,8 +1778,8 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
     }
 
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
-    let output_clock = FieldScheduleClock::for_fdm(plan);
-    let mechanical_clock = output_clock == FieldScheduleClock::Mechanics;
+    let output_clock = FieldScheduleClock::for_fdm(plan).at_origin(plan.time_stage.start_time_s);
+    let mechanical_clock = output_clock.is_mechanical();
     let stage_end_time_s = if mechanical_clock {
         crate::schedules::mechanical_stage_end(
             plan.time_stage.start_time_s, until_seconds, plan.relaxation.is_some(),
@@ -2057,6 +2057,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
     let mut last_solver_dt = resume_previous_timestep.unwrap_or(0.0);
     let mut steps: Vec<StepStats> = Vec::new();
     let mut step_count: u64 = resume_step_count.unwrap_or(0);
+    let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
     let mut cpu_rejected_attempt_count = 0u64;
     let mut cpu_rollback_count = 0u64;
     let mut accepted_state_publication_count = 0u64;
@@ -2960,6 +2961,13 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                             let endpoint = crate::schedules::accepted_mechanical_time(
                                 step_start_time_s, report.time_seconds, report.dt_used, stage_end_time_s,
                             )?;
+                            let endpoint = if plan.fixed_timestep == Some(report.dt_used) {
+                                mechanical_grid.advance(
+                                    step_start_time_s, report.dt_used, endpoint, stage_end_time_s,
+                                )
+                            } else {
+                                endpoint
+                            };
                             report.time_seconds = endpoint;
                             state.time_seconds = endpoint;
                             if let Some(soa) = state_soa.as_mut() {
@@ -4157,7 +4165,7 @@ fn fdm_step_evaluation_request(
     scalar_schedules: &[OutputSchedule],
     live: Option<&LiveStepConsumer>,
 ) -> EvaluationRequest {
-    let clock = FieldScheduleClock::for_fdm(plan);
+    let clock = FieldScheduleClock::for_fdm(plan).at_origin(plan.time_stage.start_time_s);
     let scalar_output_due = scalar_schedules
         .iter()
         .any(|schedule| clock.output_due(schedule, predicted_time));
@@ -4677,7 +4685,9 @@ fn record_due_outputs_with_extra_fields_and_vortex(
     vortex_cfg: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
 ) -> Result<FieldCopyMetrics, RunError> {
     let mut copy_metrics = FieldCopyMetrics::default();
-    let clock = plan.map(FieldScheduleClock::for_fdm).unwrap_or_else(|| {
+    let clock = plan.map(|plan| {
+        FieldScheduleClock::for_fdm(plan).at_origin(plan.time_stage.start_time_s)
+    }).unwrap_or_else(|| {
         FieldScheduleClock::for_mechanics(problem.terms.magnetoelastic.is_some())
     });
     let scalar_due = force_initial_scalar || scalar_schedules
@@ -4695,7 +4705,7 @@ fn record_due_outputs_with_extra_fields_and_vortex(
                 && schedule
                     .last_sampled_time
                     .is_some_and(|sampled_time| match clock {
-                        FieldScheduleClock::Mechanics => sampled_time == state.time_seconds,
+                        FieldScheduleClock::Mechanics(_) => sampled_time == state.time_seconds,
                         FieldScheduleClock::Solver => same_time(sampled_time, state.time_seconds),
                     })
         });

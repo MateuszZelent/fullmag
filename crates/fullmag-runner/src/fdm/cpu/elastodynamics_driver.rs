@@ -910,9 +910,10 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
 
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time);
-    artifacts.start_field_schedule(start_time, FieldScheduleClock::Mechanics)?;
+    artifacts.start_field_schedule(start_time, FieldScheduleClock::Mechanics(start_time))?;
     let mut steps: Vec<StepStats> = Vec::new();
     let mut step_count = 0u64;
+    let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
     let mut last_dt = 0.0_f64;
     let mut last_piezo_scalars: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0);
 
@@ -1231,7 +1232,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
 
         let mut init_due = Vec::new();
         for sched in &mut field_schedules {
-            if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+            if FieldScheduleClock::Mechanics(start_time).advance_autosave_if_due(
                 &mut sched.next_time, sched.every_seconds, state.time_seconds,
             ) {
                 init_due.push(sched.name.clone());
@@ -1758,7 +1759,11 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 }
             }
 
-            state.time_seconds = next_time;
+            state.time_seconds = if plan.adaptive_timestep.is_none() {
+                mechanical_grid.advance(t0, dt_step, next_time, target_end_time)
+            } else {
+                next_time
+            };
             state.set_magnetization(m.clone()).map_err(|e| RunError {
                 message: format!("updating magnetization at step {step_count}: {e}"),
             })?;
@@ -1814,7 +1819,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             // Non-mutating due field snapshots (P0.1 save-list invariant!)
             let mut due_names = Vec::new();
             for sched in &mut field_schedules {
-                if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                if FieldScheduleClock::Mechanics(start_time).advance_autosave_if_due(
                     &mut sched.next_time, sched.every_seconds, state.time_seconds,
                 ) {
                     due_names.push(sched.name.clone());
@@ -1951,7 +1956,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
     let mut mech_state = mech_engine.initial_state();
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_simple_field_schedules(outputs, start_time_s);
-    artifacts.start_field_schedule(start_time_s, FieldScheduleClock::Mechanics)?;
+    artifacts.start_field_schedule(start_time_s, FieldScheduleClock::Mechanics(start_time_s))?;
     let mut steps = Vec::new();
     let wall_start = Instant::now();
 
@@ -2080,7 +2085,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
         let mut due_init = Vec::new();
         for (idx, sched) in field_schedules.iter_mut().enumerate() {
-            if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+            if FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
                 &mut sched.next_time, sched.every_seconds, start_time_s,
             ) {
                 due_init.push(sched.name.clone());
@@ -2100,6 +2105,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
 
         let mut t = start_time_s;
         let mut step_count = 0u64;
+        let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
         let mut last_dt = dt_nominal;
         while let Some((dt_step, next_time)) =
             crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)?
@@ -2109,7 +2115,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
                 .map_err(|e| RunError {
                     message: format!("FDM CPU elastic_only step failed at t={t:.3e}: {e}"),
                 })?;
-            t = next_time;
+            t = mechanical_grid.advance(t, dt_step, next_time, end_time_s);
             step_count += 1;
             last_dt = dt_step;
 
@@ -2127,7 +2133,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                if FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                if FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
                     &mut sched.next_time, sched.every_seconds, t,
                 ) {
                     due_names.push(sched.name.clone());

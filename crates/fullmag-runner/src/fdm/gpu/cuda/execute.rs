@@ -1119,7 +1119,7 @@ fn append_solved_antenna_drive_events(
 #[cfg(feature = "cuda")]
 fn cuda_drive_event_tolerance(plan: &FdmPlanIR) -> f64 {
     if plan.slonczewski_time_expression.is_some()
-        || FieldScheduleClock::for_fdm(plan) == FieldScheduleClock::Mechanics
+        || FieldScheduleClock::for_fdm(plan).is_mechanical()
     {
         0.0
     } else {
@@ -1513,7 +1513,7 @@ fn execute_pure_elastic_fdm_gpu(
     };
     let start_time_s = plan.time_stage.start_time_s;
     let mut field_schedules = collect_field_schedules(outputs)?;
-    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::Mechanics)?;
+    artifacts.start_field_schedule(start_time_s, crate::schedules::FieldScheduleClock::Mechanics(start_time_s))?;
     for sched in &mut field_schedules {
         sched.next_time = start_time_s;
     }
@@ -1608,7 +1608,7 @@ fn execute_pure_elastic_fdm_gpu(
         steps.push(stats0);
         let mut due_init = Vec::new();
         for (idx, sched) in field_schedules.iter_mut().enumerate() {
-            if crate::schedules::FieldScheduleClock::Mechanics.advance_autosave_if_due(
+            if crate::schedules::FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
                 &mut sched.next_time, sched.every_seconds, start_time_s,
             ) {
                 due_init.push(sched.name.clone());
@@ -1627,12 +1627,13 @@ fn execute_pure_elastic_fdm_gpu(
 
         let mut t = start_time_s;
         let mut step_count = 0u64;
+        let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
         let mut last_dt = dt_nominal;
         while let Some((dt_step, next_time)) =
             crate::schedules::next_elastic_step(t, end_time_s, dt_nominal)?
         {
             backend.step_mech_only(t, dt_step)?;
-            t = next_time;
+            t = mechanical_grid.advance(t, dt_step, next_time, end_time_s);
             step_count += 1;
             last_dt = dt_step;
 
@@ -1648,7 +1649,7 @@ fn execute_pure_elastic_fdm_gpu(
 
             let mut due_names = Vec::new();
             for (idx, sched) in field_schedules.iter_mut().enumerate() {
-                if crate::schedules::FieldScheduleClock::Mechanics.advance_autosave_if_due(
+                if crate::schedules::FieldScheduleClock::Mechanics(start_time_s).advance_autosave_if_due(
                     &mut sched.next_time, sched.every_seconds, t,
                 ) {
                     due_names.push(sched.name.clone());
@@ -1987,7 +1988,7 @@ fn execute_cuda_fdm_impl(
 ) -> Result<ExecutedRun, RunError> {
     let static_probe = crate::static_field_probe::check_horizon(&plan.time_stage, until_seconds)?;
     let output_clock = FieldScheduleClock::for_fdm(plan);
-    if output_clock == FieldScheduleClock::Mechanics {
+    if output_clock.is_mechanical() {
         crate::schedules::mechanical_stage_end(
             super::canonical_fdm_publication_time(plan, 0.0),
             until_seconds,
@@ -2497,9 +2498,11 @@ fn execute_cuda_fdm_impl(
     let mut last_policy_snapshot_step: Option<u64> = Some(current_stats.step);
     let mut last_full_snapshot_step: Option<u64> =
         initial_stats_full.then_some(current_stats.step);
-    if output_clock == FieldScheduleClock::Mechanics {
+    if output_clock.is_mechanical() {
         // Field jobs carry the CUDA solver clock separately from their published time.
-        artifacts.start_field_schedule(current_time, output_clock)?;
+        artifacts.start_field_schedule(
+            current_time, output_clock.at_origin(super::canonical_fdm_publication_time(plan, current_time)),
+        )?;
     }
     capture_initial_cuda_fields(
         &backend,
@@ -2629,7 +2632,7 @@ fn execute_cuda_fdm_impl(
         while current_time < until_seconds {
             let reached_end = match output_clock {
                 // Only an accepted step can round to a mechanical endpoint.
-                FieldScheduleClock::Mechanics => false,
+                FieldScheduleClock::Mechanics(_) => false,
                 FieldScheduleClock::Solver if use_adaptive_batch => is_due(current_time, until_seconds),
                 FieldScheduleClock::Solver => current_time > 0.0 && until_seconds - current_time
                     <= (until_seconds.abs() * 1.0e-12).min(OUTPUT_TIME_TOLERANCE),
@@ -2652,7 +2655,7 @@ fn execute_cuda_fdm_impl(
                     target_time,
                     &drive_event_schedule,
                 );
-                let batch = if output_clock == FieldScheduleClock::Mechanics {
+                let batch = if output_clock.is_mechanical() {
                     let policy = plan.adaptive_timestep.as_ref().expect("adaptive batch policy");
                     // Eligibility excludes dynamic drives. Use the deadline to
                     // limit the number of advances, never to shorten an RK step.
@@ -2678,7 +2681,7 @@ fn execute_cuda_fdm_impl(
                 let terminal = *batch
                     .last()
                     .expect("native batch is validated as non-empty");
-                if output_clock == FieldScheduleClock::Mechanics && plan.time_stage.start_time_s != 0.0 {
+                if output_clock.is_mechanical() && plan.time_stage.start_time_s != 0.0 {
                     let mut previous = current_time;
                     for step in &batch {
                         check_mechanical_publication_time(plan, previous, step.time)?;
@@ -2697,7 +2700,7 @@ fn execute_cuda_fdm_impl(
                     continue;
                 }
                 let mut stats = backend.snapshot_step_stats(plan.grid.cells)?;
-                if output_clock == FieldScheduleClock::Mechanics {
+                if output_clock.is_mechanical() {
                     stats.time = current_time;
                 }
                 stats.error_estimate = Some(terminal.normalized_error);
@@ -2839,7 +2842,7 @@ fn execute_cuda_fdm_impl(
             prev_fsal_saved = fsal_saved_now;
             any_fsal_reused |= step_fsal_reused;
             stats.fsal_reused = step_fsal_reused;
-            if output_clock == FieldScheduleClock::Mechanics {
+            if output_clock.is_mechanical() {
                 stats.time = crate::schedules::accepted_mechanical_time(
                     current_time, stats.time, stats.dt, until_seconds,
                 )?;
@@ -2900,7 +2903,7 @@ fn execute_cuda_fdm_impl(
                 CudaStepStatsSnapshotPlan::None => {}
             }
             // A native snapshot must not undo mechanical stage-end rounding.
-            if output_clock == FieldScheduleClock::Mechanics {
+            if output_clock.is_mechanical() {
                 stats.time = accepted_time;
             }
             let step_stats_observed = !matches!(
@@ -3276,7 +3279,7 @@ fn execute_cuda_fdm_impl(
             } else {
                 backend.snapshot_step_stats(plan.grid.cells)?
             };
-            if output_clock == FieldScheduleClock::Mechanics && !direct_minimizer_ran {
+            if output_clock.is_mechanical() && !direct_minimizer_ran {
                 final_stats.time = current_time;
             }
             ensure_single_object_scalars(&mut final_stats, "free");
@@ -4245,7 +4248,7 @@ mod adaptive_batch_tests {
 
     #[test]
     fn mechanical_batch_keeps_the_native_clock_between_observations() {
-        let clock = FieldScheduleClock::Mechanics;
+        let clock = FieldScheduleClock::Mechanics(0.0);
         let target = 1.0e-22_f64;
         let end = 2.0 * target;
         let native = target.next_up();
@@ -4353,7 +4356,7 @@ mod adaptive_batch_tests {
         assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, short_end, short_end, 64), 2);
         assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 2.5 * h, end, 64), 2);
         let (time, due) = super::accepted_batch_clock(
-            FieldScheduleClock::Mechanics, 0.0, 0.5 * h, 0.5 * h, h, h, std::iter::empty(),
+            FieldScheduleClock::Mechanics(0.0), 0.0, 0.5 * h, 0.5 * h, h, h, std::iter::empty(),
         ).unwrap();
         assert_eq!(time, 0.5 * h);
         assert!(!due);

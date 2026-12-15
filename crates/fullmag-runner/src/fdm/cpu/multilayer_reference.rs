@@ -186,7 +186,6 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     checkpoint: Option<serde_json::Value>,
 ) -> Result<ExecutedRun, RunError> {
     let direct_multilayer_bb = is_multilayer_projected_gradient_bb(plan);
-    let output_clock = FieldScheduleClock::for_mechanics(plan.elastodynamics.is_some());
     let has_bidirectional_mech = plan.elastodynamics.as_ref().is_some_and(|mechanics| {
         mechanics.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain
     });
@@ -359,6 +358,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     let mut abm3_history = (!direct_multilayer_bb && plan.integrator == IntegratorChoice::Abm3)
         .then(MultilayerAbm3History::default);
     let mut step_count = 0u64;
+    let mut mechanical_grid = crate::schedules::MechanicalGrid::default();
     if let Some(checkpoint) = checkpoint {
         let (restored_frozen, restored_history, restored_step) =
             restore_multilayer_abm3_checkpoint(plan, checkpoint, &mut states)?;
@@ -606,8 +606,9 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         None
     };
 
-    if output_clock == FieldScheduleClock::Mechanics {
-        let start = current_time(&states);
+    let start = current_time(&states);
+    let output_clock = FieldScheduleClock::for_mechanics(plan.elastodynamics.is_some()).at_origin(start);
+    if output_clock.is_mechanical() {
         artifacts.start_field_schedule(start, output_clock)?;
         for schedule in scalar_schedules.iter_mut()
             .chain(&mut field_schedules)
@@ -805,7 +806,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     let all_active_dofs_frozen = !has_bidirectional_mech && frozen_spins
         .as_ref()
         .is_some_and(fullmag_engine::FrozenSpinsState::all_active_dofs_frozen);
-    if default_scalar_trace || output_clock == FieldScheduleClock::Mechanics {
+    if default_scalar_trace || output_clock.is_mechanical() {
         let mut stats = make_step_stats(
             step_count,
             current_time(&states),
@@ -826,7 +827,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         );
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
-        if output_clock == FieldScheduleClock::Mechanics {
+        if output_clock.is_mechanical() {
             output_clock.advance_outputs(&mut scalar_schedules, current_time(&states));
         }
     }
@@ -861,7 +862,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     if !all_active_dofs_frozen {
         while current_time(&states) < until_seconds {
             let t_step_start = current_time(&states);
-            let (dt_step, coupled_endpoint) = if output_clock == FieldScheduleClock::Mechanics {
+            let (dt_step, coupled_endpoint) = if output_clock.is_mechanical() {
                 let Some((step, end)) =
                     crate::schedules::next_coupled_step(t_step_start, until_seconds, dt)?
                 else {
@@ -890,6 +891,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 )?;
             }
             if let Some(end) = coupled_endpoint {
+                let end = mechanical_grid.advance(t_step_start, dt_step, end, until_seconds);
                 for state in &mut states {
                     state.time_seconds = end;
                 }

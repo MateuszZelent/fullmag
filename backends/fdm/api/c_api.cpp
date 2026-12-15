@@ -5699,6 +5699,7 @@ int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
     ctx->accepted_step_index = 0;
     ctx->accepted_step_pending = false;
     ctx->pending_step_count = 0;
+    ctx->mechanical_grid = {};
     ctx->pending_time = 0.0;
     ctx->pending_dt = 0.0;
     ctx->step_interrupted = false;

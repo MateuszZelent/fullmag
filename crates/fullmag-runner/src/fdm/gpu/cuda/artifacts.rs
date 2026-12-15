@@ -613,7 +613,7 @@ pub(crate) fn record_cuda_final_outputs(
             .iter()
             .filter(|schedule| {
                 is_direct_minimizer
-                    || clock == FieldScheduleClock::Mechanics
+                    || clock.is_mechanical()
                     || schedule
                         .last_sampled_time
                         .map(|time| !same_time(time, latest_stats.time))

@@ -171,8 +171,7 @@ pub(crate) fn build_resolved_stage_event_schedule_with_origin(
 pub(crate) fn mechanical_cylinder_pulse(plan: &fullmag_ir::FdmPlanIR) -> Option<[f64; 2]> {
     (plan.has_oersted_cylinder
         && plan.oersted_time_dep_kind == 2
-        && crate::schedules::FieldScheduleClock::for_fdm(plan)
-            == crate::schedules::FieldScheduleClock::Mechanics)
+        && crate::schedules::FieldScheduleClock::for_fdm(plan).is_mechanical())
         .then_some([plan.oersted_time_dep_t_on, plan.oersted_time_dep_t_off])
 }
 

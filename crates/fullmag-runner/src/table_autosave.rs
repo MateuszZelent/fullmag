@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::schedules::{deadline_after, FieldScheduleClock};
+use crate::schedules::FieldScheduleClock;
 use crate::types::StepStats;
 
 pub const DEFAULT_TABLE_ID: &str = "default";
@@ -192,11 +192,9 @@ impl TableStore {
         let sample_policy = match &self.config.cadence {
             TableAutosaveCadence::SimulationTime { sample_period_s } => {
                 let sample_period_s = *sample_period_s;
-                let next_sample_t = if clock == FieldScheduleClock::Mechanics && self.rows.is_empty() {
-                    // A stage can publish an absolute nonzero origin even on a local solver clock.
-                    stats.time
-                } else {
-                    self.next_sample_t.expect("time cadence owns next sample time")
+                let next_sample_t = match clock {
+                    FieldScheduleClock::Mechanics(origin) if self.rows.is_empty() => origin,
+                    _ => self.next_sample_t.expect("time cadence owns next sample time"),
                 };
                 let through = clock.due_through(stats.time, sample_period_s);
                 if through < next_sample_t {
@@ -207,7 +205,7 @@ impl TableStore {
                 } else {
                     None
                 };
-                self.next_sample_t = Some(deadline_after(next_sample_t, sample_period_s, through));
+                self.next_sample_t = Some(clock.next_deadline(next_sample_t, sample_period_s, through));
                 policy
             }
             TableAutosaveCadence::AcceptedSteps { every_steps } => {
@@ -937,7 +935,7 @@ mod tests {
         for step in 0..=6 {
             assert_eq!(
                 store
-                    .append_if_due_on_clock(&stats(step, step as f64 * dt), FieldScheduleClock::Mechanics)
+                    .append_if_due_on_clock(&stats(step, step as f64 * dt), FieldScheduleClock::Mechanics(0.0))
                     .unwrap(),
                 step % 2 == 0,
                 "unexpected table cadence at step {step}",
@@ -949,6 +947,18 @@ mod tests {
     }
 
     #[test]
+    fn coupled_fdm_table_keeps_its_phase_after_a_late_first_sample() {
+        let dt = 1e-22;
+        let origin = 3.25 * dt;
+        let mut store = TableStore::new(config(2.0 * dt));
+        let clock = FieldScheduleClock::Mechanics(origin);
+        for (step, due) in [(1, true), (2, true), (3, false), (4, true)] {
+            let row = stats(step, origin + step as f64 * dt);
+            assert_eq!(store.append_if_due_on_clock(&row, clock).unwrap(), due, "step {step}");
+        }
+    }
+
+    #[test]
     fn coupled_fdm_table_uses_the_absolute_initial_time_as_its_origin() {
         let dt = 1e-17;
         let origin = 3.25 * dt;
@@ -956,7 +966,7 @@ mod tests {
         for step in 0..=4 {
             let row = stats(step, origin + step as f64 * dt);
             assert_eq!(
-                store.append_if_due_on_clock(&row, FieldScheduleClock::Mechanics).unwrap(),
+                store.append_if_due_on_clock(&row, FieldScheduleClock::Mechanics(origin)).unwrap(),
                 step % 2 == 0,
             );
         }

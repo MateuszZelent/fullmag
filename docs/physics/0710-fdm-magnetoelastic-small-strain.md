@@ -644,6 +644,19 @@ retained for state inspection. Including it as a 214th uniform sample would
 move that observation by 2.4 ps. Apply the same sampling check to both
 domains, the surface-wave velocity estimate and the Thomsen arrival times.
 
+Each fixed mechanical segment starts at its first accepted time. Compute
+subsequent endpoints from that origin, the integer update count and the
+fixed time step. A clipped step at a drive edge keeps its own timestamp.
+If the step changes, start a new segment. Resume a checkpoint at the
+recorded time, retaining the output cursor where available. Do not repair
+drift in stored past samples. Rejected trials cannot advance the grid.
+Calculate
+periodic deadlines from their own origin and sample period in seconds,
+independently of the step number. Repeated floating-point addition can
+otherwise delay a sample or introduce a very short extra update. Regression
+cases use 850 steps at 1.2 ps and 2900 steps at 0.6 ps. The same timing
+ratios at smaller scales exercise fixed mechanical steps across realizations.
+
 The same clipping rule applies to pure elastic time evolution. Use the fixed
 step or the selected mechanical step in seconds without an absolute lower
 cutoff. A numerical floor could merge several requested steps into one.
@@ -768,6 +781,8 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `crates/fullmag-runner/src/dispatch.rs` | `execute_pure_elastic_native_fem` | Use the same clipping rule for pure elastic native FEM. | `source` |
 | `examples/validation/magnetoelastic_g3_rayleigh_saw_and_thomsen.py` | `load_periodic_frames` | Check the actual periodic sample grid for G3 wave measurements. | `source` |
 | `examples/validation/_mechanical_run_evidence.py` | `require_single_coupled_step` | Check the accepted index and the times of the final scalar row and field frame. | `source` |
+| `crates/fullmag-runner/src/schedules.rs` | `MechanicalGrid` | Anchor regular mechanical steps at the start of each fixed segment. | `source` |
+| `backends/fdm/gpu/cuda/integrators/fsal_policy.hpp` | `context_step_end_time` | Align fixed mechanical RHS evaluations and FSAL identity on CUDA. | `source` |
 | `crates/fullmag-runner/src/schedules.rs` | `next_elastic_step` | Clip a mechanical trial to the remaining stage duration and bound endpoint rounding. | `source` |
 | `crates/fullmag-runner/src/schedules.rs` | `accepted_mechanical_time` | Check solver advancement before rounding an accepted endpoint. | `source` |
 | `crates/fullmag-runner/src/schedules.rs` | `elastic_due_through` | Bound sampling tolerance by the period and current clock scale. | `source` |

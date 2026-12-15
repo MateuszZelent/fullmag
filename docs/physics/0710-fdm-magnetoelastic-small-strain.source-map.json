@@ -41,6 +41,8 @@
         "epsilon64"
       ],
       "sources": [
+        "source-fdm-grid",
+        "source-fdm-cuda-grid",
         "source-fdm-clock",
         "source-fdm-prescribed-clock",
         "source-fdm-accepted-time",
@@ -239,6 +241,18 @@
       "path": "examples/validation/_mechanical_run_evidence.py",
       "symbol": "require_single_coupled_step",
       "responsibility": "Check the accepted index and the times of the final scalar row and field frame."
+    },
+    {
+      "id": "source-fdm-grid",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "MechanicalGrid",
+      "responsibility": "Anchor regular mechanical steps at the start of each fixed segment."
+    },
+    {
+      "id": "source-fdm-cuda-grid",
+      "path": "backends/fdm/gpu/cuda/integrators/fsal_policy.hpp",
+      "symbol": "context_step_end_time",
+      "responsibility": "Align fixed mechanical RHS evaluations and FSAL identity on CUDA."
     },
     {
       "id": "source-fdm-clock",

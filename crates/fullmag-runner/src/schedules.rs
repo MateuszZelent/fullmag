@@ -210,6 +210,38 @@ pub(crate) fn mechanical_stage_end(
     Ok(end)
 }
 
+/// The integer counter is local to one uninterrupted run of equal accepted
+/// steps. An event or a restored time starts a new segment, independent of
+/// the execution counter and of the periodic output cursor.
+#[derive(Default)]
+pub(crate) struct MechanicalGrid {
+    origin: f64,
+    dt: f64,
+    steps: u64,
+}
+
+impl MechanicalGrid {
+    pub(crate) fn advance(&mut self, time: f64, dt: f64, reported: f64, end: f64) -> f64 {
+        if reported == end || reported != time + dt {
+            *self = Self::default();
+            return reported;
+        }
+        if self.dt != dt || time != (self.steps as f64).mul_add(dt, self.origin) {
+            self.origin = time;
+            self.dt = dt;
+            self.steps = 0;
+        }
+        self.steps += 1;
+        let anchored = (self.steps as f64).mul_add(dt, self.origin);
+        if anchored > time && anchored.is_finite() {
+            anchored.min(end)
+        } else {
+            *self = Self::default();
+            reported
+        }
+    }
+}
+
 /// A femtosecond can be a complete elastic stage. Never use an output
 /// scheduling tolerance to decide whether to integrate the final interval.
 pub(crate) fn next_elastic_step(
@@ -324,15 +356,26 @@ pub(crate) fn deadline_after(next: f64, period: f64, through: f64) -> f64 {
 }
 
 /// Producers and stage autosave must admit the same accepted states.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FieldScheduleClock {
     Solver,
-    Mechanics,
+    Mechanics(f64),
 }
 
 impl FieldScheduleClock {
     pub(crate) fn for_mechanics(active: bool) -> Self {
-        if active { Self::Mechanics } else { Self::Solver }
+        if active { Self::Mechanics(0.0) } else { Self::Solver }
+    }
+
+    pub(crate) fn at_origin(self, origin_s: f64) -> Self {
+        match self {
+            Self::Solver => Self::Solver,
+            Self::Mechanics(_) => Self::Mechanics(origin_s),
+        }
+    }
+
+    pub(crate) fn is_mechanical(self) -> bool {
+        matches!(self, Self::Mechanics(_))
     }
 
     pub(crate) fn for_fdm(plan: &fullmag_ir::FdmPlanIR) -> Self {
@@ -345,13 +388,13 @@ impl FieldScheduleClock {
     pub(crate) fn for_fem(plan: &fullmag_ir::FemPlanIR) -> Self {
         Self::for_mechanics(
             plan.relaxation.is_none() && (plan.mechanics.is_some() || plan.magnetoelastic.is_some()),
-        )
+        ).at_origin(plan.time_stage.start_time_s)
     }
 
     pub(crate) fn output_due(self, schedule: &OutputSchedule, time_s: f64) -> bool {
         match self {
             Self::Solver => is_due(time_s, schedule.next_time),
-            Self::Mechanics => elastic_due_through(time_s, schedule.every_seconds) >= schedule.next_time,
+            Self::Mechanics(_) => elastic_due_through(time_s, schedule.every_seconds) >= schedule.next_time,
         }
     }
 
@@ -370,8 +413,27 @@ impl FieldScheduleClock {
     pub(crate) fn due_through(self, time_s: f64, period_s: f64) -> f64 {
         match self {
             Self::Solver => time_s + autosave_time_tolerance(period_s),
-            Self::Mechanics => elastic_due_through(time_s, period_s),
+            Self::Mechanics(_) => elastic_due_through(time_s, period_s),
         }
+    }
+
+    pub(crate) fn next_deadline(self, cursor: f64, period: f64, through: f64) -> f64 {
+        let Self::Mechanics(origin) = self else {
+            return deadline_after(cursor, period, through);
+        };
+        if period <= 0.0 {
+            return f64::INFINITY;
+        }
+        let intervals = ((through - origin) / period).floor();
+        // Division can round across an integral quotient in either direction.
+        // Each candidate is relative to the original grid, even after coalescing.
+        for n in [intervals, intervals + 1.0, intervals + 2.0] {
+            let at = n.mul_add(period, origin);
+            if at.is_finite() && at > through {
+                return at;
+            }
+        }
+        through.next_up()
     }
 
     pub(crate) fn advance_autosave_if_due(
@@ -384,7 +446,7 @@ impl FieldScheduleClock {
         if through < *next {
             return false;
         }
-        *next = deadline_after(*next, period_s, through);
+        *next = self.next_deadline(*next, period_s, through);
         true
     }
 }
@@ -462,17 +524,90 @@ mod tests {
         let origin = 5e-12;
         let period = 10e-12;
         let mut next = origin;
-        let clock = FieldScheduleClock::Mechanics;
+        let clock = FieldScheduleClock::Mechanics(origin);
         assert!(clock.advance_autosave_if_due(&mut next, period, origin));
         assert_eq!(next, origin + period);
         assert!(!clock.advance_autosave_if_due(&mut next, period, origin + period - 0.5e-15));
         assert!(clock.advance_autosave_if_due(&mut next, period, origin + period));
-        assert_eq!(next, origin + period + period);
+        assert_eq!(next, 2.0_f64.mul_add(period, origin));
+    }
+
+    #[test]
+    fn coupled_fdm_segment_preserves_clipped_steps_and_the_restored_cursor() {
+        for (dt, steps) in [(1.2e-12_f64, 850_u64), (0.6e-12, 2_900), (3.75e-14, 2_900)] {
+            let origin = 2.25 * dt;
+            let period = 4.0 * dt;
+            let clock = FieldScheduleClock::Mechanics(origin);
+            let mut grid = MechanicalGrid::default();
+            let mut time = 2.0 * dt;
+            let end = (steps as f64).mul_add(dt, origin);
+            let clipped = origin - time;
+            time = grid.advance(time, clipped, time + clipped, end);
+            assert_eq!(time, origin);
+            let mut next = origin;
+            for step in 0..=steps {
+                let due = clock.advance_autosave_if_due(&mut next, period, time);
+                assert_eq!(due, step % 4 == 0, "sample at {step} of {steps}");
+                if step == steps {
+                    break;
+                }
+                if step == 601 {
+                    // Simulate restoring an older clock just outside the original lattice.
+                    time = time.next_down();
+                    grid = MechanicalGrid::default();
+                    assert!(next > time);
+                }
+                let (h, target) = next_elastic_step(time, end, dt).unwrap().unwrap();
+                assert!(h > 0.0);
+                time = grid.advance(time, h, target, end);
+            }
+            assert_eq!(time, end);
+            assert!(next_elastic_step(time, end, dt).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn coupled_fdm_long_fixed_grid_ends_on_the_requested_update() {
+        for (dt, end, steps) in [
+            (1.2e-12, 1.02e-9, 850_u64),
+            (0.6e-12, 1.74e-9, 2_900),
+            (1.0e-14, 1.0e-9, 100_000),
+        ] {
+            let mut t = 0.0;
+            let mut grid = MechanicalGrid::default();
+            for step in 0..steps {
+                let (h, next) = next_elastic_step(t, end, dt).unwrap().unwrap();
+                assert!(h > 0.0 && h <= dt && next > t, "step {step}");
+                t = grid.advance(t, h, next, end);
+            }
+            assert_eq!(t, end, "unexpected final interval after {steps} steps");
+            assert!(next_elastic_step(t, end, dt).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn coupled_fdm_long_periodic_grid_keeps_the_stage_origin() {
+        let period = 4.8e-12_f64;
+        let edge = 3.0 * period;
+        // The quotient of the preceding float and the period rounds to 3.
+        let before = edge.next_down();
+        assert_eq!(FieldScheduleClock::Mechanics(0.0).next_deadline(0.0, period, before), edge);
+        assert_eq!(FieldScheduleClock::Solver.next_deadline(0.0, period, before), 4.0 * period);
+        for (origin, period) in [(0.0, 4.8e-12), (1.0e-9, 6.0e-12), (0.0, 6e-22)] {
+            let clock = FieldScheduleClock::Mechanics(origin);
+            let mut next = origin;
+            for n in 0..20_000 {
+                let time = (n as f64).mul_add(period, origin);
+                assert!(clock.advance_autosave_if_due(&mut next, period, time), "missed {n}");
+                assert!(!clock.advance_autosave_if_due(&mut next, period, time));
+                assert_eq!(next, ((n + 1) as f64).mul_add(period, origin), "deadline {n}");
+            }
+        }
     }
 
     #[test]
     fn coupled_fdm_clock_retains_short_deadlines_and_rejects_early_fields() {
-        let clock = FieldScheduleClock::Mechanics;
+        let clock = FieldScheduleClock::Mechanics(0.0);
         for period in [2.0e-22, 1.0e-15, 1.0e-11] {
             let mut next = 0.0;
             assert!(clock.advance_autosave_if_due(&mut next, period, 0.0));
@@ -491,7 +626,7 @@ mod tests {
     #[test]
     fn coupled_fdm_outputs_follow_their_own_periods_after_coalescing() {
         let dt = 1e-22;
-        let clock = FieldScheduleClock::Mechanics;
+        let clock = FieldScheduleClock::Mechanics(0.0);
         let mut schedules = [2.0 * dt, 3.0 * dt].map(|period| OutputSchedule {
             name: "m".into(),
             every_seconds: period,
@@ -565,7 +700,7 @@ mod tests {
         let mut next = 0.0;
         for i in 0..=4 {
             let time = i as f64 * short;
-            assert!(FieldScheduleClock::Mechanics.advance_autosave_if_due(
+            assert!(FieldScheduleClock::Mechanics(0.0).advance_autosave_if_due(
                 &mut next, short, time,
             ));
             assert!(next > time && next <= time + 1.01 * short);

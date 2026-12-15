@@ -200,7 +200,7 @@ void launch_rk4_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stats
         static_cast<float*>(ctx.m.x), static_cast<float*>(ctx.m.y), static_cast<float*>(ctx.m.z),
         n, dt_f);
     if (!compute_rhs_into_fp32(ctx, ctx.k4, n, grid, gamma_bar_f, alpha_f,
-                               step_start_time + dt)) return;
+                               context_step_end_time(ctx, step_start_time, dt))) return;
     if (abort_step_from_tmp(ctx, false)) return;
 
     // Final: m_new = normalize(m0 + dt/6*(k1 + 2k2 + 2k3 + k4))

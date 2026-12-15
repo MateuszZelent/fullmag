@@ -285,7 +285,7 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
     if (ctx.elasto_ws != nullptr) {
         auto *ws = ctx.elasto_ws;
         if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
-            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, nullptr)) return;
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, context_step_end_time(ctx, step_start_time, dt), false, nullptr)) return;
         } else {
             if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr) {
                 if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k3, ws->d_cell_dm_dt, nullptr)) return;
@@ -295,13 +295,13 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
                 !elastodynamics::elasto_advance_stage_subcycled(
                     ctx, step_start_time + 0.5 * dt, 0.5 * dt, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, nullptr) ||
                 !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
-                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) {
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, context_step_end_time(ctx, step_start_time, dt), true, nullptr)) {
                 return;
             }
         }
     }
     if (!compute_rhs_into(ctx, ctx.k4, n, grid, gamma_bar, alpha,
-                          step_start_time + dt, 4)) return;
+                          context_step_end_time(ctx, step_start_time, dt), 4)) return;
     if (abort_step_from_tmp(ctx, false)) return;
 
     // Final: m_new = normalize(m0 + dt/6*(k1 + 2k2 + 2k3 + k4))
@@ -319,7 +319,7 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
     if (ctx.elasto_ws != nullptr) {
         auto *ws = ctx.elasto_ws;
         if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
-            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, nullptr)) return;
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, context_step_end_time(ctx, step_start_time, dt), false, nullptr)) return;
         } else {
             const uint32_t m3_blocks = static_cast<uint32_t>((3u * ws->n_cells + 255u) / 256u);
             if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_hermite_h_dm0, nullptr) ||
@@ -335,14 +335,14 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
                     ws->d_hermite_m1, ws->d_hermite_h_dm1,
                     ws->adaptive_u_atol_m, ws->adaptive_u_rtol, eta_u, nullptr) ||
                 !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
-                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) return;
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, context_step_end_time(ctx, step_start_time, dt), true, nullptr)) return;
         }
     }
 
     // Close the transport transaction on the final accepted magnetization for
     // every stats mode.  The diagnostic branch below only consumes this view.
     if (!context_evaluate_gpu_transport_rhs(
-            ctx, ctx.m, step_start_time + dt,
+            ctx, ctx.m, context_step_end_time(ctx, step_start_time, dt),
             ctx.gpu_transport_active_attempt_id, 5,
             GpuTransportStageRole::EndpointCandidate)) return;
 

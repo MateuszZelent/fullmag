@@ -554,7 +554,7 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     if (ctx.elasto_ws != nullptr) {
         auto *ws = ctx.elasto_ws;
         if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
-            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, nullptr)) return;
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, context_step_end_time(ctx, step_start_time, dt), false, nullptr)) return;
         } else {
             if (ws->has_any_barnett && ws->d_cell_dm_dt != nullptr) {
                 if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_cell_dm_dt, nullptr)) return;
@@ -564,7 +564,7 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
                 !elastodynamics::elasto_advance_stage_subcycled(
                     ctx, step_start_time, dt, ws->d_hermite_m0, ws->d_cell_m_stage_b, nullptr) ||
                 !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
-                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) {
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, context_step_end_time(ctx, step_start_time, dt), true, nullptr)) {
                 return;
             }
         }
@@ -580,7 +580,7 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     // --- Step 5: Compute k2 = RHS(m_pred, H_eff_pred) ---
     // Store k2 in h_ex (reuse buffer after H_eff has been formed in work)
     if (!compute_heun_stage_rhs_fp64(
-            ctx, ctx.h_ex, n, grid, gamma_bar, alpha, step_start_time + dt, 2,
+            ctx, ctx.h_ex, n, grid, gamma_bar, alpha, context_step_end_time(ctx, step_start_time, dt), 2,
             SlonczewskiEventLimit::LeftLimit, "minimize fp64 LLG RHS launch")) {
         return;
     }
@@ -616,7 +616,7 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     if (ctx.elasto_ws != nullptr) {
         auto *ws = ctx.elasto_ws;
         if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
-            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, nullptr)) return;
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, context_step_end_time(ctx, step_start_time, dt), false, nullptr)) return;
         } else {
             const uint32_t m3_blocks = static_cast<uint32_t>((3u * ws->n_cells + 255u) / 256u);
             if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_hermite_h_dm0, nullptr) ||
@@ -634,7 +634,7 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
                     ws->d_hermite_m1, ws->d_hermite_h_dm1,
                     ws->adaptive_u_atol_m, ws->adaptive_u_rtol, eta_u, nullptr) ||
                 !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
-                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) {
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, context_step_end_time(ctx, step_start_time, dt), true, nullptr)) {
                 return;
             }
         }
@@ -644,7 +644,7 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     // magnetization independently of the diagnostic policy.  Diagnostics may
     // consume this torque view, but must never trigger another spin solve.
     if (!context_evaluate_gpu_transport_rhs(
-            ctx, ctx.m, step_start_time + dt,
+            ctx, ctx.m, context_step_end_time(ctx, step_start_time, dt),
             ctx.gpu_transport_active_attempt_id, 3,
             GpuTransportStageRole::EndpointCandidate)) return;
 
@@ -676,7 +676,7 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     if (ctx.enable_demag) {
         launch_demag_field_fp64(ctx);
     }
-    launch_effective_field_fp64(ctx, step_start_time + dt);
+    launch_effective_field_fp64(ctx, context_step_end_time(ctx, step_start_time, dt));
 
     // Exchange energy
     double e_ex = 0.0;
@@ -710,7 +710,7 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
     // Max |dm/dt| — full accepted-state RHS, including direct torques.
     double max_dm_dt = reduce_rhs_norm_from_evaluated_transport_at_time_fp64(
-        ctx, step_start_time + dt, SlonczewskiEventLimit::LeftLimit);
+        ctx, context_step_end_time(ctx, step_start_time, dt), SlonczewskiEventLimit::LeftLimit);
 
     // Update context time
     context_stage_accepted_step(ctx, dt);

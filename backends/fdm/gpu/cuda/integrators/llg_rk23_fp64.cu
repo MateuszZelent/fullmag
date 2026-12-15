@@ -857,7 +857,7 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         if (has_elasto) {
             if (is_elasto_qs) {
-                if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, stream)) {
+                if (!elastodynamics::elasto_solve_quasistatic(ctx, context_step_end_time(ctx, step_start_time, dt), false, stream)) {
                     restore_elasto_on_abort();
                     return;
                 }
@@ -873,7 +873,7 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
                 if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, stream) ||
                     !elastodynamics::elasto_advance_stage_subcycled(ctx, step_start_time + A32 * dt, (1.0 - A32) * dt, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, stream) ||
                     !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream) ||
-                    !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, stream)) {
+                    !elastodynamics::elasto_compute_h_mel_and_energies(ctx, context_step_end_time(ctx, step_start_time, dt), true, stream)) {
                     restore_elasto_on_abort();
                     return;
                 }
@@ -883,7 +883,7 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (!ctx.adaptive_enabled) {
             if (context_can_stage_fsal(ctx) || ctx.gpu_transport_rhs.active) {
                 if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                                      step_start_time + dt, 4)) {
+                                      context_step_end_time(ctx, step_start_time, dt), 4)) {
                     restore_elasto_on_abort();
                     return;
                 }
@@ -911,7 +911,7 @@ void launch_rk23_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         // Stage 4 (FSAL): k4 = RHS(y3) — this becomes k1 for next step
         if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                              step_start_time + dt, 4)) {
+                              context_step_end_time(ctx, step_start_time, dt), 4)) {
             restore_elasto_on_abort();
             return;
         }

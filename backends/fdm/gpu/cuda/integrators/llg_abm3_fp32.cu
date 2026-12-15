@@ -190,7 +190,7 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         if (!compute_abm3_rhs_fp32(
                 ctx, ctx.h_ex, n, grid, gamma_bar_f, alpha_f,
-                step_start_time + dt)) return;
+                context_step_end_time(ctx, step_start_time, dt))) return;
 
         heun_corrector_fp32_kernel<<<grid, 256>>>(
             static_cast<float*>(ctx.m.x), static_cast<float*>(ctx.m.y), static_cast<float*>(ctx.m.z),
@@ -203,7 +203,7 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         if (!compute_abm3_rhs_fp32(
                 ctx, ctx.k1, n, grid, gamma_bar_f, alpha_f,
-                step_start_time + dt)) return;
+                context_step_end_time(ctx, step_start_time, dt))) return;
 
         context_stage_accepted_step(ctx, dt);
         context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
@@ -230,7 +230,7 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
     if (!compute_abm3_rhs_fp32(
             ctx, ctx.k1, n, grid, gamma_bar_f, alpha_f,
-            step_start_time + dt)) return;
+            context_step_end_time(ctx, step_start_time, dt))) return;
 
     abm3_corrector_fp32_kernel<<<grid, 256>>>(
         static_cast<const float*>(ctx.tmp.x), static_cast<const float*>(ctx.tmp.y), static_cast<const float*>(ctx.tmp.z),
@@ -244,7 +244,7 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
     if (!compute_abm3_rhs_fp32(
             ctx, ctx.k1, n, grid, gamma_bar_f, alpha_f,
-            step_start_time + dt)) return;
+            context_step_end_time(ctx, step_start_time, dt))) return;
     context_stage_accepted_step(ctx, dt);
     context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
     abm3_rotate_history_swap_fp32(ctx);
