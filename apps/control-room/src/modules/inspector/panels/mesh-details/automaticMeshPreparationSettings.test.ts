@@ -389,6 +389,172 @@ describe("automatic mesh toggle scene patch", () => {
     });
   });
 
+  it("seeds custom object_mesh targets when switching a prepared body back to manual editing", () => {
+    const prepared = resolveFreshAutomaticMeshSettings(preparedResource, 7);
+    const sceneWithObjects = {
+      ...automaticScene,
+      objects: [
+        {
+          id: "body-a",
+          name: "Film",
+          role: "magnet",
+          object_mesh: null,
+        },
+        {
+          id: "body-b",
+          name: "Cap",
+          role: "magnet",
+          object_mesh: { mode: "custom", hmax: "9e-9", maximum_element_size: "9e-9" },
+        },
+      ],
+    };
+    const patch = buildAutomaticMeshToggleMergePatch({
+      bodyId: "body-a",
+      enabled: false,
+      scene: sceneWithObjects,
+      prepared,
+    });
+    expect(patch.study).toEqual({
+      automatic_mesh: { body_object_ids: ["body-b"] },
+    });
+    const patchedObjects = patch.objects as Array<Record<string, unknown>>;
+    expect(Array.isArray(patchedObjects)).toBe(true);
+    expect(patchedObjects[0]?.object_mesh).toMatchObject({
+      mode: "custom",
+      hmax: "",
+      maximum_element_size: String(4e-9),
+      hmin: "",
+      minimum_element_size: String(0.78e-9),
+      growth_rate: "",
+      maximum_element_growth_rate: "1.5",
+      algorithm_3d: 1,
+      optimize: "Netgen",
+      optimize_iterations: 1,
+    });
+    expect(patchedObjects[0]?.mesh_override).toEqual(patchedObjects[0]?.object_mesh);
+    expect(patchedObjects[1]).toEqual(sceneWithObjects.objects[1]);
+  });
+
+  it("clears ignored floor and curvature overrides when switching a forced body to manual editing", () => {
+    const prepared = resolveFreshAutomaticMeshSettings(forcedResource, 7);
+    const sceneWithForcedBody = {
+      ...automaticScene,
+      study: {
+        ...automaticScene.study,
+        automatic_mesh: {
+          airbox: { force: true },
+          body_object_ids: ["body-a", "body-b"],
+          forced_body_object_ids: ["body-a"],
+        },
+      },
+      objects: [
+        {
+          id: "body-a",
+          name: "Film",
+          role: "magnet",
+          object_mesh: {
+            mode: "custom",
+            hmax: "14e-9",
+            hmin: "14e-9",
+            minimum_element_size: "14e-9",
+            curvature_factor: "0.4",
+            size_from_curvature: 12,
+            narrow_regions: 1,
+            narrow_region_resolution: "3",
+          },
+        },
+      ],
+    };
+    const patch = buildAutomaticMeshToggleMergePatch({
+      bodyId: "body-a",
+      enabled: false,
+      scene: sceneWithForcedBody,
+      prepared,
+    });
+    const patchedObjects = patch.objects as Array<Record<string, unknown>>;
+    expect(patchedObjects[0]?.object_mesh).toMatchObject({
+      mode: "custom",
+      hmax: "",
+      maximum_element_size: String(4e-9),
+      hmin: "",
+      minimum_element_size: null,
+      growth_rate: "",
+      curvature_factor: null,
+      size_from_curvature: null,
+      narrow_regions: null,
+      narrow_region_resolution: null,
+    });
+    expect(patchedObjects[0]?.mesh_override).toEqual(patchedObjects[0]?.object_mesh);
+  });
+
+  it("preserves realized automatic Airbox and Body targets when switching to manual even if tolerance_unmet", () => {
+    const unmetPrepared = resolveFreshAutomaticMeshSettings(
+      {
+        report: {
+          ...preparedResource.report,
+          automatic_mesh: {
+            ...preparedResource.report.automatic_mesh,
+            status: "tolerance_unmet",
+            effective_settings: {
+              ...preparedResource.report.automatic_mesh.effective_settings,
+              airbox: {
+                ...preparedResource.report.automatic_mesh.effective_settings.airbox,
+                airbox_narrow_region_resolution: null,
+                gap_cells: 4,
+              },
+            },
+          },
+        },
+      },
+      7,
+    );
+    expect(automaticMeshTargetsMet(unmetPrepared)).toBe(false);
+    const sceneWithBody = {
+      ...automaticScene,
+      objects: [{ id: "body-a", name: "Film", role: "magnet", object_mesh: null }],
+    };
+
+    const airboxPatch = buildAutomaticMeshToggleMergePatch({
+      bodyId: undefined,
+      enabled: false,
+      scene: sceneWithBody,
+      prepared: unmetPrepared,
+    });
+    expect(airboxPatch.universe).toMatchObject({
+      mode: "manual",
+      size: [36e-9, 24e-9, 24e-9],
+      center: [0, 0, 0],
+      airbox_hmax: 4.8e-9,
+      airbox_growth_rate: 1.5,
+      airbox_grading: "auto",
+      airbox_curvature_factor: 0.15,
+      airbox_narrow_region_resolution: 4,
+    });
+
+    const allManualPatch = buildAutomaticMeshToggleMergePatch({
+      allToManual: true,
+      enabled: false,
+      scene: sceneWithBody,
+      prepared: unmetPrepared,
+    });
+    expect(allManualPatch.study).toMatchObject({
+      automatic_mesh: null,
+      universe_mesh: airboxPatch.universe,
+    });
+    expect(allManualPatch.universe).toEqual(airboxPatch.universe);
+    const patchedObjects = allManualPatch.objects as Array<Record<string, unknown>>;
+    expect(patchedObjects[0]?.object_mesh).toMatchObject({
+      mode: "custom",
+      hmax: "",
+      maximum_element_size: String(4e-9),
+      maximum_element_growth_rate: "1.5",
+      algorithm_3d: 1,
+      optimize: "Netgen",
+      optimize_iterations: 1,
+    });
+    expect(patchedObjects[0]?.mesh_override).toEqual(patchedObjects[0]?.object_mesh);
+  });
+
   it("copies the complete existing mirror when only one mirror is present", () => {
     const scene = {
       revision: 7,

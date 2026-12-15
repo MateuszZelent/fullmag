@@ -283,4 +283,42 @@ describe("evaluateFemMeshReadinessGuide", () => {
     );
     expect(guide.headline).not.toContain("Ready to build");
   });
+
+  it("reports Airbox and Object sizing steps as Automatic and ready when automatic_mesh is active", () => {
+    const guide = evaluateFemMeshReadinessGuide({
+      geometryValidation: { valid: true },
+      scene: {
+        objects: [
+          {
+            geometry: { kind: "sphere" },
+            id: "new-sphere-mxos2ioz",
+            material_ref: "mat:permalloy",
+            name: "New sphere",
+          },
+        ],
+        revision: 4,
+        study: {
+          automatic_mesh: {
+            airbox: {},
+            body_object_ids: ["new-sphere-mxos2ioz"],
+          },
+          demag_enabled: true,
+        },
+      },
+      universePolicy: {
+        config: { mode: "auto", padding: [0, 0, 0] },
+        effective_config: { mode: "auto", padding: [0, 0, 0] },
+        revision: 1,
+      },
+    });
+
+    const airboxStep = guide.steps.find((s) => s.id === "airbox-domain");
+    const objectStep = guide.steps.find((s) => s.id === "object-sizing");
+    expect(airboxStep?.status).toBe("ready");
+    expect(airboxStep?.statusLabel).toBe("Automatic");
+    expect(objectStep?.status).toBe("ready");
+    expect(objectStep?.statusLabel).toBe("Automatic");
+    expect(guide.overallStatus).toBe("needs-build");
+    expect(guide.nextRecommendedStep?.id).toBe("shared-domain-build");
+  });
 });

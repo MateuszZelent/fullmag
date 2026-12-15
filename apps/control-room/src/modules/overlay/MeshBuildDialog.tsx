@@ -56,6 +56,7 @@ import {
   selectMeshBuildDialogRuntimeStatus,
 } from "./MeshBuildDialogRuntimeStatus";
 import {
+  extractSceneAutomaticMesh,
   fdmGridExtentMismatch,
   fdmGridPreflightState,
   fdmPhysicsBlockReason,
@@ -464,6 +465,7 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
 
   const femGlobalHmaxLabel = useMemo(() => {
     if (!explicitFemLane) return null;
+    const automaticMesh = extractSceneAutomaticMesh(scene.data);
     const rawHmax =
       (objectId
         ? asRecord(objectPolicy.data?.config)?.maximum_element_size ??
@@ -474,6 +476,9 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
       asRecord(universePolicy.data?.config)?.airbox_hmax ??
       asRecord(universePolicy.data?.config)?.maximum_element_size ??
       asRecord(universePolicy.data?.config)?.hmax;
+    if (typeof rawHmax === "string" && rawHmax.trim().toLowerCase() === "auto") {
+      return "Automatic";
+    }
     const numericHmax =
       typeof rawHmax === "number"
         ? rawHmax
@@ -481,13 +486,16 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
           ? Number(rawHmax)
           : NaN;
     if (!Number.isFinite(numericHmax) || numericHmax <= 0) {
+      if (objectId ? automaticMesh.bodyObjectIds.has(objectId) : automaticMesh.active) {
+        return "Automatic";
+      }
       return null;
     }
     if (numericHmax < 1e-6) return `${Number((numericHmax * 1e9).toFixed(2))} nm`;
     if (numericHmax < 1e-3) return `${Number((numericHmax * 1e6).toFixed(2))} µm`;
     if (numericHmax < 1) return `${Number((numericHmax * 1e3).toFixed(2))} mm`;
     return `${Number(numericHmax.toFixed(3))} m`;
-  }, [explicitFemLane, objectId, objectPolicy.data?.config, sharedPolicy.data?.config, universePolicy.data?.config]);
+  }, [explicitFemLane, objectId, objectPolicy.data?.config, scene.data, sharedPolicy.data?.config, universePolicy.data?.config]);
 
   function confirmBuild(): void {
     if (

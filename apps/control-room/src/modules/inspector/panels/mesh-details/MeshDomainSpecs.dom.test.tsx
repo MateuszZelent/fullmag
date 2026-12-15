@@ -48,6 +48,8 @@ const mocks = vi.hoisted(() => ({
   discretization: "fdm" as "fdm" | "fem",
   automaticReport: null as unknown,
   automaticBodyIds: [] as string[],
+  sharedPolicyHmax: 5e-9 as number | string | null,
+  meshSummaryHmax: null as number | null,
 }));
 
 vi.mock("@/shared/charts/ScientificEChart", () => ({
@@ -321,7 +323,7 @@ vi.mock(
       }),
     useMeshSharedDomainPolicyResource: () =>
       ready({
-        config: { hmax: 5e-9, hmin: 2e-9 },
+        config: { hmax: mocks.sharedPolicyHmax, hmin: 2e-9 },
         effective_config: {
           curvature_factor: 0.25,
           growth_rate: 1.2,
@@ -390,7 +392,12 @@ vi.mock(
       }),
     useMeshSharedDomainQualityResource: () => ready(null),
     useMeshSharedDomainReportResource: () => ready(mocks.automaticReport),
-    useMeshSummaryResource: () => ready({ revision: 2 }),
+    useMeshSummaryResource: () =>
+      ready({
+        mesh_summary:
+          mocks.meshSummaryHmax !== null ? { hmax: mocks.meshSummaryHmax } : undefined,
+        revision: 2,
+      }),
     useObjectMeshPolicyResource: () =>
       ready({
         config: { maximum_element_size: 4e-9, minimum_element_size: 2e-9 },
@@ -732,6 +739,39 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(harness.container.textContent).toContain("shared-domain-v2");
     expect(harness.container.textContent).toContain("18,400");
     expect(harness.container.textContent).toContain("960");
+  });
+
+  it("displays realized Auto h_max from nested summary.mesh_summary.hmax on mesh.shared-domain", async () => {
+    mocks.discretization = "fem";
+    mocks.automaticBodyIds = ["wg-1"];
+    mocks.sharedPolicyHmax = "auto";
+    mocks.meshSummaryHmax = 5.6858e-9;
+    try {
+      await act(async () => {
+        harness.root.render(
+          createElement(
+            InspectorEditSessionProvider,
+            null,
+            createElement(MeshSharedDomainInspectorSpecPanel, {
+              selection: {
+                kind: "mesh.shared-domain",
+                label: "Shared Domain",
+                moduleSource: "explorer",
+                nodeId: "model:mesh:shared-domain",
+                objectId: null,
+                ref: null,
+              },
+            }),
+          ),
+        );
+      });
+
+      expect(harness.container.textContent).toContain("Auto (5.69 nm)");
+    } finally {
+      mocks.automaticBodyIds = [];
+      mocks.sharedPolicyHmax = 5e-9;
+      mocks.meshSummaryHmax = null;
+    }
   });
 
   it("unwraps realized_size_fields.fields and renders Thin-film diagnostics on mesh.size-fields", async () => {

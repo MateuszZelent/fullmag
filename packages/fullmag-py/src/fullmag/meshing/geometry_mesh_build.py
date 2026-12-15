@@ -1,19 +1,23 @@
-"""Geometry-only shared-domain FEM mesh build (ADR 0074).
+"""Shared-domain FEM mesh build for the live workspace (ADR 0074).
 
-The Control Room builds the solver mesh from the scene geometry, universe and
-mesh policies alone. Materials, initial state, interactions and study stages
-are physics inputs and are not read here; Compute validates them later.
+For ordinary scenes, the Control Room builds the solver mesh from the scene
+geometry, universe and mesh policies alone (materials, initial state,
+interactions and study stages are not read; Compute validates them later).
+When ``study.automatic_mesh`` is active, the Control Room supplies the
+canonical ``automatic_scene`` subset so ``realize_automatic_mesh`` can compute
+field-guided sizing without creating a ``RunIntent`` or requiring study stages.
 
-Input (stdin JSON)::
+Input (``--payload-json <path>`` or stdin JSON)::
 
     {
       "geometries": [GeometryEntryIR, ...],      # geometry name == object_id
       "geometry_object_ids": {name: object_id},
       "declared_universe": {...},                # scene universe policy
-      "hmax": float,                             # body maximum element size
+      "hmax": float | null,                      # body maximum element size
       "order": int,
       "mesh_name": str,
-      "mesh_options": {...}                      # shared-domain policy + per_geometry
+      "mesh_options": {...},                     # shared-domain policy + per_geometry
+      "automatic_scene": {...}                   # optional, only when study.automatic_mesh is active
     }
 
 Output (stdout JSON): ``mesh`` in the canonical ``MeshIR`` layout plus the
@@ -23,12 +27,16 @@ Rust API publishes into the live mesh workspace.
 
 from __future__ import annotations
 
+import argparse
 import json
+import math
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
+from ..model import BackendTarget
 from ..model.discretization import FEM
 from .asset_pipeline import realize_fem_domain_mesh_asset_from_components_with_report
 from .remesh_cli import _geometry_from_ir, _mesh_result_payload
@@ -78,7 +86,12 @@ def _validated_payload(payload: Mapping[str, Any]) -> tuple[list[Any], Mapping[s
             "(Manual) or a positive Auto padding before building."
         )
     hmax = payload.get("hmax")
-    if isinstance(hmax, bool) or not isinstance(hmax, (int, float)) or not hmax > 0.0:
+    if (
+        isinstance(hmax, bool)
+        or not isinstance(hmax, (int, float))
+        or not math.isfinite(float(hmax))
+        or not float(hmax) > 0.0
+    ):
         raise GeometryMeshBuildError(
             "Set the maximum element size (h_max) of the shared-domain mesh policy "
             "before building."
@@ -88,24 +101,277 @@ def _validated_payload(payload: Mapping[str, Any]) -> tuple[list[Any], Mapping[s
     return geometries, universe, float(hmax), order
 
 
+def _validate_automatic_scene_inputs(scene: Mapping[str, Any]) -> None:
+    raw_objects = scene.get("objects")
+    if not isinstance(raw_objects, list) or not raw_objects:
+        raise GeometryMeshBuildError("Add at least one object before building the mesh.")
+    study = scene.get("study")
+    study_map = study if isinstance(study, Mapping) else {}
+    automatic = study_map.get("automatic_mesh")
+    automatic_map = automatic if isinstance(automatic, Mapping) else {}
+    if automatic_map.get("airbox") is None:
+        universe = study_map.get("universe_mesh")
+        if not isinstance(universe, Mapping):
+            universe = scene.get("universe") if isinstance(scene.get("universe"), Mapping) else {}
+        if not _universe_has_air(universe):
+            raise GeometryMeshBuildError(
+                "The FEM mesh needs a surrounding air domain: set the Universe size "
+                "(Manual), a positive Auto padding, or enable automatic Airbox sizing before building."
+            )
+    materials_by_id = {
+        str(entry.get("id")): entry
+        for entry in (scene.get("materials") or [])
+        if isinstance(entry, Mapping) and entry.get("id")
+    }
+    mag_assets_by_id = {
+        str(entry.get("id")): entry
+        for entry in (scene.get("magnetization_assets") or [])
+        if isinstance(entry, Mapping) and entry.get("id")
+    }
+    magnets = [
+        obj for obj in raw_objects
+        if isinstance(obj, Mapping) and str(obj.get("role") or "magnet").lower() == "magnet"
+    ]
+    if not magnets:
+        raise GeometryMeshBuildError(
+            "Automatic FEM mesh preparation requires at least one magnetic object."
+        )
+    for obj in magnets:
+        label = str(obj.get("name") or obj.get("id") or "magnetic object")
+        mat = obj.get("material")
+        if not isinstance(mat, Mapping):
+            mat_asset = materials_by_id.get(str(obj.get("material_ref") or ""))
+            mat = mat_asset.get("properties") if isinstance(mat_asset, Mapping) else None
+        ms = mat.get("Ms") if isinstance(mat, Mapping) else None
+        aex = mat.get("Aex") if isinstance(mat, Mapping) else None
+        if (
+            isinstance(ms, bool)
+            or isinstance(aex, bool)
+            or not isinstance(ms, (int, float))
+            or not isinstance(aex, (int, float))
+            or not math.isfinite(float(ms))
+            or not math.isfinite(float(aex))
+            or not (float(ms) > 0.0 and float(aex) > 0.0)
+        ):
+            raise GeometryMeshBuildError(
+                f"Assign a magnetic material with positive Ms and Aex to '{label}' "
+                "before building an automatic FEM mesh."
+            )
+        has_mag = (
+            isinstance(obj.get("magnetization"), Mapping)
+            or isinstance(obj.get("initial_state"), Mapping)
+            or str(obj.get("magnetization_ref") or "") in mag_assets_by_id
+        )
+        if not has_mag:
+            raise GeometryMeshBuildError(
+                f"Assign an initial magnetization to '{label}' "
+                "before building an automatic FEM mesh."
+            )
+
+
+def _remap_report_geometry_owners(
+    region_markers: list[dict[str, Any]],
+    report_payload: dict[str, Any],
+    owner_by_geometry_name: Mapping[str, str],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    remapped_markers = [
+        {
+            **marker,
+            "geometry_name": owner_by_geometry_name.get(
+                str(marker.get("geometry_name") or ""),
+                str(marker.get("geometry_name") or ""),
+            ),
+        }
+        for marker in region_markers
+    ]
+    updated_report = dict(report_payload)
+    updated_report["region_markers"] = [dict(marker) for marker in remapped_markers]
+    raw_object_markers = updated_report.get("object_region_markers")
+    if isinstance(raw_object_markers, list):
+        remapped_object_markers = []
+        for entry in raw_object_markers:
+            if not isinstance(entry, Mapping):
+                remapped_object_markers.append(entry)
+                continue
+            remapped_entry = dict(entry)
+            for key in ("geometry_name", "owner_geometry"):
+                raw_name = remapped_entry.get(key)
+                if isinstance(raw_name, str) and raw_name:
+                    remapped_entry[key] = owner_by_geometry_name.get(raw_name, raw_name)
+            remapped_object_markers.append(remapped_entry)
+        updated_report["object_region_markers"] = remapped_object_markers
+    per_object_targets = updated_report.get("effective_per_object_targets")
+    if isinstance(per_object_targets, Mapping):
+        updated_report["effective_per_object_targets"] = {
+            owner_by_geometry_name.get(str(name), str(name)): target
+            for name, target in per_object_targets.items()
+        }
+    return remapped_markers, updated_report
+
+
+def _realized_automatic_mesh_options(report_payload: Mapping[str, Any]) -> dict[str, Any]:
+    realized: dict[str, Any] = {}
+    statuses = report_payload.get("operation_statuses")
+    auto_details: Mapping[str, Any] | None = None
+    if isinstance(statuses, list):
+        for entry in statuses:
+            if isinstance(entry, Mapping) and entry.get("kind") == "automatic_mesh":
+                details = entry.get("details")
+                if isinstance(details, Mapping):
+                    auto_details = details
+                    break
+    effective = auto_details.get("effective_settings") if isinstance(auto_details, Mapping) else None
+    if isinstance(effective, Mapping):
+        algorithm_3d = effective.get("algorithm_3d")
+        if isinstance(algorithm_3d, int) and not isinstance(algorithm_3d, bool):
+            realized["algorithm_3d"] = algorithm_3d
+        optimize = effective.get("optimize")
+        if isinstance(optimize, str) and optimize.strip():
+            realized["optimize"] = optimize.strip()
+        optimize_iters = effective.get("optimize_iterations")
+        if isinstance(optimize_iters, int) and not isinstance(optimize_iters, bool) and optimize_iters > 0:
+            realized["optimize_iterations"] = optimize_iters
+        airbox = effective.get("airbox")
+        if isinstance(airbox, Mapping):
+            growth = airbox.get("airbox_growth_rate")
+            if (
+                not isinstance(growth, bool)
+                and isinstance(growth, (int, float))
+                and math.isfinite(float(growth))
+                and float(growth) > 0.0
+            ):
+                realized["growth_rate"] = float(growth)
+    return realized
+
+
+_OPTIONAL_STUDY_OBJECT_KEYS = frozenset({
+    "automatic_mesh",
+    "demag_realization",
+    "fem_domain_mesh",
+    "initial_state",
+    "rotated_interfacial_dmi",
+    "rotated_interfacial_dmi_object_ids",
+    "shared_domain_mesh_source",
+    "universe_mesh",
+})
+
+_OPTIONAL_SCENE_OBJECT_KEYS = frozenset({
+    "absorbing_boundary",
+    "magnetization_ref",
+    "mesh_override",
+    "notes",
+    "object_mesh",
+    "region_name",
+})
+
+
+def _sanitize_automatic_scene_document(automatic_scene: Mapping[str, Any]) -> dict[str, Any]:
+    cleaned: dict[str, Any] = {
+        key: value
+        for key, value in automatic_scene.items()
+        if not (key == "universe" and value is None)
+    }
+    raw_objects = cleaned.get("objects")
+    if isinstance(raw_objects, list):
+        cleaned["objects"] = [
+            {
+                key: value
+                for key, value in item.items()
+                if not (key in _OPTIONAL_SCENE_OBJECT_KEYS and value is None)
+            }
+            if isinstance(item, Mapping)
+            else item
+            for item in raw_objects
+        ]
+    raw_study = cleaned.get("study")
+    if isinstance(raw_study, Mapping):
+        cleaned["study"] = {
+            key: value
+            for key, value in raw_study.items()
+            if not (key in _OPTIONAL_STUDY_OBJECT_KEYS and value is None)
+        }
+    return cleaned
+
+
+def _build_automatic_scene_mesh(payload: Mapping[str, Any], automatic_scene: Mapping[str, Any]) -> tuple[Any, list[dict[str, Any]], dict[str, Any], float, int]:
+    from ..runtime.script_builder.direct_problem import materialize_loaded_problem
+
+    sanitized_scene = _sanitize_automatic_scene_document(automatic_scene)
+    _validate_automatic_scene_inputs(sanitized_scene)
+    raw_source_root = payload.get("source_root")
+    resolved_root = (
+        Path(raw_source_root).resolve()
+        if isinstance(raw_source_root, str) and raw_source_root.strip()
+        else Path.cwd().resolve()
+    )
+    try:
+        loaded = materialize_loaded_problem(
+            sanitized_scene,
+            source_root=resolved_root,
+            lightweight_assets=True,
+            include_authored_stages=False,
+            include_legacy_relax_stages=False,
+            load_pinned_mesh=False,
+        )
+        owner_by_geometry_name = loaded.problem._geometry_object_ids()
+        built = loaded.problem.to_ir(
+            requested_backend=BackendTarget.FEM,
+            source_root=resolved_root,
+            _domain_mesh_build_only=True,
+        )
+    except (ValueError, TypeError) as exc:
+        raise GeometryMeshBuildError(str(exc)) from exc
+
+    raw_report = built.get("build_report")
+    if not isinstance(raw_report, Mapping):
+        raise GeometryMeshBuildError("Automatic FEM mesh preparation did not return a build report.")
+    raw_markers = built.get("region_markers")
+    markers_list = [dict(item) for item in raw_markers] if isinstance(raw_markers, list) else []
+    region_markers, report_payload = _remap_report_geometry_owners(
+        markers_list,
+        dict(raw_report),
+        owner_by_geometry_name,
+    )
+    return (
+        built["domain_mesh"],
+        region_markers,
+        report_payload,
+        float(built["hmax"]),
+        int(built["order"]),
+    )
+
+
 def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
-    geometries, universe, hmax, order = _validated_payload(payload)
     mesh_name = str(payload.get("mesh_name") or "study_domain")
     raw_options = payload.get("mesh_options")
     mesh_options = dict(raw_options) if isinstance(raw_options, Mapping) else {}
-    per_geometry = mesh_options.get("per_geometry")
-    raw_object_ids = payload.get("geometry_object_ids")
-    mesh_data, region_markers, report = realize_fem_domain_mesh_asset_from_components_with_report(
-        geometries,
-        FEM(order=order, maximum_element_size=hmax),
-        study_universe=universe,
-        mesh_workflow={
-            "mesh_options": mesh_options,
-            "per_geometry": per_geometry if isinstance(per_geometry, list) else [],
-        },
-        geometry_object_ids=dict(raw_object_ids) if isinstance(raw_object_ids, Mapping) else None,
-    )
-    report_payload = report.to_dict()
+    automatic_scene = payload.get("automatic_scene")
+    if isinstance(automatic_scene, Mapping):
+        mesh_data, region_markers, report_payload, hmax, order = _build_automatic_scene_mesh(
+            payload,
+            automatic_scene,
+        )
+        build_mode = report_payload.get("build_mode")
+        object_region_markers = list(report_payload.get("object_region_markers") or [])
+        provenance_mesh_options = _realized_automatic_mesh_options(report_payload)
+    else:
+        geometries, universe, hmax, order = _validated_payload(payload)
+        per_geometry = mesh_options.get("per_geometry")
+        raw_object_ids = payload.get("geometry_object_ids")
+        mesh_data, region_markers, report = realize_fem_domain_mesh_asset_from_components_with_report(
+            geometries,
+            FEM(order=order, maximum_element_size=hmax),
+            study_universe=universe,
+            mesh_workflow={
+                "mesh_options": mesh_options,
+                "per_geometry": per_geometry if isinstance(per_geometry, list) else [],
+            },
+            geometry_object_ids=dict(raw_object_ids) if isinstance(raw_object_ids, Mapping) else None,
+        )
+        report_payload = report.to_dict()
+        build_mode = report.build_mode
+        object_region_markers = report.object_region_markers
+        provenance_mesh_options = mesh_options
     result = _mesh_result_payload(
         mesh_data,
         mesh_name=mesh_name,
@@ -114,8 +380,8 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
             "geometry_kind": "shared_domain",
             "order": order,
             "hmax": hmax,
-            "mesh_options": mesh_options,
-            "shared_domain_build_mode": report.build_mode,
+            "mesh_options": provenance_mesh_options,
+            "shared_domain_build_mode": build_mode,
             "fallbacks_triggered": report_payload["fallbacks_triggered"],
             "effective_airbox_target": report_payload["effective_airbox_target"],
             "effective_per_object_targets": report_payload["effective_per_object_targets"],
@@ -124,7 +390,7 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
             "shared_domain_build_report": report_payload,
         },
         region_markers=region_markers,
-        object_region_markers=report.object_region_markers,
+        object_region_markers=object_region_markers,
         # The API reads one stdout document; a separate topology file would
         # need its own ownership and cleanup contract.
         inline_topology_max_bytes=sys.maxsize,
@@ -170,7 +436,7 @@ def _inherits_mesh_options(entry: object) -> bool:
 def _ordinary_shared_workflow(workflow: Mapping[str, Any]) -> bool:
     if workflow.get("domain_mesh_mode") not in (None, "generated_shared_domain_mesh"):
         return False
-    if workflow.get("operations") or workflow.get("domain_mesh_source"):
+    if workflow.get("operations") or workflow.get("domain_mesh_source") or workflow.get("automatic"):
         return False
     return all(_inherits_mesh_options(entry) for entry in workflow.get("per_geometry", ()))
 
@@ -205,6 +471,8 @@ def matches_solver_geometry_reuse(payload: Mapping[str, Any], recipes: list[dict
     )
 
     try:
+        if payload.get("automatic_scene") is not None:
+            return False
         geometries, universe, hmax, order = _validated_payload(payload)
         build_shapes = _geometry_shapes(payload["geometries"], payload["geometry_object_ids"])
         if order != 1 or not recipes or _disconnected_mixed_p1_pair(geometries) is not None:
@@ -260,9 +528,15 @@ def matches_solver_geometry_reuse(payload: Mapping[str, Any], recipes: list[dict
         return False
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     try:
-        payload = json.loads(sys.stdin.read())
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--payload-json", dest="payload_json", default=None)
+        args, _unknown = parser.parse_known_args(argv)
+        if args.payload_json:
+            payload = json.loads(Path(args.payload_json).read_text(encoding="utf-8"))
+        else:
+            payload = json.loads(sys.stdin.read())
         # C mesh libraries print banners to fd 1; keep stdout for the JSON.
         real_stdout_fd = os.dup(1)
         devnull_fd = os.open(os.devnull, os.O_WRONLY)

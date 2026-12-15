@@ -501,6 +501,13 @@
       "evidence_status": "source-check"
     },
     {
+      "id": "live-auto-mesh-build",
+      "path": "packages/fullmag-py/src/fullmag/meshing/geometry_mesh_build.py",
+      "symbol": "_build_automatic_scene_mesh",
+      "responsibility": "Realize automatic FEM sizing during live shared-domain mesh builds without a RunIntent.",
+      "evidence_status": "source-check"
+    },
+    {
       "id": "round-trip-test",
       "path": "packages/fullmag-py/tests/test_fem_automatic_mesh_authoring.py",
       "symbol": "test_managed_scene_preserves_automatic_mesh_intent",

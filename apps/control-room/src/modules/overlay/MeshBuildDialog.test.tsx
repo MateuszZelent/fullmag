@@ -43,6 +43,18 @@ describe("MeshBuildDialog", () => {
       .toBeNull();
     expect(femMeshAirboxBlockReason(scene, { config: { mode: "manual", size: [10e-9, 10e-9, 10e-9] } }))
       .toBeNull();
+    expect(
+      femMeshAirboxBlockReason(
+        { study: { automatic_mesh: { airbox: {} }, demag_enabled: true } },
+        { config: { mode: "auto", padding: [0, 0, 0] } },
+      ),
+    ).toBeNull();
+    expect(
+      femMeshAirboxBlockReason(
+        { study: { automatic_mesh: { airbox: {} }, demag_enabled: false } },
+        { config: { mode: "auto", padding: [0, 0, 0] } },
+      ),
+    ).toContain("Demagnetization");
     expect(femMeshAirboxBlockReason({ study: { demag_enabled: false } }, null)).toBeNull();
   });
 

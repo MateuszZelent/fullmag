@@ -352,9 +352,9 @@ export function draftFromObjectMeshPolicyResource(
     maximumElementGrowthRate: readNumberText(
       config.maximum_element_growth_rate ?? config.growth_rate,
     ),
-    maximumElementSize: readNumberText(config.maximum_element_size),
+    maximumElementSize: readNumberText(config.maximum_element_size ?? config.hmax),
     meshStrategy: readStringText(config.mesh_strategy),
-    minimumElementSize: readNumberText(config.minimum_element_size),
+    minimumElementSize: readNumberText(config.minimum_element_size ?? config.hmin),
     narrowRegions: readNumberText(config.narrow_regions),
     narrowRegionResolution: readNumberText(config.narrow_region_resolution),
     order: readNumberText(config.order),
@@ -496,6 +496,9 @@ export function updateObjectMeshPolicyDraft(
       if (Object.hasOwn(after, key)) config[key] = after[key]!;
       else delete config[key];
     }
+    if (patch.maximumElementSize !== undefined) delete config.hmax;
+    if (patch.minimumElementSize !== undefined) delete config.hmin;
+    if (patch.maximumElementGrowthRate !== undefined) delete config.growth_rate;
   }
   const configText = formatObjectMeshPolicyConfig(config);
   return { ...formDraft, configText, syncedConfigText: configText, configSynchronized: true };
@@ -518,6 +521,9 @@ export function buildObjectMeshPolicyReplaceRequest(
   }
   delete config.sweep_source;
   delete config.sweep_destination;
+  if (Object.hasOwn(config, "maximum_element_size")) delete config.hmax;
+  if (Object.hasOwn(config, "minimum_element_size")) delete config.hmin;
+  if (Object.hasOwn(config, "maximum_element_growth_rate")) delete config.growth_rate;
   return { request: { config } };
 }
 
@@ -692,6 +698,9 @@ function buildObjectMeshPolicyFormRequest({
     applyOptionalNumber(value, key, parsed.value);
   }
   delete value.interface_maximum_element_size;
+  delete value.hmax;
+  delete value.hmin;
+  delete value.growth_rate;
 
   const transitionDistanceValue = parseTransitionDistance(
     transitionDistance,

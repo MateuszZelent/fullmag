@@ -655,7 +655,7 @@ def _build_perimeter_refinement_fields(
 def _entry_hmax(entry: Mapping[str, object] | None) -> float | None:
     if not isinstance(entry, Mapping):
         return None
-    for key in ("hmax", "maximum_element_size", "bulk_hmax"):
+    for key in ("maximum_element_size", "hmax", "bulk_hmax"):
         value = _coerce_positive_float(entry.get(key))
         if value is not None:
             return value

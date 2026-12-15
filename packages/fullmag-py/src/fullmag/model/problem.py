@@ -4083,6 +4083,7 @@ class Problem:
           _accepted_preparation: dict[str, object] | None = None,
           _airbox_estimate_only: bool = False,
           _airbox_mesh_proposal: bool = False,
+          _domain_mesh_build_only: bool = False,
     ) -> dict[str, object]:
         if (
             isinstance(self.study, NonlinearDispersion) and self.study.waveguide is not None
@@ -4364,6 +4365,9 @@ class Problem:
                 payload["owner_geometry_name"] = owner_geometry_name
                 object_region_mesh_specs.append(payload)
             spacer_kinds_by_pair, vcma_interface_hints = self._coaxial_spacer_metadata()
+            realized_domain_sink: list[tuple[object, list[dict[str, object]], object | None]] | None = (
+                [] if _domain_mesh_build_only else None
+            )
             geometry_assets = build_geometry_assets_for_request(
                 requested_backend=runtime.backend_target,
                 geometries=geometries,
@@ -4378,8 +4382,10 @@ class Problem:
                 auxiliary_geometry_roles=dict(self.auxiliary_geometry_roles),
                 spacer_kinds_by_pair=spacer_kinds_by_pair,
                 vcma_interface_hints=vcma_interface_hints,
-                asset_cache=effective_asset_cache,
+                asset_cache=None if _domain_mesh_build_only else effective_asset_cache,
                 _copy_cached_assets=_copy_cached_geometry_assets,
+                _include_domain_mesh_ir=not _domain_mesh_build_only,
+                _realized_domain_mesh_sink=realized_domain_sink,
                 _frozen_source_meshes={name: item["document"]["source_mesh"] for name, item in source_preparations.items()},
                 _automatic_mesh_inputs=automatic_inputs,
                 _airbox_estimate_only=_airbox_estimate_only,
@@ -4391,6 +4397,22 @@ class Problem:
                 ):
                     raise ValueError("airbox estimate did not produce dimension bounds")
                 return geometry_assets["airbox_estimate"]
+            if _domain_mesh_build_only:
+                if (
+                    realized_domain_sink is None
+                    or len(realized_domain_sink) != 1
+                    or discretization is None
+                    or discretization.fem is None
+                ):
+                    raise ValueError("shared-domain FEM mesh build did not produce a domain mesh")
+                domain_mesh, region_markers, report_payload = realized_domain_sink[0]
+                return {
+                    "domain_mesh": domain_mesh,
+                    "region_markers": region_markers,
+                    "build_report": report_payload,
+                    "hmax": float(discretization.fem.hmax),
+                    "order": int(discretization.fem.order),
+                }
             if automatic_inputs is not None and geometry_assets is not None:
                 operations = geometry_assets["fem_domain_mesh_asset"]["build_report"]["operation_statuses"]
                 report = next(operation["details"] for operation in operations
