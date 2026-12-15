@@ -8,6 +8,9 @@ import { KernelContext } from "../KernelContext";
 import { resourceRuntimeKeyForClientScope } from "../resources/resourceClientScope";
 import { sharedResourceRuntimeStore } from "../resources/ResourceRuntimeStore";
 import type { KernelApi } from "../types";
+import { homeView } from "./homeView";
+import { microLabModule } from "../remote/microLabModule";
+import { remoteBackends } from "../remote/remoteBackends";
 import { installSimulationPreparationTestDom } from "./simulationPreparationTestDom.test-support";
 import { TabRouteSync } from "./TabRouteSync";
 import {
@@ -15,6 +18,7 @@ import {
   bindShownTabRouteSessionId,
   clearPendingTabSessionReplacement,
   consumePendingTabSessionReplacement,
+  formatHomeDocumentTitle,
   formatTabRoute,
   markPendingTabSessionReplacement,
   parseTabRoute,
@@ -39,6 +43,9 @@ function instance(port: number, name: string | null, isSelf = false): Discovered
 describe("tab addresses", () => {
   afterEach(() => {
     clearPendingTabSessionReplacement();
+    homeView.resetForTests();
+    microLabModule.setEnabled(false);
+    remoteBackends.resetForTests();
   });
 
   it("slugs session names into readable, URL-safe segments", () => {
@@ -209,6 +216,19 @@ describe("tab addresses", () => {
         locationState.search = query ? `?${query}` : "";
       }
     });
+    const popstateListeners = new Set<() => void>();
+    Object.defineProperty(globalThis.window, "addEventListener", {
+      configurable: true,
+      value: (type: string, listener: () => void) => {
+        if (type === "popstate") popstateListeners.add(listener);
+      },
+    });
+    Object.defineProperty(globalThis.window, "removeEventListener", {
+      configurable: true,
+      value: (type: string, listener: () => void) => {
+        if (type === "popstate") popstateListeners.delete(listener);
+      },
+    });
     Object.defineProperty(globalThis.window, "location", {
       configurable: true,
       value: locationState,
@@ -353,6 +373,19 @@ describe("tab addresses", () => {
         locationState.pathname = pathname ?? "/";
         locationState.search = query ? `?${query}` : "";
       }
+    });
+    const popstateListeners = new Set<() => void>();
+    Object.defineProperty(globalThis.window, "addEventListener", {
+      configurable: true,
+      value: (type: string, listener: () => void) => {
+        if (type === "popstate") popstateListeners.add(listener);
+      },
+    });
+    Object.defineProperty(globalThis.window, "removeEventListener", {
+      configurable: true,
+      value: (type: string, listener: () => void) => {
+        if (type === "popstate") popstateListeners.delete(listener);
+      },
     });
     Object.defineProperty(globalThis.window, "location", {
       configurable: true,
@@ -566,5 +599,379 @@ describe("tab addresses", () => {
       sessionId: "session-222",
       slug: "session-222",
     });
+  });
+
+  it("parses, formats, and titles all canonical /home/<section> routes and normalizes non-canonical aliases", () => {
+    for (const section of [
+      "templates",
+      "import",
+      "analyze",
+      "microlab",
+      "learn",
+      "docs",
+      "settings",
+      "about",
+    ] as const) {
+      expect(parseTabRoute(`/home/${section}`, "")).toEqual({
+        kind: "home",
+        section,
+      });
+      expect(formatTabRoute({ kind: "home", section })).toBe(`/home/${section}`);
+    }
+
+    expect(parseTabRoute("/home/docs", "?page=python-api%2Findex.html")).toEqual({
+      kind: "home",
+      section: "docs",
+      docPage: "python-api/index.html",
+    });
+    expect(
+      formatTabRoute({
+        kind: "home",
+        section: "docs",
+        docPage: "python-api/index.html",
+      }),
+    ).toBe("/home/docs?page=python-api%2Findex.html");
+    expect(
+      tabRouteHref({ kind: "home", section: "templates" }, "?debug=1&page=python-api%2Findex.html"),
+    ).toBe("/home/templates?debug=1");
+
+    // Non-canonical /home/* paths resolve to Home Overview (never default) and use replaceState.
+    for (const nonCanonicalPath of [
+      "/home/overview",
+      "/home/unknown-section",
+      "/home/templates/extra",
+      "/home/home",
+    ]) {
+      const parsed = parseTabRoute(nonCanonicalPath, "");
+      expect(parsed).toEqual({
+        kind: "home",
+        section: "home",
+        nonCanonical: true,
+      });
+      expect(tabRouteChangePushes(parsed, { kind: "home" }, [])).toBe(false);
+    }
+
+    // Section changes push history entries; intra-doc ?page= changes replace history entries.
+    expect(
+      tabRouteChangePushes(
+        { kind: "home" },
+        { kind: "home", section: "microlab" },
+        [],
+      ),
+    ).toBe(true);
+    expect(
+      tabRouteChangePushes(
+        { kind: "home", section: "docs" },
+        { kind: "home", section: "docs", docPage: "tutorials/quickstart.html" },
+        [],
+      ),
+    ).toBe(false);
+
+    expect(formatHomeDocumentTitle(undefined)).toBe("Home | Fullmag Control Room");
+    expect(formatHomeDocumentTitle("home")).toBe("Home | Fullmag Control Room");
+    expect(formatHomeDocumentTitle("microlab")).toBe("MicroLab · Home | Fullmag Control Room");
+    expect(formatHomeDocumentTitle("analyze")).toBe("Analyze Studio · Home | Fullmag Control Room");
+  });
+
+  it("synchronizes /home/<section> navigation, intra-doc ?page= replaceState, and Back/Forward from an active remote tab", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const locationState = { pathname: "/home/overview", search: "" };
+    const pushState = vi.fn((_state: unknown, _unused: string, url?: string | URL | null) => {
+      if (typeof url === "string") {
+        const [pathname, query = ""] = url.split("?");
+        locationState.pathname = pathname ?? "/";
+        locationState.search = query ? `?${query}` : "";
+      }
+    });
+    const replaceState = vi.fn((_state: unknown, _unused: string, url?: string | URL | null) => {
+      if (typeof url === "string") {
+        const [pathname, query = ""] = url.split("?");
+        locationState.pathname = pathname ?? "/";
+        locationState.search = query ? `?${query}` : "";
+      }
+    });
+    const popstateListeners = new Set<() => void>();
+    Object.defineProperty(globalThis.window, "addEventListener", {
+      configurable: true,
+      value: (type: string, listener: () => void) => {
+        if (type === "popstate") popstateListeners.add(listener);
+      },
+    });
+    Object.defineProperty(globalThis.window, "removeEventListener", {
+      configurable: true,
+      value: (type: string, listener: () => void) => {
+        if (type === "popstate") popstateListeners.delete(listener);
+      },
+    });
+    Object.defineProperty(globalThis.window, "location", {
+      configurable: true,
+      value: locationState,
+    });
+    Object.defineProperty(globalThis.window, "history", {
+      configurable: true,
+      value: { pushState, replaceState },
+    });
+
+    const clientScope = "tab-route-sync-home-sections-test";
+    const sessionsKey = resourceRuntimeKeyForClientScope(SESSIONS_PATH, clientScope);
+    const kernel = {
+      api: {
+        resourceCacheScope: clientScope,
+        getActiveSessionId: () => "sess-1",
+        setActiveSessionId: vi.fn(),
+        subscribeActiveSessionId: () => () => undefined,
+        sessions: {
+          list: vi.fn(async () => ({
+            schema_version: "2.0",
+            sessions: [
+              { current: true, name: "Rings", session_id: "sess-1", status: "awaiting_command" },
+            ],
+          }) as SessionListResource),
+        },
+        platform: {
+          instances: vi.fn(async () => ({ instances: [] })),
+        },
+      },
+      bus: {
+        emit: vi.fn(),
+        on: () => () => undefined,
+      },
+      diagnosticRecorder: {
+        mark: vi.fn(),
+        record: vi.fn(),
+      },
+      resources: {
+        getRevision: () => null,
+        invalidate: vi.fn(),
+        subscribe: () => () => undefined,
+      },
+    } as unknown as KernelApi;
+
+    sharedResourceRuntimeStore.updateData<SessionListResource>(
+      sessionsKey,
+      {
+        schema_version: "2.0",
+        sessions: [
+          { current: true, name: "Rings", session_id: "sess-1", status: "awaiting_command" },
+        ],
+      } as SessionListResource,
+      "home-sections-init",
+    );
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            KernelContext.Provider,
+            { value: kernel },
+            createElement(TabRouteSync),
+          ),
+        );
+      });
+
+      // Cold-loading /home/overview with an active session opens Home Overview and normalizes via replaceState.
+      expect(homeView.isOpen()).toBe(true);
+      expect(homeView.getSection()).toBe("home");
+      expect(replaceState).toHaveBeenCalledWith(null, "", "/home");
+      expect(pushState).not.toHaveBeenCalled();
+      expect(document.title).toBe("Home | Fullmag Control Room");
+
+      pushState.mockClear();
+      replaceState.mockClear();
+
+      // Switching section pushes /home/microlab and updates document.title.
+      await act(async () => {
+        homeView.setSection("microlab");
+      });
+      expect(pushState).toHaveBeenCalledWith(null, "", "/home/microlab");
+      expect(document.title).toBe("MicroLab · Home | Fullmag Control Room");
+
+      pushState.mockClear();
+      replaceState.mockClear();
+
+      // Navigating to Docs pushes /home/docs, and intra-doc page changes use replaceState.
+      await act(async () => {
+        homeView.setSection("docs");
+      });
+      expect(pushState).toHaveBeenCalledWith(null, "", "/home/docs");
+      expect(document.title).toBe("Docs · Home | Fullmag Control Room");
+
+      pushState.mockClear();
+      replaceState.mockClear();
+
+      await act(async () => {
+        homeView.setDocPage("python-api/index.html");
+      });
+      expect(pushState).not.toHaveBeenCalled();
+      expect(replaceState).toHaveBeenCalledWith(
+        null,
+        "",
+        "/home/docs?page=python-api%2Findex.html",
+      );
+
+      // Activate a remote tab, then simulate Browser Back (`popstate`) to `/home/settings`.
+      await act(async () => {
+        microLabModule.setEnabled(true);
+        const conn = remoteBackends.connect({
+          baseUrl: "http://localhost:9099",
+          kind: "microlab",
+          label: "GPU Node 1",
+        });
+        expect(remoteBackends.getSnapshot().activeRemoteId).toBe(conn.id);
+      });
+
+      locationState.pathname = "/home/settings";
+      locationState.search = "";
+      await act(async () => {
+        for (const listener of popstateListeners) listener();
+      });
+      expect(remoteBackends.getSnapshot().activeRemoteId).toBeNull();
+      expect(homeView.isOpen()).toBe(true);
+      expect(homeView.getSection()).toBe("settings");
+      expect(document.title).toBe("Settings · Home | Fullmag Control Room");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("synchronizes /home/<section> cold loads and rail clicks even while the backend is returning 502 (collection unavailable), without clobbering /session/* routes", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const locationState = { pathname: "/home/templates", search: "" };
+    const popstateListeners = new Set<() => void>();
+    const pushState = vi.fn((_state: unknown, _unused: string, url?: string | URL | null) => {
+      if (typeof url === "string") {
+        const [pathname, query = ""] = url.split("?");
+        locationState.pathname = pathname ?? "/";
+        locationState.search = query ? `?${query}` : "";
+      }
+    });
+    const replaceState = vi.fn((_state: unknown, _unused: string, url?: string | URL | null) => {
+      if (typeof url === "string") {
+        const [pathname, query = ""] = url.split("?");
+        locationState.pathname = pathname ?? "/";
+        locationState.search = query ? `?${query}` : "";
+      }
+    });
+    Object.defineProperty(globalThis.window, "addEventListener", {
+      configurable: true,
+      value: (type: string, listener: () => void) => {
+        if (type === "popstate") popstateListeners.add(listener);
+      },
+    });
+    Object.defineProperty(globalThis.window, "removeEventListener", {
+      configurable: true,
+      value: (type: string, listener: () => void) => {
+        if (type === "popstate") popstateListeners.delete(listener);
+      },
+    });
+    Object.defineProperty(globalThis.window, "location", {
+      configurable: true,
+      value: locationState,
+    });
+    Object.defineProperty(globalThis.window, "history", {
+      configurable: true,
+      value: { pushState, replaceState },
+    });
+
+    // Backend returning transient 502: sessions.list rejects and sharedResourceRuntimeStore has no cached collection.
+    const clientScope = "tab-route-sync-offline-502-test";
+    const kernel = {
+      api: {
+        resourceCacheScope: clientScope,
+        getActiveSessionId: () => null,
+        setActiveSessionId: vi.fn(),
+        subscribeActiveSessionId: () => () => undefined,
+        sessions: {
+          list: vi.fn(async () => {
+            throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+          }),
+        },
+        platform: {
+          instances: vi.fn(async () => {
+            throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+          }),
+        },
+      },
+      bus: {
+        emit: vi.fn(),
+        on: () => () => undefined,
+      },
+      diagnosticRecorder: {
+        mark: vi.fn(),
+        record: vi.fn(),
+      },
+      resources: {
+        getRevision: () => null,
+        invalidate: vi.fn(),
+        subscribe: () => () => undefined,
+      },
+    } as unknown as KernelApi;
+
+    const container = dom.document.createElement("div");
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            KernelContext.Provider,
+            { value: kernel },
+            createElement(TabRouteSync),
+          ),
+        );
+      });
+
+      // 1. Direct cold load of /home/templates while backend is 502 immediately activates Templates.
+      expect(homeView.getSection()).toBe("templates");
+      expect(homeView.isOpen()).toBe(true);
+      expect(locationState.pathname).toBe("/home/templates");
+      expect(document.title).toBe("Templates · Home | Fullmag Control Room");
+
+      // 2. Rail clicks while backend is still 502 push /home/<section> and update title immediately.
+      await act(async () => {
+        homeView.setSection("settings");
+      });
+      expect(pushState).toHaveBeenCalledWith(null, "", "/home/settings");
+      expect(locationState.pathname).toBe("/home/settings");
+      expect(document.title).toBe("Settings · Home | Fullmag Control Room");
+
+      // 3. Browser Back while backend is still 502 restores /home/templates cleanly.
+      locationState.pathname = "/home/templates";
+      locationState.search = "";
+      await act(async () => {
+        for (const listener of popstateListeners) listener();
+      });
+      expect(homeView.getSection()).toBe("templates");
+      expect(document.title).toBe("Templates · Home | Fullmag Control Room");
+    } finally {
+      await act(async () => root.unmount());
+    }
+
+    // 4. Cold-loading /session/rings during a 502 waits for collection instead of overwriting with /home.
+    homeView.resetForTests();
+    pushState.mockClear();
+    replaceState.mockClear();
+    locationState.pathname = "/session/rings";
+    locationState.search = "";
+    const sessionRoot = createRoot(container as unknown as Element);
+    try {
+      await act(async () => {
+        sessionRoot.render(
+          createElement(
+            KernelContext.Provider,
+            { value: kernel },
+            createElement(TabRouteSync),
+          ),
+        );
+      });
+      expect(locationState.pathname).toBe("/session/rings");
+      expect(pushState).not.toHaveBeenCalled();
+      expect(replaceState).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => sessionRoot.unmount());
+      dom.restore();
+    }
   });
 });

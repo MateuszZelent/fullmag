@@ -1,19 +1,10 @@
 import type { CommandContext, CommandResult } from "@/kernel/commands/commandTypes";
-import { homeView } from "@/kernel/layout/homeView";
+import { homeView, type HomeSection } from "@/kernel/layout/homeView";
 import { microLabModule } from "@/kernel/remote/microLabModule";
 
 import type { WorkspaceItemId } from "./workspaceItems";
 
-export type StartSection =
-  | "home"
-  | "templates"
-  | "import"
-  | "analyze"
-  | "microlab"
-  | "learn"
-  | "docs"
-  | "settings"
-  | "about";
+export type StartSection = HomeSection;
 
 /**
  * What a mounted start screen lends to its commands. The commands come from
@@ -74,7 +65,19 @@ const INITIAL_SNAPSHOT: StartScreenSnapshot = {
 
 class StartScreenStore {
   private listeners = new Set<Listener>();
-  private snapshot = INITIAL_SNAPSHOT;
+  private snapshot: StartScreenSnapshot = {
+    ...INITIAL_SNAPSHOT,
+    section: homeView.getSection(),
+  };
+
+  constructor() {
+    homeView.subscribePermanent(() => {
+      const nextSection = homeView.getSection();
+      if (this.snapshot.section !== nextSection) {
+        this.publish({ ...this.snapshot, section: nextSection });
+      }
+    });
+  }
 
   getSnapshot = (): StartScreenSnapshot => this.snapshot;
 
@@ -87,8 +90,11 @@ class StartScreenStore {
 
   setSection(section: StartSection): void {
     if (section === "microlab" && !microLabModule.getSnapshot()) return;
-    if (this.snapshot.section === section) return;
-    this.publish({ ...this.snapshot, section });
+    if (this.snapshot.section === section && homeView.getSection() === section) return;
+    homeView.setSection(section);
+    if (this.snapshot.section !== section) {
+      this.publish({ ...this.snapshot, section });
+    }
   }
 
   requestSearchFocus(): void {
@@ -107,7 +113,15 @@ class StartScreenStore {
   /** Show the Docs section, at `page` (relative to the docs root) when given. */
   requestDocs(page = "index.html"): void {
     const seq = (this.snapshot.docsRequest?.seq ?? 0) + 1;
-    this.publish({ ...this.snapshot, section: "docs", docsRequest: { seq, page } });
+    const nextSnapshot: StartScreenSnapshot = {
+      ...this.snapshot,
+      section: "docs",
+      docsRequest: { seq, page },
+    };
+    this.snapshot = nextSnapshot;
+    homeView.setSection("docs");
+    homeView.setDocPage(page);
+    for (const listener of this.listeners) listener();
   }
 
   requestRebuild(): void {
@@ -180,19 +194,31 @@ class StartScreenStore {
   /**
    * The returned detach clears only the host it installed, so a remount that
    * attaches before the previous cleanup runs is not undone by that cleanup.
-   * Detaching also returns to Home: closing a project should land on the
-   * launcher's front page, not on whichever section was open before.
+   * Crucially, detaching preserves `homeView.getSection()` so transitioning
+   * `HomeShell -> UnifiedWorkspaceShell + HomeOverlay` on cold `/home/<section>`
+   * loads or navigating Back/Forward never wipes the canonical URL section.
    */
   attach(host: StartScreenHost): () => void {
-    this.publish({ ...this.snapshot, host });
+    this.publish({
+      ...this.snapshot,
+      section: homeView.getSection(),
+      host,
+    });
     return () => {
-      if (this.snapshot.host === host) this.publish(INITIAL_SNAPSHOT);
+      if (this.snapshot.host === host) {
+        this.publish({
+          ...INITIAL_SNAPSHOT,
+          section: homeView.getSection(),
+        });
+      }
     };
   }
 
   resetForTests(): void {
     this.snapshot = INITIAL_SNAPSHOT;
     this.listeners.clear();
+    homeView.setSection("home");
+    homeView.setDocPage(null);
   }
 
   private publish(next: StartScreenSnapshot): void {

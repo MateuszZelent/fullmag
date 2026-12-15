@@ -12,6 +12,7 @@
 .fm-workspace-shell {
   display: grid;
   position: relative;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows:
     minmax(calc(var(--fm-menu-height) + var(--fm-space-1)), auto)
     minmax(var(--fm-ribbon-height), max-content)
@@ -20,6 +21,7 @@
   width: 100%;
   height: auto;
   flex: 1 1 0%;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
   background: transparent;
@@ -101,6 +103,7 @@
 .fm-start-host {
   display: grid;
   grid-row: 2 / -1;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
   min-width: 0;
@@ -170,6 +173,7 @@
   display: grid;
   grid-column: 1;
   grid-row: 2 / -1;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
   min-width: 0;
@@ -231,6 +235,7 @@
 .fm-workspace-body {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
   /* Docked panels float over the page backdrop with breathing room below the ribbon (specs/frontend-v2/10 §1a). */

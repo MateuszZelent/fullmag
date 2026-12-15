@@ -46,6 +46,7 @@ describe("CommandPaletteModule", () => {
     expect(html).toContain("Command Palette");
     expect(html).toContain("Expand Explorer");
     expect(html).toContain("Ctrl+Shift+P");
+    expect(html).not.toContain(">explorer.expand-all<");
   });
 
   it("renders disabled command reasons from the active command context", () => {

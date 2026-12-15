@@ -261,13 +261,13 @@ export function WorkspaceDockLayout() {
     (panelModes["panel-bottom"] ?? "docked") === "docked";
 
   // Narrow windows give the content the width: side panels collapse to their
-  // rails below 760 px and come back as they were when the window widens.
+  // rails at or below 768 px and come back as they were when the window widens.
   // A rail icon still opens a panel docked in a narrow window.
   const narrowRestore = useRef<{ left: boolean; right: boolean; layout?: Layout } | null>(null);
   const pendingWideLayout = useRef<Layout | undefined>(undefined);
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
-    const query = window.matchMedia("(max-width: 759px)");
+    const query = window.matchMedia("(max-width: 768px)");
     const apply = () => {
       const visibleNow = kernel.layout.get().panelVisible;
       if (query.matches && narrowRestore.current === null) {

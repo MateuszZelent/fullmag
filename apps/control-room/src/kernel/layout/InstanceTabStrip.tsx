@@ -225,6 +225,12 @@ export function InstanceTabStrip() {
           <TabsTrigger
             className="fm-instance-tabs__tab"
             data-tab-kind="home"
+            onClick={() => {
+              if (value === HOME_TAB && homeView.getSection() !== "home") {
+                workspaceViewGeneration.bump();
+                homeView.setSection("home");
+              }
+            }}
             value={HOME_TAB}
           >
             <House aria-hidden="true" size={13} />

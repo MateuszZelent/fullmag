@@ -19,15 +19,16 @@ afterEach(() => {
 });
 
 describe("startScreenStore", () => {
-  it("returns to Home when the screen detaches", () => {
+  it("preserves the canonical /home/<section> route across StartScreen unmount/remount while clearing transient selections", () => {
     const detach = startScreenStore.attach(fakeHost());
     startScreenStore.setSection("learn");
+    startScreenStore.setSelectedProject("p1");
 
     detach();
 
     expect(startScreenStore.getSnapshot()).toEqual({
       host: null,
-      section: "home",
+      section: "learn",
       selectedProjectId: null,
       selectedScriptId: null,
       selectedResultId: null,
@@ -39,6 +40,15 @@ describe("startScreenStore", () => {
       docsRequest: null,
       selectionAction: null,
     });
+    expect(homeView.getSection()).toBe("learn");
+  });
+
+  it("stays synchronized when homeView.setSection is updated by URL routing", () => {
+    homeView.setSection("microlab");
+    expect(startScreenStore.getSnapshot().section).toBe("microlab");
+
+    homeView.setSection("templates");
+    expect(startScreenStore.getSnapshot().section).toBe("templates");
   });
 
   it("does not let a stale detach undo a newer attach", () => {
@@ -124,6 +134,7 @@ describe("startScreenStore", () => {
   it("opens the Docs section at the requested page when homeView.openDocs is called", () => {
     homeView.openDocs("physics/interactions/exchange/index.html");
     expect(homeView.isOpen()).toBe(true);
+    expect(homeView.getDocPage()).toBe("physics/interactions/exchange/index.html");
     expect(startScreenStore.getSnapshot()).toMatchObject({
       section: "docs",
       docsRequest: {
