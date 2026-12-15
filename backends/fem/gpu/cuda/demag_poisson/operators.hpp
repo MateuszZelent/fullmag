@@ -10,6 +10,7 @@
  */
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -110,6 +111,9 @@ struct GpuDemagPoissonWorkspace {
     // shared_ptr keeps the deleter, so the type may stay incomplete here.
     std::shared_ptr<GpuDemagCudssDirectSolver> direct_solver;
     GpuDemagCudssDirectStats direct_solver_stats{};
+    int refined_factor_applications = 0;
+    double refined_relative_residual = std::numeric_limits<double>::infinity();
+    double refined_absolute_residual = 0.0;
     // GPU-resident CUDA-Graph batched PCG + BoomerAMG V-cycle fast path
     // (Issue #584 Finding 4). Holds non-owning device CSR views into
     // preconditioner/A_par, so it is declared after them and reset first in

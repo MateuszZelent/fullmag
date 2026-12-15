@@ -58,9 +58,9 @@
     "parameters": [
       {"python": "Demag.variant", "type": "str | None", "default": "None", "si_unit": "$1$", "validation": "with `model=\"airbox\"`: `auto`, `robin`, `dirichlet`", "meaning": "outer closure", "backend_support": "FEM CPU/GPU", "problem_ir": "`energy[].realization`"},
       {"python": "FEM.order", "type": "int", "default": "required", "si_unit": "$1$", "validation": "integer greater than or equal to $1$", "meaning": "finite-element polynomial order", "backend_support": "FEM CPU/GPU", "problem_ir": "`backend_policy.discretization_hints.fem.order`"},
-      {"python": "FemLinearSolverPolicy.gpu_strategy", "type": "Literal[\"auto\",\"cg_amg\",\"cudss\"]", "default": "\"auto\"", "si_unit": "$1$", "validation": "`auto`, `cg_amg`, or `cudss`", "meaning": "GPU demag direct-vs-Krylov selection policy delivered via `fullmag_fem_backend_create_v6`", "backend_support": "FEM GPU (ignored on FEM CPU)", "problem_ir": "`demag_solver_policy.gpu_strategy`"},
+      {"python": "FemLinearSolverPolicy.gpu_strategy", "type": "Literal[\"auto\",\"cg_amg\",\"cudss\",\"cudss_fp32\"]", "default": "\"auto\"", "si_unit": "$1$", "validation": "`auto`, `cg_amg`, `cudss`, or `cudss_fp32`", "meaning": "GPU demag direct-vs-Krylov selection policy delivered via `fullmag_fem_backend_create_v6`", "backend_support": "FEM GPU. CPU rejects `cudss_fp32`.", "problem_ir": "`demag_solver_policy.gpu_strategy`"},
       {"python": "FemLinearSolverPolicy.rtol", "type": "float", "default": "1e-8", "si_unit": "$1$", "validation": "finite and strictly positive", "meaning": "relative algebraic tolerance certifying every solve", "backend_support": "FEM CPU/GPU", "problem_ir": "`demag_solver_policy.rtol`"},
-      {"python": "FemLinearSolverPolicy.max_iterations", "type": "int", "default": "500", "si_unit": "$1$", "validation": "integer greater than or equal to $1$", "meaning": "Krylov iteration ceiling (direct solves report 1 iteration)", "backend_support": "FEM CPU/GPU", "problem_ir": "`demag_solver_policy.max_iterations`"}
+      {"python": "FemLinearSolverPolicy.max_iterations", "type": "int", "default": "500", "si_unit": "$1$", "validation": "integer greater than or equal to $1$", "meaning": "Krylov iteration limit or FP32 correction limit", "backend_support": "FEM CPU/GPU", "problem_ir": "`demag_solver_policy.max_iterations`"}
     ]
   }
 }

@@ -44,7 +44,7 @@ _DEMAG_MODES = ("auto", "two_d_stack", "three_d")
 _DEMAG_FFT_BACKENDS = ("auto", "rustfft", "fftw", "mkl", "cufft")
 _FEM_LINEAR_SOLVERS = ("CG", "GMRES")
 _FEM_PRECONDITIONERS = ("AMG", "JACOBI", "NONE")
-_FEM_GPU_STRATEGIES = ("auto", "cg_amg", "cudss")
+_FEM_GPU_STRATEGIES = ("auto", "cg_amg", "cudss", "cudss_fp32")
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,7 +171,7 @@ class FemLinearSolverPolicy:
     atol: float | None = None
     max_iterations: int = 500
     print_level: int = 0
-    gpu_strategy: Literal["auto", "cg_amg", "cudss"] = "auto"
+    gpu_strategy: Literal["auto", "cg_amg", "cudss", "cudss_fp32"] = "auto"
 
     def __post_init__(self) -> None:
         if self.solver not in _FEM_LINEAR_SOLVERS:

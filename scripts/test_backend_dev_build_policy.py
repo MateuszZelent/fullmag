@@ -239,7 +239,15 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
         assert result.returncode == 2 and not packaged.exists() and not log.exists()
 
     cargo_log = changed_root / "cargo.log"
-    if contract_id in {"fem-cpu-nonlinear", "fem-gpu-nonlinear"}:
+    if contract_id == "fem-cudss-poisson-budget":
+        cargo_command = cargo_log.read_text(encoding="utf-8")
+        assert "+nightly test --locked --profile backend-dev" in cargo_command
+        assert "-p fullmag-ir -p fullmag-plan -p fullmag-runner --lib" in cargo_command
+        assert "--features fullmag-runner/cuda fullmag-runner/fem-gpu" in cargo_command
+        assert "cudss_fp32" in cargo_command and "gpu_demag_runtime_metadata" in cargo_command
+        result, packaged, _ = run_build(tmp_path / "failed-rust", selector=contract_id, cargo_fail=True)
+        assert result.returncode == 6 and not packaged.exists()
+    elif contract_id in {"fem-cpu-nonlinear", "fem-gpu-nonlinear"}:
         cargo_command = cargo_log.read_text(encoding="utf-8")
         assert "+nightly test --locked --profile backend-dev" in cargo_command
         assert "--features fullmag-runner/cuda fullmag-runner/fem-gpu" in cargo_command

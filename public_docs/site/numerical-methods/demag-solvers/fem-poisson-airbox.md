@@ -88,6 +88,13 @@ $B = \min(M_{\mathrm{free}} - \max(512\,\mathrm{MiB}, M_{\mathrm{total}}/20),\, 
 where $B_{\mathrm{cap}}$ combines `FULLMAG_FEM_DEMAG_GPU_DIRECT_SOLVER_DEVICE_BUDGET_BYTES` and
 `FULLMAG_FEM_DEMAG_CUDSS_MAX_VRAM_MIB` via $\min$.
 
+For strict GPU time evolution and relaxation, set `study.device("gpu", precision="double")`
+and `study.fem_demag_solver(gpu_strategy="cudss_fp32", rtol=1e-12)` to request the
+experimental mixed solver. It factors the rounded matrix in FP32, solves for scaled
+corrections in FP32 and updates the potential in FP64. Each check uses the original
+FP64 operator. If the factor exceeds the VRAM budget or refinement fails, the run
+stops. The default `"auto"` policy never selects this mode.
+
 When `hypre_krylov` runs (`gpu_strategy="cg_amg"` or `"auto"` VRAM fallback), explicit RK stages
 with strictly advancing stage time ($t_{\mathrm{eval}} > t_{\mathrm{last}}$) and step ratio
 $\Delta t_n / \Delta t_{n-1} \le 2$ warm-start PCG using the two-step linear potential predictor
@@ -95,14 +102,14 @@ $\Delta t_n / \Delta t_{n-1} \le 2$ warm-start PCG using the two-step linear pot
 ```{math}
 :label: eq-numerical-demag-poisson-predictor
 \phi^{(0)}(t_{\mathrm{eval}})
-= \phi_n + \frac{t_{\mathrm{eval}} - t_n}{t_n - t_{n-1}}\bigl(\phi_n - \phi_{n-1}\bigr),
+= \phi_n + \frac{t_{\mathrm{eval}} - t_n}{t_n - t_{n-1}}\bigl(\phi_n - \phi_{n-1}\bigr).
 ```
 
-with zero overhead (unallocated no-op) under `cudss_direct`. Both `cudss_direct` and `hypre_krylov`
-certify every solve independently on GPU via the shared 256-block CUB `ScaledNormPair` residual
+The two direct solvers skip this predictor. Mixed precision requires independent
+certification for each candidate. The GPU uses the shared CUB `ScaledNormPair` residual
 check ([`certify_gpu_hypre_demag_residual`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/demag_poisson/hypre_residual_certification.cpp#L25)
 and [`fullmag_cuda_demag_validation_norm_pair`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/gpu/cuda/demag_poisson/demag_kernels.cu#L265)),
-requiring only 1 stream synchronization and 16 B D2H per solve.
+with one stream synchronization and a 16-byte readback per independent check.
 
 (numerical-methods-demag-poisson-symbols-and-si-units)=
 ## Symbols and SI units
@@ -211,11 +218,11 @@ study.stages.add_relax(
 | `FEM.order` | `int` | required | $1$ | integer greater than or equal to $1$ | finite-element polynomial order | FEM CPU/GPU | `backend_policy.discretization_hints.fem.order` |
 | `FEM.maximum_element_size` | `float` | required | $\mathrm{m}$ | finite positive; `hmax` alias | target mesh size | FEM CPU/GPU | `backend_policy.discretization_hints.fem.hmax` |
 | `FemLinearSolverPolicy.solver` | `Literal["CG","GMRES"]` | `"CG"` | $1$ | `CG` or `GMRES` | Krylov method (FEM CPU and GPU HYPRE fallback) | FEM CPU/GPU | `demag_solver_policy.solver` |
-| `FemLinearSolverPolicy.preconditioner` | `Literal["AMG","JACOBI","NONE"]` | `"AMG"` | $1$ | `AMG`, `JACOBI`, or `NONE` | Krylov preconditioner (default `AMG` on CPU and GPU fallback; unused under `cudss_direct`) | FEM CPU/GPU | `demag_solver_policy.preconditioner` |
-| `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto","cg_amg","cudss"]` | `"auto"` | $1$ | `auto`, `cg_amg`, or `cudss` | GPU demag direct-vs-Krylov selection policy delivered via `fullmag_fem_backend_create_v6` | FEM GPU (ignored on FEM CPU) | `demag_solver_policy.gpu_strategy` |
+| `FemLinearSolverPolicy.preconditioner` | `Literal["AMG","JACOBI","NONE"]` | `"AMG"` | $1$ | `AMG`, `JACOBI`, or `NONE` | Krylov preconditioner (default `AMG` on CPU and GPU fallback; unused for both cuDSS strategies) | FEM CPU/GPU | `demag_solver_policy.preconditioner` |
+| `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto","cg_amg","cudss","cudss_fp32"]` | `"auto"` | $1$ | `auto`, `cg_amg`, `cudss`, or `cudss_fp32` | GPU demag direct-vs-Krylov selection policy delivered via `fullmag_fem_backend_create_v6` | FEM GPU. CPU rejects `cudss_fp32`. | `demag_solver_policy.gpu_strategy` |
 | `FemLinearSolverPolicy.rtol` | `float` | `1e-8` | $1$ | finite and strictly positive | relative algebraic tolerance certifying every solve | FEM CPU/GPU | `demag_solver_policy.rtol` |
 | `FemLinearSolverPolicy.atol` | `float \| None` | `None` | $1$ | positive when supplied | optional absolute algebraic tolerance | FEM CPU/GPU | `demag_solver_policy.atol` |
-| `FemLinearSolverPolicy.max_iterations` | `int` | `500` | $1$ | integer greater than or equal to $1$ | Krylov iteration ceiling (direct solves report 1 iteration) | FEM CPU/GPU | `demag_solver_policy.max_iterations` |
+| `FemLinearSolverPolicy.max_iterations` | `int` | `500` | $1$ | integer greater than or equal to $1$ | Krylov iteration limit or FP32 correction limit | FEM CPU/GPU | `demag_solver_policy.max_iterations` |
 | `study.universe.mesh(maximum_element_size)` | `float` | inherited/default | $\mathrm{m}$ | finite positive | airbox mesh maximum size | FEM meshing | `study_universe.airbox_hmax` |
 | `study.universe.mesh(minimum_element_size)` | `float \| None` | `None` | $\mathrm{m}$ | positive and no larger than maximum | airbox mesh lower bound | FEM meshing | `study_universe.airbox_hmin` |
 
@@ -249,7 +256,7 @@ The interaction and FEM solver policy remain distinct:
 `airbox` with omitted or `auto` variant normalizes to `poisson_robin`. Omitted GPU demag solver
 policies resolve to `CG` + `AMG` with `gpu_strategy="auto"` ([`resolved_native_fem_demag_solver_policy`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/crates/fullmag-runner/src/native_fem/plan.rs#L63)).
 Execution provenance records `requested_linear_solver_strategy`, `resolved_linear_solver`
-(`"cudss_direct"` or `"hypre_krylov"`), `linear_solver_fallback_reason` (populated only on `"auto"`
+(`"cudss_direct"`, `"cudss_fp32_refined"` or `"hypre_krylov"`), `linear_solver_fallback_reason` (populated only on `"auto"`
 fallback: `"cudss_unavailable"`, `"cudss_factor_exceeds_vram_budget"`, or
 `"cudss_memory_estimate_unavailable"`), achieved residual, iteration count, and mutually exclusive
 GPU operator receipt bits (`FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE` vs `PRECONDITIONER`).

@@ -109,12 +109,12 @@
       },
       {
         "python": "FemLinearSolverPolicy.gpu_strategy",
-        "type": "`Literal[\"auto\", \"cg_amg\", \"cudss\"]`",
+        "type": "`Literal[\"auto\", \"cg_amg\", \"cudss\", \"cudss_fp32\"]`",
         "default": "`\"auto\"`",
         "si_unit": "$1$",
-        "validation": "one of `\"auto\"`, `\"cg_amg\"`, or `\"cudss\"`",
-        "meaning": "GPU Poisson realization strategy (`\"auto\"` chooses cuDSS when available within VRAM budget, else hypre CG+AMG)",
-        "backend_support": "FEM GPU demag lanes",
+        "validation": "One of `\"auto\"`, `\"cg_amg\"`, `\"cudss\"`, or `\"cudss_fp32\"`.",
+        "meaning": "GPU Poisson solver. `\"auto\"` selects FP64 cuDSS within budget or hypre. `\"cudss_fp32\"` requires an FP32 factor and FP64 refinement.",
+        "backend_support": "FEM GPU demag. `\"cudss_fp32\"` is experimental for strict Poisson runs and relaxation with `precision=\"double\"`.",
         "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy`"
       },
       {

@@ -25,6 +25,13 @@ bool initialize_demag_poisson_hypre_device_solver(
     GpuDemagPoissonWorkspace &workspace,
     std::string &error);
 
+#if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+bool solve_demag_cudss_refined(
+    Context &ctx,
+    GpuDemagPoissonWorkspace &workspace,
+    std::string &error);
+#endif
+
 bool prepare_demag_poisson_hypre_device_solver_apply(
     const Context &ctx,
     GpuDemagPoissonWorkspace &workspace,

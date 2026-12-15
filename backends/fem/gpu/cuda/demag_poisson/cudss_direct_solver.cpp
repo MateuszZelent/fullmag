@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -15,6 +16,7 @@
 
 #if FULLMAG_FEM_CUDSS_POISSON_ENABLED && FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME
 #define FULLMAG_DEMAG_CUDSS_ACTIVE 1
+#include "gpu/cuda/demag_poisson/demag_kernels.hpp"
 #include <cuda_runtime.h>
 #include <cudss.h>
 #include <mfem.hpp>
@@ -112,6 +114,7 @@ bool validate_strategy_enum(GpuDemagSolverStrategy strategy, std::string &error)
     case GpuDemagSolverStrategy::Auto:
     case GpuDemagSolverStrategy::CgAmg:
     case GpuDemagSolverStrategy::Cudss:
+    case GpuDemagSolverStrategy::CudssFp32:
         return true;
     default:
         error = "unsupported GPU demag solver strategy enum value " +
@@ -166,6 +169,11 @@ bool resolve_demag_gpu_solver_strategy(
     if (value.empty()) {
         effective = requested;
         return true;
+    }
+    if (requested == GpuDemagSolverStrategy::CudssFp32) {
+        error = std::string(kDemagGpuDirectSolverEnv) +
+                " cannot override gpu_strategy='cudss_fp32'. Unset the override.";
+        return false;
     }
     if (value == "auto") {
         effective = GpuDemagSolverStrategy::Auto;
@@ -295,10 +303,11 @@ struct GpuDemagCudssDirectSolver {
     cudssMatrix_t solution = nullptr;
     int32_t *d_offsets = nullptr;
     int32_t *d_columns = nullptr;
-    double *d_values = nullptr;
-    // Two placeholder vectors bind the dense descriptors during analysis and
-    // factorization; each solve rebinds them to the caller's buffers.
-    double *d_placeholder = nullptr;
+    void *d_values = nullptr;
+    // FP64 rebinds the dense descriptors to the caller's buffers. FP32 uses
+    // both halves of this allocation for the scaled residual and correction.
+    void *d_vectors = nullptr;
+    bool fp32_factor = false;
     int64_t rows = 0;
 
     GpuDemagCudssDirectSolver() = default;
@@ -324,7 +333,7 @@ struct GpuDemagCudssDirectSolver {
         cudaFree(d_offsets);
         cudaFree(d_columns);
         cudaFree(d_values);
-        cudaFree(d_placeholder);
+        cudaFree(d_vectors);
     }
 };
 
@@ -440,10 +449,12 @@ AnalyzeStatus analyze_demag_cudss_system(
     const mfem::SparseMatrix &matrix,
     bool deterministic_mode,
     AnalyzedCudssSystem &out,
-    std::string &error)
+    std::string &error,
+    bool fp32_factor = false)
 {
     out = AnalyzedCudssSystem{};
     out.stats.deterministic_mode = deterministic_mode;
+    out.stats.fp32_factor = fp32_factor;
     LowerCsr csr;
     if (!lower_triangle_csr(matrix, csr, error)) {
         return AnalyzeStatus::HardError;
@@ -463,41 +474,70 @@ AnalyzeStatus analyze_demag_cudss_system(
 
     auto owned = std::make_shared<GpuDemagCudssDirectSolver>();
     owned->rows = n;
+    owned->fp32_factor = fp32_factor;
+    const auto value_type = fp32_factor ? CUDSS_R_32F : CUDSS_R_64F;
+    const size_t width = fp32_factor ? sizeof(float) : sizeof(double);
+    const size_t vector_bytes = static_cast<size_t>(n) * width;
+    const size_t value_bytes = csr.values.size() * width;
+    const void *values = csr.values.data();
+    std::vector<float> values32;
+    if (fp32_factor) {
+        values32.reserve(csr.values.size());
+        for (const double value : csr.values) {
+            if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {
+                error = "cuDSS Poisson matrix entry outside the finite FP32 range at index " +
+                        std::to_string(values32.size());
+                return AnalyzeStatus::HardError;
+            }
+            values32.push_back(std::abs(value) < std::numeric_limits<float>::min()
+                                   ? 0.0f : static_cast<float>(value));
+        }
+        // The sorted lower triangle ends each row with its positive diagonal.
+        for (size_t row = 0; row + 1 < csr.offsets.size(); ++row) {
+            if (values32[csr.offsets[row + 1] - 1] == 0.0f) {
+                error = "cuDSS Poisson diagonal underflows FP32 in row " + std::to_string(row);
+                return AnalyzeStatus::HardError;
+            }
+        }
+        values = values32.data();
+    }
     if (!cuda_step(cudaMalloc(reinterpret_cast<void **>(&owned->d_offsets),
                               csr.offsets.size() * sizeof(int32_t)), "CSR offsets allocation", error) ||
         !cuda_step(cudaMalloc(reinterpret_cast<void **>(&owned->d_columns),
                               csr.columns.size() * sizeof(int32_t)), "CSR columns allocation", error) ||
-        !cuda_step(cudaMalloc(reinterpret_cast<void **>(&owned->d_values),
-                              csr.values.size() * sizeof(double)), "CSR values allocation", error) ||
-        !cuda_step(cudaMalloc(reinterpret_cast<void **>(&owned->d_placeholder),
-                              static_cast<size_t>(2 * n) * sizeof(double)), "placeholder allocation", error) ||
+        !cuda_step(cudaMalloc(&owned->d_values, value_bytes), "CSR values allocation", error) ||
+        !cuda_step(cudaMalloc(&owned->d_vectors, 2 * vector_bytes), "dense vector allocation", error) ||
         !cuda_step(cudaMemcpy(owned->d_offsets, csr.offsets.data(),
                               csr.offsets.size() * sizeof(int32_t), cudaMemcpyHostToDevice),
                    "CSR offsets upload", error) ||
         !cuda_step(cudaMemcpy(owned->d_columns, csr.columns.data(),
                               csr.columns.size() * sizeof(int32_t), cudaMemcpyHostToDevice),
                    "CSR columns upload", error) ||
-        !cuda_step(cudaMemcpy(owned->d_values, csr.values.data(),
-                              csr.values.size() * sizeof(double), cudaMemcpyHostToDevice),
+        !cuda_step(cudaMemcpy(owned->d_values, values, value_bytes, cudaMemcpyHostToDevice),
                    "CSR values upload", error) ||
-        !cuda_step(cudaMemset(owned->d_placeholder, 0, static_cast<size_t>(2 * n) * sizeof(double)),
-                   "placeholder clear", error)) {
+        !cuda_step(cudaMemset(owned->d_vectors, 0, 2 * vector_bytes),
+                   "dense vector clear", error)) {
         return AnalyzeStatus::HardError;
     }
 
+    auto *solution = static_cast<unsigned char *>(owned->d_vectors) + vector_bytes;
+    int ir_steps = 0;
     if (!cudss_step(cudssCreate(&owned->handle), "handle creation", error) ||
         !cudss_step(cudssConfigCreate(&owned->config), "config creation", error) ||
+        (fp32_factor && !cudss_step(cudssConfigSet(owned->config, CUDSS_CONFIG_IR_N_STEPS,
+                                                   &ir_steps, sizeof(ir_steps)),
+                                    "disable internal FP32 refinement", error)) ||
         !cudss_step(cudssDataCreate(owned->handle, &owned->data), "data creation", error) ||
         !cudss_step(cudssMatrixCreateCsr(&owned->matrix, n, n, nnz, owned->d_offsets, nullptr,
                                          owned->d_columns, owned->d_values, CUDSS_R_32I, CUDSS_R_32I,
-                                         CUDSS_R_64F, CUDSS_MTYPE_SPD, CUDSS_MVIEW_LOWER,
+                                         value_type, CUDSS_MTYPE_SPD, CUDSS_MVIEW_LOWER,
                                          CUDSS_BASE_ZERO),
                     "matrix descriptor", error) ||
-        !cudss_step(cudssMatrixCreateDn(&owned->rhs, n, 1, n, owned->d_placeholder, CUDSS_R_64F,
+        !cudss_step(cudssMatrixCreateDn(&owned->rhs, n, 1, n, owned->d_vectors, value_type,
                                         CUDSS_LAYOUT_COL_MAJOR),
                     "right-hand side descriptor", error) ||
-        !cudss_step(cudssMatrixCreateDn(&owned->solution, n, 1, n, owned->d_placeholder + n,
-                                        CUDSS_R_64F, CUDSS_LAYOUT_COL_MAJOR),
+        !cudss_step(cudssMatrixCreateDn(&owned->solution, n, 1, n, solution,
+                                        value_type, CUDSS_LAYOUT_COL_MAJOR),
                     "solution descriptor", error)) {
         return AnalyzeStatus::HardError;
     }
@@ -754,7 +794,8 @@ bool try_initialize_demag_cudss_direct(
     AnalyzedCudssSystem analyzed;
     std::string analyze_error;
     const AnalyzeStatus status =
-        analyze_demag_cudss_system(matrix, deterministic_mode, analyzed, analyze_error);
+        analyze_demag_cudss_system(matrix, deterministic_mode, analyzed, analyze_error,
+                                   effective == GpuDemagSolverStrategy::CudssFp32);
     if (status == AnalyzeStatus::HardError) {
         stats = analyzed.stats;
         error = std::move(analyze_error);
@@ -818,7 +859,7 @@ bool try_initialize_demag_cudss_direct(
     return true;
 #else
     (void)matrix;
-    if (effective == GpuDemagSolverStrategy::Cudss) {
+    if (effective != GpuDemagSolverStrategy::Auto) {
         error = kCudssUnavailable;
         return false;
     }
@@ -849,6 +890,10 @@ bool try_initialize_fem_bem_cudss_pair(
     GpuDemagSolverStrategy effective = GpuDemagSolverStrategy::Auto;
     if (!resolve_demag_gpu_solver_strategy(
             requested_strategy, std::getenv(kDemagGpuDirectSolverEnv), effective, error)) {
+        return false;
+    }
+    if (effective == GpuDemagSolverStrategy::CudssFp32) {
+        error = "cudss_fp32 requires Poisson demag. FEM/BEM factors require FP64.";
         return false;
     }
     resolution.effective_strategy = effective;
@@ -1026,6 +1071,10 @@ bool solve_demag_cudss_direct(
         return false;
     }
 #if FULLMAG_DEMAG_CUDSS_ACTIVE
+    if (solver.fp32_factor) {
+        error = "cuDSS FP32 factors require FP64 refinement";
+        return false;
+    }
     return cudss_step(cudssSetStream(solver.handle, static_cast<cudaStream_t>(raw_stream)),
                       "stream binding", error) &&
            cudss_step(cudssMatrixSetValues(solver.rhs, rhs), "right-hand side binding", error) &&
@@ -1036,6 +1085,43 @@ bool solve_demag_cudss_direct(
 #else
     (void)solver;
     (void)raw_stream;
+    error = kCudssUnavailable;
+    return false;
+#endif
+}
+
+bool apply_demag_cudss_fp32_correction(
+    GpuDemagCudssDirectSolver &solver,
+    void *raw_stream,
+    const double *residual,
+    double residual_norm,
+    double *solution,
+    std::string &error)
+{
+#if FULLMAG_DEMAG_CUDSS_ACTIVE
+    if (!solver.fp32_factor || residual == nullptr || solution == nullptr ||
+        !std::isfinite(residual_norm) || residual_norm <= 0.0) {
+        error = "cuDSS FP32 correction requires an FP32 factor and a finite nonzero residual";
+        return false;
+    }
+    const auto stream = static_cast<cudaStream_t>(raw_stream);
+    auto *vectors = static_cast<float *>(solver.d_vectors);
+    const int rows = static_cast<int>(solver.rows);
+    const int exponent = std::ilogb(residual_norm);
+    return cudss_step(cudssSetStream(solver.handle, stream), "stream binding", error) &&
+           cuda_step(demag_scale_residual_fp32(residual, vectors, rows, exponent, stream),
+                     "scale FP32 residual", error) &&
+           cudss_step(cudssExecute(solver.handle, CUDSS_PHASE_SOLVE, solver.config, solver.data,
+                                   solver.matrix, solver.solution, solver.rhs),
+                      "FP32 triangular solve", error) &&
+           cuda_step(demag_subtract_correction_fp64(vectors + rows, solution, rows, exponent, stream),
+                     "accumulate FP64 correction", error);
+#else
+    (void)solver;
+    (void)raw_stream;
+    (void)residual;
+    (void)residual_norm;
+    (void)solution;
     error = kCudssUnavailable;
     return false;
 #endif

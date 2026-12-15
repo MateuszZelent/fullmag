@@ -4799,15 +4799,13 @@ pub struct FemPoissonDemagProvenance {
     pub preconditioner: String,
     pub rtol: f64,
     pub max_iterations: u32,
-    /// Requested GPU linear-solver strategy (`auto`, `cg_amg`, or `cudss`) on
+    /// Requested GPU linear-solver strategy (`auto`, `cg_amg`, `cudss`, or `cudss_fp32`) on
     /// native FEM GPU demag lanes (docs/physics/0997). Absent on CPU/hybrid lanes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_linear_solver_strategy: Option<String>,
-    /// Native FEM GPU device demag only (`device_hypre_poisson` or
-    /// `device_hypre_fem_bem`): `hypre_krylov` (the policy's Krylov solver and
-    /// preconditioner ran) or `cudss_direct` (factor-once direct solve; no
-    /// Krylov iteration and no preconditioner ran, docs/physics/0997). Absent
-    /// on every other lane.
+    /// Native GPU demag uses `hypre_krylov`, `cudss_direct`, or (Poisson only)
+    /// `cudss_fp32_refined` for an FP32 factor with FP64 refinement.
+    /// Both cuDSS paths skip the Krylov preconditioner (docs/physics/0997).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_linear_solver: Option<String>,
     /// Explicit fallback reason when `auto` falls back from cuDSS to HYPRE

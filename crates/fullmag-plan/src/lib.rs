@@ -198,6 +198,7 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
     execution_profile_guard::validate_bound_intent(problem).map_err(|reason| PlanError {
         reasons: vec![reason],
     })?;
+    fem::validate_cudss_fp32_request(problem)?;
     if matches!(problem.study, fullmag_ir::StudyIR::FieldOnly { .. }) {
         let stage_id = util::active_stage_id(problem).ok_or_else(|| PlanError {
             reasons: vec!["field_only requires an explicitly selected antenna stage; drafts are not executable".into()],

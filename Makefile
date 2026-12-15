@@ -292,6 +292,18 @@ install-cli install-cli-dev install-cli-static:
 		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fem-cudss-poisson-budget" ] && [ "$$build_mode" != "cuda-fem-gpu" ]; then \
 			echo "The cuDSS Poisson contract requires the CUDA FEM build" >&2; exit 2; \
 		fi; \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fem-cudss-poisson-budget" ]; then \
+			echo "Testing FEM GPU Poisson precision, session reuse and provenance..."; \
+			CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" \
+				FULLMAG_CMAKE="$$cmake_bin" CUDACXX="$$nvcc_bin" FULLMAG_USE_MFEM_STACK=ON \
+				LD_LIBRARY_PATH="$$fem_native_root/backends/fem:$${FULLMAG_FDM_NATIVE_BUILD_ROOT:-}/backends/fdm:$${LD_LIBRARY_PATH:-}" \
+				cargo +nightly test --locked $$cargo_profile_args --no-default-features \
+				-p fullmag-ir -p fullmag-plan -p fullmag-runner --lib \
+				--features "fullmag-runner/cuda fullmag-runner/fem-gpu" --no-fail-fast -- \
+				fem_linear_solver_policy_tests cudss_fp32 persistent_session_distinguishes_demag_factor \
+				mixed_poisson_rejects_cpu gpu_demag_linear_solver_maps_native_values \
+				gpu_operator_bits_and_linear_solver_values gpu_demag_runtime_metadata_reports_the_resolved_linear_solver; \
+		fi; \
 		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fem-gpu-nonlinear" ] && [ "$$build_mode" != "cuda-fem-gpu" ]; then \
 			echo "Nonlinear FEM GPU qualification requires the CUDA FEM build" >&2; exit 2; \
 		fi; \

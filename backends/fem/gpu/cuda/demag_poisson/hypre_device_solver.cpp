@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -332,8 +333,7 @@ bool initialize_demag_poisson_hypre_device_solver(
         fullmag_serial_comm(), glob_size, workspace.row_starts);
     fem_memory_trace_phase("hypre:parcsr_ready");
 
-    // Three-state GPU demag strategy resolution (auto / cg_amg / cudss),
-    // covering both open and PBC-reduced SPD Poisson operators (docs/physics/0997).
+    // Resolve the GPU solver for open and PBC-reduced Poisson operators (docs/physics/0997).
     const auto cudss_setup_start = FemSteadyClock::now();
     workspace.direct_solver.reset();
     workspace.direct_solver_stats = GpuDemagCudssDirectStats{};
@@ -354,12 +354,12 @@ bool initialize_demag_poisson_hypre_device_solver(
         std::fprintf(
             stderr,
             "fullmag: FEM GPU Poisson demag uses the cuDSS direct solve "
-            "(strategy=%u, periodic=%d, deterministic=%d): rows=%lld lower_nnz=%lld "
+            "(strategy=%u, periodic=%d, deterministic=%d, factor=%s): rows=%lld lower_nnz=%lld "
             "factor_nnz=%lld estimated_device_peak_bytes=%lld device_budget_bytes=%llu "
             "device_bytes=%llu analysis_ms=%.1f factorization_ms=%.1f\n",
             static_cast<unsigned>(ctx.poisson_demag.gpu_cudss_resolution.effective_strategy),
             demag_periodic_poisson_reduction_requested(ctx) ? 1 : 0,
-            stats.deterministic_mode ? 1 : 0,
+            stats.deterministic_mode ? 1 : 0, stats.fp32_factor ? "fp32" : "fp64",
             static_cast<long long>(stats.rows), static_cast<long long>(stats.lower_nnz),
             static_cast<long long>(stats.factor_nnz),
             static_cast<long long>(stats.estimated_device_peak_bytes),
@@ -428,6 +428,136 @@ bool initialize_demag_poisson_hypre_device_solver(
 #endif
 }
 
+#if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+static bool evaluate_poisson_residual(
+    Context &ctx,
+    GpuDemagPoissonWorkspace &workspace,
+    bool independent_residual,
+    GpuDemagResidualCertOutput &cert_output,
+    std::string &error)
+{
+    const auto &interop = workspace.stream_interop;
+    if (!interop.ready || interop.hypre_stream == nullptr ||
+        workspace.b_par == nullptr || workspace.residual == nullptr ||
+        workspace.b_par->Size() <= 0 ||
+        workspace.b_par->Size() != workspace.residual->Size() ||
+        (independent_residual &&
+         (workspace.A_par == nullptr || workspace.x_par == nullptr))) {
+        error = "GPU Poisson demag residual validation requires initialized device vectors and HYPRE stream";
+        return false;
+    }
+    GpuDemagResidualCertInput cert_input{};
+    cert_input.label = "GPU Poisson demag";
+    cert_input.A_par = workspace.A_par.get();
+    cert_input.b_par = workspace.b_par.get();
+    cert_input.x_par = workspace.x_par.get();
+    cert_input.residual = workspace.residual.get();
+    cert_input.scratch = &workspace.validation_scratch;
+    cert_input.compute_independent_residual = independent_residual;
+    cert_input.rows = workspace.b_par->Size();
+    cert_input.stream = interop.hypre_stream;
+
+    const bool certified =
+        certify_gpu_hypre_demag_residual(cert_input, cert_output, error);
+    if (cert_output.control_fence_count > 0) {
+        record_device_control_scalar_to_host(
+            ctx.transfer_audit.audit, cert_output.control_d2h_bytes);
+        GpuPerformanceCounterDelta readback_delta{};
+        readback_delta.control_fences = cert_output.control_fence_count;
+        readback_delta.control_d2h_bytes = cert_output.control_d2h_bytes;
+        gpu_performance_note(ctx.gpu_state.performance_counters, readback_delta);
+        if (std::isfinite(cert_output.rhs_norm)) {
+            GpuPerformanceCounterDelta performance_delta{};
+            performance_delta.demag_rhs_norm_evaluations = 1;
+            performance_delta.demag_rhs_norm_sum = cert_output.rhs_norm;
+            gpu_performance_note(ctx.gpu_state.performance_counters, performance_delta);
+        }
+    }
+    return certified;
+}
+
+bool solve_demag_cudss_refined(
+    Context &ctx,
+    GpuDemagPoissonWorkspace &workspace,
+    std::string &error)
+{
+    const auto &policy = ctx.demag.solver;
+    const uint32_t limit = policy.max_iterations;
+    auto *solution = ctx.gpu_state.device.demag_poisson.poisson_solution;
+    const auto stream = workspace.stream_interop.hypre_stream;
+    workspace.refined_factor_applications = 0;
+    workspace.refined_relative_residual = std::numeric_limits<double>::infinity();
+    if (!workspace.direct_solver || !workspace.direct_solver_stats.fp32_factor ||
+        !workspace.solver_setup_complete || solution == nullptr || stream == nullptr ||
+        !std::isfinite(policy.relative_tolerance) || policy.relative_tolerance <= 0.0 ||
+        (policy.has_absolute_tolerance &&
+         (!std::isfinite(policy.absolute_tolerance) || policy.absolute_tolerance <= 0.0)) ||
+        limit == 0 || limit > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        error = "cuDSS refinement requires an FP32 factor and valid Poisson tolerances";
+        return false;
+    }
+
+    double previous = std::numeric_limits<double>::infinity();
+    for (;;) {
+        GpuDemagResidualCertOutput result{};
+        if (!evaluate_poisson_residual(ctx, workspace, true, result, error)) {
+            return false;
+        }
+        const double norm = result.absolute_residual;
+        if (result.rhs_norm == 0.0) {
+            // A warm start can retain a nonzero potential from the previous RHS.
+            const auto status = cudaMemsetAsync(
+                solution, 0, workspace.x_par->Size() * sizeof(double), stream);
+            if (status != cudaSuccess) {
+                error = std::string("cuDSS zero RHS clear failed: ") + cudaGetErrorString(status);
+                return false;
+            }
+            workspace.x_par->HypreWrite();
+            workspace.refined_relative_residual = 0.0;
+            workspace.refined_absolute_residual = 0.0;
+            return true;
+        }
+
+        const double relative = norm / result.rhs_norm;
+        if (workspace.refined_factor_applications > 0 &&
+            (policy.print_level > 0 || workspace.fresh_zero_guess_count + workspace.warm_start_count == 1)) {
+            std::fprintf(stderr,
+                         "fullmag: cuDSS FP32 correction=%d relative_residual=%.17g ratio=%.6g\n",
+                         workspace.refined_factor_applications, relative, norm / previous);
+        }
+        if (std::isfinite(relative) &&
+            (relative <= policy.relative_tolerance ||
+             (policy.has_absolute_tolerance && norm <= policy.absolute_tolerance))) {
+            workspace.refined_relative_residual = relative;
+            workspace.refined_absolute_residual = norm;
+            return true;
+        }
+        if (!std::isfinite(relative) || norm >= previous ||
+            static_cast<uint32_t>(workspace.refined_factor_applications) >= limit) {
+            char diagnostic[256];
+            std::snprintf(diagnostic, sizeof(diagnostic),
+                          "cuDSS FP32 refinement failed (%s): iterations=%d, residual=%.17g, "
+                          "rtol=%.17g, limit=%u, fallback=none",
+                          !std::isfinite(relative) ? "nonfinite residual" :
+                          norm >= previous ? "stagnation" : "iteration limit",
+                          workspace.refined_factor_applications, relative,
+                          policy.relative_tolerance, limit);
+            error = diagnostic;
+            return false;
+        }
+        previous = norm;
+        const double *residual = workspace.residual->GetMemory().Read(
+            mfem::GetHypreMemoryClass(), workspace.residual->Size());
+        if (!apply_demag_cudss_fp32_correction(
+                *workspace.direct_solver, stream, residual, norm, solution, error)) {
+            return false;
+        }
+        workspace.x_par->HypreWrite();
+        ++workspace.refined_factor_applications;
+    }
+}
+#endif
+
 bool prepare_demag_poisson_hypre_device_solver_apply(
     const Context &ctx,
     GpuDemagPoissonWorkspace &workspace,
@@ -436,7 +566,7 @@ bool prepare_demag_poisson_hypre_device_solver_apply(
 {
 #if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
     if (workspace.direct_solver != nullptr) {
-        // A direct solve has no initial iterate; keep the warm/fresh counters.
+        // The mixed direct solve uses the same warm or fresh potential as Krylov.
         if (workspace.A_par == nullptr || !workspace.solver_setup_complete) {
             error = "GPU Poisson demag apply requires a completed cuDSS factorization";
             return false;
@@ -536,9 +666,10 @@ void read_demag_poisson_hypre_solver_stats(
     solver_reported_converged = false;
 #if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
     if (workspace.direct_solver != nullptr) {
-        // One factor application; the caller certifies the residual independently.
-        iterations = 1;
-        solver_reported_converged = true;
+        const bool refined = workspace.direct_solver_stats.fp32_factor;
+        iterations = refined ? workspace.refined_factor_applications : 1;
+        residual = refined ? workspace.refined_relative_residual : 0.0;
+        solver_reported_converged = std::isfinite(residual);
         return;
     }
     if (workspace.last_solve_used_pcg_graph) {
@@ -611,47 +742,20 @@ bool validate_demag_poisson_hypre_device_solve(
     bool residual_independently_certified = false;
     double absolute_residual = 0.0;
     double rhs_norm = 0.0;
-    if (validation_needs.rhs_norm) {
+    const bool refined = direct && workspace.direct_solver_stats.fp32_factor;
+    if (refined && !solver_reported_converged) {
+        error = "cuDSS FP32 refinement has no accepted FP64 residual";
+        return false;
+    }
+    if (refined && !force_independent_validation) {
+        // The final refinement check already used the original FP64 operator.
+        absolute_residual = workspace.refined_absolute_residual;
+        residual_independently_certified = true;
+    } else if (validation_needs.rhs_norm) {
 #if FULLMAG_HAS_CUDA_RUNTIME
-        const auto &interop = workspace.stream_interop;
-        if (!interop.ready || interop.hypre_stream == nullptr ||
-            workspace.b_par == nullptr || workspace.residual == nullptr ||
-            workspace.b_par->Size() <= 0 ||
-            workspace.b_par->Size() != workspace.residual->Size() ||
-            (validation_needs.independent_residual &&
-             (workspace.A_par == nullptr || workspace.x_par == nullptr))) {
-            error = "GPU Poisson demag residual validation requires initialized device vectors and HYPRE stream";
-            return false;
-        }
-        GpuDemagResidualCertInput cert_input{};
-        cert_input.label = "GPU Poisson demag";
-        cert_input.A_par = workspace.A_par.get();
-        cert_input.b_par = workspace.b_par.get();
-        cert_input.x_par = workspace.x_par.get();
-        cert_input.residual = workspace.residual.get();
-        cert_input.scratch = &workspace.validation_scratch;
-        cert_input.compute_independent_residual = validation_needs.independent_residual;
-        cert_input.rows = workspace.b_par->Size();
-        cert_input.stream = interop.hypre_stream;
-
         GpuDemagResidualCertOutput cert_output{};
-        const bool certified =
-            certify_gpu_hypre_demag_residual(cert_input, cert_output, error);
-        if (cert_output.control_fence_count > 0) {
-            record_device_control_scalar_to_host(
-                ctx.transfer_audit.audit, cert_output.control_d2h_bytes);
-            GpuPerformanceCounterDelta readback_delta{};
-            readback_delta.control_fences = cert_output.control_fence_count;
-            readback_delta.control_d2h_bytes = cert_output.control_d2h_bytes;
-            gpu_performance_note(ctx.gpu_state.performance_counters, readback_delta);
-            if (std::isfinite(cert_output.rhs_norm)) {
-                GpuPerformanceCounterDelta performance_delta{};
-                performance_delta.demag_rhs_norm_evaluations = 1;
-                performance_delta.demag_rhs_norm_sum = cert_output.rhs_norm;
-                gpu_performance_note(ctx.gpu_state.performance_counters, performance_delta);
-            }
-        }
-        if (!certified) {
+        if (!evaluate_poisson_residual(
+                ctx, workspace, validation_needs.independent_residual, cert_output, error)) {
             return false;
         }
         rhs_norm = cert_output.rhs_norm;
@@ -675,7 +779,9 @@ bool validate_demag_poisson_hypre_device_solve(
     }
 
     DemagLinearSolveResult result;
-    result.solver_kind = direct
+    result.solver_kind = refined
+        ? "gpu_poisson_cudss/fp32_factor_fp64_refinement"
+        : direct
         ? "gpu_poisson_cudss/direct"
         : ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES
         ? "gpu_poisson_hypre/gmres"

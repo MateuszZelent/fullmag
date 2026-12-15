@@ -573,6 +573,7 @@ if(UNIX AND NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
     find_library(FULLMAG_CUDSS_LIBRARY cudss
         PATHS "${FULLMAG_CUDSS_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
     target_sources(fullmag_fem PRIVATE
+        gpu/cuda/demag_poisson/cudss_refinement.cu
         gpu/frequency_domain/modal_cudss_shift.cpp
         gpu/frequency_domain/modal_cudss_device_graph.cpp
         gpu/frequency_domain/modal_augmented_ritz.cu
@@ -966,7 +967,8 @@ if(FULLMAG_USE_MFEM_STACK)
     endif()
     if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
         target_sources(fem_steady_transport_contract PRIVATE
-            gpu/cuda/demag_poisson/cudss_direct_solver.cpp)
+            gpu/cuda/demag_poisson/cudss_direct_solver.cpp
+            gpu/cuda/demag_poisson/cudss_refinement.cu)
         target_include_directories(fem_steady_transport_contract PRIVATE
             "${FULLMAG_CUDSS_INCLUDE_DIR}")
         target_link_libraries(fem_steady_transport_contract PRIVATE
@@ -2421,6 +2423,9 @@ if(FULLMAG_FEM_CUDSS_SUPPORTED)
         target_link_libraries(fem_cudss_poisson_budget_contract PRIVATE MFEM::mfem)
     else()
         target_link_libraries(fem_cudss_poisson_budget_contract PRIVATE mfem)
+    endif()
+    if(MFEM_USE_MPI)
+        target_link_libraries(fem_cudss_poisson_budget_contract PRIVATE MPI::MPI_CXX)
     endif()
 endif()
 add_test(

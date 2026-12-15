@@ -3391,7 +3391,7 @@ mod fem_linear_solver_policy_tests {
 
     #[test]
     fn fem_linear_solver_policy_roundtrips_explicit_gpu_strategies() {
-        for strategy in ["auto", "cg_amg", "cudss"] {
+        for strategy in ["auto", "cg_amg", "cudss", "cudss_fp32"] {
             let policy = FemLinearSolverPolicy {
                 gpu_strategy: strategy.to_string(),
                 ..Default::default()

@@ -19,7 +19,7 @@ fm.FEM(order=1, maximum_element_size=20e-9)
 intent through study and object mesh methods. Study defaults have the lowest precedence below
 explicit object recipes and mesh-workflow overrides.
 
-`demag_solver_policy` configures the algebraic Poisson solve (including `gpu_strategy`: `"auto"`, `"cg_amg"`, or `"cudss"`); `gpu_bb_preconditioner` configures FEM GPU `projected_gradient_bb` search-direction preconditioning (qualified `auto` -> `exchange_mass` default). Neither changes element geometry. See {ref}`numerical-methods-performance-fem-gpu-demag` and {ref}`numerical-methods-performance-fem-gpu-kernels`.
+`demag_solver_policy` configures the algebraic Poisson solve (including `gpu_strategy`); `gpu_bb_preconditioner` configures FEM GPU `projected_gradient_bb` search-direction preconditioning (qualified `auto` -> `exchange_mass` default). Neither changes element geometry. See {ref}`numerical-methods-performance-fem-gpu-demag` and {ref}`numerical-methods-performance-fem-gpu-kernels`.
 
 (python-api-meshing-fem-study-defaults-symbols-and-si-units)=
 ## Symbols and SI units
@@ -83,7 +83,7 @@ study.stages.add_relax(
 | `FEM.hmax` | `float \| None` | `None` | $\mathrm{m}$ | compatibility alias equal to `maximum_element_size` when both provided | compatibility spelling of global hmax | FEM CPU/GPU | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.demag_solver_policy` | `FemLinearSolverPolicy \| None` | `None` | $1$ | typed `FemLinearSolverPolicy` | algebraic Poisson solver request | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy` |
 | `FEM.gpu_bb_preconditioner` | `str \| None` | `None` | $1$ | `"auto"`, `"none"`, or `"exchange_mass"`; explicit values require FEM GPU `projected_gradient_bb` | GPU BB search-direction preconditioner (`"auto"` and omission resolve to qualified `exchange_mass` default) | FEM GPU `projected_gradient_bb` qualified | `backend_policy.discretization_hints.fem.gpu_bb_preconditioner` |
-| `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto", "cg_amg", "cudss"]` | `"auto"` | $1$ | one of `"auto"`, `"cg_amg"`, or `"cudss"` | GPU Poisson realization strategy (`"auto"` chooses cuDSS when available within VRAM budget, else hypre CG+AMG) | FEM GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` |
+| `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto", "cg_amg", "cudss", "cudss_fp32"]` | `"auto"` | $1$ | One of `"auto"`, `"cg_amg"`, `"cudss"`, or `"cudss_fp32"`. | GPU Poisson solver. `"auto"` selects FP64 cuDSS within budget or hypre. `"cudss_fp32"` requires an FP32 factor and FP64 refinement. | FEM GPU demag. `"cudss_fp32"` is experimental for strict Poisson runs and relaxation with `precision="double"`. | `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` |
 | `StudyBuilder.fem_demag_solver` | `(*, solver="CG", preconditioner="AMG", rtol=1e-8, atol=None, max_iterations=500, print_level=0, gpu_strategy="auto") -> StudyBuilder` | defaults | $1$ | delegates to `FemLinearSolverPolicy` | stage-first FEM Poisson solver policy setter (`fm.fem_demag_solver` mirrors the same kwargs) | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy` |
 | `StudyBuilder.fem_bb_preconditioner` | `(policy: str) -> StudyBuilder` | `None` | $1$ | `"auto"`, `"none"`, or `"exchange_mass"` | stage-first GPU BB preconditioner setter (`fm.fem_bb_preconditioner` mirrors the same signature) | FEM GPU `projected_gradient_bb` qualified | `backend_policy.discretization_hints.fem.gpu_bb_preconditioner` |
 | `StudyBuilder.fem_order` | `(order_value: int) -> StudyBuilder` | current state | $1$ | delegated validation | stage-first order setter | FEM CPU/GPU | `backend_policy.discretization_hints.fem.order` |
@@ -113,7 +113,7 @@ are serialized separately from mesh geometry.
 (python-api-meshing-fem-study-defaults-discrete-realization)=
 ## Discrete realization
 
-The final mesh combines the defaults with local constraints. The resolved Poisson solver (`hypre_krylov` or `cudss_direct`) and BB preconditioner are separate choices.
+The final mesh combines the defaults with local constraints. The resolved Poisson solver (`hypre_krylov`, `cudss_direct`, or `cudss_fp32_refined`) and BB preconditioner are separate choices.
 
 ## 5. Control Room
 

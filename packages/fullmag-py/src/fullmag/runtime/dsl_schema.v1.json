@@ -12361,7 +12361,7 @@
           "default": 500,
           "default_repr": "500",
           "kind": "positional_or_keyword",
-          "meaning": "maximum Krylov iteration count",
+          "meaning": "Maximum Krylov iterations or FP32 corrections.",
           "name": "max_iterations",
           "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.max_iterations`",
           "required": false,
@@ -12382,21 +12382,22 @@
           "validation": "Integer >= 0."
         },
         {
-          "annotation": "Literal['auto', 'cg_amg', 'cudss']",
+          "annotation": "Literal['auto', 'cg_amg', 'cudss', 'cudss_fp32']",
           "choices": [
             "auto",
             "cg_amg",
-            "cudss"
+            "cudss",
+            "cudss_fp32"
           ],
           "control": "select",
           "default": "auto",
           "default_repr": "'auto'",
           "kind": "positional_or_keyword",
-          "meaning": "GPU Poisson realization strategy (`\"auto\"` chooses cuDSS when available within VRAM budget, else hypre CG+AMG)",
+          "meaning": "GPU Poisson solver. `\"auto\"` selects FP64 cuDSS within budget or hypre. `\"cudss_fp32\"` requires an FP32 factor and FP64 refinement.",
           "name": "gpu_strategy",
           "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy`",
           "required": false,
-          "validation": "one of `\"auto\"`, `\"cg_amg\"`, or `\"cudss\"`"
+          "validation": "One of `\"auto\"`, `\"cg_amg\"`, `\"cudss\"`, or `\"cudss_fp32\"`."
         }
       ],
       "summary": "Native FEM demag/Poisson linear-solver policy.",
@@ -53860,6 +53861,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "64e5f8768ef70b94472b71dbbd377ecfbf4ca03aba5b54759abbf81bd6fadc31",
+  "schema_sha256": "5b3c1dfa36aa08d284ecd71b3ba5eeb0644ec0d0c4b14d7d0fa4c9cbcbd8885f",
   "schema_version": "dsl_schema.v1"
 }

@@ -5403,6 +5403,18 @@ impl NativeFemBackend {
                     .to_string(),
             });
         }
+        let gpu_demag_mode = native_fem_gpu_demag_mode(plan);
+        if plan.demag_solver_policy.as_ref().is_some_and(|policy| {
+            policy.gpu_strategy.trim().eq_ignore_ascii_case("cudss_fp32")
+        }) && (!configure_time_domain_mechanics
+            || !plan.demag_realization.is_some_and(|model| model.is_poisson())
+            || gpu_demag_mode
+                != ffi::fullmag_fem_gpu_demag_mode::FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON as i32)
+        {
+            return Err(RunError {
+                message: "gpu_strategy='cudss_fp32' requires device-resident GPU Poisson demag for time evolution or relaxation. No fallback is allowed.".to_string(),
+            });
+        }
         let backend_create_started = std::time::Instant::now();
         let has_mtj_interfaces = mtj_interfaces::plan_has_mtj_interfaces(plan);
         let is_gpu_device = native_fem_plan_requests_gpu_mfem_device(plan);
@@ -6030,7 +6042,7 @@ impl NativeFemBackend {
             thermal_seed: resolved_thermal_seed.unwrap_or(0),
             // FEM-030 fix: pass explicit MFEM device string from plan.
             mfem_device_string: std::ptr::null(), // set below if present
-            gpu_demag_mode: native_fem_gpu_demag_mode(plan),
+            gpu_demag_mode,
             // FND-013: default to lumped-moment mass even for DG0 Ms so GPU,
             // relaxation, and MTJ interfaces remain variationally consistent.
             use_consistent_mass: if plan.use_consistent_mass.unwrap_or(false) {
@@ -6263,6 +6275,19 @@ impl NativeFemBackend {
             resolved_thermal_seed,
             local_node_map_identity: std::sync::Mutex::new(None),
         };
+        if gpu_demag_solver_strategy == ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32 {
+            let actual = backend.gpu_demag_linear_solver_provenance()?;
+            if actual.requested_strategy != "cudss_fp32"
+                || actual.resolved_linear_solver != Some("cudss_fp32_refined")
+                || actual.fallback_reason.is_some()
+            {
+                return Err(RunError {
+                    message: format!(
+                        "GPU Poisson expected cudss_fp32_refined without fallback, got {actual:?}"
+                    ),
+                });
+            }
+        }
         mtj_interfaces::configure_from_plan(backend.handle, plan)?;
         if tier2_spin_transport::plan_has_tier2_spin_transport(plan) {
             if let Some(tunnel) = plan
@@ -8526,7 +8551,7 @@ impl NativeFemBackend {
     }
 
     /// Linear-solver realization of the initialized device GPU demag workspace:
-    /// `hypre_krylov`, `cudss_direct`, or `None` when there is none.
+    /// `hypre_krylov`, `cudss_direct`, `cudss_fp32_refined`, or `None` when unavailable.
     pub(crate) fn gpu_demag_linear_solver(&self) -> Result<Option<&'static str>, RunError> {
         let mut linear_solver = ffi::FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE;
         let rc = unsafe {
@@ -11681,7 +11706,7 @@ pub(crate) struct PersistentNativeFemSessionStats {
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct NativeFemSessionKey {
     engine: crate::dispatch::FemEngine,
     execution_mode: fullmag_ir::ExecutionMode,
@@ -11696,6 +11721,7 @@ struct NativeFemSessionKey {
     enable_exchange: bool,
     enable_demag: bool,
     demag_realization: Option<fullmag_ir::ResolvedFemDemagIR>,
+    demag_solver_policy: Option<fullmag_ir::FemLinearSolverPolicy>,
     use_consistent_mass: Option<bool>,
     ms_bits: u64,
     a_bits: u64,
@@ -11761,6 +11787,7 @@ impl NativeFemSessionKey {
             enable_exchange: plan.enable_exchange,
             enable_demag: plan.enable_demag,
             demag_realization: plan.demag_realization,
+            demag_solver_policy: plan.demag_solver_policy.clone(),
             use_consistent_mass: plan.use_consistent_mass,
             ms_bits: plan.material.saturation_magnetisation.to_bits(),
             a_bits: plan.material.exchange_stiffness.to_bits(),
@@ -14775,6 +14802,43 @@ mod tests {
             boundary_marker_source: Some("parity_fixture".to_string()),
         });
         plan
+    }
+
+    #[test]
+    fn persistent_session_distinguishes_demag_factor_precision_and_tolerance() {
+        let mut plan = with_poisson_demag(make_exchange_only_plan());
+        let key = |p: &FemPlanIR| NativeFemSessionKey::from_plan(
+            crate::dispatch::FemEngine::NativeGpu, fullmag_ir::ExecutionMode::Strict, p,
+        ).unwrap();
+        plan.demag_solver_policy = Some(FemLinearSolverPolicy {
+            gpu_strategy: "cudss".to_string(),
+            ..Default::default()
+        });
+        let double = key(&plan);
+        let policy = plan.demag_solver_policy.as_mut().unwrap();
+        policy.gpu_strategy = "cudss_fp32".to_string();
+        assert_eq!(
+            plan::native_fem_gpu_demag_solver_strategy(policy).unwrap(),
+            ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32
+        );
+        let mixed = key(&plan);
+        assert_ne!(mixed, double);
+        plan.demag_solver_policy.as_mut().unwrap().rtol = 1e-12;
+        assert_ne!(key(&plan), mixed);
+    }
+
+    #[test]
+    fn mixed_poisson_rejects_cpu_before_native_setup() {
+        let mut plan = with_poisson_demag(make_exchange_only_plan());
+        plan.mfem_device_string = Some("cpu".to_string());
+        plan.demag_solver_policy = Some(FemLinearSolverPolicy {
+            gpu_strategy: "cudss_fp32".to_string(),
+            ..Default::default()
+        });
+        match NativeFemBackend::create(&plan) {
+            Ok(_) => panic!("CPU must reject cudss_fp32"),
+            Err(err) => assert!(err.message.contains("cudss_fp32"), "{err:?}"),
+        }
     }
 
     #[test]

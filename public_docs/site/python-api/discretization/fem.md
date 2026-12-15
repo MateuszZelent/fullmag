@@ -105,10 +105,15 @@ apply an implicit nanometre conversion when writing the backend resource.
   `"auto"` (and omission) resolves to the qualified `exchange_mass` preconditioner by default;
   `"none"` forces raw tangent-gradient BB steps; explicit `"exchange_mass"` fails closed if the
   device preconditioner cannot be constructed.
-- `FemLinearSolverPolicy.gpu_strategy` accepts `"auto"`, `"cg_amg"`, or `"cudss"`. Under `"auto"`,
-  the GPU Poisson solver selects direct `cuDSS` when compiled, available, and within the device
-  memory budget, and falls back to `hypre` CG+AMG with explicit provenance otherwise; `"cg_amg"`
-  forces Krylov AMG, and `"cudss"` requires direct cuDSS fail-closed.
+- `FemLinearSolverPolicy.gpu_strategy` defaults to `"auto"`. It selects FP64 cuDSS when available
+  within the device memory budget. Otherwise it records a fallback to hypre. Use `"cg_amg"`
+  for Krylov or `"cudss"` to require FP64 cuDSS.
+- For a strict FEM GPU Poisson run or relaxation, keep `study.device("gpu", precision="double")`
+  and use `study.fem_demag_solver(gpu_strategy="cudss_fp32", rtol=1e-12)` to reduce factor storage.
+  This experimental strategy uses FP32 for the factor and triangular solves. It keeps the potential,
+  residual, and magnetization in FP64. The run stops if the factor exceeds the memory budget or
+  iterative refinement fails to meet the requested tolerance. Check for `cudss_fp32_refined`
+  in `resolved_linear_solver`. The `"auto"` strategy never selects this mode.
 - A valid FEM mesh is conforming across shared material and magnetic/air interfaces unless an
   explicitly different formulation owns a discontinuous trace.
 - A mesh accepted on CPU is usable on GPU only when every realized element family, polynomial
@@ -157,9 +162,9 @@ Configure algebraic FEM Poisson demagnetization and GPU BB preconditioning throu
 | `FemLinearSolverPolicy.preconditioner` | `Literal["AMG", "JACOBI", "NONE"]` | `"AMG"` | $1$ | `"AMG"`, `"JACOBI"`, or `"NONE"` | Krylov preconditioner for the FEM Poisson system | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.preconditioner` |
 | `FemLinearSolverPolicy.rtol` | `float` | `1e-8` | $1$ | finite and > 0 | relative residual tolerance | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.rtol` |
 | `FemLinearSolverPolicy.atol` | `float \| None` | `None` | $1$ | finite and > 0 when supplied | optional absolute residual floor | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.atol` |
-| `FemLinearSolverPolicy.max_iterations` | `int` | `500` | $1$ | integer >= 1 | maximum Krylov iteration count | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.max_iterations` |
+| `FemLinearSolverPolicy.max_iterations` | `int` | `500` | $1$ | integer >= 1 | Maximum Krylov iterations or FP32 corrections. | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.max_iterations` |
 | `FemLinearSolverPolicy.print_level` | `int` | `0` | $1$ | integer >= 0 | native linear-solver diagnostic verbosity level | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.print_level` |
-| `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto", "cg_amg", "cudss"]` | `"auto"` | $1$ | `"auto"`, `"cg_amg"`, or `"cudss"` | GPU Poisson realization strategy (`"auto"` chooses cuDSS when available within VRAM budget, else hypre CG+AMG; `"cg_amg"` forces Krylov; `"cudss"` forces direct cuDSS) | FEM GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` |
+| `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto", "cg_amg", "cudss", "cudss_fp32"]` | `"auto"` | $1$ | One of `"auto"`, `"cg_amg"`, `"cudss"`, or `"cudss_fp32"`. | GPU Poisson solver. `"auto"` selects FP64 cuDSS within budget or hypre. `"cudss_fp32"` requires an FP32 factor and FP64 refinement. | FEM GPU demag. `"cudss_fp32"` is experimental for strict Poisson runs and relaxation with `precision="double"`. | `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` |
 
 Both `fm.fem_demag_solver(*, solver="CG", preconditioner="AMG", rtol=1e-8, atol=None, max_iterations=500, print_level=0, gpu_strategy="auto")` and `study.fem_demag_solver(...)` accept the exact same keyword arguments and construct a validated `FemLinearSolverPolicy`. Likewise, `fm.fem_bb_preconditioner(policy)` and `study.fem_bb_preconditioner(policy)` validate `policy in ("auto", "none", "exchange_mass")` and lower it to `backend_policy.discretization_hints.fem.gpu_bb_preconditioner`.
 
@@ -280,7 +285,7 @@ The object and universe resources preserve their own revision numbers. Resolved 
 - element and facet counts by family, order, region, and role (including `pure_prism_p2` potential
   order and topology certificate);
 - requested and realized layer count, node planes, sweep direction, and transition topology;
-- resolved GPU Poisson linear solver (`hypre_krylov` vs `cudss_direct`) and fallback reason, plus
+- resolved GPU Poisson linear solver (`hypre_krylov`, `cudss_direct`, or `cudss_fp32_refined`) and fallback reason, plus
   resolved GPU BB direction policy (`device_exchange_mass_preconditioned` vs unpreconditioned);
 - applied/ignored/degraded size fields and mesh operations;
 - Jacobian, SICN, gamma/radius, volume, and edge-size statistics;
@@ -307,7 +312,7 @@ Strict mode forbids hidden substitution. In particular:
 - a spherical airbox does not silently become a box without a degradation record;
 - a requested optimizer/size field does not silently disappear;
 - a GPU request does not silently rebuild a different CPU mesh;
-- explicit `gpu_strategy="cudss"` or `gpu_bb_preconditioner="exchange_mass"` fails closed when
+- explicit `gpu_strategy="cudss"`, `gpu_strategy="cudss_fp32"`, or `gpu_bb_preconditioner="exchange_mass"` fails closed when
   unavailable instead of silently downgrading;
 - an imported mesh does not bypass unit or semantic-marker validation.
 
