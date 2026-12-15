@@ -634,6 +634,24 @@ function buildSemanticFaceEdgeIndices(
   for (const face of faces) bound = Math.max(bound, indexBound(face));
   const seen = new EdgeKeySet(bound);
   for (const face of faces) {
+    if (face.length === 6) {
+      // Gmsh Tri6 node order: corners [0,1,2], mid-edges [3 (0-1), 4 (1-2), 5 (2-0)].
+      const tri6Edges: readonly (readonly [number, number])[] = [
+        [0, 3],
+        [3, 1],
+        [1, 4],
+        [4, 2],
+        [2, 5],
+        [5, 0],
+      ];
+      for (const [aIdx, bIdx] of tri6Edges) {
+        const left = face[aIdx];
+        const right = face[bIdx];
+        if (left === undefined || right === undefined) continue;
+        appendEdge(edges, seen, left, right);
+      }
+      continue;
+    }
     for (let index = 0; index < face.length; index += 1) {
       const left = face[index];
       const right = face[(index + 1) % face.length];
@@ -1037,6 +1055,17 @@ function surfaceIndicesFromBoundaryFaceRange(
 
 function appendTriangulatedFace(target: number[], face: readonly number[]): void {
   if (face.length < 3) return;
+  if (face.length === 6) {
+    // Gmsh Tri6 node order: corners [0,1,2], mid-edges [3 (0-1), 4 (1-2), 5 (2-0)].
+    const n0 = face[0] ?? 0;
+    const n1 = face[1] ?? 0;
+    const n2 = face[2] ?? 0;
+    const n3 = face[3] ?? 0;
+    const n4 = face[4] ?? 0;
+    const n5 = face[5] ?? 0;
+    target.push(n0, n3, n5, n3, n1, n4, n5, n4, n2, n3, n4, n5);
+    return;
+  }
   const anchor = face[0] ?? 0;
   for (let index = 1; index + 1 < face.length; index += 1) {
     target.push(anchor, face[index] ?? 0, face[index + 1] ?? 0);

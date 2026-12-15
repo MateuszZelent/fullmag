@@ -1230,6 +1230,20 @@ describe("FooterDiagnostics", () => {
       expect(container.textContent).not.toContain("Warmup completed");
       expect(container.textContent).toContain("Divergence detected");
 
+      // Filter by search query without null currentTarget crash (MO-7c).
+      const searchInput = container.querySelector<HTMLInputElement>(
+        'input[aria-label="Search engine log"]',
+      );
+      expect(searchInput).not.toBeNull();
+      await act(async () => {
+        if (searchInput) {
+          searchInput.value = "Divergence";
+          searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+          searchInput.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      });
+      expect(container.textContent).toContain("Divergence detected");
+
       // Clear log view and restore.
       const clearBtn = container.querySelector<HTMLButtonElement>(
         'button[aria-label="Clear engine log view"]',

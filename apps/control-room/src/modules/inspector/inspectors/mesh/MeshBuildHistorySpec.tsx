@@ -261,12 +261,12 @@ export function MeshBuildsInspectorSpecPanel({
   }, [activeLane, kernel, sceneRes.data, sessionScopeKey, sessionStatusData]);
 
   const requestBuildSharedDomain = useCallback(() => {
-    if (isAlreadyMaterialized) {
+    if (activeLane === "fdm" && isAlreadyMaterialized) {
       setConfirmRebuildOpen(true);
       return;
     }
     void handleBuildSharedDomain();
-  }, [handleBuildSharedDomain, isAlreadyMaterialized]);
+  }, [activeLane, handleBuildSharedDomain, isAlreadyMaterialized]);
 
   const handleRestoreEntry = useCallback(
     (entry: MeshBuildHistoryEntry) => {

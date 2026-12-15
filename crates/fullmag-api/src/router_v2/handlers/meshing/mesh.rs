@@ -33,9 +33,11 @@ use crate::schemas::mesh::{
     MeshCapabilitiesResource, MeshCapabilityMatrixResource, MeshFeatureCapabilityResource,
     MeshHistogramBinElementsResource, MeshInterfaceConfigReplaceRequest,
     MeshInterfaceConfigResource, MeshInterfaceQualityResource, MeshInterfaceReportResource,
-    MeshLastSuccessfulBuildResource, MeshMixedCertificateFamilyQualityGateResource,
+    MeshLastSuccessfulBuildResource, MeshLayeredPolicyResource,
+    MeshMixedCertificateFamilyQualityGateResource,
     MeshMixedCertificateQualityEvidenceResource, MeshMixedCertificateQualityEvidenceStatus,
-    MeshMixedLayerTopologyRejectionResource, MeshObjectConfigEntryResource,
+    MeshMixedLayerTopologyRejectionResource, MeshMixedTopologyProvenanceResource,
+    MeshObjectConfigEntryResource,
     MeshObjectConfigReplaceRequest, MeshObjectConfigResource, MeshObjectQualityResource,
     MeshObjectReportResource, MeshObjectSegmentResource, MeshObjectSizeFieldResource,
     MeshPartResource, MeshPeriodicBoundaryFacePairResource,
@@ -60,6 +62,7 @@ use fullmag_runner::{
     FemMeshPayload,
 };
 
+#[allow(dead_code)]
 const MIXED_TOPOLOGY_NOT_SUPPORTED: &str = "mixed_topology_not_supported";
 
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
@@ -199,11 +202,57 @@ fn projected_mesh_capabilities(
     for id in MIXED_P1_MESH_FEATURE_CAPABILITY_IDS {
         projected.remove(id);
     }
+    projected.remove("mesh.swept.hex");
+    projected.remove("mesh.order.p2");
     insert_session_lane_capabilities(snapshot, &mut projected);
+    let fallback_fem_capabilities = if snapshot.capabilities.is_none() {
+        let backend = snapshot
+            .session
+            .resolved_backend
+            .as_deref()
+            .unwrap_or(snapshot.session.requested_backend.as_str())
+            .trim()
+            .to_ascii_lowercase();
+        let scene_backend = snapshot
+            .scene_document
+            .as_ref()
+            .map(|scene| scene.study.requested_backend.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_fem_session = backend.contains("fem")
+            || scene_backend.contains("fem")
+            || ((backend.is_empty() || backend == "auto") && !scene_backend.contains("fdm"));
+        if is_fem_session {
+            let raw_device = snapshot
+                .session
+                .resolved_device
+                .as_deref()
+                .or_else(|| {
+                    snapshot
+                        .scene_document
+                        .as_ref()
+                        .map(|scene| scene.study.requested_device.as_str())
+                })
+                .unwrap_or(snapshot.session.requested_device.as_str())
+                .trim()
+                .to_ascii_lowercase();
+            let device_key = if raw_device == "gpu" || raw_device == "cuda" {
+                "gpu"
+            } else {
+                "cpu"
+            };
+            fullmag_runner::capabilities::scratch_authoring_capabilities("fem", device_key, "double")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let effective_capabilities = snapshot
+        .capabilities
+        .as_ref()
+        .or(fallback_fem_capabilities.as_ref());
     let feature = |id: &str| {
-        snapshot
-            .capabilities
-            .as_ref()?
+        effective_capabilities?
             .feature_capabilities
             .get(id)
             .and_then(|capability| {
@@ -219,14 +268,15 @@ fn projected_mesh_capabilities(
         pyramid_tet: feature("mesh.transition.pyramid_tet"),
         exact_layer_count: feature("mesh.exact_layer_count"),
         additional: {
-            if let Some(v2_disconnected_bodies) =
-                feature("mesh.topology.mixed_p1.v2.disconnected_bodies")
-            {
-                if let Ok(value) = serde_json::to_value(v2_disconnected_bodies) {
-                    projected.insert(
-                        "mesh.topology.mixed_p1.v2.disconnected_bodies".to_string(),
-                        value,
-                    );
+            for extra_id in [
+                "mesh.topology.mixed_p1.v2.disconnected_bodies",
+                "mesh.swept.hex",
+                "mesh.order.p2",
+            ] {
+                if let Some(cap) = feature(extra_id) {
+                    if let Ok(value) = serde_json::to_value(cap) {
+                        projected.insert(extra_id.to_string(), value);
+                    }
                 }
             }
             projected.into_iter().collect()
@@ -559,26 +609,221 @@ fn typed_shared_domain_build_report(
     }
 }
 
+fn cell_type_family_name(cell_type: fullmag_ir::FemCellTypeIR) -> &'static str {
+    match cell_type {
+        fullmag_ir::FemCellTypeIR::Tet4 => "tet4",
+        fullmag_ir::FemCellTypeIR::Tet10 => "tet10",
+        fullmag_ir::FemCellTypeIR::Prism6 => "prism6",
+        fullmag_ir::FemCellTypeIR::Pyramid5 => "pyramid5",
+        fullmag_ir::FemCellTypeIR::Hex8 => "hex8",
+    }
+}
+
+fn facet_type_family_name(facet_type: fullmag_ir::FemFacetTypeIR) -> &'static str {
+    match facet_type {
+        fullmag_ir::FemFacetTypeIR::Tri3 => "tri3",
+        fullmag_ir::FemFacetTypeIR::Tri6 => "tri6",
+        fullmag_ir::FemFacetTypeIR::Quad4 => "quad4",
+    }
+}
+
+fn facet_role_name(role: fullmag_ir::FemFacetRoleIR) -> &'static str {
+    match role {
+        fullmag_ir::FemFacetRoleIR::Exterior => "exterior",
+        fullmag_ir::FemFacetRoleIR::MaterialInterface => "material_interface",
+        fullmag_ir::FemFacetRoleIR::PeriodicSeam => "periodic_seam",
+    }
+}
+
+fn mesh_has_non_tet4_cells(mesh: &FemMeshPayload) -> bool {
+    mesh.cells
+        .types
+        .iter()
+        .any(|cell_type| *cell_type != fullmag_ir::FemCellTypeIR::Tet4)
+}
+
+fn mesh_cell_family_counts(mesh: &FemMeshPayload) -> BTreeMap<String, u64> {
+    let mut counts = BTreeMap::new();
+    for cell_type in &mesh.cells.types {
+        *counts
+            .entry(cell_type_family_name(*cell_type).to_string())
+            .or_default() += 1;
+    }
+    counts
+}
+
+fn mesh_facet_counts_by_role(mesh: &FemMeshPayload) -> BTreeMap<String, BTreeMap<String, u64>> {
+    let mut counts: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for (facet_type, role) in mesh.facets.types.iter().zip(mesh.facets.roles.iter()) {
+        *counts
+            .entry(facet_role_name(*role).to_string())
+            .or_default()
+            .entry(facet_type_family_name(*facet_type).to_string())
+            .or_default() += 1;
+    }
+    counts
+}
+
 fn typed_shared_domain_build_report_from_ir(
     snapshot: &SessionStateResponse,
     report: &fullmag_ir::FemSharedDomainBuildReportIR,
 ) -> Option<MeshSharedDomainBuildReportResource> {
     let mut resource = MeshSharedDomainBuildReportResource::from_ir(report)?;
+    if let Some(mesh) = snapshot.fem_mesh.as_ref() {
+        let is_swept_hex_mode = matches!(
+            report.build_mode.as_str(),
+            "swept_hex_mixed_shared_domain" | "swept_hex_pure_shared_domain"
+        );
+        let is_multi_object_mixed_mode =
+            report.build_mode == "conformal_occ_multi_object_mixed";
+        if resource.element_counts_by_type.is_empty()
+            && (mesh_has_non_tet4_cells(mesh)
+                || is_swept_hex_mode
+                || is_multi_object_mixed_mode)
+        {
+            resource.element_counts_by_type = mesh_cell_family_counts(mesh);
+            if resource.facet_counts_by_type_and_role.is_empty() && !mesh.facets.types.is_empty() {
+                resource.facet_counts_by_type_and_role = mesh_facet_counts_by_role(mesh);
+            }
+            resource.topology_schema_version = Some(2);
+        }
+        if is_multi_object_mixed_mode && resource.mixed_topology_provenance.is_none() {
+            let requested_device = snapshot
+                .scene_document
+                .as_ref()
+                .map(|scene| scene.study.requested_device.clone())
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| snapshot.session.requested_device.clone());
+            let has_hex = resource
+                .element_counts_by_type
+                .get("hex8")
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            let has_prism = resource
+                .element_counts_by_type
+                .get("prism6")
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            let resolved_topology = match (has_hex, has_prism) {
+                (true, true) => "mixed_hex_prism_pyramid_tet",
+                (true, false) => "mixed_hex_pyramid_tet",
+                (false, true) => "mixed_prism_pyramid_tet",
+                (false, false) => "mixed_p1",
+            };
+            resource.mixed_topology_provenance = Some(MeshMixedTopologyProvenanceResource {
+                requested_topology: "multi_object_mixed".to_string(),
+                resolved_topology: resolved_topology.to_string(),
+                accepted_certificate_fingerprint: mesh.topology_fingerprint().to_string(),
+                requested_device,
+                precision: snapshot
+                    .session
+                    .resolved_precision
+                    .clone()
+                    .unwrap_or_else(|| "double".to_string()),
+                capability_status: "supported".to_string(),
+                capability_reason: Some(
+                    "Conformal OCC multi-object mixed topology mesh realized with conforming interfaces."
+                        .to_string(),
+                ),
+            });
+        }
+        if is_swept_hex_mode {
+            let swept_status = report.operation_statuses.iter().find(|status| {
+                status.kind == "swept_prism"
+                    || status.actual_method.as_deref() == Some("swept_hex")
+            });
+            let details = swept_status.map(|s| &s.details);
+            let layers = details
+                .and_then(|d| d.get("through_thickness_elements"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(1);
+            let requested_dir = details
+                .and_then(|d| d.get("requested_sweep_direction"))
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .to_string();
+            let resolved_dir = details
+                .and_then(|d| d.get("resolved_sweep_direction"))
+                .and_then(Value::as_str)
+                .unwrap_or("z")
+                .to_string();
+            let transition_policy = if report.build_mode == "swept_hex_pure_shared_domain" {
+                "pure_hex"
+            } else {
+                "pyramid_to_tetrahedra"
+            };
+            if resource.requested_layered_policy.is_none() {
+                resource.requested_layered_policy = Some(MeshLayeredPolicyResource {
+                    topology: "hexahedral".to_string(),
+                    sweep_direction: requested_dir,
+                    layers,
+                    node_planes: layers.saturating_add(1),
+                    transition_policy: transition_policy.to_string(),
+                    exact_layer_count: true,
+                });
+            }
+            if resource.resolved_layered_policy.is_none() {
+                resource.resolved_layered_policy = Some(MeshLayeredPolicyResource {
+                    topology: "hexahedral".to_string(),
+                    sweep_direction: resolved_dir,
+                    layers,
+                    node_planes: layers.saturating_add(1),
+                    transition_policy: transition_policy.to_string(),
+                    exact_layer_count: true,
+                });
+            }
+            if resource.mixed_topology_provenance.is_none() {
+                let requested_device = snapshot
+                    .scene_document
+                    .as_ref()
+                    .map(|scene| scene.study.requested_device.clone())
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| snapshot.session.requested_device.clone());
+                let resolved_topology = if report.build_mode == "swept_hex_pure_shared_domain" {
+                    "pure_hex"
+                } else {
+                    "mixed_hex_pyramid_tet"
+                };
+                resource.mixed_topology_provenance = Some(MeshMixedTopologyProvenanceResource {
+                    requested_topology: "swept_hex".to_string(),
+                    resolved_topology: resolved_topology.to_string(),
+                    accepted_certificate_fingerprint: mesh.topology_fingerprint().to_string(),
+                    requested_device,
+                    precision: snapshot
+                        .session
+                        .resolved_precision
+                        .clone()
+                        .unwrap_or_else(|| "double".to_string()),
+                    capability_status: "supported".to_string(),
+                    capability_reason: Some(
+                        "Swept hexahedral shared-domain mesh realized with conforming topology."
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+    }
     if let Some(provenance) = resource.mixed_topology_provenance.as_mut() {
-        let capability_id = if report.mixed_layer_topology_certificate_v2.is_some() {
-            "mesh.topology.mixed_p1.v2.disconnected_bodies"
-        } else {
-            "mesh.topology.mixed_p1"
-        };
-        provenance.capability_reason = snapshot
-            .capabilities
-            .as_ref()
-            .and_then(|capabilities| {
-                capabilities
-                    .feature_capabilities
-                    .get(capability_id)
-            })
-            .map(|capability| capability.reason.clone());
+        if provenance.capability_reason.is_none() {
+            let capability_id = if report.mixed_layer_topology_certificate_v2.is_some() {
+                "mesh.topology.mixed_p1.v2.disconnected_bodies"
+            } else if matches!(
+                report.build_mode.as_str(),
+                "swept_hex_mixed_shared_domain" | "swept_hex_pure_shared_domain"
+            ) {
+                "mesh.swept.hex"
+            } else {
+                "mesh.topology.mixed_p1"
+            };
+            provenance.capability_reason = snapshot
+                .capabilities
+                .as_ref()
+                .and_then(|capabilities| capabilities.feature_capabilities.get(capability_id))
+                .map(|capability| capability.reason.clone());
+        }
     }
     Some(resource)
 }
@@ -672,6 +917,8 @@ struct AirboxPilotResult {
     mesh_proposal: Option<MeshAirboxSizingProposal>,
 }
 
+static AIRBOX_PILOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 #[utoipa::path(
     post,
     path = "/v2/sessions/current/meshing/estimates/airbox",
@@ -691,7 +938,6 @@ pub async fn estimate_mesh_airbox(
 ) -> Result<Json<MeshAirboxEstimateResource>, ApiError> {
     // A pilot can build a large temporary mesh. Hold the permit in the blocking
     // task so a disconnected client cannot start another pilot on top of it.
-    static PILOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let stale = || {
         ApiError::conflict_with_code(
             "airbox_estimate_stale",
@@ -703,7 +949,7 @@ pub async fn estimate_mesh_airbox(
     if scene.revision != request.expected_scene_revision {
         return Err(stale());
     }
-    let permit = PILOT.try_acquire().map_err(|_| {
+    let permit = AIRBOX_PILOT.try_acquire().map_err(|_| {
         ApiError::too_many_requests_with_code(
             "airbox_estimate_busy",
             "An airbox estimate is already running.",
@@ -717,6 +963,14 @@ pub async fn estimate_mesh_airbox(
     );
     drop(snapshot);
     let repo_root = state.repo_root.clone();
+    let cancel = crate::types::PythonHelperCancelHandle::new();
+    struct AirboxCancelOnDrop(crate::types::PythonHelperCancelHandle);
+    impl Drop for AirboxCancelOnDrop {
+        fn drop(&mut self) {
+            self.0.request_cancel();
+        }
+    }
+    let _cancel_guard = AirboxCancelOnDrop(cancel.clone());
     let output = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let scene = crate::imported_geometry_sources::snapshot_pinned_stl_sources(
@@ -725,12 +979,17 @@ pub async fn estimate_mesh_airbox(
             Some(&asset_root),
             &scene,
         )?;
-        crate::script::estimate_airbox_for_scene(
-            &repo_root, &asset_root, &scene, request.include_mesh_proposal,
+        crate::script::estimate_airbox_for_scene_cancellable(
+            &repo_root,
+            &asset_root,
+            &scene,
+            request.include_mesh_proposal,
+            &cancel,
         )
     })
     .await
     .map_err(|error| ApiError::internal(format!("airbox estimate task failed: {error}")))??;
+    drop(_cancel_guard);
 
     let (latest, latest_context) = current_snapshot_with_context(&state).await?;
     if latest_context != context
@@ -1061,34 +1320,55 @@ pub async fn get_mesh_shared_domain_quality(
     }))
 }
 
-fn require_tet4_cross_section_topology(
+fn cross_section_tetrahedral_decomposition(
     mesh: &FemMeshPayload,
     resource_label: &str,
-) -> Result<Vec<[u32; 4]>, ApiError> {
-    reject_mixed_topology_for_tet4_only_resource(mesh, resource_label)?;
-
-    mesh.require_tet4_elements().map_err(|error| {
-        ApiError::conflict(format!(
-            "{resource_label} requires valid tet4 topology: {error}"
-        ))
-    })
-}
-
-fn reject_mixed_topology_for_tet4_only_resource(
-    mesh: &FemMeshPayload,
-    resource_label: &str,
-) -> Result<(), ApiError> {
-    if mesh
-        .cells
-        .types
-        .iter()
-        .any(|cell_type| *cell_type != fullmag_ir::FemCellTypeIR::Tet4)
-    {
+) -> Result<(Vec<[u32; 4]>, Vec<u32>, Vec<u32>), ApiError> {
+    if mesh.cells.types.is_empty() {
         return Err(ApiError::conflict(format!(
-            "{MIXED_TOPOLOGY_NOT_SUPPORTED}: {resource_label} is tet4-only; prism, pyramid, and other non-tetrahedral cells are not supported"
+            "{resource_label} requires non-empty FEM cell topology"
         )));
     }
-    Ok(())
+    let mut tets = Vec::with_capacity(mesh.cells.types.len());
+    let mut markers = Vec::with_capacity(mesh.cells.types.len());
+    let mut parent_ordinals = Vec::with_capacity(mesh.cells.types.len());
+    for (ordinal, cell_type) in mesh.cells.types.iter().copied().enumerate() {
+        let nodes = mesh.cells.item_nodes(ordinal).ok_or_else(|| {
+            ApiError::conflict(format!(
+                "{resource_label} has invalid connectivity range for cell {ordinal}"
+            ))
+        })?;
+        if nodes.len() != cell_type.arity() {
+            return Err(ApiError::conflict(format!(
+                "{resource_label} cell {ordinal} has arity {}, expected {}",
+                nodes.len(),
+                cell_type.arity()
+            )));
+        }
+        let marker = mesh.element_markers.get(ordinal).copied().unwrap_or(0);
+        for local_tet in super::mesh_cell_geometry::canonical_cell_tets(cell_type) {
+            tets.push([
+                nodes[local_tet[0]],
+                nodes[local_tet[1]],
+                nodes[local_tet[2]],
+                nodes[local_tet[3]],
+            ]);
+            markers.push(marker);
+            parent_ordinals.push(ordinal as u32);
+        }
+    }
+    Ok((tets, markers, parent_ordinals))
+}
+
+fn remap_overlay_parent_elements(
+    overlay: &mut crate::fem_slice_overlay::FemSliceOverlay,
+    parent_ordinals: &[u32],
+) {
+    for polygon in &mut overlay.polygons {
+        if let Some(&parent) = parent_ordinals.get(polygon.parent_element_id as usize) {
+            polygon.parent_element_id = parent;
+        }
+    }
 }
 
 #[utoipa::path(
@@ -1123,7 +1403,8 @@ pub async fn get_mesh_shared_domain_cross_section(
         crate::validate_current_live_request_context(&state, &request_context).await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    let elements = require_tet4_cross_section_topology(mesh, "cross-section")?;
+    let (elements, element_markers, parent_ordinals) =
+        cross_section_tetrahedral_decomposition(mesh, "cross-section")?;
     let cut_norm = query.position_percent / 100.0;
     let resolved = resolve_slice_query(
         &FieldSliceQuery {
@@ -1140,14 +1421,15 @@ pub async fn get_mesh_shared_domain_cross_section(
         },
         1,
     )?;
-    let overlay = collect_fem_slice_overlay(
+    let mut overlay = collect_fem_slice_overlay(
         FemSliceOverlayInput {
             nodes: &mesh.nodes,
             elements: &elements,
-            element_markers: &mesh.element_markers,
+            element_markers: &element_markers,
         },
         &resolved,
     )?;
+    remap_overlay_parent_elements(&mut overlay, &parent_ordinals);
     let include_polygons = query.include_polygons.unwrap_or(true);
     let include_wireframe = query.include_wireframe.unwrap_or(true);
     let binary = serialize_cross_section_fmcs(&overlay, include_polygons, include_wireframe);
@@ -1205,7 +1487,8 @@ pub async fn get_mesh_shared_domain_cross_section_image(
         crate::validate_current_live_request_context(&state, &request_context).await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    let elements = require_tet4_cross_section_topology(mesh, "cross-section image")?;
+    let (elements, element_markers, parent_ordinals) =
+        cross_section_tetrahedral_decomposition(mesh, "cross-section image")?;
     let expected_topology_fingerprint = mesh.topology_fingerprint().to_owned();
     let artifact = snapshot
         .mesh_workspace
@@ -1231,14 +1514,16 @@ pub async fn get_mesh_shared_domain_cross_section_image(
         },
         1,
     )?;
-    let overlay = collect_fem_slice_overlay(
+    let raw_overlay = collect_fem_slice_overlay(
         FemSliceOverlayInput {
             nodes: &mesh.nodes,
             elements: &elements,
-            element_markers: &mesh.element_markers,
+            element_markers: &element_markers,
         },
         &resolved,
     )?;
+    let mut overlay = raw_overlay.clone();
+    remap_overlay_parent_elements(&mut overlay, &parent_ordinals);
     let (values, quality_source) = if let Some(artifact) = artifact.as_ref() {
         if let Some(values) =
             cross_section_quality_from_fmmq(&overlay, &artifact.bytes, query.metric)?
@@ -1251,7 +1536,7 @@ pub async fn get_mesh_shared_domain_cross_section_image(
                 ),
             )
         } else if let Some(values) =
-            cross_section_quality_from_parent_tets(&overlay, &mesh.nodes, &elements, query.metric)?
+            cross_section_quality_from_parent_tets(&raw_overlay, &mesh.nodes, &elements, query.metric)?
         {
             (values, "parent-tet-geometry-v1".to_string())
         } else {
@@ -1259,7 +1544,7 @@ pub async fn get_mesh_shared_domain_cross_section_image(
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
     } else if let Some(values) =
-        cross_section_quality_from_parent_tets(&overlay, &mesh.nodes, &elements, query.metric)?
+        cross_section_quality_from_parent_tets(&raw_overlay, &mesh.nodes, &elements, query.metric)?
     {
         (values, "parent-tet-geometry-v1".to_string())
     } else {
@@ -1359,7 +1644,8 @@ pub async fn get_mesh_shared_domain_cross_section_quality(
         crate::validate_current_live_request_context(&state, &request_context).await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    let elements = require_tet4_cross_section_topology(mesh, "cross-section quality")?;
+    let (elements, element_markers, parent_ordinals) =
+        cross_section_tetrahedral_decomposition(mesh, "cross-section quality")?;
     let expected_topology_fingerprint = mesh.topology_fingerprint().to_owned();
     let artifact = snapshot
         .mesh_workspace
@@ -1385,14 +1671,16 @@ pub async fn get_mesh_shared_domain_cross_section_quality(
         },
         1,
     )?;
-    let overlay = collect_fem_slice_overlay(
+    let raw_overlay = collect_fem_slice_overlay(
         FemSliceOverlayInput {
             nodes: &mesh.nodes,
             elements: &elements,
-            element_markers: &mesh.element_markers,
+            element_markers: &element_markers,
         },
         &resolved,
     )?;
+    let mut overlay = raw_overlay.clone();
+    remap_overlay_parent_elements(&mut overlay, &parent_ordinals);
     let (values, quality_source) = if let Some(artifact) = artifact.as_ref() {
         if let Some(values) =
             cross_section_quality_from_fmmq(&overlay, &artifact.bytes, query.metric)?
@@ -1405,7 +1693,7 @@ pub async fn get_mesh_shared_domain_cross_section_quality(
                 ),
             )
         } else if let Some(values) =
-            cross_section_quality_from_parent_tets(&overlay, &mesh.nodes, &elements, query.metric)?
+            cross_section_quality_from_parent_tets(&raw_overlay, &mesh.nodes, &elements, query.metric)?
         {
             (values, "parent-tet-geometry-v1".to_string())
         } else {
@@ -1413,7 +1701,7 @@ pub async fn get_mesh_shared_domain_cross_section_quality(
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
     } else if let Some(values) =
-        cross_section_quality_from_parent_tets(&overlay, &mesh.nodes, &elements, query.metric)?
+        cross_section_quality_from_parent_tets(&raw_overlay, &mesh.nodes, &elements, query.metric)?
     {
         (values, "parent-tet-geometry-v1".to_string())
     } else {
@@ -2362,7 +2650,7 @@ pub async fn get_mesh_shared_domain_manifest(
             let topology_hash = mesh.topology_fingerprint().to_owned();
             let generation_id = mesh.generation_id.as_deref().unwrap_or("no-generation");
             let validated_for_scene_revision = snapshot.scene_document.as_ref().and_then(|scene| {
-                (bound_mesh_is_current(&snapshot, scene) == Some(true)).then_some(scene.revision)
+                shared_domain_mesh_is_current(&snapshot, scene).then_some(scene.revision)
             });
             let etag = crate::router_v2::handlers::shared::stable_strong_etag(&format!(
                 "mesh-shared-domain-manifest:{generation_id}:{topology_hash}:{}:{}:{}:{validated_for_scene_revision:?}",
@@ -2441,6 +2729,10 @@ pub async fn get_mesh_shared_domain_manifest(
                                 .iter()
                                 .map(|part| {
                                     let mut resource = MeshPartResource::from(part);
+                                    resource.region_id = snapshot
+                                        .scene_document
+                                        .as_ref()
+                                        .and_then(|scene| mesh_part_region_id(scene, part));
                                     resource.element_counts_by_type = mesh_part_family_counts(mesh, part);
                                     if let Some((resolved_indices, surface_faces)) =
                                         crate::router_v2::handlers::shared::mesh_part_surface_faces_with_indices(
@@ -2485,6 +2777,51 @@ fn mesh_topology_counts(mesh: &FemMeshPayload) -> MeshTopologyCountsResource {
         boundary_face_count: mesh.facet_count() as u64,
     }
 }
+fn geometry_id_matches_region(
+    geometry_id: &str,
+    object_id: &str,
+    aliases: &BTreeSet<String>,
+) -> bool {
+    if aliases.contains(geometry_id) {
+        return true;
+    }
+    if let Some(stripped) = geometry_id.strip_prefix("region:") {
+        if aliases.contains(stripped) {
+            return true;
+        }
+    }
+    if let Some((prefix, suffix)) = geometry_id.split_once(':') {
+        if object_ids_match(prefix, object_id) && aliases.contains(suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mesh_part_region_id(
+    scene: &SceneDocument,
+    part: &FemMeshPartPayload,
+) -> Option<String> {
+    let part_object_id = part.object_id.as_deref()?;
+    let part_geometry_id = part.geometry_id.as_deref().unwrap_or(part.id.as_str());
+    let object = scene
+        .objects
+        .iter()
+        .find(|obj| object_ids_match(part_object_id, &obj.id))?;
+    for region in object.regions.iter().filter(|region| region.enabled) {
+        let aliases = region_geometry_aliases(region.region_id.trim(), region.name.trim());
+        if geometry_id_matches_region(part_geometry_id, &object.id, &aliases) {
+            let rid = region.region_id.trim();
+            return Some(if !rid.is_empty() {
+                rid.to_string()
+            } else {
+                region.name.clone()
+            });
+        }
+    }
+    None
+}
+
 fn mesh_part_family_counts(
     mesh: &FemMeshPayload,
     part: &FemMeshPartPayload,
@@ -2511,27 +2848,41 @@ fn mesh_part_family_counts(
         }
         return BTreeMap::new();
     }
-    let Some(certificate) = mesh
+    if let Some(certificate) = mesh
         .build_report
         .as_ref()
         .and_then(|report| report.mixed_layer_topology_certificate.as_ref())
-    else {
-        return BTreeMap::new();
-    };
-    let source_parts: &[&str] = if part.role == "air" || part.id == "airbox" {
-        &["transition_air", "far_air"]
-    } else if part.role == "magnetic_object" || part.object_id.is_some() {
-        &["magnetic"]
-    } else {
-        &[]
-    };
-    let mut counts = BTreeMap::new();
-    for source_part in source_parts {
-        if let Some(families) = certificate.cell_family_counts_by_part.get(*source_part) {
-            for (family, count) in families {
-                *counts.entry(family.clone()).or_default() += count;
+    {
+        let source_parts: &[&str] = if part.role == "air" || part.id == "airbox" {
+            &["transition_air", "far_air"]
+        } else if part.role == "magnetic_object" || part.object_id.is_some() {
+            &["magnetic"]
+        } else {
+            &[]
+        };
+        let mut counts = BTreeMap::new();
+        for source_part in source_parts {
+            if let Some(families) = certificate.cell_family_counts_by_part.get(*source_part) {
+                for (family, count) in families {
+                    *counts.entry(family.clone()).or_default() += count;
+                }
             }
         }
+        return counts;
+    }
+    if !mesh_has_non_tet4_cells(mesh) {
+        return BTreeMap::new();
+    }
+    let start = part.element_start as usize;
+    let end = start.saturating_add(part.element_count as usize).min(mesh.cells.types.len());
+    if start >= end {
+        return BTreeMap::new();
+    }
+    let mut counts = BTreeMap::new();
+    for cell_type in &mesh.cells.types[start..end] {
+        *counts
+            .entry(cell_type_family_name(*cell_type).to_string())
+            .or_default() += 1;
     }
     counts
 }
@@ -3326,27 +3677,27 @@ fn derive_mesh_quality_gates(snapshot: &SessionStateResponse, mesh_workspace: &V
         .unwrap_or(false);
     json!({
         "source": "derived_from_current_fem_mesh",
-        "status": if element_count > 0 && marker_coverage { "pass" } else { "unknown" },
+        "status": if element_count > 0 && marker_coverage { "pass" } else { "pending" },
         "reason": "mesh_quality_gates is missing from the current mesh workspace/build report",
         "checks": [
             {
                 "id": "non_empty_tetrahedra",
-                "status": if element_count > 0 { "pass" } else { "unknown" },
+                "status": if element_count > 0 { "pass" } else { "pending" },
                 "value": element_count
             },
             {
                 "id": "non_empty_nodes",
-                "status": if node_count > 0 { "pass" } else { "unknown" },
+                "status": if node_count > 0 { "pass" } else { "pending" },
                 "value": node_count
             },
             {
                 "id": "element_marker_coverage",
-                "status": if marker_coverage { "pass" } else { "unknown" },
+                "status": if marker_coverage { "pass" } else { "pending" },
                 "value": marker_coverage
             },
             {
                 "id": "outer_boundary_marker_present",
-                "status": if outer_boundary_present { "pass" } else { "unknown" },
+                "status": if outer_boundary_present { "pass" } else { "pending" },
                 "value": outer_boundary_present
             }
         ],
@@ -3537,10 +3888,25 @@ fn scoped_mesh_statistics(
     projection.insert("scopes".to_string(), Value::Array(vec![scope.clone()]));
 
     if let Some(marker) = marker.or_else(|| scope_marker(scope)) {
-        let worst_elements = filtered_worst_entries(mesh_statistics.get("worst_elements"), marker);
+        let scope_worst = scope
+            .get("worst_elements")
+            .and_then(Value::as_array)
+            .filter(|entries| !entries.is_empty())
+            .cloned();
+        let worst_elements = scope_worst
+            .unwrap_or_else(|| filtered_worst_entries(mesh_statistics.get("worst_elements"), marker));
         projection.insert("worst_elements".to_string(), Value::Array(worst_elements));
 
-        if let Some(metrics) = mesh_statistics
+        let scope_worst_by_metric = scope
+            .get("worst_elements_by_metric")
+            .and_then(Value::as_object)
+            .filter(|metrics| !metrics.is_empty());
+        if let Some(metrics) = scope_worst_by_metric {
+            projection.insert(
+                "worst_elements_by_metric".to_string(),
+                Value::Object(metrics.clone()),
+            );
+        } else if let Some(metrics) = mesh_statistics
             .get("worst_elements_by_metric")
             .and_then(Value::as_object)
         {
@@ -3735,20 +4101,24 @@ fn mesh_size_statistics(mesh: &FemMeshPayload, marker: Option<u32>) -> Option<Va
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MeshHistogramMetric {
+    AspectRatio,
     CharacteristicSize,
     EdgeLength,
     Gamma,
     Sicn,
+    Skewness,
     Volume,
 }
 
 impl MeshHistogramMetric {
     fn from_path_segment(value: &str) -> Result<Self, ApiError> {
         match value {
+            "aspect_ratio" => Ok(Self::AspectRatio),
             "characteristic_size" | "tetra_size" => Ok(Self::CharacteristicSize),
             "edge_length" => Ok(Self::EdgeLength),
             "gamma" => Ok(Self::Gamma),
             "sicn" => Ok(Self::Sicn),
+            "skewness" => Ok(Self::Skewness),
             "volume" => Ok(Self::Volume),
             other => Err(ApiError::bad_request(format!(
                 "unsupported mesh histogram metric: {other}"
@@ -3758,10 +4128,12 @@ impl MeshHistogramMetric {
 
     fn as_str(self) -> &'static str {
         match self {
+            Self::AspectRatio => "aspect_ratio",
             Self::CharacteristicSize => "characteristic_size",
             Self::EdgeLength => "edge_length",
             Self::Gamma => "gamma",
             Self::Sicn => "sicn",
+            Self::Skewness => "skewness",
             Self::Volume => "volume",
         }
     }
@@ -3770,7 +4142,11 @@ impl MeshHistogramMetric {
         match self {
             Self::Gamma => Some(CrossSectionQualityMetric::Gamma),
             Self::Sicn => Some(CrossSectionQualityMetric::Sicn),
-            Self::CharacteristicSize | Self::EdgeLength | Self::Volume => None,
+            Self::AspectRatio
+            | Self::CharacteristicSize
+            | Self::EdgeLength
+            | Self::Skewness
+            | Self::Volume => None,
         }
     }
 }
@@ -3864,62 +4240,74 @@ fn mesh_histogram_samples(
     metric: MeshHistogramMetric,
     quality_values: &[f64],
 ) -> Result<Vec<MeshHistogramSample>, ApiError> {
-    reject_mixed_topology_for_tet4_only_resource(mesh, "mesh histogram selection")?;
-    let elements = mesh
-        .require_tet4_elements()
-        .map_err(|error| ApiError::conflict(format!("tet4 mesh histogram required: {error}")))?;
+    let cell_count = mesh.cell_count();
     let mut samples = Vec::new();
     for element_index in element_indices {
+        if *element_index >= cell_count {
+            return Err(ApiError::internal(format!(
+                "mesh element index {element_index} is out of range"
+            )));
+        }
         match metric {
             MeshHistogramMetric::CharacteristicSize => {
-                let element = elements.get(*element_index).ok_or_else(|| {
-                    ApiError::internal(format!(
-                        "mesh element index {element_index} is out of range"
-                    ))
-                })?;
-                let Some(tet) = element_nodes(mesh, element) else {
+                let Some(cell) = super::mesh_cell_geometry::cell_geometry(mesh, *element_index)
+                else {
                     continue;
                 };
-                let volume = tet_volume(tet).abs();
-                if volume > 0.0 && volume.is_finite() {
+                if cell.volume > 0.0 && cell.volume.is_finite() {
                     samples.push(MeshHistogramSample {
                         element_index: *element_index as u32,
-                        value: (volume * 6.0 * 2.0_f64.sqrt()).cbrt(),
+                        value: (cell.volume * 6.0 * 2.0_f64.sqrt()).cbrt(),
                     });
                 }
             }
             MeshHistogramMetric::Volume => {
-                let element = elements.get(*element_index).ok_or_else(|| {
-                    ApiError::internal(format!(
-                        "mesh element index {element_index} is out of range"
-                    ))
-                })?;
-                let Some(tet) = element_nodes(mesh, element) else {
+                let Some(cell) = super::mesh_cell_geometry::cell_geometry(mesh, *element_index)
+                else {
                     continue;
                 };
-                let volume = tet_volume(tet).abs();
-                if volume > 0.0 && volume.is_finite() {
+                if cell.volume > 0.0 && cell.volume.is_finite() {
                     samples.push(MeshHistogramSample {
                         element_index: *element_index as u32,
-                        value: volume,
+                        value: cell.volume,
                     });
                 }
             }
             MeshHistogramMetric::EdgeLength => {
-                let element = elements.get(*element_index).ok_or_else(|| {
-                    ApiError::internal(format!(
-                        "mesh element index {element_index} is out of range"
-                    ))
-                })?;
-                let Some(tet) = element_nodes(mesh, element) else {
+                let Some(cell) = super::mesh_cell_geometry::cell_geometry(mesh, *element_index)
+                else {
                     continue;
                 };
-                samples.extend(tet_edge_lengths(tet).into_iter().filter_map(|value| {
+                samples.extend(cell.edges[..cell.edge_count].iter().filter_map(|&value| {
                     value.is_finite().then_some(MeshHistogramSample {
                         element_index: *element_index as u32,
                         value,
                     })
                 }));
+            }
+            MeshHistogramMetric::Skewness => {
+                let Some(cell) = super::mesh_cell_geometry::cell_geometry(mesh, *element_index)
+                else {
+                    continue;
+                };
+                if let Some(value) = cell.skewness() {
+                    samples.push(MeshHistogramSample {
+                        element_index: *element_index as u32,
+                        value,
+                    });
+                }
+            }
+            MeshHistogramMetric::AspectRatio => {
+                let Some(cell) = super::mesh_cell_geometry::cell_geometry(mesh, *element_index)
+                else {
+                    continue;
+                };
+                if let Some(value) = cell.aspect_ratio() {
+                    samples.push(MeshHistogramSample {
+                        element_index: *element_index as u32,
+                        value,
+                    });
+                }
             }
             MeshHistogramMetric::Gamma | MeshHistogramMetric::Sicn => {
                 let value = quality_values.get(*element_index).ok_or_else(|| {
@@ -4366,23 +4754,26 @@ fn mesh_region_size_statistics(
     membership: &MeshRegionMembershipResource,
     element_indices: &[usize],
 ) -> Option<Value> {
-    let elements = mesh.require_tet4_elements().ok()?;
     let mut volumes = Vec::new();
     let mut characteristic_sizes = Vec::new();
     let mut edge_lengths = Vec::new();
+    let mut skewness_samples = Vec::new();
+    let mut aspect_ratio_samples = Vec::new();
 
     for element_index in element_indices {
-        let Some(element) = elements.get(*element_index) else {
+        let Some(cell) = super::mesh_cell_geometry::cell_geometry(mesh, *element_index) else {
             continue;
         };
-        let Some(tet) = element_nodes(mesh, element) else {
-            continue;
-        };
-        edge_lengths.extend(tet_edge_lengths(tet));
-        let volume = tet_volume(tet).abs();
-        if volume > 0.0 && volume.is_finite() {
-            volumes.push(volume);
-            characteristic_sizes.push((volume * 6.0 * 2.0_f64.sqrt()).cbrt());
+        edge_lengths.extend(cell.edges[..cell.edge_count].iter().copied());
+        if cell.volume > 0.0 && cell.volume.is_finite() {
+            volumes.push(cell.volume);
+            characteristic_sizes.push((cell.volume * 6.0 * 2.0_f64.sqrt()).cbrt());
+        }
+        if let Some(skewness) = cell.skewness() {
+            skewness_samples.push(skewness);
+        }
+        if let Some(aspect_ratio) = cell.aspect_ratio() {
+            aspect_ratio_samples.push(aspect_ratio);
         }
     }
 
@@ -4390,7 +4781,7 @@ fn mesh_region_size_statistics(
         return None;
     }
 
-    Some(json!({
+    let mut global = json!({
         "scope_id": format!("region:{}", membership.region_id),
         "kind": "region",
         "label": membership.region_id.clone(),
@@ -4402,7 +4793,43 @@ fn mesh_region_size_statistics(
         "characteristic_size": distribution_statistics(&characteristic_sizes),
         "edge_length": distribution_statistics(&edge_lengths),
         "volume": distribution_statistics(&volumes),
-    }))
+    });
+    if !skewness_samples.is_empty() {
+        let threshold = 0.25_f64;
+        let below = skewness_samples.iter().filter(|v| **v < threshold).count();
+        let p05 = percentile_f64(skewness_samples.clone(), 0.05);
+        let mut metric = distribution_statistics(&skewness_samples);
+        if let Some(obj) = metric.as_object_mut() {
+            obj.insert("threshold".to_string(), json!(threshold));
+            obj.insert("p05".to_string(), json!(p05));
+            obj.insert("below_threshold_count".to_string(), json!(below));
+            obj.insert(
+                "below_threshold_fraction".to_string(),
+                json!(below as f64 / skewness_samples.len() as f64),
+            );
+        }
+        global["skewness"] = metric;
+    }
+    if !aspect_ratio_samples.is_empty() {
+        let threshold = 10.0_f64;
+        let above = aspect_ratio_samples
+            .iter()
+            .filter(|v| **v > threshold)
+            .count();
+        let p95 = percentile_f64(aspect_ratio_samples.clone(), 0.95);
+        let mut metric = distribution_statistics(&aspect_ratio_samples);
+        if let Some(obj) = metric.as_object_mut() {
+            obj.insert("threshold".to_string(), json!(threshold));
+            obj.insert("p05".to_string(), json!(p95));
+            obj.insert("below_threshold_count".to_string(), json!(above));
+            obj.insert(
+                "below_threshold_fraction".to_string(),
+                json!(above as f64 / aspect_ratio_samples.len() as f64),
+            );
+        }
+        global["aspect_ratio"] = metric;
+    }
+    Some(global)
 }
 
 fn merge_region_quality_metric(
@@ -4521,6 +4948,27 @@ fn bound_mesh_is_current(
 ) -> Option<bool> {
     crate::live_geometry_mesh_build::bound_geometry_mesh_is_current(snapshot, scene)
         .or_else(|| crate::live_authored_damping::desktop::published_mesh_is_current(snapshot, scene))
+        .or_else(|| {
+            let workspace = snapshot.mesh_workspace.as_ref()?;
+            if workspace["schema_version"].as_str()
+                != Some(crate::live_scene_preparation::LIVE_SCENE_PREPARATION_READ_MODEL_SCHEMA)
+            {
+                return None;
+            }
+            let recorded_sha = workspace
+                .get("authored_mesh_input_sha256")
+                .and_then(Value::as_str)?;
+            let expected_sha = fullmag_session::canonical_json_sha256(
+                &crate::scene_mesh_signature(scene),
+            );
+            Some(
+                snapshot.fem_mesh.is_some()
+                    && workspace["status"].as_str() == Some("completed")
+                    && workspace["active_build"].is_null()
+                    && workspace["last_build_error"].is_null()
+                    && recorded_sha == expected_sha,
+            )
+        })
 }
 
 /// Currentness is an independent fact. A qualified mesh can retain its original
@@ -5080,7 +5528,7 @@ fn mesh_manifest_region_for_object_region(
     let geometry_aliases = region_geometry_aliases(region_id, region_name);
     let matches_region_geometry = |geometry_id: Option<&str>| {
         geometry_id
-            .map(|id| geometry_aliases.contains(id))
+            .map(|id| geometry_id_matches_region(id, &object.id, &geometry_aliases))
             .unwrap_or(false)
     };
     let mesh_part_ids = mesh
@@ -5162,7 +5610,7 @@ fn region_mesh_bounds(
                 && part
                     .geometry_id
                     .as_deref()
-                    .map(|id| geometry_aliases.contains(id))
+                    .map(|id| geometry_id_matches_region(id, &object.id, &geometry_aliases))
                     .unwrap_or(false)
         })
         .filter_map(|part| part.bounds_min.zip(part.bounds_max))
@@ -6299,5 +6747,830 @@ mod tests {
                 "POST {uri} without an active mesh build should return 409 Conflict"
             );
         }
+    }
+
+    #[test]
+    fn histogram_samples_and_cross_section_support_mixed_prism_hex_and_tet10() {
+        let mixed_mesh = FemMeshPayload {
+            mesh_name: "mixed_hex_prism_tet10".into(),
+            mesh_id: "mixed:1".into(),
+            nodes: vec![
+                // Unit cube 0..8 (Hex8 + Prism6)
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
+                // Tet10 nodes 8..18 translated to x in [2, 3]
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [2.0, 0.0, 1.0],
+                [2.5, 0.0, 0.0],
+                [2.5, 0.5, 0.0],
+                [2.0, 0.5, 0.0],
+                [2.0, 0.0, 0.5],
+                [2.5, 0.0, 0.5],
+                [2.0, 0.5, 0.5],
+            ],
+            cells: fullmag_ir::FemConnectivityIR {
+                types: vec![
+                    fullmag_ir::FemCellTypeIR::Hex8,
+                    fullmag_ir::FemCellTypeIR::Prism6,
+                    fullmag_ir::FemCellTypeIR::Tet10,
+                ],
+                offsets: vec![0, 8, 14, 24],
+                nodes: vec![
+                    0, 1, 2, 3, 4, 5, 6, 7, // Hex8
+                    0, 1, 2, 4, 5, 6, // Prism6
+                    8, 9, 10, 11, 12, 13, 14, 15, 16, 17, // Tet10
+                ],
+                global_ordinals: vec![0, 1, 2],
+                mesh_parts: Vec::new(),
+            },
+            element_markers: vec![1, 1, 2],
+            facets: fullmag_ir::FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            object_segments: Vec::new(),
+            mesh_parts: Vec::new(),
+            domain_mesh_mode: None,
+            domain_frame: None,
+            generation_id: Some("gen-mixed-p2".into()),
+            per_domain_quality: HashMap::new(),
+            build_report: None,
+        };
+
+        for metric in [
+            MeshHistogramMetric::CharacteristicSize,
+            MeshHistogramMetric::Volume,
+            MeshHistogramMetric::EdgeLength,
+            MeshHistogramMetric::Skewness,
+            MeshHistogramMetric::AspectRatio,
+        ] {
+            let samples = mesh_histogram_samples(&mixed_mesh, &[0, 1, 2], metric, &[])
+                .expect("histogram samples must succeed on Hex8 + Prism6 + Tet10");
+            assert!(
+                samples.iter().any(|s| s.element_index == 0)
+                    && samples.iter().any(|s| s.element_index == 1)
+                    && samples.iter().any(|s| s.element_index == 2),
+                "all 3 cell families must yield finite {} samples",
+                metric.as_str()
+            );
+        }
+
+        let (sub_tets, sub_markers, parent_ordinals) =
+            cross_section_tetrahedral_decomposition(&mixed_mesh, "cross-section")
+                .expect("cross-section decomposition must support Hex8 + Prism6 + Tet10");
+        assert_eq!(sub_tets.len(), 5 + 3 + 1);
+        assert_eq!(sub_markers.len(), 9);
+        assert_eq!(parent_ordinals, vec![0, 0, 0, 0, 0, 1, 1, 1, 2]);
+
+        let resolved = resolve_slice_query(
+            &FieldSliceQuery {
+                plane: crate::field_slice::SlicePlane::Xy,
+                component: None,
+                cut_world: None,
+                cut_norm: Some(0.5),
+                x_size: None,
+                y_size: None,
+                max_points: None,
+                include_arrows: None,
+                arrow_every: None,
+                max_arrows: None,
+            },
+            1,
+        )
+        .unwrap();
+        let mut overlay = collect_fem_slice_overlay(
+            FemSliceOverlayInput {
+                nodes: &mixed_mesh.nodes,
+                elements: &sub_tets,
+                element_markers: &sub_markers,
+            },
+            &resolved,
+        )
+        .expect("slice overlay must succeed on decomposed mixed + P2 mesh");
+        remap_overlay_parent_elements(&mut overlay, &parent_ordinals);
+        assert!(!overlay.polygons.is_empty());
+        assert!(overlay.polygons.iter().all(|p| p.parent_element_id <= 2));
+    }
+
+    #[tokio::test]
+    async fn estimate_airbox_abort_cancels_helper_and_releases_pilot_semaphore() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let expected_revision = {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("live snapshot");
+            let mut scene: fullmag_authoring::SceneDocument = serde_json::from_value(json!({
+                "version": "scene.v2",
+                "revision": 3,
+                "study": {
+                    "requested_backend": "fem",
+                    "requested_device": "cpu",
+                    "demag_enabled": true,
+                    "demag_realization": "poisson_open",
+                    "shared_domain_mesh": { "hmax": "12e-9", "order": 1 }
+                },
+                "materials": [{
+                    "id": "m1",
+                    "name": "Py",
+                    "properties": { "Ms": 800e3, "Aex": 13e-12, "alpha": 0.5 }
+                }],
+                "magnetization_assets": [{
+                    "id": "mag1",
+                    "name": "UniformX",
+                    "kind": "uniform",
+                    "direction": [1.0, 0.0, 0.0]
+                }],
+                "objects": [{
+                    "id": "box1",
+                    "name": "Box1",
+                    "role": "magnet",
+                    "material_ref": "m1",
+                    "magnetization_ref": "mag1",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": { "size": [60e-9, 40e-9, 10e-9] }
+                    }
+                }]
+            }))
+            .unwrap();
+            scene.revision = 3;
+            snapshot.scene_document = Some(scene);
+            3u64
+        };
+
+        let task_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
+            estimate_mesh_airbox(
+                State(task_state),
+                Json(MeshAirboxEstimateRequest {
+                    expected_scene_revision: expected_revision,
+                    include_mesh_proposal: true,
+                }),
+            )
+            .await
+        });
+
+        // Wait briefly for the request to acquire AIRBOX_PILOT and spawn the helper.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        handle.abort();
+        let _ = handle.await;
+
+        // Wait up to 3s for the cancelled blocking task to reap the subprocess and release AIRBOX_PILOT.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while AIRBOX_PILOT.available_permits() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            AIRBOX_PILOT.available_permits(),
+            1,
+            "aborting estimate_mesh_airbox must cancel the Python helper and release AIRBOX_PILOT without leaking a 429 lock"
+        );
+    }
+
+    #[test]
+    fn replace_mesh_object_config_preserves_boundary_layer_fields_and_selectors() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("live snapshot");
+            let scene: fullmag_authoring::SceneDocument = serde_json::from_value(json!({
+                "version": "scene.v2",
+                "objects": [{
+                    "id": "film-1",
+                    "name": "Film",
+                    "role": "magnet",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": { "size": [100e-9, 80e-9, 10e-9] }
+                    },
+                    "material_ref": ""
+                }]
+            }))
+            .unwrap();
+            snapshot.scene_document = Some(scene);
+        }
+
+        let payload = json!({
+            "mode": "custom",
+            "hmax": "8e-9",
+            "boundary_layer_thickness": "2e-9",
+            "boundary_layer_count": 3,
+            "boundary_layer_stretching": 1.25,
+            "boundary_layer_target_surface_selectors": [{"kind": "z_max"}],
+            "boundary_layer_target_surface_tags": [4, 6],
+            "boundary_layer_target_curve_selectors": [{"kind": "outer_rim"}],
+            "boundary_layer_target_curve_tags": [12]
+        });
+        let req = MeshObjectConfigReplaceRequest {
+            config: Some(
+                payload
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+        };
+        let Json(replaced) =
+            replace_mesh_object_config(State(Arc::clone(&state)), Path("film-1".into()), Json(req))
+                .await
+                .expect("replace_mesh_object_config must preserve boundary_layer_* fields");
+        let cfg = replaced.config.expect("config must be present");
+        assert_eq!(cfg.get("boundary_layer_thickness"), Some(&json!("2e-9")));
+        assert_eq!(cfg.get("boundary_layer_count"), Some(&json!(3)));
+        assert_eq!(cfg.get("boundary_layer_stretching"), Some(&json!(1.25)));
+        assert_eq!(
+            cfg.get("boundary_layer_target_surface_selectors"),
+            Some(&json!([{"kind": "z_max"}]))
+        );
+        assert_eq!(
+            cfg.get("boundary_layer_target_surface_tags"),
+            Some(&json!([4, 6]))
+        );
+        assert_eq!(
+            cfg.get("boundary_layer_target_curve_selectors"),
+            Some(&json!([{"kind": "outer_rim"}]))
+        );
+        assert_eq!(
+            cfg.get("boundary_layer_target_curve_tags"),
+            Some(&json!([12]))
+        );
+
+        let Json(fetched) = get_mesh_object_config(State(state), Path("film-1".into()))
+            .await
+            .expect("get_mesh_object_config must round-trip boundary_layer_* fields");
+        assert_eq!(
+            fetched
+                .config
+                .as_ref()
+                .and_then(|c| c.get("boundary_layer_count")),
+            Some(&json!(3))
+        );
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manifest_validates_for_scene_revision_when_only_execution_device_changes() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("live snapshot");
+            let mut scene: fullmag_authoring::SceneDocument = serde_json::from_value(json!({
+                "version": "scene.v2",
+                "study": {
+                    "requested_backend": "fem",
+                    "requested_device": "gpu",
+                    "shared_domain_mesh": { "hmax": "10e-9", "order": 1 }
+                },
+                "objects": [{
+                    "id": "slab-1",
+                    "name": "Slab",
+                    "role": "magnet",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": { "size": [80e-9, 40e-9, 10e-9] }
+                    },
+                    "material_ref": ""
+                }]
+            }))
+            .unwrap();
+            scene.revision = 5;
+            let authored_sha =
+                fullmag_session::canonical_json_sha256(&crate::scene_mesh_signature(&scene));
+            let mut mesh = fullmag_ir::MeshIR::default();
+            mesh.mesh_name = "shared_domain".into();
+            mesh.nodes = vec![
+                [0.0, 0.0, 0.0],
+                [1e-8, 0.0, 0.0],
+                [0.0, 1e-8, 0.0],
+                [0.0, 0.0, 1e-8],
+            ];
+            mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+            mesh.element_markers = vec![1];
+            let fem_mesh = fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(
+                &mesh,
+                &[],
+                &[],
+                None,
+            );
+            snapshot.fem_mesh = Some(fem_mesh.into());
+            snapshot.mesh_revision = 2;
+            // Simulate post-solve accepted read-model mesh_workspace carrying authored_mesh_input_sha256.
+            snapshot.mesh_workspace = Some(
+                json!({
+                    "schema_version": crate::live_scene_preparation::LIVE_SCENE_PREPARATION_READ_MODEL_SCHEMA,
+                    "status": "completed",
+                    "source_scene_revision": 5,
+                    "active_build": null,
+                    "last_build_error": null,
+                    "authored_mesh_input_sha256": authored_sha,
+                    "last_build_summary": {
+                        "status": "completed",
+                        "source_scene_revision": 5
+                    }
+                })
+                .into(),
+            );
+            // Switch execution device from GPU -> CPU (bumps scene.revision to 6, leaves geometry/mesh identical).
+            scene.study.requested_device = "cpu".into();
+            scene.revision = 6;
+            snapshot.scene_document = Some(scene);
+        }
+
+        let response = get_mesh_shared_domain_manifest(State(state), HeaderMap::new())
+            .await
+            .expect("manifest should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(manifest["source_scene_revision"], json!(5));
+        assert_eq!(
+            manifest["validated_for_scene_revision"],
+            json!(6),
+            "switching execution Device GPU -> CPU must keep validated_for_scene_revision aligned to current scene revision"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_fem_session_publishes_swept_hex_swept_prism_and_p2_capabilities_before_first_solve() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("live snapshot");
+            snapshot.capabilities = None;
+            snapshot.session.requested_backend = "fem".into();
+            snapshot.session.resolved_backend = Some("fem".into());
+            snapshot.session.requested_device = "gpu".into();
+            snapshot.mesh_workspace = Some(json!({"status": "idle"}).into());
+        }
+        let Json(caps) = get_mesh_capabilities(State(state))
+            .await
+            .expect("mesh capabilities must succeed on fresh FEM session");
+        let matrix = caps
+            .mesh_capabilities
+            .expect("fresh FEM session must publish capability matrix before first solve");
+        assert!(matrix.swept_prism.is_some(), "fresh FEM session must advertise mesh.swept.prism");
+        assert!(matrix.mixed_p1.is_some(), "fresh FEM session must advertise mesh.topology.mixed_p1");
+        assert!(matrix.exact_layer_count.is_some(), "fresh FEM session must advertise mesh.exact_layer_count");
+        assert!(
+            matrix.additional.contains_key("mesh.swept.hex"),
+            "fresh FEM session must advertise mesh.swept.hex before first solve: {:?}",
+            matrix.additional.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            matrix.additional.contains_key("mesh.order.p2"),
+            "fresh FEM session must advertise mesh.order.p2 before first solve"
+        );
+    }
+
+    #[tokio::test]
+    async fn swept_hex_manifest_exposes_element_counts_provenance_and_conformal_part_region_id() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("live snapshot");
+            let scene: fullmag_authoring::SceneDocument = serde_json::from_value(json!({
+                "version": "scene.v2",
+                "study": { "requested_backend": "fem", "requested_device": "cpu" },
+                "objects": [{
+                    "id": "slab-1",
+                    "name": "Slab",
+                    "role": "magnet",
+                    "geometry": { "geometry_kind": "Box", "geometry_params": { "size": [100e-9, 80e-9, 16e-9] } },
+                    "material_ref": "",
+                    "regions": [{
+                        "region_id": "inner_core",
+                        "name": "inner_core",
+                        "enabled": true,
+                        "shape": { "kind": "box", "center": [0.0, 0.0, 0.0], "size": [40e-9, 40e-9, 16e-9] }
+                    }]
+                }]
+            }))
+            .unwrap();
+            let mut mesh = fullmag_ir::MeshIR::default();
+            mesh.mesh_name = "shared_domain".into();
+            mesh.nodes = vec![
+                [0.0, 0.0, 0.0], [1e-8, 0.0, 0.0], [1e-8, 1e-8, 0.0], [0.0, 1e-8, 0.0],
+                [0.0, 0.0, 1e-8], [1e-8, 0.0, 1e-8], [1e-8, 1e-8, 1e-8], [0.0, 1e-8, 1e-8],
+                [0.5e-8, 0.5e-8, 2e-8],
+            ];
+            mesh.cells = fullmag_ir::FemConnectivityIR {
+                types: vec![
+                    fullmag_ir::FemCellTypeIR::Hex8,
+                    fullmag_ir::FemCellTypeIR::Pyramid5,
+                ],
+                offsets: vec![0, 8, 13],
+                nodes: vec![0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 8],
+                global_ordinals: vec![0, 1],
+                mesh_parts: vec![],
+            };
+            mesh.element_markers = vec![2, 0];
+            let mut build_report: fullmag_ir::FemSharedDomainBuildReportIR = serde_json::from_value(json!({
+                "build_mode": "swept_hex_mixed_shared_domain",
+                "degraded": false,
+                "operation_statuses": [{
+                    "kind": "swept_prism",
+                    "scope": "slab-1",
+                    "requested": true,
+                    "status": "applied",
+                    "requested_method": "swept_hex",
+                    "actual_method": "swept_hex",
+                    "details": {
+                        "through_thickness_elements": 2,
+                        "requested_sweep_direction": "z",
+                        "resolved_sweep_direction": "z"
+                    }
+                }]
+            }))
+            .unwrap();
+            build_report.degraded = false;
+            let mut fem_mesh = fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(
+                &mesh,
+                &[],
+                &[],
+                Some(build_report),
+            );
+            fem_mesh.mesh_parts = vec![
+                FemMeshPartPayload {
+                    id: "slab-1:r1".into(),
+                    label: "slab-1:r1".into(),
+                    role: "magnetic_object".into(),
+                    object_id: Some("slab-1".into()),
+                    geometry_id: Some("slab-1:inner_core".into()),
+                    material_id: None,
+                    element_start: 0,
+                    element_count: 1,
+                    boundary_face_start: 0,
+                    boundary_face_count: 0,
+                    boundary_face_indices: vec![],
+                    facet_global_ordinals: vec![],
+                    node_start: 0,
+                    node_count: 8,
+                    node_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+                    bounds_min: None,
+                    bounds_max: None,
+                },
+                FemMeshPartPayload {
+                    id: "airbox".into(),
+                    label: "Airbox".into(),
+                    role: "air".into(),
+                    object_id: None,
+                    geometry_id: None,
+                    material_id: None,
+                    element_start: 1,
+                    element_count: 1,
+                    boundary_face_start: 0,
+                    boundary_face_count: 0,
+                    boundary_face_indices: vec![],
+                    facet_global_ordinals: vec![],
+                    node_start: 4,
+                    node_count: 5,
+                    node_indices: vec![4, 5, 6, 7, 8],
+                    bounds_min: None,
+                    bounds_max: None,
+                },
+            ];
+            snapshot.fem_mesh = Some(fem_mesh.into());
+            snapshot.scene_document = Some(scene);
+            snapshot.mesh_revision = 3;
+        }
+        let response = get_mesh_shared_domain_manifest(State(state), HeaderMap::new())
+            .await
+            .expect("manifest should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(manifest["element_counts_by_type"]["hex8"], json!(1));
+        assert_eq!(manifest["element_counts_by_type"]["pyramid5"], json!(1));
+        assert_eq!(
+            manifest["mixed_topology_provenance"]["requested_topology"],
+            json!("swept_hex")
+        );
+        assert_eq!(
+            manifest["mixed_topology_provenance"]["resolved_topology"],
+            json!("mixed_hex_pyramid_tet")
+        );
+        assert_eq!(manifest["mesh_parts"][0]["region_id"], json!("inner_core"));
+        assert_eq!(manifest["mesh_parts"][0]["element_counts_by_type"]["hex8"], json!(1));
+        assert_eq!(manifest["mesh_parts"][1]["element_counts_by_type"]["pyramid5"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn post_solve_device_switch_with_copied_geometry_input_binding_keeps_mesh_current() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("live snapshot");
+            let mut scene: fullmag_authoring::SceneDocument = serde_json::from_value(json!({
+                "version": "scene.v2",
+                "study": {
+                    "requested_backend": "fem",
+                    "requested_device": "gpu",
+                    "shared_domain_mesh": { "hmax": "10e-9", "order": 1 }
+                },
+                "objects": [{
+                    "id": "bucky-1",
+                    "name": "Bucky",
+                    "role": "magnet",
+                    "geometry": { "geometry_kind": "Box", "geometry_params": { "size": [80e-9, 40e-9, 10e-9] } },
+                    "material_ref": ""
+                }]
+            }))
+            .unwrap();
+            scene.revision = 25;
+            let authored_sha =
+                fullmag_session::canonical_json_sha256(&crate::scene_mesh_signature(&scene));
+            let mut mesh = fullmag_ir::MeshIR::default();
+            mesh.mesh_name = "shared_domain".into();
+            mesh.nodes = vec![[0.0, 0.0, 0.0], [1e-8, 0.0, 0.0], [0.0, 1e-8, 0.0], [0.0, 0.0, 1e-8]];
+            mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+            mesh.element_markers = vec![1];
+            let fem_mesh = fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(&mesh, &[], &[], None);
+            snapshot.fem_mesh = Some(fem_mesh.into());
+            snapshot.mesh_revision = 4;
+            // Reproduces exact post-solve workspace state: schema_version is
+            // LIVE_SCENE_PREPARATION_READ_MODEL_SCHEMA AND geometry_input_binding
+            // was copied over from the prior manual Build Mesh (without source_kind).
+            snapshot.mesh_workspace = Some(
+                json!({
+                    "schema_version": crate::live_scene_preparation::LIVE_SCENE_PREPARATION_READ_MODEL_SCHEMA,
+                    "status": "completed",
+                    "source_scene_revision": 25,
+                    "active_build": null,
+                    "last_build_error": null,
+                    "authored_mesh_input_sha256": authored_sha,
+                    "geometry_input_binding": {
+                        "schema_version": "fullmag.geometry_mesh_input_binding.v1",
+                        "input_sha256": "prior-manual-build-sha",
+                        "mesh_id": "shared_domain",
+                        "generation_id": "gen-old",
+                        "topology_fingerprint": "fp-old"
+                    },
+                    "last_build_summary": { "status": "completed", "source_scene_revision": 25 }
+                })
+                .into(),
+            );
+            scene.study.requested_device = "cpu".into();
+            scene.revision = 26;
+            snapshot.scene_document = Some(scene.clone());
+            assert!(
+                shared_domain_mesh_is_current(snapshot, &scene),
+                "copied geometry_input_binding on post-solve workspace must not short-circuit authored_mesh_input_sha256 currency check"
+            );
+        }
+        let response = get_mesh_shared_domain_manifest(State(state), HeaderMap::new())
+            .await
+            .expect("manifest should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(manifest["validated_for_scene_revision"], json!(26));
+    }
+
+    #[test]
+    fn replace_mesh_object_config_accepts_numeric_boundary_layer_thickness_and_sizing_floats() {
+        let handle = std::thread::Builder::new()
+            .name("h9a-numeric-mesh-policy".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                rt.block_on(async {
+                    let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+                    let object_id = "bucky-h9a";
+                    {
+                        let mut guard = state.current_live_state.write().await;
+                        let snapshot = guard.as_mut().expect("live snapshot");
+                        let scene: SceneDocument = serde_json::from_value(json!({
+                            "version": "scene.v2",
+                            "study": {
+                                "requested_backend": "fem",
+                                "requested_device": "cpu",
+                                "shared_domain_mesh": { "hmax": "22e-9", "order": 1 }
+                            },
+                            "objects": [{
+                                "id": object_id,
+                                "name": "mini_buckyball_csg",
+                                "role": "magnet",
+                                "geometry": {
+                                    "geometry_kind": "Box",
+                                    "geometry_params": { "size": [80e-9, 80e-9, 80e-9] }
+                                },
+                                "material_ref": ""
+                            }]
+                        }))
+                        .unwrap();
+                        snapshot.scene_document = Some(scene);
+                    }
+                    // Payload mirrors ObjectMeshPolicyPanelModel.ts sending numeric JSON floats.
+                    let payload: MeshObjectConfigReplaceRequest = serde_json::from_value(json!({
+                        "config": {
+                            "mode": "custom",
+                            "hmax": 18e-9,
+                            "hmin": 5e-9,
+                            "curvature_factor": 0.4,
+                            "growth_rate": 1.3,
+                            "transition_distance": 15e-9,
+                            "boundary_layer_count": 3,
+                            "boundary_layer_thickness": 4e-9,
+                            "boundary_layer_stretching": 1.25,
+                            "boundary_layer_target_surface_selectors": [
+                                {"kind": "nearest_surface_to_point", "point": [4e-8, 0.0, 0.0]}
+                            ]
+                        }
+                    }))
+                    .expect("numeric boundary_layer_thickness and sizing floats must deserialize cleanly");
+                    let Json(res) = replace_mesh_object_config(
+                        State(Arc::clone(&state)),
+                        Path(object_id.to_string()),
+                        Json(payload),
+                    )
+                    .await
+                    .expect("PUT /meshing/policies/objects must accept numeric boundary_layer_thickness");
+                    let cfg = res.config.as_ref().expect("persisted object mesh config");
+                    assert_eq!(cfg.get("boundary_layer_count"), Some(&json!(3)));
+                    let thickness_str = cfg
+                        .get("boundary_layer_thickness")
+                        .and_then(Value::as_str)
+                        .expect("boundary_layer_thickness must round-trip as canonical string");
+                    let thickness_val: f64 = thickness_str
+                        .parse()
+                        .expect("boundary_layer_thickness string must parse as f64");
+                    assert!((thickness_val - 4e-9).abs() < 1e-18);
+                    assert_eq!(
+                        cfg.get("boundary_layer_target_surface_selectors")
+                            .and_then(|v| v.get(0))
+                            .and_then(|v| v.get("kind")),
+                        Some(&json!("nearest_surface_to_point"))
+                    );
+                });
+            })
+            .expect("spawn test thread");
+        handle.join().expect("h9a test thread panicked");
+    }
+
+    #[tokio::test]
+    async fn mo6_derive_mesh_quality_gates_emits_pending_when_no_mesh_exists() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        let guard = state.current_live_state.read().await;
+        let mut snapshot = guard.as_ref().expect("live snapshot").clone();
+        snapshot.fem_mesh = None;
+        let gates = derive_mesh_quality_gates(&snapshot, &json!({}));
+        assert_eq!(gates["status"], json!("pending"));
+        let checks = gates["checks"].as_array().expect("checks array");
+        assert!(!checks.is_empty());
+        for check in checks {
+            assert_eq!(
+                check["status"],
+                json!("pending"),
+                "missing mesh quality check must report 'pending', never 'unknown': {check}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mo1_mo2_multi_object_mixed_manifest_populates_provenance_and_counts() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("live snapshot");
+            let mut mesh = fullmag_ir::MeshIR::default();
+            mesh.mesh_name = "shared_domain".into();
+            mesh.nodes = vec![
+                [0.0, 0.0, 0.0],
+                [1e-8, 0.0, 0.0],
+                [1e-8, 1e-8, 0.0],
+                [0.0, 1e-8, 0.0],
+                [0.0, 0.0, 1e-8],
+                [1e-8, 0.0, 1e-8],
+                [1e-8, 1e-8, 1e-8],
+                [0.0, 1e-8, 1e-8],
+                [0.5e-8, 0.5e-8, 2e-8],
+            ];
+            mesh.cells = fullmag_ir::FemConnectivityIR {
+                types: vec![
+                    fullmag_ir::FemCellTypeIR::Hex8,
+                    fullmag_ir::FemCellTypeIR::Pyramid5,
+                    fullmag_ir::FemCellTypeIR::Tet4,
+                ],
+                offsets: vec![0, 8, 13, 17],
+                nodes: vec![
+                    0, 1, 2, 3, 4, 5, 6, 7,
+                    4, 5, 6, 7, 8,
+                    0, 1, 2, 8,
+                ],
+                global_ordinals: vec![0, 1, 2],
+                mesh_parts: vec![
+                    fullmag_ir::FemCellMeshPartIR::Magnetic,
+                    fullmag_ir::FemCellMeshPartIR::FarAir,
+                    fullmag_ir::FemCellMeshPartIR::Magnetic,
+                ],
+            };
+            mesh.element_markers = vec![1, 0, 2];
+            let build_report: fullmag_ir::FemSharedDomainBuildReportIR = serde_json::from_value(
+                json!({
+                    "build_mode": "conformal_occ_multi_object_mixed",
+                    "degraded": false,
+                    "fallbacks_triggered": []
+                }),
+            )
+            .unwrap();
+            let mut fem_mesh = fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(
+                &mesh,
+                &[],
+                &[],
+                Some(build_report),
+            );
+            fem_mesh.mesh_parts = vec![
+                FemMeshPartPayload {
+                    id: "bot-hex".into(),
+                    label: "bot_hex".into(),
+                    role: "magnetic_object".into(),
+                    object_id: Some("bot-hex".into()),
+                    geometry_id: Some("bot-hex".into()),
+                    material_id: None,
+                    element_start: 0,
+                    element_count: 1,
+                    boundary_face_start: 0,
+                    boundary_face_count: 0,
+                    boundary_face_indices: vec![],
+                    facet_global_ordinals: vec![],
+                    node_start: 0,
+                    node_count: 8,
+                    node_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
+                    bounds_min: None,
+                    bounds_max: None,
+                },
+                FemMeshPartPayload {
+                    id: "top-tet".into(),
+                    label: "top_tet".into(),
+                    role: "magnetic_object".into(),
+                    object_id: Some("top-tet".into()),
+                    geometry_id: Some("top-tet".into()),
+                    material_id: None,
+                    element_start: 2,
+                    element_count: 1,
+                    boundary_face_start: 0,
+                    boundary_face_count: 0,
+                    boundary_face_indices: vec![],
+                    facet_global_ordinals: vec![],
+                    node_start: 0,
+                    node_count: 4,
+                    node_indices: vec![0, 1, 2, 8],
+                    bounds_min: None,
+                    bounds_max: None,
+                },
+            ];
+            snapshot.fem_mesh = Some(fem_mesh.into());
+            snapshot.mesh_revision = 5;
+        }
+        let response = get_mesh_shared_domain_manifest(State(state), HeaderMap::new())
+            .await
+            .expect("manifest should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(manifest["element_counts_by_type"]["hex8"], json!(1));
+        assert_eq!(manifest["element_counts_by_type"]["pyramid5"], json!(1));
+        assert_eq!(manifest["element_counts_by_type"]["tet4"], json!(1));
+        assert_eq!(
+            manifest["mixed_topology_provenance"]["requested_topology"],
+            json!("multi_object_mixed")
+        );
+        assert_eq!(
+            manifest["mixed_topology_provenance"]["resolved_topology"],
+            json!("mixed_hex_pyramid_tet")
+        );
+        assert_eq!(manifest["mesh_parts"][0]["element_counts_by_type"]["hex8"], json!(1));
+        assert_eq!(manifest["mesh_parts"][1]["element_counts_by_type"]["tet4"], json!(1));
     }
 }

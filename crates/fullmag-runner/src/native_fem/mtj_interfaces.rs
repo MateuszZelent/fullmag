@@ -261,9 +261,9 @@ pub(super) fn project_mixed_element_scalars_to_nodes(
                     lumped_volumes[idx] += node_w;
                 }
             }
-            FemCellTypeIR::Hex8 => {
+            FemCellTypeIR::Hex8 | FemCellTypeIR::Tet10 => {
                 return Err(RunError {
-                    message: "native FEM mixed DG0 projection does not support hex8 elements"
+                    message: "native FEM mixed DG0 projection does not support hex8/tet10 elements"
                         .to_string(),
                 });
             }

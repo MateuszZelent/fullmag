@@ -72,6 +72,7 @@ import type {
   MeshCapabilitiesResource,
   MeshLastSuccessfulBuildResource,
   MeshSemanticsResource,
+  MeshSharedDomainManifestResource,
   MeshSummaryResource,
   QuantityCatalogResource,
   SceneResource,
@@ -79,6 +80,7 @@ import type {
   VisualizationStateResource,
 } from "@/kernel/api/apiTypes";
 import {
+  fieldCatalogQuantitySupportsSpatialVisualization,
   isScalarSpatialQuantityId,
   normalizeQuantityIdOrDefault,
   sameQuantityId,
@@ -1322,6 +1324,7 @@ export interface RibbonBuildContext {
   meshBuildCurrent?: MeshActiveBuildResource | null;
   meshBuildLatest?: MeshLastSuccessfulBuildResource | null;
   meshCapabilities?: MeshCapabilitiesResource | null;
+  meshManifest?: MeshSharedDomainManifestResource | null;
   meshSemantics?: MeshSemanticsResource | null;
   meshSummary?: MeshSummaryResource | null;
   resources?: RibbonResourceInvalidator;
@@ -2375,7 +2378,9 @@ function hasMatchingRunningCommand(
 }
 
 function lastSuccessfulMeshIsStale(context: RibbonBuildContext): boolean {
-  const builtFrom = context.meshBuildLatest?.source_scene_revision;
+  const builtFrom =
+    context.meshManifest?.validated_for_scene_revision ??
+    context.meshBuildLatest?.source_scene_revision;
   const currentScene = context.sessionStatus?.resources.scene_revision;
   return (
     builtFrom !== null &&
@@ -3029,9 +3034,27 @@ function surfaceColorSourceLabel(source: SurfaceColorSource): string {
   );
 }
 
-function surfaceFieldStatus(
+function isStaticReadOnlyMaterialField(
+  quantity: FieldCatalogResource["quantities"][number],
+): boolean {
+  const id = quantity.quantity_id.trim().toLowerCase();
+  if (id.startsWith("mat_")) return true;
+  const record = quantity as {
+    delivery?: { reason_code?: string | null } | null;
+    reason_code?: string | null;
+  };
+  const reasonCode = (
+    record.reason_code ??
+    record.delivery?.reason_code ??
+    ""
+  ).toLowerCase();
+  return reasonCode === "prepared_damping_read_only";
+}
+
+export function surfaceFieldStatus(
   source: SurfaceColorSource,
   status: RibbonSessionStatus | null | undefined,
+  fieldCatalog?: FieldCatalogResource | null,
 ): {
   tone: "success" | "warning" | "danger" | "neutral";
   value: string;
@@ -3047,12 +3070,29 @@ function surfaceFieldStatus(
       ? status.resources.fields_revision
       : 0,
   );
+  if (fieldCatalog) {
+    const hasSpatialField = fieldCatalog.quantities.some(
+      (q) =>
+        Boolean(q.available) &&
+        !isStaticReadOnlyMaterialField(q) &&
+        (q.quantity_id === "m" ||
+          q.quantity_id === "magnetization" ||
+          fieldCatalogQuantitySupportsSpatialVisualization(q)),
+    );
+    if (!hasSpatialField) {
+      return { tone: "warning", value: "none" };
+    }
+    return {
+      tone: "success",
+      value: revision > 0 ? `available r${revision}` : "available",
+    };
+  }
   if (revision > 0) {
     return { tone: "success", value: `available r${revision}` };
   }
   return status
     ? { tone: "warning", value: "none" }
-    : { tone: "neutral", value: "unknown" };
+    : { tone: "neutral", value: "loading" };
 }
 
 function resolveActiveRibbonTargetAndSettings(context: RibbonBuildContext) {
@@ -3270,6 +3310,7 @@ function buildTextureAction(
   const fieldStatus = surfaceFieldStatus(
     settings.surfaceColorSource,
     context.sessionStatus,
+    context.fieldCatalog,
   );
   const patchCommandId = target
     ? RIBBON_VISUALIZATION_PATCH_TARGET_COMMAND
@@ -4602,6 +4643,7 @@ function buildSelectedVisualizationGroup(
   const selectedFieldStatus = surfaceFieldStatus(
     settings?.surfaceColorSource ?? targetDefaults.surfaceColorSource,
     context.sessionStatus,
+    context.fieldCatalog,
   );
   const selectedQuantityId = normalizeQuantityIdOrDefault(
     settings?.activeQuantityId ??

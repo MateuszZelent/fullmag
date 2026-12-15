@@ -797,6 +797,17 @@ async fn publish_geometry_mesh_build_under_transition(
         state.current_live_session_epoch.load(std::sync::atomic::Ordering::Acquire))?;
     let task_scene = snapshot.scene_document.clone()
         .ok_or_else(|| ApiError::not_found("no scene document available for meshing"))?;
+    if task_scene.study.automatic_mesh.is_none() {
+        if let Some(reason) = fullmag_authoring::geometry_blocks_mesh_build(
+            &task_scene,
+            fullmag_authoring::GeometryBackendTarget::Fem,
+        ) {
+            return Err(ApiError::unprocessable_with_code(
+                "GEOMETRY_OBJECT_OUTSIDE_UNIVERSE",
+                reason,
+            ));
+        }
+    }
     let command_id = command.command_id.clone();
     let request_id = command_request_id(headers);
     let mut next_sequence = state.current_control_next_seq.lock().await;
@@ -2670,6 +2681,45 @@ pub(crate) fn scene_per_geometry_mesh_options(
             "object_id".to_string(),
             serde_json::Value::String(object.id.clone()),
         );
+        if !object.name.trim().is_empty() {
+            map.insert(
+                "object_name".to_string(),
+                serde_json::Value::String(object.name.clone()),
+            );
+        }
+        // Normalize ObjectCoreRelaxation (and any per-object size field / operation)
+        // GeometryName aliases from display name or blank to canonical object.id.
+        for list_key in ["size_fields", "operations"] {
+            if let Some(items) = map.get_mut(list_key).and_then(serde_json::Value::as_array_mut) {
+                for item in items {
+                    let is_core_relax = item
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("ObjectCoreRelaxation"));
+                    if let Some(params) = item
+                        .get_mut("params")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        let current_name = params
+                            .get("GeometryName")
+                            .or_else(|| params.get("geometry_name"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if (is_core_relax && current_name.is_empty())
+                            || (!current_name.is_empty()
+                                && !object.name.trim().is_empty()
+                                && current_name == object.name.trim())
+                        {
+                            params.insert(
+                                "GeometryName".to_string(),
+                                serde_json::Value::String(object.id.clone()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         entries.push(value);
     }
 
@@ -4770,7 +4820,10 @@ fn apply_command_intent(
     default_target: RuntimeCommandTarget,
 ) {
     command.target = Some(intent.target.unwrap_or(default_target));
-    command.reason = Some(intent.reason.unwrap_or_else(|| "unspecified".to_string()));
+    command.reason = intent
+        .reason
+        .map(|reason| reason.trim().to_string())
+        .filter(|reason| !reason.is_empty());
     command.precondition = intent.precondition;
     command.client_intent_id = intent.client_intent_id;
     command.requested_at_unix_ms = intent.requested_at_unix_ms;
@@ -5623,5 +5676,85 @@ mod tests {
             .expect_err("legacy and canonical controls must not mix")
             .message
             .contains("cannot be mixed"));
+    }
+
+    #[test]
+    fn mesh_build_command_without_reason_never_stamps_unspecified() {
+        let request: StructuredCommandRequest = serde_json::from_value(serde_json::json!({
+            "kind": "mesh_build"
+        }))
+        .expect("mesh_build request should deserialize");
+        let command = command_from_structured(request, "cmd-mesh-no-reason".to_string(), 456);
+        assert_eq!(
+            command.reason, None,
+            "missing intent.reason must remain None rather than literal 'unspecified'"
+        );
+
+        let blank_request: StructuredCommandRequest = serde_json::from_value(serde_json::json!({
+            "kind": "mesh_build",
+            "reason": "   "
+        }))
+        .expect("blank reason request should deserialize");
+        let blank_command = command_from_structured(blank_request, "cmd-mesh-blank".to_string(), 457);
+        assert_eq!(blank_command.reason, None);
+    }
+
+    #[tokio::test]
+    async fn publish_geometry_mesh_build_rejects_undersized_manual_airbox_with_422() {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().expect("live snapshot");
+            let mut scene: SceneDocument = serde_json::from_value(serde_json::json!({
+                "version": "scene.v2",
+                "study": {
+                    "requested_backend": "fem",
+                    "requested_device": "cpu",
+                    "shared_domain_mesh": { "hmax": "10e-9", "order": 1 },
+                    "universe_mesh": {
+                        "mode": "manual",
+                        "size": [40e-9, 40e-9, 40e-9],
+                        "center": [0.0, 0.0, 0.0]
+                    }
+                },
+                "universe": {
+                    "mode": "manual",
+                    "size": [40e-9, 40e-9, 40e-9],
+                    "center": [0.0, 0.0, 0.0]
+                },
+                "objects": [{
+                    "id": "oversized-box",
+                    "name": "OversizedBox",
+                    "role": "magnet",
+                    "geometry": {
+                        "geometry_kind": "Box",
+                        "geometry_params": { "size": [100e-9, 100e-9, 100e-9] }
+                    },
+                    "material_ref": ""
+                }]
+            }))
+            .expect("undersized manual airbox scene should deserialize");
+            scene.study.automatic_mesh = None;
+            snapshot.scene_document = Some(scene);
+        }
+        let context = crate::capture_current_live_request_context(&state)
+            .await
+            .expect("live request context");
+        let command = new_session_command("cmd-undersized-box".to_string(), "mesh_build", 1000);
+        let headers = HeaderMap::new();
+        let err = publish_geometry_mesh_build_under_transition(
+            Arc::clone(&state),
+            &headers,
+            command,
+            &context,
+        )
+        .await
+        .expect_err("undersized manual airbox must fail upfront before enqueuing mesh_build");
+        assert_eq!(err.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code.as_deref(), Some("GEOMETRY_OBJECT_OUTSIDE_UNIVERSE"));
+        assert!(
+            state.current_command_ledger.lock().await.is_empty(),
+            "rejected undersized airbox build must not enqueue a ledger record"
+        );
     }
 }

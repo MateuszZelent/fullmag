@@ -1028,10 +1028,19 @@ export function InspectorTemplate<TDraft>({
 
             <nav aria-label="Inspector breadcrumb" className="fm-inspector__breadcrumbs">
               <ol className="fm-inspector__breadcrumb-list">
-                {resolvedBreadcrumbs.map((crumb, index) => {
-                  const isLast = index === resolvedBreadcrumbs.length - 1;
+                {resolvedBreadcrumbs.slice(0, -1).map((crumb, index) => {
+                  const isFirst = index === 0;
+                  const hasCollapsibleAncestors = resolvedBreadcrumbs.length > 2;
+                  const isMiddle = hasCollapsibleAncestors && !isFirst;
                   return (
-                    <li key={crumb.id} className="fm-inspector__breadcrumb-item">
+                    <li
+                      key={crumb.id}
+                      className="fm-inspector__breadcrumb-item"
+                      data-breadcrumb-middle={isMiddle ? "true" : undefined}
+                      data-breadcrumb-root={
+                        hasCollapsibleAncestors && isFirst ? "true" : undefined
+                      }
+                    >
                       {index > 0 ? (
                         <ChevronRight
                           aria-hidden="true"
@@ -1039,11 +1048,7 @@ export function InspectorTemplate<TDraft>({
                           size={12}
                         />
                       ) : null}
-                      {isLast ? (
-                        <span aria-current="page" className="fm-inspector__breadcrumb">
-                          {crumb.label}
-                        </span>
-                      ) : crumb.selection ? (
+                      {crumb.selection ? (
                         <button
                           className="fm-inspector__breadcrumb"
                           type="button"
@@ -1057,6 +1062,65 @@ export function InspectorTemplate<TDraft>({
                     </li>
                   );
                 })}
+                {resolvedBreadcrumbs.length > 2 ? (
+                  <li
+                    className="fm-inspector__breadcrumb-item fm-inspector__breadcrumb-ellipsis-item"
+                    data-breadcrumb-ellipsis="true"
+                  >
+                    <ChevronRight
+                      aria-hidden="true"
+                      className="fm-inspector__breadcrumb-separator fm-inspector__breadcrumb-ellipsis-leading-sep"
+                      size={12}
+                    />
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <button
+                          aria-label="Show full breadcrumb path"
+                          className="fm-inspector__breadcrumb fm-inspector__breadcrumb-ellipsis"
+                          type="button"
+                        >
+                          &hellip;
+                        </button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="start">
+                        {resolvedBreadcrumbs.slice(0, -1).map((ancestor) => (
+                          <DropdownMenuItem
+                            key={`collapsed-${ancestor.id}`}
+                            disabled={!ancestor.selection}
+                            onSelect={() => {
+                              if (ancestor.selection) {
+                                handleBreadcrumbSelect(ancestor.selection);
+                              }
+                            }}
+                          >
+                            {ancestor.label}
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </li>
+                ) : null}
+                {resolvedBreadcrumbs.length > 0 ? (() => {
+                  const lastCrumb = resolvedBreadcrumbs[resolvedBreadcrumbs.length - 1]!;
+                  return (
+                    <li
+                      key={lastCrumb.id}
+                      className="fm-inspector__breadcrumb-item"
+                      data-breadcrumb-current="true"
+                    >
+                      {resolvedBreadcrumbs.length > 1 ? (
+                        <ChevronRight
+                          aria-hidden="true"
+                          className="fm-inspector__breadcrumb-separator"
+                          size={12}
+                        />
+                      ) : null}
+                      <span aria-current="page" className="fm-inspector__breadcrumb">
+                        {lastCrumb.label}
+                      </span>
+                    </li>
+                  );
+                })() : null}
               </ol>
             </nav>
 
@@ -1194,7 +1258,14 @@ export function InspectorTemplate<TDraft>({
                   }}
                 />
               ) : (
-                <h2 className="fm-inspector__title">{spec.identity.title(draft)}</h2>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <h2 className="fm-inspector__title">{spec.identity.title(draft)}</h2>
+                  </TooltipTrigger>
+                  <TooltipContent align="start" aria-hidden="true" side="bottom">
+                    {spec.identity.title(draft)}
+                  </TooltipContent>
+                </Tooltip>
               )}
 
               <div className="fm-inspector__subtitle">

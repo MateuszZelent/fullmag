@@ -6091,15 +6091,26 @@ pub(crate) fn plan_fem(
 
     // Phase-0C: enforce P1-only constraint for magnetic-only lanes; v2
     // magnetoelastic FEM additionally allows P2 (order=2, Tet10 + B-bar/SRI).
+    let mesh_has_p2_cells = mesh
+        .cells
+        .types
+        .iter()
+        .any(|cell_type| matches!(cell_type, fullmag_ir::FemCellTypeIR::Tet10));
     let allow_order_2_mechanics =
         crate::mechanics::problem_has_v2_mechanics(problem) && fem_hints.order == 2;
-    if fem_hints.order != 1 && !allow_order_2_mechanics {
+    if (fem_hints.order != 1 || mesh_has_p2_cells) && !allow_order_2_mechanics {
+        let reported_order = if fem_hints.order != 1 {
+            fem_hints.order
+        } else {
+            2
+        };
         return Err(PlanError {
             reasons: vec![format!(
-                "FEM backend currently supports only first-order (P1) elements \
-                 (fe_order = 1). Requested fe_order = {}. Higher-order support is \
-                 planned but not yet implemented.",
-                fem_hints.order,
+                "Second-order (P2 / Tet10) meshes are supported for meshing and quality inspection, \
+                 but this FEM micromagnetic solver stage currently requires first-order (P1) elements \
+                 (fe_order = 1). Requested fe_order = {}. Switch FEM polynomial order to P1 (1) and rebuild \
+                 the mesh before running the solver.",
+                reported_order,
             )],
         });
     }
@@ -8343,16 +8354,27 @@ fn plan_fem_eigen_with_mechanics_proxy(
     }
 
     // Phase-0C: enforce P1-only constraint (eigen path), allowing P2 for coupled mechanics.
+    let mesh_has_p2_cells = mesh
+        .cells
+        .types
+        .iter()
+        .any(|cell_type| matches!(cell_type, fullmag_ir::FemCellTypeIR::Tet10));
     let allow_order_2_mechanics = (*include_mechanics || allow_coupled_mechanics_proxy)
         && crate::mechanics::problem_has_v2_mechanics(problem)
         && fem_hints.order == 2;
-    if fem_hints.order != 1 && !allow_order_2_mechanics {
+    if (fem_hints.order != 1 || mesh_has_p2_cells) && !allow_order_2_mechanics {
+        let reported_order = if fem_hints.order != 1 {
+            fem_hints.order
+        } else {
+            2
+        };
         return Err(PlanError {
             reasons: vec![format!(
-                "FEM backend currently supports only first-order (P1) elements \
-                 (fe_order = 1). Requested fe_order = {}. Higher-order support is \
-                 planned but not yet implemented.",
-                fem_hints.order,
+                "Second-order (P2 / Tet10) meshes are supported for meshing and quality inspection, \
+                 but this FEM micromagnetic solver stage currently requires first-order (P1) elements \
+                 (fe_order = 1). Requested fe_order = {}. Switch FEM polynomial order to P1 (1) and rebuild \
+                 the mesh before running the solver.",
+                reported_order,
             )],
         });
     }
@@ -9300,5 +9322,83 @@ fn selected_frequency_response_periodic_pair_ids(plan: &FemFrequencyResponsePlan
             .collect()
     } else {
         requested_pair_ids.into_iter().map(str::to_string).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2_tet10_mesh_rejected_with_clear_message_by_p1_relax_solver() {
+        let mut problem = ProblemIR::bootstrap_example();
+        problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
+        let tet10_mesh = fullmag_ir::MeshIR {
+            mesh_name: "p2_test".to_string(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [10e-9, 0.0, 0.0],
+                [0.0, 10e-9, 0.0],
+                [0.0, 0.0, 10e-9],
+                [5e-9, 0.0, 0.0],
+                [5e-9, 5e-9, 0.0],
+                [0.0, 5e-9, 0.0],
+                [0.0, 0.0, 5e-9],
+                [5e-9, 0.0, 5e-9],
+                [0.0, 5e-9, 5e-9],
+            ],
+            cells: fullmag_ir::FemConnectivityIR {
+                types: vec![fullmag_ir::FemCellTypeIR::Tet10],
+                offsets: vec![0, 10],
+                nodes: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                global_ordinals: vec![0],
+                mesh_parts: vec![fullmag_ir::FemCellMeshPartIR::Magnetic],
+            },
+            element_markers: vec![1],
+            facets: fullmag_ir::FemFacetConnectivityIR {
+                types: vec![fullmag_ir::FemFacetTypeIR::Tri6],
+                roles: vec![fullmag_ir::FemFacetRoleIR::Exterior],
+                offsets: vec![0, 6],
+                nodes: vec![0, 1, 2, 4, 5, 6],
+                global_ordinals: vec![0],
+            },
+            boundary_markers: vec![1],
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        let geom_name = problem.geometry.entries[0].name().to_string();
+        problem.geometry_assets = Some(fullmag_ir::GeometryAssetsIR {
+            fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
+                mesh_source: None,
+                mesh: Some(tet10_mesh),
+                region_markers: vec![fullmag_ir::FemDomainRegionMarkerIR {
+                    geometry_name: geom_name,
+                    marker: 1,
+                }],
+                object_region_markers: Vec::new(),
+                build_report: None,
+            }),
+            ..Default::default()
+        });
+        problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
+            fdm: None,
+            fem: Some(fullmag_ir::FemHintsIR {
+                gpu_bb_preconditioner: None,
+                order: 2,
+                hmax: 10e-9,
+                mesh: None,
+                demag_solver_policy: None,
+            }),
+            hybrid: None,
+        });
+
+        let err = crate::plan(&problem)
+            .expect_err("P2 Tet10 mesh must be rejected by P1-only FEM relax solver");
+        let combined = err.reasons.join(" | ");
+        assert!(
+            combined.contains("P2") && combined.contains("P1"),
+            "expected clear P2/P1 solver rejection message, got: {combined}"
+        );
     }
 }

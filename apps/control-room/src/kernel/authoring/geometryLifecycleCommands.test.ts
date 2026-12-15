@@ -287,4 +287,38 @@ describe("geometry lifecycle command adapters", () => {
     expect(detail).not.toHaveBeenCalled();
   });
 
+  it("completes when allowSameMeshRevision is true even if resource_invalidations is empty (B3-3)", async () => {
+    const detail = vi.fn().mockResolvedValue({
+      command_id: "cmd-idempotent",
+      status: "completed",
+      completion_status: "completed",
+      resource_invalidations: [],
+    });
+    const result = await awaitMeshCommandTerminal({ detail } as never, "cmd-idempotent", {
+      allowSameMeshRevision: true,
+      baseMeshRevision: 7,
+      pollDelaysMs: [0],
+    });
+    expect(result).toMatchObject({ commandId: "cmd-idempotent", status: "completed" });
+  });
+
+  it("treats HTTP 404 on command detail as terminal cancelled and avoids raw 'unknown' on disconnect (B3-3)", async () => {
+    const notFoundError = Object.assign(new Error("Command not found"), { status: 404 });
+    const detail404 = vi.fn().mockRejectedValue(notFoundError);
+    expect(
+      await awaitMeshCommandTerminal({ detail: detail404 } as never, "cmd-evicted", {
+        pollDelaysMs: [0],
+      }),
+    ).toMatchObject({ commandId: "cmd-evicted", status: "cancelled" });
+
+    const detailOffline = vi.fn().mockRejectedValue(new Error("socket closed"));
+    const offlineResult = await awaitMeshCommandTerminal(
+      { detail: detailOffline } as never,
+      "cmd-offline-copy",
+      { pollDelaysMs: [0] },
+    );
+    expect(offlineResult.status).toBe("pending");
+    expect(offlineResult.message?.toLowerCase()).not.toContain("unknown");
+  });
+
 });

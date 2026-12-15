@@ -764,6 +764,33 @@ fn mixed_p1_feature_capabilities(
             "mesh.topology.mixed_p1.v2.disconnected_bodies".to_string(),
             feature_capability(mesh_status, v2_mesh_reason, V2_MESH_SCOPE),
         ),
+        (
+            "mesh.swept.hex".to_string(),
+            FeatureCapability {
+                status: mesh_status,
+                reason: match fem_engine {
+                    Some(FemEngine::CpuNative | FemEngine::NativeGpu) => {
+                        "Implemented for conforming pure hex8 and mixed hex8/pyramid5/tet4 shared-domain meshing on axis-aligned Box geometries.".to_string()
+                    }
+                    None => FDM_REASON.to_string(),
+                },
+                scope: "conforming pure hex8 / mixed pyramid-tet on axis-aligned Box".to_string(),
+                supported_layer_counts: vec![1, 2, 3],
+            },
+        ),
+        (
+            "mesh.order.p2".to_string(),
+            feature_capability(
+                mesh_status,
+                match fem_engine {
+                    Some(FemEngine::CpuNative | FemEngine::NativeGpu) => {
+                        "Implemented for second-order P2 (Tet10/Tri6) meshing, topology streaming, and quality inspection; P1-only FEM micromagnetic solvers reject P2 meshes with a clear error."
+                    }
+                    None => FDM_REASON,
+                },
+                "P2 quadratic Tet10/Tri6 meshing and quality inspection; P1-only FEM solvers reject explicitly",
+            ),
+        ),
     ]);
     for id in MIXED_P1_MESH_FEATURE_CAPABILITY_IDS {
         features
@@ -1758,7 +1785,7 @@ mod tests {
             let capabilities =
                 capabilities_for_fdm_engine(engine, FdmCapabilityProfile::SingleGrid);
 
-            assert_eq!(capabilities.feature_capabilities.len(), 10);
+            assert_eq!(capabilities.feature_capabilities.len(), 12);
             assert!(MIXED_P1_FEATURE_CAPABILITY_IDS.iter().all(|id| {
                 capabilities.feature_capabilities[*id].status
                     == FeatureCapabilityStatus::Unsupported
@@ -1792,13 +1819,13 @@ mod tests {
             (FemEngine::NativeGpu, "fem.gpu.exchange_demag.mixed_p1"),
         ] {
             let capabilities = capabilities_for_fem_engine(engine);
-            assert_eq!(capabilities.feature_capabilities.len(), 10);
+            assert_eq!(capabilities.feature_capabilities.len(), 12);
 
             let encoded = serde_json::to_value(capabilities).expect("serialize capabilities");
             let features = encoded["feature_capabilities"]
                 .as_object()
                 .expect("feature capabilities serialize as an object");
-            assert_eq!(features.len(), 10);
+            assert_eq!(features.len(), 12);
             assert_eq!(features["mesh.topology.mixed_p1"]["status"], "implemented");
             assert_eq!(features[operator_id]["status"], "implemented");
             for id in MIXED_P1_FEATURE_CAPABILITY_IDS {
@@ -2550,5 +2577,38 @@ mod tensor_projection_capability_tests {
         assert_eq!(caps.engine_id, RuntimeEngineId::FemNativeGpu);
         assert!(caps.supported_terms.iter().any(|t| t == "exchange"));
         assert!(scratch_authoring_capabilities("fem", "gpu", "single").is_none());
+    }
+
+    #[test]
+    fn fem_engine_advertises_swept_prism_swept_hex_and_p2_capabilities() {
+        for engine in [FemEngine::CpuNative, FemEngine::NativeGpu] {
+            let caps = capabilities_for_fem_engine(engine);
+            assert_eq!(
+                caps.feature_capabilities["mesh.swept.prism"].status,
+                FeatureCapabilityStatus::Implemented
+            );
+            assert_eq!(
+                caps.feature_capabilities["mesh.swept.hex"].status,
+                FeatureCapabilityStatus::Implemented
+            );
+            assert_eq!(
+                caps.feature_capabilities["mesh.swept.hex"].supported_layer_counts,
+                vec![1, 2, 3]
+            );
+            assert_eq!(
+                caps.feature_capabilities["mesh.order.p2"].status,
+                FeatureCapabilityStatus::Implemented
+            );
+        }
+        let scratch = scratch_authoring_capabilities("fem", "cpu", "double")
+            .expect("FEM CPU double scratch capabilities");
+        assert_eq!(
+            scratch.feature_capabilities["mesh.swept.hex"].status,
+            FeatureCapabilityStatus::Implemented
+        );
+        assert_eq!(
+            scratch.feature_capabilities["mesh.order.p2"].status,
+            FeatureCapabilityStatus::Implemented
+        );
     }
 }

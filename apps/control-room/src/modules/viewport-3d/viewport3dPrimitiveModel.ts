@@ -709,7 +709,8 @@ function objectMeshState(
 function manifestSceneRevision(
   manifest: MeshSharedDomainManifestResource | null | undefined,
 ): number | null {
-  const revision = manifest?.source_scene_revision;
+  const revision =
+    manifest?.validated_for_scene_revision ?? manifest?.source_scene_revision;
   return typeof revision === "number" && Number.isFinite(revision)
     ? revision
     : null;

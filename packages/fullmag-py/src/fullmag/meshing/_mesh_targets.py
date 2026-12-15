@@ -805,6 +805,7 @@ class SharedDomainBuildReport:
     mixed_layer_topology_certificate_v2: dict[str, object] | None = None
     mixed_layer_topology_certificate_v3: dict[str, object] | None = None
     pure_prism_topology_certificate: dict[str, object] | None = None
+    element_counts_by_type: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize to a plain-dict form suitable for JSON / IR embedding."""
@@ -884,6 +885,11 @@ class SharedDomainBuildReport:
                 dict(self.pure_prism_topology_certificate)
                 if self.pure_prism_topology_certificate is not None
                 else None
+            ),
+            **(
+                {"element_counts_by_type": dict(self.element_counts_by_type)}
+                if self.element_counts_by_type
+                else {}
             ),
         }
 

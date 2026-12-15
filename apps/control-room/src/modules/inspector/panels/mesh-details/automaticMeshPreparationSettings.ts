@@ -379,6 +379,22 @@ export function buildAutomaticMeshToggleMergePatch({
     };
     patch.universe = mirrorPatch;
     studyPatch.universe_mesh = mirrorPatch;
+    // MO-4: clear stale manual study.mesh_defaults AND study.shared_domain_mesh
+    // sizing overrides so /meshing/policies/shared-domain, MeshRootSpec,
+    // SharedDomainMeshSpec, and MeshBuildDialog never display stale manual hmax
+    // alongside active automatic mesh preparation.
+    const existingMeshDefaults = asRecord(study.mesh_defaults);
+    studyPatch.mesh_defaults = {
+      ...(existingMeshDefaults ?? {}),
+      hmax: null,
+      maximum_element_size: null,
+    };
+    const existingSharedDomainMesh = asRecord(study.shared_domain_mesh);
+    studyPatch.shared_domain_mesh = {
+      ...(existingSharedDomainMesh ?? {}),
+      hmax: null,
+      maximum_element_size: null,
+    };
     return patch;
   }
 

@@ -219,6 +219,25 @@ describe("MeshJobsPanel", () => {
     expect(html).toContain("Last build error");
     expect(html).toContain("Gmsh failed on self-intersecting face");
     expect(html).toContain("View in Problems");
+
+    // R2-VISUAL-1: when activeStatus is HTTP "ready" alongside lastBuildError, badge must show "failed" instead of contradicting "ready"
+    const failedWithReadyHttp = renderToStaticMarkup(
+      <MeshJobsPanelView
+        activeStatus="ready"
+        historyCount={0}
+        onOpenProblems={() => {}}
+        model={{
+          ...sampleMeshModel,
+          activeTitle: "No active mesh build",
+          historyRows: [],
+          lastBuildError: "Gmsh failed on self-intersecting face",
+          phaseRows: [],
+        }}
+      />,
+    );
+    expect(failedWithReadyHttp).toContain('data-tone="danger"');
+    expect(failedWithReadyHttp).toContain(">failed<");
+    expect(failedWithReadyHttp).not.toContain(">ready<");
   });
 
   it("renders a Cancel build action when an active build can be cancelled", async () => {
@@ -453,6 +472,47 @@ describe("ProblemsPanelView", () => {
       expect(writeText).toHaveBeenCalledTimes(1);
       expect(writeText.mock.calls[0]?.[0]).toContain("THIN_FEATURE");
       expect(writeText.mock.calls[0]?.[0]).toContain("Projection gaps:");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
+  it("hides Run-only elapsed clock and headline when Mesh builds view is active so narrow toolbars never clip left characters (R-UI-6)", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          <RunProgressView
+            model={{ ...activeRunModel, endedAtMs: 5_000 }}
+            renderMeshPanel={() => <div data-testid="mesh-stub">Mesh builds body</div>}
+          />,
+        );
+      });
+
+      // On Run view: headline, focus, progress, and elapsed clock are visible
+      expect(container.querySelector(".fm-run-progress__headline")).not.toBeNull();
+      expect(container.querySelector(".fm-run-progress__clock")).not.toBeNull();
+
+      // Switch to Mesh builds view: Run-only left telemetry hides cleanly, Copy summary keeps aria-label
+      const meshToggle = container.querySelector<HTMLButtonElement>(
+        ".fm-run-progress__mesh-toggle",
+      );
+      await act(async () => meshToggle?.click());
+
+      expect(container.querySelector(".fm-run-progress__headline")).toBeNull();
+      expect(container.querySelector(".fm-run-progress__focus")).toBeNull();
+      expect(container.querySelector(".fm-run-progress__overall")).toBeNull();
+      expect(container.querySelector(".fm-run-progress__clock")).toBeNull();
+      expect(
+        container
+          .querySelector(".fm-run-progress__copy-summary")
+          ?.getAttribute("aria-label"),
+      ).toBe("Copy summary");
     } finally {
       await act(async () => root.unmount());
       dom.restore();

@@ -771,7 +771,7 @@ describe("ribbon structure", () => {
 
     expect(source).toContain("--fm-ribbon-action-width");
     expect(source).toContain("-webkit-line-clamp: 2");
-    expect(source).toContain("overflow-wrap: anywhere");
+    expect(source).toContain("overflow-wrap: normal");
     expect(source).toContain(".fm-ribbon-group::before");
   });
 
@@ -6352,5 +6352,50 @@ describe("Ribbon explicit Target Context & routing", () => {
       commandId: "viewport-3d.trim-set-box-bound",
     });
     expect(resetAllNode).toMatchObject({ commandId: "viewport-3d.trim-reset" });
+  });
+
+  it("does not mark Ribbon Build Mesh actions stale when manifest.validated_for_scene_revision matches scene_revision (MO-11a)", () => {
+    const baseContext = createVisualizationRibbonContext({}).context;
+    const sharedStatus = {
+      capabilities: {
+        active_lane: {
+          authored: { discretization: "fem" },
+          resolved: { discretization: "fem" },
+        },
+      },
+      discretization: "fem",
+      resources: { mesh_revision: 12, scene_revision: 28 },
+    } as never;
+
+    const currentContent = buildRibbonTabContent("mesh", {
+      ...baseContext,
+      meshBuildLatest: { source_scene_revision: 25 } as never,
+      meshManifest: {
+        revision: 12,
+        source_scene_revision: 25,
+        validated_for_scene_revision: 28,
+      } as never,
+      sessionStatus: sharedStatus,
+    });
+    const buildSharedCurrent = currentContent?.groups
+      .flatMap((group) => group.actions)
+      .find((action) => action.commandId === "mesh.build-shared-domain");
+    expect(buildSharedCurrent).toBeDefined();
+    expect(buildSharedCurrent?.status).not.toBe("stale");
+
+    const staleContent = buildRibbonTabContent("mesh", {
+      ...baseContext,
+      meshBuildLatest: { source_scene_revision: 25 } as never,
+      meshManifest: {
+        revision: 12,
+        source_scene_revision: 25,
+        validated_for_scene_revision: 25,
+      } as never,
+      sessionStatus: sharedStatus,
+    });
+    const buildSharedStale = staleContent?.groups
+      .flatMap((group) => group.actions)
+      .find((action) => action.commandId === "mesh.build-shared-domain");
+    expect(buildSharedStale?.status).toBe("stale");
   });
 });

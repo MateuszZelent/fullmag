@@ -726,6 +726,16 @@ fn accepted_preparation_recovery_error(
     {
         return None;
     }
+    if let (Some(failed_rev), Some(current_rev)) = (
+        startup
+            .get("scene_revision")
+            .and_then(serde_json::Value::as_u64),
+        snapshot.scene_document.as_ref().map(|scene| scene.revision),
+    ) {
+        if current_rev > failed_rev {
+            return None;
+        }
+    }
     let run_id = snapshot
         .run
         .as_ref()
@@ -1616,12 +1626,51 @@ fn accepted_preparation_failure_metadata(
             "status": "failed",
             "run_id": run_id,
             "step_ids": step_ids,
+            "scene_revision": snapshot.scene_document.as_ref().map(|scene| scene.revision),
             "preparation_status": "failed",
             "preparation_error_code": preparation_error.code.clone(),
             "preparation_error": preparation_error.message.clone(),
         }),
     );
     metadata
+}
+
+/// Clears any latched preparation-failure state so a newer scene edit, mesh
+/// rebuild, or explicit runtime restore unblocks `Prepare` and `Compute`.
+pub(crate) fn clear_accepted_preparation_failure(snapshot: &mut SessionStateResponse) {
+    if let Some(metadata) = snapshot.metadata.as_mut() {
+        if let Some(object) = metadata.as_object_mut() {
+            if object
+                .get("accepted_preparation")
+                .and_then(|record| record.get("preparation_status"))
+                .and_then(serde_json::Value::as_str)
+                == Some("failed")
+            {
+                object.remove("accepted_preparation");
+            }
+            if let Some(startup) = object
+                .get_mut("docker_startup")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                if startup
+                    .get("preparation_status")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("failed")
+                {
+                    startup.remove("preparation_status");
+                    startup.remove("preparation_error_code");
+                    startup.remove("preparation_error");
+                }
+            }
+        }
+    }
+    if snapshot
+        .simulation_preparation
+        .as_ref()
+        .is_some_and(|prep| prep.status == "failed")
+    {
+        snapshot.simulation_preparation = None;
+    }
 }
 
 async fn publish_preparation_failure_realtime(
@@ -2231,17 +2280,17 @@ fn resolve_applied_script_execution(
     let Some(applied) = applied_script else {
         return Ok(AppliedScriptResolution::None);
     };
+    if applied.generated_canonical {
+        // Untouched Fullmag-generated starter/canonical script is strictly a
+        // projection of SceneDocument (never user-edited Python). Compute uses
+        // the canonical SceneDocument directly so it never raises a spurious
+        // 409 script_scene_unpatched_conflict when behind and never bypasses
+        // live CAS mesh reuse via ExecuteDirectly when synchronized.
+        return Ok(AppliedScriptResolution::None);
+    }
 
     let revision_mismatch = applied.scene_revision != scene.revision;
     if applied.unpatched_scene_drift || revision_mismatch {
-        if applied.generated_canonical {
-            // Untouched Fullmag-generated starter/canonical script fell behind
-            // GUI authoring (e.g. while physics was incomplete or before the
-            // frontend auto-sync finished). Because the user never applied custom
-            // Python, Compute uses the canonical SceneDocument directly instead
-            // of raising a spurious 409 script_scene_unpatched_conflict.
-            return Ok(AppliedScriptResolution::None);
-        }
         let drift_reason = match (applied.unpatched_scene_drift, revision_mismatch) {
             (true, true) => format!(
                 "unpatched_scene_drift=true and applied scene_revision {} != current scene revision {}",
@@ -7826,6 +7875,100 @@ study.stages.add_run(until=1e-12)
         assert_eq!(
             held_supersession_wait_timeout_from_raw(Some("22500")),
             std::time::Duration::from_millis(22_500),
+        );
+    }
+
+    #[test]
+    fn failed_preparation_clears_when_scene_updates_or_mesh_rebuilds() {
+        let request = serde_json::from_value(json!({"session_id": "b5-2-recovery"})).unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let mut scene = fullmag_authoring::SceneDocument::default();
+        scene.revision = 10;
+        snapshot.scene_document = Some(scene.clone());
+
+        let err = AcceptedLiveStudyPreparationError {
+            code: "execution_intent_conflict".to_string(),
+            message: "GPU resources contradict runtime_selection.device=cpu".to_string(),
+        };
+        snapshot.metadata = Some(
+            accepted_preparation_failure_metadata(&snapshot, "run-failed-1", &["step-1".into()], &err)
+                .into(),
+        );
+        assert!(
+            accepted_preparation_recovery_error(&snapshot).is_some(),
+            "preparation failure at same scene_revision should report recovery error"
+        );
+
+        // Advancing scene_revision immediately supersedes the stale preparation failure.
+        scene.revision = 11;
+        snapshot.scene_document = Some(scene);
+        assert!(
+            accepted_preparation_recovery_error(&snapshot).is_none(),
+            "advancing scene_revision must unblock Compute/Prepare from older failed preparation"
+        );
+
+        // Explicit clear_accepted_preparation_failure (called on scene commit & mesh rebuild) removes latched metadata.
+        clear_accepted_preparation_failure(&mut snapshot);
+        assert!(
+            snapshot
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("accepted_preparation"))
+                .is_none(),
+            "clear_accepted_preparation_failure must remove latched accepted_preparation metadata"
+        );
+    }
+
+    #[test]
+    fn mo11b_synced_generated_canonical_script_returns_none_while_user_applied_executes_directly() {
+        let mut scene = fullmag_authoring::SceneDocument::default();
+        scene.revision = 13;
+        let source = "import fullmag as fm\n".to_string();
+        let source_sha256 = crate::script::sha256_hex(source.as_bytes());
+        let workspace_root = PathBuf::from("/tmp/mo11b-addendum-9e");
+        let script_path = workspace_root.join("scene_document.py");
+
+        let mut applied = crate::types::AppliedScriptSnapshot {
+            source,
+            source_sha256,
+            disk_sha256_at_apply: None,
+            scene_revision: 13,
+            bindings: Vec::new(),
+            runtime_trace: Vec::new(),
+            unpatched_scene_drift: false,
+            dependency_fingerprints: BTreeMap::new(),
+            generated_canonical: true,
+            generated_scene_sha256: None,
+        };
+
+        let synced_generated = resolve_applied_script_execution(
+            Some(&applied),
+            &scene,
+            Some(&script_path),
+            None,
+            &workspace_root,
+            false,
+        )
+        .expect("synchronized generated_canonical script should resolve cleanly");
+        assert!(
+            matches!(synced_generated, AppliedScriptResolution::None),
+            "synchronized auto-generated scene_document.py (generated_canonical=true) must return AppliedScriptResolution::None so Compute uses canonical SceneDocument and CAS mesh reuse"
+        );
+
+        // User-applied script (generated_canonical=false) at the same synced revision keeps verbatim ADR 0091 Option 1A ExecuteDirectly.
+        applied.generated_canonical = false;
+        let user_applied = resolve_applied_script_execution(
+            Some(&applied),
+            &scene,
+            Some(&script_path),
+            None,
+            &workspace_root,
+            false,
+        )
+        .expect("synchronized user-applied script should resolve cleanly");
+        assert!(
+            matches!(user_applied, AppliedScriptResolution::ExecuteDirectly { .. }),
+            "explicit user-applied script (generated_canonical=false) must continue returning AppliedScriptResolution::ExecuteDirectly"
         );
     }
 }

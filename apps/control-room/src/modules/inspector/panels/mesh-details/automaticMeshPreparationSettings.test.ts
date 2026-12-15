@@ -409,4 +409,42 @@ describe("automatic mesh toggle scene patch", () => {
       custom: "preserved",
     });
   });
+
+  it("clears stale manual study.mesh_defaults and study.shared_domain_mesh sizing overrides when enabling automatic mesh (MO-4)", () => {
+    const scene = {
+      ...manualScene,
+      study: {
+        ...manualScene.study,
+        mesh_defaults: {
+          hmax: 18e-9,
+          maximum_element_size: 18e-9,
+          growth_rate: 1.4,
+        },
+        shared_domain_mesh: {
+          hmax: "18e-9",
+          maximum_element_size: 18e-9,
+          order: 1,
+        },
+      },
+    };
+    const patch = buildAutomaticMeshToggleMergePatch({
+      approvedExtent: { size: [36e-9, 24e-9, 24e-9], center: [0, 0, 0] },
+      bodyId: undefined,
+      enabled: true,
+      scene,
+      prepared: null,
+    });
+    expect(patch.study).toMatchObject({
+      mesh_defaults: {
+        growth_rate: 1.4,
+        hmax: null,
+        maximum_element_size: null,
+      },
+      shared_domain_mesh: {
+        hmax: null,
+        maximum_element_size: null,
+        order: 1,
+      },
+    });
+  });
 });

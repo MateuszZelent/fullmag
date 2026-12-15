@@ -7972,6 +7972,515 @@ def generate_pure_prism_box_airbox_mesh(
         gmsh.finalize()
 
 
+def generate_swept_hex_shared_domain_mesh(
+    size: tuple[float, float, float],
+    hmax: float,
+    n_layers: int,
+    *,
+    airbox: AirboxOptions | None = None,
+    thin_axis: int = 2,
+    order: int = 1,
+    distribution: str = DISTRIBUTION_FIXED,
+    element_ratio: float = 1.0,
+    symmetric: bool = False,
+    transition_policy: str = "pure_hex",
+    options: MeshOptions | None = None,
+    geometry_name: str | None = None,
+    requested_direction: str | None = None,
+    center: tuple[float, float, float] | None = None,
+) -> MeshData:
+    """Generate a conforming swept hexahedral (hex8) Box mesh with optional airbox.
+
+    Supports two airbox modes:
+    - ``transition_policy == "pure_hex"`` (default): 3x3 structured transfinite
+      recombined quad base plane extruded in 3 sequential bands -> 100% pure
+      ``hex8`` cells and ``quad4`` facets across the entire shared domain.
+    - ``transition_policy == "pyramid_to_tetrahedra"``: structured transfinite
+      recombined ``hex8`` magnetic Box (``quad4`` interface faces) surrounded by
+      a Delaunay 3D airbox with automatic ``pyramid5`` transition cells on every
+      magnetic quad face and ``tet4`` outer airbox.
+    """
+    del geometry_name
+    opts = options or MeshOptions()
+    if requested_direction is None:
+        requested_direction = opts.sweep_direction
+    if requested_direction not in (None, "auto", "x", "y", "z"):
+        raise ValueError(
+            "requested sweep direction must be one of 'auto', 'x', 'y', or 'z'"
+        )
+    if requested_direction in _SWEEP_AXIS_INDEX:
+        thin_axis = _SWEEP_AXIS_INDEX[requested_direction]
+    n_layers = int(n_layers)
+    order = int(order)
+    thin_axis = int(thin_axis)
+    if n_layers < 1:
+        raise ValueError("swept_hex meshing requires n_layers >= 1")
+    if order != 1:
+        raise ValueError(f"swept_hex meshing supports order=1; requested order={order}")
+    if thin_axis not in (0, 1, 2):
+        raise ValueError("thin_axis must be one of 0 (x), 1 (y), or 2 (z)")
+    resolved_policy = (transition_policy or "pure_hex").strip().lower()
+    if resolved_policy not in {"pure_hex", "pyramid_to_tetrahedra"}:
+        raise ValueError(
+            f"swept_hex supports transition_policy 'pure_hex' or 'pyramid_to_tetrahedra'; got {resolved_policy!r}"
+        )
+
+    sx, sy, sz = (float(value) for value in size)
+    for index, value in enumerate((sx, sy, sz)):
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"size[{index}] must be finite and positive")
+    hmax = float(hmax)
+    if not math.isfinite(hmax) or hmax <= 0.0:
+        raise ValueError("hmax must be finite and positive")
+
+    body_size = np.asarray([sx, sy, sz], dtype=np.float64)
+    body_center = (
+        np.zeros(3, dtype=np.float64)
+        if center is None
+        else np.asarray([float(c) for c in center], dtype=np.float64)
+    )
+    body_min = body_center - 0.5 * body_size
+    body_max = body_center + 0.5 * body_size
+
+    w_axis = thin_axis
+    u_axis = (w_axis + 1) % 3
+    v_axis = (w_axis + 2) % 3
+    l_u = float(body_size[u_axis])
+    l_v = float(body_size[v_axis])
+    l_w = float(body_size[w_axis])
+
+    n_u_nodes = max(2, int(math.ceil(l_u / hmax)) + 1)
+    n_v_nodes = max(2, int(math.ceil(l_v / hmax)) + 1)
+
+    layer_fracs = _compute_layer_heights(
+        n_layers,
+        l_w,
+        distribution=distribution or DISTRIBUTION_FIXED,
+        element_ratio=float(element_ratio) if element_ratio is not None else 1.0,
+        symmetric=bool(symmetric),
+    )
+    mag_cum_heights: list[float] = []
+    acc = 0.0
+    for frac in layer_fracs:
+        acc += frac
+        mag_cum_heights.append(min(1.0, acc))
+    mag_cum_heights[-1] = 1.0
+
+    def _to_3d(u_val: float, v_val: float, w_val: float) -> tuple[float, float, float]:
+        coords = [0.0, 0.0, 0.0]
+        coords[u_axis] = u_val
+        coords[v_axis] = v_val
+        coords[w_axis] = w_val
+        return (coords[0], coords[1], coords[2])
+
+    def _vec_w(delta_w: float) -> tuple[float, float, float]:
+        vec = [0.0, 0.0, 0.0]
+        vec[w_axis] = delta_w
+        return (vec[0], vec[1], vec[2])
+
+    scale = 1.0 / max(float(np.max(body_size)), 1.0e-12)
+    gmsh = _import_gmsh()
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("General.NumThreads", 1)
+        gmsh.model.add("fullmag_swept_hex")
+
+        if airbox is None:
+            # Body-only structured hex8 Box
+            u0, u1 = float(body_min[u_axis]) * scale, float(body_max[u_axis]) * scale
+            v0, v1 = float(body_min[v_axis]) * scale, float(body_max[v_axis]) * scale
+            w0 = float(body_min[w_axis]) * scale
+            h_sc = hmax * scale
+            pts = [
+                gmsh.model.geo.addPoint(*_to_3d(u0, v0, w0), h_sc),
+                gmsh.model.geo.addPoint(*_to_3d(u1, v0, w0), h_sc),
+                gmsh.model.geo.addPoint(*_to_3d(u1, v1, w0), h_sc),
+                gmsh.model.geo.addPoint(*_to_3d(u0, v1, w0), h_sc),
+            ]
+            lines = [
+                gmsh.model.geo.addLine(pts[i], pts[(i + 1) % 4])
+                for i in range(4)
+            ]
+            cl = gmsh.model.geo.addCurveLoop(lines)
+            s_base = gmsh.model.geo.addPlaneSurface([cl])
+            gmsh.model.geo.mesh.setTransfiniteCurve(lines[0], n_u_nodes)
+            gmsh.model.geo.mesh.setTransfiniteCurve(lines[2], n_u_nodes)
+            gmsh.model.geo.mesh.setTransfiniteCurve(lines[1], n_v_nodes)
+            gmsh.model.geo.mesh.setTransfiniteCurve(lines[3], n_v_nodes)
+            gmsh.model.geo.mesh.setTransfiniteSurface(s_base)
+            gmsh.model.geo.mesh.setRecombine(2, s_base)
+            ext = gmsh.model.geo.extrude(
+                [(2, s_base)],
+                *_vec_w(l_w * scale),
+                numElements=[1] * n_layers,
+                heights=mag_cum_heights,
+                recombine=True,
+            )
+            gmsh.model.geo.synchronize()
+            v_mag = [int(t) for d, t in ext if int(d) == 3][0]
+            gmsh.model.addPhysicalGroup(3, [v_mag], tag=1)
+            gmsh.model.setPhysicalName(3, 1, "magnetic")
+            outer_surfs = sorted(
+                {
+                    abs(int(t))
+                    for d, t in gmsh.model.getBoundary([(3, v_mag)], combined=True, oriented=False)
+                    if int(d) == 2
+                }
+            )
+            gmsh.model.addPhysicalGroup(2, outer_surfs, tag=1)
+            gmsh.model.setPhysicalName(2, 1, "outer_boundary")
+            gmsh.option.setNumber("Mesh.ElementOrder", 1)
+            gmsh.option.setNumber("Mesh.RandomFactor", 0.0)
+            with _GmshProgressLogger(gmsh):
+                gmsh.model.mesh.generate(3)
+            quality, per_domain_quality = (
+                _extract_quality_metrics(gmsh, opts) if opts.compute_quality else (None, None)
+            )
+            quality = _quality_volumes_in_si(quality, scale)
+            if per_domain_quality is not None:
+                per_domain_quality = {
+                    m: _quality_volumes_in_si(r, scale) for m, r in per_domain_quality.items()
+                }
+            raw = _extract_mesh_data(
+                gmsh,
+                quality=quality,
+                has_physical_groups=True,
+                per_domain_quality=per_domain_quality,
+            )
+            mesh = _dc_replace(raw, nodes=np.asarray(raw.nodes, dtype=np.float64) / scale)
+            mesh = mesh.oriented_copy()
+            mesh.validate_strict(require_positive_orientation=True)
+            return mesh
+
+        if str(airbox.shape).strip().lower() != "bbox":
+            raise ValueError("swept_hex shared-domain meshing supports only a bbox airbox")
+        outer_boundary_marker = int(airbox.boundary_marker)
+        if outer_boundary_marker < 1 or outer_boundary_marker == MIXED_INTERFACE_MARKER:
+            raise ValueError(
+                "swept_hex interface and outer boundary markers must be positive and distinct"
+            )
+        outer_size = (
+            body_size * float(airbox.padding_factor)
+            if airbox.size is None
+            else np.asarray(airbox.size, dtype=np.float64)
+        )
+        airbox_center = (
+            body_center
+            if airbox.center is None
+            else np.asarray(airbox.center, dtype=np.float64)
+        )
+        air_min = airbox_center - 0.5 * outer_size
+        air_max = airbox_center + 0.5 * outer_size
+        containment_tol = np.finfo(np.float64).eps * max(1.0, float(np.max(outer_size)))
+        if np.any(body_min <= air_min + containment_tol) or np.any(
+            body_max >= air_max - containment_tol
+        ):
+            raise ValueError("swept_hex shared-domain airbox must strictly contain the magnetic Box")
+
+        scale = 1.0 / max(float(np.max(outer_size)), 1.0e-12)
+        dw_film = l_w / n_layers
+        raw_growth = float(airbox.grading_ratio)
+        growth_rate = max(raw_growth if math.isfinite(raw_growth) and raw_growth > 0.0 else 1.3, 1.25)
+        h_air = (
+            float(airbox.maximum_element_size)
+            if airbox.maximum_element_size is not None and float(airbox.maximum_element_size) > 0.0
+            else max(hmax, dw_film) * (growth_rate**2)
+        )
+
+        if resolved_policy == "pure_hex":
+            # 3x3 transfinite recombined quad base plane extruded in 3 sequential bands.
+            h_w_inner = min(dw_film, h_air)
+            h_w_outer = max(h_w_inner, h_air)
+            all_levels = _box_airbox_layer_levels(
+                float(body_min[w_axis]),
+                float(body_max[w_axis]),
+                float(air_min[w_axis]),
+                float(air_max[w_axis]),
+                n_layers,
+                h_inner=h_w_inner,
+                h_outer=h_w_outer,
+                growth=growth_rate,
+            )
+            w_tol = 1.0e-12 * max(float(outer_size[w_axis]), 1.0e-12)
+            lower_levels = [z for z in all_levels if z < float(body_min[w_axis]) - w_tol]
+            upper_levels = [z for z in all_levels if z > float(body_max[w_axis]) + w_tol]
+            n_lower = max(1, len(lower_levels))
+            n_upper = max(1, len(upper_levels))
+            h_lower = float(body_min[w_axis] - air_min[w_axis])
+            h_upper = float(air_max[w_axis] - body_max[w_axis])
+            lower_edges = [*lower_levels, float(body_min[w_axis])]
+            lower_cum = [(z - float(air_min[w_axis])) / h_lower for z in lower_edges[1:]]
+            lower_cum[-1] = 1.0
+            upper_edges = [float(body_max[w_axis]), *upper_levels]
+            upper_cum = [(z - float(body_max[w_axis])) / h_upper for z in upper_edges[1:]]
+            upper_cum[-1] = 1.0
+
+            u_vals = [
+                float(air_min[u_axis]) * scale,
+                float(body_min[u_axis]) * scale,
+                float(body_max[u_axis]) * scale,
+                float(air_max[u_axis]) * scale,
+            ]
+            v_vals = [
+                float(air_min[v_axis]) * scale,
+                float(body_min[v_axis]) * scale,
+                float(body_max[v_axis]) * scale,
+                float(air_max[v_axis]) * scale,
+            ]
+            w0_sc = float(air_min[w_axis]) * scale
+
+            def _air_seg_nodes(span_m: float) -> int:
+                return max(3, min(16, int(math.ceil(span_m / max(h_air, hmax))) + 2))
+
+            nu_segs = [
+                _air_seg_nodes(float(body_min[u_axis] - air_min[u_axis])),
+                n_u_nodes,
+                _air_seg_nodes(float(air_max[u_axis] - body_max[u_axis])),
+            ]
+            nv_segs = [
+                _air_seg_nodes(float(body_min[v_axis] - air_min[v_axis])),
+                n_v_nodes,
+                _air_seg_nodes(float(air_max[v_axis] - body_max[v_axis])),
+            ]
+
+            grid_pts: list[list[int]] = []
+            for j in range(4):
+                row: list[int] = []
+                for i in range(4):
+                    row.append(
+                        int(gmsh.model.geo.addPoint(*_to_3d(u_vals[i], v_vals[j], w0_sc), hmax * scale))
+                    )
+                grid_pts.append(row)
+
+            h_lines: list[list[int]] = []
+            for j in range(4):
+                lrow: list[int] = []
+                for i in range(3):
+                    line_id = int(gmsh.model.geo.addLine(grid_pts[j][i], grid_pts[j][i + 1]))
+                    if i == 0:
+                        gmsh.model.geo.mesh.setTransfiniteCurve(line_id, nu_segs[i], coef=1.0 / growth_rate)
+                    elif i == 2:
+                        gmsh.model.geo.mesh.setTransfiniteCurve(line_id, nu_segs[i], coef=growth_rate)
+                    else:
+                        gmsh.model.geo.mesh.setTransfiniteCurve(line_id, nu_segs[i])
+                    lrow.append(line_id)
+                h_lines.append(lrow)
+
+            v_lines: list[list[int]] = []
+            for j in range(3):
+                vrow: list[int] = []
+                for i in range(4):
+                    line_id = int(gmsh.model.geo.addLine(grid_pts[j][i], grid_pts[j + 1][i]))
+                    if j == 0:
+                        gmsh.model.geo.mesh.setTransfiniteCurve(line_id, nv_segs[j], coef=1.0 / growth_rate)
+                    elif j == 2:
+                        gmsh.model.geo.mesh.setTransfiniteCurve(line_id, nv_segs[j], coef=growth_rate)
+                    else:
+                        gmsh.model.geo.mesh.setTransfiniteCurve(line_id, nv_segs[j])
+                    vrow.append(line_id)
+                v_lines.append(vrow)
+
+            base_surfs: list[int] = []
+            for j in range(3):
+                for i in range(3):
+                    cl = gmsh.model.geo.addCurveLoop(
+                        [h_lines[j][i], v_lines[j][i + 1], -h_lines[j + 1][i], -v_lines[j][i]]
+                    )
+                    surf = int(gmsh.model.geo.addPlaneSurface([cl]))
+                    gmsh.model.geo.mesh.setTransfiniteSurface(surf)
+                    gmsh.model.geo.mesh.setRecombine(2, surf)
+                    base_surfs.append(surf)
+
+            def _extrude_grid(
+                surfs: list[int], delta_w: float, num_elems: list[int], cum_h: list[float]
+            ) -> tuple[list[int], list[int]]:
+                vols: list[int] = []
+                tops: list[int] = []
+                for surf in surfs:
+                    res = gmsh.model.geo.extrude(
+                        [(2, surf)],
+                        *_vec_w(delta_w),
+                        numElements=num_elems,
+                        heights=cum_h,
+                        recombine=True,
+                    )
+                    # Gmsh extrude returns [(2, top_surf), (3, vol), (2, side)...]
+                    tops.append(int(res[0][1]))
+                    vols.append(int(res[1][1]))
+                return vols, tops
+
+            vols_band1, tops_band1 = _extrude_grid(base_surfs, h_lower * scale, [1] * n_lower, lower_cum)
+            vols_band2, tops_band2 = _extrude_grid(tops_band1, l_w * scale, [1] * n_layers, mag_cum_heights)
+            vols_band3, _tops_band3 = _extrude_grid(tops_band2, h_upper * scale, [1] * n_upper, upper_cum)
+            gmsh.model.geo.synchronize()
+
+            # Center patch index in 3x3 grid is j=1, i=1 => 1*3 + 1 = 4
+            v_mag = vols_band2[4]
+            magnetic_volumes = [v_mag]
+            air_volumes = [
+                *vols_band1,
+                *(v for idx, v in enumerate(vols_band2) if idx != 4),
+                *vols_band3,
+            ]
+        else:
+            # Mixed hex8 (magnetic) + pyramid5 (interface transition) + tet4 (airbox)
+            u0, u1 = float(body_min[u_axis]) * scale, float(body_max[u_axis]) * scale
+            v0, v1 = float(body_min[v_axis]) * scale, float(body_max[v_axis]) * scale
+            w_bot = float(body_min[w_axis]) * scale
+            h_sc = hmax * scale
+            pts = [
+                gmsh.model.geo.addPoint(*_to_3d(u0, v0, w_bot), h_sc),
+                gmsh.model.geo.addPoint(*_to_3d(u1, v0, w_bot), h_sc),
+                gmsh.model.geo.addPoint(*_to_3d(u1, v1, w_bot), h_sc),
+                gmsh.model.geo.addPoint(*_to_3d(u0, v1, w_bot), h_sc),
+            ]
+            lines = [gmsh.model.geo.addLine(pts[i], pts[(i + 1) % 4]) for i in range(4)]
+            cl_in = gmsh.model.geo.addCurveLoop(lines)
+            s_in = gmsh.model.geo.addPlaneSurface([cl_in])
+            gmsh.model.geo.mesh.setTransfiniteCurve(lines[0], n_u_nodes)
+            gmsh.model.geo.mesh.setTransfiniteCurve(lines[2], n_u_nodes)
+            gmsh.model.geo.mesh.setTransfiniteCurve(lines[1], n_v_nodes)
+            gmsh.model.geo.mesh.setTransfiniteCurve(lines[3], n_v_nodes)
+            gmsh.model.geo.mesh.setTransfiniteSurface(s_in)
+            gmsh.model.geo.mesh.setRecombine(2, s_in)
+            ext = gmsh.model.geo.extrude(
+                [(2, s_in)],
+                *_vec_w(l_w * scale),
+                numElements=[1] * n_layers,
+                heights=mag_cum_heights,
+                recombine=True,
+            )
+            gmsh.model.geo.synchronize()
+            v_mag = [int(t) for d, t in ext if int(d) == 3][0]
+            inner_surfs = sorted(
+                {
+                    abs(int(t))
+                    for d, t in gmsh.model.getBoundary([(3, v_mag)], combined=True, oriented=False)
+                    if int(d) == 2
+                }
+            )
+            au0, au1 = float(air_min[u_axis]) * scale, float(air_max[u_axis]) * scale
+            av0, av1 = float(air_min[v_axis]) * scale, float(air_max[v_axis]) * scale
+            aw0, aw1 = float(air_min[w_axis]) * scale, float(air_max[w_axis]) * scale
+            h_air_sc = h_air * scale
+            ap = [
+                gmsh.model.geo.addPoint(*_to_3d(au0, av0, aw0), h_air_sc),
+                gmsh.model.geo.addPoint(*_to_3d(au1, av0, aw0), h_air_sc),
+                gmsh.model.geo.addPoint(*_to_3d(au1, av1, aw0), h_air_sc),
+                gmsh.model.geo.addPoint(*_to_3d(au0, av1, aw0), h_air_sc),
+                gmsh.model.geo.addPoint(*_to_3d(au0, av0, aw1), h_air_sc),
+                gmsh.model.geo.addPoint(*_to_3d(au1, av0, aw1), h_air_sc),
+                gmsh.model.geo.addPoint(*_to_3d(au1, av1, aw1), h_air_sc),
+                gmsh.model.geo.addPoint(*_to_3d(au0, av1, aw1), h_air_sc),
+            ]
+            al = [
+                gmsh.model.geo.addLine(ap[0], ap[1]), gmsh.model.geo.addLine(ap[1], ap[2]),
+                gmsh.model.geo.addLine(ap[2], ap[3]), gmsh.model.geo.addLine(ap[3], ap[0]),
+                gmsh.model.geo.addLine(ap[4], ap[5]), gmsh.model.geo.addLine(ap[5], ap[6]),
+                gmsh.model.geo.addLine(ap[6], ap[7]), gmsh.model.geo.addLine(ap[7], ap[4]),
+                gmsh.model.geo.addLine(ap[0], ap[4]), gmsh.model.geo.addLine(ap[1], ap[5]),
+                gmsh.model.geo.addLine(ap[2], ap[6]), gmsh.model.geo.addLine(ap[3], ap[7]),
+            ]
+            asurfs = [
+                gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([al[0], al[1], al[2], al[3]])]),
+                gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([al[4], al[5], al[6], al[7]])]),
+                gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([al[0], al[9], -al[4], -al[8]])]),
+                gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([al[1], al[10], -al[5], -al[9]])]),
+                gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([al[2], al[11], -al[6], -al[10]])]),
+                gmsh.model.geo.addPlaneSurface([gmsh.model.geo.addCurveLoop([al[3], al[8], -al[7], -al[11]])]),
+            ]
+            sl_out = gmsh.model.geo.addSurfaceLoop(asurfs)
+            sl_in = gmsh.model.geo.addSurfaceLoop(inner_surfs)
+            v_air = int(gmsh.model.geo.addVolume([sl_out, sl_in]))
+            gmsh.model.geo.synchronize()
+            magnetic_volumes = [v_mag]
+            air_volumes = [v_air]
+
+        gmsh.model.addPhysicalGroup(3, magnetic_volumes, tag=1)
+        gmsh.model.setPhysicalName(3, 1, "magnetic")
+        gmsh.model.addPhysicalGroup(3, air_volumes, tag=2)
+        gmsh.model.setPhysicalName(3, 2, "air")
+
+        interface_surfaces = sorted(
+            {
+                abs(int(tag))
+                for dim, tag in gmsh.model.getBoundary(
+                    [(3, v) for v in magnetic_volumes], combined=True, oriented=False
+                )
+                if int(dim) == 2
+            }
+        )
+        outer_surfaces = sorted(
+            {
+                abs(int(tag))
+                for dim, tag in gmsh.model.getBoundary(
+                    [(3, v) for v in (*magnetic_volumes, *air_volumes)],
+                    combined=True,
+                    oriented=False,
+                )
+                if int(dim) == 2
+            }
+        )
+        gmsh.model.addPhysicalGroup(2, interface_surfaces, tag=MIXED_INTERFACE_MARKER)
+        gmsh.model.setPhysicalName(2, MIXED_INTERFACE_MARKER, "mag_air_interface")
+        gmsh.model.addPhysicalGroup(2, outer_surfaces, tag=outer_boundary_marker)
+        gmsh.model.setPhysicalName(2, outer_boundary_marker, "outer_boundary")
+
+        gmsh.option.setNumber("Mesh.Algorithm", int(opts.algorithm_2d))
+        gmsh.option.setNumber("Mesh.Algorithm3D", 1)
+        gmsh.option.setNumber("Mesh.ElementOrder", 1)
+        gmsh.option.setNumber("Mesh.RandomFactor", 0.0)
+        gmsh.option.setNumber("Mesh.CharacteristicLengthMax", h_air * scale)
+
+        with _GmshProgressLogger(gmsh):
+            gmsh.model.mesh.generate(3)
+
+        quality, per_domain_quality = (
+            _extract_quality_metrics(gmsh, opts) if opts.compute_quality else (None, None)
+        )
+        quality = _quality_volumes_in_si(quality, scale)
+        if per_domain_quality is not None:
+            per_domain_quality = {
+                marker: _quality_volumes_in_si(report, scale)
+                for marker, report in per_domain_quality.items()
+            }
+        raw_mesh = _extract_mesh_data(
+            gmsh,
+            quality=quality,
+            has_physical_groups=True,
+            per_domain_quality=per_domain_quality,
+            boundary_role_markers=(MIXED_INTERFACE_MARKER, outer_boundary_marker),
+        )
+        cell_mesh_parts = _gmsh_cell_parts_in_extraction_order(
+            gmsh,
+            {"magnetic": magnetic_volumes, "far_air": air_volumes},
+        )
+        mesh = MeshData(
+            nodes=np.asarray(raw_mesh.nodes, dtype=np.float64) / scale,
+            vertex_identity=raw_mesh.vertex_identity,
+            cell_types=raw_mesh.cell_types,
+            cell_offsets=raw_mesh.cell_offsets,
+            cell_nodes=raw_mesh.cell_nodes,
+            element_markers=raw_mesh.element_markers,
+            facet_types=raw_mesh.facet_types,
+            facet_roles=raw_mesh.facet_roles,
+            facet_offsets=raw_mesh.facet_offsets,
+            facet_nodes=raw_mesh.facet_nodes,
+            boundary_markers=raw_mesh.boundary_markers,
+            cell_global_ordinals=raw_mesh.cell_global_ordinals,
+            facet_global_ordinals=raw_mesh.facet_global_ordinals,
+            cell_mesh_parts=cell_mesh_parts,
+            quality=raw_mesh.quality,
+            per_domain_quality=raw_mesh.per_domain_quality,
+        )
+        mesh = mesh.oriented_copy()
+        mesh.validate_strict(require_positive_orientation=True)
+        return mesh
+    finally:
+        gmsh.finalize()
+
+
 # ---------------------------------------------------------------------------
 # Prism/hex → tet splitting (for MeshData compat with tet-only solver)
 # ---------------------------------------------------------------------------
@@ -9614,8 +10123,26 @@ def generate_swept_mesh(
     """Dispatch swept mesh generation based on geometry type."""
     _reject_unresolved_sweep_selectors(options)
     if options is not None and options.mesh_strategy == SWEEP_STRATEGY_HEX:
-        raise ValueError(
-            "explicit swept_hex realization is not implemented in the body-only prism path"
+        inner_hex, _offset_hex = _unwrap_translated_geometry(geometry)
+        if not isinstance(inner_hex, Box):
+            raise ValueError(
+                "swept_hex requires an axis-aligned Box geometry; "
+                "use free_tetrahedral for curved CSG or imported STL geometries."
+            )
+        dims = tuple(float(v) for v in inner_hex.size)
+        default_thin_axis = int(np.argmin(np.asarray(dims, dtype=np.float64)))
+        return generate_swept_hex_shared_domain_mesh(
+            dims,
+            hmax=hmax,
+            n_layers=n_layers,
+            airbox=airbox,
+            thin_axis=default_thin_axis,
+            order=order,
+            distribution=distribution,
+            element_ratio=element_ratio,
+            symmetric=symmetric,
+            options=options,
+            geometry_name=geometry.geometry_name,
         )
     inner, offset = _unwrap_translated_geometry(geometry)
     if (

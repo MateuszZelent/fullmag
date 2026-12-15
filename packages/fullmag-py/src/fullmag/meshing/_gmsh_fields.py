@@ -196,12 +196,10 @@ def _apply_mesh_options(
         else hmax
     )
     gmsh.option.setNumber("Mesh.CharacteristicLengthMax", effective_hmax)
-    # The exported mesh asset is intentionally first-order topology.
-    # Higher-order FEM lives in the solver space (`fe_order`), not in the
-    # geometric mesh connectivity. Generating quadratic Gmsh elements here
-    # introduces mid-edge nodes that are not part of our MeshIR contract and
-    # has produced unstable/degenerate tetrahedra for imported STL cases.
-    gmsh.option.setNumber("Mesh.ElementOrder", 1)
+    resolved_order = int(order) if order is not None else 1
+    if resolved_order not in (1, 2):
+        raise ValueError(f"unsupported FEM mesh element order: {resolved_order} (expected 1 or 2)")
+    gmsh.option.setNumber("Mesh.ElementOrder", resolved_order)
     gmsh.option.setNumber("Mesh.Algorithm", opts.algorithm_2d)
     gmsh.option.setNumber("Mesh.Algorithm3D", algorithm_3d)
     gmsh.option.setNumber("Mesh.RandomSeed", 1)
@@ -302,6 +300,7 @@ def _apply_mesh_options(
                 set(opts.boundary_layer_target_curve_tags or []) | set(selected_curve_tags)
             ),
             hscale=hscale,
+            far_size=effective_hmax,
         )
         boundary_layer_result = result.to_report_dict()
         if result.field_id is not None and result.status == "degraded":
@@ -361,13 +360,71 @@ def _apply_mesh_options(
     )
 
 
+def _ensure_consistent_mesh_order(gmsh: Any, element_order: int) -> None:
+    """Re-promote 2D facets and 3D cells together if a P1 pass downgraded dim 3."""
+    if element_order < 2:
+        return
+    try:
+        dim2_types = {int(t) for t in gmsh.model.mesh.getElementTypes(2)}
+        dim3_types = {int(t) for t in gmsh.model.mesh.getElementTypes(3)}
+    except Exception:  # noqa: BLE001
+        return
+    # Gmsh element type codes: 2=tri3, 4=tet4, 9=tri6, 11=tet10.
+    # Running P1 optimizers (such as Netgen) on a P2 mesh can downgrade 3D
+    # tet10 -> tet4 while leaving 2D boundary facets as tri6, breaking facet
+    # adjacency matching. Demoting to order 1 and re-promoting restores both.
+    if element_order == 2 and (
+        4 in dim3_types
+        or 2 in dim2_types
+        or (9 in dim2_types and 11 not in dim3_types)
+    ):
+        gmsh.model.mesh.setOrder(1)
+        gmsh.model.mesh.setOrder(2)
+
+
 def _apply_post_mesh_options(gmsh: Any, opts: MeshOptions) -> None:
     """Apply post-generation options (optimization passes)."""
-    if opts.optimize is not None:
-        method = opts.optimize
-        niter = opts.optimize_iters
-        emit_progress(f"Gmsh: optimizing mesh (method={method!r}, iters={niter})")
+    try:
+        element_order = int(round(float(gmsh.option.getNumber("Mesh.ElementOrder"))))
+    except Exception:  # noqa: BLE001
+        element_order = 1
+    if opts.optimize is None:
+        _ensure_consistent_mesh_order(gmsh, element_order)
+        return
+    method = opts.optimize
+    niter = opts.optimize_iters
+    if method == "HighOrder" and element_order < 2:
+        emit_progress(
+            "Gmsh: HighOrder optimizer requires P2 (order=2); skipping on P1 mesh — use Netgen for P1 topological optimization"
+        )
+        return
+    if element_order >= 2:
+        if method == "HighOrder":
+            emit_progress(
+                f"Gmsh: optimizing P{element_order} mesh (P1 'Netgen' pre-pass -> setOrder({element_order}) -> 'HighOrder', iters={niter})"
+            )
+            try:
+                gmsh.model.mesh.setOrder(1)
+                gmsh.model.mesh.optimize("Netgen", niter=max(1, min(niter, 2)))
+            except Exception:  # noqa: BLE001
+                pass
+            gmsh.model.mesh.setOrder(element_order)
+            gmsh.model.mesh.optimize("HighOrder", niter=niter)
+            _ensure_consistent_mesh_order(gmsh, element_order)
+            return
+        # P1 topological/smoothing optimizers (Netgen, Gmsh, Relocate3D, etc.)
+        # must run at order 1 so dim-3 cells and dim-2 facets are promoted back
+        # to consistent P2 (tet10 + tri6) afterward.
+        emit_progress(
+            f"Gmsh: optimizing P{element_order} mesh (setOrder(1) -> method={method!r}, iters={niter} -> setOrder({element_order}))"
+        )
+        gmsh.model.mesh.setOrder(1)
         gmsh.model.mesh.optimize(method, niter=niter)
+        gmsh.model.mesh.setOrder(element_order)
+        _ensure_consistent_mesh_order(gmsh, element_order)
+        return
+    emit_progress(f"Gmsh: optimizing mesh (method={method!r}, iters={niter})")
+    gmsh.model.mesh.optimize(method, niter=niter)
 
 
 def _add_narrow_region_field(
@@ -710,19 +767,26 @@ def _add_boundary_layer_field(
     target_surface_tags: Sequence[int] | None = None,
     target_curve_tags: Sequence[int] | None = None,
     hscale: float = 1.0,
+    far_size: float | None = None,
 ) -> BoundaryLayerResult:
-    """Add a Gmsh BoundaryLayer field for prismatic near-wall extrusion.
+    """Add a boundary-layer near-wall refinement field.
 
     Uses explicit target surfaces/curves as the seeding boundary.  A missing
     target selector is ignored instead of silently applying to the whole model.
+    Gmsh's native ``BoundaryLayer`` field is 2D-only and crashes ``generate(3)``
+    when 3D volumes are present; on 3D solid models this helper builds a graded
+    ``Distance`` + ``Threshold`` near-wall background size field instead and
+    reports ``status="degraded"`` so ``_apply_mesh_options`` composes it cleanly.
 
     Args:
         gmsh: Active Gmsh Python module.
         count: Number of boundary-layer element layers.
-        thickness: Target first-layer thickness in mesh units (after *hscale*
-            is already applied to coordinates).
+        thickness: Target first-layer thickness in SI meters (scaled by *hscale*
+            into active Gmsh coordinates).
         stretching: Growth ratio between successive layers (e.g. 1.2–1.5).
         hscale: Coordinate scale factor (1 for SI meshes; SCALE for µm meshes).
+        far_size: Outer background size in active Gmsh coordinates so the 3D
+            threshold relaxes cleanly back to the domain mesh target.
 
     Returns:
         Boundary-layer realization status and the created field ID, if any.
@@ -744,6 +808,45 @@ def _add_boundary_layer_field(
         )
 
     h_first = float(thickness) * hscale
+    ratio = float(stretching) if stretching > 0.0 else 1.2
+    try:
+        has_3d_volumes = bool(gmsh.model.getEntities(3))
+    except Exception:  # noqa: BLE001
+        has_3d_volumes = False
+
+    if has_3d_volumes:
+        # Gmsh's native BoundaryLayer field supports 2D meshes only ("Only 2D
+        # Boundary Layers are supported"). Realize 3D near-wall grading via a
+        # localized Distance + Threshold background field.
+        dist_fid = gmsh.model.mesh.field.add("Distance")
+        if surf_tags:
+            gmsh.model.mesh.field.setNumbers(dist_fid, "SurfacesList", surf_tags)
+        if curve_tags:
+            gmsh.model.mesh.field.setNumbers(dist_fid, "CurvesList", curve_tags)
+        gmsh.model.mesh.field.setNumber(dist_fid, "Sampling", 40)
+
+        total_thickness = h_first * sum(ratio**k for k in range(int(count)))
+        dist_max = max(total_thickness, h_first * max(int(count), 1))
+        outer_size = max(
+            float(far_size) if (far_size is not None and float(far_size) > 0.0) else 0.0,
+            h_first * (ratio ** int(count)),
+            h_first * 1.5,
+        )
+        thresh_fid = gmsh.model.mesh.field.add("Threshold")
+        gmsh.model.mesh.field.setNumber(thresh_fid, "InField", dist_fid)
+        gmsh.model.mesh.field.setNumber(thresh_fid, "SizeMin", h_first)
+        gmsh.model.mesh.field.setNumber(thresh_fid, "SizeMax", outer_size)
+        gmsh.model.mesh.field.setNumber(thresh_fid, "DistMin", 0.0)
+        gmsh.model.mesh.field.setNumber(thresh_fid, "DistMax", dist_max)
+        return BoundaryLayerResult(
+            field_id=thresh_fid,
+            status="degraded",
+            reason=(
+                "Gmsh native BoundaryLayer is 2D-only; realized as 3D graded "
+                "Distance+Threshold near-wall background size field"
+            ),
+        )
+
     fid = gmsh.model.mesh.field.add("BoundaryLayer")
     if surf_tags:
         try:
@@ -765,7 +868,7 @@ def _add_boundary_layer_field(
         gmsh.model.mesh.field.setNumbers(fid, "CurvesList", curve_tags)
     gmsh.model.mesh.field.setNumber(fid, "hwall_n", h_first)
     gmsh.model.mesh.field.setNumber(fid, "thickness", h_first)
-    gmsh.model.mesh.field.setNumber(fid, "ratio", float(stretching) if stretching > 0.0 else 1.2)
+    gmsh.model.mesh.field.setNumber(fid, "ratio", ratio)
     gmsh.model.mesh.field.setNumber(fid, "NbLayers", int(count))
     try:
         gmsh.model.mesh.field.setAsBoundaryLayer(fid)

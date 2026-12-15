@@ -534,7 +534,7 @@ describe("MeshRootSpec W5 regressions", () => {
     expect(mocks.sessionStatusRefetch).toHaveBeenCalled();
   });
 
-  it("requires explicit AlertDialog confirmation before rebuilding an already-materialized FEM mesh", async () => {
+  it("uses single-modal MeshBuildDialog flow directly when rebuilding an already-materialized FEM mesh (no redundant AlertDialog)", async () => {
     mocks.discretization = "fem";
     mocks.manifest = {
       mesh_id: "mesh-1",
@@ -572,31 +572,53 @@ describe("MeshRootSpec W5 regressions", () => {
       rebuildBtn!.click();
     });
 
-    // Must NOT have executed yet — confirmation dialog must be open
-    expect(mocks.executeCommand).not.toHaveBeenCalled();
-    const dialog = findElement(
-      document.body as never,
-      (el) => el.getAttribute("role") === "alertdialog",
-      "alertdialog",
-    );
-    expect(dialog).not.toBeNull();
+    // Must NOT open a redundant AlertDialog before MeshBuildDialog
+    const redundantDialog = harness.container.querySelector('[role="alertdialog"]');
+    expect(redundantDialog).toBeNull();
 
-    // Confirm rebuild inside AlertDialog
-    const confirmBtn = findElement(
-      dialog,
-      (el) =>
-        el.tagName === "BUTTON" &&
-        Boolean(el.textContent?.includes("Rebuild Shared-Domain Mesh")),
-      "confirm-rebuild-button",
-    );
-    expect(confirmBtn).not.toBeNull();
-    await act(async () => {
-      confirmBtn.click();
-    });
-
+    // Must immediately invoke mesh.build-shared-domain so MeshBuildDialog serves as the single modal
     expect(mocks.executeCommand).toHaveBeenCalledWith(
       "mesh.build-shared-domain",
       expect.objectContaining({ sourceDetail: "mesh.root.footer" }),
     );
+  });
+
+  it("shows Ready with zero stale notice when validated_for_scene_revision matches scene revision after Study stage edits (MO-11a)", async () => {
+    mocks.discretization = "fem";
+    mocks.scene = {
+      ...mocks.scene,
+      revision: 28,
+      scene_revision: 28,
+    };
+    mocks.manifest = {
+      mesh_id: "mesh-auto-25",
+      source_scene_revision: 25,
+      validated_for_scene_revision: 28,
+      topology_counts: { element_count: 59372, node_count: 10360 },
+    };
+
+    await act(async () => {
+      harness.root.render(
+        createElement(
+          InspectorEditSessionProvider,
+          null,
+          createElement(MeshRootInspectorSpecPanel, {
+            selection: {
+              kind: "mesh.root",
+              label: "Mesh",
+              moduleSource: "explorer",
+              nodeId: "model:mesh",
+              objectId: null,
+              ref: null,
+            },
+          }),
+        ),
+      );
+    });
+
+    const text = harness.container.textContent ?? "";
+    expect(text).toContain("Ready");
+    expect(text).not.toContain("Shared-domain mesh is stale");
+    expect(text).not.toContain("Geometry or mesh policy changed since scene revision 25");
   });
 });

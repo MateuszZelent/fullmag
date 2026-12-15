@@ -15,6 +15,7 @@ import {
 import type { MeshEditorCapabilityModel } from "@/shared/domain/mesh/meshEditorCapabilityModel";
 import type { MeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
 import type {
+  MeshQualityHeatmapMetricId,
   MeshQualityHistogramBin,
   MeshQualityMetric,
   MeshQualityStatistics,
@@ -70,11 +71,30 @@ function histogramTotal(histogram: readonly MeshQualityHistogramBin[]): number |
   return total > 0 ? total : null;
 }
 
+function isHeatmapMetricId(
+  id: MeshQualityMetric["id"],
+): id is MeshQualityHeatmapMetricId {
+  return id === "gamma" || id === "sicn";
+}
+
+function isUpperBoundedMetric(id: MeshQualityMetric["id"]): boolean {
+  return id === "aspect_ratio";
+}
+
 function estimateBelowThresholdCount(metric: MeshQualityMetric): number | null {
   const threshold = metric.threshold;
   if (threshold === null) return null;
+  const upperBounded = isUpperBoundedMetric(metric.id);
   const count = metric.histogram.reduce((sum, bin) => {
     if (bin.lo === null || bin.hi === null) return sum;
+    if (upperBounded) {
+      if (bin.lo >= threshold) return sum + bin.count;
+      if (bin.hi <= threshold) return sum;
+      const width = bin.hi - bin.lo;
+      if (width <= 0) return sum;
+      const overlap = (bin.hi - threshold) / width;
+      return sum + Math.round(bin.count * Math.max(0, Math.min(1, overlap)));
+    }
     if (bin.hi <= threshold) return sum + bin.count;
     if (bin.lo >= threshold) return sum;
     const width = bin.hi - bin.lo;
@@ -123,13 +143,17 @@ function formatDistributionScalar(
 function buildMetricHistogramOption(metric: MeshQualityMetric) {
   return (palette: ResolvedChartThemePalette) => {
     const threshold = metric.threshold;
+    const upperBounded = isUpperBoundedMetric(metric.id);
     const labels = metric.histogram.map((bin) => bin.label);
     const values = metric.histogram.map((bin) => {
-      const below =
-        threshold !== null && bin.hi !== null && bin.hi <= threshold;
+      const violates =
+        threshold !== null &&
+        (upperBounded
+          ? bin.lo !== null && bin.lo >= threshold
+          : bin.hi !== null && bin.hi <= threshold);
       return {
         itemStyle: {
-          color: below ? palette.danger : palette.accent,
+          color: violates ? palette.danger : palette.accent,
         },
         value: bin.count,
       };
@@ -197,15 +221,47 @@ function buildSizeDistributionOption(distribution: MeshSizeDistribution) {
   });
 }
 
+export interface QualityCellFamilyCounts {
+  hex8?: number;
+  prism6?: number;
+  pyramid5?: number;
+  tet4?: number;
+  tet10?: number;
+}
+
+function formatCellFamilyBreakdown(
+  counts: QualityCellFamilyCounts | undefined,
+): string | null {
+  if (!counts) return null;
+  const parts: string[] = [];
+  if ((counts.hex8 ?? 0) > 0) parts.push(`${counts.hex8!.toLocaleString("en-US")} hex8`);
+  if ((counts.prism6 ?? 0) > 0) parts.push(`${counts.prism6!.toLocaleString("en-US")} prism6`);
+  if ((counts.pyramid5 ?? 0) > 0) {
+    parts.push(`${counts.pyramid5!.toLocaleString("en-US")} pyramid5`);
+  }
+  if ((counts.tet10 ?? 0) > 0) parts.push(`${counts.tet10!.toLocaleString("en-US")} tet10`);
+  if ((counts.tet4 ?? 0) > 0) parts.push(`${counts.tet4!.toLocaleString("en-US")} tet4`);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function QualityGatesSpecView({
+  cellFamilyCounts,
   checks,
   gates,
+  isMixedTopology = true,
   mixedCertificate,
 }: {
-  checks: readonly { id: string; status: "pass" | "warn" | "failed"; value: string }[];
+  cellFamilyCounts?: QualityCellFamilyCounts;
+  checks: readonly { id: string; status: "pass" | "warn" | "failed" | "pending"; value: string }[];
   gates: readonly MixedCertificateFamilyGate[];
+  isMixedTopology?: boolean;
   mixedCertificate: MixedCertificateQualityPresentation;
 }): ReactNode {
+  const pureTetMixedCertificateNotApplicable =
+    !isMixedTopology && mixedCertificate.status === "unavailable";
+  const sweptMixedGlobalGatesGovern =
+    isMixedTopology && mixedCertificate.status === "unavailable";
+  const cellFamilyBreakdown = formatCellFamilyBreakdown(cellFamilyCounts);
   return (
     <div className="fm-inspector-stack">
       {checks.length > 0 ? (
@@ -243,17 +299,35 @@ export function QualityGatesSpecView({
           <strong>Mixed certificate quality</strong>
           <Badge
             variant={
-              mixedCertificate.status === "valid"
-                ? "success"
-                : mixedCertificate.status === "rejected"
-                  ? "danger"
-                  : "warning"
+              pureTetMixedCertificateNotApplicable
+                ? "default"
+                : sweptMixedGlobalGatesGovern
+                  ? "accent"
+                  : mixedCertificate.status === "valid"
+                    ? "success"
+                    : mixedCertificate.status === "rejected"
+                      ? "danger"
+                      : "warning"
             }
           >
-            {sanitizeMeshDisplayText(mixedCertificate.status, "pending")}
+            {pureTetMixedCertificateNotApplicable
+              ? "Not applicable"
+              : sweptMixedGlobalGatesGovern
+                ? "Global gates"
+                : sanitizeMeshDisplayText(mixedCertificate.status, "pending")}
           </Badge>
         </div>
-        {mixedCertificate.status !== "valid" ? (
+        {pureTetMixedCertificateNotApplicable ? (
+          <p className="fm-mesh-empty" role="note">
+            Not applicable (pure tetrahedral mesh). Global tetrahedral quality gates govern this build.
+          </p>
+        ) : sweptMixedGlobalGatesGovern ? (
+          <p className="fm-mesh-empty" role="note">
+            {cellFamilyBreakdown
+              ? `Realized cells: ${cellFamilyBreakdown}. Global quality gates govern this swept/mixed build.`
+              : "Global quality gates govern this swept/mixed build."}
+          </p>
+        ) : mixedCertificate.status !== "valid" ? (
           <p className="fm-mesh-empty" role="note">
             Mixed certificate evidence ({sanitizeMeshDisplayText(mixedCertificate.status, "pending")}):{" "}
             {sanitizeMeshDisplayText(mixedCertificate.reason, "awaiting mesh qualification")}
@@ -309,7 +383,7 @@ export function MeshQualityStatisticsSpecView({
   activeMetricFilter?: string;
   onHoverSizeDistributionBin?: (bin: MeshSizeDistributionHoverBin | null) => void;
   onRefineWorstElement?: () => void;
-  onSelectMetric?: (metric: MeshQualityMetric["id"]) => void;
+  onSelectMetric?: (metric: MeshQualityHeatmapMetricId) => void;
   onSelectWorstElement?: (element: MeshWorstElement) => void;
   refinementState?: MeshQualityRefinementState;
   statistics: MeshQualityStatistics | null;
@@ -322,19 +396,18 @@ export function MeshQualityStatisticsSpecView({
     );
   }
 
-  const visibleMetrics =
-    activeMetricFilter && activeMetricFilter !== "all"
-      ? statistics.metrics.filter((m) => m.id === activeMetricFilter)
-      : statistics.metrics;
-  const metricsToRender =
-    visibleMetrics.length > 0 ? visibleMetrics : statistics.metrics;
+  const isFiltered = Boolean(activeMetricFilter && activeMetricFilter !== "all");
+  const visibleMetrics = isFiltered
+    ? statistics.metrics.filter((m) => m.id === activeMetricFilter)
+    : statistics.metrics;
 
   return (
     <div className="fm-mesh-quality-view grid min-w-0 gap-3">
-      {metricsToRender.length > 0 ? (
+      {visibleMetrics.length > 0 ? (
         <div className="fm-mesh-quality-metrics grid min-w-0 gap-3">
-          {metricsToRender.map((metric) => {
+          {visibleMetrics.map((metric) => {
             const split = metricTargetSplit(metric, statistics.elementCount);
+            const upperBounded = isUpperBoundedMetric(metric.id);
             return (
               <section className="fm-mesh-quality-metric grid min-w-0 gap-2" key={metric.id}>
                 <div className="fm-mesh-quality-metric__header flex flex-wrap items-center justify-between gap-2">
@@ -342,13 +415,13 @@ export function MeshQualityStatisticsSpecView({
                     <h4>{metric.label}</h4>
                     <span>{metricSummaryText(metric)}</span>
                   </div>
-                  {onSelectMetric ? (
+                  {onSelectMetric && isHeatmapMetricId(metric.id) ? (
                     <Button
                       data-metric-id={metric.id}
                       size="sm"
                       type="button"
                       variant="secondary"
-                      onClick={() => onSelectMetric(metric.id)}
+                      onClick={() => onSelectMetric(metric.id as MeshQualityHeatmapMetricId)}
                     >
                       Show heatmap
                     </Button>
@@ -358,12 +431,12 @@ export function MeshQualityStatisticsSpecView({
                 {split.belowCount !== null || split.meetsCount !== null ? (
                   <div className="fm-mesh-quality-band-grid">
                     <div className="fm-mesh-quality-band" data-status="warning">
-                      <span>Below target</span>
+                      <span>{upperBounded ? "Above limit" : "Below target"}</span>
                       <strong>{formatCountClean(split.belowCount)}</strong>
                       <small>{formatCountPercentClean(split.belowCount, split.total)}</small>
                     </div>
                     <div className="fm-mesh-quality-band" data-status="ready">
-                      <span>Meets target</span>
+                      <span>{upperBounded ? "Within limit" : "Meets target"}</span>
                       <strong>{formatCountClean(split.meetsCount)}</strong>
                       <small>{formatCountPercentClean(split.meetsCount, split.total)}</small>
                     </div>
@@ -385,9 +458,13 @@ export function MeshQualityStatisticsSpecView({
             );
           })}
         </div>
+      ) : isFiltered ? (
+        <p className="fm-mesh-empty" role="note">
+          Metric &ldquo;{activeMetricFilter}&rdquo; is not available in this build&apos;s quality report.
+        </p>
       ) : (
         <p className="fm-mesh-empty" role="note">
-          No SICN or gamma histograms published for the current build.
+          No quality metric histograms published for the current build.
         </p>
       )}
 

@@ -38,6 +38,12 @@ export const useSafeMeshSharedDomainQualityResource =
     "useMeshSharedDomainQualityResource",
   ) ?? (() => emptyResource<{ quality?: unknown }>());
 
+export const useSafeMeshRegionMembershipsResource =
+  safeModField(
+    geometryLifecycleResources,
+    "useMeshRegionMembershipsResource",
+  ) ?? (() => emptyResource<{ regions?: unknown[] }>());
+
 export const LENGTH_UNITS: readonly [UnitOption, ...UnitOption[]] = [
   { unit: "nm", toSiFactor: 1e-9 },
   { unit: "µm", toSiFactor: 1e-6 },

@@ -73,6 +73,7 @@ export interface ObjectMeshPolicyDraft {
   present: boolean;
   source: string;
   smoothingSteps: string;
+  sweepDirection: string;
   sweepFaceMeshing: string;
   calibrateFor: string;
   sizePreset: string;
@@ -108,15 +109,23 @@ const LAYERED_PRISM_CAPABILITY_IDS = [
 ] as const;
 
 const LAYERED_PRISM_EXECUTABLE_STATUSES = new Set([
+  "implemented",
   "production_executable",
   "validated",
 ]);
 
+function asFeatureCapability(
+  value: unknown,
+): MeshFeatureCapabilityResource | null | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as MeshFeatureCapabilityResource;
+}
+
 function capabilityValue(
   capabilities: MeshCapabilityMatrixResource | null | undefined,
-  id: (typeof LAYERED_PRISM_CAPABILITY_IDS)[number],
+  id: string,
 ): MeshFeatureCapabilityResource | null | undefined {
-  return capabilities?.[id];
+  return asFeatureCapability(capabilities?.[id]);
 }
 
 function capabilityStatus(
@@ -136,11 +145,51 @@ function capabilityReason(
     : `Capability ${id} is ${status}.`;
 }
 
+function resolveSweptHexCapability(
+  capabilities: MeshCapabilityMatrixResource | null | undefined,
+): ObjectMeshTopologyCapabilityOption {
+  const hexValue = capabilityValue(capabilities, "mesh.swept.hex");
+  if (!hexValue) {
+    return {
+      enabled: false,
+      reason: "Swept hex has not passed the mixed-P1 capability gate.",
+      status: "unsupported",
+      supportedLayerCounts: [],
+    };
+  }
+  const status = capabilityStatus(hexValue);
+  if (!LAYERED_PRISM_EXECUTABLE_STATUSES.has(status)) {
+    return {
+      enabled: false,
+      reason: capabilityReason(hexValue, "mesh.swept.hex", status),
+      status,
+      supportedLayerCounts: [],
+    };
+  }
+  const exactLayerCount = capabilityValue(capabilities, "mesh.exact_layer_count");
+  const rawCounts =
+    hexValue.supported_layer_counts ?? exactLayerCount?.supported_layer_counts ?? [1, 2, 3];
+  const supportedLayerCounts = rawCounts.filter(
+    (value) => Number.isInteger(value) && value > 0,
+  );
+  return {
+    enabled: true,
+    reason:
+      hexValue.reason?.trim() ||
+      "Swept hexahedral (hex8) meshing is executable on axis-aligned Box geometries.",
+    status,
+    supportedLayerCounts:
+      supportedLayerCounts.length > 0 ? supportedLayerCounts : [1, 2, 3],
+  };
+}
+
 export function resolveObjectMeshTopologyCapabilities(
   resource: Pick<MeshCapabilitiesResource, "mesh_capabilities"> | null | undefined,
 ): ObjectMeshTopologyCapabilities {
   const capabilities = resource?.mesh_capabilities;
+  const sweptHex = resolveSweptHexCapability(capabilities);
   let allValidated = true;
+  let anyProductionExecutable = false;
   for (const id of LAYERED_PRISM_CAPABILITY_IDS) {
     const value = capabilityValue(capabilities, id);
     const status = capabilityStatus(value);
@@ -152,15 +201,11 @@ export function resolveObjectMeshTopologyCapabilities(
           status,
           supportedLayerCounts: [],
         },
-        sweptHex: {
-          enabled: false,
-          reason: "Swept hex has not passed the mixed-P1 capability gate.",
-          status: "unsupported",
-          supportedLayerCounts: [],
-        },
+        sweptHex,
       };
     }
     allValidated &&= status === "validated";
+    anyProductionExecutable ||= status === "production_executable";
   }
   const exactLayerCount = capabilityValue(capabilities, "mesh.exact_layer_count");
   const supportedLayerCounts = (exactLayerCount?.supported_layer_counts ?? []).filter(
@@ -178,27 +223,21 @@ export function resolveObjectMeshTopologyCapabilities(
         status: "invalid_scope",
         supportedLayerCounts,
       },
-      sweptHex: {
-        enabled: false,
-        reason: "Swept hex has not passed the mixed-P1 capability gate.",
-        status: "unsupported",
-        supportedLayerCounts: [],
-      },
+      sweptHex,
     };
   }
   return {
     layeredPrism: {
       enabled: true,
       reason: "All exact layered prism capabilities are executable.",
-      status: allValidated ? "validated" : "production_executable",
+      status: allValidated
+        ? "validated"
+        : anyProductionExecutable
+          ? "production_executable"
+          : "implemented",
       supportedLayerCounts,
     },
-    sweptHex: {
-      enabled: false,
-      reason: "Swept hex has not passed the mixed-P1 capability gate.",
-      status: "unsupported",
-      supportedLayerCounts: [],
-    },
+    sweptHex,
   };
 }
 
@@ -207,7 +246,16 @@ export function nodePlaneCount(layerText: string): number | null {
   return Number.isInteger(layers) && layers > 0 ? layers + 1 : null;
 }
 
+function requestsSweptHex(config: JsonObject): boolean {
+  return (
+    config.mesh_strategy === "swept_hex" ||
+    config.topology === "hexahedral" ||
+    config.element_family === "hex"
+  );
+}
+
 function requestsExactLayeredPrism(config: JsonObject): boolean {
+  if (requestsSweptHex(config)) return false;
   return (
     config.mesh_strategy === "swept_prism" ||
     config.topology === "prismatic" ||
@@ -222,7 +270,28 @@ export function validateObjectMeshTopologyCapabilities(
 ): string | null {
   const built = buildObjectMeshPolicyReplaceRequest(draft);
   const builtConfig = "request" in built ? built.request.config : null;
-  if (!builtConfig || !requestsExactLayeredPrism(builtConfig)) return null;
+  if (!builtConfig) return null;
+
+  if (requestsSweptHex(builtConfig)) {
+    if (!capabilities.sweptHex.enabled) {
+      return `Swept hex authoring is unavailable: ${capabilities.sweptHex.reason}`;
+    }
+    const requestedLayerCounts = [builtConfig.through_thickness_elements].filter(
+      (value): value is number => typeof value === "number" && Number.isInteger(value),
+    );
+    const supportedLayerCounts = new Set(capabilities.sweptHex.supportedLayerCounts);
+    if (
+      supportedLayerCounts.size > 0 &&
+      requestedLayerCounts.some((layerCount) => !supportedLayerCounts.has(layerCount))
+    ) {
+      return `Swept hex supports ${capabilities.sweptHex.supportedLayerCounts.join(
+        ", ",
+      )} through-thickness elements.`;
+    }
+    return null;
+  }
+
+  if (!requestsExactLayeredPrism(builtConfig)) return null;
   if (!capabilities.layeredPrism.enabled) {
     return `Exact layered prism authoring is unavailable: ${capabilities.layeredPrism.reason}`;
   }
@@ -367,6 +436,7 @@ export function draftFromObjectMeshPolicyResource(
     sizeFromCurvature: readNumberText(config.size_from_curvature),
     sizePreset: readStringText(config.size_preset),
     smoothingSteps: readNumberText(config.smoothing_steps),
+    sweepDirection: readStringText(config.sweep_direction),
     sweepFaceMeshing: readStringText(config.sweep_face_meshing),
     throughThicknessDistribution: readStringText(
       config.through_thickness_distribution,
@@ -579,6 +649,7 @@ function buildObjectMeshPolicyFormRequest({
   sizePreset,
   sizeFactor,
   sizeFromCurvature,
+  sweepDirection,
   sweepFaceMeshing,
   throughThicknessDistribution,
   throughThicknessElementRatio,
@@ -601,7 +672,8 @@ function buildObjectMeshPolicyFormRequest({
   delete value.sweep_source;
   delete value.sweep_destination;
   const preserveRawLayeredPrism =
-    value.mesh_strategy === "swept_prism" && !meshStrategy.trim();
+    (value.mesh_strategy === "swept_prism" || value.mesh_strategy === "swept_hex") &&
+    !meshStrategy.trim();
   const preserveRawLayeredPrismField = (key: string, text: string): boolean =>
     preserveRawLayeredPrism &&
     !text.trim() &&
@@ -761,6 +833,12 @@ function buildObjectMeshPolicyFormRequest({
   );
   applyOptionalString(
     value,
+    "sweep_direction",
+    sweepDirection,
+    preserveRawLayeredPrismField("sweep_direction", sweepDirection),
+  );
+  applyOptionalString(
+    value,
     "sweep_face_meshing",
     sweepFaceMeshing,
     preserveRawLayeredPrismField("sweep_face_meshing", sweepFaceMeshing),
@@ -782,6 +860,15 @@ function buildObjectMeshPolicyFormRequest({
   ) {
     applyOptionalBoolean(value, "exact_layer_count", exactLayerCount);
   }
+  if (
+    typeof value.order === "number" &&
+    value.order !== 1 &&
+    value.order !== 2
+  ) {
+    return {
+      error: "FEM polynomial order must be 1 (P1) or 2 (P2).",
+    };
+  }
   if (meshStrategy === "swept_prism") {
     const layerCount = value.through_thickness_elements;
     if (
@@ -792,17 +879,93 @@ function buildObjectMeshPolicyFormRequest({
         error: "Exact layered prism supports 1, 2, or 3 through-thickness elements.",
       };
     }
+    const allowedPrismTransitions = new Set([
+      "pyramid_to_tetrahedra",
+      "pure_prism",
+    ]);
+    const allowedSweepDirs = new Set(["auto", "x", "y", "z"]);
     value.topology = "prismatic";
     value.element_family = "prism";
     value.order = 1;
-    value.sweep_direction = "auto";
+    value.sweep_direction =
+      typeof value.sweep_direction === "string" &&
+      allowedSweepDirs.has(value.sweep_direction)
+        ? value.sweep_direction
+        : "auto";
     value.sweep_face_meshing = "triangular";
     value.through_thickness_distribution = "fixed";
-    value.through_thickness_element_ratio = 1;
+    value.through_thickness_element_ratio =
+      typeof value.through_thickness_element_ratio === "number"
+        ? value.through_thickness_element_ratio
+        : 1;
     value.through_thickness_elements ??= 1;
-    value.through_thickness_symmetric = false;
-    value.transition_policy = "pyramid_to_tetrahedra";
+    value.through_thickness_symmetric =
+      typeof value.through_thickness_symmetric === "boolean"
+        ? value.through_thickness_symmetric
+        : false;
+    value.transition_policy =
+      typeof value.transition_policy === "string" &&
+      allowedPrismTransitions.has(value.transition_policy)
+        ? value.transition_policy
+        : "pyramid_to_tetrahedra";
     value.exact_layer_count = true;
+  } else if (meshStrategy === "swept_hex") {
+    const layerCount = value.through_thickness_elements;
+    if (
+      typeof layerCount === "number" &&
+      (!Number.isInteger(layerCount) || layerCount < 1)
+    ) {
+      return {
+        error: "Swept hex through-thickness elements must be a positive integer.",
+      };
+    }
+    const allowedHexTransitions = new Set([
+      "pure_hex",
+      "pyramid_to_tetrahedra",
+    ]);
+    const allowedSweepDirs = new Set(["auto", "x", "y", "z"]);
+    const allowedDistributions = new Set(["fixed", "linear", "exponential", "geometric"]);
+    value.topology = "hexahedral";
+    value.element_family = "hex";
+    value.order = 1;
+    value.sweep_direction =
+      typeof value.sweep_direction === "string" &&
+      allowedSweepDirs.has(value.sweep_direction)
+        ? value.sweep_direction
+        : "auto";
+    value.sweep_face_meshing = "quadrilateral";
+    value.through_thickness_distribution =
+      typeof value.through_thickness_distribution === "string" &&
+      allowedDistributions.has(value.through_thickness_distribution)
+        ? value.through_thickness_distribution
+        : "fixed";
+    value.through_thickness_element_ratio =
+      typeof value.through_thickness_element_ratio === "number"
+        ? value.through_thickness_element_ratio
+        : 1;
+    value.through_thickness_elements ??= 2;
+    value.through_thickness_symmetric =
+      typeof value.through_thickness_symmetric === "boolean"
+        ? value.through_thickness_symmetric
+        : false;
+    value.transition_policy =
+      typeof value.transition_policy === "string" &&
+      allowedHexTransitions.has(value.transition_policy)
+        ? value.transition_policy
+        : "pure_hex";
+    value.exact_layer_count = true;
+  } else if (meshStrategy === "thin_film_tetrahedral") {
+    delete value.topology;
+    delete value.element_family;
+    delete value.sweep_face_meshing;
+    delete value.sweep_direction;
+    delete value.sweep_source;
+    delete value.sweep_destination;
+    delete value.transition_policy;
+    delete value.exact_layer_count;
+    delete value.through_thickness_distribution;
+    delete value.through_thickness_element_ratio;
+    delete value.through_thickness_symmetric;
   } else if (meshStrategy === "free_tetrahedral") {
     delete value.topology;
     delete value.through_thickness_elements;
@@ -851,6 +1014,24 @@ function buildObjectMeshPolicyFormRequest({
     "boundary_layer_target_curve_selectors",
     curveSelectors.value,
   );
+  const hasBoundaryLayerSizing =
+    value.boundary_layer_count !== undefined ||
+    value.boundary_layer_thickness !== undefined;
+  const hasBoundaryLayerTargets =
+    (Array.isArray(value.boundary_layer_target_surface_tags) &&
+      value.boundary_layer_target_surface_tags.length > 0) ||
+    (Array.isArray(value.boundary_layer_target_curve_tags) &&
+      value.boundary_layer_target_curve_tags.length > 0) ||
+    (Array.isArray(value.boundary_layer_target_surface_selectors) &&
+      value.boundary_layer_target_surface_selectors.length > 0) ||
+    (Array.isArray(value.boundary_layer_target_curve_selectors) &&
+      value.boundary_layer_target_curve_selectors.length > 0);
+  if (hasBoundaryLayerSizing && !hasBoundaryLayerTargets) {
+    return {
+      error:
+        "Boundary layer requires at least one target surface/curve tag or selector (e.g. nearest_surface_to_point), otherwise Gmsh ignores it.",
+    };
+  }
   const manualBox = applyManualBoxSizeField(value, {
     enabled: manualBoxSizeFieldEnabled,
     source: manualBoxSizeFieldSource,

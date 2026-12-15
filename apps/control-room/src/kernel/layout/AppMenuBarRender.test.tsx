@@ -112,6 +112,13 @@ describe("AppMenuBar", () => {
     expect(ribbonSource).not.toContain("<ScratchAuthoringGuide");
   });
 
+  it("subscribes SessionAppMenuBar to kernel.commands so Apply Inspector stays reactive", () => {
+    const source = readFileSync(appMenuBarSourceUrl, "utf8");
+    const sessionMenuBar = source.slice(source.indexOf("function SessionAppMenuBar()"));
+    expect(sessionMenuBar).toContain("kernel.commands.subscribe");
+    expect(sessionMenuBar).toContain("kernel.commands.getVersion()");
+  });
+
   it("derives the header title and runtime badge from session status", () => {
     expect(
       resolveHeaderSessionDisplay({

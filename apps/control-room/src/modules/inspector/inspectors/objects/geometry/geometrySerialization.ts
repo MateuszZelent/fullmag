@@ -174,16 +174,32 @@ export function serializeGeometryPayload(draft: ObjectGeometrySpecDraft): JsonOb
       };
       break;
     }
-    case "ImportedMesh":
+    case "ImportedMesh": {
+      const preservedKind =
+        typeof draft.preservedRawGeometry?.geometry_kind === "string" &&
+        normalizePrimitiveKind(draft.preservedRawGeometry.geometry_kind) === "ImportedMesh"
+          ? draft.preservedRawGeometry.geometry_kind
+          : "ImportedMesh";
+      const trimmedPath = draft.meshAssetPath.trim();
+      const isCanonicalImportedGeometry = preservedKind === "ImportedGeometry";
       primitiveDescriptor = {
-        geometry_kind: "ImportedMesh",
-        geometry_params: {
-          ...baseParams,
-          asset_path: draft.meshAssetPath.trim(),
-          unit_scale: draft.meshUnitScale,
-        },
+        geometry_kind: preservedKind,
+        geometry_params: isCanonicalImportedGeometry
+          ? {
+              ...baseParams,
+              ...(trimmedPath ? { source: trimmedPath } : {}),
+              ...(!Array.isArray(baseParams.scale)
+                ? { scale: draft.meshUnitScale }
+                : {}),
+            }
+          : {
+              ...baseParams,
+              asset_path: trimmedPath,
+              unit_scale: draft.meshUnitScale,
+            },
       };
       break;
+    }
   }
 
   if (draft.csgOperation !== "none" && draft.csgToolObjectId.trim()) {
@@ -777,8 +793,27 @@ export function buildBaselineFromScene(
     archRadius: typeof params.arc_radius === "number" ? params.arc_radius : 150e-9,
     archAngleRad: typeof params.arc_angle_rad === "number" ? params.arc_angle_rad : Math.PI / 3,
     polygonVertices: parsedVerts,
-    meshAssetPath: typeof params.asset_path === "string" ? params.asset_path : "",
-    meshUnitScale: parseImportedMeshUnitScale(params.unit_scale),
+    meshAssetPath:
+      typeof params.source === "string"
+        ? params.source
+        : typeof params.asset_path === "string"
+          ? params.asset_path
+          : typeof params.file_path === "string"
+            ? params.file_path
+            : typeof params.path === "string"
+              ? params.path
+              : typeof params.surface_asset_id === "string"
+                ? params.surface_asset_id
+                : typeof params.asset_ref === "string"
+                  ? params.asset_ref
+                  : "",
+    meshUnitScale: parseImportedMeshUnitScale(
+      typeof params.scale === "number"
+        ? params.scale
+        : Array.isArray(params.scale) && typeof params.scale[0] === "number"
+          ? params.scale[0]
+          : (params.unit_scale ?? params.unit),
+    ),
     translation,
     eulerDeg,
     pivotMode,
@@ -869,47 +904,28 @@ export function computeDraftSummaryMetrics(draft: ObjectGeometrySpecDraft): {
         spanText: formatSpanAuto([2 * draft.radius, 2 * draft.radius, 2 * draft.radius]),
         volumeText: formatVolumeAuto((4 / 3) * Math.PI * Math.pow(draft.radius, 3)),
       };
-    case "Tube":
-      return {
-        spanText: formatSpanAuto([2 * draft.outerRadius, 2 * draft.outerRadius, draft.height]),
-        volumeText:
-          draft.outerRadius > draft.innerRadius
-            ? formatVolumeAuto(
-                Math.PI *
-                  (draft.outerRadius * draft.outerRadius -
-                    draft.innerRadius * draft.innerRadius) *
-                  draft.height,
-              )
-            : null,
-      };
-    case "Cone":
-      return {
-        spanText: formatSpanAuto([
-          2 * Math.max(draft.bottomRadius, draft.topRadius),
-          2 * Math.max(draft.bottomRadius, draft.topRadius),
-          draft.height,
-        ]),
-        volumeText: formatVolumeAuto(
-          ((Math.PI * draft.height) / 3) *
-            (draft.bottomRadius * draft.bottomRadius +
-              draft.bottomRadius * draft.topRadius +
-              draft.topRadius * draft.topRadius),
-        ),
-      };
+    case "Tube": {
+      const vol = draft.outerRadius > draft.innerRadius
+        ? formatVolumeAuto(Math.PI * (draft.outerRadius ** 2 - draft.innerRadius ** 2) * draft.height)
+        : null;
+      return { spanText: formatSpanAuto([2 * draft.outerRadius, 2 * draft.outerRadius, draft.height]), volumeText: vol };
+    }
+    case "Cone": {
+      const maxD = 2 * Math.max(draft.bottomRadius, draft.topRadius);
+      const vol = ((Math.PI * draft.height) / 3) * (draft.bottomRadius ** 2 + draft.bottomRadius * draft.topRadius + draft.topRadius ** 2);
+      return { spanText: formatSpanAuto([maxD, maxD, draft.height]), volumeText: formatVolumeAuto(vol) };
+    }
     case "Torus": {
       const outerD = 2 * (draft.majorRadius + draft.minorRadius);
       return {
         spanText: formatSpanAuto([outerD, outerD, 2 * draft.minorRadius]),
-        volumeText: formatVolumeAuto(
-          2 * Math.PI * Math.PI * draft.majorRadius * draft.minorRadius * draft.minorRadius,
-        ),
+        volumeText: formatVolumeAuto(2 * Math.PI * Math.PI * draft.majorRadius * draft.minorRadius ** 2),
       };
     }
     case "ArchWaveguide": {
-      const rise =
-        draft.archProfile === "circular_arc"
-          ? draft.archRadius * (1 - Math.cos(Math.abs(draft.archAngleRad) / 2))
-          : draft.archHeight;
+      const rise = draft.archProfile === "circular_arc"
+        ? draft.archRadius * (1 - Math.cos(Math.abs(draft.archAngleRad) / 2))
+        : draft.archHeight;
       return {
         spanText: formatSpanAuto([draft.length, draft.width, draft.height + rise]),
         volumeText: formatVolumeAuto(draft.length * draft.width * draft.height),

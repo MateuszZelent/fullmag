@@ -514,8 +514,8 @@ export function decodeTopologySections(
   ) {
     throw new Error("FMMT decoded section length does not match header");
   }
-  validateCodes(sections.cellTypes, new Set([1, 2, 3, 4]), "cell type code");
-  validateCodes(sections.facetTypes, new Set([1, 2]), "facet type code");
+  validateCodes(sections.cellTypes, new Set([1, 2, 3, 4, 5]), "cell type code");
+  validateCodes(sections.facetTypes, new Set([1, 2, 3]), "facet type code");
   validateCodes(sections.facetRoles, new Set([1, 2, 3]), "facet role code");
   validateCsr(
     sections.cellOffsets,
@@ -526,6 +526,7 @@ export function decodeTopologySections(
       [2, 6],
       [3, 5],
       [4, 8],
+      [5, 10],
     ]),
     "cell",
   );
@@ -536,6 +537,7 @@ export function decodeTopologySections(
     new Map([
       [1, 3],
       [2, 4],
+      [3, 6],
     ]),
     "facet",
   );

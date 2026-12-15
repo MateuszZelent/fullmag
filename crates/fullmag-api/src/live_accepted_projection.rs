@@ -2225,6 +2225,38 @@ fn build_stage_execution(
         };
         let mut record = crate::session::accepted_stage_record(&step.step_id, kind, stage_status);
         record.authored_stage_id = accepted.authored_stage_ids.get(&step.step_id).cloned();
+        if stage_status != crate::types::StageLifecycleState::Pending {
+            record.current_settle_step_method = step.execution_plan.as_ref().and_then(|plan| {
+                let relax_algo = match &plan.backend_plan {
+                    fullmag_ir::BackendPlanIR::Fem(fem) => {
+                        fem.relaxation.as_ref().map(|r| r.algorithm)
+                    }
+                    fullmag_ir::BackendPlanIR::Fdm(fdm) => {
+                        fdm.relaxation.as_ref().map(|r| r.algorithm)
+                    }
+                    fullmag_ir::BackendPlanIR::FdmMultilayer(ml) => {
+                        ml.relaxation.as_ref().map(|r| r.algorithm)
+                    }
+                    _ => None,
+                };
+                if let Some(algorithm) = relax_algo {
+                    return serde_json::to_value(algorithm)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned));
+                }
+                let integrator = match &plan.backend_plan {
+                    fullmag_ir::BackendPlanIR::Fem(fem) => fem.integrator,
+                    fullmag_ir::BackendPlanIR::Fdm(fdm) => fdm.integrator,
+                    fullmag_ir::BackendPlanIR::FdmMultilayer(ml) => Some(ml.integrator),
+                    _ => None,
+                };
+                integrator.and_then(|choice| {
+                    serde_json::to_value(choice)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                })
+            });
+        }
         record.antenna_solve_stage_id = match &step.kind {
             fullmag_authoring::StudyStepKind::ClosedLoopInspection { stage_id, .. } => {
                 Some(stage_id.clone())
@@ -2268,6 +2300,16 @@ fn build_stage_execution(
                         record.metric_value = completion.metric_value;
                         record.threshold = completion.threshold;
                     }
+                }
+                if record.current_settle_step_method.is_none() {
+                    record.current_settle_step_method = state
+                        .provenance
+                        .get("relaxation_algorithm")
+                        .or_else(|| state.provenance.get("algorithm"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
                 }
                 record.completed_step = Some(state.step);
                 record.applied_step = Some(state.step);

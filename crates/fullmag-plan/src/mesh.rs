@@ -564,6 +564,12 @@ pub(crate) fn initial_vectors_for_magnet(
 fn cell_facets(cell_type: FemCellTypeIR, element: &[u32]) -> Vec<Vec<u32>> {
     let local_faces: &[&[usize]] = match cell_type {
         FemCellTypeIR::Tet4 => &[&[0, 1, 3], &[1, 2, 3], &[2, 0, 3], &[0, 2, 1]],
+        FemCellTypeIR::Tet10 => &[
+            &[0, 1, 3, 4, 8, 7],
+            &[1, 2, 3, 5, 9, 8],
+            &[2, 0, 3, 6, 7, 9],
+            &[0, 2, 1, 6, 5, 4],
+        ],
         FemCellTypeIR::Prism6 => &[
             &[0, 2, 1],
             &[3, 4, 5],
@@ -1829,6 +1835,16 @@ pub(crate) fn reorder_shared_domain_mesh(
     pack_mesh_by_analysis(mesh, &analysis)
 }
 
+pub(crate) fn reorder_shared_domain_mesh_with_entries(
+    mesh: &MeshIR,
+    ordered_regions: Vec<SharedDomainRegionEntry>,
+    solver_supports_conformal: bool,
+) -> Result<(MeshIR, Vec<FemObjectSegmentIR>, Vec<FemMeshPartIR>), String> {
+    let analysis = analyze_shared_domain_mesh_with_entries(mesh, ordered_regions)?;
+    validate_packing_constraints(&analysis, &mesh.mesh_name, solver_supports_conformal)?;
+    pack_mesh_by_analysis(mesh, &analysis)
+}
+
 fn shared_domain_region_entries_for_problem(
     mesh: &MeshIR,
     problem: &ProblemIR,
@@ -2074,6 +2090,7 @@ fn reject_distinct_magnetic_object_face_contacts(
 fn cell_family_name(cell_type: FemCellTypeIR) -> &'static str {
     match cell_type {
         FemCellTypeIR::Tet4 => "tet4",
+        FemCellTypeIR::Tet10 => "tet10",
         FemCellTypeIR::Prism6 => "prism6",
         FemCellTypeIR::Pyramid5 => "pyramid5",
         FemCellTypeIR::Hex8 => "hex8",
@@ -2083,6 +2100,7 @@ fn cell_family_name(cell_type: FemCellTypeIR) -> &'static str {
 fn facet_family_name(facet_type: fullmag_ir::FemFacetTypeIR) -> &'static str {
     match facet_type {
         fullmag_ir::FemFacetTypeIR::Tri3 => "tri3",
+        fullmag_ir::FemFacetTypeIR::Tri6 => "tri6",
         fullmag_ir::FemFacetTypeIR::Quad4 => "quad4",
     }
 }
@@ -3155,6 +3173,20 @@ pub(crate) fn reject_unsupported_mixed_topology(
             .iter()
             .all(|family| matches!(*family, "tri3" | "quad4"))
         && facet_families.contains(&"quad4");
+    let has_p2_tet10 = cell_families.contains(&"tet10") || facet_families.contains(&"tri6");
+    if has_p2_tet10 {
+        let allow_p2_mechanics = crate::mechanics::problem_has_v2_mechanics(problem)
+            && cell_families == ["tet10"]
+            && facet_families.iter().all(|family| matches!(*family, "tri6" | "tri3"));
+        if allow_p2_mechanics {
+            return Ok(());
+        }
+        return Err(format!(
+            "Second-order (P2 / Tet10) meshes are supported for meshing and quality inspection, \
+             but this FEM micromagnetic solver stage currently requires first-order (P1) elements \
+             (actual_topology={topology}). Switch FEM polynomial order to P1 (1) and rebuild the mesh before running the solver."
+        ));
+    }
     if !qualified_mixed_p1 && !qualified_pure_prism_p2 {
         return Err(format!(
             "fem_typed_topology_unsupported_before_backend: actual_topology={topology}; \

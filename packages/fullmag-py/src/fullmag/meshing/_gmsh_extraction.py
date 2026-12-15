@@ -192,11 +192,21 @@ def _gmsh_element_properties(
         gmsh.model.mesh.getElementProperties(int(element_type))
     )
     expected = supported.get(int(element_type))
+    valid_quadratic = (
+        int(order) == 2
+        and (
+            (int(element_type) == 11 and int(primary_arity) == 4)
+            or (int(element_type) == 9 and int(primary_arity) == 3)
+        )
+    )
     if (
         expected is None
         or int(element_dimension) != int(dimension)
         or int(arity) != int(expected[1])
-        or int(primary_arity) != int(expected[1])
+        or not (
+            (int(order) == 1 and int(primary_arity) == int(expected[1]))
+            or valid_quadratic
+        )
     ):
         raise UnsupportedGmshElementError(
             element_type=int(element_type),
@@ -374,19 +384,23 @@ def _read_mesh_file(path: Path, *, preserve_physical_tags: bool = False) -> Mesh
 
 _MESHIO_SUPPORTED_ELEMENTS: dict[str, tuple[int, int, int]] = {
     "tetra": (3, 1, 4),
+    "tetra10": (3, 2, 10),
     "wedge": (3, 1, 6),
     "prism": (3, 1, 6),
     "pyramid": (3, 1, 5),
     "hexahedron": (3, 1, 8),
     "triangle": (2, 1, 3),
+    "triangle6": (2, 2, 6),
     "quad": (2, 1, 4),
 }
 
-# Gmsh linear element IDs are an ingress detail. Keep the conversion to the
-# canonical Fullmag local-node order explicit even where the current mapping
-# is identity, so a future family cannot accidentally inherit prefix/order
-# assumptions. Gmsh 4.15 Prism 6 uses bottom (0,1,2), top (3,4,5), matching
-# Fullmag's positive-reference ``prism6`` convention.
+# Gmsh linear and quadratic element IDs are an ingress detail. Keep the
+# conversion to the canonical Fullmag local-node order explicit even where the
+# current mapping is identity. Gmsh 4.15 Prism 6 uses bottom (0,1,2), top
+# (3,4,5), matching Fullmag's positive-reference ``prism6`` convention.
+# Gmsh 4.15 Tetrahedron 10 (type 11) orders mid-edge nodes as:
+#   4=mid(0,1), 5=mid(1,2), 6=mid(2,0), 7=mid(0,3), 8=mid(2,3), 9=mid(1,3).
+# Canonical Fullmag ``tet10`` swaps indices 8 and 9 so 8=mid(1,3) and 9=mid(2,3).
 _GMSH_TO_FULLMAG_NODE_PERMUTATION: dict[int, tuple[int, ...]] = {
     2: (0, 1, 2),
     3: (0, 1, 2, 3),
@@ -394,6 +408,8 @@ _GMSH_TO_FULLMAG_NODE_PERMUTATION: dict[int, tuple[int, ...]] = {
     5: (0, 1, 2, 3, 4, 5, 6, 7),
     6: (0, 1, 2, 3, 4, 5),
     7: (0, 1, 2, 3, 4),
+    9: (0, 1, 2, 3, 4, 5),
+    11: (0, 1, 2, 3, 4, 5, 6, 7, 9, 8),
 }
 
 
@@ -467,6 +483,7 @@ def _build_node_lookup(node_tags: NDArray[Any]) -> tuple[dict[int, int], NDArray
     return node_index, lookup
 _MESHIO_VOLUME_TYPES = {
     "tetra": "tet4",
+    "tetra10": "tet10",
     "wedge": "prism6",
     "prism": "prism6",
     "pyramid": "pyramid5",
@@ -475,6 +492,12 @@ _MESHIO_VOLUME_TYPES = {
 
 _CELL_LOCAL_FACETS: dict[str, tuple[tuple[int, ...], ...]] = {
     "tet4": ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)),
+    "tet10": (
+        (0, 1, 3, 4, 8, 7),
+        (1, 2, 3, 5, 9, 8),
+        (2, 0, 3, 6, 7, 9),
+        (0, 2, 1, 6, 5, 4),
+    ),
     "prism6": ((0, 1, 2), (3, 5, 4), (0, 3, 4, 1), (1, 4, 5, 2), (2, 5, 3, 0)),
     "pyramid5": ((0, 3, 2, 1), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)),
     "hex8": ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)),
@@ -845,7 +868,7 @@ def _derive_facet_roles(
     return roles.tolist()
 
 
-_MESHIO_FACET_TYPES = {"triangle": "tri3", "quad": "quad4"}
+_MESHIO_FACET_TYPES = {"triangle": "tri3", "triangle6": "tri6", "quad": "quad4"}
 _MESHIO_IGNORED_LOWER_DIM_ELEMENTS: dict[str, tuple[int, int, int]] = {
     "vertex": (0, 1, 1),
     "line": (1, 1, 2),
@@ -2034,7 +2057,7 @@ def _gmsh_quality_family_summary(
             else {"status": "unavailable", "reason": "No Gmsh SICN samples were returned."}
         ),
     }
-    if family in {"tet4", "prism6"}:
+    if family in {"tet4", "tet10", "prism6"}:
         valid_gamma = gamma[np.isfinite(gamma)]
         row["gamma"] = (
             _gmsh_metric_family_summary(valid_gamma, metric="gamma")
@@ -2134,7 +2157,7 @@ def _extract_quality_metrics(
 
     sicn = _validated_gmsh_quality_channel(gmsh, all_tags, "minSICN")
     family_values = np.asarray(element_families, dtype=np.str_)
-    gamma_defined = np.isin(family_values, ("tet4", "prism6"))
+    gamma_defined = np.isin(family_values, ("tet4", "tet10", "prism6"))
     tags_by_index = np.asarray(all_tags, dtype=np.int64)
     gamma = (
         _validated_gmsh_quality_channel(
@@ -2148,15 +2171,9 @@ def _extract_quality_metrics(
     gamma_values = np.full(len(all_tags), np.nan, dtype=np.float64)
     gamma_values[gamma_defined] = gamma
     vols = _validated_gmsh_quality_channel(gmsh, all_tags, "volume")
-    try:
-        avg_q = float(gmsh.option.getNumber("Mesh.AvgQuality"))
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise GmshQualityExtractionError(
-            channel="avg_quality",
-            expected_count=1,
-            actual_count=None,
-            reason=f"Mesh.AvgQuality is not numeric: {exc}",
-        ) from exc
+    # Gmsh caches Mesh.AvgQuality during generate(3) and does not refresh it
+    # after optimize(method); compute the true post-optimization mean from SICN.
+    avg_q = float(np.mean(sicn)) if sicn.size else 0.0
     if not np.isfinite(avg_q):
         raise GmshQualityExtractionError(
             channel="avg_quality",

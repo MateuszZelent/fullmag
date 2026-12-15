@@ -1,6 +1,7 @@
 import type { PlanarMonitorCollectionResource } from "@/kernel/api/apiTypes";
 import type { ResourceStatus } from "@/kernel/resources/resourceTypes";
 import type { PlanarMonitorDraft } from "@/kernel/workspace/crossSectionWorkspace";
+import type { MeshFreshnessState } from "@/shared/domain/mesh/meshBuildFreshness";
 
 import type {
   ExplorerNode,
@@ -174,6 +175,7 @@ export function buildObjectsRootNode(
   objects: readonly ModelTreeObjectSnapshot[],
   resources: ModelTreeResources,
   physicsGraph: unknown | null,
+  sharedDomainFreshness?: MeshFreshnessState,
 ): ExplorerNode {
   return createExplorerNode({
     id: "model:objects",
@@ -198,7 +200,7 @@ export function buildObjectsRootNode(
       "explorer.collapse-all",
     ],
     children: objects.map((object) =>
-      buildObjectExplorerNode(object, resources, physicsGraph),
+      buildObjectExplorerNode(object, resources, physicsGraph, sharedDomainFreshness),
     ),
   });
 }

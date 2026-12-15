@@ -175,13 +175,16 @@ export function PrimitiveModifiersBar({
       setBusy(true);
       setErrorMessage(null);
       try {
+        let flushedDraft = false;
         if (hasDirtyDraft) {
           const flushed = await onFlushDraft();
           if (!flushed) return;
+          flushedDraft = true;
         }
         await commitGeometryStackTransaction({
           kernel,
           label: `${op} ${draft.draftName} with ${toolLabel}`,
+          refetchSceneBeforeExecute: flushedDraft,
           sceneData,
           sessionScopeKey,
           execute: ({ baseRevision: rev }) =>

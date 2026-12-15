@@ -49,6 +49,7 @@ def _build_shared_domain_build_report(
     algorithm_3d_requested: int | None = None,
     algorithm_3d_effective: int | None = None,
     algorithm_3d_fallback_reason: str | None = None,
+    object_regions: list[dict[str, object]] | None = None,
 ) -> SharedDomainBuildReport:
     resolved = resolve_shared_domain_targets(
         geometries, hints,
@@ -132,28 +133,31 @@ def _build_shared_domain_build_report(
         airbox=airbox,
         operation_statuses=operation_statuses,
     )
-    authored_regions_count = 0
-    if isinstance(mesh_workflow, Mapping):
+    effective_regions: list[object] = []
+    if isinstance(object_regions, list) and object_regions:
+        effective_regions = list(object_regions)
+    elif isinstance(mesh_workflow, Mapping):
         raw_mesh_opts = mesh_workflow.get("mesh_options")
         if isinstance(raw_mesh_opts, Mapping):
             patch = raw_mesh_opts.get("scene_problem_patch")
-            if isinstance(patch, Mapping):
-                object_regions = patch.get("object_regions")
-                if isinstance(object_regions, list):
-                    for region in object_regions:
-                        if not region.get("enabled", True):
-                            continue
-                        mesh_policy = region.get("mesh_policy")
-                        if not mesh_policy or not any(
-                            mesh_policy.get(key) is not None
-                            for key in (
-                                "maximum_element_size",
-                                "minimum_element_size",
-                                "hmin",
-                            )
-                        ):
-                            continue
-                        authored_regions_count += 1
+            if isinstance(patch, Mapping) and isinstance(patch.get("object_regions"), list):
+                effective_regions = list(patch["object_regions"])
+
+    authored_regions_count = 0
+    for region in effective_regions:
+        if not isinstance(region, Mapping) or not region.get("enabled", True):
+            continue
+        mesh_policy = region.get("mesh_policy")
+        if not isinstance(mesh_policy, Mapping) or not any(
+            mesh_policy.get(key) is not None
+            for key in (
+                "maximum_element_size",
+                "minimum_element_size",
+                "hmin",
+            )
+        ):
+            continue
+        authored_regions_count += 1
 
     region_outcomes: dict[str, dict[str, bool]] = {}
     for role, descriptors in (
@@ -174,36 +178,31 @@ def _build_shared_domain_build_report(
             )
 
     realized_regions_count = 0
-    if isinstance(mesh_workflow, Mapping):
-        raw_mesh_opts = mesh_workflow.get("mesh_options")
-        patch = raw_mesh_opts.get("scene_problem_patch") if isinstance(raw_mesh_opts, Mapping) else None
-        object_regions = patch.get("object_regions") if isinstance(patch, Mapping) else None
-        if isinstance(object_regions, list):
-            for index, region in enumerate(object_regions):
-                if not isinstance(region, Mapping) or not region.get("enabled", True):
-                    continue
-                mesh_policy = region.get("mesh_policy")
-                if not isinstance(mesh_policy, Mapping):
-                    continue
-                has_upper = mesh_policy.get("maximum_element_size") is not None
-                has_lower = any(
-                    mesh_policy.get(key) is not None
-                    for key in ("minimum_element_size", "hmin")
-                )
-                if not (has_upper or has_lower):
-                    continue
-                owner = region.get("owner_object")
-                region_id = str(
-                    region.get("region_id")
-                    or region.get("name")
-                    or f"{owner}:{index}"
-                )
-                outcomes = region_outcomes.get(region_id, {})
-                if (
-                    (not has_upper or outcomes.get("upper_target", False))
-                    and (not has_lower or outcomes.get("lower_bound", False))
-                ):
-                    realized_regions_count += 1
+    for index, region in enumerate(effective_regions):
+        if not isinstance(region, Mapping) or not region.get("enabled", True):
+            continue
+        mesh_policy = region.get("mesh_policy")
+        if not isinstance(mesh_policy, Mapping):
+            continue
+        has_upper = mesh_policy.get("maximum_element_size") is not None
+        has_lower = any(
+            mesh_policy.get(key) is not None
+            for key in ("minimum_element_size", "hmin")
+        )
+        if not (has_upper or has_lower):
+            continue
+        owner = region.get("owner_object")
+        region_id = str(
+            region.get("region_id")
+            or region.get("name")
+            or f"{owner}:{index}"
+        )
+        outcomes = region_outcomes.get(region_id, {})
+        if (
+            (not has_upper or outcomes.get("upper_target", False))
+            and (not has_lower or outcomes.get("lower_bound", False))
+        ):
+            realized_regions_count += 1
 
     size_fields_realized = _realized_size_field_report(
         size_fields,
@@ -253,8 +252,14 @@ def _realized_size_field_report(
             continue
         kind = field_desc.get("kind")
         params = field_desc.get("params")
-        if not isinstance(kind, str) or not isinstance(params, dict):
+        if not isinstance(kind, str):
             continue
+        if not isinstance(params, dict):
+            params = {
+                k: v
+                for k, v in field_desc.items()
+                if k not in {"kind", "source"} and not k.startswith("_")
+            }
         target = (
             params.get("GeometryName")
             or params.get("target")
@@ -323,6 +328,8 @@ def _shared_domain_swept_fallback_reason(
     airbox: AirboxOptions | None,
     build_mode: str,
 ) -> str | None:
+    if build_mode == "conformal_occ_multi_object_mixed":
+        return None
     geometry_count = len(geometries)
     if (
         geometry_count == 1
@@ -341,7 +348,12 @@ def _shared_domain_swept_fallback_reason(
     if (
         geometry_count == 1
         and isinstance(geometries[0], Box)
-        and build_mode == "single_geometry_geo_mixed"
+        and build_mode in {
+            "single_geometry_geo_mixed",
+            "swept_hex_mixed_shared_domain",
+            "swept_hex_pure_shared_domain",
+            "pure_prism_extruded_shared_domain",
+        }
     ):
         return None
     if airbox is not None:
@@ -359,6 +371,10 @@ def _shared_domain_swept_actual_method(geometry: Geometry, build_mode: str, requ
         "concatenated_stl_fallback",
     }:
         return "layered_surface_tetrahedral"
+    if build_mode in {"swept_hex_mixed_shared_domain", "swept_hex_pure_shared_domain"}:
+        return "swept_hex"
+    if build_mode in {"single_geometry_geo_mixed", "pure_prism_extruded_shared_domain"}:
+        return "swept_prism"
     return requested
 
 
@@ -622,6 +638,90 @@ def _build_mesh_operation_statuses(
     requested_swept = _requested_swept_method(opts)
     requested_thin_film = _requested_thin_film_method(opts)
     requested_sweep_direction = opts.sweep_direction or "auto"
+    if build_mode == "conformal_occ_multi_object_mixed":
+        raw_per_geo = (
+            mesh_workflow.get("per_geometry")
+            if isinstance(mesh_workflow, Mapping)
+            and isinstance(mesh_workflow.get("per_geometry"), list)
+            else []
+        )
+        per_geo_by_name: dict[str, Mapping[str, object]] = {}
+        for entry in raw_per_geo:
+            if not isinstance(entry, Mapping):
+                continue
+            for key_field in ("geometry", "object_id", "geometry_name", "name"):
+                raw_k = entry.get(key_field)
+                if isinstance(raw_k, str) and raw_k.strip():
+                    per_geo_by_name[raw_k.strip()] = entry
+        for geometry in geometries:
+            scope = str(getattr(geometry, "geometry_name", type(geometry).__name__))
+            entry = per_geo_by_name.get(scope)
+            if entry is None:
+                for k, cand in per_geo_by_name.items():
+                    if k == scope or scope.endswith(f":{k}") or k.endswith(f":{scope}"):
+                        entry = cand
+                        break
+            is_custom = (
+                entry is not None
+                and str(entry.get("mode", "")).strip().lower() != "inherit"
+            )
+            strat = (
+                str(entry.get("mesh_strategy")).strip().lower()
+                if is_custom and isinstance(entry.get("mesh_strategy"), str) and str(entry.get("mesh_strategy")).strip()
+                else (str(opts.mesh_strategy).strip().lower() if opts.mesh_strategy else "free_tetrahedral")
+            )
+            sweepability = classify_sweepability(geometry)
+            req_dir = (
+                str(entry.get("sweep_direction")).strip().lower()
+                if is_custom and isinstance(entry.get("sweep_direction"), str) and str(entry.get("sweep_direction")).strip()
+                else requested_sweep_direction
+            )
+            resolved_dir = (
+                req_dir
+                if req_dir in {"x", "y", "z"}
+                else ("xyz"[sweepability.thin_axis] if sweepability.thin_axis is not None else None)
+            )
+            n_layers = (
+                entry.get("through_thickness_elements")
+                if is_custom and entry.get("through_thickness_elements") is not None
+                else opts.through_thickness_elements
+            )
+            if strat in {"swept_hex", "swept_prism"}:
+                statuses.append(
+                    MeshOperationStatus(
+                        kind="swept_prism",
+                        scope=scope,
+                        requested=True,
+                        status="applied",
+                        requested_method=strat,
+                        actual_method=strat,
+                        details={
+                            "build_mode": build_mode,
+                            "through_thickness_elements": n_layers,
+                            "requested_sweep_direction": req_dir,
+                            "resolved_sweep_direction": resolved_dir,
+                        },
+                    )
+                )
+            elif strat == "thin_film_tetrahedral":
+                statuses.append(
+                    MeshOperationStatus(
+                        kind="thin_film",
+                        scope=scope,
+                        requested=True,
+                        status="applied",
+                        requested_method="thin_film_tetrahedral",
+                        actual_method="feature_aware_tetrahedral",
+                        details={
+                            "build_mode": build_mode,
+                            "through_thickness_elements": n_layers,
+                            "requested_sweep_direction": req_dir,
+                            "resolved_sweep_direction": resolved_dir,
+                            "airbox_present": airbox is not None,
+                        },
+                    )
+                )
+        return statuses
     if requested_thin_film is not None:
         exact_box_layers = build_mode == "single_geometry_geo_layered_box"
         for geometry in geometries:
@@ -779,6 +879,15 @@ def _build_mesh_operation_statuses(
                     )
                 )
             else:
+                resolved_dir = (
+                    requested_sweep_direction
+                    if requested_sweep_direction in {"x", "y", "z"}
+                    else (
+                        "xyz"[sweepability.thin_axis]
+                        if sweepability.thin_axis is not None
+                        else None
+                    )
+                )
                 statuses.append(
                     MeshOperationStatus(
                         kind="swept_prism",
@@ -795,11 +904,7 @@ def _build_mesh_operation_statuses(
                             "build_mode": build_mode,
                             "through_thickness_elements": opts.through_thickness_elements,
                             "requested_sweep_direction": requested_sweep_direction,
-                            "resolved_sweep_direction": (
-                                "xyz"[sweepability.thin_axis]
-                                if sweepability.thin_axis is not None
-                                else None
-                            ),
+                            "resolved_sweep_direction": resolved_dir,
                         },
                     )
                 )
@@ -813,16 +918,14 @@ def _actual_mesh_method_for_geometry(
     requested_thin_film: str | None = None,
     operation_statuses: list[MeshOperationStatus],
 ) -> str:
+    for status in operation_statuses:
+        if status.scope == geometry_name and status.kind in {"swept_prism", "thin_film"}:
+            if status.actual_method:
+                return status.actual_method
     if requested_thin_film is not None:
-        for status in operation_statuses:
-            if status.kind == "thin_film" and status.scope == geometry_name:
-                return status.actual_method or "feature_aware_tetrahedral"
         return "feature_aware_tetrahedral"
     if requested_swept is None:
         return "free_tetrahedral"
-    for status in operation_statuses:
-        if status.kind == "swept_prism" and status.scope == geometry_name:
-            return status.actual_method or "free_tetrahedral"
     return "free_tetrahedral"
 
 
@@ -877,6 +980,12 @@ def _build_thin_film_diagnostics(
         layer_planes_are_realized = actual_method in {
             "geo_layered_tetrahedral",
             "geo_layer_partitioned_tetrahedral",
+            "swept_prism",
+            "swept_hex",
+            "swept_hex_mixed_shared_domain",
+            "swept_hex_pure_shared_domain",
+            "pure_prism_extruded_shared_domain",
+            "conformal_occ_multi_object_mixed",
         }
         if not layer_planes_are_realized and estimated_layers is not None and estimated_layers < 4:
             warnings.append("estimated layers from maximum element size across thickness is below 4")

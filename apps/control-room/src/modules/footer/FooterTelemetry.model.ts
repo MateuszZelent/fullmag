@@ -558,6 +558,28 @@ export function resolveFooterActiveStageMethod(
   return activeStage.current_settle_step_method ?? null;
 }
 
+export function resolveFooterLastCompletedStageMethod(
+  status: FooterTelemetryStatus,
+  stageExecution: StageExecutionResource | null | undefined,
+): string | null {
+  if (
+    !stageExecution ||
+    stageExecution.session_id !== status.sessionId ||
+    stageExecution.session_epoch !== status.sessionEpoch ||
+    stageExecution.request_scope_epoch !== status.requestScopeEpoch ||
+    stageExecution.run_id !== status.run?.run_id
+  ) {
+    return null;
+  }
+  for (let idx = stageExecution.stages.length - 1; idx >= 0; idx -= 1) {
+    const stage = stageExecution.stages[idx];
+    if (!stage) continue;
+    const method = stage.current_settle_step_method?.trim();
+    if (method) return method;
+  }
+  return null;
+}
+
 function normalizeFooterRelaxationAlgorithm(
   value: unknown,
 ): FooterRelaxationAlgorithm | null {
@@ -568,7 +590,7 @@ function normalizeFooterRelaxationAlgorithm(
     : null;
 }
 
-function normalizeFooterStageMethod(value: string | null): FooterRelaxationAlgorithm | null {
+export function normalizeFooterStageMethod(value: string | null): FooterRelaxationAlgorithm | null {
   if (isFooterLlgRuntimeStageMethod(value)) return "llg_overdamped";
   return normalizeFooterRelaxationAlgorithm(value);
 }

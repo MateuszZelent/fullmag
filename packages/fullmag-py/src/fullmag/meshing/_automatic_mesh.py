@@ -511,10 +511,10 @@ def _effective_settings(report, geometries, universe, workflow, object_ids, sele
     }
 
 
-def _discover(mesh, air_markers, body_markers):
+def _discover(mesh, air_markers, body_markers, *, max_probes=MAX_GEOMETRY_PROBES):
     return [
-        *discover_features(mesh, air=True, bodies=air_markers, max_probes=MAX_GEOMETRY_PROBES),
-        *discover_features(mesh, air=False, bodies=body_markers, max_probes=MAX_GEOMETRY_PROBES),
+        *discover_features(mesh, air=True, bodies=air_markers, max_probes=max_probes),
+        *discover_features(mesh, air=False, bodies=body_markers, max_probes=max_probes),
     ]
 
 
@@ -703,6 +703,7 @@ def estimate_automatic_airbox(geometries, hints, *, universe, workflow, source_i
                 "Check the body and air maximum element sizes and padding."
             )
 
+    started = monotonic()
     choice, mesh_proposal = _prepare_automatic_mesh(
         geometries, hints, universe=proposal, workflow=settings, source_inputs=source_inputs,
         materials=materials, object_ids=object_ids, build=build, estimate_only=True, pilot_preflight=check_pilot,
@@ -809,11 +810,103 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
     air_scale = float(np.max(span)) / 5
     far = air_scale if force_air else float(base.get("airbox_hmax") or max(reference_hmax, air_scale))
     pilot_universe = _universe(base, pilot_low, pilot_high, far, automatic_air=False)
+    pilot_workflow_effective = workflow
+    if estimate_only:
+        # Run budget screen on the authored parameters first so excessive
+        # authored targets fail closed before any interactive pilot relaxation.
+        if pilot_preflight is not None:
+            pilot_preflight(pilot_universe, workflow, film)
+        # Unconditionally coarsen the interactive estimate-only pilot so curved
+        # perforated CSG shells stay well under the interactive deadline even
+        # when authored hmax is already >= span/10.
+        pilot_hmax = max(reference_hmax, float(np.max(span)) / 5.0)
+        pilot_opts = dict(workflow.get("mesh_options") or {})
+        pilot_opts["hmax"] = pilot_hmax
+        pilot_opts["maximum_element_size"] = pilot_hmax
+        for key in (
+            "hmin",
+            "minimum_element_size",
+            "narrow_regions",
+            "narrow_region_resolution",
+            "size_from_curvature",
+            "optimize",
+            "optimize_iterations",
+            "optimize_iters",
+            "size_preset",
+            "size_factor",
+        ):
+            pilot_opts.pop(key, None)
+        existing_body_curv = pilot_opts.get("curvature_factor")
+        pilot_opts["curvature_factor"] = max(
+            float(existing_body_curv) if existing_body_curv is not None else 0.75,
+            0.75,
+        )
+        pilot_opts["compute_quality"] = False
+        pilot_opts["per_element_quality"] = False
+        coarsened_per_geometry = []
+        for entry in workflow.get("per_geometry") or []:
+            if not isinstance(entry, Mapping):
+                coarsened_per_geometry.append(entry)
+                continue
+            pg = dict(entry)
+            for key in (
+                "hmin",
+                "minimum_element_size",
+                "narrow_regions",
+                "narrow_region_resolution",
+                "size_from_curvature",
+                "optimize",
+                "optimize_iterations",
+                "optimize_iters",
+                "size_preset",
+                "size_factor",
+            ):
+                pg.pop(key, None)
+            for size_key in ("hmax", "maximum_element_size"):
+                raw_size = pg.get(size_key)
+                if raw_size not in (None, ""):
+                    try:
+                        pg[size_key] = max(float(raw_size), pilot_hmax)
+                    except (TypeError, ValueError):
+                        pg[size_key] = pilot_hmax
+            existing_pg_curv = pg.get("curvature_factor")
+            if existing_pg_curv is not None:
+                try:
+                    pg["curvature_factor"] = max(float(existing_pg_curv), 0.75)
+                except (TypeError, ValueError):
+                    pg["curvature_factor"] = 0.75
+            pg["compute_quality"] = False
+            pg["per_element_quality"] = False
+            coarsened_per_geometry.append(pg)
+        pilot_workflow_effective = {
+            **workflow,
+            "mesh_options": pilot_opts,
+            **(
+                {"per_geometry": coarsened_per_geometry}
+                if workflow.get("per_geometry") is not None
+                else {}
+            ),
+        }
+        pilot_universe = dict(pilot_universe)
+        pilot_universe.pop("airbox_hmin", None)
+        existing_curv = pilot_universe.get("airbox_curvature_factor")
+        pilot_universe["airbox_curvature_factor"] = max(
+            float(existing_curv) if existing_curv is not None else 0.75,
+            0.75,
+        )
+        pilot_air_floor = max(pilot_hmax * 2.0, float(np.max(span)) / 3.0)
+        pilot_universe["airbox_hmax"] = max(
+            float(pilot_universe.get("airbox_hmax") or 0.0),
+            pilot_air_floor,
+        )
+        pilot_preflight_checked = True
+    else:
+        pilot_preflight_checked = False
 
     def build_pilot(box):
-        if pilot_preflight is not None:
-            pilot_preflight(box, workflow, film)
-        mesh, rows, report = build(box, workflow)
+        if pilot_preflight is not None and not pilot_preflight_checked:
+            pilot_preflight(box, pilot_workflow_effective, film)
+        mesh, rows, report = build(box, pilot_workflow_effective)
         if report.degraded or np.any(mesh.cell_types != "tet4"):
             raise ValueError("automatic mesh preparation requires conforming Tet4")
         if film is not None and report.build_mode != "single_geometry_geo_layered_box":
@@ -839,13 +932,15 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
             return film_probes, set()
         # For body-only sizing, use the air rays to detect concavity without
         # applying any of their size requests to the manual air domain.
-        observed = _discover(mesh, air_markers or body_markers, body_markers)
+        probe_limit = 256 if estimate_only else MAX_GEOMETRY_PROBES
+        observed = _discover(mesh, air_markers or body_markers, body_markers, max_probes=probe_limit)
         return observed, {f.same_body_marker for f in observed if _subcell_cavity(f, reference_hmax)}
 
     features, cavity_markers = inspect_pilot(pilot)
     screen_tetrahedra = int(pilot.n_elements)
     curvature = pilot_universe.get("airbox_curvature_factor")
-    if cavity_markers and (curvature is None or curvature > CAVITY_PILOT_CURVATURE):
+    skip_expensive_cavity_rebuild = estimate_only
+    if not skip_expensive_cavity_rebuild and cavity_markers and (curvature is None or curvature > CAVITY_PILOT_CURVATURE):
         curvature = CAVITY_PILOT_CURVATURE
         pilot, refined_markers = build_pilot({**pilot_universe, "airbox_curvature_factor": curvature})
         if refined_markers != marker_by_name:
@@ -905,18 +1000,29 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
                 probes[name] = pilot.nodes[selected].mean(axis=1)
         gaps = [0.5 * (np.asarray(f.start_m) + np.asarray(f.end_m)) for f in features if f.kind == "air_gap"]
         if gaps:
-            probes["gaps"] = np.asarray(gaps)[np.linspace(0, len(gaps) - 1, min(len(gaps), 32)).astype(int)]
+            gap_cap = 8 if estimate_only else 32
+            probes["gaps"] = np.asarray(gaps)[np.linspace(0, len(gaps) - 1, min(len(gaps), gap_cap)).astype(int)]
+        choose_kwargs: dict[str, object] = {}
+        if estimate_only:
+            choose_kwargs["max_dofs"] = min(int(budget), 4_096) if budget is not None else 4_096
+            choose_kwargs["reference_quadrature"] = 6
         choice = choose_airbox(
             reference, (body_low, body_high), probes,
             padding_m=np.maximum(base.get("padding") or (0, 0, 0), np.max(span) * 0.125),
             fixed_bounds_m=fixed, boundary=qualified, field_atol=0.3 * resolution_atol,
             field_rtol=0.3 * resolution_rtol,
+            **choose_kwargs,
         )
         if estimate_only and proposal_targets is None:
             return choice, None
         bounds = tuple(np.asarray(point, dtype=float) for point in choice.bounds_m)
         extent_report = choice.report
-        pilot_cells = _probe_cells(pilot, pilot.element_markers == 0, near_points=near_points)
+        pilot_cells = _probe_cells(
+            pilot,
+            pilot.element_markers == 0,
+            near_points=near_points,
+            count=12 if estimate_only else 32,
+        )
         field_anchors = pilot.nodes[pilot.cell_nodes.reshape(-1, 4)[pilot_cells]].mean(axis=1)
         if gaps:
             field_anchors = np.concatenate((field_anchors, probes["gaps"]))
@@ -966,7 +1072,7 @@ def _prepare_automatic_mesh(geometries, hints, *, universe, workflow, source_inp
             local_sizes, candidate, workflow, max(far, reference_hmax), name_by_id, layered_air=film is not None,
         )
         default_options = (
-            {"algorithm_3d": 10, "optimize": "Netgen", "optimize_iterations": 2}
+            {"algorithm_3d": 1, "optimize": "Netgen", "optimize_iterations": 2}
             if film is None else {}
         )
         prepared_options = {

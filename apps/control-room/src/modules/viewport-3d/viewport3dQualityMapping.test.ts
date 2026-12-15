@@ -144,7 +144,7 @@ describe("buildMeshQualityVertexColors", () => {
     ).toBeNull();
   });
 
-  it("fails closed instead of normalizing mixed-family quality together", () => {
+  it("maps per-element quality onto mixed-family (tet4 + prism6) meshes", () => {
     const topology = topologyFixture();
     topology.cellCount = 2;
     topology.cellNodes = new Uint32Array([
@@ -163,24 +163,48 @@ describe("buildMeshQualityVertexColors", () => {
       "gamma",
     );
 
-    expect(colors).toBeNull();
+    expect(colors).not.toBeNull();
+    expect(colors?.colors.length).toBe(18);
   });
 
-  it("rejects homogeneous prism quality because FMMQ is tet4-only", () => {
-    const topology = topologyFixture();
-    topology.cellCount = 2;
-    topology.cellNodes = new Uint32Array([
+  it("maps per-element quality onto homogeneous prism6, hex8, and P2 tet10 meshes", () => {
+    const prismTopology = topologyFixture();
+    prismTopology.cellCount = 2;
+    prismTopology.cellNodes = new Uint32Array([
       0, 1, 2, 3, 4, 5,
       1, 2, 3, 4, 5, 6,
     ]);
-    topology.cellOffsets = new Uint32Array([0, 6, 12]);
-    topology.cellTypes = new Uint32Array([2, 2]);
-    topology.indices = new Uint32Array();
-    topology.nodeCount = 7;
-    topology.positions = new Float64Array(21);
+    prismTopology.cellOffsets = new Uint32Array([0, 6, 12]);
+    prismTopology.cellTypes = new Uint32Array([2, 2]);
+    prismTopology.indices = new Uint32Array();
+    prismTopology.nodeCount = 7;
+    prismTopology.positions = new Float64Array(21);
 
-    const colors = buildMeshQualityVertexColors(topology, qualityFixture(), "gamma");
+    const prismColors = buildMeshQualityVertexColors(prismTopology, qualityFixture(), "gamma");
+    expect(prismColors).not.toBeNull();
+    expect(prismColors?.colors.length).toBe(21);
 
-    expect(colors).toBeNull();
+    const tet10Topology = topologyFixture();
+    tet10Topology.elementCount = 1;
+    tet10Topology.cellCount = 1;
+    tet10Topology.cellNodes = new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    tet10Topology.cellOffsets = new Uint32Array([0, 10]);
+    tet10Topology.cellTypes = new Uint32Array([5]);
+    tet10Topology.indices = new Uint32Array();
+    tet10Topology.nodeCount = 10;
+    tet10Topology.positions = new Float64Array(30);
+
+    const tet10Colors = buildMeshQualityVertexColors(
+      tet10Topology,
+      {
+        elementCount: 1,
+        gamma: new Float64Array([0.75]),
+        sicn: new Float64Array([0.8]),
+        volume: null,
+      },
+      "gamma",
+    );
+    expect(tet10Colors).not.toBeNull();
+    expect(tet10Colors?.colors.length).toBe(30);
   });
 });

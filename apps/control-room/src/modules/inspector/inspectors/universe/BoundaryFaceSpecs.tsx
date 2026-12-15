@@ -140,7 +140,11 @@ export function BoundaryFacesRootInspectorSpecPanel({
   const carrierInventoryAvailable =
     manifest.status === "ready" &&
     scene.status === "ready" &&
-    revisionsMatch(currentSceneRevision, manifest.data?.source_scene_revision) &&
+    revisionsMatch(
+      currentSceneRevision,
+      manifest.data?.validated_for_scene_revision ??
+        manifest.data?.source_scene_revision,
+    ) &&
     (matchesAirboxTopologyIdentity(runtimeStatus, manifest.data) ||
       runtimeStatus === null) &&
     Array.isArray(manifest.data?.mesh_parts);

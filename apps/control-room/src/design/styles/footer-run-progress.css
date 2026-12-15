@@ -130,6 +130,12 @@
   margin-inline-start: auto;
 }
 
+.fm-run-progress[data-view="mesh"] .fm-run-progress__toolbar-actions {
+  flex: 1 1 auto;
+  justify-content: space-between;
+  margin-inline-start: 0;
+}
+
 .fm-run-progress__view-chip {
   font-weight: var(--fm-font-weight-medium);
 }
@@ -1170,8 +1176,9 @@
   flex: 1 1 auto;
   flex-direction: column;
   min-inline-size: 0;
-  min-block-size: 0;
-  overflow: hidden;
+  min-block-size: 96px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* ── Mesh build log console (4-column semantic log table) ── */
@@ -1182,8 +1189,7 @@
   flex-direction: column;
   gap: var(--fm-space-1);
   min-inline-size: 0;
-  min-block-size: 0;
-  overflow: hidden;
+  min-block-size: 88px;
 }
 
 .fm-mesh-log__toolbar {
@@ -1251,7 +1257,7 @@
 .fm-mesh-log__scroll {
   flex: 1 1 auto;
   min-inline-size: 0;
-  min-block-size: 0;
+  min-block-size: 64px;
   overflow: auto;
   overscroll-behavior: contain;
   border: 1px solid var(--fm-border-muted);
@@ -1426,6 +1432,20 @@
   }
 }
 
+@container footer-pane (width < 760px) {
+  .fm-run-progress__summary {
+    flex-wrap: wrap;
+    row-gap: var(--fm-space-1);
+    justify-content: space-between;
+    overflow-x: visible;
+  }
+
+  .fm-run-progress__toolbar-actions {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+  }
+}
+
 @container footer-pane (width < 640px) {
   .fm-run-progress__col-start { display: none; }
   .fm-run-progress__steps thead th:nth-child(1) { inline-size: 46%; }
@@ -1436,6 +1456,18 @@
 }
 
 @container footer-pane (width < 460px) {
+  .fm-run-progress__summary .fm-footer-toolbar__sep {
+    display: none;
+  }
+
+  .fm-run-progress__copy-summary > span {
+    display: none;
+  }
+
+  .fm-run-progress__copy-summary {
+    padding-inline: var(--fm-space-1-5);
+  }
+
   .fm-run-progress__col-time,
   .fm-run-progress__result { display: none; }
   .fm-run-progress__steps thead th:nth-child(1) { inline-size: 58%; }

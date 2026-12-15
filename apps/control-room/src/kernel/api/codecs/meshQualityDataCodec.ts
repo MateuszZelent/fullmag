@@ -348,6 +348,7 @@ function decodeFmmqV2(buffer: ArrayBuffer): DecodedMeshQualityData {
     }
     const expectedArity: Record<string, number> = {
       tet4: 4,
+      tet10: 10,
       prism6: 6,
       pyramid5: 5,
       hex8: 8,

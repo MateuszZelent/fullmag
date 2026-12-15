@@ -5,6 +5,7 @@ import {
 } from "./MeshQualityChart";
 
 import type {
+  MeshQualityHeatmapMetricId,
   MeshQualityHistogramBin,
   MeshQualityMetric,
   MeshSizeDistribution,
@@ -173,7 +174,7 @@ export function MeshQualityStatisticsView({
     bin: MeshSizeDistributionHoverBin | null,
   ) => void;
   onRefineWorstElement?: () => void;
-  onSelectMetric?: (metric: MeshQualityMetric["id"]) => void;
+  onSelectMetric?: (metric: MeshQualityHeatmapMetricId) => void;
   onSelectWorstElement?: (element: MeshWorstElement) => void;
   refinementState?: MeshQualityRefinementState;
   statistics: MeshQualityStatistics | null;
@@ -221,11 +222,11 @@ export function MeshQualityStatisticsView({
                       {thresholdSummary}
                     </span>
                   ) : null}
-                  {onSelectMetric ? (
+                  {onSelectMetric && (metric.id === "gamma" || metric.id === "sicn") ? (
                     <Button
                       className="fm-mesh-quality-metric__action"
                       data-metric-id={metric.id}
-                      onClick={() => onSelectMetric(metric.id)}
+                      onClick={() => onSelectMetric(metric.id as MeshQualityHeatmapMetricId)}
                       size="sm"
                       type="button"
                       variant="secondary"

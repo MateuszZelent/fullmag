@@ -18751,7 +18751,7 @@ fn valid_mixed_certificate_asset_for_version(
     let mut adjacency = BTreeMap::<Vec<u32>, Vec<(usize, u32)>>::new();
     for (ordinal, cell_type) in mesh.cells.types.iter().enumerate() {
         let family = match cell_type {
-            FemCellTypeIR::Tet4 => local_faces[0],
+            FemCellTypeIR::Tet4 | FemCellTypeIR::Tet10 => local_faces[0],
             FemCellTypeIR::Prism6 => local_faces[1],
             FemCellTypeIR::Pyramid5 => local_faces[2],
             FemCellTypeIR::Hex8 => local_faces[3],

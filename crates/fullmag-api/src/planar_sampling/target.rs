@@ -1007,6 +1007,13 @@ fn fem_planar_elements(
                     .try_into()
                     .map(FemPlanarElement::Tet4)
                     .map_err(|_| ApiError::conflict("invalid_fem_connectivity: Tet4 arity is not 4")),
+                fullmag_ir::FemCellTypeIR::Tet10 => {
+                    if nodes.len() != 10 {
+                        Err(ApiError::conflict("invalid_fem_connectivity: Tet10 arity is not 10"))
+                    } else {
+                        Ok(FemPlanarElement::Tet4([nodes[0], nodes[1], nodes[2], nodes[3]]))
+                    }
+                }
                 fullmag_ir::FemCellTypeIR::Prism6 => nodes
                     .try_into()
                     .map(FemPlanarElement::Prism6)

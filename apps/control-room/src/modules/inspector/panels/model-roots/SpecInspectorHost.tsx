@@ -1,7 +1,7 @@
 "use client";
 
 import { Check, ChevronRight, Copy, type LucideIcon } from "lucide-react";
-import { useCallback, useId, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useId, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 
 import type { ResourceRevision, SceneResource } from "@/kernel/api/apiTypes";
 import { createCommandContext } from "@/kernel/commands/commandContext";
@@ -495,6 +495,10 @@ export interface SpecInspectorHostProps<TDraft extends object> {
   baseline: TDraft;
   serverFieldErrors?: Readonly<Record<string, string | null | undefined>>;
   options?: UseInspectorSpecControllerOptions<TDraft>;
+  onControllerReady?: (controller: {
+    acknowledgeCommitted: () => void;
+    requestApply: () => Promise<boolean>;
+  }) => void;
   children?: ReactNode;
 }
 
@@ -504,6 +508,7 @@ export function SpecInspectorHost<TDraft extends object>({
   baseline,
   serverFieldErrors,
   options,
+  onControllerReady,
   children,
 }: SpecInspectorHostProps<TDraft>) {
   const kernel = useKernel();
@@ -514,6 +519,12 @@ export function SpecInspectorHost<TDraft extends object>({
     serverFieldErrors,
     options,
   );
+  useLayoutEffect(() => {
+    onControllerReady?.({
+      acknowledgeCommitted: controller.acknowledgeCommitted,
+      requestApply: controller.requestApply,
+    });
+  }, [controller.acknowledgeCommitted, controller.requestApply, onControllerReady]);
 
   const [codePreview, setCodePreview] = useState<{
     title: string;

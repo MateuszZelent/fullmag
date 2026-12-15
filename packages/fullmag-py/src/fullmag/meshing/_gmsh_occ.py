@@ -4,6 +4,8 @@ from dataclasses import replace as _dc_replace
 import itertools
 import math
 
+import numpy as np
+
 from fullmag.model.geometry import (
     ANTENNA_LAYOUT_TYPES,
     ArchWaveguide,
@@ -538,6 +540,319 @@ def _add_conformal_region_to_occ(
     )
 
 
+def _unwrap_translated_geometry(
+    geometry: Geometry,
+) -> tuple[Geometry, tuple[float, float, float]]:
+    """Unwrap nested Translate nodes into (base_geometry, (dx, dy, dz))."""
+    tx = ty = tz = 0.0
+    current = geometry
+    while isinstance(current, Translate):
+        tx += float(current.offset[0])
+        ty += float(current.offset[1])
+        tz += float(current.offset[2])
+        current = current.geometry
+    return current, (tx, ty, tz)
+
+
+def _occ_cumulative_layer_heights(
+    n_layers: int,
+    length: float,
+    *,
+    distribution: str = "fixed",
+    element_ratio: float = 1.0,
+    symmetric: bool = False,
+) -> list[float]:
+    from ._gmsh_swept import _compute_layer_heights
+
+    fracs = _compute_layer_heights(
+        max(1, int(n_layers)),
+        max(float(length), 1.0e-18),
+        distribution=distribution or "fixed",
+        element_ratio=float(element_ratio) if element_ratio is not None else 1.0,
+        symmetric=bool(symmetric),
+    )
+    cum: list[float] = []
+    acc = 0.0
+    for frac in fracs:
+        acc += float(frac)
+        cum.append(min(1.0, acc))
+    cum[-1] = 1.0
+    return cum
+
+
+def _add_swept_prism_occ_entity(
+    gmsh: object,
+    base_geom: Geometry,
+    offset: tuple[float, float, float],
+    *,
+    sweep_axis: int,
+    n_layers: int,
+    distribution: str,
+    element_ratio: float,
+    symmetric: bool,
+    scale: float,
+) -> list[tuple[int, int]]:
+    occ = gmsh.model.occ  # type: ignore[attr-defined]
+    n_layers = max(1, int(n_layers))
+    if isinstance(base_geom, Box):
+        dims = [float(v) * scale for v in base_geom.size]
+        center = [float(v) * scale for v in offset]
+        w_axis = int(sweep_axis)
+        u_axis = (w_axis + 1) % 3
+        v_axis = (w_axis + 2) % 3
+        u0 = center[u_axis] - 0.5 * dims[u_axis]
+        u1 = center[u_axis] + 0.5 * dims[u_axis]
+        v0 = center[v_axis] - 0.5 * dims[v_axis]
+        v1 = center[v_axis] + 0.5 * dims[v_axis]
+        w0 = center[w_axis] - 0.5 * dims[w_axis]
+        l_w = dims[w_axis]
+
+        def _pt(u: float, v: float, w: float) -> tuple[float, float, float]:
+            c = [0.0, 0.0, 0.0]
+            c[u_axis] = u
+            c[v_axis] = v
+            c[w_axis] = w
+            return (c[0], c[1], c[2])
+
+        p = [
+            occ.addPoint(*_pt(u0, v0, w0)),
+            occ.addPoint(*_pt(u1, v0, w0)),
+            occ.addPoint(*_pt(u1, v1, w0)),
+            occ.addPoint(*_pt(u0, v1, w0)),
+        ]
+        lines = [occ.addLine(p[i], p[(i + 1) % 4]) for i in range(4)]
+        cl = occ.addCurveLoop(lines)
+        s_base = occ.addPlaneSurface([cl])
+        vec = [0.0, 0.0, 0.0]
+        vec[w_axis] = l_w
+        cum_heights = _occ_cumulative_layer_heights(
+            n_layers,
+            l_w,
+            distribution=distribution,
+            element_ratio=element_ratio,
+            symmetric=symmetric,
+        )
+        ext = occ.extrude(
+            [(2, s_base)],
+            vec[0],
+            vec[1],
+            vec[2],
+            numElements=[1] * n_layers,
+            heights=cum_heights,
+            recombine=True,
+        )
+        return [(int(dim), int(tag)) for dim, tag in ext if int(dim) == 3]
+
+    if isinstance(base_geom, Cylinder):
+        r = float(base_geom.radius) * scale
+        h = float(base_geom.height) * scale
+        axis = np.asarray(base_geom.axis, dtype=np.float64)
+        axis_norm = float(np.linalg.norm(axis))
+        if axis_norm <= 0.0:
+            raise ValueError("swept_prism Cylinder requires a non-zero axis")
+        unit = axis / axis_norm
+        center = np.asarray(offset, dtype=np.float64) * scale
+        base_center = center - 0.5 * h * unit
+        disk = occ.addDisk(
+            float(base_center[0]),
+            float(base_center[1]),
+            float(base_center[2]),
+            r,
+            r,
+        )
+        z_unit = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        dot = float(np.clip(np.dot(z_unit, unit), -1.0, 1.0))
+        if abs(dot - 1.0) > 1.0e-9:
+            if abs(dot + 1.0) <= 1.0e-9:
+                rot_axis = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                angle = math.pi
+            else:
+                rot_axis = np.cross(z_unit, unit)
+                rot_axis /= float(np.linalg.norm(rot_axis))
+                angle = math.acos(dot)
+            occ.rotate(
+                [(2, disk)],
+                float(base_center[0]),
+                float(base_center[1]),
+                float(base_center[2]),
+                float(rot_axis[0]),
+                float(rot_axis[1]),
+                float(rot_axis[2]),
+                float(angle),
+            )
+        cum_heights = _occ_cumulative_layer_heights(
+            n_layers,
+            h,
+            distribution=distribution,
+            element_ratio=element_ratio,
+            symmetric=symmetric,
+        )
+        vec = h * unit
+        ext = occ.extrude(
+            [(2, disk)],
+            float(vec[0]),
+            float(vec[1]),
+            float(vec[2]),
+            numElements=[1] * n_layers,
+            heights=cum_heights,
+            recombine=True,
+        )
+        return [(int(dim), int(tag)) for dim, tag in ext if int(dim) == 3]
+
+    raise ValueError(
+        "swept_prism requires an axis-aligned Box or Cylinder geometry; "
+        f"got {type(base_geom).__name__}."
+    )
+
+
+def _apply_swept_hex_transfinite_constraints(
+    gmsh: object,
+    hex_specs: list[tuple[str, Box, dict[str, object]]],
+    component_volume_tags: dict[str, list[int]],
+    *,
+    default_hmax: float,
+    scale: float,
+) -> None:
+    """Apply transfinite + recombine hex8 constraints onto post-fragment OCC Box volumes."""
+    if not hex_specs:
+        return
+    curve_nodes: dict[int, int] = {}
+    curve_grading: dict[int, tuple[str, float]] = {}
+    volume_surfaces: list[tuple[int, list[int]]] = []
+    quad_opposite_pairs: list[tuple[int, int]] = []
+
+    for geom_name, base_box, spec in hex_specs:
+        vols = component_volume_tags.get(geom_name, [])
+        if len(vols) != 1:
+            raise ValueError(
+                f"swept_hex volume '{geom_name}' was fragmented into {len(vols)} sub-volumes; "
+                "align touching footprints, add a gap, or use free_tetrahedral/swept_prism."
+            )
+        v_tag = int(vols[0])
+        surfs = sorted(
+            {
+                abs(int(tag))
+                for dim, tag in gmsh.model.getBoundary([(3, v_tag)], oriented=False)  # type: ignore[attr-defined]
+                if int(dim) == 2
+            }
+        )
+        if len(surfs) != 6:
+            raise ValueError(
+                f"swept_hex volume '{geom_name}' has {len(surfs)} faces after OCC fragment "
+                "(expected 6 rectangular faces); a partial-footprint touching neighbor split "
+                "a face. Align footprints, add a gap, or use free_tetrahedral/swept_prism."
+            )
+        dims = [float(v) for v in base_box.size]
+        req_dir = spec.get("sweep_direction")
+        if req_dir in ("x", "y", "z"):
+            w_axis = {"x": 0, "y": 1, "z": 2}[str(req_dir)]
+        else:
+            w_axis = int(np.argmin(np.asarray(dims, dtype=np.float64)))
+        n_layers = max(1, int(spec.get("through_thickness_elements") or 1))
+        body_hmax = float(spec.get("hmax") or default_hmax)
+        if not math.isfinite(body_hmax) or body_hmax <= 0.0:
+            body_hmax = float(default_hmax)
+        distribution = str(spec.get("through_thickness_distribution") or "fixed").strip().lower()
+        element_ratio = float(spec.get("through_thickness_element_ratio") or 1.0)
+        symmetric = bool(spec.get("through_thickness_symmetric", False))
+
+        axis_nodes = [
+            max(2, int(math.ceil(dims[axis] / body_hmax)) + 1)
+            for axis in range(3)
+        ]
+        axis_nodes[w_axis] = max(2, n_layers + 1)
+
+        vol_curves: set[int] = set()
+        for s_tag in surfs:
+            s_curves = sorted(
+                {
+                    abs(int(tag))
+                    for dim, tag in gmsh.model.getBoundary([(2, s_tag)], oriented=False)  # type: ignore[attr-defined]
+                    if int(dim) == 1
+                }
+            )
+            if len(s_curves) != 4:
+                raise ValueError(
+                    f"swept_hex volume '{geom_name}' has a face with {len(s_curves)} edges "
+                    "after OCC fragment (expected 4); align touching footprints, add a gap, "
+                    "or use free_tetrahedral/swept_prism."
+                )
+            vol_curves.update(s_curves)
+            curve_pts = {
+                c: {
+                    abs(int(pt))
+                    for d, pt in gmsh.model.getBoundary([(1, c)], oriented=False)  # type: ignore[attr-defined]
+                    if int(d) == 0
+                }
+                for c in s_curves
+            }
+            for i in range(4):
+                for j in range(i + 1, 4):
+                    c1, c2 = s_curves[i], s_curves[j]
+                    if curve_pts[c1].isdisjoint(curve_pts[c2]):
+                        quad_opposite_pairs.append((c1, c2))
+
+        for c_tag in vol_curves:
+            bb = gmsh.model.getBoundingBox(1, c_tag)  # type: ignore[attr-defined]
+            spans = [abs(bb[3] - bb[0]), abs(bb[4] - bb[1]), abs(bb[5] - bb[2])]
+            c_axis = int(np.argmax(spans))
+            target_n = axis_nodes[c_axis]
+            prev = curve_nodes.get(c_tag)
+            curve_nodes[c_tag] = target_n if prev is None else max(prev, target_n)
+            if (
+                c_axis == w_axis
+                and distribution not in ("fixed", "uniform")
+                and abs(element_ratio - 1.0) > 1.0e-6
+                and n_layers > 1
+            ):
+                if symmetric:
+                    bump_coef = (
+                        1.0 / element_ratio if element_ratio > 1.0 else element_ratio
+                    )
+                    curve_grading[c_tag] = ("Bump", float(bump_coef))
+                else:
+                    step_coef = float(element_ratio) ** (1.0 / max(n_layers - 1, 1))
+                    pts_oriented = gmsh.model.getBoundary([(1, c_tag)], oriented=True)  # type: ignore[attr-defined]
+                    if len(pts_oriented) >= 2:
+                        p0_coords = gmsh.model.getValue(0, abs(int(pts_oriented[0][1])), [])  # type: ignore[attr-defined]
+                        p1_coords = gmsh.model.getValue(0, abs(int(pts_oriented[1][1])), [])  # type: ignore[attr-defined]
+                        if len(p0_coords) == 3 and len(p1_coords) == 3 and p1_coords[w_axis] < p0_coords[w_axis]:
+                            step_coef = 1.0 / step_coef
+                    curve_grading[c_tag] = ("Progression", float(step_coef))
+
+        volume_surfaces.append((v_tag, surfs))
+
+    # Propagate max node counts across opposite edges so touching hex bodies match cleanly.
+    changed = True
+    while changed:
+        changed = False
+        for c1, c2 in quad_opposite_pairs:
+            n1 = curve_nodes[c1]
+            n2 = curve_nodes[c2]
+            if n1 != n2:
+                shared_n = max(n1, n2)
+                curve_nodes[c1] = shared_n
+                curve_nodes[c2] = shared_n
+                changed = True
+
+    for c_tag, n_nodes in curve_nodes.items():
+        grading = curve_grading.get(c_tag)
+        if grading is not None:
+            gmsh.model.mesh.setTransfiniteCurve(c_tag, int(n_nodes), meshType=grading[0], coef=grading[1])  # type: ignore[attr-defined]
+        else:
+            gmsh.model.mesh.setTransfiniteCurve(c_tag, int(n_nodes))  # type: ignore[attr-defined]
+
+    recombined_surfs: set[int] = set()
+    for v_tag, surfs in volume_surfaces:
+        for s_tag in surfs:
+            if s_tag not in recombined_surfs:
+                gmsh.model.mesh.setTransfiniteSurface(s_tag)  # type: ignore[attr-defined]
+                gmsh.model.mesh.setRecombine(2, s_tag)  # type: ignore[attr-defined]
+                recombined_surfs.add(s_tag)
+        gmsh.model.mesh.setTransfiniteVolume(v_tag)  # type: ignore[attr-defined]
+        gmsh.model.mesh.setRecombine(3, v_tag)  # type: ignore[attr-defined]
+
+
 def generate_shared_domain_mesh_via_occ(
     geometries: list[Geometry],
     *,
@@ -546,6 +861,7 @@ def generate_shared_domain_mesh_via_occ(
     airbox: AirboxOptions | None = None,
     options: MeshOptions | None = None,
     object_regions: list[dict[str, object]] | None = None,
+    per_geometry_sweep_specs: dict[str, dict[str, object]] | None = None,
 ) -> SharedDomainMeshResult:
     """Generate a conformal shared-domain mesh with native OCC fragment."""
     if not geometries:
@@ -578,6 +894,22 @@ def generate_shared_domain_mesh_via_occ(
             geometries,
             context="shared-domain OCC mesh",
         )
+        sweep_specs = dict(per_geometry_sweep_specs or {})
+        has_swept_specs = any(
+            isinstance(spec, dict)
+            and spec.get("mesh_strategy") in {"swept_hex", "swept_prism"}
+            for spec in sweep_specs.values()
+        )
+        if has_swept_specs:
+            if int(order) != 1:
+                raise ValueError(
+                    "multi-object swept meshing currently supports first-order (P1) elements; "
+                    "switch FEM polynomial order to 1."
+                )
+            # Delaunay 3D is required in Gmsh 4.15 for automatic conforming pyramid5
+            # transitions on quad faces of swept_hex/swept_prism bodies, and tet-only
+            # post-mesh optimizers (Netgen/Relocate3D) must not run on mixed cells.
+            opts = _dc_replace(opts, algorithm_3d=1, optimize=None)
 
         # Use micrometre scaling (1e6) for OCC CAD numerical stability
         SCALE = 1e6
@@ -586,9 +918,54 @@ def generate_shared_domain_mesh_via_occ(
         # 1 - Build OCC entities for each geometry
         magnetic_tags: list[tuple[int, int]] = []
         magnetic_tags_by_geometry: dict[str, list[tuple[int, int]]] = {}
+        hex_specs_for_transfinite: list[tuple[str, Box, dict[str, object]]] = []
 
         for geom in geometries:
-            comp_tags = _add_geometry_to_occ(gmsh, geom, scale=SCALE)
+            spec = sweep_specs.get(geom.geometry_name)
+            strategy = (
+                str(spec.get("mesh_strategy"))
+                if isinstance(spec, dict) and spec.get("mesh_strategy") is not None
+                else None
+            )
+            if strategy == "swept_prism":
+                base_geom, offset = _unwrap_translated_geometry(geom)
+                if isinstance(base_geom, Box):
+                    req_dir = spec.get("sweep_direction") if isinstance(spec, dict) else None
+                    if req_dir in ("x", "y", "z"):
+                        w_axis = {"x": 0, "y": 1, "z": 2}[str(req_dir)]
+                    else:
+                        w_axis = int(np.argmin(np.asarray(base_geom.size, dtype=np.float64)))
+                else:
+                    w_axis = 2
+                comp_tags = _add_swept_prism_occ_entity(
+                    gmsh,
+                    base_geom,
+                    offset,
+                    sweep_axis=w_axis,
+                    n_layers=max(1, int(spec.get("through_thickness_elements") or 1))
+                    if isinstance(spec, dict)
+                    else 1,
+                    distribution=str(spec.get("through_thickness_distribution") or "fixed")
+                    if isinstance(spec, dict)
+                    else "fixed",
+                    element_ratio=float(spec.get("through_thickness_element_ratio") or 1.0)
+                    if isinstance(spec, dict)
+                    else 1.0,
+                    symmetric=bool(spec.get("through_thickness_symmetric", False))
+                    if isinstance(spec, dict)
+                    else False,
+                    scale=SCALE,
+                )
+            else:
+                if strategy == "swept_hex":
+                    base_geom, _offset = _unwrap_translated_geometry(geom)
+                    if not isinstance(base_geom, Box):
+                        raise ValueError(
+                            f"swept_hex on '{geom.geometry_name}' requires an axis-aligned Box "
+                            "geometry; use free_tetrahedral for curved CSG or non-box geometries."
+                        )
+                    hex_specs_for_transfinite.append((geom.geometry_name, base_geom, dict(spec or {})))
+                comp_tags = _add_geometry_to_occ(gmsh, geom, scale=SCALE)
             comp_volume_tags = [(dim, tag) for dim, tag in comp_tags if dim == 3]
             if not comp_volume_tags:
                 raise RuntimeError(
@@ -769,6 +1146,15 @@ def generate_shared_domain_mesh_via_occ(
                 "OCC fragment produced no air volumes - check airbox padding/size"
             )
 
+        if hex_specs_for_transfinite:
+            _apply_swept_hex_transfinite_constraints(
+                gmsh,
+                hex_specs_for_transfinite,
+                component_volume_tags,
+                default_hmax=hmax,
+                scale=SCALE,
+            )
+
         # 5 - Establish Physical Groups (stable markers for MeshIR)
         component_marker_tags: dict[str, int] = {}
         all_region_volumes = {
@@ -807,7 +1193,7 @@ def generate_shared_domain_mesh_via_occ(
         gmsh.model.addPhysicalGroup(3, air_vols, tag=air_tag)
         gmsh.model.setPhysicalName(3, air_tag, "air")
 
-        # Surface markers: Gamma_out and mag_air_interface
+        # Surface markers: Gamma_out and mag_air_interface (plus touching mag-mag interfaces)
         air_boundary = gmsh.model.getBoundary(
             [(3, t) for t in air_vols],
             oriented=False,
@@ -816,12 +1202,6 @@ def generate_shared_domain_mesh_via_occ(
             [(3, t) for t in all_magnetic_vols],
             oriented=False,
         )
-
-        air_surface_tags = {abs(tag) for dim, tag in air_boundary if dim == 2}
-        mag_surface_tags = {abs(tag) for dim, tag in mag_boundary if dim == 2}
-        interface_tags = air_surface_tags & mag_surface_tags
-        gamma_out = sorted(air_surface_tags - interface_tags)
-        interface_list = sorted(interface_tags)
 
         component_surface_tags: dict[str, list[int]] = {}
         component_bounds: dict[
@@ -841,9 +1221,28 @@ def generate_shared_domain_mesh_via_occ(
             if bounds is not None:
                 component_bounds[geom.geometry_name] = bounds
 
+        air_surface_tags = {abs(tag) for dim, tag in air_boundary if dim == 2}
+        mag_surface_tags = {abs(tag) for dim, tag in mag_boundary if dim == 2}
+        air_interface_tags = air_surface_tags & mag_surface_tags
+        mag_mag_interface_tags: set[int] = set()
+        if len(geometries) > 1:
+            comp_surf_sets = [
+                set(component_surface_tags.get(geom.geometry_name, ()))
+                for geom in geometries
+            ]
+            for left_idx in range(len(comp_surf_sets)):
+                for right_idx in range(left_idx + 1, len(comp_surf_sets)):
+                    mag_mag_interface_tags.update(
+                        comp_surf_sets[left_idx] & comp_surf_sets[right_idx]
+                    )
+        interface_tags = air_interface_tags | mag_mag_interface_tags
+        gamma_out = sorted(air_surface_tags - air_interface_tags)
+        air_interface_list = sorted(air_interface_tags)
+        interface_list = sorted(interface_tags)
+
         # 6 - Graded size field on the airbox
         airbox_field_ids: list[int] = []
-        if airbox_scaled.grading_ratio > 1.0 and interface_list:
+        if airbox_scaled.grading_ratio > 1.0 and air_interface_list:
             h_outer = (
                 airbox_scaled.maximum_element_size
                 if airbox_scaled.maximum_element_size is not None
@@ -869,7 +1268,7 @@ def generate_shared_domain_mesh_via_occ(
             for geom in geometries:
                 geom_interface = sorted(
                     set(component_surface_tags.get(geom.geometry_name, []))
-                    & set(interface_list)
+                    & set(air_interface_list)
                 )
                 if not geom_interface:
                     continue
@@ -919,7 +1318,7 @@ def generate_shared_domain_mesh_via_occ(
                 if field_id is not None:
                     airbox_field_ids.append(field_id)
 
-            remaining_interface = sorted(set(interface_list) - covered_interface_tags)
+            remaining_interface = sorted(set(air_interface_list) - covered_interface_tags)
             if remaining_interface:
                 object_radius = (
                     _radius_from_center_to_bbox_corner(
@@ -956,7 +1355,7 @@ def generate_shared_domain_mesh_via_occ(
                     airbox_field_ids.append(field_id)
 
         if airbox_scaled is not None:
-            interface_set = set(interface_list)
+            interface_set = set(air_interface_list)
             airbox_field_ids.extend(
                 add_airbox_feature_fields(
                     gmsh,
@@ -1044,7 +1443,53 @@ def generate_shared_domain_mesh_via_occ(
         with _GmshProgressLogger(gmsh):
             gmsh.model.mesh.generate(3)
 
-        _apply_post_mesh_options(gmsh, opts)
+        # MO-3: libgmsh's Netgen optimizer segfaults (SIGSEGV) if invoked on a
+        # mesh containing even a single zero-volume or inverted tetrahedron.
+        # Inspect raw tet quality BEFORE post-mesh optimization:
+        # - For HXT (algorithm_3d == 10), fail immediately with a retryable
+        #   Jacobian error so asset_pipeline switches cleanly to Delaunay (1).
+        # - For Delaunay/Frontal, repair zero-volume slivers with Gmsh's native
+        #   optimizer first and re-verify before allowing Netgen to run.
+        if not has_swept_specs and opts.optimize is not None:
+            def _inspect_degenerate_tets() -> tuple[int, float]:
+                etypes_3d, etags_3d, _ = gmsh.model.mesh.getElements(3)
+                tet_tag_arrays = [
+                    np.asarray(tags, dtype=np.int64)
+                    for etype, tags in zip(etypes_3d, etags_3d, strict=True)
+                    if int(etype) in (4, 11) and len(tags) > 0
+                ]
+                if not tet_tag_arrays:
+                    return (0, 1.0)
+                all_tet_tags = np.concatenate(tet_tag_arrays)
+                gammas = np.asarray(
+                    gmsh.model.mesh.getElementQualities(all_tet_tags.tolist(), "gamma"),
+                    dtype=np.float64,
+                )
+                invalid_mask = (~np.isfinite(gammas)) | (gammas <= 1.0e-12)
+                if gammas.size == 0 or not bool(np.any(invalid_mask)):
+                    return (0, float(np.nanmin(gammas)) if gammas.size else 1.0)
+                finite_gammas = gammas[np.isfinite(gammas)]
+                min_g = float(np.min(finite_gammas)) if finite_gammas.size else float("nan")
+                return (int(np.sum(invalid_mask)), min_g)
+
+            bad_count, min_gamma = _inspect_degenerate_tets()
+            if bad_count > 0:
+                if int(report.algorithm_3d_effective) == 10:
+                    raise ValueError(
+                        f"HXT produced {bad_count} degenerate tetrahedra with non-positive "
+                        f"Jacobian (min gamma={min_gamma:.3e}) before post-mesh optimization"
+                    )
+                if str(opts.optimize).strip().lower() == "netgen":
+                    gmsh.model.mesh.optimize("Gmsh", force=False, niter=2)
+                    bad_count, min_gamma = _inspect_degenerate_tets()
+                    if bad_count > 0:
+                        raise ValueError(
+                            f"OCC 3D mesh retained {bad_count} degenerate tetrahedra with "
+                            f"non-positive Jacobian (min gamma={min_gamma:.3e}) before Netgen optimization"
+                        )
+
+        if not has_swept_specs:
+            _apply_post_mesh_options(gmsh, opts)
 
         # 9 - Extract MeshData and scale back to SI meters
         quality, _pdq = (
@@ -1060,9 +1505,18 @@ def generate_shared_domain_mesh_via_occ(
             periodic_pair_specs=periodic_pair_specs,
         )
 
+        cell_mesh_parts = mesh.cell_mesh_parts
+        if has_swept_specs and cell_mesh_parts.size == 0 and mesh.n_elements > 0:
+            cell_mesh_parts = np.where(
+                mesh.element_markers == air_tag,
+                "far_air",
+                "magnetic",
+            )
+
         scaled_mesh = _dc_replace(
             mesh,
             nodes=mesh.nodes / SCALE,
+            cell_mesh_parts=cell_mesh_parts,
             quality=_quality_volumes_in_si(mesh.quality, SCALE),
             per_domain_quality=(
                 {marker: _quality_volumes_in_si(report, SCALE)
@@ -1074,6 +1528,10 @@ def generate_shared_domain_mesh_via_occ(
                 scale=SCALE,
             ),
         )
+        if has_swept_specs or (
+            scaled_mesh.n_elements > 0 and bool(np.any(scaled_mesh.cell_types != "tet4"))
+        ):
+            scaled_mesh = scaled_mesh.oriented_copy()
 
         return SharedDomainMeshResult(
             mesh=scaled_mesh,

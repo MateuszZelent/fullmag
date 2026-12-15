@@ -29,7 +29,7 @@ use fullmag_session::{
     repository_path::read_bounded_regular_file,
 };
 
-const NVIDIA_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
+const NVIDIA_SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 const NVIDIA_NVML_SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
 const NVIDIA_MEMORY_MIB: u64 = 1024 * 1024;
 
@@ -3464,6 +3464,23 @@ mod tests {
         assert!(
             format!("{error:#}").contains("requires a previous GPU inventory"),
             "cold-start transient GPU failure must remain an admission error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn nvidia_sample_timeout_accommodates_cold_wsl2_startup_while_remaining_bounded() {
+        assert!(
+            NVIDIA_SAMPLE_TIMEOUT >= Duration::from_secs(10),
+            "NVIDIA_SAMPLE_TIMEOUT ({NVIDIA_SAMPLE_TIMEOUT:?}) must be at least 10s to tolerate cold container/WSL2 nvidia-smi startup"
+        );
+        assert!(
+            NVIDIA_SAMPLE_TIMEOUT <= Duration::from_secs(30),
+            "NVIDIA_SAMPLE_TIMEOUT ({NVIDIA_SAMPLE_TIMEOUT:?}) must remain strictly bounded"
+        );
+        assert!(
+            NVIDIA_NVML_SAMPLE_TIMEOUT >= Duration::from_secs(5)
+                && NVIDIA_NVML_SAMPLE_TIMEOUT <= Duration::from_secs(30),
+            "NVIDIA_NVML_SAMPLE_TIMEOUT ({NVIDIA_NVML_SAMPLE_TIMEOUT:?}) must remain bounded"
         );
     }
 }

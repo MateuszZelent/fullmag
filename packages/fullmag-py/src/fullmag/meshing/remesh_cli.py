@@ -757,11 +757,8 @@ def _mesh_result_payload(
 ) -> dict[str, Any]:
     mesh = mesh_data.oriented_copy()
     mesh.validate_strict(require_positive_orientation=True)
-    tet4_only = bool(np.all(mesh.cell_types == "tet4") and np.all(mesh.facet_types == "tri3"))
-    mesh_statistics = (
-        _mesh_statistics_report_to_ir(_build_mesh_statistics_report(mesh, mesh_name))
-        if tet4_only
-        else None
+    mesh_statistics = _mesh_statistics_report_to_ir(
+        _build_mesh_statistics_report(mesh, mesh_name)
     )
     raw_mesh_options = mesh_provenance.get("mesh_options")
     raw_growth = (

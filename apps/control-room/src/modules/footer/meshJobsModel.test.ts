@@ -219,4 +219,36 @@ describe("meshJobsModel", () => {
     expect(model.phaseRows).toHaveLength(1);
     expect(model.phaseRows[0]).toMatchObject({ id: "remesh", status: "completed" });
   });
+
+  it("avoids duplicate 'mesh mesh' wording when target falls back to mesh (B5-6)", () => {
+    const model = buildMeshJobsModel({
+      activeBuild: { active_build: null },
+      activeCommand: {
+        command_id: "cmd-mesh-dup",
+        kind: "mesh_build",
+        status: "accepted",
+      },
+    });
+    expect(model.activeTitle).toBe("Accepted mesh build");
+    expect(model.activeTitle.toLowerCase()).not.toContain("mesh mesh");
+  });
+
+  it("ignores a stale accepted queue entry when last_build_summary already completed that command (B5-4)", () => {
+    const model = buildMeshJobsModel({
+      activeBuild: {
+        active_build: null,
+        last_build_summary: {
+          command_id: "cmd-mesh-done",
+          status: "completed",
+        },
+      },
+      activeCommand: {
+        command_id: "cmd-mesh-done",
+        kind: "mesh_build",
+        status: "accepted",
+      },
+    });
+    expect(model.isActiveBuild).toBe(false);
+    expect(model.activeTitle).toBe("No active mesh build");
+  });
 });

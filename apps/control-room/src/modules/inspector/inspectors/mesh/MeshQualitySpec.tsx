@@ -1,7 +1,7 @@
 "use client";
 
 import { Gauge, ShieldCheck } from "lucide-react";
-import { useCallback, useEffect, useMemo, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
@@ -16,6 +16,7 @@ import {
 import { resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
 import {
   normalizeMeshQualityStatistics,
+  type MeshQualityHeatmapMetricId,
   type MeshQualityMetric,
   type MeshQualityStatistics,
   type MeshWorstElement,
@@ -141,6 +142,32 @@ export function MeshQualityInspectorSpecPanel({
   const baseline = useMemo<MeshQualityDraft>(() => ({ metric: "all" }), []);
 
   const rawData = asRecord(qualityGatesRes.data);
+  const gatesDataRevision = asNumber(rawData?.revision);
+  const lastRefetchedGatesPairRef = useRef<string | null>(null);
+  const refetchQualityGates = qualityGatesRes.refetch;
+  useEffect(() => {
+    if (
+      currentMeshRevision === null ||
+      qualityGatesRes.status !== "ready" ||
+      gatesDataRevision === null ||
+      gatesDataRevision === currentMeshRevision ||
+      typeof refetchQualityGates !== "function"
+    ) {
+      return;
+    }
+    const pairKey = `${currentMeshRevision}:${gatesDataRevision}`;
+    if (lastRefetchedGatesPairRef.current === pairKey) {
+      return;
+    }
+    lastRefetchedGatesPairRef.current = pairKey;
+    void refetchQualityGates();
+  }, [
+    currentMeshRevision,
+    gatesDataRevision,
+    qualityGatesRes.status,
+    refetchQualityGates,
+  ]);
+
   const mixedCertificate = useMemo(() => {
     if (rawData && Object.hasOwn(rawData, "revision")) {
       return resolveCurrentMixedCertificateQualityPresentation({
@@ -159,13 +186,15 @@ export function MeshQualityInspectorSpecPanel({
     const rawChecks = Array.isArray(gatesObj?.checks) ? gatesObj.checks : [];
     return rawChecks.map((entry, index) => {
       const c = asRecord(entry) ?? {};
-      const rawStatus = (asString(c.status) ?? "pass").toLowerCase();
-      const status: "pass" | "warn" | "failed" =
-        rawStatus.includes("fail") || rawStatus.includes("reject")
+      const rawStatus = (asString(c.status) ?? "pending").toLowerCase();
+      const status: "pass" | "warn" | "failed" | "pending" =
+        rawStatus.includes("fail") || rawStatus.includes("reject") || rawStatus.includes("err")
           ? "failed"
           : rawStatus.includes("warn")
             ? "warn"
-            : "pass";
+            : rawStatus.includes("pass") || rawStatus === "ok" || rawStatus === "qualified"
+              ? "pass"
+              : "pending";
       return {
         id: asString(c.id) ?? `check_${index}`,
         status,
@@ -175,20 +204,67 @@ export function MeshQualityInspectorSpecPanel({
   }, [rawData?.gates]);
 
   const qualityStatistics = useMemo<MeshQualityStatistics | null>(() => {
-    const primarySource =
-      asRecord(asRecord(semanticsRes.data)?.mesh_build_diagnostics)?.mesh_statistics ??
-      asRecord(asRecord(sharedReportRes.data)?.report)?.mesh_statistics ??
-      asRecord(sharedQualityRes.data)?.quality ??
-      null;
-    const normalizedPrimary = normalizeMeshQualityStatistics(primarySource);
-    if (normalizedPrimary && normalizedPrimary.metrics.length > 0) {
-      return normalizedPrimary;
+    const extractRevision = (resource: unknown): number | null => {
+      const rec = asRecord(resource);
+      return asNumber(rec?.revision) ?? asNumber(rec?.mesh_revision);
+    };
+    const candidates: Array<{
+      revision: number | null;
+      stats: MeshQualityStatistics | null;
+    }> = [
+      {
+        revision: extractRevision(semanticsRes.data),
+        stats: normalizeMeshQualityStatistics(
+          asRecord(asRecord(semanticsRes.data)?.mesh_build_diagnostics)?.mesh_statistics ?? null,
+        ),
+      },
+      {
+        revision: extractRevision(sharedReportRes.data),
+        stats: normalizeMeshQualityStatistics(
+          asRecord(asRecord(sharedReportRes.data)?.report)?.mesh_statistics ?? null,
+        ),
+      },
+      {
+        revision: extractRevision(sharedQualityRes.data),
+        stats: normalizeMeshQualityStatistics(
+          asRecord(sharedQualityRes.data)?.quality ?? null,
+        ),
+      },
+      {
+        revision: extractRevision(rawData),
+        stats: adaptQualityGatesStatisticsFallback(asRecord(rawData?.statistics)),
+      },
+    ];
+    // Prefer candidates explicitly stamped with currentMeshRevision so a stale
+    // semantics or quality projection never overrides the current build (MO-6).
+    if (currentMeshRevision !== null) {
+      const exactWithMetrics = candidates.find(
+        (candidate) =>
+          candidate.revision === currentMeshRevision &&
+          candidate.stats !== null &&
+          candidate.stats.metrics.length > 0,
+      );
+      if (exactWithMetrics?.stats) return exactWithMetrics.stats;
     }
-    return (
-      adaptQualityGatesStatisticsFallback(asRecord(rawData?.statistics)) ??
-      normalizedPrimary
+    const eligible = candidates.filter(
+      (candidate) =>
+        currentMeshRevision === null ||
+        candidate.revision === null ||
+        candidate.revision === currentMeshRevision,
     );
-  }, [rawData?.statistics, semanticsRes.data, sharedQualityRes.data, sharedReportRes.data]);
+    const firstWithMetrics = eligible.find(
+      (candidate) => candidate.stats !== null && candidate.stats.metrics.length > 0,
+    );
+    if (firstWithMetrics?.stats) return firstWithMetrics.stats;
+    const firstNonNull = eligible.find((candidate) => candidate.stats !== null);
+    return firstNonNull?.stats ?? null;
+  }, [
+    currentMeshRevision,
+    rawData,
+    semanticsRes.data,
+    sharedQualityRes.data,
+    sharedReportRes.data,
+  ]);
 
   const refinementState = useMemo(
     () => resolveMeshQualityRefinementState(qualityStatistics),
@@ -209,7 +285,7 @@ export function MeshQualityInspectorSpecPanel({
   }, [kernel.selection, manifestRes.data?.generation_id]);
 
   const handleSelectMetric = useCallback(
-    (metric: MeshQualityMetric["id"]) => {
+    (metric: MeshQualityHeatmapMetricId) => {
       const nodeId = `model:mesh:quality:${metric}`;
       kernel.selection?.set?.(
         {
@@ -294,6 +370,10 @@ export function MeshQualityInspectorSpecPanel({
   );
 
   const statsRec = asRecord(rawData?.statistics);
+  const manifestTopology = asRecord(asRecord(manifestRes.data)?.topology_counts);
+  const manifestElementCount =
+    asNumber(manifestTopology?.element_count) ??
+    asNumber(asRecord(manifestRes.data)?.element_count);
   const minQuality =
     qualityStatistics?.metrics[0]?.min ?? asNumber(statsRec?.min_quality);
   const p05Quality =
@@ -301,12 +381,83 @@ export function MeshQualityInspectorSpecPanel({
   const meanEdgeM =
     qualityStatistics?.edgeLength?.mean ?? asNumber(statsRec?.mean_edge_length_m);
   const elementCount =
-    qualityStatistics?.elementCount ?? asNumber(statsRec?.element_count);
+    qualityStatistics?.elementCount ??
+    asNumber(statsRec?.element_count) ??
+    manifestElementCount;
 
   const hasFailure =
     mixedCertificate.status === "rejected" ||
     mixedCertificate.familyGates.some((g) => g.status === "failed") ||
     checks.some((c) => c.status === "failed");
+  const hasWarning = checks.some((c) => c.status === "warn");
+  const hasPassedCheck = checks.some((c) => c.status === "pass");
+
+  const cellFamilyCounts = useMemo(() => {
+    const manifestRecord = asRecord(manifestRes.data);
+    const reportRecord =
+      asRecord(asRecord(sharedReportRes.data)?.report) ??
+      asRecord(sharedReportRes.data);
+    const topology = asRecord(manifestRecord?.topology_counts);
+    const reportCounts = asRecord(reportRecord?.element_counts_by_type);
+    const manifestCounts = asRecord(manifestRecord?.element_counts_by_type);
+    const totals = { hex8: 0, prism6: 0, pyramid5: 0, tet4: 0, tet10: 0 };
+    const meshParts = Array.isArray(manifestRecord?.mesh_parts)
+      ? manifestRecord.mesh_parts
+      : [];
+    for (const part of meshParts) {
+      const partRec = asRecord(part);
+      const counts = asRecord(partRec?.element_counts_by_type);
+      if (!counts) continue;
+      totals.hex8 += asNumber(counts.hex8) ?? asNumber(counts.hex) ?? 0;
+      totals.prism6 += asNumber(counts.prism6) ?? asNumber(counts.prism) ?? 0;
+      totals.pyramid5 += asNumber(counts.pyramid5) ?? asNumber(counts.pyramid) ?? 0;
+      totals.tet4 += asNumber(counts.tet4) ?? asNumber(counts.tet) ?? 0;
+      totals.tet10 += asNumber(counts.tet10) ?? 0;
+    }
+    const resolveCount = (keys: readonly string[], partTotal: number): number => {
+      for (const source of [reportCounts, manifestCounts, topology]) {
+        if (!source) continue;
+        for (const key of keys) {
+          const value = asNumber(source[key]);
+          if (value !== null) return value;
+        }
+      }
+      return partTotal;
+    };
+    return {
+      hex8: resolveCount(["hex8", "hex8_count", "hex_count", "hex"], totals.hex8),
+      prism6: resolveCount(["prism6", "prism6_count", "prism_count", "prism"], totals.prism6),
+      pyramid5: resolveCount(
+        ["pyramid5", "pyramid5_count", "pyramid_count", "pyramid"],
+        totals.pyramid5,
+      ),
+      tet10: resolveCount(["tet10", "tet10_count"], totals.tet10),
+      tet4: resolveCount(["tet4", "tet4_count", "tet_count", "tet"], totals.tet4),
+    };
+  }, [manifestRes.data, sharedReportRes.data]);
+  const nonTetCount =
+    cellFamilyCounts.prism6 + cellFamilyCounts.pyramid5 + cellFamilyCounts.hex8;
+  const reportRec =
+    asRecord(asRecord(sharedReportRes.data)?.report) ??
+    asRecord(sharedReportRes.data);
+  const reportBuildMode =
+    typeof reportRec?.build_mode === "string"
+      ? reportRec.build_mode
+      : typeof reportRec?.actual_method === "string"
+        ? reportRec.actual_method
+        : "";
+  const mixedBuildMode = /swept_hex|swept_prism|pure_prism|mixed/i.test(
+    reportBuildMode,
+  );
+  const hasMixedTopology =
+    nonTetCount > 0 ||
+    mixedBuildMode ||
+    mixedCertificate.status === "valid" ||
+    mixedCertificate.status === "rejected" ||
+    mixedCertificate.familyGates.length > 0;
+  const isMixedFailure =
+    mixedCertificate.status === "rejected" ||
+    mixedCertificate.familyGates.some((g) => g.status === "failed");
 
   const spec = useMemo<InspectorSpec<MeshQualityDraft>>(
     () => ({
@@ -342,12 +493,20 @@ export function MeshQualityInspectorSpecPanel({
         entityId: "model:mesh:quality",
         icon: Gauge,
         kindLabel: "FEM quality certificate & distributions",
-        statePill: () =>
-          hasFailure
-            ? { label: "Rejected", tone: "err" }
-            : mixedCertificate.status === "valid"
-              ? { label: "Qualified", tone: "ok" }
-              : { label: "Pending", tone: "neutral" },
+        statePill: () => {
+          if (hasFailure) return { label: "Rejected", tone: "err" };
+          if (hasMixedTopology && mixedCertificate.status === "valid") {
+            return { label: "Qualified", tone: "ok" };
+          }
+          if (hasWarning) return { label: "Warning", tone: "warn" };
+          if (
+            hasPassedCheck ||
+            (qualityStatistics !== null && qualityStatistics.metrics.length > 0)
+          ) {
+            return { label: "Passed", tone: "ok" };
+          }
+          return { label: "Pending", tone: "neutral" };
+        },
         title: () => "Mesh Quality & Qualification",
       },
       facts: () => [
@@ -378,8 +537,10 @@ export function MeshQualityInspectorSpecPanel({
           ? [
               {
                 id: "mixed-cert-rejected",
-                text: `Mixed-topology quality gate failed: ${sanitizeMeshDisplayText(mixedCertificate.reason)}`,
-                title: "Certificate rejected",
+                text: isMixedFailure
+                  ? `Mixed-topology quality gate failed: ${sanitizeMeshDisplayText(mixedCertificate.reason)}`
+                  : "One or more global mesh quality gates failed.",
+                title: isMixedFailure ? "Certificate rejected" : "Quality gate failed",
                 tone: "err",
               },
             ]
@@ -393,8 +554,10 @@ export function MeshQualityInspectorSpecPanel({
             {
               render: () => (
                 <QualityGatesSpecView
+                  cellFamilyCounts={cellFamilyCounts}
                   checks={checks}
                   gates={mixedCertificate.familyGates}
+                  isMixedTopology={hasMixedTopology}
                   mixedCertificate={mixedCertificate}
                 />
               ),
@@ -404,9 +567,14 @@ export function MeshQualityInspectorSpecPanel({
           ],
           summary: () =>
             hasFailure
-              ? `${mixedCertificate.familyGates.filter((g) => g.status === "failed").length} failed`
+              ? `${
+                  mixedCertificate.familyGates.filter((g) => g.status === "failed").length +
+                  checks.filter((c) => c.status === "failed").length
+                } failed`
               : "All gates passed",
-          title: "Quality gates & Mixed-P1 certificate",
+          title: hasMixedTopology
+            ? "Quality gates & Mixed-P1 certificate"
+            : "Quality gates",
         },
         {
           defaultOpen: true,
@@ -468,6 +636,7 @@ export function MeshQualityInspectorSpecPanel({
       },
     }),
     [
+      cellFamilyCounts,
       checks,
       elementCount,
       handleHoverSizeBin,
@@ -475,6 +644,10 @@ export function MeshQualityInspectorSpecPanel({
       handleSelectMetric,
       handleSelectWorstElement,
       hasFailure,
+      hasMixedTopology,
+      hasPassedCheck,
+      hasWarning,
+      isMixedFailure,
       meanEdgeM,
       minQuality,
       mixedCertificate,

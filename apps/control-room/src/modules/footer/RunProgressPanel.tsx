@@ -258,53 +258,57 @@ export function RunProgressView({
         aria-label="Operations summary and controls"
         className="fm-footer-toolbar fm-run-progress__summary"
       >
-        <span
-          className="fm-footer-badge fm-run-progress__headline"
-          data-phase={model.phase}
-          data-tone={phaseBadgeTone(model.phase)}
-          role="status"
-        >
-          <StepGlyph state={phaseGlyph(model.phase)} />
-          <span>{model.headline}</span>
-        </span>
+        {activeView === "run" ? (
+          <>
+            <span
+              className="fm-footer-badge fm-run-progress__headline"
+              data-phase={model.phase}
+              data-tone={phaseBadgeTone(model.phase)}
+              role="status"
+            >
+              <StepGlyph state={phaseGlyph(model.phase)} />
+              <span>{model.headline}</span>
+            </span>
 
-        {model.focus ? (
-          <span
-            className="fm-run-progress__focus"
-            tabIndex={0}
-            title={model.focus}
-          >
-            {model.focus}
-          </span>
-        ) : null}
-
-        {model.overallPercent !== null ? (
-          <span className="fm-run-progress__overall">
-            <Progress
-              value={model.overallPercent}
-              aria-label="Overall run progress"
-              className="fm-run-progress__overall-bar"
-              data-run-phase={model.phase}
-            />
-            <span className="fm-run-progress__overall-value">{model.overallPercent}%</span>
-          </span>
-        ) : null}
-
-        {runElapsed !== null || focusRemaining !== null ? (
-          <dl className="fm-run-progress__clock">
-            {runElapsed !== null ? (
-              <div>
-                <dt>Elapsed</dt>
-                <dd>{formatRunDuration(runElapsed)}</dd>
-              </div>
+            {model.focus ? (
+              <span
+                className="fm-run-progress__focus"
+                tabIndex={0}
+                title={model.focus}
+              >
+                {model.focus}
+              </span>
             ) : null}
-            {focusRemaining !== null ? (
-              <div title="Linear estimate for the active step from its published progress">
-                <dt>Left</dt>
-                <dd>~{formatRunDuration(focusRemaining)}</dd>
-              </div>
+
+            {model.overallPercent !== null ? (
+              <span className="fm-run-progress__overall">
+                <Progress
+                  value={model.overallPercent}
+                  aria-label="Overall run progress"
+                  className="fm-run-progress__overall-bar"
+                  data-run-phase={model.phase}
+                />
+                <span className="fm-run-progress__overall-value">{model.overallPercent}%</span>
+              </span>
             ) : null}
-          </dl>
+
+            {runElapsed !== null || focusRemaining !== null ? (
+              <dl className="fm-run-progress__clock">
+                {runElapsed !== null ? (
+                  <div>
+                    <dt>Elapsed</dt>
+                    <dd>{formatRunDuration(runElapsed)}</dd>
+                  </div>
+                ) : null}
+                {focusRemaining !== null ? (
+                  <div title="Linear estimate for the active step from its published progress">
+                    <dt>Left</dt>
+                    <dd>~{formatRunDuration(focusRemaining)}</dd>
+                  </div>
+                ) : null}
+              </dl>
+            ) : null}
+          </>
         ) : null}
 
         <div className="fm-run-progress__toolbar-actions">
@@ -365,6 +369,7 @@ export function RunProgressView({
           ) : null}
 
           <Button
+            aria-label="Copy summary"
             type="button"
             size="sm"
             variant="ghost"

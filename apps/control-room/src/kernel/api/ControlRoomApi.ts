@@ -7110,23 +7110,30 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           );
           this.requireApiInstanceCurrent();
         } catch (error) {
-          this.requestDiagnostics?.record({
-            byteLength,
-            channel: "http",
-            contentType: response.headers.get("content-type"),
-            detail: "binary decode failed",
-            direction: "rx",
-            durationMs: Math.max(0, nowMs() - decodeStartedAt),
-            etag,
-            method: "GET",
-            outcome: "error",
-            path: requestState.lastRequestPath,
-            requestId:
-              response.headers.get("x-request-id") ?? "binary-payload",
-            resourceKey: requestState.lastRequestPath,
-            sessionScopeKey,
-            status: response.status,
-          });
+          const isAbortedOrSuperseded =
+            Boolean(options.signal?.aborted) ||
+            (error instanceof Error && error.name === "AbortError") ||
+            (error instanceof ControlRoomApiError &&
+              error.code === "API_INSTANCE_MISMATCH");
+          if (!isAbortedOrSuperseded) {
+            this.requestDiagnostics?.record({
+              byteLength,
+              channel: "http",
+              contentType: response.headers.get("content-type"),
+              detail: "binary decode failed",
+              direction: "rx",
+              durationMs: Math.max(0, nowMs() - decodeStartedAt),
+              etag,
+              method: "GET",
+              outcome: "error",
+              path: requestState.lastRequestPath,
+              requestId:
+                response.headers.get("x-request-id") ?? "binary-payload",
+              resourceKey: requestState.lastRequestPath,
+              sessionScopeKey,
+              status: response.status,
+            });
+          }
           throw error;
         }
         const decodeDurationMs = Math.max(0, nowMs() - decodeStartedAt);

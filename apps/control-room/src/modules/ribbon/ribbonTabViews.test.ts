@@ -5,6 +5,7 @@ import type {
   QuantityCatalogResource,
 } from "@/kernel/api/apiTypes";
 
+import { surfaceFieldStatus } from "./ribbonContributions";
 import { quantityItemsForVisualizationTarget } from "./ribbonTabViews";
 
 describe("quantityItemsForVisualizationTarget", () => {
@@ -298,5 +299,47 @@ describe("quantityItemsForVisualizationTarget", () => {
     expect(
       quantityItemsForVisualizationTarget("H_therm", "object", fieldCatalog)[0],
     ).toEqual({ disabled: true, label: "Unavailable / H_therm", value: "H_therm" });
+  });
+
+  it("reports Field status none when field catalog has no available spatial quantities even with positive field_revision, and never reports unknown (H8)", () => {
+    const staleRevStatus = {
+      resources: { field_revision: 137, fields_revision: 137 },
+    } as never;
+
+    expect(
+      surfaceFieldStatus("orientation", staleRevStatus, {
+        quantities: [],
+        revision: 137,
+      } as unknown as FieldCatalogResource),
+    ).toEqual({ tone: "warning", value: "none" });
+
+    expect(
+      surfaceFieldStatus("orientation", staleRevStatus, {
+        quantities: [
+          { available: false, quantity_id: "m" },
+          { available: true, kind: "global_scalar", location: "global", quantity_id: "E_total" },
+          {
+            available: true,
+            kind: "spatial_scalar",
+            location: "cell",
+            quantity_id: "mat_alpha",
+            reason_code: "prepared_damping_read_only",
+            spatial: true,
+          },
+        ],
+        revision: 137,
+      } as unknown as FieldCatalogResource),
+    ).toEqual({ tone: "warning", value: "none" });
+
+    expect(
+      surfaceFieldStatus("orientation", staleRevStatus, {
+        quantities: [{ available: true, kind: "vector_field", location: "node", quantity_id: "m" }],
+        revision: 137,
+      } as unknown as FieldCatalogResource),
+    ).toEqual({ tone: "success", value: "available r137" });
+
+    const loadingStatus = surfaceFieldStatus("orientation", null, null);
+    expect(loadingStatus.value).toBe("loading");
+    expect(loadingStatus.value.toLowerCase()).not.toContain("unknown");
   });
 });

@@ -20,6 +20,10 @@ export interface CommitGeometryStackTransactionParams<
   label: string;
   sceneData: SceneResource | null | undefined;
   sessionScopeKey: string | null;
+  /** Bypass stale closure `sceneData` (e.g. immediately after flushing a dirty
+   *  draft) so `prepareAuthoringMutation` fetches the latest live scene
+   *  revision before executing the transaction. */
+  refetchSceneBeforeExecute?: boolean;
   execute: (params: { baseRevision: number | null }) => Promise<TResponse>;
 }
 
@@ -33,6 +37,7 @@ export async function commitGeometryStackTransaction<
 >({
   kernel,
   label,
+  refetchSceneBeforeExecute = false,
   sceneData,
   sessionScopeKey,
   execute,
@@ -65,7 +70,7 @@ export async function commitGeometryStackTransaction<
     api: kernel.api,
     authoringHistory: kernel.authoringHistory,
     layout: kernel.layout,
-    resourceData: { [MODEL_SCENE_PATH]: sceneData },
+    resourceData: refetchSceneBeforeExecute ? {} : { [MODEL_SCENE_PATH]: sceneData },
     selection: kernel.selection,
     sessionScopeKey: capturedScopeKey,
     isCurrentSessionScope,
@@ -76,7 +81,9 @@ export async function commitGeometryStackTransaction<
     label,
     ({ baseRevision }) => execute({ baseRevision: baseRevision ?? sceneRevision }),
     undefined,
-    sceneRevision !== null ? { expectedSceneRevision: sceneRevision } : undefined,
+    !refetchSceneBeforeExecute && sceneRevision !== null
+      ? { expectedSceneRevision: sceneRevision }
+      : undefined,
   );
 
   if (!isCurrentSessionScope()) {

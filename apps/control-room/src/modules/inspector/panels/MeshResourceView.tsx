@@ -41,10 +41,13 @@ export function formatValue(value: unknown): string {
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (typeof value === "number") {
     if (!Number.isFinite(value)) return "invalid";
+    if (value === 0 || Number.isInteger(value)) {
+      return Math.abs(value) >= 1e6 ? value.toExponential(3) : String(value);
+    }
     if (Math.abs(value) >= 1e4 || Math.abs(value) < 1e-3) {
       return value.toExponential(3);
     }
-    return String(value);
+    return Number(value.toPrecision(4)).toString();
   }
   if (typeof value === "string") return value;
   if (Array.isArray(value)) return `${value.length} items`;

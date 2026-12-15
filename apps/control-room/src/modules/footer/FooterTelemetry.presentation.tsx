@@ -1,4 +1,4 @@
-import { type FooterTelemetryStatus, type FooterScalarAttemptReference, resolveFooterSolverStatus, resolveFooterAntennaStage, resolveFooterEigensolveStage, resolveFooterMeanTimestep, resolveFooterScalarResourceSample, resolveFooterAcceptedMagnetizationFallback, resolveFooterActiveStageMethod, resolveFooterRuntimeRelaxationAlgorithm, scalarSampleNumber, isFooterLlgRuntimeStageMethod, scalarSampleMagnetization, type FooterAntennaStage, type FooterEigensolveStage, validStageTimestamp, type FooterRelaxationAlgorithm } from "./FooterTelemetry.model";
+import { type FooterTelemetryStatus, type FooterScalarAttemptReference, normalizeFooterStageMethod, resolveFooterSolverStatus, resolveFooterAntennaStage, resolveFooterEigensolveStage, resolveFooterLastCompletedStageMethod, resolveFooterMeanTimestep, resolveFooterScalarResourceSample, resolveFooterAcceptedMagnetizationFallback, resolveFooterActiveStageMethod, resolveFooterRuntimeRelaxationAlgorithm, scalarSampleNumber, isFooterLlgRuntimeStageMethod, scalarSampleMagnetization, type FooterAntennaStage, type FooterEigensolveStage, validStageTimestamp, type FooterRelaxationAlgorithm } from "./FooterTelemetry.model";
 import type { FrequencyDomainSweepProgressResource, ObjectMetricsResource, RunPerformanceResource, ScalarWindowResource, SolverStatusResource, StageExecutionResource } from "@/kernel/api/apiTypes";
 import type { ResourceResult } from "@/kernel/resources/resourceTypes";
 import { formatRuntimeStateLabel, formatRuntimeUserSolvePhaseLabel, isRuntimeStateActive, isRuntimeStateWaitingForCompute, resolveEffectiveRuntimeState, type RuntimeUserSolvePhase } from "@/kernel/runtime/runtimeStateDisplay";
@@ -109,9 +109,23 @@ export function buildFooterTelemetryModel(
   }
 
   const stageHandoff = runtimePhase?.stageHandoff === true;
+  const stageExecutionMatchesRun = Boolean(
+    stageExecution &&
+      status.run?.run_id &&
+      (!stageExecution.run_id || stageExecution.run_id === status.run.run_id),
+  );
+  const hasCompletedStageWithoutActiveStage =
+    stageExecutionMatchesRun &&
+    !isRuntimeStateActive(status.solver.state) &&
+    !isRuntimeStateActive(stageExecution?.runtime_state) &&
+    Array.isArray(stageExecution?.stages) &&
+    stageExecution.stages.some((stage) => isTerminalFooterSolverState(stage.status)) &&
+    !stageExecution.stages.some((stage) => isRuntimeStateActive(stage.status));
   const completedRun = !stageHandoff && (
     isTerminalFooterSolverState(status.solver.state) ||
-    isTerminalFooterSolverState(runtimePhase?.currentRunStatus)
+    isTerminalFooterSolverState(runtimePhase?.currentRunStatus) ||
+    isTerminalFooterSolverState(stageExecution?.runtime_state) ||
+    hasCompletedStageWithoutActiveStage
   );
   const liveSampleForStatus = stageHandoff
     ? null
@@ -360,10 +374,58 @@ export function buildFooterTelemetryModel(
         ? pseudoTimeSeconds
         : performanceClock?.timeSeconds ?? objectMetrics?.time_seconds ?? simTimeSeconds;
   const displayedStepTime = formatFooterSimulationTime(displayedStepTimeSeconds);
+  const completedStageMethod =
+    completedRun && !activeSolverExecution
+      ? resolveFooterLastCompletedStageMethod(status, stageExecution)
+      : null;
+  const lastCompletedStageKind = (() => {
+    if (!completedRun || activeSolverExecution || !stageExecution?.stages?.length) {
+      return null;
+    }
+    const matchingStage = [...stageExecution.stages]
+      .reverse()
+      .find((stage) => isTerminalFooterSolverState(stage.status));
+    const kind = matchingStage?.kind?.trim().toLowerCase() ?? "";
+    const stageId = matchingStage?.stage_id?.trim().toLowerCase() ?? "";
+    if (kind === "relax" || stageId.startsWith("relax")) return "Relax";
+    if (kind === "run" || stageId.startsWith("run")) return "LLG";
+    if (kind === "eigenmodes") return "Eigenmodes";
+    if (kind === "frequency_response") return "Frequency Response";
+    return kind ? kind.replace(/_/g, " ") : null;
+  })();
+  const completedDeviceBadge = status.run?.resolved_device?.trim()
+    ? status.run.resolved_device.trim().toUpperCase()
+    : null;
+  const completedSolverDescription =
+    completedRun && !activeSolverExecution && Boolean(status.run?.run_id)
+      ? runtimeSolverDescription ??
+        describeFooterSolverAlgorithm(
+          normalizeFooterStageMethod(completedStageMethod),
+          runSolverStatus?.integrator?.trim() || runtimePhase?.runtimeIntegrator,
+          completedStageMethod,
+        ) ??
+        (lastCompletedStageKind
+          ? {
+              detail: completedDeviceBadge
+                ? `Completed ${lastCompletedStageKind} on ${completedDeviceBadge}`
+                : `Completed ${lastCompletedStageKind}`,
+              value: completedDeviceBadge
+                ? `${lastCompletedStageKind} · ${completedDeviceBadge}`
+                : lastCompletedStageKind,
+            }
+          : completedDeviceBadge
+            ? {
+                detail: `Completed on ${completedDeviceBadge}`,
+                value: completedDeviceBadge,
+              }
+            : null)
+      : null;
   const solverMetric: FooterTelemetryMetric = {
     detail: activeSolverExecution
       ? runtimeSolverDescription?.detail ?? "Runtime solver provenance unavailable"
-      : "No active solver execution",
+      : completedSolverDescription
+        ? completedSolverDescription.detail
+        : "No active solver execution",
     icon: <Gauge size={14} aria-hidden="true" />,
     id: "active-solver",
     label: "Solver",
@@ -371,8 +433,10 @@ export function buildFooterTelemetryModel(
       ? `Runtime state: ${runtimeStateLabel}`
       : `State: ${runtimeStateLabel}`,
     value: activeSolverExecution
-      ? runtimeSolverDescription?.value ?? "Unknown"
-      : "—",
+      ? runtimeSolverDescription?.value ?? "Resolving"
+      : completedSolverDescription
+        ? completedSolverDescription.value
+        : "—",
   };
   const frequencyDomainProgress = buildFrequencyDomainProgress({
     responseProgress,

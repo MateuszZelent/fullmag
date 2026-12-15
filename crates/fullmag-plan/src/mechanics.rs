@@ -6392,7 +6392,7 @@ fn cell_volume_and_centroid(mesh: &MeshIR, cell_idx: usize) -> (f64, [f64; 3]) {
         }
     };
     match mesh.cells.types.get(cell_idx).copied() {
-        Some(FemCellTypeIR::Tet4) if nodes.len() >= 4 => {
+        Some(FemCellTypeIR::Tet4 | FemCellTypeIR::Tet10) if nodes.len() >= 4 => {
             accum_tet(nodes[0], nodes[1], nodes[2], nodes[3]);
         }
         Some(FemCellTypeIR::Prism6) if nodes.len() >= 6 => {
@@ -6444,7 +6444,7 @@ fn cell_volume_and_centroid(mesh: &MeshIR, cell_idx: usize) -> (f64, [f64; 3]) {
 
 fn cell_faces_nodes(cell_type: FemCellTypeIR, nodes: &[u32]) -> Vec<Vec<u32>> {
     match cell_type {
-        FemCellTypeIR::Tet4 if nodes.len() >= 4 => vec![
+        FemCellTypeIR::Tet4 | FemCellTypeIR::Tet10 if nodes.len() >= 4 => vec![
             vec![nodes[0], nodes[1], nodes[2]],
             vec![nodes[0], nodes[1], nodes[3]],
             vec![nodes[0], nodes[2], nodes[3]],
@@ -6775,6 +6775,10 @@ pub(crate) fn lower_fem_v2_mechanics(
                 } else {
                     mat_has_tet4[m_idx] = true;
                 }
+            }
+            FemCellTypeIR::Tet10 => {
+                mat_has_tet[m_idx] = true;
+                mat_has_tet10[m_idx] = true;
             }
             FemCellTypeIR::Prism6 | FemCellTypeIR::Hex8 => {
                 if fe_order <= 1 {

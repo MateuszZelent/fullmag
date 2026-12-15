@@ -526,7 +526,7 @@ fn fmmq_metric_unit(metric_id: &str) -> Option<&'static str> {
                     .strip_prefix(prefix)
                     .and_then(|value| value.strip_suffix(".v1"))
                 {
-                    if matches!(family, "tet4" | "prism6" | "pyramid5" | "hex8") {
+                    if matches!(family, "tet4" | "tet10" | "prism6" | "pyramid5" | "hex8") {
                         return Some(if prefix == "signed_jacobian." {
                             "m^3"
                         } else {
@@ -732,6 +732,7 @@ pub(crate) fn validate_fmmq_v2_payload(
             as usize;
         let expected_arity = match family {
             "tet4" => 4,
+            "tet10" => 10,
             "prism6" => 6,
             "pyramid5" => 5,
             "hex8" => 8,
@@ -1589,6 +1590,142 @@ mod tests {
             encoded,
             br#"{"a":-2.5e+20,"nested":{"a":true,"b":1.0},"z":1e-7}"#
         );
+    }
+
+    #[test]
+    fn fmmq_v2_accepts_p2_tet10_family_and_metrics() {
+        let element_count: usize = 2;
+        let topology_fp = "sha256:p2-tet10-topology";
+        let policy_fp = "sha256:p2-tet10-policy";
+        let identity = serde_json::json!({
+            "families": [{
+                "element_count": element_count,
+                "family": "tet10",
+                "node_arity": 10,
+                "ordinal_max": 1,
+                "ordinal_min": 0,
+                "ordinal_ranges": [[0, 1]],
+            }],
+            "format": "fmmq.v2",
+            "mesh_revision": "42",
+            "policy_fingerprint": policy_fp,
+            "schema_version": "fmmq_identity.v1",
+            "topology_fingerprint": topology_fp,
+        });
+        let identity_bytes = canonical_json_bytes(&identity).unwrap();
+
+        let metric_specs: Vec<(&str, &str, Option<&str>, [f64; 2])> = vec![
+            ("cell.sicn.v1", "1", None, [0.62, 0.84]),
+            ("cell.gamma.v1", "1", None, [0.55, 0.78]),
+            ("signed_jacobian.tet10.v1", "m^3", Some("tet10"), [1.0e-24, 1.5e-24]),
+            ("scaled_jacobian.tet10.v1", "1", Some("tet10"), [0.62, 0.84]),
+            ("edge_aspect.tet10.v1", "1", Some("tet10"), [1.2, 1.4]),
+            ("skewness.tet10.v1", "1", Some("tet10"), [0.70, 0.85]),
+        ];
+
+        // Build directory with two passes so offsets match exact canonical JSON byte length.
+        let mut ordinal_bytes = Vec::new();
+        let mut data_bytes = Vec::new();
+        let mut metric_rel_offsets = Vec::new();
+        for (_, _, _, values) in &metric_specs {
+            let ord_rel = ordinal_bytes.len();
+            for ord in 0u64..(element_count as u64) {
+                ordinal_bytes.extend_from_slice(&ord.to_le_bytes());
+            }
+            let dat_rel = data_bytes.len();
+            for v in values {
+                data_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            metric_rel_offsets.push((ord_rel, dat_rel));
+        }
+
+        let build_directory = |ord_base: usize, dat_base: usize| -> Vec<u8> {
+            let mut entries = Vec::new();
+            for ((id, unit, family, _), (ord_rel, dat_rel)) in
+                metric_specs.iter().zip(&metric_rel_offsets)
+            {
+                let value_slice = &data_bytes[*dat_rel..*dat_rel + element_count * 8];
+                let checksum = format!("sha256:{}", hex_encode(&Sha256::digest(value_slice)));
+                let mut entry = serde_json::json!({
+                    "checksum": checksum,
+                    "count": element_count,
+                    "data_offset": dat_base + dat_rel,
+                    "dtype": "f64le",
+                    "id": id,
+                    "ordinal_arity": 1,
+                    "ordinal_count": element_count,
+                    "ordinal_offset": ord_base + ord_rel,
+                    "unit": unit,
+                });
+                if let Some(fam) = family {
+                    entry["family"] = serde_json::json!(fam);
+                }
+                entries.push(entry);
+            }
+            let directory = serde_json::json!({
+                "metrics": entries,
+                "schema_version": "fmmq_metric_directory.v1",
+            });
+            canonical_json_bytes(&directory).unwrap()
+        };
+
+        let header_len: usize = 128;
+        let identity_offset = header_len;
+        let directory_offset = identity_offset + identity_bytes.len();
+        let mut dir_len_guess = build_directory(0, 0).len();
+        let (directory_bytes, ordinal_offset, data_offset) = loop {
+            let ord_off = directory_offset + dir_len_guess;
+            let dat_off = ord_off + ordinal_bytes.len();
+            let dir_bytes = build_directory(ord_off, dat_off);
+            if dir_bytes.len() == dir_len_guess {
+                break (dir_bytes, ord_off, dat_off);
+            }
+            dir_len_guess = dir_bytes.len();
+        };
+        let digest_offset = data_offset + data_bytes.len();
+
+        let mut payload = Vec::with_capacity(digest_offset + 32);
+        payload.extend_from_slice(b"FMMQ");
+        payload.push(2); // version
+        payload.push(1); // little endian
+        payload.extend_from_slice(&(header_len as u16).to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes()); // flags
+        payload.extend_from_slice(&(element_count as u64).to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes()); // family_count
+        payload.extend_from_slice(&(metric_specs.len() as u32).to_le_bytes());
+        for (off, len) in [
+            (identity_offset, identity_bytes.len()),
+            (directory_offset, directory_bytes.len()),
+            (ordinal_offset, ordinal_bytes.len()),
+            (data_offset, data_bytes.len()),
+            (digest_offset, 32usize),
+        ] {
+            payload.extend_from_slice(&(off as u64).to_le_bytes());
+            payload.extend_from_slice(&(len as u64).to_le_bytes());
+        }
+        payload.extend_from_slice(&[0u8; 20]);
+        assert_eq!(payload.len(), header_len);
+        payload.extend_from_slice(&identity_bytes);
+        payload.extend_from_slice(&directory_bytes);
+        payload.extend_from_slice(&ordinal_bytes);
+        payload.extend_from_slice(&data_bytes);
+        let digest = Sha256::digest(&payload);
+        payload.extend_from_slice(&digest);
+
+        let validated = validate_fmmq_v2_payload(&payload, Some(topology_fp))
+            .expect("validate_fmmq_v2_payload must accept tet10 family with arity 10 and tet10 metrics");
+        assert_eq!(validated.element_count, 2);
+        assert_eq!(validated.topology_fingerprint, topology_fp);
+
+        let sicn = per_element_quality_metric_from_fmmq(&payload, CrossSectionQualityMetric::Sicn)
+            .expect("SICN extraction must succeed")
+            .expect("SICN channel must be present");
+        assert_eq!(sicn, vec![0.62, 0.84]);
+        let gamma =
+            per_element_quality_metric_from_fmmq(&payload, CrossSectionQualityMetric::Gamma)
+                .expect("Gamma extraction must succeed")
+                .expect("Gamma channel must be present");
+        assert_eq!(gamma, vec![0.55, 0.78]);
     }
 
     fn make_fmmq(sicn: &[f64], gamma: &[f64], volume: &[f64]) -> Vec<u8> {

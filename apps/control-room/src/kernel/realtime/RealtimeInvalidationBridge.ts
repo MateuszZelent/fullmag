@@ -32,6 +32,8 @@ import {
   DATA_FDM_REGION_MEMBERSHIP_BINARY_PATH,
   DATA_FDM_REGION_MEMBERSHIP_SCOPED_PATH,
   DATA_FDM_REGION_MEMBERSHIPS_PATH,
+  DATA_MESH_REGION_MEMBERSHIP_PATH,
+  DATA_MESH_REGION_MEMBERSHIPS_PATH,
   DATA_FIELDS_PATH,
   DATA_FIELD_META_PATH,
   DATA_QUANTITIES_PATH,
@@ -51,11 +53,15 @@ import {
   MESHING_SHARED_DOMAIN_POLICY_PATH,
   MESHING_SHARED_DOMAIN_QUALITY_PATH,
   MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH,
+  MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH,
   MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
+  MESHING_SHARED_DOMAIN_REPORT_PATH,
   MESHING_UNIVERSE_POLICY_PATH,
   MESHING_UNIVERSE_QUALITY_PATH,
   MESHING_UNIVERSE_REPORT_PATH,
   MESHING_SUMMARY_PATH,
+  MODEL_GEOMETRY_DIAGNOSTICS_PATH,
+  MODEL_GEOMETRY_VALIDATION_PATH,
   MODEL_MATERIAL_FIELDS_PATH,
   MODEL_MAGNETIZATION_ASSET_PATH,
   MODEL_MATERIAL_PATH,
@@ -79,6 +85,7 @@ import {
   SIMULATION_COMMANDS_PATH,
   SIMULATION_OBJECT_METRICS_PATH,
   SIMULATION_PREPARATION_PATH,
+  SIMULATION_RUN_CURRENT_PATH,
   SIMULATION_STAGE_RECOVERY_PATH,
   SIMULATION_SOLVER_ENERGIES_CURRENT_PATH,
   SIMULATION_SOLVER_ENERGIES_HISTORY_PATH,
@@ -952,6 +959,7 @@ export class RealtimeInvalidationBridge {
       this.invalidateMeshBuildCompletionDependents(resourceKey, revision);
       this.invalidateModelReadinessDependent(resourceKey, revision);
       this.invalidateFdmMembershipDependents(resourceKey, revision);
+      this.invalidateFemMembershipDependents(resourceKey, revision);
       this.invalidateHysteresisAnalysisDependents(resourceKey, revision);
       const dependentStatusRevision =
         this.invalidateRuntimeLifecycleDependents(resourceKey, revision);
@@ -1023,52 +1031,73 @@ export class RealtimeInvalidationBridge {
   ): void {
     if (recommendedFetch !== MESHING_BUILDS_LATEST_SUCCESSFUL_PATH) return;
 
-    this.resources.invalidate(MODEL_SCENE_PATH, revision);
-    this.resources.invalidate(MODEL_READINESS_PATH, revision);
+    // MO-6b: MESHING_BUILDS_LATEST_SUCCESSFUL_PATH carries `mesh_build_revision`
+    // (which increments on build starts and progress ticks), a distinct numeric
+    // namespace from `mesh_revision` / `scene_revision`. Wrap downstream targets
+    // with `dependentResourceRevision` so raw numeric `mesh_build_revision` never
+    // poisons `isOlderNumericRevision` or falsely matches cached `data.revision`.
+    const dependentRevision = dependentResourceRevision(recommendedFetch, revision);
+
+    this.resources.invalidate(SIMULATION_COMMANDS_PATH, dependentRevision);
+    this.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, dependentRevision);
+    this.resources.invalidate(MODEL_SCENE_PATH, dependentRevision);
+    this.resources.invalidate(MODEL_READINESS_PATH, dependentRevision);
+    this.resources.invalidate(MODEL_GEOMETRY_VALIDATION_PATH, dependentRevision);
+    this.resources.invalidate(MODEL_GEOMETRY_DIAGNOSTICS_PATH, dependentRevision);
+    // MESHING_BUILDS_CURRENT_PATH shares the native `mesh_build_revision` namespace.
     this.resources.invalidate(MESHING_BUILDS_CURRENT_PATH, revision);
-    this.resources.invalidate(MESHING_SUMMARY_PATH, revision);
-    this.resources.invalidate(MESHING_SEMANTICS_PATH, revision);
-    this.resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, revision);
-    this.resources.invalidate(MESHING_PERIODIC_PAIRS_PATH, revision);
-    this.resources.invalidate(VISUALIZATION_STATE_PATH, revision);
-    this.resources.invalidate(DATA_DOMAIN_META_PATH, revision);
-    this.resources.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, revision);
-    this.resources.invalidate(DATA_FDM_REGION_MEMBERSHIPS_PATH, revision);
+    this.resources.invalidate(MESHING_SUMMARY_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SEMANTICS_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_REPORT_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_PERIODIC_PAIRS_PATH, dependentRevision);
+    this.resources.invalidate(VISUALIZATION_STATE_PATH, dependentRevision);
+    this.resources.invalidate(DATA_DOMAIN_META_PATH, dependentRevision);
+    this.resources.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, dependentRevision);
+    this.resources.invalidate(DATA_FIELDS_PATH, dependentRevision);
+    this.resources.invalidate(DATA_QUANTITIES_PATH, dependentRevision);
+    this.resources.invalidate(DATA_FDM_REGION_MEMBERSHIPS_PATH, dependentRevision);
     this.resources.invalidate(
       DATA_FDM_REGION_MEMBERSHIP_BINARY_PATH,
-      revision,
+      dependentRevision,
     );
     this.resources.invalidatePrefix(
       FDM_REGION_MEMBERSHIP_SCOPED_PREFIX,
-      revision,
+      dependentRevision,
     );
-    this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_PATH, revision);
-    this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH, revision);
-    this.resources.invalidate(MESHING_UNIVERSE_QUALITY_PATH, revision);
-    this.resources.invalidate(MESHING_UNIVERSE_REPORT_PATH, revision);
+    this.resources.invalidatePrefix(
+      `${DATA_MESH_REGION_MEMBERSHIP_PATH}:`,
+      dependentRevision,
+    );
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_DATA_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_UNIVERSE_POLICY_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_UNIVERSE_QUALITY_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_UNIVERSE_REPORT_PATH, dependentRevision);
     this.resources.invalidate(
       MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
-      revision,
+      dependentRevision,
     );
     this.resources.invalidatePrefix(
       resourceFamilyPrefix(MESHING_OBJECT_TOPOLOGY_PATH),
-      revision,
+      dependentRevision,
     );
     this.resources.invalidatePrefix(
       resourceFamilyPrefix(MESHING_OBJECT_REPORT_PATH),
-      revision,
+      dependentRevision,
     );
     this.resources.invalidatePrefix(
       resourceFamilyPrefix(MESHING_OBJECT_QUALITY_PATH),
-      revision,
+      dependentRevision,
     );
     this.resources.invalidatePrefix(
       resourceFamilyPrefix(MESHING_OBJECT_SIZE_FIELD_PATH),
-      revision,
+      dependentRevision,
     );
     this.resources.invalidatePrefix(
       resourceFamilyPrefix(ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH),
-      revision,
+      dependentRevision,
     );
   }
 
@@ -1084,6 +1113,23 @@ export class RealtimeInvalidationBridge {
     );
     this.resources.invalidatePrefix(
       FDM_REGION_MEMBERSHIP_SCOPED_PREFIX,
+      revision,
+    );
+  }
+
+  private invalidateFemMembershipDependents(
+    recommendedFetch: string,
+    revision: ResourceRevision,
+  ): void {
+    if (
+      recommendedFetch !== DATA_MESH_REGION_MEMBERSHIPS_PATH &&
+      recommendedFetch !== DATA_DOMAIN_TOPOLOGY_PATH &&
+      recommendedFetch !== MESHING_SHARED_DOMAIN_MANIFEST_PATH
+    ) {
+      return;
+    }
+    this.resources.invalidatePrefix(
+      `${DATA_MESH_REGION_MEMBERSHIP_PATH}:`,
       revision,
     );
   }
@@ -1105,9 +1151,14 @@ export class RealtimeInvalidationBridge {
     this.resources.invalidate(MODEL_EXTERNAL_CIRCUITS_PATH, dependentRevision);
     this.resources.invalidate(MODEL_READINESS_PATH, dependentRevision);
     this.resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, dependentRevision);
-    // Mesh policies are projections of the scene document; their revision is
-    // the mesh revision that the policy PUT routes check as expected_revision.
+    // Mesh policies and quality projections follow scene/mesh updates; invalidating
+    // quality gates, quality stats, report, and summary alongside semantics prevents
+    // stale enclosing-revision certificate mismatches after scene mutations (MO-6).
     this.resources.invalidate(MESHING_SEMANTICS_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_GATES_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_QUALITY_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SHARED_DOMAIN_REPORT_PATH, dependentRevision);
+    this.resources.invalidate(MESHING_SUMMARY_PATH, dependentRevision);
     this.resources.invalidate(MESHING_UNIVERSE_POLICY_PATH, dependentRevision);
     this.resources.invalidate(MESHING_SHARED_DOMAIN_POLICY_PATH, dependentRevision);
     this.resources.invalidatePrefix(
@@ -1168,12 +1219,14 @@ export class RealtimeInvalidationBridge {
     if (recommendedFetch === SIMULATION_COMMANDS_PATH) {
       this.resources.invalidate(SIMULATION_SOLVER_STATUS_PATH, dependentRevision);
       this.resources.invalidate(SIMULATION_STAGES_EXECUTION_PATH, dependentRevision);
+      this.resources.invalidate(SIMULATION_RUN_CURRENT_PATH, dependentRevision);
       return dependentRevision;
     }
 
     if (recommendedFetch === SIMULATION_STAGES_EXECUTION_PATH) {
       this.resources.invalidate(SIMULATION_SOLVER_STATUS_PATH, dependentRevision);
       this.resources.invalidate(SIMULATION_COMMANDS_PATH, dependentRevision);
+      this.resources.invalidate(SIMULATION_RUN_CURRENT_PATH, dependentRevision);
       // Catalog, inspection metadata and payloads share the canonical stage prefix.
       this.resources.invalidatePrefix(ANTENNA_STAGE_OUTPUT_CATALOG_PREFIX, dependentRevision);
       this.resources.invalidateMatching(

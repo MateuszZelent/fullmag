@@ -274,6 +274,7 @@ mod mesh_asset_validation_tests {
         for ordinal in 0..mesh.cells.types.len() {
             let family = match mesh.cells.types[ordinal] {
                 crate::FemCellTypeIR::Tet4 => "tet4",
+                crate::FemCellTypeIR::Tet10 => "tet10",
                 crate::FemCellTypeIR::Prism6 => "prism6",
                 crate::FemCellTypeIR::Pyramid5 => "pyramid5",
                 crate::FemCellTypeIR::Hex8 => "hex8",
@@ -298,6 +299,7 @@ mod mesh_asset_validation_tests {
         for ordinal in 0..mesh.facets.types.len() {
             let family = match mesh.facets.types[ordinal] {
                 crate::FemFacetTypeIR::Tri3 => "tri3",
+                crate::FemFacetTypeIR::Tri6 => "tri6",
                 crate::FemFacetTypeIR::Quad4 => "quad4",
             };
             let role = match mesh.facets.roles[ordinal] {
@@ -1043,6 +1045,7 @@ mod mesh_asset_validation_tests {
         for ordinal in 0..mesh.facets.types.len() {
             let family = match mesh.facets.types[ordinal] {
                 crate::FemFacetTypeIR::Tri3 => "tri3",
+                crate::FemFacetTypeIR::Tri6 => "tri6",
                 crate::FemFacetTypeIR::Quad4 => "quad4",
             };
             let role = match mesh.facets.roles[ordinal] {

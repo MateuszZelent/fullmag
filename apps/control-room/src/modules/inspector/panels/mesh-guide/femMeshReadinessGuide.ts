@@ -437,6 +437,8 @@ function resolveSharedDomainBuildStep({
     asNumber(topologyCounts?.vertices) ??
     asNumber(manifestRecord?.node_count);
   const sourceRev = asNumber(manifestRecord?.source_scene_revision);
+  const validatedRev =
+    asNumber(manifestRecord?.validated_for_scene_revision) ?? sourceRev;
 
   const chips: FemMeshGuideParameterChip[] = [];
   if (sceneRevision !== null) {
@@ -446,11 +448,11 @@ function resolveSharedDomainBuildStep({
       value: String(sceneRevision),
     });
   }
-  if (sourceRev !== null) {
+  if (validatedRev !== null) {
     chips.push({
       label: "mesh_source_rev",
-      source: sourceRev === sceneRevision ? "authored" : "missing",
-      value: String(sourceRev),
+      source: validatedRev === sceneRevision ? "authored" : "missing",
+      value: String(validatedRev),
     });
   }
   if (elementCount !== null) {
@@ -607,7 +609,7 @@ function resolveSharedDomainBuildStep({
     parameterChips: chips,
     status: "stale",
     statusLabel: "Stale",
-    summary: `Mesh is out of date (mesh rev ${sourceRev ?? "?"} vs scene rev ${sceneRevision ?? "?"})`,
+    summary: `Mesh is out of date (mesh rev ${validatedRev ?? sourceRev ?? "?"} vs scene rev ${sceneRevision ?? "?"})`,
     title: "5. Shared-Domain FEM Mesh Build",
   };
 }
