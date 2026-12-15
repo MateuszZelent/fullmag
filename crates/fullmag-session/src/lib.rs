@@ -50,6 +50,7 @@ pub mod repository_path;
 pub mod runtime_service;
 pub mod runtime_service_host;
 pub mod runtime_service_startup;
+pub mod slurm_allocation;
 pub mod solution_field_geometry;
 pub mod solution_scalar_source;
 pub mod solution_set_catalog;

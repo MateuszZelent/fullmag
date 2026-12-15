@@ -16,6 +16,7 @@ const login = () => ({ ...identity(), session_handle: handle });
 
 function client() {
   return {
+    queue: vi.fn(), chunk: vi.fn(),
     available: () => true,
     workspace: vi.fn(),
     signIn: vi.fn(async (_token: string) => login()),

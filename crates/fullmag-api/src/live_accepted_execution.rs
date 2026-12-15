@@ -2026,15 +2026,21 @@ fn materialize_live_accepted(
     commit_prepared_live_accepted(&prepared)
 }
 
-/// Apply the Docker output binding only to the lowered execution inputs for an
-/// admitted source script.  The authored SceneDocument and the Python export
-/// remain unchanged; ordinary UI/managed sources outside the Docker source
-/// prefix retain their existing output policy.
-fn apply_docker_output_storage_binding<'a>(
+/// Bind deployment storage to lowered inputs, preserving the authored scene
+/// and Python export. MicroLab also accepts UI scenes without a source path.
+fn apply_live_output_storage_binding<'a>(
     problems: impl IntoIterator<Item = &'a mut fullmag_ir::ProblemIR>,
     scene: &fullmag_authoring::SceneDocument,
     source_script_path: Option<&Path>,
 ) -> Result<(), ApiError> {
+    if let Some(root) = crate::accepted_project_storage::microlab::configured()
+        .map_err(|error| ApiError::internal(error.to_string()))?
+    {
+        for problem in problems {
+            root.bind(problem).map_err(|error| ApiError::bad_request(error.to_string()))?;
+        }
+        return Ok(());
+    }
     let Some(source_script_path) = source_script_path else {
         return Ok(());
     };
@@ -2994,7 +3000,7 @@ fn prepare_live_accepted_with_session_dir(
             }
             let problems = std::iter::once(&mut config.ir)
                 .chain(config.stages.iter_mut().map(|stage| &mut stage.ir));
-            apply_docker_output_storage_binding(
+            apply_live_output_storage_binding(
                 problems,
                 &effective_scene,
                 source_script_path.as_deref(),
@@ -3040,7 +3046,7 @@ fn prepare_live_accepted_with_session_dir(
                 }
                 let problems = std::iter::once(&mut config.ir)
                     .chain(config.stages.iter_mut().map(|stage| &mut stage.ir));
-                apply_docker_output_storage_binding(problems, &effective_scene, Some(source_path))?;
+                apply_live_output_storage_binding(problems, &effective_scene, Some(source_path))?;
                 config
             } else {
                 // Bind the profile before preparing geometry for Scene-only input.
@@ -3144,7 +3150,7 @@ fn prepare_live_accepted_with_session_dir(
             "Python/Gmsh preparation finished. Validating the materialized Study inputs and resolving execution plans; no solver has started."
         },
     );
-    apply_docker_output_storage_binding(
+    apply_live_output_storage_binding(
         inputs.iter_mut().map(|input| &mut input.problem),
         &effective_scene,
         source_script_path.as_deref(),
@@ -3323,7 +3329,7 @@ fn prepare_live_accepted_with_session_dir(
                 )?;
                 let problems = std::iter::once(&mut materialized_config.ir)
                     .chain(materialized_config.stages.iter_mut().map(|stage| &mut stage.ir));
-                apply_docker_output_storage_binding(
+                apply_live_output_storage_binding(
                     problems,
                     &effective_scene,
                     source_script_path.as_deref(),
@@ -3356,7 +3362,7 @@ fn prepare_live_accepted_with_session_dir(
             )?;
             let problems = std::iter::once(&mut materialized_config.ir)
                 .chain(materialized_config.stages.iter_mut().map(|stage| &mut stage.ir));
-            apply_docker_output_storage_binding(
+            apply_live_output_storage_binding(
                 problems,
                 &effective_scene,
                 Some(startup_path),
@@ -4326,7 +4332,7 @@ mod tests {
     use crate::types::CurrentLiveRequestContext;
 
     use super::{
-        accepted_frontier_preparation_is_ready, apply_docker_output_storage_binding,
+        accepted_frontier_preparation_is_ready, apply_live_output_storage_binding,
         apply_live_accepted_observation_output_defaults,
         apply_resolved_docker_output_storage_binding, bounded_gpu_relaxation_algorithm,
         bounded_recovery_error, bounded_fdm_gpu_bb_plan, explicit_fdm_projected_bb,
@@ -5531,7 +5537,7 @@ mod tests {
     fn docker_output_binding_skips_managed_ui_source_outside_container_prefix() {
         let mut inputs = Vec::new();
         let scene = fullmag_authoring::SceneDocument::default();
-        apply_docker_output_storage_binding(
+        apply_live_output_storage_binding(
             &mut inputs,
             &scene,
             Some(Path::new("/workspace/ui/scene.py")),

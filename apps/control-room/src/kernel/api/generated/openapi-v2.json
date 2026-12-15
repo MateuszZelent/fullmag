@@ -69000,6 +69000,460 @@
         ]
       }
     },
+    "/v2/platform/microlab/chunk": {
+      "post": {
+        "operationId": "platform_post_platform_microlab_chunk",
+        "parameters": [
+          {
+            "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "offset": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "task_id": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "version": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "task_id",
+                  "path",
+                  "version",
+                  "offset"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Read a verified block of a completed PCSS result"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Read a verified block of a completed PCSS result",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/queue": {
+      "post": {
+        "operationId": "platform_post_platform_microlab_queue",
+        "parameters": [
+          {
+            "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "operation": {
+                        "enum": [
+                          "catalog"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "operation"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "memory_gb": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "mode": {
+                        "enum": [
+                          "remote-controlled",
+                          "headless"
+                        ],
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "num_cpus": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "operation": {
+                        "enum": [
+                          "enqueue"
+                        ],
+                        "type": "string"
+                      },
+                      "partition": {
+                        "enum": [
+                          "proxima",
+                          "proxima-cpu",
+                          "standard"
+                        ],
+                        "type": "string"
+                      },
+                      "project_id": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "request_id": {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      "scripts": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "time_limit": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "project_id",
+                      "name",
+                      "mode",
+                      "scripts",
+                      "num_cpus",
+                      "memory_gb",
+                      "time_limit",
+                      "request_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "operation": {
+                        "enum": [
+                          "connect"
+                        ],
+                        "type": "string"
+                      },
+                      "task_id": {
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "task_id"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "cursor": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "operation": {
+                        "enum": [
+                          "results"
+                        ],
+                        "type": "string"
+                      },
+                      "task_id": {
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "task_id",
+                      "cursor"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "enabled": {
+                          "type": "boolean"
+                        },
+                        "operation": {
+                          "enum": [
+                            "catalog"
+                          ],
+                          "type": "string"
+                        },
+                        "partitions": {
+                          "items": {
+                            "enum": [
+                              "proxima",
+                              "proxima-cpu",
+                              "standard"
+                            ],
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "projects": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "id": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "name"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "workers": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "id": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "name": {
+                                "type": "string"
+                              },
+                              "project_id": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "status": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "name",
+                              "status",
+                              "project_id"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "projects",
+                        "workers",
+                        "enabled"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "ids": {
+                          "items": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "type": "array"
+                        },
+                        "operation": {
+                          "enum": [
+                            "enqueue"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "ids"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "base_url": {
+                          "type": "string"
+                        },
+                        "operation": {
+                          "enum": [
+                            "connect"
+                          ],
+                          "type": "string"
+                        },
+                        "ready": {
+                          "type": "boolean"
+                        },
+                        "token": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "ready",
+                        "base_url",
+                        "token"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "files": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "path": {
+                                "type": "string"
+                              },
+                              "size": {
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "version": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "path",
+                              "size",
+                              "version"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "next_cursor": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "operation": {
+                          "enum": [
+                            "results"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "files",
+                        "next_cursor"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Manage the signed-in user’s Fullmag queue on PCSS"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Manage the signed-in user’s Fullmag queue on PCSS",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
     "/v2/platform/microlab/session": {
       "delete": {
         "operationId": "platform_delete_platform_microlab_session",
@@ -69313,7 +69767,8 @@
                           "mode": {
                             "enum": [
                               "headless",
-                              "ui"
+                              "ui",
+                              "remote-controlled"
                             ],
                             "type": "string"
                           },

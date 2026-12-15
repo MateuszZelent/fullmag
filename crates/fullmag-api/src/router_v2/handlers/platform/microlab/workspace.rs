@@ -408,7 +408,7 @@ fn project_tasks(tasks: Vec<ActiveTaskRecord>, user_id: i64) -> TaskProjection {
 }
 
 fn is_supported_mode(mode: &str) -> bool {
-    matches!(mode, "headless" | "ui")
+    matches!(mode, "headless" | "ui" | "remote-controlled")
 }
 
 fn is_mx3_path<'de, D>(deserializer: D) -> Result<bool, D::Error>

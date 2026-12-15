@@ -9,6 +9,18 @@ pub(super) use fullmag_runtime_control::worker_cgroup::LinuxWorkerCgroup;
 #[cfg(not(target_os = "linux"))]
 pub(super) struct LinuxWorkerCgroup;
 
+#[cfg(target_os = "linux")]
+pub(super) fn prepare_cpu_limit(
+    policy: &fullmag_session::host_resource_ledger::HostResourceLedgerPolicy,
+    cpu_ids: &BTreeSet<u32>,
+    cpu_millis: u64,
+) -> anyhow::Result<Option<LinuxWorkerCgroup>> {
+    if fullmag_session::slurm_allocation::job_placement(policy, cpu_ids, cpu_millis)? {
+        return Ok(None);
+    }
+    Ok(Some(LinuxWorkerCgroup::prepare(cpu_millis)?))
+}
+
 #[cfg(windows)]
 #[path = "worker_startup_gate.rs"]
 mod startup_gate;
@@ -98,6 +110,8 @@ pub(super) struct OwnedWorkerProcess {
     startup_failure: Option<String>,
     #[cfg(target_os = "linux")]
     linux_cgroup: Option<LinuxWorkerCgroup>,
+    #[cfg(target_os = "linux")]
+    slurm_group: bool,
     #[cfg(windows)]
     job: Option<WindowsJob>,
 }
@@ -142,8 +156,18 @@ impl OwnedWorkerProcess {
             let _ = cpu_rate_limit;
             configure_cpu_affinity(command, cpu_ids)?;
             #[cfg(target_os = "linux")]
+            let slurm_group = linux_cgroup.is_none()
+                && !cpu_ids.is_empty()
+                && fullmag_session::slurm_allocation::requested_device()
+                    .map_err(io::Error::other)?
+                    .is_some();
+            #[cfg(target_os = "linux")]
             if let Some(cgroup) = &linux_cgroup {
                 cgroup.attach_to(command)?;
+            } else if slurm_group {
+                use std::os::unix::process::CommandExt;
+                fullmag_session::slurm_allocation::host_id().map_err(io::Error::other)?;
+                command.process_group(0);
             }
             #[cfg(not(target_os = "linux"))]
             let _ = linux_cgroup;
@@ -209,6 +233,8 @@ impl OwnedWorkerProcess {
                 startup_failure,
                 #[cfg(not(target_os = "linux"))]
                 startup_failure: None,
+                #[cfg(target_os = "linux")]
+                slurm_group,
                 #[cfg(target_os = "linux")]
                 linux_cgroup,
             })
@@ -353,6 +379,8 @@ impl OwnedWorkerProcess {
         if let Some(cgroup) = &self.linux_cgroup {
             cgroup.terminate_and_remove()?;
             self.linux_cgroup.take();
+        } else if self.slurm_group {
+            verify_process_group_empty(self.child.id())?;
         }
         Ok(())
     }
@@ -366,6 +394,8 @@ impl OwnedWorkerProcess {
             startup_failure: None,
             #[cfg(target_os = "linux")]
             linux_cgroup: None,
+            #[cfg(target_os = "linux")]
+            slurm_group: false,
             #[cfg(windows)]
             job: None,
         }
@@ -451,6 +481,34 @@ mod cpu_rate_limit_tests {
         assert!(cpu_rate_limit(8_001, 8_000).is_err());
         assert!(cpu_rate_limit(1, 1_000_000).is_err());
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn verify_process_group_empty(pid: u32) -> io::Result<()> {
+    let group = i32::try_from(pid).map_err(io::Error::other)?;
+    // Signal zero only probes membership. Never signal other processes in
+    // the Slurm step or release a reservation with surviving descendants.
+    if group > 1 && unsafe { libc::kill(-group, 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return Ok(());
+    }
+    Err(io::Error::other("Slurm worker process group still present or unverified"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn slurm_group_release_requires_an_empty_group() {
+    use std::os::unix::process::CommandExt;
+    let mut child = Command::new("sh").args(["-c", "read line"])
+        .stdin(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
+    let id = child.id();
+    let live = verify_process_group_empty(id);
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert!(live.is_err());
+    verify_process_group_empty(id).unwrap();
+    assert!(verify_process_group_empty(0).is_err());
 }
 
 #[cfg(target_os = "linux")]

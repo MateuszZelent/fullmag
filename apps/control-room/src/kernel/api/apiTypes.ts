@@ -1849,3 +1849,8 @@ export interface BinaryDownloadOptions extends RequestOptions {
 export interface DeleteSessionOptions extends RequestOptions {
   readonly purgeFiles?: boolean;
 }
+
+type QueueOperation = paths["/v2/platform/microlab/queue"]["post"];
+export type MicroLabCommand = QueueOperation["requestBody"]["content"]["application/json"];
+export type MicroLabQueueReply = QueueOperation["responses"][200]["content"]["application/json"];
+export type MicroLabChunkRequest = paths["/v2/platform/microlab/chunk"]["post"]["requestBody"]["content"]["application/json"];

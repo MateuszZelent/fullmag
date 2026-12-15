@@ -25,6 +25,7 @@ const workspace: MicroLabWorkspaceResource = {
 };
 function client() {
   return {
+    queue: vi.fn(), chunk: vi.fn(),
     available: () => true, signIn: vi.fn(async () => ({ ...identity(), session_handle: handle })),
     signOut: vi.fn(async () => undefined), check: vi.fn(async () => identity()),
     workspace: vi.fn(async () => workspace),
@@ -158,4 +159,41 @@ it("retries a transient failure and removes account and rows on expiry", async (
   expect(host.textContent).not.toContain("test-user");
   expect(host.textContent).toContain("expired");
   expect(host.textContent).toContain("Settings");
+});
+
+it("offers both ways to queue work only after a supported catalog reply", async () => {
+  await signIn();
+  api.queue.mockResolvedValue({
+    operation: "catalog", enabled: true, workers: [], projects: [{ id: 8, name: "Thin films" }],
+  });
+  await show();
+  expect(host.textContent).toContain("Queue Remote session");
+  expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toBe(
+    "https://amucontainers.orion.zfns.eu.org/dashboard/jobs/create?template=fullmag.template&project=8",
+  );
+  expect(host.textContent).toContain("PCSS only");
+  const headless = Array.from(host.querySelectorAll("button")).find(b => b.textContent?.includes("Headless tasks"));
+  await act(async () => headless!.click());
+  expect(host.querySelector("textarea")).not.toBeNull();
+  expect(host.textContent).toContain("workspace/scratch/fullmag_scratch");
+  expect(host.textContent).not.toContain("PCSS only");
+});
+
+it("keeps Proxima CPU in the WebUI link and the Remote submission", async () => {
+  await signIn();
+  api.queue.mockResolvedValue({
+    operation: "catalog", enabled: true, workers: [], partitions: ["proxima-cpu", "standard"],
+    projects: [{ id: 8, name: "Thin films" }],
+  });
+  await show();
+  expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toContain("partition=proxima-cpu");
+  expect(host.textContent).not.toContain("H100");
+  expect(host.querySelector('[aria-label="PCSS partition"]')).not.toBeNull();
+  api.queue.mockResolvedValueOnce({ operation: "enqueue", ids: [17] });
+  await act(async () => { host.querySelector("form.fm-queue-form")!.dispatchEvent(
+    new Event("submit", { bubbles: true, cancelable: true }),
+  ); });
+  expect(api.queue.mock.calls.flat()).toContainEqual(
+    expect.objectContaining({ operation: "enqueue", partition: "proxima-cpu", mode: "remote-controlled" }),
+  );
 });

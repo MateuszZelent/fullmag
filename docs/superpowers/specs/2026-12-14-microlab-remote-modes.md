@@ -1,0 +1,26 @@
+# Trzy tryby Fullmaga w MicroLabie
+
+Użytkownik uruchamia WebUI z MicroLaba w przeglądarce. Istniejący Job i sesja GUI chronią dostęp do serwera w trybie `remote`. Użytkownik lokalnego Fullmaga włącza moduł MicroLab i loguje się w Home. Może zlecić do 100 oddzielnych skryptów Python z katalogu projektu albo jedną sesję API `remote-controlled`. Skrypt dostaje `--headless` i kończy pracę po obliczeniach. Sesja API działa do zatrzymania w MicroLabie lub wyczerpania przydziału. Po uzyskaniu tunelu lokalny klient otwiera kartę Remote bez kolejnego logowania.
+
+MicroLab odpowiada za uprawnienia, projekt, prywatny profil, przypięty SIF i kolejkę. Nowy obraz musi zawierać tryby z PR #802 oraz powiązanie API z usługą obliczeniową opisane poniżej. Każde uruchomienie wymaga sprawnego `workspace/scratch/fullmag_scratch`. Na węźle otwieramy bazy i checkpointy lokalnie. Podczas pracy wyniki trafiają na scratch, więc zamknięcie klienta nie przerywa obliczeń. Tryb z kopią lokalną automatycznie kopiuje ukończone wyniki do wybranego katalogu. Po błędzie lub ponownym zalogowaniu można wznowić pobieranie. Wyłączenie modułu i wylogowanie odłączają klienta.
+
+JWT MicroLaba nie opuszcza lokalnego API. Serwer przydziela czasowy dostęp do wybranej próby workera, sprawdza właściciela, członkostwo i aktywność. Token procesu Fullmaga pozostaje na węźle. Zlecenia nie mogą podawać ścieżki absolutnej, komendy, obrazu ani adresu serwera. Konto PCSS jest wspólne. Skrypty Python mogą pochodzić tylko od zaufanych członków grupy. Granice interfejsu plików nie izolują kodu Python.
+
+## Procesy na węźle
+
+Dla `fullmag serve --mode remote` i `remote-controlled` szablon wskazuje `--state-root` na prywatnym dysku lokalnym i `--data-root` w katalogu scratch wybranego projektu. Nadzorca zapisuje w `<state-root>/serve-runtime/runtime-service-config.json` konfigurację usługi używającej sąsiedniego `session-store`. API musi odczytać i potwierdzić tę samą ścieżkę. Odrzuca konflikt z innym magazynem, dowiązania i dostęp z eksploratora. Zmienne profilu lokalnego `FULLMAG_PROJECT_STORAGE_ROOT`, `FULLMAG_RUNS_ROOT` i `FULLMAG_WORKTREE_ID` nie są przekazywane z launchera do zdalnego serwera. Dotychczasowy profil lokalny zachowuje własną konfigurację.
+
+Dla zadań headless i sesji Remote klient wybiera jedną z partycji zgłoszonych przez MicroLab w polu `partitions` katalogu. Łącze WebUI przekazuje ją do formularza kontenera. Brak tego pola oznacza starszy kontrakt z jedną partycją `proxima`. Jeżeli wybrana partycja przestaje być dostępna, użytkownik musi wybrać inną. Zapytanie o nowe uruchomienie zawiera tylko nazwę partycji. MicroLab określa liczbę GPU i przypina zweryfikowane wydanie.
+
+| Partycja | Obraz i przydział | Zmienna nadzorcy sesji |
+| --- | --- | --- |
+| `proxima-cpu`, `standard` | `cpu`, bez karty, FDM CPU i natywny FEM CPU | `FULLMAG_SERVE_SLURM_CPU=1` |
+| `proxima` | `cuda-90`, jedna H100 | `FULLMAG_SERVE_SLURM_GPU=1` |
+
+W sesjach interaktywnych MicroLab przekazuje też `SLURM_JOB_ID`, `SLURM_CPUS_PER_TASK` oraz `SLURM_MEM_PER_NODE` w MiB. Fullmag wymaga co najmniej czterech CPU. Weryfikuje identyfikator zadania i kroku, bieżącą grupę kontrolną oraz przypisane jej rdzenie. Prywatny rejestr zasobów `serve-runtime/slurm-ledger` wiąże uruchomienie z tym przydziałem i generacją usługi. Profil CPU używa natywnego testu gotowości FEM CPU i nie wykrywa urządzeń CUDA. Profil GPU dodatkowo sprawdza UUID jedynej przydzielonej karty. Obie flagi ustawione jednocześnie zatrzymują start. W tych profilach nie można wyłączyć nadzoru ani podłączyć obcej konfiguracji usługi.
+
+Limit Slurma dotyczy całego kroku. W jego obrębie Fullmag oddziela rdzenie przygotowania od rdzeni solvera, ustawia przypisanie procesów i weryfikuje je po zapisie. Rejestr sprawdza przydział przy każdej rezerwacji i przed startem. Na partycji GPU oba urządzenia współdzielą pulę solvera. Usługa zostawia 1 GiB na API, przeznacza około jednej czwartej pozostałej pamięci i rdzeni na przygotowanie i na partycji GPU ogranicza ofertę do 75% wolnej pamięci karty. Po zakończeniu procesu nadzorca sprawdza, czy jego grupa jest pusta. Po utracie nadzorcy nie należy automatycznie zwalniać niepotwierdzonych rezerwacji. W pozostałych profilach obowiązują dotychczasowe zasady delegowania cgroups.
+
+Skrypty bez `study.storage` również publikują wyniki. Domyślna ścieżka to `<MICROLAB_FULLMAG_OUTPUT>/results.zarr/<run_id>/<step>-attempt-<epoch>/`. W trybie Remote katalog wyników i katalog tymczasowy muszą należeć do próby. WebUI pozwala wskazać inny katalog w obrębie projektu. Proces wykonawczy sprawdza te granice ponownie przed zapisem. Prywatne potwierdzenia wykonania zostają w dzienniku sesji.
+
+Sprawdzenie `/healthz` potwierdza tylko działanie HTTP. Dla obu usług interaktywnych test wydania musi sprawdzić `state=ready` w `/v2/platform/runtime-service`, właściwy tryb, ścieżki i wymóg autoryzacji. Po uruchomieniu zadania testowego należy potwierdzić urządzenie wykonania w wynikach. Pełne wyniki z katalogu zadania są kopiowane po publikacji `fullmag-run.json` ze statusem `completed`. Klient zapisuje sumy SHA-256 fragmentów i sprawdza istniejący plik przed wznowieniem. Po ponownym otwarciu klienta trzeba ponownie udostępnić ten sam folder.

@@ -4,6 +4,7 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { ControlRoomApiError, type ControlRoomApi } from "../api/ControlRoomApi";
 import type { MicroLabIdentityResource, MicroLabWorkspaceResource } from "../api/apiTypes";
+import { MicroLabQueue } from "./microLabQueue";
 import { microLabModule } from "../remote/microLabModule";
 
 export type MicroLabClient = ControlRoomApi["microLab"];
@@ -46,6 +47,7 @@ function failureMessage(error: unknown, operation: "login" | "check" | "workspac
 // shared resource cache, which can be inspected and persisted by diagnostics.
 class AccountSession {
   #handle: string | null = null;
+  queue: MicroLabQueue | null = null;
   #revision = 0;
   #unsubscribe?: () => void;
   #state = signedOut;
@@ -84,6 +86,8 @@ class AccountSession {
     this.#revision++;
     clearTimeout(this.#expiryTimer);
     this.#handle = null;
+    this.queue?.close();
+    this.queue = null;
     this.#publish({ account: null, error, pending });
   }
 
@@ -104,6 +108,10 @@ class AccountSession {
         !Number.isFinite(new Date(expires_at_ms).getTime()) || expires_at_ms <= Date.now()) {
       this.#clear(expired);
       return;
+    }
+    if (this.#handle !== handle) {
+      this.queue?.close();
+      this.queue = new MicroLabQueue(this.client, handle);
     }
     this.#handle = handle;
     const expiryLabel = new Date(expires_at_ms).toLocaleString(undefined, {
@@ -222,5 +230,5 @@ export function useMicroLabWorkspace(client: MicroLabClient) {
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   }, [ready, session]);
-  return { ...state, refresh: session.refreshWorkspace };
+  return { ...state, refresh: session.refreshWorkspace, queue: session.queue };
 }

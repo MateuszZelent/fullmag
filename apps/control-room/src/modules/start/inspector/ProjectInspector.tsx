@@ -55,7 +55,7 @@ const INSPECTOR_HINTS: Readonly<Record<StartSection, InspectorHint>> = {
   microlab: {
     icon: Server,
     title: "Fullmag on PCSS",
-    body: "Interactive sessions keep the workspace open for you. Tasks release their resources when the calculation finishes, even when they have a UI. Signing out leaves both running.",
+    body: "Use Remote to work here with a PCSS backend, or open WebUI to work entirely on PCSS. Both sessions reserve resources until stopped or timed out. Headless tasks finish with the calculation. Signing out leaves jobs running.",
   },
   settings: {
     icon: Settings,

@@ -293,6 +293,21 @@ fn validate_worker_delegation(identity: &WorkerProcessIdentity, require_live_pro
             }
         }
         (None, None, None, None) if identity.lease.host_launch_binding.is_none() => {}
+        (None, None, None, None) => {
+            let binding = identity.lease.host_launch_binding.as_ref().context("missing worker binding")?;
+            binding.require_runtime_generation_sha256()?;
+            if !fullmag_session::slurm_allocation::matches_host(
+                &binding.policy, require_live_process.then_some(identity.process_id),
+            )? {
+                bail!("host-bound worker pre-wait identity lacks exact cgroup ancestry");
+            }
+            if require_live_process && (super::process_start_token(identity.process_id)?.as_deref()
+                != Some(identity.process_start_token.as_str())
+                || unsafe { libc::getpgid(identity.process_id as i32) } != identity.process_id as i32)
+            {
+                bail!("Slurm worker process identity or group changed before publication");
+            }
+        }
         _ => bail!("host-bound worker pre-wait identity lacks exact cgroup ancestry"),
     }
     Ok(())
@@ -536,9 +551,18 @@ fn validate_tree_identity(raw: &RawObservation, require_removed: bool) -> Result
                 Err(error) => return Err(error.into()),
             }
         }
-        (None, None) if raw.lease.host_launch_binding.is_none()
-            && raw.worker_cgroup_root_path.is_none()
-            && raw.worker_cgroup_root_identity.is_none() => {}
+        (None, None) if raw.worker_cgroup_root_path.is_none()
+            && raw.worker_cgroup_root_identity.is_none() => {
+            if let Some(binding) = &raw.lease.host_launch_binding {
+                binding.require_runtime_generation_sha256()?;
+                if !fullmag_session::slurm_allocation::matches_host(&binding.policy, None)? {
+                    bail!("host-bound wait observation has no confirmed owned process-tree cleanup");
+                }
+                if require_removed {
+                    super::owned_worker_process::verify_process_group_empty(raw.process_id)?;
+                }
+            }
+        }
         _ => bail!("host-bound wait observation has no confirmed owned process-tree cleanup"),
     }
     Ok(())

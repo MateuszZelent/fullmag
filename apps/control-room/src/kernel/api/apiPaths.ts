@@ -52,6 +52,9 @@ export const PLATFORM_MICROLAB_SESSION_PATH = openApiV2Path(
   "/v2/platform/microlab/session",
 );
 
+export const PLATFORM_MICROLAB_QUEUE_PATH = openApiV2Path("/v2/platform/microlab/queue");
+export const PLATFORM_MICROLAB_CHUNK_PATH = openApiV2Path("/v2/platform/microlab/chunk");
+
 export const PLATFORM_MICROLAB_WORKSPACE_PATH = openApiV2Path(
   "/v2/platform/microlab/workspace",
 );

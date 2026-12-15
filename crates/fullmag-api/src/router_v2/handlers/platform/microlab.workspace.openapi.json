@@ -52,7 +52,7 @@
                       "status": { "type": "string" },
                       "slurm_job_id": { "type": ["string", "null"] },
                       "project_id": { "type": ["integer", "null"], "format": "int64" },
-                      "mode": { "type": "string", "enum": ["headless", "ui"] },
+                      "mode": { "type": "string", "enum": ["headless", "ui", "remote-controlled"] },
                       "progress": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 }
                     }
                   }
