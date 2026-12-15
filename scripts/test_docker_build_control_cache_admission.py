@@ -130,6 +130,7 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
                        pull_events=None, cuda_target="86-real", installed_manifest=None):
         repo = Path(__file__).resolve().parent
         configured = _toolchain_config(repo, cuda_target=cuda_target)
+        configured["name"] = fake.project
         tracked = [Path("docker/fem-gpu/Dockerfile")]
         source_bytes = {tracked[0].as_posix(): b"FROM pinned\n"}
 
@@ -140,6 +141,8 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
                 )
             if args[:2] == ("image", "inspect"):
                 ref = args[2]
+                if ref == configured["services"]["fem-gpu-toolchain"]["image"]:
+                    ref = IMAGE
                 return subprocess.CompletedProcess(
                     args, 0, json.dumps([{"Id": inspected_image if ref == IMAGE else ref}]).encode(), b""
                 )
@@ -192,7 +195,7 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
              mock.patch.object(control, "BuildControl", new=build_control_factory), \
              mock.patch.object(storage, "resolve_layout", side_effect=AssertionError("Image-only build must not resolve host storage")), \
              mock.patch.object(compose_identity, "compose_source_identity", return_value={
-                 "project_name": "fullmag-cache-test"}), \
+                 "project_name": fake.project}), \
              mock.patch.object(storage, "git", return_value=COMMIT), \
              mock.patch.object(bootstrap, "tracked_input_files", return_value=tracked), \
              mock.patch.object(bootstrap, "input_files", return_value=tracked), \
@@ -273,6 +276,82 @@ class BuildSpaceAdmissionTests(unittest.TestCase):
                 repo, fake, {"image_id": PARENT_IMAGE}
             )
         return result, digests
+
+    def test_interleaved_runtime_exports_keep_each_projects_labels(self):
+        # Both slots start with the same toolchain. Publish the entire second
+        # slot between the first dev export and its post-build inspection.
+        repo = Path(__file__).resolve().parents[1]
+        images = {PARENT_IMAGE: {"Id": PARENT_IMAGE}}
+        results = {}
+
+        def capture(*args, **kwargs):
+            if args[:2] == ("image", "tag"):
+                images[args[3]] = images[args[2]]
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            self.assertEqual(args[:2], ("image", "inspect"))
+            return subprocess.CompletedProcess(args, 0, json.dumps([images[args[2]]]).encode(), b"")
+
+        def publish(operation, document, service):
+            spec = document["services"][service]
+            labels = spec["build"]["labels"]
+            image_id = "sha256:" + hashlib.sha256(control.canonical(labels)).hexdigest()
+            images[image_id] = images[spec["image"]] = {"Id": image_id, "Config": {"Labels": labels}}
+            if document["name"] == first.project and service == "image-dev":
+                results[second.project] = control.build_volume_runtime_images(
+                    repo, second, {"image_id": PARENT_IMAGE}
+                )
+
+        first, second = FakeControl(require_error=False), FakeControl(require_error=False)
+        for index, slot in enumerate((first, second), 1):
+            slot.project = f"fullmag-worktree-valid-slot-{index}"
+            slot.volume = slot.project + "-control"
+            slot.build = publish
+        with mock.patch.object(control, "require_host"), \
+             mock.patch.object(control, "validate_host_path", return_value=repo), \
+             mock.patch.object(control, "validate_linux_mounts"), \
+             mock.patch.object(control, "docker_capture", side_effect=capture):
+            results[first.project] = control.build_volume_runtime_images(
+                repo, first, {"image_id": PARENT_IMAGE}
+            )
+        self.assertEqual(results[first.project]["dev"]["source_digest"],
+                         results[second.project]["dev"]["source_digest"])
+        for project, receipts in results.items():
+            for kind in ("dev", "backend"):
+                receipt = receipts[kind]
+                self.assertFalse(receipt["cache_hit"])
+                self.assertTrue(receipt["image"].startswith(f"fullmag/{project}-"))
+                observed = images[receipt["image"]]
+                self.assertEqual(observed["Id"], receipt["image_id"])
+                self.assertEqual(observed["Config"]["Labels"]["org.fullmag.compose.project"], project)
+
+    def test_toolchain_exports_are_distinct_for_the_same_dependency_inputs(self):
+        receipts = []
+        for project in ("fullmag-master", "fullmag-worktree-valid-slot-1", "fullmag-worktree-valid-slot-2"):
+            fake = FakeControl(require_error=False)
+            fake.project = project
+            fake.volume = project + "-control"
+            result, _ = self._run_toolchain(fake)
+            _, document, service = fake.build_calls[0]
+            self.assertEqual(result["image"], document["services"][service]["image"])
+            receipts.append(result)
+        self.assertEqual(len({r["source_digest"] for r in receipts}), 1)
+        self.assertEqual(len({r["image"] for r in receipts}), 3)
+        self.assertTrue(receipts[0]["image"].startswith("fullmag/fem-gpu-toolchain:inputs-"))
+
+    def test_warm_legacy_receipts_record_the_inspected_id_without_claiming_an_unbuilt_tag(self):
+        fake = FakeControl(receipt={
+            "state": "succeeded", "source_digest": "MATCH", "compose_project": FakeControl.project,
+            "image_id": IMAGE, "image": "fullmag/fem-gpu-toolchain:inputs-legacy",
+        })
+        toolchain, _ = self._run_toolchain(fake)
+        wrappers, _ = self._run_runtime_images(fake, receipt_overrides={
+            kind: {"image": f"fullmag/development-{kind}:inputs-legacy"}
+            for kind in ("dev", "backend")
+        })
+        for receipt in (toolchain, *wrappers.values()):
+            self.assertTrue(receipt["cache_hit"])
+            self.assertEqual(receipt["image"], receipt["image_id"])
+        self.assertEqual(fake.build_calls, [])
 
     def test_toolchain_and_both_image_producers_share_semantic_hash_contract(self):
         digest=control.build_input_digest
