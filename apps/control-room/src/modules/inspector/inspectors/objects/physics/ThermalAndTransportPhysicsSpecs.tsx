@@ -144,7 +144,7 @@ export function buildElasticityAndMagnetoelasticObjectParams(
   }
   if (draft.moduleKind === "magnetoelastic") {
     const preserved = draft.rawMagnetoelasticParams
-      ? (JSON.parse(JSON.stringify(draft.rawMagnetoelasticParams)) as JsonObject)
+      ? (structuredClone(draft.rawMagnetoelasticParams) as JsonObject)
       : {};
     const existingLaw = asJsonRecord(preserved.law);
     const lawName =

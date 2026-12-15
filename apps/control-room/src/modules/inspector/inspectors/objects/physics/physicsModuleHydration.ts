@@ -358,7 +358,7 @@ export function hydratePhysicsModuleBaseline(input: {
     typeof v === "number" && Number.isFinite(v) ? v : fallback;
 
   const clonedRawParams: JsonObject | null = rawParamsSource
-    ? (JSON.parse(JSON.stringify(rawParamsSource)) as JsonObject)
+    ? (structuredClone(rawParamsSource) as JsonObject)
     : null;
 
   return {

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { JsonObject } from "@/kernel/api/apiTypes";
 
 import { stageMechanicsValues, type MechanicalStage } from "../../../panels/stageMechanics";
-import { StageMechanicsEditor } from "./StageMechanicsSection";
+import { StageMechanicsEditor } from "./StageMechanicsEditor";
 
 let root: Root;
 let host: HTMLDivElement;

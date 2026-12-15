@@ -1,6 +1,13 @@
 import type { JsonObject, JsonValue } from "@/kernel/api/apiTypes";
 import { parseQuantityInput } from "@/kernel/authoring/object-edit/quantityInput";
 
+export const MECHANICAL_MODE_LABELS: Record<string, string> = {
+  inherit: "Study default",
+  none: "Off",
+  prescribed_strain: "Prescribed strain",
+  quasistatic: "Quasistatic",
+  elastodynamics: "Elastodynamics",
+};
 export const PREVIOUS_RELAX = "stage_handoff:previous_relax";
 export const FDM_SCHEMES = ["verlet", "imex_z", "implicit_hht"];
 export const FEM_SCHEMES = ["central_difference", "generalized_alpha"];

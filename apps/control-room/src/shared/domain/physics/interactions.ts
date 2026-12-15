@@ -882,7 +882,7 @@ export function draftFromObjectInteractionResource(
     enabled: present ? enabled : base.enabled,
     present,
     ...(preserveRaw
-      ? { rawParams: JSON.parse(JSON.stringify(params)) as JsonObject }
+      ? { rawParams: structuredClone(params) as JsonObject }
       : {}),
     values: {
       ...base.values,
@@ -1231,7 +1231,7 @@ function objectParamsFromDraft(
   }
   if (draft.id === "elasticity") {
     const preserved = draft.rawParams
-      ? (JSON.parse(JSON.stringify(draft.rawParams)) as JsonObject)
+      ? (structuredClone(draft.rawParams) as JsonObject)
       : {};
     const existingStiffness =
       preserved.stiffness &&
@@ -1529,7 +1529,7 @@ function objectParamsFromDraft(
   }
   if (draft.id === "magnetoelastic") {
     const preserved = draft.rawParams
-      ? (JSON.parse(JSON.stringify(draft.rawParams)) as JsonObject)
+      ? (structuredClone(draft.rawParams) as JsonObject)
       : {};
     const existingLaw =
       preserved.law && typeof preserved.law === "object" && !Array.isArray(preserved.law)
