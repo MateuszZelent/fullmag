@@ -470,12 +470,21 @@
 .fm-start-tiles {
   container: fm-start-tiles / inline-size;
   display: grid;
-  grid-template-columns: repeat(
-    auto-fill,
-    minmax(min(100%, var(--fm-start-tile-min-width)), 1fr)
-  );
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--fm-space-3);
   min-width: 0;
+}
+
+@container fm-start-content (inline-size < 740px) {
+  .fm-start-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container fm-start-content (inline-size < 460px) {
+  .fm-start-tiles {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .fm-start-tile {
