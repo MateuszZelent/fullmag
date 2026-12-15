@@ -4626,6 +4626,40 @@ class RunningContainerInspectionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runtime._inspect_running_containers()
 
+    def test_select_loopback_port_retries_when_helper_container_vanishes(self):
+        calls = []
+
+        def docker(*args, **kwargs):
+            calls.append(args)
+            if args[:3] == ("ps", "--all", "--quiet"):
+                return ("a" * 12 + "\n" + "b" * 12) if len(calls) == 1 else "a" * 12
+            if args[0] == "inspect" and len(args) == 3:
+                raise ValueError("Error response from daemon: No such container: " + "b" * 12)
+            return json.dumps([{"HostConfig": {"PortBindings": {
+                "8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "3197"}]
+            }}}])
+
+        with patch.object(runtime, "docker", side_effect=docker), \
+                patch.object(runtime.os, "name", "posix"):
+            chosen = runtime.select_loopback_port(3197, "fullmag-worktree-valid-slot-3")
+        self.assertNotEqual(chosen, 3197)
+        self.assertEqual([call[0] for call in calls], ["ps", "inspect", "ps", "inspect"])
+
+    def test_select_loopback_port_does_not_retry_other_docker_errors(self):
+        calls = []
+
+        def docker(*args, **kwargs):
+            calls.append(args)
+            if args[:3] == ("ps", "--all", "--quiet"):
+                return "a" * 12
+            raise ValueError("permission denied")
+
+        with patch.object(runtime, "docker", side_effect=docker), \
+                patch.object(runtime.os, "name", "posix"):
+            with self.assertRaisesRegex(ValueError, "Could not inspect Docker containers for port ownership"):
+                runtime.select_loopback_port(3197, "fullmag-worktree-valid-slot-3")
+        self.assertEqual([call[0] for call in calls], ["ps", "inspect"])
+
 
 if __name__ == "__main__":
     unittest.main()

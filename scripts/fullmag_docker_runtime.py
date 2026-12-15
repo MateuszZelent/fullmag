@@ -745,9 +745,8 @@ def select_loopback_port(preferred, project, *, attempts=64):
     candidates = [preferred] + [
         preferred + 1 + (offset + index) % (span - 1) for index in range(span - 1)
     ] if span > 1 else [preferred]
-    container_ids = [value for value in docker("ps", "--all", "--quiet").splitlines() if value.strip()]
     try:
-        documents = json.loads(docker("inspect", *container_ids)) if container_ids else []
+        documents = _inspect_containers("--all", "--quiet")
     except (TypeError, ValueError, json.JSONDecodeError) as error:
         raise ValueError("Could not inspect Docker containers for port ownership") from error
     if not isinstance(documents, list):
@@ -769,8 +768,8 @@ _NO_SUCH_CONTAINER = re.compile(
 )
 
 
-def _inspect_running_containers(attempts=3):
-    """Inspect the running containers as one consistent snapshot.
+def _inspect_containers(*ps_args, attempts=3):
+    """Inspect Docker containers from ``docker ps`` as one consistent snapshot.
 
     Other DEV groups start and remove short-lived helper containers all the
     time; one that disappears between ``docker ps`` and ``docker inspect``
@@ -778,17 +777,22 @@ def _inspect_running_containers(attempts=3):
     fresh snapshot in that case; any other failure is reported unchanged.
     """
     for attempt in range(attempts):
-        running_ids = [value for value in docker("ps", "--quiet").splitlines() if value.strip()]
-        if not running_ids:
+        container_ids = [value for value in docker("ps", *ps_args).splitlines() if value.strip()]
+        if not container_ids:
             return []
         try:
-            return json.loads(docker("inspect", *running_ids))
+            return json.loads(docker("inspect", *container_ids))
         except ValueError as error:
             lines = [line.strip() for line in str(error).splitlines() if line.strip()]
             vanished = bool(lines) and all(_NO_SUCH_CONTAINER.fullmatch(line) for line in lines)
             if not vanished or attempt + 1 == attempts:
                 raise
     raise AssertionError("unreachable")
+
+
+def _inspect_running_containers(attempts=3):
+    """Inspect the running containers as one consistent snapshot."""
+    return _inspect_containers("--quiet", attempts=attempts)
 
 
 def assert_loopback_port_available(port, project):
