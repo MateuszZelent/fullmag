@@ -168,6 +168,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'table_autosave::tests::coupled_fdm_table_uses_the_absolute_initial_time_as_its_origin',
              'schedules::tests::coupled_fdm_outputs_follow_their_own_periods_after_coalescing',
              'artifacts::tests::coupled_fdm_counts_advances_instead_of_sampled_rows',
+             'fdm::cpu::multilayer_reference::tests::coupled_fdm_multilayer_aligns_scalar_magnetic_and_mechanical_clocks',
+             'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_cpu_unbounded_relaxation_respects_the_step_limit',
              'fdm::cpu::reference::coupled_clock_tests::coupled_fdm_clock_also_preserves_the_pure_elastic_step_and_terminal_snapshot',
              'fdm::cpu::reference::tests::coupled_adaptive_controller_fails_closed_and_makes_progress',
              'fdm::gpu::cuda::execute::adaptive_batch_tests::initial_scalar_consumes_t0_schedule_before_adaptive_batching',
@@ -386,7 +388,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         root = operation['root']
         qualification = {
             'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
-            'magnetoelastic-native-contracts': 'FEM absorber descriptor tests with the matching native package',
+            'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
         }.get(scope, 'source tests only')
         operation['receipt'].update(inputs, state='running', qualification=qualification)

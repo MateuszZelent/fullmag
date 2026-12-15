@@ -5,7 +5,7 @@ use fullmag_ir::{
     OutputIR, ResolvedElasticMaterialPlanIR,
 };
 
-fn coupled_test_elastodynamics() -> FdmElastodynamicsPlanIR {
+pub(in crate::fdm::cpu) fn coupled_test_elastodynamics() -> FdmElastodynamicsPlanIR {
     FdmElastodynamicsPlanIR {
         mode: FdmMechanicalModeIR::VerletSubcycled,
         layout: FdmMechanicalLayoutIR::PlaneStress2D,
@@ -184,13 +184,13 @@ fn coupled_fdm_cpu_steps_and_saves_when_horizon_equals_dt_below_old_tolerance() 
 
     let scalar_rows = std::fs::read_to_string(output.path().join("scalars.csv"))
         .expect("saved scalar trace");
-    assert!(
-        scalar_rows
-            .lines()
-            .skip(1)
-            .any(|row| row.split(',').next() == Some("1")),
-        "saved scalar trace must include accepted step 1: {scalar_rows}"
-    );
+    let mut lines = scalar_rows.lines();
+    let header: Vec<_> = lines.next().unwrap().split(',').collect();
+    let last: Vec<_> = lines.last().unwrap().split(',').collect();
+    let scalar = |name| last[header.iter().position(|&s| s == name).unwrap()].parse::<f64>().unwrap();
+    assert_eq!(scalar("step"), 1.0);
+    assert_eq!(scalar("time"), terminal.time);
+    assert_eq!(scalar("solver_dt"), terminal.dt);
     let frames: serde_json::Value = serde_json::from_slice(
         &std::fs::read(output.path().join("frames.json")).expect("saved field frame index"),
     )
@@ -200,6 +200,7 @@ fn coupled_fdm_cpu_steps_and_saves_when_horizon_equals_dt_below_old_tolerance() 
         assert!(
             frames.iter().any(|frame| {
                 frame["step"].as_u64() == Some(1)
+                    && frame["time_s"].as_f64() == Some(dt)
                     && frame["quantity_ids"].as_array().is_some_and(|ids| {
                         ids.iter().any(|id| id.as_str() == Some(quantity))
                     })
@@ -210,11 +211,34 @@ fn coupled_fdm_cpu_steps_and_saves_when_horizon_equals_dt_below_old_tolerance() 
 }
 
 #[test]
+fn coupled_fdm_cpu_unbounded_relaxation_respects_the_step_limit() {
+    let mut plan = coupled_test_plan(1e-22);
+    plan.relaxation = Some(fullmag_ir::RelaxationControlIR {
+        algorithm: fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped,
+        stop: fullmag_ir::RelaxStopIR {
+            torque_tolerance_apm: None,
+            energy_tolerance_j: None,
+            max_steps: Some(2),
+            max_relaxation_time_s: None,
+        },
+    });
+    let executed = execute_reference_fdm(&plan, f64::INFINITY, &[], None, None)
+        .expect("step-limited relaxation does not require a finite horizon");
+    let last = executed.result.steps.last().unwrap();
+    assert_eq!(last.step, 2);
+    assert_eq!(last.time, 2e-22);
+}
+
+#[test]
 fn coupled_fdm_cpu_advances_a_partial_final_interval_below_old_tolerance() {
     let dt = 1.0e-22;
     let end = 2.5e-22;
     let plan = coupled_test_plan(dt);
-    let executed = execute_reference_fdm(&plan, end, &[], None, None)
+    let outputs = [OutputIR::Field {
+        name: "m".into(),
+        every_seconds: 2.0 * dt,
+    }];
+    let executed = execute_reference_fdm(&plan, end, &outputs, None, None)
         .expect("coupled FDM CPU should advance a partial final interval");
 
     assert_eq!(
@@ -223,6 +247,11 @@ fn coupled_fdm_cpu_advances_a_partial_final_interval_below_old_tolerance() {
         "the final interval must be reached through two full steps and one partial step"
     );
     let terminal = executed.result.steps.last().expect("terminal stats");
+    let frames: Vec<_> = executed.field_snapshots.iter().map(|field| field.step).collect();
+    assert_eq!(frames, [0, 2, 3]);
+    let saved = executed.field_snapshots.last().unwrap();
+    assert_eq!(saved.time, terminal.time);
+    assert_eq!(saved.values.as_slice(), executed.result.final_magnetization[0].as_slice());
     let time_tolerance = 16.0 * f64::EPSILON * end;
     let dt_tolerance = 16.0 * f64::EPSILON * dt;
     assert!((terminal.time - end).abs() <= time_tolerance);

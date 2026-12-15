@@ -5999,7 +5999,7 @@ fn project_component(
 }
 
 #[cfg(test)]
-mod coupled_clock_tests;
+pub(super) mod coupled_clock_tests;
 
 #[cfg(test)]
 mod tests {

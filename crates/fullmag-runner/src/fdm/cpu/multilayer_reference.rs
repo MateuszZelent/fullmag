@@ -6193,6 +6193,55 @@ mod tests {
     }
 
     #[test]
+    fn coupled_fdm_multilayer_aligns_scalar_magnetic_and_mechanical_clocks() {
+        let dt = 1e-22;
+        let mut plan = make_plan(false);
+        plan.fixed_timestep = Some(dt);
+        plan.relaxation = None;
+        plan.external_field = Some([0.0, 0.0, 1e5]);
+        let mut mechanics = crate::fdm::cpu::reference::coupled_clock_tests::coupled_test_elastodynamics();
+        mechanics.layout = fullmag_ir::FdmMechanicalLayoutIR::Virieux3d;
+        mechanics.mech_grid.cells = [4, 4, 4];
+        mechanics.mech_origin_m = plan.layers[0].native_origin;
+        mechanics.mech_cell_m = plan.layers[0].native_cell_size;
+        mechanics.material_id_mask = [vec![1; 16], vec![2; 32], vec![3; 16]].concat();
+        let base = mechanics.materials_voigt_lab[0].clone();
+        mechanics.materials_voigt_lab = ["free", "spacer", "ref"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut material = base.clone();
+                material.material_id = (i + 1) as u16;
+                material.geometry_name = name.to_string();
+                material.object_id = name.to_string();
+                if name == "spacer" {
+                    material.is_ferromagnet = false;
+                    material.magnetostriction_law = None;
+                }
+                material
+            })
+            .collect();
+        plan.elastodynamics = Some(mechanics);
+        let period = 2.0 * dt;
+        let outputs = [
+            OutputIR::Field { name: "m".into(), every_seconds: period },
+            OutputIR::Field { name: "u".into(), every_seconds: period },
+            OutputIR::Scalar { name: "E_total".into(), every_seconds: period },
+        ];
+        let executed = execute_reference_fdm_multilayer(&plan, 2.5 * dt, &outputs, None, None)
+            .expect("a two-layer clock must retain the terminal partial step");
+        let sampled: Vec<_> = executed.result.steps.iter().map(|s| (s.step, s.time)).collect();
+        assert_eq!(sampled, [(0, 0.0), (2, 2.0 * dt), (3, 2.5 * dt)]);
+        for name in ["m", "u"] {
+            let frames: Vec<_> = executed.field_snapshots.iter()
+                .filter(|s| s.name == name)
+                .map(|s| (s.step, s.time))
+                .collect();
+            assert_eq!(frames, sampled);
+        }
+    }
+
+    #[test]
     fn multilayer_reference_run_executes_two_layers() {
         let plan = make_plan(true);
         let executed = execute_reference_fdm_multilayer(&plan, 2e-13, &[], None, None)
