@@ -4264,6 +4264,22 @@ mod tests {
             boundary_sig: String,
         }
 
+        const PRECERTIFIED_TEST_STACK_BYTES: usize = 32 * 1024 * 1024;
+
+        fn run_with_large_stack<F>(test_name: &str, f: F)
+        where
+            F: FnOnce() + Send + 'static,
+        {
+            std::thread::Builder::new()
+                .name(format!("precertified-{test_name}"))
+                .stack_size(PRECERTIFIED_TEST_STACK_BYTES)
+                .spawn(f)
+                .expect("spawn large-stack precertified hydration test thread")
+                .join()
+                .expect("precertified hydration test thread panicked");
+        }
+
+        #[inline(never)]
         fn build_producer_relax_bundle(
             mesh: fullmag_ir::MeshIR,
             bias_field_t: Option<[f64; 3]>,
@@ -4514,6 +4530,7 @@ mod tests {
             }
         }
 
+        #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         fn setup_standalone_eigen_worker_step(
             store: &SessionStore,
@@ -4818,6 +4835,11 @@ mod tests {
         #[test]
         fn precertified_pinned_fmmrhl01_hydrates_standalone_fem_eigen_and_preserves_auto_and_gpu_provenance()
         {
+            run_with_large_stack("pinned-fmmrhl01", precertified_pinned_fmmrhl01_inner);
+        }
+
+        #[inline(never)]
+        fn precertified_pinned_fmmrhl01_inner() {
             let dir = tempfile::tempdir().unwrap();
             let store = SessionStore::open(dir.path().join("store")).unwrap();
             let mesh = build_shared_domain_mesh(0.0, false);
@@ -4984,6 +5006,14 @@ mod tests {
         #[test]
         fn uploaded_session_workspace_equilibrium_bundles_hydrate_standalone_artifact_and_reject_escape_or_bare_m0()
         {
+            run_with_large_stack(
+                "uploaded-session-workspace",
+                uploaded_session_workspace_equilibrium_bundles_inner,
+            );
+        }
+
+        #[inline(never)]
+        fn uploaded_session_workspace_equilibrium_bundles_inner() {
             let dir = tempfile::tempdir().unwrap();
             let store = SessionStore::open(dir.path().join("store")).unwrap();
             let session_id = "sim-microlab-upload-01";
@@ -5240,6 +5270,14 @@ mod tests {
 
         #[test]
         fn precertified_handoff_rejects_unconverged_budget_exhaustion_unless_force_requested() {
+            run_with_large_stack(
+                "budget-exhaustion",
+                precertified_handoff_rejects_unconverged_budget_exhaustion_inner,
+            );
+        }
+
+        #[inline(never)]
+        fn precertified_handoff_rejects_unconverged_budget_exhaustion_inner() {
             let dir = tempfile::tempdir().unwrap();
             let mesh = build_shared_domain_mesh(0.0, false);
 
@@ -5368,6 +5406,14 @@ mod tests {
         #[test]
         fn precertified_handoff_rejects_mesh_node_indexing_operator_and_certificate_sha256_mismatches()
         {
+            run_with_large_stack(
+                "digest-mismatches",
+                precertified_handoff_rejects_mismatches_inner,
+            );
+        }
+
+        #[inline(never)]
+        fn precertified_handoff_rejects_mismatches_inner() {
             let dir = tempfile::tempdir().unwrap();
             let producer_mesh = build_shared_domain_mesh(0.0, false);
             let bundle = build_producer_relax_bundle(
