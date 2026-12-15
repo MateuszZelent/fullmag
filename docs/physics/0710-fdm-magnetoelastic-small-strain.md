@@ -581,9 +581,10 @@ reject a remaining interval below that bound instead of extending the run.
 For RK45 the reference CPU solver and the single-grid CUDA graph for
 static prescribed strain can use one bounded terminal attempt. When
 the positive remainder $T-t_n$ falls below `dt_min`, evaluate it in its own
-transaction. A
-failed attempt restores the preceding accepted state. An error above one
-returns `dt_min_exhausted`. The proposed next step stays within the original
+transaction. A failed attempt restores the preceding accepted state and
+retains a single diagnostic record with the attempted interval, normalized
+error, reason and next proposal. An error above one returns
+`dt_min_exhausted`. The proposed next step stays within the original
 bounds. A request to sample earlier has no such privilege. The CUDA clock
 is double precision. A single-precision state update uses the same rounded
 FP32 timestep as an ordinary step and rejects a terminal interval outside
@@ -597,6 +598,15 @@ pulse edges even below one attosecond. Advance periodic output deadlines
 directly after each accepted step. This avoids allocating one event per
 requested sample before integration begins.
 
+When a cylindrical Oersted pulse accompanies prescribed strain, include
+the two boundaries of its [half-open interval](0870-oersted-field.md) in
+the physical event list. The CPU evaluates the absolute times. CUDA
+subtracts the stage origin before evaluating the same pulse on its local
+clock. This rule does not enable adaptive CUDA with a dynamic Oersted
+source. A time evolution must advance the absolute publication clock.
+For example, a stage of $10^{-22}$ s starting at one second cannot
+represent two distinct absolute times in binary64 and must be rejected.
+
 For a prescribed strain in an adaptive CUDA batch, use the physical end
 as the integration target. An observation can end a batch at the first
 accepted state that reaches its deadline. It must not clip a proposed step.
@@ -605,7 +615,9 @@ from the current proposal, the controller growth limit and the maximum
 step. End the batch as soon as the bound could reach a sample or leave
 less than the minimum step before the physical end. If a smaller step
 was accepted, continue from its native time. This also keeps any short
-terminal attempt separate from previously accepted work.
+terminal attempt separate from previously accepted work. Use the sampling
+period of each pending output to decide which snapshots are due. The last
+accepted step can be much shorter than that period.
 
 For output, use the same scale bound with the current time and period $p$.
 Save the initial state, advance periodic deadlines only through the accepted
@@ -739,6 +751,7 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_step_rk45_stage_end_v1` | Isolate a short physical RK45 endpoint from earlier accepted steps. | `source` |
 | `backends/fdm/gpu/cuda/runtime/adaptive_controller.cuh` | `evaluate_adaptive_error_policy_loop_device` | Keep the error test and proposal bounds for a single physical endpoint. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `mechanical_batch_limit` | Bound the number of advances before an observation or a terminal transaction. | `source` |
+| `crates/fullmag-runner/src/time_events.rs` | `mechanical_cylinder_pulse` | Share the two absolute Oersted pulse boundaries across mechanical FDM paths. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `execute_cuda_fdm_impl` | Check accepted CUDA times against the endpoint and advance sampling from the actual batch time. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_outputs` | Sample coupled CUDA fields and scalars on the local solver clock. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_pure_elastic_fdm_cpu` | Apply the declared mechanical step on FDM CPU. | `source` |

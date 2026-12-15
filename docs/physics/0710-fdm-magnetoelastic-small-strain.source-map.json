@@ -55,6 +55,7 @@
         "source-fdm-gpu-endpoint",
         "source-fdm-gpu-policy",
         "source-fdm-gpu-budget",
+        "source-fdm-cylinder-pulse",
         "source-fdm-gpu-stage",
         "source-fdm-cuda-sampling",
         "source-fdm-elastic-cpu",
@@ -189,6 +190,12 @@
       "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
       "symbol": "mechanical_batch_limit",
       "responsibility": "Bound the number of advances before an observation or a terminal transaction."
+    },
+    {
+      "id": "source-fdm-cylinder-pulse",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "mechanical_cylinder_pulse",
+      "responsibility": "Share the two absolute Oersted pulse boundaries across mechanical FDM paths."
     },
     {
       "id": "source-fdm-gpu-stage",

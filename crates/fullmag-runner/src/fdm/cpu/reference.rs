@@ -2204,6 +2204,13 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             crate::schedules::OUTPUT_TIME_TOLERANCE
         },
     );
+    if let Some(edges) = crate::time_events::mechanical_cylinder_pulse(plan) {
+        time_events.times_s.extend(edges.into_iter().filter(|&t| {
+            t > plan.time_stage.start_time_s && t < stage_end_time_s
+        }));
+        time_events.times_s.sort_by(f64::total_cmp);
+        time_events.times_s.dedup();
+    }
     crate::time_events::extend_absolute_time_expression_events(
         &mut time_events,
         plan.slonczewski_time_expression.as_ref(),

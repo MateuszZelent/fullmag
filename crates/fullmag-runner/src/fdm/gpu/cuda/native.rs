@@ -3117,6 +3117,9 @@ impl NativeFdmBackend {
                 .flat_map(|value| value.iter().copied())
                 .collect()
         });
+        let cylinder_edges = crate::time_events::mechanical_cylinder_pulse(plan)
+            .map(|edges| edges.map(|t| t - plan.time_stage.start_time_s))
+            .unwrap_or([plan.oersted_time_dep_t_on, plan.oersted_time_dep_t_off]);
         let static_external_field_flat: Option<Vec<f64>> =
             plan.static_external_field_xyz.as_ref().map(|field| {
                 field
@@ -3244,8 +3247,8 @@ impl NativeFdmBackend {
             oersted_time_dep_freq: plan.oersted_time_dep_freq,
             oersted_time_dep_phase: plan.oersted_time_dep_phase,
             oersted_time_dep_offset: plan.oersted_time_dep_offset,
-            oersted_time_dep_t_on: plan.oersted_time_dep_t_on,
-            oersted_time_dep_t_off: plan.oersted_time_dep_t_off,
+            oersted_time_dep_t_on: cylinder_edges[0],
+            oersted_time_dep_t_off: cylinder_edges[1],
             oersted_field_xyz: uploaded_profile_flat
                 .as_ref()
                 .map_or(std::ptr::null(), |field| field.as_ptr()),
@@ -4175,7 +4178,32 @@ impl NativeFdmBackend {
             return Ok(None);
         }
         if rc != ffi::FULLMAG_FDM_OK {
-            return Err(self.last_error_or("adaptive CUDA batch step failed"));
+            let mut error = self.last_error_or("adaptive CUDA batch step failed");
+            if rc == ffi::FULLMAG_FDM_ERR_DT_MIN_EXHAUSTED
+                && matches!(boundary, AdaptiveBatchBoundary::Rk45StageEnd(_))
+            {
+                let mut failed = std::mem::MaybeUninit::uninit();
+                let mut count = 0;
+                let copied = unsafe {
+                    ffi::fullmag_fdm_backend_copy_adaptive_attempts_v1(
+                        self.handle, failed.as_mut_ptr(), 1, &mut count,
+                    )
+                };
+                if copied == ffi::FULLMAG_FDM_OK && count == 1 {
+                    let rejected = unsafe { failed.assume_init() };
+                    if rejected.decision == ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_FAILED
+                        && rejected.reason == ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_DT_MIN_EXHAUSTED
+                    {
+                        error.message.push_str(&format!(
+                            " (terminal_rk45 dt_attempt_s={:.17e} normalized_error={:.17e} dt_next_s={:.17e})",
+                            rejected.dt_attempt_seconds,
+                            rejected.normalized_error,
+                            rejected.dt_next_seconds,
+                        ));
+                    }
+                }
+            }
+            return Err(error);
         }
         if count == 0 || count > max_steps {
             return Err(RunError {
@@ -6731,7 +6759,7 @@ mod tests {
 
     #[test]
     fn prescribed_rk45_stage_end_keeps_policy_and_committed_prefix_on_cuda() {
-        if !is_cuda_available() {
+        if !single_layer_cuda_available() {
             eprintln!("skipping prescribed RK45 endpoint test: CUDA is unavailable");
             return;
         }
@@ -6775,6 +6803,23 @@ mod tests {
             let end = h + h * 0.5;
             let err = prefix.step_rk45_stage_end(h, end).unwrap_err();
             assert!(err.message.contains("dt_min_exhausted"), "{err:?}");
+            assert!(err.message.contains("terminal_rk45 dt_attempt_s="), "{err:?}");
+            assert!(err.message.contains("normalized_error="), "{err:?}");
+            assert!(err.message.contains("dt_next_s="), "{err:?}");
+            let mut failed = std::mem::MaybeUninit::uninit();
+            let mut count = 0;
+            let rc = unsafe {
+                ffi::fullmag_fdm_backend_copy_adaptive_attempts_v1(
+                    prefix.handle, failed.as_mut_ptr(), 1, &mut count,
+                )
+            };
+            assert_eq!((rc, count), (ffi::FULLMAG_FDM_OK, 1));
+            let failed = unsafe { failed.assume_init() };
+            assert_eq!(failed.attempt_index, 0);
+            assert_eq!(failed.decision, ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_FAILED);
+            assert_eq!(failed.reason, ffi::FULLMAG_FDM_ADAPTIVE_ATTEMPT_DT_MIN_EXHAUSTED);
+            assert!(failed.normalized_error.is_finite() && failed.normalized_error > 1.0);
+            assert_eq!((failed.dt_attempt_seconds, failed.dt_next_seconds), (end - h, h));
             assert_eq!(prefix.copy_m(9).unwrap(), original);
             let stats = prefix.snapshot_step_stats(plan.grid.cells).unwrap();
             assert_eq!((stats.step, stats.time), (1, h));

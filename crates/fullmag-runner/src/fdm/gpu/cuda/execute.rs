@@ -1133,6 +1133,9 @@ fn cuda_drive_event_schedule(plan: &FdmPlanIR, until_seconds: f64) -> Vec<f64> {
     let stage_end_s = stage_start_s + until_seconds;
     let tolerance_s = cuda_drive_event_tolerance(plan);
     let mut events = vec![stage_start_s, stage_end_s];
+    if let Some(edges) = crate::time_events::mechanical_cylinder_pulse(plan) {
+        events.extend(edges.into_iter().filter(|&t| t > stage_start_s && t < stage_end_s));
+    }
     events.extend(crate::time_events::resolved_stage_drive_discontinuities_with_origin(
         &plan.field_drives,
         &plan.solved_antenna_drive_bases,
@@ -1365,7 +1368,9 @@ fn mechanical_batch_limit(
         let next = latest + upper_dt;
         if !next.is_finite()
             || next <= latest
-            || crate::schedules::elastic_due_through(next, upper_dt) >= sample
+            // The actual deadline uses each schedule's period. Stop early
+            // for the largest possible rounding allowance across schedules.
+            || crate::schedules::elastic_due_through(next, f64::INFINITY) >= sample
             || end - next < policy.dt_min
         {
             return count;
@@ -1377,13 +1382,32 @@ fn mechanical_batch_limit(
 }
 
 #[cfg(feature = "cuda")]
-fn accepted_batch_clock(
+fn check_mechanical_publication_time(
+    plan: &FdmPlanIR,
+    previous: f64,
+    accepted: f64,
+) -> Result<(), RunError> {
+    let before = super::canonical_fdm_publication_time(plan, previous);
+    let after = super::canonical_fdm_publication_time(plan, accepted);
+    if !after.is_finite() || after <= before {
+        return Err(RunError {
+            message: format!(
+                "CUDA FDM mechanical step cannot advance the absolute clock from {before} s"
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn accepted_batch_clock<'a>(
     clock: FieldScheduleClock,
     previous: f64,
     reported: f64,
     accepted_dt: f64,
     target: f64,
     end: f64,
+    mut schedules: impl Iterator<Item = &'a OutputSchedule>,
 ) -> Result<(f64, bool), RunError> {
     if clock == FieldScheduleClock::Solver {
         return Ok((reported, is_due(reported, target)));
@@ -1391,7 +1415,7 @@ fn accepted_batch_clock(
     let time = crate::schedules::accepted_mechanical_time(previous, reported, accepted_dt, end)?;
     // An intermediate target is an observation deadline. The next batch
     // starts at the native accepted time, even if it missed that target by one ulp.
-    let due = crate::schedules::elastic_due_through(time, accepted_dt) >= target;
+    let due = time == end || schedules.any(|s| clock.output_due(s, time));
     Ok((time, due))
 }
 
@@ -1962,6 +1986,14 @@ fn execute_cuda_fdm_impl(
     terminal_vortex: Option<&fullmag_engine::mtj_observables::VortexTrackerConfig>,
 ) -> Result<ExecutedRun, RunError> {
     let static_probe = crate::static_field_probe::check_horizon(&plan.time_stage, until_seconds)?;
+    let output_clock = FieldScheduleClock::for_fdm(plan);
+    if output_clock == FieldScheduleClock::Mechanics {
+        crate::schedules::mechanical_stage_end(
+            super::canonical_fdm_publication_time(plan, 0.0),
+            until_seconds,
+            plan.relaxation.is_some(),
+        )?;
+    }
     if static_probe
         && (plan.is_elastic_only()
             || plan.elastodynamics.is_some()
@@ -2465,7 +2497,6 @@ fn execute_cuda_fdm_impl(
     let mut last_policy_snapshot_step: Option<u64> = Some(current_stats.step);
     let mut last_full_snapshot_step: Option<u64> =
         initial_stats_full.then_some(current_stats.step);
-    let output_clock = FieldScheduleClock::for_fdm(plan);
     if output_clock == FieldScheduleClock::Mechanics {
         // Field jobs carry the CUDA solver clock separately from their published time.
         artifacts.start_field_schedule(current_time, output_clock)?;
@@ -2647,8 +2678,16 @@ fn execute_cuda_fdm_impl(
                 let terminal = *batch
                     .last()
                     .expect("native batch is validated as non-empty");
+                if output_clock == FieldScheduleClock::Mechanics && plan.time_stage.start_time_s != 0.0 {
+                    let mut previous = current_time;
+                    for step in &batch {
+                        check_mechanical_publication_time(plan, previous, step.time)?;
+                        previous = step.time;
+                    }
+                }
                 let (accepted_time, reached_target) = accepted_batch_clock(
                     output_clock, current_time, terminal.time, terminal.dt, target_time, until_seconds,
+                    scalar_schedules.iter().chain(&field_schedules),
                 )?;
                 current_time = accepted_time;
                 dt = terminal.suggested_next_dt;
@@ -2804,6 +2843,7 @@ fn execute_cuda_fdm_impl(
                 stats.time = crate::schedules::accepted_mechanical_time(
                     current_time, stats.time, stats.dt, until_seconds,
                 )?;
+                check_mechanical_publication_time(plan, current_time, stats.time)?;
             }
             let due_scalar_row = scalar_schedules
                 .iter()
@@ -4213,16 +4253,30 @@ mod adaptive_batch_tests {
             every_seconds: (native - target) * 0.25,
             ..schedule(target)
         }];
-        let (time, due) = super::accepted_batch_clock(clock, 0.0, native, target, target, end).unwrap();
+        let (time, due) = super::accepted_batch_clock(
+            clock, 0.0, native, target, target, end, scalar.iter(),
+        ).unwrap();
         assert!(due);
         assert_eq!(time, native);
         clock.advance_outputs(&mut scalar, time);
         let (next, _) = adaptive_batch_target(clock, time, target, end, &scalar, &[]);
         assert!(next > native);
-        let (time, due) = super::accepted_batch_clock(clock, 0.0, target, target, native, native).unwrap();
+        let (time, due) = super::accepted_batch_clock(
+            clock, 0.0, target, target, native, native, std::iter::empty(),
+        ).unwrap();
         assert!(due);
         assert_eq!(time, native);
-        assert!(super::accepted_batch_clock(clock, 0.0, 0.0, target, target, end).is_err());
+        assert!(super::accepted_batch_clock(
+            clock, 0.0, 0.0, target, target, end, std::iter::empty(),
+        ).is_err());
+
+        let near = 1.0 - 1.0e-15;
+        let s = OutputSchedule { every_seconds: 1.0, ..schedule(1.0) };
+        let (actual, due) = super::accepted_batch_clock(
+            clock, near - 1.0e-15, near, 1.0e-15, 1.0, 2.0, std::iter::once(&s),
+        ).unwrap();
+        assert_eq!(actual, near);
+        assert!(due && clock.output_due(&s, actual));
     }
 
     #[test]
@@ -4232,6 +4286,34 @@ mod adaptive_batch_tests {
         let edges = [0.0, 0.25 * dt, 0.75 * dt, dt];
         assert_eq!(super::cap_cuda_step_to_drive_event(&plan, 0.0, dt, &edges), edges[1]);
         assert_eq!(super::cap_cuda_target_to_drive_event(&plan, edges[1], dt, &edges), edges[2]);
+    }
+
+    #[test]
+    fn mechanical_cuda_rejects_unrepresentable_time_and_retains_cylinder_edges() {
+        let h = 2.0_f64.powi(-73);
+        let mut plan = FdmPlanIR {
+            mel_uniform_strain: Some([1.0e-6; 6]),
+            mel_b1: Some(3.0e6),
+            fixed_timestep: Some(h),
+            integrator: Some(IntegratorChoice::Heun),
+            ..FdmPlanIR::default()
+        };
+        plan.time_stage.study_kind = StudyKindIR::TimeEvolution;
+        plan.time_stage.start_time_s = 1.0;
+        let err = execute_cuda_fdm(
+            BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan, h, &[], None, None, None,
+        ).err().expect("a short stage must advance its absolute clock");
+        assert!(err.message.contains("invalid mechanical duration"), "{err:?}");
+
+        plan.time_stage.start_time_s = 2.0 * h;
+        plan.has_oersted_cylinder = true;
+        plan.oersted_time_dep_kind = 2;
+        plan.oersted_time_dep_t_on = 2.25 * h;
+        plan.oersted_time_dep_t_off = 2.75 * h;
+        let events = cuda_drive_event_schedule(&plan, h);
+        assert_eq!(events, [2.0 * h, 2.25 * h, 2.75 * h, 3.0 * h]);
+        assert_eq!(cap_cuda_step_to_drive_event(&plan, 0.0, h, &events), 0.25 * h);
+        assert_eq!(cap_cuda_step_to_drive_event(&plan, 0.25 * h, h, &events), 0.50 * h);
     }
 
     #[test]
@@ -4267,10 +4349,11 @@ mod adaptive_batch_tests {
         policy.dt_max = Some(8.0 * h);
         // A proposal can double after the first step. Do not combine a short
         // physical remainder with either of those accepted steps.
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, end, 3.01 * h, 64), 2);
+        let short_end = 3.01 * h;
+        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, short_end, short_end, 64), 2);
         assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 2.5 * h, end, 64), 2);
         let (time, due) = super::accepted_batch_clock(
-            FieldScheduleClock::Mechanics, 0.0, 0.5 * h, 0.5 * h, h, h,
+            FieldScheduleClock::Mechanics, 0.0, 0.5 * h, 0.5 * h, h, h, std::iter::empty(),
         ).unwrap();
         assert_eq!(time, 0.5 * h);
         assert!(!due);

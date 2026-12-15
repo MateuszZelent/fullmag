@@ -3920,7 +3920,21 @@ static int step_adaptive_batch_impl(
     }
     if (!launched || accepted_count == 0 || !ctx->last_error.empty()) {
         const bool dt_min_exhausted = ctx->last_error == "dt_min_exhausted";
-        (void)rollback_step_transaction(*ctx);
+        const bool restored = rollback_step_transaction(*ctx);
+        if (bounded_rk45_endpoint) {
+            // The graph returned the failed control and wrote trace[0] before
+            // rollback. Preserve that diagnostic, never a prior attempt.
+            const auto &failed = accepted[0];
+            if (failed.bounded_rk45_endpoint == 1 &&
+                failed.decision == ADAPTIVE_DEVICE_DECISION_FAILED &&
+                failed.attempt_index == 0 && failed.dt_attempt == initial_dt_seconds) {
+                ctx->adaptive_attempt_trace_count = 1;
+            }
+            if (!restored) {
+                ctx->last_error = "prescribed_rk45_stage_end_rollback_failed";
+                return FULLMAG_FDM_ERR_CUDA;
+            }
+        }
         return dt_min_exhausted
             ? FULLMAG_FDM_ERR_DT_MIN_EXHAUSTED : FULLMAG_FDM_ERR_CUDA;
     }

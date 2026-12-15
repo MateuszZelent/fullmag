@@ -166,6 +166,16 @@ pub(crate) fn build_resolved_stage_event_schedule_with_origin(
     TimeEventSchedule { times_s: times }
 }
 
+/// The cylinder envelope is evaluated on the absolute FDM clock on CPU.
+/// Device time starts at zero, so translate these same two edges on upload.
+pub(crate) fn mechanical_cylinder_pulse(plan: &fullmag_ir::FdmPlanIR) -> Option<[f64; 2]> {
+    (plan.has_oersted_cylinder
+        && plan.oersted_time_dep_kind == 2
+        && crate::schedules::FieldScheduleClock::for_fdm(plan)
+            == crate::schedules::FieldScheduleClock::Mechanics)
+        .then_some([plan.oersted_time_dep_t_on, plan.oersted_time_dep_t_off])
+}
+
 pub(crate) fn extend_absolute_time_expression_events(
     schedule: &mut TimeEventSchedule,
     expression: Option<&fullmag_ir::TimeExpressionIR>,

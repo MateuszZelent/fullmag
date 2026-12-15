@@ -240,6 +240,28 @@ fn coupled_fdm_prescribed_strain_separates_drive_edges_from_sampling_periods() {
 }
 
 #[test]
+fn coupled_fdm_prescribed_strain_observes_cylinder_pulse_edges() {
+    // All four absolute times are exact. Use a short nonzero origin so the
+    // test distinguishes stage-local offsets from absolute pulse boundaries.
+    let dt = 2.0_f64.powi(-73);
+    let mut plan = fixed_strain_plan(dt);
+    plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+    plan.time_stage.start_time_s = 2.0 * dt;
+    plan.has_oersted_cylinder = true;
+    plan.oersted_current = Some(2.0e-3);
+    plan.oersted_radius = Some(10.0e-9);
+    plan.oersted_center = Some([-5.0e-9, 0.0, 0.0]);
+    plan.oersted_axis = Some([0.0, 0.0, 1.0]);
+    plan.oersted_time_dep_kind = 2;
+    plan.oersted_time_dep_t_on = 2.25 * dt;
+    plan.oersted_time_dep_t_off = 2.75 * dt;
+    let outputs = [OutputIR::Field { name: "m".into(), every_seconds: 0.25 * dt }];
+    let run = execute_reference_fdm(&plan, dt, &outputs, None, None).unwrap();
+    let times = run.field_snapshots.iter().map(|frame| frame.time).collect::<Vec<_>>();
+    assert_eq!(times, [2.0 * dt, 2.25 * dt, 2.75 * dt, 3.0 * dt]);
+}
+
+#[test]
 fn coupled_fdm_clock_also_preserves_the_pure_elastic_step_and_terminal_snapshot() {
     let dt = 1.0e-22;
     let mut plan = coupled_test_plan(dt);
