@@ -71,6 +71,16 @@ def require_single_coupled_step(out_dir: Path, summary: dict[str, Any], dt_s: fl
         # the ordinary field series is visible to a Zarr reader.
         regular = out_dir / "fields" / f"{name}.zarr"
         if not regular.is_dir():
+            host = out_dir / "fields" / name / "step_000001.json"
+            if not host.is_file():
+                raise ValueError(f"{out_dir}: missing regular field {name!r}")
+            row = json.loads(host.read_text(encoding="utf-8"))
+            require_one(row.get("step"), "JSON field step")
+            require_dt(row.get("time"), "JSON field time")
+            if row.get("observable") != name or not np.array_equal(
+                np.ravel(row.get("values")), np.fromfile(chunk, dtype="<f8")
+            ):
+                raise ValueError(f"{host}: JSON field differs from terminal stage values")
             continue
         layout = json.loads((regular / ".zarray").read_text(encoding="utf-8"))
         dims = layout.get("shape", [])

@@ -327,6 +327,11 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             (field / ".zarray").write_text('{"shape":[2,3],"chunks":[1,3],"dtype":"<f8"}', encoding="utf-8")
             np.array([1., 0., 0.], dtype="<f8").tofile(field / "0.0")
             np.array([1., 2e-12, 0.], dtype="<f8").tofile(field / "1.0")
+            host = out / "fields" / "m" / "step_000001.json"
+            host.parent.mkdir(parents=True)
+            host.write_text(json.dumps({
+                "step": 1, "time": dt, "observable": "m", "values": [[1., 2e-12, 0.]]
+            }), encoding="utf-8")
             # FDM includes the initial row. FEM may publish only the final scalar.
             for initial in ("", "0,0,0\n"):
                 for time_s, solver_dt, frame_time in (
@@ -351,6 +356,9 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             (out / "frames.json").write_text(json.dumps({"frames": frames}), encoding="utf-8")
             # Native magnetic fields can coexist with JSON mechanical fields. A
             # valid stage copy must not hide an empty standalone native array.
+            host.rename(host.with_suffix(".missing"))
+            with self.assertRaisesRegex(ValueError, "missing regular field"):
+                require_single_coupled_step(out, completed, dt)
             regular = out / "fields" / "m.zarr"
             regular.mkdir(parents=True)
             index = "sample,step,time,solver_dt,chunk_key\n0,0,0,0,0.0.0\n1,1,1e-22,1e-22,1.0.0\n"
@@ -512,7 +520,12 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
     def _write_g7_shear(out: Path, field: float) -> Path:
         stage = out / "state.zarr" / "stages" / out.stem
         dataset = stage / "fields" / "H_eff"
-        dataset.mkdir(parents=True)
+        dataset.mkdir(parents=True, exist_ok=True)
+        host = out / "fields" / "H_eff" / "step_000001.json"
+        host.parent.mkdir(parents=True, exist_ok=True)
+        host.write_text(json.dumps({
+            "step": 1, "time": 1e-22, "observable": "H_eff", "values": [field, 0., 0.]
+        }), encoding="utf-8")
         (out / "state.zarr" / ".zgroup").write_text('{"zarr_format":2}')
         (stage / "manifest.json").write_text('{"complete":true,"field_quantities":["H_eff"]}')
         (dataset / ".zarray").write_text('{"shape":[2,3],"chunks":[1,3],"dtype":"<f8"}')
@@ -562,9 +575,12 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                 g7._matrix_element_case(work, metrics, {})
             metrics["shear_summaries"]["x"]["final_step"] = 1
             paths["x"].write_bytes(struct.pack("<3d", 3.0, 0.0, 0.0))
+            with self.assertRaisesRegex(ValueError, "JSON field differs"):
+                g7._matrix_element_case(work, metrics, {})
+            self._write_g7_shear(work / "g7_matel_x.zarr", 3.0)
             with self.assertRaisesRegex(ValueError, "ratio"):
                 g7._matrix_element_case(work, metrics, {})
-            paths["x"].write_bytes(struct.pack("<3d", -4.0, 0.0, 0.0))
+            self._write_g7_shear(work / "g7_matel_x.zarr", -4.0)
             g7._matrix_element_case(work, metrics, archives)
             self.assertNotEqual(archives["g7_matel_x"], expected["g7_matel_x"])
             self.assertEqual(archives["g7_matel_z"], expected["g7_matel_z"])
