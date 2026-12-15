@@ -635,6 +635,15 @@ An initialized state at step zero contributes no advance. A periodic table can
 end earlier than the terminal snapshot. When recovering an accepted clock, report
 only advances after the checkpoint.
 
+The G3 reflection calculation uses the periodic stage fields and the times
+from the table of that same stage. The fields and table share one sampling
+period. Require a complete, uniform grid starting at zero before taking
+a discrete Fourier transform. At a period of 4.8 ps and a duration of 1020 ps,
+the grid contains 213 samples through 1017.6 ps. The terminal 1020 ps field is
+retained for state inspection. Including it as a 214th uniform sample would
+move that observation by 2.4 ps. Apply the same sampling check to both
+domains, the surface-wave velocity estimate and the Thomsen arrival times.
+
 The same clipping rule applies to pure elastic time evolution. Use the fixed
 step or the selected mechanical step in seconds without an absolute lower
 cutoff. A numerical floor could merge several requested steps into one.
@@ -757,6 +766,7 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_pure_elastic_fdm_cpu` | Apply the declared mechanical step on FDM CPU. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `execute_pure_elastic_fdm_gpu` | Apply the declared mechanical step on FDM GPU. | `source` |
 | `crates/fullmag-runner/src/dispatch.rs` | `execute_pure_elastic_native_fem` | Use the same clipping rule for pure elastic native FEM. | `source` |
+| `examples/validation/magnetoelastic_g3_rayleigh_saw_and_thomsen.py` | `load_periodic_frames` | Check the actual periodic sample grid for G3 wave measurements. | `source` |
 | `examples/validation/_mechanical_run_evidence.py` | `require_single_coupled_step` | Check the accepted index and the times of the final scalar row and field frame. | `source` |
 | `crates/fullmag-runner/src/schedules.rs` | `next_elastic_step` | Clip a mechanical trial to the remaining stage duration and bound endpoint rounding. | `source` |
 | `crates/fullmag-runner/src/schedules.rs` | `accepted_mechanical_time` | Check solver advancement before rounding an accepted endpoint. | `source` |

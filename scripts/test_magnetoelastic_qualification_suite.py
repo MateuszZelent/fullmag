@@ -499,6 +499,52 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
             self.assertEqual([o for o in outputs if o["kind"] == "eigen_mode"], [mode.to_ir() for mode in expected])
             self.assertTrue(any(o["kind"] == "eigen_spectrum" for o in outputs))
 
+    def test_g3_uses_the_periodic_series_and_rejects_missing_or_irregular_samples(self) -> None:
+        from examples.validation.magnetoelastic_g3_rayleigh_saw_and_thomsen import load_periodic_frames
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / "state.zarr" / "stages" / "stage_0000"
+            table, field = stage / "table", stage / "fields" / "u"
+            for group, shape, chunks, meta in (
+                (table, [3, 2], [3, 2], {"quantities": ["step", "t"]}),
+                (field, [3, 3], [1, 3], {"quantity": "u"}),
+            ):
+                group.mkdir(parents=True)
+                (group / ".zarray").write_text(json.dumps({
+                    "shape": shape, "chunks": chunks, "dtype": "<f8", "compressor": None, "order": "C",
+                }))
+                (group / ".zattrs").write_text(json.dumps(meta))
+            h = 2.0e-22
+            end = 2.5 * h
+            times = np.array([[0, 0.0], [2, h], [4, 2 * h]], dtype="<f8")
+            (table / "0.0").write_bytes(times.tobytes())
+            regular = np.arange(9, dtype="<f8").reshape(3, 3)
+            for i, row in enumerate(regular):
+                (field / f"{i}.0").write_bytes(row.tobytes())
+            snapshots = root / "fields" / "u"
+            snapshots.mkdir(parents=True)
+            for i, t in enumerate([0.0, h, 2 * h, end]):
+                (snapshots / f"step_{i:06}.json").write_text(json.dumps({
+                    "component_count": 3, "time": t, "values": [3*i, 3*i+1, 3*i+2],
+                }))
+            grid, frames = load_periodic_frames(root, "u", h, end)
+            np.testing.assert_array_equal(grid, times[:, 1])
+            np.testing.assert_array_equal(np.asarray(frames).reshape(3, 3), regular)
+            # If the horizon actually lands on a deadline it must be present.
+            with self.assertRaisesRegex(ValueError, "sample"):
+                load_periodic_frames(root, "u", h, 3 * h)
+            for incorrect in (0.0, 1.5 * h, float("nan")):
+                shifted = times.copy()
+                shifted[1, 1] = incorrect
+                (table / "0.0").write_bytes(shifted.tobytes())
+                with self.assertRaisesRegex(ValueError, "sample"):
+                    load_periodic_frames(root, "u", h, end)
+            (table / "0.0").write_bytes(times.tobytes())
+            (field / "2.0").write_bytes(regular[2, :2].tobytes())
+            with self.assertRaisesRegex(ValueError, "sample"):
+                load_periodic_frames(root, "u", h, end)
+
     def test_g5_probe_archive_contains_the_measured_values(self) -> None:
         from examples.validation.magnetoelastic_g5_yig_magnon_polaron_anticrossing import (
             write_measurement_archive, zarr_tree_sha256,

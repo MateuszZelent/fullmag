@@ -62,6 +62,7 @@
         "source-fdm-elastic-gpu",
         "source-fem-elastic-step",
         "source-fdm-result-time",
+        "source-fdm-wave-times",
         "source-fdm-g1"
       ]
     },
@@ -226,6 +227,12 @@
       "path": "crates/fullmag-runner/src/dispatch.rs",
       "symbol": "execute_pure_elastic_native_fem",
       "responsibility": "Use the same clipping rule for pure elastic native FEM."
+    },
+    {
+      "id": "source-fdm-wave-times",
+      "path": "examples/validation/magnetoelastic_g3_rayleigh_saw_and_thomsen.py",
+      "symbol": "load_periodic_frames",
+      "responsibility": "Check the actual periodic sample grid for G3 wave measurements."
     },
     {
       "id": "source-fdm-result-time",
