@@ -129,6 +129,9 @@ describe("physics interaction catalog", () => {
       interactionAvailabilityForDiscretization("magnetoelastic", "fdm"),
     ).toMatchObject({ status: "supported" });
     expect(
+      interactionAvailabilityForDiscretization("magnetoelastic", "fem"),
+    ).toMatchObject({ status: "supported" });
+    expect(
       interactionAvailabilityForDiscretization("elasticity", "fem"),
     ).toMatchObject({ status: "supported" });
     expect(interactionSpecsForDiscretization("unknown")).toEqual([]);

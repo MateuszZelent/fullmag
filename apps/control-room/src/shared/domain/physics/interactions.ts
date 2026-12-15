@@ -622,7 +622,7 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
   {
     availability: "object",
     description:
-      "Bidirectional magnetoelastic and Melcher magnetorotational coupling attached to ferromagnetic bodies across FDM and FEM lanes.",
+      "Bidirectional magnetoelastic and Melcher magnetorotational coupling is for ferromagnetic objects in Ω_FM, excluding non-magnetic solids and airbox. Supported on FDM CPU/GPU regular Cartesian grids and qualified FEM CPU/GPU geometries.",
     docsPage: "physics/interactions/magnetoelastic/index.html",
     fields: [
       {
@@ -784,8 +784,7 @@ export function interactionAvailabilityForDiscretization(
   }
   if (discretization === "fdm" && FDM_UNSUPPORTED_INTERACTIONS.has(id)) {
     return {
-      reason:
-        "Magnetoelastic coupling is not applicable to the executable FDM lane; use a qualified FEM lane.",
+      reason: "This interaction has no executable FDM realization.",
       status: "unsupported",
     };
   }

@@ -3,6 +3,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { JsonObject } from "@/kernel/api/apiTypes";
 import {
   DEFAULT_VISCOSITY_VOIGT_21_PA_S,
   DEFAULT_VOIGT_21_UPPER_TRIANGLE_PA,
@@ -207,5 +208,139 @@ describe("ElasticityModuleCard CSV interactive editing (Fix Round 2 #2)", () => 
     expect(thBadge?.textContent).toContain("Near-incompressible mixed u–p active");
     expect(thBadge?.textContent).toContain("Taylor-Hood P2/P1 · order 2");
     expect(thBadge?.textContent).toContain("0.49950");
+  });
+
+  it("creates and edits elastic ABL parameters while retaining geometry fields", async () => {
+    const patches: Partial<ElasticityModuleCardValue>[] = [];
+    function Harness() {
+      const [value, setValue] = useState<ElasticityModuleCardValue>(() =>
+        makeCardValue({ absorbingBoundary: null }),
+      );
+      return (
+        <ElasticityModuleCard
+          value={value}
+          onChange={(patch) => {
+            patches.push(patch);
+            setValue((previous) => ({ ...previous, ...patch }));
+          }}
+        />
+      );
+    }
+    await act(async () => root.render(<Harness />));
+
+    const add = container.querySelector<HTMLButtonElement>('[data-testid="add-elastic-absorbing-layer"]');
+    expect(add).not.toBeNull();
+    await act(async () => add!.click());
+    expect(patches.at(-1)?.absorbingBoundary).toMatchObject({
+      total_width_m: 100e-9,
+      ramp_width_m: 80e-9,
+      max_damping: 0,
+      target_reflection: 0.01,
+      geometry: { kind: "faces", faces: ["x+"] },
+    });
+
+    expect(container.textContent).toContain("s⁻¹");
+    expect(container.textContent).not.toContain("damping is dimensionless");
+    const yMinus = container.querySelector<HTMLButtonElement>('[aria-label="Elastic ABL face y-"]');
+    expect(yMinus).not.toBeNull();
+    await act(async () => yMinus!.click());
+    expect(patches.at(-1)?.absorbingBoundary?.geometry).toEqual({ kind: "faces", faces: ["x+", "y-"] });
+    await act(async () => yMinus!.click());
+
+    const width = container.querySelector<HTMLInputElement>('input[aria-label="Elastic ABL total width nm"]');
+    expect(width).not.toBeNull();
+    await act(async () => setNativeInputValue(width!, "150"));
+    const updatedLayer = patches.at(-1)?.absorbingBoundary;
+    expect((updatedLayer?.total_width_m as number) / 1e-9).toBeCloseTo(150, 10);
+    expect(updatedLayer).toMatchObject({ geometry: { kind: "faces", faces: ["x+"] } });
+  });
+
+  it("edits elastic ABL plane vectors while preserving extended JSON fields", async () => {
+    const patches: Partial<ElasticityModuleCardValue>[] = [];
+    const absorbingBoundary: JsonObject = {
+      layer_id: "plane_absorber",
+      name: "Plane absorber",
+      enabled: true,
+      frame: "object",
+      total_width_m: 300e-9,
+      ramp_width_m: 200e-9,
+      max_damping: 0.4,
+      profile: "smootherstep",
+      geometry: {
+        kind: "plane",
+        origin: [1e-6, 2e-6, 3e-6],
+        normal: [0, 1, 0],
+        vendor_tag: "keep",
+      },
+      vendor_extension: { source: "catalog" },
+    };
+
+    function Harness() {
+      const [value, setValue] = useState<ElasticityModuleCardValue>(() =>
+        makeCardValue({ absorbingBoundary }),
+      );
+      return (
+        <ElasticityModuleCard
+          value={value}
+          onChange={(patch) => {
+            patches.push(patch);
+            setValue((previous) => ({ ...previous, ...patch }));
+          }}
+        />
+      );
+    }
+
+    await act(async () => root.render(<Harness />));
+    const originX = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Plane origin x"]',
+    );
+    expect(originX).not.toBeNull();
+    await act(async () => setNativeInputValue(originX!, "4e-6"));
+
+    expect(patches.at(-1)?.absorbingBoundary).toMatchObject({
+      geometry: {
+        kind: "plane",
+        origin: [4e-6, 2e-6, 3e-6],
+        normal: [0, 1, 0],
+        vendor_tag: "keep",
+      },
+      vendor_extension: { source: "catalog" },
+    });
+  });
+
+  it("warns about unsupported imported FEM geometry and a ramp wider than its band", async () => {
+    await act(async () => root.render(
+      <ElasticityModuleCard value={makeCardValue({
+        isFemLane: true,
+        absorbingBoundary: {
+          layer_id: "plane", name: "absorber", enabled: true, frame: "universe",
+          geometry: { kind: "plane", origin: [0, 0, 0], normal: [1, 0, 0] },
+          total_width_m: 1e-8, ramp_width_m: 2e-8, max_damping: 1e11, profile: "quadratic",
+        },
+      })} />,
+    ));
+    expect(container.textContent).toContain("Peak damping [s⁻¹]");
+    expect(container.textContent).toContain("FEM supports face layers only");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Ramp width");
+  });
+
+  it("shows the FEM Green-Lagrange warning only when magnetoelastic coupling is active", async () => {
+    await act(async () => root.render(
+      <ElasticityModuleCard value={makeCardValue({
+        kinematics: "green_lagrange",
+        isFemLane: true,
+        hasMagnetoelasticCoupling: true,
+      })} />,
+    ));
+    expect(container.querySelector('[data-testid="fem-magnetoelastic-finite-strain-warning"]')).not.toBeNull();
+
+    await act(async () => root.render(
+      <ElasticityModuleCard value={makeCardValue({
+        kinematics: "green_lagrange",
+        isFemLane: true,
+        hasMagnetoelasticCoupling: false,
+      })} />,
+    ));
+    expect(container.querySelector('[data-testid="fem-magnetoelastic-finite-strain-warning"]')).toBeNull();
   });
 });

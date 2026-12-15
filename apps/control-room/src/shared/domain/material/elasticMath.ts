@@ -153,6 +153,26 @@ export function fromIrStiffnessSymmetry(
   return normalizeCatalogElasticSymmetry(raw);
 }
 
+export function cubicLambda100ToB1Pa(lambda100: number, c11Pa: number, c12Pa: number): number | null {
+  if (![lambda100, c11Pa, c12Pa].every(Number.isFinite) || c11Pa <= c12Pa) return null;
+  return -1.5 * lambda100 * (c11Pa - c12Pa);
+}
+
+export function cubicLambda111ToB2Pa(lambda111: number, c44Pa: number): number | null {
+  if (![lambda111, c44Pa].every(Number.isFinite) || c44Pa <= 0) return null;
+  return -3 * lambda111 * c44Pa;
+}
+
+export function cubicB1PaToLambda100(b1Pa: number, c11Pa: number, c12Pa: number): number | null {
+  if (![b1Pa, c11Pa, c12Pa].every(Number.isFinite) || c11Pa <= c12Pa) return null;
+  return (-2 * b1Pa) / (3 * (c11Pa - c12Pa));
+}
+
+export function cubicB2PaToLambda111(b2Pa: number, c44Pa: number): number | null {
+  if (![b2Pa, c44Pa].every(Number.isFinite) || c44Pa <= 0) return null;
+  return -b2Pa / (3 * c44Pa);
+}
+
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }

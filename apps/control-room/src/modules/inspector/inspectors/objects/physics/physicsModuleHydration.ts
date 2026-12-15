@@ -16,6 +16,7 @@ import {
   type InteractionDiscretization,
 } from "@/shared/domain/physics/interactions";
 import {
+  fromIrStiffnessSymmetry,
   DEFAULT_SHAPE_NORMAL,
   normalizeElasticKinematics,
   normalizeFiniteStrainConstitutiveModel,
@@ -325,19 +326,11 @@ export function hydratePhysicsModuleBaseline(input: {
   const stiffnessRec = asJsonRecord(params.stiffness);
   const dampingRec = asJsonRecord(params.damping);
   const lawRec = asJsonRecord(params.law);
-  const elasticSymmetryRaw =
-    typeof stiffnessRec?.symmetry === "string" ? stiffnessRec.symmetry : "cubic";
-  const elasticSymmetry = (
-    elasticSymmetryRaw === "isotropic" ||
-    elasticSymmetryRaw === "cubic" ||
-    elasticSymmetryRaw === "hexagonal" ||
-    elasticSymmetryRaw === "trigonal_3m" ||
-    elasticSymmetryRaw === "tetragonal_4mmm" ||
-    elasticSymmetryRaw === "orthorhombic" ||
-    elasticSymmetryRaw === "anisotropic_voigt_21"
-      ? elasticSymmetryRaw
-      : "cubic"
-  );
+  const normalizedElasticSymmetry = fromIrStiffnessSymmetry(stiffnessRec?.symmetry);
+  const elasticSymmetry: PhysicsModuleDraft["elasticSymmetry"] =
+    normalizedElasticSymmetry === "anisotropic"
+      ? "anisotropic_voigt_21"
+      : normalizedElasticSymmetry ?? "cubic";
   const dampingKindRaw =
     typeof dampingRec?.kind === "string" ? dampingRec.kind : "none";
   const elasticDampingKind = (
@@ -525,6 +518,14 @@ export function evaluatePhysicsModuleConflictOrLaneError(
   }
   if (interactionDiscretization === "unknown") {
     return "Physics interaction lane is unresolved; resolve FDM or FEM before editing.";
+  }
+  if (d.moduleKind === "magnetoelastic" && d.objectId) {
+    const target = sceneObjects?.find((object) => object.id === d.objectId) as
+      | (Record<string, unknown> & { id: string })
+      | undefined;
+    if (target?.role !== "magnet") {
+      return "Magnetoelastic coupling requires an explicitly ferromagnetic object (role=magnet); non-magnetic solids and airbox support Elasticity only.";
+    }
   }
   if (d.moduleKind === "magnetoelastic" || d.moduleKind === "elasticity") {
     const avail = interactionAvailabilityForDiscretization(

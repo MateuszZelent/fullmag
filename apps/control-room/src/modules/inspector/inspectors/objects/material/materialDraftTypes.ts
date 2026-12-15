@@ -93,7 +93,11 @@ export interface UnifiedObjectMaterialDraft {
   piezoCrystalRotationSo3: Matrix3x3 | null;
   magnetoelasticEnabled: boolean;
   magnetoelasticKind: MaterialMagnetoelasticKind;
+  magnetoelasticB1Input: "b1" | "lambda100";
+  magnetoelasticB2Input: "b2" | "lambda111";
   lambdaS: number;
+  lambda100: number;
+  lambda111: number;
   b1: number;
   b2: number;
   b3: number;

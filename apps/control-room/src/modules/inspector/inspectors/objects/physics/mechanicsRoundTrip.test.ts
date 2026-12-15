@@ -97,7 +97,7 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     {
       name: "trigonal_3m",
       stiffness: {
-        symmetry: "trigonal_3m",
+        symmetry: "trigonal3m",
         c11_pa: 203e9,
         c12_pa: 57.3e9,
         c13_pa: 75.2e9,
@@ -109,7 +109,7 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     {
       name: "tetragonal_4mmm",
       stiffness: {
-        symmetry: "tetragonal_4mmm",
+        symmetry: "tetragonal4mmm",
         c11_pa: 250e9,
         c12_pa: 110e9,
         c13_pa: 95e9,
@@ -136,7 +136,7 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
     {
       name: "anisotropic_voigt_21",
       stiffness: {
-        symmetry: "anisotropic_voigt_21",
+        symmetry: "anisotropic_voigt21",
         upper_triangle_pa: customVoigt21,
       },
     },
@@ -254,8 +254,17 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
       shape_normal: [0, 0, 0],
     });
     expect(
-      evaluatePhysicsModuleConflictOrLaneError(badNormalDraft, "fem", null, undefined, {}),
+      evaluatePhysicsModuleConflictOrLaneError(
+        badNormalDraft,
+        "fem",
+        null,
+        [{ id: "yig_film", role: "magnet" }] as never,
+        {},
+      ),
     ).toMatch(/non-zero/i);
+    expect(
+      evaluatePhysicsModuleConflictOrLaneError(badNormalDraft, "fem", null, undefined, {}),
+    ).toMatch(/role=magnet/i);
   });
 
   it("validates exact 6x6 Cholesky SPD across all crystal symmetries (not cubic Born check)", () => {

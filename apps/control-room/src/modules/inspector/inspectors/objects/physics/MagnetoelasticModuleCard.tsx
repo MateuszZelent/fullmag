@@ -83,8 +83,8 @@ export function MagnetoelasticModuleCard({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="stress_free">Stress-free</SelectItem>
-              <SelectItem value="clamped">Clamped</SelectItem>
+              <SelectItem value="stress_free">Stress-free (eigenstrain)</SelectItem>
+              <SelectItem value="clamped">Clamped (fixed strain)</SelectItem>
             </SelectContent>
           </Select>
         </label>
@@ -170,6 +170,18 @@ export function MagnetoelasticModuleCard({
         )}
       </div>
 
+      <p className="text-xs text-[var(--fm-text-muted)]" data-testid="magnetoelastic-law-units-note">
+        {value.lawKind === "isotropic" ? "λₛ is dimensionless." : (
+          <>Couplings are displayed in MJ/m³ and stored in J/m³ (Pa).{" "}
+            {value.lawKind === "hexagonal"
+              ? "B₁ couples to in-plane strain. B₂ and B₃ couple the axial magnetization to basal dilation and axial strain, respectively. B₄ couples to xz and yz shear."
+              : "B₁ couples to normal strain and B₂ to engineering shear."}
+          </>
+        )}{" "}
+        Stress-free uses free-crystal anisotropy with eigenstrain. Clamped uses anisotropy at fixed
+        strain with explicit elastic and magnetoelastic energy.
+      </p>
+
       <div className="flex flex-col gap-2 text-xs text-[var(--fm-text-muted)]">
         <div className="flex items-center justify-between gap-2">
           <span>Include lattice rotation (Melcher ω_rot torque)</span>
@@ -187,7 +199,8 @@ export function MagnetoelasticModuleCard({
               Barnett gyromagnetic &amp; Einstein-de Haas
             </span>
             <span className="text-xs">
-              H_Barnett = −Ω_lat / γ and reciprocal antisymmetric stress σ_EdH
+              H_Barnett = −Ω_lat / γ₀ [A/m] in the rotating frame. Lab-frame evolution
+              uses Gilbert damping. Reciprocal Einstein–de Haas stress σ_EdH.
             </span>
           </div>
           <Switch
@@ -206,7 +219,7 @@ export function MagnetoelasticModuleCard({
               Nanson surface-tilt shape anisotropy
             </span>
             <span className="text-xs">
-              Surface normal tilt δn = −(∇u)ᵀ n₀ for chiral SAW coupling
+              δn = −(I − n₀n₀ᵀ)(∇u)ᵀn₀, projected onto the tangent plane.
             </span>
           </div>
           <Switch
