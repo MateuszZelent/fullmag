@@ -2718,8 +2718,21 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             } else {
                 None
             };
+            // Preserve the actual physical instant when the rounded interval
+            // cannot reproduce it by addition. Periodic samples are not events.
+            let mechanical_event = if mechanical_clock && spin_transport.is_none() {
+                let i = time_events.times_s.partition_point(|&t| t <= step_start_time_s);
+                time_events.times_s.get(i).copied()
+            } else {
+                None
+            };
+            problem.set_next_mechanical_event(mechanical_event);
             let dt_step = transport_step_end.map_or_else(
                 || {
+                    if mechanical_clock && spin_transport.is_none() {
+                        let proposed = dt.min(remaining);
+                        return mechanical_event.map_or(proposed, |t| proposed.min(t - step_start_time_s));
+                    }
                     crate::time_events::cap_timestep_to_next_event(
                         state.time_seconds,
                         dt.min(remaining),
@@ -2743,15 +2756,18 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                     ),
                 });
             }
+            let proposed_end = mechanical_event
+                .filter(|&t| t - step_start_time_s == dt_step)
+                .unwrap_or(step_start_time_s + dt_step);
             // The final scalar row also needs the energy when only fields were requested.
             let step_evaluation = if stage_endpoint_reached(
-                state.time_seconds + dt_step, stage_end_time_s, dt_step,
+                proposed_end, stage_end_time_s, dt_step,
             ) {
                 EvaluationRequest::Full
             } else {
                 fdm_step_evaluation_request(
                     plan,
-                    state.time_seconds + dt_step,
+                    proposed_end,
                     &scalar_schedules,
                     live.as_ref(),
                 )
@@ -2931,7 +2947,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 }
             } else {
                 let result = if use_hard_endpoint_rk45_step {
-                    let hard_endpoint_s = state.time_seconds + dt_step;
+                    let hard_endpoint_s = proposed_end;
                     step_reference_fdm_problem_to_hard_endpoint(
                         &problem,
                         &mut state,
@@ -2965,7 +2981,8 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                             )?;
                             let endpoint = if plan.fixed_timestep == Some(report.dt_used) {
                                 mechanical_grid.advance(
-                                    step_start_time_s, report.dt_used, endpoint, stage_end_time_s,
+                                    step_start_time_s, report.dt_used, endpoint,
+                                    mechanical_event.filter(|&t| endpoint == t).unwrap_or(stage_end_time_s),
                                 )
                             } else {
                                 endpoint

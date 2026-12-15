@@ -263,6 +263,46 @@ fn coupled_fdm_regional_pulse_delivers_the_full_spin_rotation() {
 }
 
 #[test]
+fn coupled_fdm_rounded_difference_keeps_the_authored_pulse_edges() {
+    // The representable difference does not round-trip to the authored
+    // instant. Exercise reconstruction on either side of the discontinuity.
+    let scale = 1.0 / 1024.0;
+    let h = 3.0e-11 * scale;
+    for (start, origin, offset) in [
+        (7.0e-12 * scale, 1.0e-12 * scale, 2.1e-11 * scale),
+        (1.0e-11 * scale, 0.0, 2.5e-11 * scale),
+    ] {
+        let on = origin + offset;
+        let off = on + 1.0e-11 * scale;
+        assert_ne!(start + (on - start), on);
+        let mut plan = regional_pulse_plan(h);
+        plan.enable_exchange = false;
+        plan.enable_demag = false;
+        plan.external_field = None;
+        plan.material.damping = 0.0;
+        plan.mel_uniform_strain = Some([0.0; 6]);
+        plan.time_stage.start_time_s = start;
+        plan.time_stage.waveform_origin_time_s = Some(origin);
+        let drive = &mut plan.field_drives[0];
+        drive.time_origin = if origin == 0.0 {
+            fullmag_ir::FieldTimeOriginIR::Absolute
+        } else {
+            fullmag_ir::FieldTimeOriginIR::StageLocal
+        };
+        drive.waveform = fullmag_ir::TimeDependenceIR::Pulse { t_on: offset, t_off: off - origin };
+        plan.regional_field_drive_bases[0].drive = drive.clone();
+        let outputs = [OutputIR::Field { name: "m".into(), every_seconds: h / 8.0 }];
+        let run = execute_reference_fdm(&plan, h, &outputs, None, None).unwrap();
+        let mz = run.result.final_magnetization[0][2];
+        let angle = plan.gyromagnetic_ratio * (1.0e-3 / crate::MU0) * (off - on);
+        assert!((mz + angle.sin()).abs() < 1e-12, "m_z={mz}, angle={angle}");
+        let times = run.field_snapshots.iter().map(|frame| frame.time).collect::<Vec<_>>();
+        assert_eq!(times, [start, on, (off - origin) + origin, start + h]);
+        assert_eq!(run.result.steps.last().unwrap().step, 3);
+    }
+}
+
+#[test]
 fn coupled_fdm_cylinder_pulse_delivers_the_full_spin_rotation() {
     let dt = 2.0_f64.powi(-47);
     let mut plan = fixed_strain_plan(dt);

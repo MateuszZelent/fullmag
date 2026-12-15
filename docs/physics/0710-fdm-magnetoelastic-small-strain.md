@@ -628,6 +628,11 @@ hold for precomputed multipliers and for drives evaluated on device.
 Compare pulse boundaries in the same absolute clock used to split
 the step. Subtracting a nonzero origin from a rounded endpoint can
 otherwise move it to the opposite side of the discontinuity.
+A clipped interval identifies the next edge by the exact rounded
+difference between that edge and its start. When adding the interval
+back would land one representable number before or after the edge,
+use the selected edge for both the endpoint derivative and the
+accepted state. A distinct representable interval must stay distinct.
 
 A time evolution must advance the absolute publication clock.
 For example, a stage of $10^{-22}$ s starting at one second cannot
@@ -803,6 +808,7 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `backends/fdm/gpu/cuda/integrators/fsal_policy.hpp` | `context_uses_mechanical_grid` | Identify fixed mechanical steps for the committed grid and incoming pulse evaluation. | `source` |
 | `backends/fdm/gpu/cuda/runtime/context.cu` | `evaluate_regional_field_drive_host_multiplier` | Apply pulse limits to host-precomputed regional multipliers. | `source` |
 | `backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh` | `regional_field_drive_multiplier` | Apply the same limits beyond the precomputed drive capacity. | `source` |
+| `crates/fullmag-engine/src/fdm/shared/problem.rs` | `step_end_time` | Restore the selected edge only for the matching accepted interval. | `source` |
 | `crates/fullmag-engine/src/fdm/shared/terms.rs` | `FieldTime` | Distinguish the two pulse limits at one physical instant. | `source` |
 | `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `endpoint_field_time` | Evaluate incoming derivatives at the left limit in prescribed-strain integration. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `accepted_fdm_step_checkpoint_resumes_exactly_after_process_death` | Verify accepted steps and the restored absolute sampling cursor after process loss. | `test` |

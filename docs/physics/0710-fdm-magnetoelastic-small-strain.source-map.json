@@ -61,6 +61,7 @@
         "source-fdm-gpu-incoming",
         "source-fdm-gpu-region-host",
         "source-fdm-gpu-region-device",
+        "source-fdm-event-target",
         "source-fdm-pulse-time",
         "source-fdm-pulse-endpoint",
         "test-fdm-prescribed-checkpoint",
@@ -226,6 +227,12 @@
       "path": "backends/fdm/gpu/cuda/interactions/regional_field_drive.cuh",
       "symbol": "regional_field_drive_multiplier",
       "responsibility": "Apply the same limits beyond the precomputed drive capacity."
+    },
+    {
+      "id": "source-fdm-event-target",
+      "path": "crates/fullmag-engine/src/fdm/shared/problem.rs",
+      "symbol": "step_end_time",
+      "responsibility": "Restore the selected edge only for the matching accepted interval."
     },
     {
       "id": "source-fdm-pulse-time",

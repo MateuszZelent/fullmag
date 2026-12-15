@@ -1415,7 +1415,8 @@ impl ExchangeLlgProblem {
     /// The scheduler splits mechanical steps at pulse edges. Sample only
     /// incoming endpoint derivatives from the left. Accepted fields use the
     /// exact time, and the next step starts with the newly switched source.
-    fn endpoint_field_time(&self, seconds: f64) -> FieldTime {
+    fn endpoint_field_time(&self, start: f64, dt: f64) -> FieldTime {
+        let seconds = self.step_end_time(start, dt);
         let side = if self.terms.magnetoelastic.is_some() {
             TimeEvaluationSide::LeftLimit
         } else {
@@ -1843,7 +1844,7 @@ impl ExchangeLlgProblem {
 
         // k2 = f(t+dt, predicted)
         self.restore_frozen_reference(&mut bufs.m_stage[..n]);
-        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], self.endpoint_field_time(t0 + dt));
+        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], self.endpoint_field_time(t0, dt));
         self.llg_rhs_from_fields_with_direct_torques_into(
             &bufs.m_stage[..n],
             &bufs.h_eff[..n],
@@ -1887,7 +1888,7 @@ impl ExchangeLlgProblem {
             }
         }
         self.restore_frozen_reference(&mut state.magnetization[..n]);
-        state.time_seconds += dt;
+        state.time_seconds = self.step_end_time(t0, dt);
 
         let eval = self.compute_step_observables_at_time(
             &state.magnetization,
@@ -1928,7 +1929,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            self.endpoint_field_time(t0 + dt),
+            self.endpoint_field_time(t0, dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[1]);
 
@@ -1939,7 +1940,7 @@ impl ExchangeLlgProblem {
                 bufs.soa.m0.z[i] + 0.5 * dt * (bufs.soa.k[0].z[i] + bufs.soa.k[1].z[i]),
             ])?;
         }
-        state.time_seconds += dt;
+        state.time_seconds = self.step_end_time(t0, dt);
 
         let eval = self.compute_step_observables_at_time(
             &state.magnetization,
@@ -2054,7 +2055,7 @@ impl ExchangeLlgProblem {
             }
         }
         self.restore_frozen_reference(&mut bufs.m_stage[..n]);
-        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], self.endpoint_field_time(t0 + dt));
+        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], self.endpoint_field_time(t0, dt));
         self.llg_rhs_from_fields_with_direct_torques_into(
             &bufs.m_stage[..n],
             &bufs.h_eff[..n],
@@ -2096,7 +2097,7 @@ impl ExchangeLlgProblem {
             }
         }
         self.restore_frozen_reference(&mut state.magnetization[..n]);
-        state.time_seconds += dt;
+        state.time_seconds = self.step_end_time(t0, dt);
 
         let eval = self.compute_step_observables_at_time(
             &state.magnetization,
@@ -2166,7 +2167,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            self.endpoint_field_time(t0 + dt),
+            self.endpoint_field_time(t0, dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[3]);
 
@@ -2184,7 +2185,7 @@ impl ExchangeLlgProblem {
                 bufs.soa.m0.z[i] + dt6 * weighted_z,
             ])?;
         }
-        state.time_seconds += dt;
+        state.time_seconds = self.step_end_time(t0, dt);
 
         let eval = self.compute_step_observables_at_time(
             &state.magnetization,
@@ -2370,7 +2371,7 @@ impl ExchangeLlgProblem {
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                self.endpoint_field_time(t0 + dt),
+                self.endpoint_field_time(t0, dt),
             );
             self.llg_rhs_from_fields_with_direct_torques_into(
                 &bufs.m_stage[..n],
@@ -2409,7 +2410,7 @@ impl ExchangeLlgProblem {
             if let AdaptiveDecision::Accepted(dt_next) = decision {
                 state.magnetization[..n].copy_from_slice(&bufs.m_stage[..n]);
                 self.restore_frozen_reference(&mut state.magnetization[..n]);
-                state.time_seconds += dt;
+                state.time_seconds = self.step_end_time(t0, dt);
                 if fsal_invalidated {
                     state.k_fsal = None;
                 } else if let Some(fsal) = &mut state.k_fsal {
@@ -2546,7 +2547,7 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                self.endpoint_field_time(t0 + dt),
+                self.endpoint_field_time(t0, dt),
             );
             self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[3]);
             rhs_evals.record();
@@ -2581,7 +2582,7 @@ impl ExchangeLlgProblem {
                 bufs.soa
                     .m_stage
                     .gather_into_aos(&mut state.magnetization[..n]);
-                state.time_seconds += dt;
+                state.time_seconds = self.step_end_time(t0, dt);
                 if fsal_invalidated {
                     state.k_fsal = None;
                 } else if let Some(fsal) = &mut state.k_fsal {
@@ -2960,13 +2961,13 @@ impl ExchangeLlgProblem {
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                self.endpoint_field_time(t0 + dt),
+                self.endpoint_field_time(t0, dt),
             );
             self.llg_rhs_from_fields_with_direct_torques_at_time_into(
                 &bufs.m_stage[..n],
                 &bufs.h_eff[..n],
                 &mut bufs.k[5][..n],
-                t0 + dt,
+                self.step_end_time(t0, dt),
                 TimeEvaluationSide::LeftLimit,
             )?;
             rhs_evals.record();
@@ -3020,13 +3021,13 @@ impl ExchangeLlgProblem {
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                self.endpoint_field_time(t0 + dt),
+                self.endpoint_field_time(t0, dt),
             );
             self.llg_rhs_from_fields_with_direct_torques_at_time_into(
                 &bufs.m_stage[..n],
                 &bufs.h_eff[..n],
                 &mut bufs.k[6][..n],
-                t0 + dt,
+                self.step_end_time(t0, dt),
                 TimeEvaluationSide::LeftLimit,
             )?;
             rhs_evals.record();
@@ -3056,7 +3057,7 @@ impl ExchangeLlgProblem {
             if let AdaptiveDecision::Accepted(dt_next) = decision {
                 state.magnetization[..n].copy_from_slice(&bufs.m_stage[..n]);
                 self.restore_frozen_reference(&mut state.magnetization[..n]);
-                state.time_seconds += dt;
+                state.time_seconds = self.step_end_time(t0, dt);
                 if fsal_invalidated {
                     state.k_fsal = None;
                 } else if let Some(fsal) = &mut state.k_fsal {
@@ -3336,13 +3337,13 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                self.endpoint_field_time(t0 + dt),
+                self.endpoint_field_time(t0, dt),
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
                 &bufs.soa.h_eff,
                 &mut bufs.soa.k[5],
-                t0 + dt,
+                self.step_end_time(t0, dt),
                 TimeEvaluationSide::LeftLimit,
             )?;
             rhs_evals.record();
@@ -3374,13 +3375,13 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                self.endpoint_field_time(t0 + dt),
+                self.endpoint_field_time(t0, dt),
             );
             self.llg_rhs_soa_into_at_time(
                 &bufs.soa.m_stage,
                 &bufs.soa.h_eff,
                 &mut bufs.soa.k[6],
-                t0 + dt,
+                self.step_end_time(t0, dt),
                 TimeEvaluationSide::LeftLimit,
             )?;
             rhs_evals.record();
@@ -3410,7 +3411,7 @@ impl ExchangeLlgProblem {
                 bufs.soa
                     .m_stage
                     .gather_into_aos(&mut state.magnetization[..n]);
-                state.time_seconds += dt;
+                state.time_seconds = self.step_end_time(t0, dt);
                 if fsal_invalidated {
                     state.k_fsal = None;
                 } else if let Some(fsal) = &mut state.k_fsal {
@@ -3515,7 +3516,7 @@ impl ExchangeLlgProblem {
                 &bufs.m_stage[..n],
                 ws,
                 &mut bufs.h_eff[..n],
-                self.endpoint_field_time(t0 + dt),
+                self.endpoint_field_time(t0, dt),
             );
             self.llg_rhs_from_fields_with_direct_torques_into(
                 &bufs.m_stage[..n],
@@ -3548,7 +3549,7 @@ impl ExchangeLlgProblem {
                 }
             }
             self.restore_frozen_reference(&mut bufs.m_stage[..n]);
-            let accepted_time = t0 + dt;
+            let accepted_time = self.step_end_time(t0, dt);
 
             let eval = self.compute_step_observables_at_time(
                 &bufs.m_stage[..n],
@@ -3608,7 +3609,7 @@ impl ExchangeLlgProblem {
 
         // Evaluate RHS at predicted point → k[0]
         self.restore_frozen_reference(&mut bufs.m_stage[..n]);
-        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], self.endpoint_field_time(t0 + dt));
+        self.effective_field_into_ws_at_time(&bufs.m_stage[..n], ws, &mut bufs.h_eff[..n], self.endpoint_field_time(t0, dt));
         self.llg_rhs_from_fields_with_direct_torques_into(
             &bufs.m_stage[..n],
             &bufs.h_eff[..n],
@@ -3641,7 +3642,7 @@ impl ExchangeLlgProblem {
             }
         }
         self.restore_frozen_reference(&mut bufs.m_stage[..n]);
-        let accepted_time = t0 + dt;
+        let accepted_time = self.step_end_time(t0, dt);
 
         let eval = self.compute_step_observables_at_time(
             &bufs.m_stage[..n],
@@ -3718,7 +3719,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            self.endpoint_field_time(t0 + dt),
+            self.endpoint_field_time(t0, dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[0]);
 
@@ -3736,7 +3737,7 @@ impl ExchangeLlgProblem {
             ])
         })?;
 
-        let accepted_time = t0 + dt;
+        let accepted_time = self.step_end_time(t0, dt);
         let eval = {
             let soa = &mut bufs.soa;
             let (rhs_slots, scratch_slots) = soa.k.split_at_mut(1);
@@ -3792,7 +3793,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            self.endpoint_field_time(t0 + dt),
+            self.endpoint_field_time(t0, dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[1]);
 
@@ -3803,7 +3804,7 @@ impl ExchangeLlgProblem {
                 bufs.soa.m0.z[i] + 0.5 * dt * (bufs.soa.k[0].z[i] + bufs.soa.k[1].z[i]),
             ])
         })?;
-        state.time_seconds += dt;
+        state.time_seconds = self.step_end_time(t0, dt);
 
         let eval = self.compute_step_observables_soa(
             &state.magnetization,
@@ -3871,7 +3872,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            self.endpoint_field_time(t0 + dt),
+            self.endpoint_field_time(t0, dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[3]);
 
@@ -3889,7 +3890,7 @@ impl ExchangeLlgProblem {
                 bufs.soa.m0.z[i] + dt6 * weighted_z,
             ])
         })?;
-        state.time_seconds += dt;
+        state.time_seconds = self.step_end_time(t0, dt);
 
         let eval = self.compute_step_observables_soa(
             &state.magnetization,
@@ -3987,7 +3988,7 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                self.endpoint_field_time(t0 + dt),
+                self.endpoint_field_time(t0, dt),
             );
             self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[3]);
             rhs_evals.record();
@@ -4020,7 +4021,7 @@ impl ExchangeLlgProblem {
 
             if let AdaptiveDecision::Accepted(dt_next) = decision {
                 state.magnetization.copy_from(&bufs.soa.m_stage);
-                state.time_seconds += dt;
+                state.time_seconds = self.step_end_time(t0, dt);
                 if fsal_invalidated {
                     state.k_fsal = None;
                 } else if let Some(fsal) = &mut state.k_fsal {
@@ -4268,7 +4269,7 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                self.endpoint_field_time(t0 + dt),
+                self.endpoint_field_time(t0, dt),
             );
             self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[5]);
             rhs_evals.record();
@@ -4300,7 +4301,7 @@ impl ExchangeLlgProblem {
                 &bufs.soa.m_stage,
                 ws,
                 &mut bufs.soa.h_eff,
-                self.endpoint_field_time(t0 + dt),
+                self.endpoint_field_time(t0, dt),
             );
             self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[6]);
             rhs_evals.record();
@@ -4328,7 +4329,7 @@ impl ExchangeLlgProblem {
 
             if let AdaptiveDecision::Accepted(dt_next) = decision {
                 state.magnetization.copy_from(&bufs.soa.m_stage);
-                state.time_seconds += dt;
+                state.time_seconds = self.step_end_time(t0, dt);
                 if fsal_invalidated {
                     state.k_fsal = None;
                 } else if let Some(fsal) = &mut state.k_fsal {
@@ -4443,7 +4444,7 @@ impl ExchangeLlgProblem {
             &bufs.soa.m_stage,
             ws,
             &mut bufs.soa.h_eff,
-            self.endpoint_field_time(t0 + dt),
+            self.endpoint_field_time(t0, dt),
         );
         self.llg_rhs_soa_into(&bufs.soa.m_stage, &bufs.soa.h_eff, &mut bufs.soa.k[0]);
 
@@ -4460,7 +4461,7 @@ impl ExchangeLlgProblem {
                 bufs.soa.m0.z[i] + dt * corr_z,
             ])
         })?;
-        let accepted_time = t0 + dt;
+        let accepted_time = self.step_end_time(t0, dt);
         let eval = {
             let soa = &mut bufs.soa;
             let (rhs_slots, scratch_slots) = soa.k.split_at_mut(1);

@@ -83,6 +83,9 @@ pub struct ExchangeLlgProblem {
     pub exchange_faces: Option<std::sync::Arc<crate::ExchangeFaces>>,
     /// Canonical regional field drives, separate from legacy per-node fields.
     pub regional_field_drives: Vec<RegionalFieldDriveTerm>,
+    // Execution-local. The runner refreshes the next physical event for
+    // every attempt. It is not part of the authored model or checkpoint.
+    next_mechanical_event_s: Option<f64>,
     /// Optional scalar multiplier for the canonical Slonczewski current,
     /// evaluated at every physical RK stage time.
     slonczewski_time_expression: Option<SlonczewskiTimeExpression>,
@@ -195,9 +198,23 @@ impl ExchangeLlgProblem {
             anisotropy_axis_field: None,
             exchange_faces: None,
             regional_field_drives: Vec::new(),
+            next_mechanical_event_s: None,
             slonczewski_time_expression: None,
             static_external_field: None,
         })
+    }
+
+    /// Carry the scheduler's absolute event through the derivative and the
+    /// accepted-state calculation. A shorter adaptive retry keeps its own end.
+    pub fn set_next_mechanical_event(&mut self, time_s: Option<f64>) {
+        self.next_mechanical_event_s = time_s;
+    }
+
+    pub(crate) fn step_end_time(&self, start: f64, dt: f64) -> f64 {
+        match self.next_mechanical_event_s {
+            Some(edge) if edge > start && edge - start == dt => edge,
+            _ => start + dt,
+        }
     }
 
     /// Attach a compiled dimensionless multiplier to the canonical CPP STT.
@@ -773,7 +790,7 @@ impl ExchangeLlgProblem {
             || !dt.is_finite()
             || dt <= 0.0
             || dt >= self.dynamics.adaptive.dt_min
-            || current_time_s + dt != endpoint_time_s
+            || self.step_end_time(current_time_s, dt) != endpoint_time_s
         {
             return Err(EngineError::with_code(
                 EngineErrorCode::InvalidTimestep,
@@ -1342,6 +1359,7 @@ impl Clone for ExchangeLlgProblem {
             anisotropy_axis_field: self.anisotropy_axis_field.clone(),
             exchange_faces: self.exchange_faces.clone(),
             regional_field_drives: self.regional_field_drives.clone(),
+            next_mechanical_event_s: self.next_mechanical_event_s,
             slonczewski_time_expression: self.slonczewski_time_expression.clone(),
             static_external_field: self.static_external_field.clone(),
         }
