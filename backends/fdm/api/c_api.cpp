@@ -53,10 +53,10 @@ extern bool launch_rk23_adaptive_batch_fp32(
     uint32_t &);
 extern bool launch_dp45_adaptive_batch_fp64(
     Context &, double, double, uint32_t, AdaptiveDeviceControl *, uint32_t,
-    uint32_t &);
+    uint32_t &, bool);
 extern bool launch_dp45_adaptive_batch_fp32(
     Context &, double, double, uint32_t, AdaptiveDeviceControl *, uint32_t,
-    uint32_t &);
+    uint32_t &, bool);
 extern void launch_multilayer_demag_field_fp64(Context &ctx);
 extern void launch_multilayer_demag_field_fp32(Context &ctx);
 extern void launch_multilayer_exchange_field_fp64(Context &ctx);
@@ -3784,6 +3784,16 @@ int fullmag_fdm_backend_step(
 #endif
 }
 
+static int step_adaptive_batch_impl(
+    fullmag_fdm_backend *handle,
+    double initial_dt_seconds,
+    double target_time_seconds,
+    uint32_t max_steps,
+    fullmag_fdm_adaptive_batch_step_v1 *out_steps,
+    uint32_t capacity,
+    uint32_t *out_count,
+    bool bounded_rk45_endpoint);
+
 int fullmag_fdm_backend_step_adaptive_batch_v1(
     fullmag_fdm_backend *handle,
     double initial_dt_seconds,
@@ -3792,6 +3802,33 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
     fullmag_fdm_adaptive_batch_step_v1 *out_steps,
     uint32_t capacity,
     uint32_t *out_count)
+{
+    return step_adaptive_batch_impl(
+        handle, initial_dt_seconds, target_time_seconds, max_steps, out_steps,
+        capacity, out_count, false);
+}
+
+int fullmag_fdm_backend_step_rk45_stage_end_v1(
+    fullmag_fdm_backend *handle,
+    double proposed_dt_seconds,
+    double stage_end_time_seconds,
+    fullmag_fdm_adaptive_batch_step_v1 *out_step)
+{
+    uint32_t count = 0;
+    return step_adaptive_batch_impl(
+        handle, proposed_dt_seconds, stage_end_time_seconds, 1, out_step,
+        1, &count, true);
+}
+
+static int step_adaptive_batch_impl(
+    fullmag_fdm_backend *handle,
+    double initial_dt_seconds,
+    double target_time_seconds,
+    uint32_t max_steps,
+    fullmag_fdm_adaptive_batch_step_v1 *out_steps,
+    uint32_t capacity,
+    uint32_t *out_count,
+    bool bounded_rk45_endpoint)
 {
 #if FULLMAG_HAS_CUDA
     if (out_count != nullptr) *out_count = 0;
@@ -3813,6 +3850,23 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
         ctx->last_error =
             "adaptive_batch_v1_requires_nonfull_stats_single_grid_rk23_or_rk45";
         return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (bounded_rk45_endpoint) {
+        const double remaining = target_time_seconds - ctx->current_time;
+        if (ctx->integrator != FULLMAG_FDM_INTEGRATOR_DP45 ||
+            !ctx->has_magnetoelastic || ctx->elasto_ws != nullptr || max_steps != 1 ||
+            !(initial_dt_seconds >= ctx->adaptive_dt_min &&
+              initial_dt_seconds <= ctx->adaptive_dt_max) ||
+            !(remaining > 0.0 && remaining < ctx->adaptive_dt_min) ||
+            (ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE &&
+             (remaining < std::numeric_limits<float>::min() ||
+              remaining > std::numeric_limits<float>::max()))) {
+            ctx->last_error = "invalid_prescribed_rk45_stage_end";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        // Only the attempted interval is shortened. The controller and
+        // cached graph retain their original proposal bounds.
+        initial_dt_seconds = remaining;
     }
     if (!context_adaptive_step_graph_configuration_supported(*ctx)) {
         return FULLMAG_FDM_ERR_INVALID;
@@ -3852,7 +3906,7 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
             : launch_dp45_adaptive_batch_fp64(
                   *ctx, initial_dt_seconds, target_time_seconds, max_steps,
                   accepted.data(), static_cast<uint32_t>(accepted.size()),
-                  accepted_count);
+                  accepted_count, bounded_rk45_endpoint);
     } else {
         launched = ctx->integrator == FULLMAG_FDM_INTEGRATOR_RK23
             ? launch_rk23_adaptive_batch_fp32(
@@ -3862,7 +3916,7 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
             : launch_dp45_adaptive_batch_fp32(
                   *ctx, initial_dt_seconds, target_time_seconds, max_steps,
                   accepted.data(), static_cast<uint32_t>(accepted.size()),
-                  accepted_count);
+                  accepted_count, bounded_rk45_endpoint);
     }
     if (!launched || accepted_count == 0 || !ctx->last_error.empty()) {
         const bool dt_min_exhausted = ctx->last_error == "dt_min_exhausted";
@@ -3875,6 +3929,15 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
         return FULLMAG_FDM_ERR_INTERRUPTED;
     }
 
+    if (bounded_rk45_endpoint &&
+        (accepted_count != 1 || accepted[0].bounded_rk45_endpoint != 1 ||
+         accepted[0].dt_attempt != initial_dt_seconds || accepted[0].attempt_index != 0 ||
+         !(accepted[0].dt_candidate >= ctx->adaptive_dt_min &&
+           accepted[0].dt_candidate <= ctx->adaptive_dt_max))) {
+        ctx->last_error = "invalid_prescribed_rk45_stage_end_result";
+        (void)rollback_step_transaction(*ctx);
+        return FULLMAG_FDM_ERR_CUDA;
+    }
     std::array<fullmag_fdm_adaptive_batch_step_v1,
                FULLMAG_FDM_ADAPTIVE_BATCH_STEP_CAPACITY_V1> published{};
     for (uint32_t index = 0; index < accepted_count; ++index) {
@@ -3889,6 +3952,7 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
             context_stage_accepted_step(*ctx, control.dt_attempt);
         }
         context_commit_accepted_step(*ctx);
+        if (bounded_rk45_endpoint) ctx->current_time = target_time_seconds;
         auto &record = published[index];
         record.abi_version = FULLMAG_FDM_ADAPTIVE_BATCH_STEP_ABI_V1;
         record.struct_size = sizeof(record);
@@ -3918,6 +3982,7 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
     return FULLMAG_FDM_OK;
 #else
     (void)handle;
+    (void)bounded_rk45_endpoint;
     (void)initial_dt_seconds;
     (void)target_time_seconds;
     (void)max_steps;

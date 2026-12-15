@@ -390,7 +390,8 @@ struct AdaptiveDeviceControl {
     double decision_input_previous_error = 0.0;
     double max_attempt_error = 0.0;
     uint32_t decision_input_has_previous_error = 0;
-    uint32_t reserved1 = 0;
+    // Set only by the single-attempt, physical RK45 stage-end entry point.
+    uint32_t bounded_rk45_endpoint = 0;
 };
 
 static_assert(sizeof(AdaptiveDeviceControl) == 128);

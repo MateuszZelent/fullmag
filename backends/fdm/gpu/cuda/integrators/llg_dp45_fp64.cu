@@ -736,7 +736,8 @@ bool launch_dp45_adaptive_batch_fp64(
     uint32_t max_steps,
     AdaptiveDeviceControl *accepted_steps,
     uint32_t accepted_steps_capacity,
-    uint32_t &accepted_step_count)
+    uint32_t &accepted_step_count,
+    bool bounded_rk45_endpoint)
 {
     if (!context_adaptive_step_graph_configuration_supported(ctx)) return false;
     const int n = static_cast<int>(ctx.cell_count);
@@ -753,6 +754,7 @@ bool launch_dp45_adaptive_batch_fp64(
     }
     AdaptiveDeviceControl initial{};
     initial.dt_candidate = initial_dt;
+    initial.bounded_rk45_endpoint = bounded_rk45_endpoint ? 1U : 0U;
     initial.previous_error = ctx.adaptive_previous_error;
     initial.has_previous_error = ctx.adaptive_has_previous_error ? 1U : 0U;
     initial.decision = ADAPTIVE_DEVICE_DECISION_RETRY;

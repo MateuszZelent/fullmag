@@ -1348,21 +1348,32 @@ fn resolve_observation_policy(
 }
 
 #[cfg(feature = "cuda")]
-fn mechanical_batch_limit(time: f64, dt: f64, target: f64, capacity: u32) -> u32 {
-    // CUDA submits the whole graph sequence up front, even when the first
-    // step reaches the target. A smaller budget can end a batch early, but
-    // must not change its time bound, adaptive policy or observation cadence.
-    let count = ((target - time) / dt).floor();
-    if count >= f64::from(capacity) {
-        return capacity;
+fn mechanical_batch_limit(
+    policy: &fullmag_ir::AdaptiveTimeStepIR,
+    time: f64,
+    dt: f64,
+    sample: f64,
+    end: f64,
+    capacity: u32,
+) -> u32 {
+    // CUDA submits the whole sequence up front. A smaller accepted step can
+    // finish a batch early, but a growing proposal must never skip a sample
+    // or group a subminimum endpoint with previously accepted steps.
+    let mut latest = time;
+    let mut upper_dt = dt;
+    for count in 1..capacity {
+        let next = latest + upper_dt;
+        if !next.is_finite()
+            || next <= latest
+            || crate::schedules::elastic_due_through(next, upper_dt) >= sample
+            || end - next < policy.dt_min
+        {
+            return count;
+        }
+        latest = next;
+        upper_dt = (upper_dt * policy.growth_limit).min(policy.dt_max.unwrap_or(f64::INFINITY));
     }
-    let estimate = count.mul_add(dt, time);
-    let whole = count as u32;
-    if whole > 0 && crate::schedules::elastic_due_through(estimate, dt) >= target {
-        whole
-    } else {
-        (whole + 1).min(capacity)
-    }
+    capacity
 }
 
 #[cfg(feature = "cuda")]
@@ -2610,14 +2621,27 @@ fn execute_cuda_fdm_impl(
                     target_time,
                     &drive_event_schedule,
                 );
-                let max_steps = if output_clock == FieldScheduleClock::Mechanics {
-                    mechanical_batch_limit(current_time, dt, target_time, requested_limit)
+                let batch = if output_clock == FieldScheduleClock::Mechanics {
+                    let policy = plan.adaptive_timestep.as_ref().expect("adaptive batch policy");
+                    // Eligibility excludes dynamic drives. Use the deadline to
+                    // limit the number of advances, never to shorten an RK step.
+                    if until_seconds - current_time < policy.dt_min {
+                        if plan.integrator != Some(fullmag_ir::IntegratorChoice::Rk45) {
+                            return Err(RunError {
+                                message: "prescribed-strain RK23 interval is below dt_min".into(),
+                            });
+                        }
+                        backend.step_rk45_stage_end(dt, until_seconds)?
+                    } else {
+                        let limit = mechanical_batch_limit(
+                            policy, current_time, dt, target_time, until_seconds, requested_limit,
+                        );
+                        backend.step_adaptive_batch_interruptible(dt, until_seconds, limit, None)?
+                    }
                 } else {
-                    requested_limit
+                    backend.step_adaptive_batch_interruptible(dt, target_time, requested_limit, None)?
                 };
-                let Some(batch) =
-                    backend.step_adaptive_batch_interruptible(dt, target_time, max_steps, None)?
-                else {
+                let Some(batch) = batch else {
                     continue;
                 };
                 let terminal = *batch
@@ -3961,7 +3985,7 @@ mod adaptive_batch_tests {
         ));
         assert!(source.contains("RunStatus::Cancelled"));
         assert!(
-            source.contains("step_adaptive_batch_interruptible(dt, target_time, max_steps, None)?")
+            source.contains("step_adaptive_batch_interruptible(dt, target_time, requested_limit, None)?")
         );
         let batch_eligibility = source
             .split("fn adaptive_batch_execution_eligible(")
@@ -4213,17 +4237,38 @@ mod adaptive_batch_tests {
     #[test]
     fn mechanical_batch_caps_launches_at_the_estimated_work_to_the_boundary() {
         let h = 1.0e-22_f64;
+        let mut policy = AdaptiveTimeStepIR {
+            tolerance_mode: AdaptiveToleranceModeIR::MaxError,
+            atol: 1.0e-6,
+            rtol: 0.0,
+            dt_initial: Some(h),
+            dt_min: 0.02 * h,
+            dt_max: Some(h),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.25,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        };
         for (start, target, limit) in [
             (0.0, h, 1),
             (0.0, h.next_up(), 1),
-            (0.0, h * (1.0 + 1.0e-10), 2),
+            (0.0, h * (1.0 + 1.0e-10), 1),
             (0.0, 2.0 * h, 2),
             (2.0 * h, 2.5 * h, 1),
             (0.0, 128.0 * h, 64),
         ] {
-            assert_eq!(super::mechanical_batch_limit(start, h, target, 64), limit);
+            assert_eq!(super::mechanical_batch_limit(&policy, start, h, target, target, 64), limit);
         }
-        assert_eq!(super::mechanical_batch_limit(0.0, h, 5.0 * h, 1), 1);
+        let end = 5.0 * h;
+        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, end, end, 1), 1);
+        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 0.005 * h, end, 64), 1);
+        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 2.01 * h, end, 64), 3);
+        policy.dt_max = Some(8.0 * h);
+        // A proposal can double after the first step. Do not combine a short
+        // physical remainder with either of those accepted steps.
+        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, end, 3.01 * h, 64), 2);
+        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 2.5 * h, end, 64), 2);
         let (time, due) = super::accepted_batch_clock(
             FieldScheduleClock::Mechanics, 0.0, 0.5 * h, 0.5 * h, h, h,
         ).unwrap();

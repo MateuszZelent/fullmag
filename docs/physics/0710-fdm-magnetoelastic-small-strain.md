@@ -578,9 +578,17 @@ $10^{-32}$ s is resolvable at this time and needs a second step under
 fixed stepping. The [adaptive LLG contract](0960-canonical-llg-time-domain-solver-and-qualification-contract.md)
 still governs attempts below `dt_min`. A prescribed-strain RK23 run must
 reject a remaining interval below that bound instead of extending the run.
-For RK45 the CPU solver can use a single bounded terminal attempt with
-the original error test. Intermediate CUDA observation deadlines use the
-accepted device time when advancing the schedule.
+For RK45 the reference CPU solver and the single-grid CUDA graph for
+static prescribed strain can use one bounded terminal attempt. When
+the positive remainder $T-t_n$ falls below `dt_min`, evaluate it in its own
+transaction. A
+failed attempt restores the preceding accepted state. An error above one
+returns `dt_min_exhausted`. The proposed next step stays within the original
+bounds. A request to sample earlier has no such privilege. The CUDA clock
+is double precision. A single-precision state update uses the same rounded
+FP32 timestep as an ordinary step and rejects a terminal interval outside
+the normal FP32 range. Test the final state against an ordinary step of
+the same length, including a failure after an accepted prefix.
 
 In a fixed-step prescribed-strain run, coalesce requests for intermediate
 output onto accepted states. A sampling period does not create physical
@@ -589,12 +597,15 @@ pulse edges even below one attosecond. Advance periodic output deadlines
 directly after each accepted step. This avoids allocating one event per
 requested sample before integration begins.
 
-For a prescribed strain in an adaptive CUDA batch, limit the number of
-graph launches to the estimated steps to the next boundary, up to 64.
-Estimate from the current proposal and count a last partial step unless
-the difference is within the endpoint bound. This estimate only limits
-work submitted at once. If a smaller step is accepted, continue from its
-native time. Wait for the observation deadline before sampling.
+For a prescribed strain in an adaptive CUDA batch, use the physical end
+as the integration target. An observation can end a batch at the first
+accepted state that reaches its deadline. It must not clip a proposed step.
+Bound each batch to 64 advances and accumulate an upper bound on the time
+from the current proposal, the controller growth limit and the maximum
+step. End the batch as soon as the bound could reach a sample or leave
+less than the minimum step before the physical end. If a smaller step
+was accepted, continue from its native time. This also keeps any short
+terminal attempt separate from previously accepted work.
 
 For output, use the same scale bound with the current time and period $p$.
 Save the initial state, advance periodic deadlines only through the accepted
@@ -725,6 +736,9 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `record_due_outputs_with_extra_fields_and_vortex` | Use the accepted magnetic time when sampling prescribed strain and stress. | `implemented` |
 | `crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs` | `execute_reference_fdm_multilayer_with_checkpoint` | Schedule the reference multilayer magnetic and mechanical outputs. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `execute_reference_fdm_with_terminal_context_and_vortex` | Split prescribed-strain steps at forcing events and enforce the accepted clock. | `source` |
+| `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_step_rk45_stage_end_v1` | Isolate a short physical RK45 endpoint from earlier accepted steps. | `source` |
+| `backends/fdm/gpu/cuda/runtime/adaptive_controller.cuh` | `evaluate_adaptive_error_policy_loop_device` | Keep the error test and proposal bounds for a single physical endpoint. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `mechanical_batch_limit` | Bound the number of advances before an observation or a terminal transaction. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs` | `execute_cuda_fdm_impl` | Check accepted CUDA times against the endpoint and advance sampling from the actual batch time. | `source` |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_outputs` | Sample coupled CUDA fields and scalars on the local solver clock. | `source` |
 | `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_pure_elastic_fdm_cpu` | Apply the declared mechanical step on FDM CPU. | `source` |

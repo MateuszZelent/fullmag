@@ -1847,6 +1847,19 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
     uint32_t *out_count);
 
 /*
+ * One physical RK45 endpoint, for static prescribed strain on a single CUDA
+ * grid. The proposal must satisfy the original policy and the strictly
+ * positive remainder must be below dt_min. No retry or extension is allowed.
+ * The accepted record is written only on success. A failure leaves earlier
+ * batches committed. Never use an output deadline as the stage end.
+ */
+int fullmag_fdm_backend_step_rk45_stage_end_v1(
+    fullmag_fdm_backend *handle,
+    double proposed_dt_seconds,
+    double stage_end_time_seconds,
+    fullmag_fdm_adaptive_batch_step_v1 *out_step);
+
+/*
  * Copy the completed adaptive-attempt trace in one observation-time D2H batch.
  * A NULL output with capacity zero queries the required record count. The trace
  * belongs to the most recent public step and is empty for fixed-step methods.

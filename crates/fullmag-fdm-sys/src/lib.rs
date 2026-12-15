@@ -2676,6 +2676,13 @@ extern "C" {
         out_count: *mut u32,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_step_rk45_stage_end_v1(
+        handle: *mut fullmag_fdm_backend,
+        proposed_dt_seconds: f64,
+        stage_end_time_seconds: f64,
+        out_step: *mut fullmag_fdm_adaptive_batch_step_v1,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_copy_adaptive_attempts_v1(
         handle: *mut fullmag_fdm_backend,
         out_attempts: *mut fullmag_fdm_adaptive_attempt_v1,
@@ -4888,6 +4895,12 @@ mod tests {
             u32,
             *mut u32,
         ) -> i32 = fullmag_fdm_backend_step_adaptive_batch_v1;
+        let _endpoint: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            f64,
+            f64,
+            *mut fullmag_fdm_adaptive_batch_step_v1,
+        ) -> i32 = fullmag_fdm_backend_step_rk45_stage_end_v1;
     }
 
     #[test]

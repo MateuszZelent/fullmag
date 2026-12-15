@@ -52,6 +52,9 @@
         "source-fdm-solver-step",
         "source-fdm-multi-cpu",
         "source-fdm-cpu-stage",
+        "source-fdm-gpu-endpoint",
+        "source-fdm-gpu-policy",
+        "source-fdm-gpu-budget",
         "source-fdm-gpu-stage",
         "source-fdm-cuda-sampling",
         "source-fdm-elastic-cpu",
@@ -168,6 +171,24 @@
       "path": "crates/fullmag-runner/src/fdm/cpu/reference.rs",
       "symbol": "execute_reference_fdm_with_terminal_context_and_vortex",
       "responsibility": "Split prescribed-strain steps at forcing events and enforce the accepted clock."
+    },
+    {
+      "id": "source-fdm-gpu-endpoint",
+      "path": "backends/fdm/api/c_api.cpp",
+      "symbol": "fullmag_fdm_backend_step_rk45_stage_end_v1",
+      "responsibility": "Isolate a short physical RK45 endpoint from earlier accepted steps."
+    },
+    {
+      "id": "source-fdm-gpu-policy",
+      "path": "backends/fdm/gpu/cuda/runtime/adaptive_controller.cuh",
+      "symbol": "evaluate_adaptive_error_policy_loop_device",
+      "responsibility": "Keep the error test and proposal bounds for a single physical endpoint."
+    },
+    {
+      "id": "source-fdm-gpu-budget",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/execute.rs",
+      "symbol": "mechanical_batch_limit",
+      "responsibility": "Bound the number of advances before an observation or a terminal transaction."
     },
     {
       "id": "source-fdm-gpu-stage",

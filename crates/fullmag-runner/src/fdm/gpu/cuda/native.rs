@@ -1098,6 +1098,12 @@ pub(crate) struct NativeFdmBackend {
 }
 
 #[cfg(feature = "cuda")]
+enum AdaptiveBatchBoundary {
+    Ordinary { target_time: f64, max_steps: u32 },
+    Rk45StageEnd(f64),
+}
+
+#[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AdaptiveBatchStep {
     pub step: u64,
@@ -4096,6 +4102,31 @@ impl NativeFdmBackend {
         max_steps: u32,
         interrupt_signal: Option<&AtomicBool>,
     ) -> Result<Option<Vec<AdaptiveBatchStep>>, RunError> {
+        self.run_adaptive_batch(
+            initial_dt,
+            AdaptiveBatchBoundary::Ordinary { target_time, max_steps },
+            interrupt_signal,
+        )
+    }
+
+    pub(crate) fn step_rk45_stage_end(
+        &mut self,
+        proposed_dt: f64,
+        stage_end: f64,
+    ) -> Result<Option<Vec<AdaptiveBatchStep>>, RunError> {
+        self.run_adaptive_batch(proposed_dt, AdaptiveBatchBoundary::Rk45StageEnd(stage_end), None)
+    }
+
+    fn run_adaptive_batch(
+        &mut self,
+        initial_dt: f64,
+        boundary: AdaptiveBatchBoundary,
+        interrupt_signal: Option<&AtomicBool>,
+    ) -> Result<Option<Vec<AdaptiveBatchStep>>, RunError> {
+        let (target_time, max_steps) = match boundary {
+            AdaptiveBatchBoundary::Ordinary { target_time, max_steps } => (target_time, max_steps),
+            AdaptiveBatchBoundary::Rk45StageEnd(end) => (end, 1),
+        };
         self.set_interrupt_signal(interrupt_signal)?;
         if !self.adaptive_timestep_enabled {
             return Err(RunError {
@@ -4115,16 +4146,30 @@ impl NativeFdmBackend {
             [std::mem::MaybeUninit::<ffi::fullmag_fdm_adaptive_batch_step_v1>::uninit();
                 ffi::FULLMAG_FDM_ADAPTIVE_BATCH_STEP_CAPACITY_V1];
         let mut count = 0u32;
-        let rc = unsafe {
-            ffi::fullmag_fdm_backend_step_adaptive_batch_v1(
-                self.handle,
-                initial_dt,
-                target_time,
-                max_steps,
-                records.as_mut_ptr().cast(),
-                records.len() as u32,
-                &mut count,
-            )
+        let rc = match boundary {
+            AdaptiveBatchBoundary::Ordinary { .. } => unsafe {
+                ffi::fullmag_fdm_backend_step_adaptive_batch_v1(
+                    self.handle,
+                    initial_dt,
+                    target_time,
+                    max_steps,
+                    records.as_mut_ptr().cast(),
+                    records.len() as u32,
+                    &mut count,
+                )
+            },
+            AdaptiveBatchBoundary::Rk45StageEnd(stage_end) => {
+                let rc = unsafe {
+                    ffi::fullmag_fdm_backend_step_rk45_stage_end_v1(
+                        self.handle,
+                        initial_dt,
+                        stage_end,
+                        records[0].as_mut_ptr(),
+                    )
+                };
+                count = u32::from(rc == ffi::FULLMAG_FDM_OK);
+                rc
+            }
         };
         if rc == ffi::FULLMAG_FDM_ERR_INTERRUPTED {
             return Ok(None);
@@ -4182,11 +4227,14 @@ impl NativeFdmBackend {
                 rejected_attempts: record.rejected_attempts,
             });
         }
-        if batch.last().is_some_and(|record| {
-            record.time > target_time + crate::schedules::OUTPUT_TIME_TOLERANCE
+        if batch.last().is_some_and(|record| match boundary {
+            AdaptiveBatchBoundary::Ordinary { .. } => {
+                record.time > target_time + crate::schedules::OUTPUT_TIME_TOLERANCE
+            }
+            AdaptiveBatchBoundary::Rk45StageEnd(_) => record.time != target_time,
         }) {
             return Err(RunError {
-                message: "native adaptive CUDA batch advanced beyond its target time".to_string(),
+                message: "native adaptive CUDA batch violated its target time".to_string(),
             });
         }
         Ok(Some(batch))
@@ -6651,6 +6699,89 @@ mod tests {
         assert_eq!(policy.adaptive_safety, 0.9);
         assert_eq!(policy.adaptive_growth_limit, 2.0);
         assert_eq!(policy.adaptive_shrink_limit, 0.2);
+    }
+
+    fn prescribed_adaptive_plan(precision: ExecutionPrecision, dt_min: f64) -> FdmPlanIR {
+        let mut plan = make_masked_test_plan(false, precision);
+        plan.enable_exchange = false;
+        plan.active_mask = None;
+        plan.initial_magnetization = vec![[1.0, 0.0, 0.0]; 9];
+        plan.external_field = None;
+        plan.static_external_field_xyz = Some(vec![[0.0, 0.0, 1.0e5]; 9]);
+        plan.mel_b1 = Some(3.0e6);
+        plan.mel_b2 = Some(2.0e6);
+        plan.mel_uniform_strain = Some([1.0e-5, 0.0, -1.0e-5, 0.0, 0.0, 0.0]);
+        plan.integrator = Some(IntegratorChoice::Rk45);
+        plan.fixed_timestep = None;
+        plan.adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+            tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::MaxError,
+            atol: 1.0e-6,
+            rtol: 0.0,
+            dt_initial: Some(1.0e-14),
+            dt_min,
+            dt_max: Some(1.0e-14),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.2,
+            max_spin_rotation: Some(0.1),
+            norm_tolerance: None,
+        });
+        plan
+    }
+
+    #[test]
+    fn prescribed_rk45_stage_end_keeps_policy_and_committed_prefix_on_cuda() {
+        if !is_cuda_available() {
+            eprintln!("skipping prescribed RK45 endpoint test: CUDA is unavailable");
+            return;
+        }
+        let h = 1.0e-14;
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            let plan = prescribed_adaptive_plan(precision, h);
+            let backend = || NativeFdmBackend::create_for_adaptive_batch(&plan).unwrap();
+            let short = 0.005 * h;
+            let mut solver = backend();
+            let accepted = solver.step_rk45_stage_end(h, short).unwrap().unwrap();
+            assert_eq!(accepted.len(), 1);
+            let step = accepted[0];
+            assert_eq!((step.step, step.time, step.dt), (1, short, short));
+            assert_eq!((step.rejected_attempts, step.suggested_next_dt), (0, h));
+            assert!(step.normalized_error <= 1.0);
+            let mut ordinary = NativeFdmBackend::create_for_adaptive_batch(
+                &prescribed_adaptive_plan(precision, short),
+            ).unwrap();
+            ordinary.step_adaptive_batch_interruptible(short, short, 1, None).unwrap().unwrap();
+            let state = solver.copy_m(9).unwrap();
+            assert_ne!(state, plan.initial_magnetization);
+            assert_eq!(state, ordinary.copy_m(9).unwrap());
+
+            let mut prefix = backend();
+            assert!(prefix.step_rk45_stage_end(h, h).is_err());
+            assert!(prefix.step_rk45_stage_end(short, short).is_err());
+            assert!(prefix.step_adaptive_batch_interruptible(h, short, 1, None).is_err());
+            let first = prefix.step_adaptive_batch_interruptible(h, h, 1, None).unwrap().unwrap();
+            assert_eq!((first[0].step, first[0].time), (1, h));
+            let original = prefix.copy_m(9).unwrap();
+            let replace_field = |backend: &mut NativeFdmBackend, hz: f64| {
+                let field = [0.0, 0.0, hz].repeat(9);
+                let rc = unsafe {
+                    ffi::fullmag_fdm_backend_set_static_external_field_f64(
+                        backend.handle, field.as_ptr(), field.len() as u64,
+                    )
+                };
+                assert_eq!(rc, ffi::FULLMAG_FDM_OK);
+            };
+            replace_field(&mut prefix, 1.0e9);
+            let end = h + h * 0.5;
+            let err = prefix.step_rk45_stage_end(h, end).unwrap_err();
+            assert!(err.message.contains("dt_min_exhausted"), "{err:?}");
+            assert_eq!(prefix.copy_m(9).unwrap(), original);
+            let stats = prefix.snapshot_step_stats(plan.grid.cells).unwrap();
+            assert_eq!((stats.step, stats.time), (1, h));
+            replace_field(&mut prefix, 1.0e5);
+            let last = prefix.step_rk45_stage_end(h, end).unwrap().unwrap();
+            assert_eq!((last[0].step, last[0].time, last[0].dt), (2, end, end - h));
+        }
     }
 
     #[test]

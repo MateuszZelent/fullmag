@@ -68,7 +68,8 @@ __device__ __forceinline__ void evaluate_adaptive_error_policy_device(
     double previous_error,
     int has_previous_error,
     uint32_t rejected_attempts,
-    int force_retry)
+    int force_retry,
+    bool bounded_rk45_endpoint = false)
 {
     const bool finite_max_sq = isfinite(max_error_sq) && max_error_sq >= 0.0;
     const double embedded_error = finite_max_sq
@@ -101,8 +102,10 @@ __device__ __forceinline__ void evaluate_adaptive_error_policy_device(
     policy_out->next_rejected_attempts = rejected_attempts;
     policy_out->reserved0 = 0;
 
-    if (!isfinite(dt) || dt <= 0.0 || dt < adaptive_dt_min ||
-        dt > adaptive_dt_max) {
+    const bool short_terminal_attempt = bounded_rk45_endpoint &&
+        order_est == 4 && rejected_attempts == 0 && dt < adaptive_dt_min;
+    if (!isfinite(dt) || dt <= 0.0 ||
+        (dt < adaptive_dt_min && !short_terminal_attempt) || dt > adaptive_dt_max) {
         policy_out->reason = ADAPTIVE_DEVICE_REASON_INVALID_TIMESTEP;
         publish_adaptive_attempt(attempt_trace, *policy_out, dt);
         return;
@@ -226,7 +229,8 @@ __device__ __forceinline__ void evaluate_adaptive_error_policy_loop_device(
         control->previous_error,
         static_cast<int>(control->has_previous_error),
         attempt,
-        force_retry);
+        force_retry,
+        control->bounded_rk45_endpoint != 0);
     cudaGraphSetConditional(
         loop_handle,
         control->decision == ADAPTIVE_DEVICE_DECISION_RETRY ? 1U : 0U);
