@@ -71,4 +71,5 @@
 @import "../src/design/styles/material-library.css" layer(fm-modules);
 @import "../src/design/styles/components/visualization-debug.css" layer(fm-modules);
 @import "../src/design/styles/start-screen.css" layer(fm-modules);
+@import "../src/design/styles/microlab.css" layer(fm-modules);
 @import "../src/design/styles/start-compute.css" layer(fm-modules);

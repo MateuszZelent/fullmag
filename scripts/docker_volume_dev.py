@@ -7966,6 +7966,23 @@ def _completed_recreation_start_context(control, args, selected, layout):
                if key != "api_start_with_drained_owner"}}
 
 
+def _next_heap_exhausted(state, frontend_id):
+    """Node can abort before the cgroup OOM killer runs. Scope proof to this exact exit."""
+    if state.get("OOMKilled") is not False or state.get("ExitCode") != 1:
+        return False
+    start, finish = state.get("StartedAt"), state.get("FinishedAt")
+    if not all(isinstance(t, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT[0-9:.]+Z", t) for t in (start, finish)):
+        return False
+    tail = docker_text("logs", "--since", start, "--until", finish, "--tail", "96", frontend_id,
+                       timeout=15, combined=True)
+    return bool(re.search(
+        r"^FATAL ERROR: (?:Ineffective mark-compacts near heap limit|Reached heap limit) "
+        r"Allocation failed - JavaScript heap out of memory\r?$[\s\S]*?"
+        r"^frontend_dev\.FrontendDevError: Next development process exited with code -?\d+\s*\Z",
+        tail, re.MULTILINE,
+    ))
+
+
 def _resume_oom_frontend(control, args, document, actual, ids, selected):
     """Restore only the exact OOM-stopped frontend; do not qualify stale native sources."""
     import docker_dev_codegen as codegen
@@ -7974,9 +7991,10 @@ def _resume_oom_frontend(control, args, document, actual, ids, selected):
     if (actual['backend']['State'].get('Running') is not True
             or actual['backend']['State'].get('Health', {}).get('Status') != 'healthy'
             or frontend_state.get('Running') is not False
-            or frontend_state.get('OOMKilled') is not True
             or not isinstance(frontend_state.get('ExitCode'), int) or frontend_state['ExitCode'] == 0
-            or not frontend_state.get('FinishedAt')):
+            or not frontend_state.get('FinishedAt')
+            or (frontend_state.get('OOMKilled') is not True
+                and not _next_heap_exhausted(frontend_state, ids['frontend']))):
         raise BuildControlError('Successful-start resume requires its exact OOM-stopped frontend and healthy backend')
     if args.port != int(document['services']['frontend']['environment']['FULLMAG_FRONTEND_HOST_PORT']):
         raise BuildControlError('OOM frontend recovery port differs from the retained port')
@@ -8051,6 +8069,7 @@ print(json.dumps(sorted(result,key=lambda p:p['pid'])))
                 or state.get('StartedAt') != recovered_start):
             raise BuildControlError('Frontend no longer has the recovered healthy incarnation')
         operation['receipt'].update(state='succeeded', recovery_scope='frontend-process-only',
+            frontend_oom_source='cgroup' if frontend_state['OOMKilled'] else 'next-v8',
             backend_started_at=backend_started, backend_processes=process_before,
             backend_source=native_source, backend_build_receipt_sha256=package_before[2],
             frontend_started_at=state['StartedAt'], native_build_executed=False,

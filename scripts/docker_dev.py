@@ -3291,6 +3291,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.port = selected.port
             launch = build if args.action == "build" else up
             launch(args)
+            if not getattr(args, "headless", False):
+                from microlab_device import activate_if_enrolled
+                activate_if_enrolled(args)
             _refresh_workspace_archive(args.repo_root, args.source_root)
         elif args.action == "refresh-frontend-volume":
             from docker_volume_dev import refresh_frontend

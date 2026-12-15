@@ -748,6 +748,14 @@ case "${recipe}" in
     fi
     exec "${python_cmd}" -B "${script_dir}/docker_volume_api_exit_stop.py" "${api_exit_stop_args[@]}"
     ;;
+  *"scripts/microlab_device.py"*)
+    device_pattern="^[^[:space:]]+ -B \"[^\"]+/scripts/microlab_device.py\" (login|forget)[[:space:]]*$"
+    if [[ ! "${recipe}" =~ ${device_pattern} ]]; then
+      echo "[fullmag just] invalid MicroLab device command" >&2
+      exit 2
+    fi
+    exec "${python_cmd}" -B "${script_dir}/microlab_device.py" "${BASH_REMATCH[1]}"
+    ;;
   *"scripts/docker_dev.py"*" stop-diagnostic-volume "*)
     diagnostic_stop_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" stop-diagnostic-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})'( --resume-attempt '([0-9a-f]{32})')?( --preview)?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${diagnostic_stop_pattern} ]]; then

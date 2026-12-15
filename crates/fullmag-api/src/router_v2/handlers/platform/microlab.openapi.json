@@ -1,16 +1,24 @@
 {
   "post": {
     "tags": ["platform"],
-    "summary": "Sign in to MicroLab with a CLI token",
+    "summary": "Sign in to MicroLab with a CLI token or resume a local DEV login",
     "requestBody": {
       "required": true,
       "content": {
         "application/json": {
           "schema": {
-            "type": "object", "additionalProperties": false, "required": ["cli_token"],
-            "properties": {
-              "cli_token": { "type": "string", "format": "password", "writeOnly": true, "pattern": "^[A-Za-z0-9_-]{16,512}$" }
-            }
+            "oneOf": [
+              {
+                "type": "object", "additionalProperties": false, "required": ["cli_token"],
+                "properties": {
+                  "cli_token": { "type": "string", "format": "password", "writeOnly": true, "pattern": "^[A-Za-z0-9_-]{16,512}$" }
+                }
+              },
+              {
+                "type": "object", "additionalProperties": false, "required": ["device_login"],
+                "properties": { "device_login": { "type": "boolean", "enum": [true] } }
+              }
+            ]
           }
         }
       }
@@ -32,7 +40,8 @@
           }
         }
       },
-      "400": { "description": "Invalid CLI token format" },
+      "204": { "description": "No current device login for this local DEV origin" },
+      "400": { "description": "Invalid login request" },
       "401": { "description": "Missing or rejected credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
       "403": { "description": "Account inactive or two-factor setup required" },
       "429": { "description": "Rate limit reached" },

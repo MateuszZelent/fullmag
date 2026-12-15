@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 
+mod device;
 mod queue;
 mod workspace;
 
@@ -44,9 +45,10 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(8);
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateSessionRequest {
-    cli_token: String,
+#[serde(untagged, deny_unknown_fields)]
+enum CreateSessionRequest {
+    Cli { cli_token: String },
+    Device { device_login: bool },
 }
 
 #[derive(Serialize)]
@@ -655,16 +657,28 @@ fn routes_with_sessions<S: Clone + Send + Sync + 'static>(
 
 async fn create_session(
     Extension(sessions): Extension<Arc<MicroLabSessions>>,
+    headers: HeaderMap,
     payload: Result<Json<CreateSessionRequest>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<CreateSessionResponse>, ApiError> {
-    let Json(request) = payload.map_err(|_| {
+) -> Result<Response, ApiError> {
+    use axum::response::IntoResponse;
+    let invalid = || {
         ApiError::with_status_and_code(
             StatusCode::BAD_REQUEST,
             "microlab_request_invalid",
             "The MicroLab login request is invalid.",
         )
-    })?;
-    sessions.create(&request.cli_token).await.map(Json)
+    };
+    match payload.map_err(|_| invalid())?.0 {
+        CreateSessionRequest::Cli { cli_token } => {
+            Ok(Json(sessions.create(&cli_token).await?).into_response())
+        }
+        CreateSessionRequest::Device { device_login: true } => {
+            device::resume(&sessions, &headers).await
+        }
+        CreateSessionRequest::Device {
+            device_login: false,
+        } => Err(invalid()),
+    }
 }
 
 fn session_handle(headers: &HeaderMap) -> Result<String, ApiError> {
@@ -809,6 +823,91 @@ mod tests {
         assert!(is_valid_cli_token(TEST_CLI_TOKEN));
         assert!(!is_valid_cli_token("short"));
         assert!(!is_valid_cli_token("not-a-token-with-a-space "));
+    }
+
+    #[tokio::test]
+    async fn device_login_is_bound_to_the_local_ui_and_cannot_replay_logout() {
+        let sessions = service(MockUpstream::active(future_expiry_ms()));
+        let login = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+        let grant = || {
+            Some(device::Grant {
+                handle: login.session_handle.clone(),
+                port: 3281,
+            })
+        };
+        let mut headers = HeaderMap::new();
+        for (origin, site) in [
+            ("http://127.0.0.1:3282", "same-origin"),
+            ("http://127.0.0.1:3281", "same-site"),
+            ("https://untrusted.invalid", "same-origin"),
+            ("null", "cross-site"),
+        ] {
+            headers.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            headers.insert("sec-fetch-site", HeaderValue::from_static(site));
+            let response = device::restore(&sessions, &headers, grant()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        }
+        headers.clear();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:3281"),
+        );
+        assert_eq!(
+            device::restore(&sessions, &headers, grant())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        let response = device::restore(&sessions, &headers, grant()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 2048).await.unwrap();
+        let login_doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(login_doc["session_handle"], login.session_handle);
+        assert!(login_doc.get("access_token").is_none());
+        sessions.sign_out(&login.session_handle).unwrap();
+        assert_eq!(
+            device::restore(&sessions, &headers, grant())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_ambiguous_device_login_and_returns_no_content_when_unenrolled() {
+        const PATH: &str = "/v2/platform/microlab/session";
+        let sessions = Arc::new(service(MockUpstream::active(future_expiry_ms())));
+        let app = Router::new().route(PATH, routes_with_sessions(sessions));
+        for (data, expected) in [
+            (
+                serde_json::json!({"device_login": true}),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                serde_json::json!({"device_login": false}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"device_login": true, "cli_token": TEST_CLI_TOKEN}),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(PATH)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(data.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
     }
 
     #[tokio::test]

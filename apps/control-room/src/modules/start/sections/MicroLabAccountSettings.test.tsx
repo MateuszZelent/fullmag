@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ControlRoomApiError, type ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 
+import { MicroLabResume } from "@/kernel/resources/microLabResume";
+import { useRestoreMicroLab } from "@/kernel/resources/useMicroLabSession";
 import { microLabModule } from "@/kernel/remote/microLabModule";
 
 import { MicroLabAccountSettings } from "./MicroLabAccountSettings";
@@ -16,7 +18,10 @@ const login = () => ({ ...identity(), session_handle: handle });
 
 function client() {
   return {
-    queue: vi.fn(), chunk: vi.fn(),
+    resumeTarget: (): string | null => null,
+    deviceLogin: vi.fn(async (): Promise<ReturnType<typeof login> | null> => null),
+    queue: vi.fn(),
+    chunk: vi.fn(),
     available: () => true,
     workspace: vi.fn(),
     signIn: vi.fn(async (_token: string) => login()),
@@ -41,6 +46,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   microLabModule.setEnabled(false);
   host.remove();
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -143,6 +149,23 @@ describe("MicroLab account in Home settings", () => {
     expect(host.textContent).toContain("test-user");
   });
 
+  it("distinguishes a starting Fullmag API from a MicroLab outage and permits a manual retry", async () => {
+    api.signIn.mockRejectedValueOnce(new ControlRoomApiError("Bad Gateway", 502, null, "API_UNAVAILABLE"));
+    await submit(token);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Fullmag API");
+    expect(host.textContent).not.toContain("rejected");
+    expect(input().value).toBe("");
+    expect(input().disabled).toBe(false);
+    expect(api.signIn).toHaveBeenCalledTimes(1);
+
+    api.signIn.mockRejectedValueOnce(new ControlRoomApiError(token, 503, null, "microlab_upstream_unavailable"));
+    await submit(token);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("MicroLab is temporarily unavailable");
+    expect(host.innerHTML).not.toContain(token);
+    await submit(token);
+    expect(host.textContent).toContain("test-user");
+  });
+
   it("allows retry after an outage, then clears the identity when access is denied", async () => {
     await submit(token);
     api.check.mockRejectedValueOnce(new ControlRoomApiError("secret details", 503));
@@ -188,7 +211,7 @@ describe("MicroLab account in Home settings", () => {
     [403, "microlab_two_fa_setup_required", "two-factor setup"],
     [403, "microlab_user_inactive", "inactive"],
     [429, "microlab_rate_limited", "Too many requests"],
-    [504, "microlab_upstream_timeout", "Check your connection"],
+    [504, "microlab_upstream_timeout", "MicroLab is temporarily unavailable"],
   ] as const)("handles %s %s without retaining credentials", async (status, code, message) => {
     api.signIn.mockRejectedValueOnce(new ControlRoomApiError(token, status, null, code));
     await submit(token);
@@ -227,5 +250,126 @@ describe("MicroLab account in Home settings", () => {
     await act(async () => root.render(<MicroLabAccountSettings client={{ ...api, available: () => false }} />));
     expect(host.querySelector("input")).toBeNull();
     expect(host.textContent).toContain("local");
+  });
+});
+
+describe("Reopening a local window", () => {
+  function Window() {
+    useRestoreMicroLab(api);
+    return <MicroLabAccountSettings client={api} />;
+  }
+
+  beforeEach(() => {
+    api = client();
+    api.resumeTarget = () => "http://127.0.0.1:3281";
+    vi.spyOn(MicroLabResume.prototype, "read").mockImplementation(async () => ({
+      userId: 17, handle, expires: Date.now() + 60_000,
+      tabs: [{ taskId: 40, sessionId: null }],
+    }));
+    api.queue.mockResolvedValue({
+      operation: "catalog",
+      workers: [{ id: 40, status: "PENDING" }],
+    });
+  });
+
+  async function reopen() {
+    await act(async () => root.render(<Window />));
+    expect(api.check).not.toHaveBeenCalled();
+    await toggleModule();
+  }
+
+  it("resumes a local device grant once without tabs or a second CLI exchange", async () => {
+    vi.mocked(MicroLabResume.prototype.read).mockResolvedValue(null);
+    api.deviceLogin.mockResolvedValue(login());
+    await act(async () => root.render(<Window />));
+    expect(api.deviceLogin).not.toHaveBeenCalled();
+    await toggleModule();
+    expect(api.deviceLogin).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("test-user");
+    expect(api.queue).not.toHaveBeenCalled();
+    expect(api.signIn).not.toHaveBeenCalled();
+    await click("Sign out");
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(api.deviceLogin).toHaveBeenCalledTimes(1);
+    expect(input().value).toBe("");
+  });
+
+  it("rebinds pending tabs to a new device handle only for the same verified account", async () => {
+    api.check.mockRejectedValue(new ControlRoomApiError("restart", 401, null, "microlab_session_invalid"));
+    api.deviceLogin.mockResolvedValue({ ...login(), session_handle: "new-device-handle" });
+    await reopen();
+    expect(api.queue.mock.calls.map(call => call.slice(0, 2))).toEqual([["new-device-handle", { operation: "catalog" }]]);
+    expect(api.signIn).not.toHaveBeenCalled();
+  });
+
+  it("never passes another account the saved tasks after a restart", async () => {
+    api.check.mockRejectedValue(new ControlRoomApiError("restart", 401, null, "microlab_session_invalid"));
+    api.deviceLogin.mockResolvedValue({ ...login(), user_id: 18 });
+    await reopen();
+    expect(api.deviceLogin).toHaveBeenCalledTimes(1);
+    expect(api.queue).not.toHaveBeenCalled();
+    expect(input().value).toBe("");
+  });
+
+  it("does not restore access if the module is disabled during device login", async () => {
+    vi.mocked(MicroLabResume.prototype.read).mockResolvedValue(null);
+    const pending = Promise.withResolvers<ReturnType<typeof login>>();
+    api.deviceLogin.mockReturnValue(pending.promise);
+    await reopen();
+    await toggleModule();
+    await act(async () => pending.resolve(login()));
+    expect(api.deviceLogin).toHaveBeenCalledTimes(1);
+    expect(api.queue).not.toHaveBeenCalled();
+    expect(host.textContent).not.toContain("test-user");
+  });
+
+  it("revalidates once and resumes polling without replaying sign-in or enqueue", async () => {
+    await reopen();
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(api.check).toHaveBeenCalledExactlyOnceWith(handle);
+    expect(api.signIn).not.toHaveBeenCalled();
+    expect(api.queue.mock.calls.map((call) => call[1])).toEqual([{ operation: "catalog" }]);
+    expect(host.textContent).toContain("test-user");
+    expect(host.textContent).not.toContain(handle);
+    await click("Sign out");
+    expect(api.signOut).toHaveBeenCalledWith(handle);
+    expect(input().value).toBe("");
+  });
+
+  it("rejects a saved handle that now belongs to another account", async () => {
+    api.check.mockResolvedValue({ ...identity(), user_id: 18 });
+    await reopen();
+    expect(api.queue).not.toHaveBeenCalled();
+    expect(input().value).toBe("");
+  });
+
+  it("ignores a verification completed after disabling the module", async () => {
+    let finish!: (account: ReturnType<typeof identity>) => void;
+    api.check.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await reopen();
+    expect(api.check).toHaveBeenCalledWith(handle);
+    await toggleModule();
+    await act(async () => finish(identity()));
+    expect(api.queue).not.toHaveBeenCalled();
+    expect(host.textContent).not.toContain("test-user");
+  });
+
+  it("retries a transient identity lookup only when back online", async () => {
+    api.check.mockRejectedValueOnce(new ControlRoomApiError("unavailable", 503));
+    await reopen();
+    expect(api.queue).not.toHaveBeenCalled();
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(api.check).toHaveBeenCalledTimes(2);
+    expect(api.queue).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops polling and asks for a token when the service revokes access", async () => {
+    vi.useFakeTimers();
+    api.queue.mockRejectedValue(new ControlRoomApiError("expired", 401, null, "microlab_session_expired"));
+    await reopen();
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(api.queue).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("Sign in again");
+    expect(input().value).toBe("");
   });
 });

@@ -13,6 +13,7 @@ const locallyScopedCssVars = new Set([
   "--pct",
   "--radix-accordion-content-height",
   "--radix-popover-content-available-height",
+  "--radix-popover-trigger-width",
   "--radix-select-content-available-height",
   "--radix-select-trigger-width",
   "--scroll-width",

@@ -2116,7 +2116,7 @@ mod tests {
         let path = &doc["paths"]["/v2/platform/microlab/session"];
         let json = "application/json";
         assert_eq!(
-            path["post"]["requestBody"]["content"][json]["schema"]["properties"]["cli_token"]
+            path["post"]["requestBody"]["content"][json]["schema"]["oneOf"][0]["properties"]["cli_token"]
                 ["writeOnly"],
             true
         );

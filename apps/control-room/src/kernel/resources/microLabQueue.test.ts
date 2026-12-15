@@ -54,9 +54,11 @@ it("opens a single ephemeral tab only when the running worker has a tunnel and d
     .mockResolvedValueOnce(access)
     .mockResolvedValueOnce(catalog("RUNNING"));
   expect(await queue.enqueue(command, null)).toBe(true);
+  expect(queue.snapshot().waiting).toEqual([42]);
   await vi.advanceTimersByTimeAsync(6000);
   expect(remoteBackends.getSnapshot().activeRemoteId).toBeNull();
   await vi.advanceTimersByTimeAsync(6000);
+  expect(queue.snapshot().waiting).toEqual([]);
   const { connections, activeRemoteId } = remoteBackends.getSnapshot();
   expect(connections).toHaveLength(1);
   expect(connections[0]).toMatchObject({
@@ -132,4 +134,70 @@ it("mirrors each completed run once and keeps polling while a previous copy is b
     [folder, 42, second],
   ]);
   expect(queue.snapshot().copying).toContain("2 files verified");
+});
+
+// Reopening an allocation is not a second submission. The locally selected
+// model belongs to that worker, not to the local Fullmag API.
+it("rejoins a waiting worker with a fresh grant and restores the selected model exactly once", async () => {
+  const save = vi.fn();
+  queue.close();
+  queue = new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  request.mockResolvedValueOnce(catalog("PENDING")).mockResolvedValueOnce(catalog("RUNNING"))
+    .mockResolvedValueOnce({ ...access, ready: false, token: "" })
+    .mockResolvedValueOnce(catalog("RUNNING")).mockResolvedValueOnce(access);
+  queue.restore([{ taskId: 42, sessionId: "session-7" }]);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+  await vi.advanceTimersByTimeAsync(6000);
+  const [tab] = remoteBackends.getSnapshot().connections;
+  expect(tab).toMatchObject({ activeSessionId: "session-7", authToken: access.token, viewMode: "live-session" });
+  expect(request.mock.calls.map((call) => call[1].operation)).toEqual([
+    "catalog", "catalog", "connect", "catalog", "connect",
+  ]);
+  remoteBackends.setActiveSessionId(tab!.id, "session-8");
+  expect(save).toHaveBeenLastCalledWith([{ taskId: 42, sessionId: "session-8" }]);
+  remoteBackends.remove(tab!.id);
+  expect(save).toHaveBeenLastCalledWith([]);
+  expect(JSON.stringify(save.mock.calls)).not.toContain(access.token);
+});
+
+it.each(["CANCELLED", "TIMEOUT", "COMPLETED", "MISSING"])("drops a restored %s worker without submitting", async (status) => {
+  const save = vi.fn();
+  queue.close();
+  queue = new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  request.mockResolvedValueOnce(status === "MISSING" ? { ...catalog(status), workers: [] } : catalog(status));
+  queue.restore([{ taskId: 42, sessionId: null }]);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(save).toHaveBeenLastCalledWith([]);
+  expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+});
+
+it("remembers a submitted worker before it has a running allocation", async () => {
+  const save = vi.fn();
+  queue.close();
+  queue = new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  request.mockResolvedValueOnce({ operation: "enqueue", ids: [42] }).mockResolvedValueOnce(catalog("PENDING"));
+  await queue.enqueue(command, null);
+  expect(save).toHaveBeenLastCalledWith([{ taskId: 42, sessionId: null }]);
+  queue.close();
+  expect(save).toHaveBeenLastCalledWith([{ taskId: 42, sessionId: null }]);
+});
+
+it("drops unavailable tabs in one update and preserves a pending worker", async () => {
+  const save = vi.fn();
+  queue.close();
+  queue = new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  request.mockResolvedValueOnce({
+    ...catalog("PENDING"),
+    workers: [
+      ...catalog("PENDING").workers,
+      { id: 43, name: "Other", status: "COMPLETED", project_id: 7 },
+    ],
+  });
+  const pending = { taskId: 42, sessionId: null };
+  queue.restore([pending, { taskId: 43, sessionId: null }, { taskId: 44, sessionId: null }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(save).toHaveBeenCalledExactlyOnceWith([pending]);
+  expect(request).toHaveBeenCalledTimes(1);
 });
