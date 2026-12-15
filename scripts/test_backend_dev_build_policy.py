@@ -75,7 +75,8 @@ def test_direct_compose_keeps_native_fem_release_for_backend_dev():
                                         "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                         "fem-cpu-pgbb-reuse", "fem-cpu-nonlinear", "fem-gpu-nonlinear",
                                         "fem-cuda-bb-exchange-mass",
-                                        "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential"])
+                                        "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                        "fem-cudss-poisson-budget"])
 def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(tmp_path, contract_id):
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
     recipe_start = makefile.index("install-cli install-cli-dev install-cli-static:\n")
@@ -171,7 +172,7 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
     helper = tmp_path / "fake-native-contract-helper.py"
     helper.write_text("# fixture helper invoked by the Make recipe\n", encoding="utf-8")
 
-    def run_build(case_root, *, selector, fail=False, cargo_fail=False):
+    def run_build(case_root, *, selector, fail=False, cargo_fail=False, build_mode="cuda-fem-gpu"):
         native_root = case_root / "native-root"
         fem_build = native_root / "backends/fem"
         fem_build.mkdir(parents=True)
@@ -183,7 +184,7 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
         script = "\n".join((
             "set -eu",
             f"cmake_bin={shlex.quote(str(fake_cmake))}",
-            "build_mode=cuda-fem-gpu",
+            f"build_mode={build_mode}",
             "cargo_profile_dir=backend-dev",
             "cargo_profile_args='--profile backend-dev'",
             "nvcc_bin=/fake/nvcc",
@@ -231,6 +232,11 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
     assert cmake_log.read_text(encoding="utf-8").strip() == (
         f"--build {changed_root / 'native-root'} --target {contract_id.replace('-', '_')}_contract --parallel 3"
     )
+
+    if contract_id == "fem-cudss-poisson-budget":
+        cpu_root = tmp_path / "cpu"
+        result, packaged, log = run_build(cpu_root, selector=contract_id, build_mode="fem-cpu")
+        assert result.returncode == 2 and not packaged.exists() and not log.exists()
 
     cargo_log = changed_root / "cargo.log"
     if contract_id in {"fem-cpu-nonlinear", "fem-gpu-nonlinear"}:

@@ -123,7 +123,7 @@ install-cli install-cli-dev install-cli-static:
 	native_contracts="$${FULLMAG_INTERNAL_NATIVE_CONTRACTS:-}"; \
 	case "$$native_contracts" in \
 		"") ;; \
-		fem-demag-poisson|fem-cuda-activity-trace|fem-cuda-pgbb-reuse|fem-cuda-rk-guard|fem-cpu-pgbb-reuse|fem-cuda-object-average|fem-cpu-threads|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear) \
+		fem-demag-poisson|fem-cuda-activity-trace|fem-cuda-pgbb-reuse|fem-cuda-rk-guard|fem-cpu-pgbb-reuse|fem-cuda-object-average|fem-cpu-threads|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|fem-cudss-poisson-budget) \
 			if [ "$@" != "install-cli-dev" ] || [ "$${FULLMAG_DIRECT_COMPOSE:-0}" != "1" ] || [ "$${FULLMAG_BACKEND_CARGO_PROFILE:-}" != "backend-dev" ]; then \
 				echo "FULLMAG_INTERNAL_NATIVE_CONTRACTS requires direct Compose install-cli-dev backend-dev" >&2; exit 2; \
 			fi ;; \
@@ -288,6 +288,9 @@ install-cli install-cli-dev install-cli-static:
 		if [ ! -f "$$contract_helper" ]; then echo "Native contract helper is not a regular file: $$contract_helper" >&2; exit 2; fi; \
 		if [ "$$build_mode" != "cuda-fem-gpu" ] && [ "$$build_mode" != "fem-cpu" ]; then \
 			echo "The selected FEM native contract requires a local FEM build; got $$build_mode" >&2; exit 2; \
+		fi; \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fem-cudss-poisson-budget" ] && [ "$$build_mode" != "cuda-fem-gpu" ]; then \
+			echo "The cuDSS Poisson contract requires the CUDA FEM build" >&2; exit 2; \
 		fi; \
 		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fem-gpu-nonlinear" ] && [ "$$build_mode" != "cuda-fem-gpu" ]; then \
 			echo "Nonlinear FEM GPU qualification requires the CUDA FEM build" >&2; exit 2; \

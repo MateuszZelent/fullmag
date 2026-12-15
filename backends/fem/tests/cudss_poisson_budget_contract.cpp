@@ -614,6 +614,9 @@ int main()
     fem_bem_pair_atomic_budget_and_failure_cleanup();
     deterministic_mode_reproduces_120_solves_bitwise();
 #else
+    const char *required = std::getenv("FULLMAG_CUDSS_POISSON_REQUIRE_CUDA");
+    check(!required || std::strcmp(required, "1") != 0,
+          "GPU budget contract requires cuDSS");
     std::printf("SKIP: cuDSS factorization part needs a FEM GPU build with cuDSS\n");
 #endif
     std::printf("FEM cuDSS Poisson budget contract PASS\n");
