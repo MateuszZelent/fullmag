@@ -111,11 +111,9 @@ export function buildDeleteMechanicalLoadMergePatch(
   return mergePatchWithLoads(existing.filter((_, entryIndex) => entryIndex !== index));
 }
 
-type SceneWithMechanicalLoads = SceneResource & { mechanical_loads?: unknown };
-
 export function extractSceneMechanicalLoads(
   scene: SceneResource | null | undefined,
 ): JsonValue[] {
-  const raw = (scene as SceneWithMechanicalLoads | null | undefined)?.mechanical_loads;
+  const raw = scene?.mechanical_loads;
   return Array.isArray(raw) ? raw as JsonValue[] : [];
 }

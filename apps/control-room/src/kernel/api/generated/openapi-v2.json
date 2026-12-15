@@ -27187,6 +27187,9 @@
           "u",
           "eps",
           "sigma",
+          "gl_strain",
+          "pk1_stress",
+          "pk2_stress",
           "H_ani_cubic",
           "H_dmi_bulk",
           "H_oe",
@@ -46831,6 +46834,16 @@
             "type": "array"
           },
           "mechanical_interfaces": {
+            "items": {
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "mechanical_loads": {
             "items": {
               "additionalProperties": {},
               "propertyNames": {
