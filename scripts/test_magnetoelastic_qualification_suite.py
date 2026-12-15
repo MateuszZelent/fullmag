@@ -349,6 +349,29 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
 
             frames[-1]["time_s"] = dt
             (out / "frames.json").write_text(json.dumps({"frames": frames}), encoding="utf-8")
+            # Native magnetic fields can coexist with JSON mechanical fields. A
+            # valid stage copy must not hide an empty standalone native array.
+            regular = out / "fields" / "m.zarr"
+            regular.mkdir(parents=True)
+            index = "sample,step,time,solver_dt,chunk_key\n0,0,0,0,0.0.0\n1,1,1e-22,1e-22,1.0.0\n"
+            (regular / "samples.csv").write_text(index, encoding="utf-8")
+            for n in (0, 1):
+                (regular / f"{n}.0.0").write_bytes((field / f"{n}.0").read_bytes())
+            spec = {"shape": [0, 3, 1], "chunks": [1, 3, 1], "dtype": "<f8"}
+            (regular / ".zarray").write_text(json.dumps(spec), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "native field"):
+                require_single_coupled_step(out, completed, dt)
+            spec["shape"][0] = 2
+            (regular / ".zarray").write_text(json.dumps(spec), encoding="utf-8")
+            require_single_coupled_step(out, completed, dt)
+            (regular / "samples.csv").write_text(index.replace("1,1,", "1,0,"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "native field"):
+                require_single_coupled_step(out, completed, dt)
+            (regular / "samples.csv").write_text(index, encoding="utf-8")
+            (regular / "1.0.0").write_bytes((field / "0.0").read_bytes())
+            with self.assertRaisesRegex(ValueError, "native field"):
+                require_single_coupled_step(out, completed, dt)
+            (regular / "1.0.0").write_bytes((field / "1.0").read_bytes())
             # A complete time index alone must not qualify a missing or invalid final field.
             for content in ([], [1., 2.], [1., float("nan"), 0.]):
                 np.array(content, dtype="<f8").tofile(field / "1.0")

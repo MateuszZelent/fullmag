@@ -66,6 +66,27 @@ def require_single_coupled_step(out_dir: Path, summary: dict[str, Any], dt_s: fl
                 or not np.isfinite(np.fromfile(chunk, dtype="<f8")).all()):
             raise ValueError(f"{field}: missing or invalid terminal field values")
 
+        # The independent native store and the stage contain the same SoA
+        # payload for these FP64 cases. A valid stage does not imply that
+        # the ordinary field series is visible to a Zarr reader.
+        regular = out_dir / "fields" / f"{name}.zarr"
+        if not regular.is_dir():
+            continue
+        layout = json.loads((regular / ".zarray").read_text(encoding="utf-8"))
+        dims = layout.get("shape", [])
+        if (len(dims) != 3 or dims[0] != 2 or dims[1] * dims[2] != shape[1]
+                or layout.get("chunks") != [1, *dims[1:]]
+                or layout.get("dtype") != "<f8" or layout.get("compressor") is not None):
+            raise ValueError(f"{regular}: invalid native field shape")
+        with (regular / "samples.csv").open(newline="", encoding="utf-8") as stream:
+            samples = list(csv.DictReader(stream))
+        if (len(samples) != 2 or [row["step"] for row in samples] != ["0", "1"]
+                or samples[-1]["chunk_key"] != "1.0.0"):
+            raise ValueError(f"{regular}: invalid native field index")
+        require_dt(samples[-1]["time"], "native field time")
+        if (regular / "1.0.0").read_bytes() != chunk.read_bytes():
+            raise ValueError(f"{regular}: native field differs from terminal stage values")
+
 
 def extract_lane_and_receipt(
     out_dir: Path,

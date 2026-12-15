@@ -2524,6 +2524,8 @@ fn writer_loop(
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
     let mut zarr_writers: HashMap<String, ZarrFieldSeriesWriter> = HashMap::new();
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
+    // Native CUDA/FEM snapshots always write Zarr, including when host
+    // snapshots use JSON. The pending batch alone controls publication.
     let mut zarr_field_metadata = ZarrFieldMetadataBatch::default();
 
     let mut terminal_history: Option<BufWriter<File>> = None;
@@ -2543,14 +2545,12 @@ fn writer_loop(
                     runtime.flush_due(now)?;
                 }
                 #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-                if field_storage == FieldArtifactStorage::Zarr {
-                    zarr_field_metadata.flush_if_due(
-                        &mut zarr_writers,
-                        &mut frames_index,
-                        now,
-                        false,
-                    )?;
-                }
+                zarr_field_metadata.flush_if_due(
+                    &mut zarr_writers,
+                    &mut frames_index,
+                    now,
+                    false,
+                )?;
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2940,14 +2940,12 @@ fn writer_loop(
             } => {
                 let result = (|| -> Result<(), String> {
                     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-                    if field_storage == FieldArtifactStorage::Zarr {
-                        zarr_field_metadata.flush_if_due(
-                            &mut zarr_writers,
-                            &mut frames_index,
-                            Instant::now(),
-                            true,
-                        )?;
-                    }
+                    zarr_field_metadata.flush_if_due(
+                        &mut zarr_writers,
+                        &mut frames_index,
+                        Instant::now(),
+                        true,
+                    )?;
                     if let Some(runtime) = stage_autosave.as_mut() {
                         runtime.flush_field_metadata_pending()?;
                     }
@@ -2970,14 +2968,12 @@ fn writer_loop(
                     crate::artifacts::artifact_provenance_json(&field_context, &provenance);
                 let result = (|| -> Result<(), String> {
                     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-                    if field_storage == FieldArtifactStorage::Zarr {
-                        zarr_field_metadata.flush_if_due(
-                            &mut zarr_writers,
-                            &mut frames_index,
-                            Instant::now(),
-                            true,
-                        )?;
-                    }
+                    zarr_field_metadata.flush_if_due(
+                        &mut zarr_writers,
+                        &mut frames_index,
+                        Instant::now(),
+                        true,
+                    )?;
                     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
                     for writer in zarr_writers.values() {
                         writer.update_provenance(&field_context, &provenance)?;
@@ -3007,14 +3003,12 @@ fn writer_loop(
             runtime.flush_due(now)?;
         }
         #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-        if field_storage == FieldArtifactStorage::Zarr {
-            zarr_field_metadata.flush_if_due(
-                &mut zarr_writers,
-                &mut frames_index,
-                now,
-                false,
-            )?;
-        }
+        zarr_field_metadata.flush_if_due(
+            &mut zarr_writers,
+            &mut frames_index,
+            now,
+            false,
+        )?;
     }
 
     if let Some(mut writer) = terminal_history {
@@ -3040,14 +3034,12 @@ fn writer_loop(
     }
 
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
-    if field_storage == FieldArtifactStorage::Zarr {
-        zarr_field_metadata.flush_if_due(
-            &mut zarr_writers,
-            &mut frames_index,
-            Instant::now(),
-            true,
-        )?;
-    }
+    zarr_field_metadata.flush_if_due(
+        &mut zarr_writers,
+        &mut frames_index,
+        Instant::now(),
+        true,
+    )?;
 
     #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
     if let Some(stage_id) = regular_zarr_stage_id.as_ref() {
