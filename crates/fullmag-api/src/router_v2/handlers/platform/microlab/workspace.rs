@@ -310,6 +310,14 @@ async fn collect_active_tasks(
         {
             return Err(UpstreamError::InvalidResponse);
         }
+        // A validated first page with zero total proves the queue is empty.
+        // A non-empty queue still needs explicit, owner-scoped workload markers.
+        if page_number == 1 && page.total == 0 {
+            return Ok(TaskProjection {
+                tasks: Vec::new(),
+                available: true,
+            });
+        }
         let total = page.total;
         tasks.extend(page.items);
         let consumed = page_number.saturating_mul(TASKS_PAGE_SIZE);
@@ -741,6 +749,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_confirmed_empty_task_page_can_report_zero_without_task_markers() {
+        for (page, total, available) in [(1, 0, true), (2, 0, false), (1, 1, false)] {
+            let api = MockWorkspaceApi::new(
+                vec![jobs_page(Vec::new(), 1, 0)],
+                vec![tasks_page(Vec::new(), page, total)],
+            );
+            let sessions = Arc::new(MicroLabSessions::with_authenticator(Arc::new(api)));
+            let login = sessions.create(TEST_CLI_TOKEN).await.unwrap();
+            let resource = build_workspace(&sessions, &login.session_handle)
+                .await
+                .unwrap();
+            assert!(resource.tasks.is_empty());
+            assert_eq!(
+                resource.tasks_available, available,
+                "page {page}, total {total}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn workspace_keeps_sessions_when_task_api_fails() {
         let mut api = MockWorkspaceApi::new(
             vec![jobs_page(
@@ -910,7 +938,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(value["sessions"].is_array());
         assert!(value["tasks"].is_array());
-        assert_eq!(value["tasks_available"], false);
+        assert_eq!(value["tasks_available"], true);
         assert_eq!(value.as_object().unwrap().len(), 3);
     }
 

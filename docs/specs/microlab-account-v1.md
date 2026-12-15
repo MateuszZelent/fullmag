@@ -157,10 +157,12 @@ tuneli, zostają poza odpowiedzią.
 
 - Dla `GET /api/v1/jobs/` obowiązuje filtr aktywnych rekordów i dokładna wartość
   `template_name=fullmag.template`. Sama nazwa kontenera nie wystarcza.
-- Dla `GET /api/v1/tasks/` źródłem są jawne oznaczenia aplikacji i trybu
-  po stronie MicroLabu. Gdy API nie potwierdzi obsługi, Fullmag pokazuje
-  `tasks_available=false`. Lista zadań Remote pochodzi z osobnej operacji
-  `catalog` i pozwala także na powrót do istniejącego zadania.
+- Gdy `GET /api/v1/tasks/` zwraca prawidłową pierwszą stronę z `total=0`
+  i pustą listą, Fullmag pokazuje zero aktywnych zadań. Przy niepustej kolejce
+  wymaga jawnych oznaczeń aplikacji i trybu dla zadań właściciela.
+  Przy niepotwierdzonych oznaczeniach lub błędzie pobierania Fullmag zwraca
+  `tasks_available=false` i nadal pokazuje dostępne sesje. Lista zadań Remote
+  pochodzi z osobnej operacji `catalog` i pozwala wrócić do istniejącego zadania.
 
 ## Przepływ i czas życia poświadczeń
 
