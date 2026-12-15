@@ -3611,6 +3611,7 @@ mod tests {
             acoustic_drives: Vec::new(),
             mechanical_bcs: Vec::new(),
             mechanical_interfaces: Vec::new(),
+            mechanical_loads: Vec::new(),
             study: SceneStudyState::default(),
             outputs: SceneOutputsState::default(),
             editor: SceneEditorState::default(),

@@ -4201,6 +4201,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
             scene.acoustic_drives.clear();
             scene.mechanical_bcs.clear();
             scene.mechanical_interfaces.clear();
+            scene.mechanical_loads.clear();
             scene.field_drives.drives.clear();
             scene.field_drives.mask_drives.clear();
             scene.monitors.planar.clear();
@@ -4465,6 +4466,7 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         scene.acoustic_drives.clear();
         scene.mechanical_bcs.clear();
         scene.mechanical_interfaces.clear();
+        scene.mechanical_loads.clear();
         scene.field_drives.drives.clear();
         scene.field_drives.mask_drives.clear();
         scene.monitors.planar.clear();

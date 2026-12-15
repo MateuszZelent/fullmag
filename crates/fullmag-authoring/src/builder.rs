@@ -1535,6 +1535,8 @@ pub struct ScriptBuilderState {
     pub mechanical_bcs: Vec<fullmag_ir::MechanicalBoundaryConditionIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_interfaces: Vec<fullmag_ir::MechanicalInterfaceIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_loads: Vec<fullmag_ir::MechanicalLoadIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excitation_analysis: Option<ScriptBuilderExcitationAnalysisState>,
 }

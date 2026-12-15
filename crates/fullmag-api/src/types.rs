@@ -3345,6 +3345,7 @@ mod tests {
             acoustic_drives: Vec::new(),
             mechanical_bcs: Vec::new(),
             mechanical_interfaces: Vec::new(),
+            mechanical_loads: Vec::new(),
             tunnel_barriers: Vec::new(),
             exchange_bias_interfaces: Vec::new(),
             interfacial_anisotropies: Vec::new(),
