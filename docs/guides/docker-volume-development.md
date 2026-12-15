@@ -267,6 +267,24 @@ Dla potwierdzonej pustej grupy `docker-dev-recreate-volume` z argumentem
 `fresh_state=true` zachowuje poprzedni katalog sesji i archiwizuje dotychczasowy
 stan wykonania. Nowe usługi przechodzą wszystkie kontrole startu.
 
+Przy restarcie przez `docker-dev` może upłynąć limit czasu pomiaru
+`nvidia-smi` jeszcze przed przejęciem sesji. Dla próby `iteration`
+z wynikiem `failed-confirmed` po udanym `development` sprawdź najpierw
+dostępność karty i odczytaj plan dla tej pary prób.
+
+```bash
+just docker-dev-stop-iteration-gpu-timeout "$attempt" "$iteration_attempt" "$config_sha256" "$PWD" "$image_id" "$port"
+```
+
+Procedura wymaga obu pierwotnych kontenerów, tego samego zakończonego
+procesu co w zapisie restartu i dokładnego powodu awarii w diagnostyce API.
+Odrzuca start ze skryptem, aktywną sesję, zadania oraz rezerwacje.
+Po sprawdzeniu planu powtórz polecenie z końcowymi argumentami
+`true "$plan_sha256"`. Kontroler ponownie sprawdzi plan, zatrzyma obie
+usługi i porówna stan właściciela, konfigurację, przyczynę awarii oraz
+rejestr rezerwacji z podglądem. Dopiero po `stopped-confirmed` uruchom
+`just docker-dev "$PWD" "$port"` z tym samym profilem urządzeń.
+
 ### Publikacja po nieudanej próbie
 
 Gotowy kandydat pakietu po nieudanej publikacji jest odrębny od działającego

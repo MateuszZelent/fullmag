@@ -2908,7 +2908,10 @@ def _parser() -> argparse.ArgumentParser:
         'stop-preowner-probe-volume',
         help='preview or gracefully stop an empty API after a pre-owner GPU probe failure',
     )
-    for option in ('attempt', 'resume-attempt', 'config-sha256', 'source-root', 'image-id'):
+    probe_origin = preowner_probe.add_mutually_exclusive_group(required=True)
+    probe_origin.add_argument('--resume-attempt')
+    probe_origin.add_argument('--iteration-attempt')
+    for option in ('attempt', 'config-sha256', 'source-root', 'image-id'):
         preowner_probe.add_argument('--' + option, required=True)
     preowner_probe.add_argument('--port', type=int, required=True)
     preowner_probe.add_argument('--apply', action='store_true')

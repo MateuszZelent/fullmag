@@ -8,13 +8,17 @@ import tempfile
 import unittest
 from docker_build_control import BuildControlError, canonical
 from docker_volume_preowner_probe_stop import (
-    DRAINED_PRESERVATION_PROBE,
+    drained_probe,
     WORKER_CGROUP_DEFERRED_REASON,
     require_apply_plan,
     sha,
     validate_drained_diagnostic_evidence,
     validate_origin,
 )
+
+
+GPU_TIMEOUT = ('native Docker host profile initialization failed: native runtime service failed: '
+               'nvidia-smi exceeded its bounded sampling timeout')
 
 
 class PreownerProbeStopTests(unittest.TestCase):
@@ -39,6 +43,76 @@ class PreownerProbeStopTests(unittest.TestCase):
 
     def validate(self):
         return validate_origin(self.development, self.resume, self.compose, self.scope)
+
+    def _configure_timed_out_iteration(self):
+        self._configure_worker_cgroup_deferral()
+        self.compose['services']['backend']['environment'] = {'FULLMAG_DOCKER_DEVICE_ACCESS': 'gpu'}
+        self.scope['iteration_attempt'] = self.scope.pop('resume_attempt')
+        digest = self.scope['config_sha256'] = sha(canonical(self.compose))
+        self.development.update(state='succeeded', config_sha256=digest, frontend_container='2' * 64)
+        self.resume.update(phase='iteration', config_sha256=digest, frontend_container='2' * 64,
+                           error='Runtime startup failed; diagnostic API retained: ' + GPU_TIMEOUT)
+        self.resume['inputs']['config_sha256'] = digest
+
+    def test_only_exact_failed_gpu_iteration_after_successful_development_is_eligible(self):
+        self._configure_timed_out_iteration()
+        self.assertEqual(self.validate(), 'drained-gpu-timeout')
+        for record, key, wrong in [
+                (self.development, 'state', 'failed-confirmed'),
+                (self.development, 'config_sha256', '3' * 64),
+                (self.development, 'frontend_container', '4' * 64),
+                (self.resume, 'backend_container', None),
+                (self.resume, 'phase', 'resume'),
+                (self.resume, 'state', 'succeeded'),
+                (self.resume, 'error', self.resume['error'] + ' with different cause'),
+                (self.resume, 'error', 'Runtime startup failed; diagnostic API retained: ' + WORKER_CGROUP_DEFERRED_REASON),
+                (self.resume['inputs'], 'attempt', 'f' * 32),
+                (self.resume['worker_cgroup'], 'state', 'unknown')]:
+            before = record[key]
+            record[key] = wrong
+            with self.subTest(key=key, wrong=wrong), self.assertRaises(BuildControlError):
+                self.validate()
+            record[key] = before
+        for override in ({'FULLMAG_STARTUP_ENABLED': '1'}, {'FULLMAG_DOCKER_DEVICE_ACCESS': 'cpu'}):
+            self._configure_timed_out_iteration_env(override)
+            with self.assertRaises(BuildControlError):
+                self.validate()
+
+    def _configure_timed_out_iteration_env(self, override):
+        self.compose['services']['backend']['environment'] = {'FULLMAG_DOCKER_DEVICE_ACCESS': 'gpu', **override}
+        for record in (self.scope, self.development, self.resume, self.resume['inputs']):
+            record['config_sha256'] = sha(canonical(self.compose))
+
+    def test_post_stop_probe_retains_the_nested_readonly_store_owner_mount(self):
+        from docker_volume_preowner_probe_stop import preservation_mounts
+        target = '/state/runs/docker-all/session-store/runtime-services'
+        volume = 'private-test'
+        mounts = [{'Type': 'bind', 'Source': '/group-state', 'Target': '/state'}]
+        for destination, path in (('/host-ledger', 'private/ledger'),
+                                  ('/opt/fullmag/runtime-control', 'runtime-control'),
+                                  (target, 'runtime-control/runtime-services')):
+            mounts.append({'Type': 'volume', 'Source': volume, 'Target': destination,
+                           'VolumeOptions': {'Subpath': path}})
+        backend = {'HostConfig': {'Mounts': mounts}, 'Mounts': [
+            {**row, 'Name': row['Source'], 'Destination': row['Target'], 'RW': True} for row in mounts]}
+        actual = preservation_mounts(backend, volume, 'drained-gpu-timeout')
+        self.assertIn('type=volume,src=private-test,dst=' + target
+                      + ',readonly,volume-nocopy,volume-subpath=runtime-control/runtime-services', actual)
+        self.assertEqual(len([s for s in actual if ',readonly' in s]), 4)
+        mounts[-1]['VolumeOptions']['Subpath'] = 'another-owner'
+        with self.assertRaises(BuildControlError):
+            preservation_mounts(backend, volume, 'drained-gpu-timeout')
+        self.assertEqual(len(preservation_mounts(backend, volume, 'empty-gpu-probe')), 6)
+
+    def test_iteration_requires_the_same_drained_process_as_the_restart(self):
+        from docker_volume_preowner_probe_stop import validate_iteration_drain
+        record = {'schema': 'fullmag.docker-idle-restart-drain.v1', 'backend_container_id': 'a' * 64,
+                  'process_receipt_sha256': 'b' * 64, 'process_receipt': {'state': 'drained'}}
+        validate_iteration_drain(record, 'a' * 64, 'b' * 64)
+        for override in ({'schema': None}, {'backend_container_id': 'c' * 64},
+                         {'process_receipt_sha256': 'd' * 64}, {'process_receipt': {'state': 'running'}}):
+            with self.assertRaises(BuildControlError):
+                validate_iteration_drain({**record, **override}, 'a' * 64, 'b' * 64)
 
     def test_accepts_failed_source_copy_then_failed_preowner_resume(self):
         self.assertEqual(self.validate(), 'empty-gpu-probe')
@@ -219,11 +293,11 @@ class PreownerProbeStopTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == 'posix', 'POSIX executable shell fixture')
 class PreownerProbeShellTests(unittest.TestCase):
-    def dispatch(self, suffix='', source='/registered/task'):
+    def dispatch(self, suffix='', source='/registered/task', phase='resume'):
         shell = (Path(__file__).parent / 'just_storage_shell.sh').read_text(encoding='utf-8')
         body = shell.split('  *"scripts/docker_dev.py"*)\n', 1)[1].split('\n    ;;', 1)[0]
         recipe = ('python "/ignored/scripts/docker_dev.py" --repo-root "/ignored" '
-                  f"stop-preowner-probe-volume --attempt '{'a'*32}' --resume-attempt '{'b'*32}' "
+                  f"stop-preowner-probe-volume --attempt '{'a'*32}' --{phase}-attempt '{'b'*32}' "
                   f"--config-sha256 '{'c'*64}' --source-root '{source}' "
                   f"--image-id 'sha256:{'d'*64}' --port '3207'{suffix}")
         with tempfile.TemporaryDirectory() as directory:
@@ -241,6 +315,19 @@ class PreownerProbeShellTests(unittest.TestCase):
             args = json.loads(result.stdout)
             self.assertIn('stop-preowner-probe-volume', args)
             self.assertEqual('--apply' in args, bool(suffix))
+
+    def test_iteration_preview_and_apply_pin_the_requested_phase(self):
+        for suffix in ('', " --apply --expected-plan-sha256 '" + 'e'*64 + "'"):
+            result = self.dispatch(suffix, phase='iteration')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = json.loads(result.stdout)
+            self.assertNotIn('--resume-attempt', args)
+            self.assertEqual(args[args.index('--iteration-attempt') + 1], 'b' * 32)
+            self.assertEqual(args[args.index('--port') + 1], '3207')
+            self.assertEqual('--apply' in args, bool(suffix))
+            if suffix:
+                self.assertEqual(args[-1], 'e' * 64)
+        self.assertNotEqual(self.dispatch(phase='development').returncode, 0)
 
     def test_literal_source_cannot_execute_shell_payload(self):
         source = '/task/$(printf injected);literal'
@@ -321,8 +408,43 @@ class DrainedWorkerCgroupPreservationTests(unittest.TestCase):
 
     def _run_probe(self, fence, control, store, ledger):
         namespace = {}
-        exec(compile(DRAINED_PRESERVATION_PROBE, 'drained_probe', 'exec'), namespace)
+        exec(drained_probe('drained-worker-cgroup-deferred', live=False), namespace)
         return namespace['preserved_drained'](str(fence), str(control), str(store), str(ledger))
+
+    def test_gpu_timeout_rejects_foreign_fence_missing_state_and_active_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control, store, ledger, fence, _, _ = self._build_fixture(Path(directory))
+            ns = {}
+            exec(drained_probe('drained-gpu-timeout', live=False), ns)
+            compile(drained_probe('drained-gpu-timeout', live=True), 'live', 'exec')
+
+            def observe():
+                return ns['preserved_drained'](str(fence), str(control), str(store), str(ledger))
+
+            doc = json.loads(fence.read_bytes())
+            with self.assertRaises(RuntimeError):
+                observe()
+            fence.write_text(json.dumps({**doc, 'reason': GPU_TIMEOUT + '\nextra'}))
+            with self.assertRaises(RuntimeError):
+                observe()
+            fence.write_text(json.dumps({**doc, 'reason': GPU_TIMEOUT + '\n'}))
+            self.assertTrue(observe()['historical_owner_drained'])
+            with self.assertRaises(RuntimeError):
+                self._run_probe(fence, control, store, ledger)
+            for path in (ledger / 'HOST_RESOURCE_LEDGER.json', store / 'runtime-services' / 'OWNER.json'):
+                raw = path.read_bytes()
+                path.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    observe()
+                path.write_bytes(raw)
+            (store / 'runs' / 'active').mkdir()
+            with self.assertRaises(RuntimeError):
+                observe()
+            (store / 'runs' / 'active').rmdir()
+            (ledger / 'HOST_RESOURCE_LEDGER.json').write_text(json.dumps({
+                'schema_version': 'host_resource_ledger.v4', 'reservations': [{'active': True}]}))
+            with self.assertRaises(RuntimeError):
+                observe()
 
     def test_accepts_exact_drained_state_and_pins_digests(self):
         with tempfile.TemporaryDirectory() as directory:
