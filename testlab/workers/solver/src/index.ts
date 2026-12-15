@@ -1624,7 +1624,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
         ctx.appendLog(
           "execution",
-          `[CLEANUP] Ostrzeżenie: niepełne sprzątanie (${targetDir ?? "brak katalogu"}, sieć ${targetNetwork ?? "brak"}): ${msg}`,
+          `[CLEANUP] Nie potwierdzono zwolnienia zasobów (${targetDir ?? "brak katalogu"}, sieć ${targetNetwork ?? "brak"}). ${msg}`,
           "stderr",
         );
       }
@@ -1856,6 +1856,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
 
     let exitCode: number | null = null;
     let containerRusage: { cpuTimeS: number; ramPeakBytes: number } | null = null;
+    let solverDurationMs: number | null = null;
     let processGroup: number | undefined;
     let launchFailed = false;
     let targetConfirmedStopped = false;
@@ -2074,6 +2075,7 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
           timeoutS: assignment.timeout_s,
         });
         exitCode = execRes.exitCode;
+        solverDurationMs = execRes.durationMs;
         containerRusage = execRes.rusage;
         targetConfirmedStopped = execRes.targetConfirmedStopped ?? (!ctx.isCancelled() && !ctx.isTimedOut() && exitCode !== 124);
         if (execRes.stdout) {
@@ -2190,16 +2192,16 @@ export class ProcessSolverTargetAdapter implements SolverTargetAdapter {
         }
       }
     } finally {
+      if (useContainerBackendExec) telemetry.stopSampling();
+      // The provisioner times the backend process itself. For local processes
+      // and older provisioners, stop the worker clock before waiting for cleanup.
+      solverDurationMs ??= Math.max(1, Number((process.hrtime.bigint() - startNs) / 1_000_000n));
       await cleanupFullmagIfAllocated();
     }
 
     if (stdoutPartial.length > 0) ctx.appendLog("execution", stdoutPartial, "stdout");
     if (stderrPartial.length > 0) ctx.appendLog("execution", stderrPartial, "stderr");
 
-    const solverDurationMs = Math.max(
-      1,
-      Math.round(Number((process.hrtime.bigint() - startNs) / 1_000_000n)),
-    );
     ctx.appendLog(
       "execution",
       `${exitCode === 0 ? "✓" : "✗"} Zakończono scenario.py (exit=${String(exitCode)}, czas=${solverDurationMs} ms)`,
