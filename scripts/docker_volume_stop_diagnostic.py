@@ -503,7 +503,7 @@ def _validate_failed_iteration_terminal(control, attempt, expected_sha256, *,
 
 def _validate_reconciled_iteration_terminal(control, attempt, expected_sha256, *, previous_raw, document_raw):
     """Bind a failed idle-restart receipt to its observed service incarnations."""
-    from docker_volume_idle_restart_interrupted import SCHEMA, validate_restart
+    from docker_volume_idle_restart_interrupted import SCHEMA, diagnostic_binding, validate_restart
 
     if (not isinstance(attempt, str) or ATTEMPT_RE.fullmatch(attempt) is None
             or not isinstance(expected_sha256, str) or SHA256_RE.fullmatch(expected_sha256) is None):
@@ -517,6 +517,8 @@ def _validate_reconciled_iteration_terminal(control, attempt, expected_sha256, *
               "development_terminal_sha256", "previous_native_drain_sha256", "verified_sha256",
               "containers", "plan_sha256", "restart_replayed"}
     previous = _json(previous_raw, "original development terminal")
+    if isinstance(evidence, dict) and "diagnostic" in evidence:
+        fields.add("diagnostic")
     if previous.get("state") == "failed-confirmed":
         fields.add("verified_resume_sha256")
     if (_sha256(raw) != expected_sha256 or terminal.get("state") != "failed-confirmed"
@@ -540,6 +542,11 @@ def _validate_reconciled_iteration_terminal(control, attempt, expected_sha256, *
                                   source=previous["inputs"]["source_root"], control=control)
     if resume_sha != evidence.get("verified_resume_sha256"):
         _fail("Reconciled iteration verified resume differs")
+    diagnostic = evidence.get("diagnostic")
+    if "diagnostic" in fields:
+        if (not isinstance(diagnostic, dict)
+                or diagnostic != diagnostic_binding(control, root, original, diagnostic.get("process_sha256"))):
+            _fail("Partial restart failure evidence changed")
     pins = evidence["containers"]
     if (_sha256(original_raw) != evidence["receipt_sha256"]
             or _sha256(drain_raw) != evidence["previous_native_drain_sha256"]
@@ -557,7 +564,7 @@ def _validate_reconciled_iteration_terminal(control, attempt, expected_sha256, *
             _fail("Reconciled service incarnation pins differ")
     return {"attempt": attempt, "phase": "iteration", "relative": relative,
             "sha256": expected_sha256, "backend_started_at": pins["backend"]["started_at"],
-            "reconciled_containers": pins}
+            "reconciled_containers": pins, **({"diagnostic": diagnostic} if diagnostic else {})}
 
 
 def _validate_reconciled_containers(pins, actual):
@@ -2289,6 +2296,9 @@ def stop_diagnostic(args: argparse.Namespace) -> dict[str, object]:
         helper_id = _assert_group_consumers(control, operation, ids)
         guest_probe = _probe_backend(ids["backend"])
         before = _probe_evidence(control, previous_root, guest_probe)
+        if (reconciled_iteration and "diagnostic" in resume_pin
+                and before["process_receipt_sha256"] != resume_pin["diagnostic"]["process_sha256"]):
+            _fail("Pinned diagnostic restart process changed")
         failed_runtime = None
         if failed_iteration:
             if actual["frontend"]["State"]["StartedAt"] != resume_pin["frontend_started_at"]:

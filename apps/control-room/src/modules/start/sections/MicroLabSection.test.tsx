@@ -266,3 +266,41 @@ it("explains a missing project without submitting an incomplete Remote request",
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("Choose a project");
   expect(api.queue.mock.calls.map((call) => call[1].operation)).toEqual(["catalog"]);
 });
+
+it("shows a WebUI join action and failed PCSS submissions with distinct dates, diagnostics and no enqueue", async () => {
+  const record = { project_id: 4, partition: "proxima", time_limit: "24:00:00", retry_count: 1,
+    created_at: "2026-12-15T12:05:01Z", slurm_job_id: null, status: "ERROR", mode: "remote-controlled",
+    error_code: "SUBMISSION_FAILED" };
+  api.queue.mockImplementation(async (_handle, command) => {
+    if (command.operation === "catalog") return {
+      operation: "catalog", projects: [], workers: [], enabled: true, activity: [
+        { ...record, id: 1, mode: "remote", status: "RUNNING", name: "Magnetic disk", slurm_job_id: "8100",
+          started_at: "2026-12-15T12:19:00Z", expires_at: "2026-12-16T12:19:00Z", error_code: null },
+        { ...record, id: 17, name: "Run B", created_at: "2026-12-15T14:06:39Z" },
+        { ...record, id: 16, name: "Run A" },
+        { ...record, id: 15, name: "Batch", mode: "headless" },
+      ],
+    };
+    if (command.operation === "log") return { ...command, diagnostic: "No PCSS log is available.", stdout: "", stderr: "", truncated: false };
+    throw new Error("offline");
+  });
+  await signIn();
+  await show();
+  const sessions = await tab("Remote Sessions");
+  const button = (text: string) => Array.from(sessions.querySelectorAll("button")).find(el => el.textContent === text)!;
+  expect(button("Connect")).toBeTruthy();
+  expect(sessions.querySelector('time[datetime="2026-12-15T12:19:00Z"]')).toBeTruthy();
+  expect(sessions.textContent).toContain("Run B");
+  expect(sessions.textContent).not.toContain("Batch");
+  expect(sessions.textContent).toContain("PCSS");
+  expect(sessions.querySelector('time[datetime="2026-12-15T14:06:39Z"]')).toBeTruthy();
+  const log = sessions.querySelector<HTMLButtonElement>('[aria-label="Log for Run B #17"]')!;
+  expect(api.queue.mock.calls.some(([, cmd]) => cmd.operation === "log")).toBe(false);
+  await act(async () => log.click());
+  expect(sessions.textContent).toContain("No PCSS log is available.");
+  await act(async () => button("Connect").click());
+  expect(sessions.textContent).toContain("Could not connect");
+  expect(api.queue.mock.calls.map(([, cmd]) => cmd)).toContainEqual({ operation: "connect_session", job_id: 1, slurm_job_id: "8100" });
+  expect(api.queue.mock.calls.some(([, cmd]) => cmd.operation === "enqueue")).toBe(false);
+  expect((await tab("Remote Tasks")).textContent).toContain("Batch");
+});

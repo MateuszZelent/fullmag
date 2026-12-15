@@ -45,6 +45,45 @@ class InterruptedIdleRestartTests(unittest.TestCase):
         raw = (json.dumps(self.drain["process_receipt"], sort_keys=True, separators=(",", ":")) + "\n").encode()
         self.drain["process_receipt_sha256"] = hashlib.sha256(raw).hexdigest()
 
+    def test_partial_publication_requires_exact_fenced_failure(self):
+        from types import SimpleNamespace
+        from docker_volume_idle_restart_interrupted import diagnostic_binding
+        process = {"state": "failed_outcome_retained", "api_diagnostic_only": True, "error": "lost owner"}
+        records = {
+            "process-failure.json": canonical(process) + b"\n",
+            "readiness-failure.json": canonical({
+                "backend_container_id": self.receipt["backend_container"],
+                "backend_started_at": self.receipt["backend_started_at"],
+                "error": "Runtime admission failed; services retained: lost owner",
+            }),
+            "backend-build-receipt.json": b"build",
+            "provenance.json": b"provenance",
+            "handoff-log.json": b"log",
+        }
+        def bind():
+            return diagnostic_binding(
+                SimpleNamespace(read_bytes=lambda path: records[path.split("/")[-1]]),
+                "iteration/attempts/" + self.token, self.receipt, expected,
+            )
+        expected = hashlib.sha256(records["process-failure.json"]).hexdigest()
+        proof = bind()
+        self.assertEqual(proof["process_sha256"], expected)
+        records["handoff-log.json"] += b"changed"
+        self.assertNotEqual(proof, bind())
+        with self.assertRaises(BuildControlError):
+            records["process-failure.json"] += b" "
+            bind()
+        records["process-failure.json"] = canonical(process) + b"\n"
+        with self.assertRaises(BuildControlError):
+            self.receipt["backend_started_at"] += ".changed"
+            bind()
+        self.receipt["backend_started_at"] = self.receipt["backend_started_at"].removesuffix(".changed")
+        process["api_diagnostic_only"] = False
+        records["process-failure.json"] = canonical(process) + b"\n"
+        expected = hashlib.sha256(records["process-failure.json"]).hexdigest()
+        with self.assertRaises(BuildControlError):
+            bind()
+
     def test_requires_original_graceful_drain_and_two_new_service_incarnations(self):
         validate_restart(self.receipt, self.previous, self.drain, **self.scope)
         for key, value in {

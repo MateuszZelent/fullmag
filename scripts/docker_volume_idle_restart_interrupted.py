@@ -82,7 +82,27 @@ def validate_restart(receipt, previous, drain, *, token, project, volume, source
     return resume_sha
 
 
-def observe(control, selected, layout, token, receipt_sha, *, observer=None):
+def diagnostic_binding(control, root, receipt, process_sha):
+    """Pin the partial _finish publication. This cannot qualify a runtime."""
+    require(isinstance(process_sha, str) and SHA.fullmatch(process_sha),
+            "A diagnostic restart needs an exact process receipt digest")
+    raw = control.read_bytes(root + "/process-failure.json")
+    require(digest(raw) == process_sha, "Restart process failure changed")
+    process = json.loads(raw)
+    failure = control.read_bytes(root + "/readiness-failure.json")
+    require(isinstance(process, dict) and process.get("state") == "failed_outcome_retained"
+            and process.get("api_diagnostic_only") is True and isinstance(process.get("error"), str)
+            and process["error"] and json.loads(failure) == {
+                "backend_container_id": receipt["backend_container"],
+                "backend_started_at": receipt["backend_started_at"],
+                "error": "Runtime admission failed; services retained: " + process["error"],
+            }, "Restart failure is not bound to this diagnostic backend")
+    return {"process_sha256": process_sha, "failure_sha256": digest(failure),
+            **{name: digest(control.read_bytes(root + "/" + name)) for name in
+               ("backend-build-receipt.json", "provenance.json", "handoff-log.json")}}
+
+
+def observe(control, selected, layout, token, receipt_sha, *, observer=None, diagnostic_process_sha256=None):
     import docker_volume_dev as dev
     import fullmag_storage as storage
 
@@ -110,10 +130,14 @@ def observe(control, selected, layout, token, receipt_sha, *, observer=None):
     certificate = dev._retained_certificate(state, document)
     require(certificate.get("storage_profile") == "linux-native-v1"
             and certificate.get("restart_verified") is True, "Retained Linux storage has not passed admission")
-    require(control.read_bytes(root + "/handoff-log.json", optional=True) is None,
-            "Restart finalization has already started publishing evidence")
-    require(control.read_bytes(root + "/backend-build-receipt.json", optional=True) is None,
-            "Restart has already published a backend build receipt")
+    diagnostic = None
+    if diagnostic_process_sha256 is not None:
+        diagnostic = diagnostic_binding(control, root, receipt, diagnostic_process_sha256)
+    else:
+        require(control.read_bytes(root + "/handoff-log.json", optional=True) is None,
+                "Restart finalization has already started publishing evidence")
+        require(control.read_bytes(root + "/backend-build-receipt.json", optional=True) is None,
+                "Restart has already published a backend build receipt")
 
     helper = control._inspect_operation_helper({"receipt": receipt})
     log = docker_capture("logs", "--tail", "3", helper, timeout=10).stdout
@@ -131,14 +155,25 @@ def observe(control, selected, layout, token, receipt_sha, *, observer=None):
         row, = json.loads(docker_capture("inspect", identifier, timeout=10).stdout)
         image = document["services"][service]["image"]
         image_row, = json.loads(docker_capture("image", "inspect", image, timeout=10).stdout)
-        require(dev._service_readiness_satisfied(document, row, service, image_row["Config"],
-                expected_image=image, expected_started_at=receipt[service + "_started_at"], headless=False),
-                "Restarted service is not ready")
+        ready = dev._service_readiness_satisfied(
+            document, row, service, image_row["Config"], expected_image=image,
+            expected_started_at=receipt[service + "_started_at"], headless=False,
+        )
+        if diagnostic and service == "backend":
+            from docker_volume_stop_diagnostic import _probe_backend, _probe_evidence
+            require(not ready and row["State"].get("Health", {}).get("Status") == "unhealthy",
+                    "Expected the exact unhealthy diagnostic backend")
+            evidence = _probe_evidence(control, parent_root, _probe_backend(identifier))
+            require(evidence["process_receipt_sha256"] == diagnostic_process_sha256,
+                    "Live diagnostic API differs from restart failure")
+        else:
+            require(ready, "Restarted service is not ready")
         actual[service] = row
     dev._assert_private_restart_network(actual, ids, control.project)
     verified = control.read_bytes("iteration/verified.json", optional=True)
     return raw, receipt, {
         "schema": SCHEMA, "attempt": token, "receipt_sha256": receipt_sha, "helper_id": helper,
+        **({"diagnostic": diagnostic} if diagnostic else {}),
         "compose_sha256": digest(document_raw), "development_terminal_sha256": digest(previous_raw),
         **({"verified_resume_sha256": resume_sha} if resume_sha else {}),
         "previous_native_drain_sha256": digest(drain_raw),
@@ -157,7 +192,8 @@ def reconcile(args):
     config = toolchain_configuration(selected, identity)
     control = BuildControl(identity, config["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"])
     args_tuple = control, selected, layout, args.attempt, args.receipt_sha256
-    original, receipt, proof = observe(*args_tuple)
+    options = {"diagnostic_process_sha256": getattr(args, "diagnostic_process_sha256", None)}
+    original, receipt, proof = observe(*args_tuple, **options)
     plan_sha = digest(canonical(proof))
     if not args.apply:
         print(json.dumps({"state": "validated-only", "plan_sha256": plan_sha, **proof}, indent=2))
@@ -172,7 +208,7 @@ def reconcile(args):
     try:
         require(control._line(claim, timeout=30) == "READY", "Restart recovery observer lock was not admitted")
         observer, = json.loads(docker_capture("inspect", name, timeout=10).stdout)
-        require(observe(*args_tuple, observer=observer["Id"])[2] == proof, "Restart proof changed under the observer lock")
+        require(observe(*args_tuple, observer=observer["Id"], **options)[2] == proof, "Restart proof changed under the observer lock")
         write_immutable(control, root + "/unknown-receipt.json", original)
         failed = {**receipt, "state": "failed-confirmed", "finished_at": time.time(),
                   "error": "Idle restart finalization interrupted after the fixed services started",
@@ -206,6 +242,8 @@ def main():
     parser.add_argument("--source-root", type=Path, required=True)
     parser.add_argument("--attempt", required=True)
     parser.add_argument("--receipt-sha256", required=True)
+    parser.add_argument("--diagnostic-process-sha256",
+                        help="Pin a fenced diagnostic API after partial publication. Never marks it ready.")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--expected-plan-sha256")
     try:
