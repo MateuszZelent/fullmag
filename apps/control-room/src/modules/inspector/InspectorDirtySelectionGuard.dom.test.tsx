@@ -134,6 +134,7 @@ vi.mock("@/modules/viewport-3d/public", async (importOriginal) => {
 
 import * as inspectorRegistry from "./inspectorRegistry";
 import InspectorModule from "./InspectorModule";
+import { isInspectorObjectRelabel } from "./InspectorDirtySelectionGuard";
 
 const FILM_SELECTION: Selection = {
   kind: "object.material",
@@ -204,6 +205,22 @@ function makeKernel(initialSelection: Selection): KernelApi {
 }
 
 describe("InspectorDirtySelectionGuard top-level protection", () => {
+  it("recognizes an acknowledged label change only for the same selected object and scope", () => {
+    const current = OTHER_OBJECT_SELECTION;
+    const renamed: Selection = { ...current, label: "New name", moduleSource: "inspector" };
+    expect(isInspectorObjectRelabel(current, renamed)).toBe(true);
+    for (const change of [
+      { moduleSource: "explorer" }, { nodeId: "model:object:other" }, { objectId: "other" },
+      { ref: FILM_SELECTION.ref }, { selectedObjectIds: ["waveguide", "film"] },
+      { kind: "object.material" }, { label: current.label },
+    ] as Partial<Selection>[]) {
+      expect(isInspectorObjectRelabel(current, { ...renamed, ...change })).toBe(false);
+    }
+    expect(isInspectorObjectRelabel(FILM_SELECTION, {
+      ...FILM_SELECTION, moduleSource: "inspector", label: "New material",
+    })).toBe(false);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
     setViewport3DInspectorContext("selection");

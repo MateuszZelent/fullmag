@@ -20,6 +20,7 @@ import type { SelectionController } from "@/kernel/selection/SelectionController
 import {
   isScriptCursorSelectionKind,
   selectionRefEquals,
+  selectionSnapshotEquals,
   type Selection,
 } from "@/kernel/selection/selectionTypes";
 import { antennaNavigationLinks } from "@/modules/explorer/public";
@@ -76,6 +77,13 @@ export async function applyInspectorSessionAndShouldContinue(
   session: InspectorEditSession | InspectorEditSessionV2,
 ): Promise<boolean> {
   return (await session.apply()) === true;
+}
+
+/** An object rename refreshes the label while the acknowledged draft is still being reconciled. */
+export function isInspectorObjectRelabel(previous: Selection, next: Selection): boolean {
+  return previous.kind === "object.root" && Boolean(previous.objectId) &&
+    next.moduleSource === "inspector" && next.label !== previous.label &&
+    selectionSnapshotEquals(previous, { ...next, label: previous.label, moduleSource: previous.moduleSource });
 }
 
 function sameSelectionTarget(left: Selection, right: Selection): boolean {
@@ -350,6 +358,9 @@ export function InspectorDirtySelectionGuard({
     () =>
       controller.addChangeGuard((next, previous, source) => {
         if (bypass.current && sameSelectionTarget(bypass.current, next)) {
+          return true;
+        }
+        if (isInspectorObjectRelabel(previous, next)) {
           return true;
         }
         if (shouldBypassDirtyGuardForScriptCursorTransition(previous, next)) {

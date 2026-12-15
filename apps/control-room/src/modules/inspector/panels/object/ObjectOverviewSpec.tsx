@@ -1627,6 +1627,7 @@ export function ObjectOverviewInspectorPanel({ selection }: InspectorPanelProps)
                       label: nextTrimmedName,
                       nodeId: currentSel.nodeId,
                       objectId: currentSel.objectId,
+                      selectedObjectIds: currentSel.selectedObjectIds,
                       ref: currentSel.ref,
                     },
                     "inspector",
