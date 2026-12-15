@@ -41,8 +41,11 @@ import type {
 
 import type { WorkerProtocolClient } from "./index.js";
 
-// A cold managed start has two bounded four-hour phases (source sync and Make).
-const MANAGED_CHECKOUT_TIMEOUT_MS = 8 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const CHECKOUT_CLAIM_TIMEOUT_MS = 8 * HOUR_MS;
+// Cold CUDA dependencies can take over nine hours before the launcher's two
+// four-hour publication phases (source sync and Make) have even started.
+const MANAGED_CHECKOUT_TIMEOUT_MS = (12 + 4 + 4) * HOUR_MS;
 
 export interface ProvisionedTargetResult {
   readonly targetUrl: string;
@@ -560,6 +563,7 @@ export class WorkerRunnerLoop {
     };
     let timeoutTimer = startTimeout((assignment.timeout_s + (needsProvisionBudget ? 1200 : 0)) * 1000);
     let checkoutBudgetUsed = false;
+    let claimTimer: ReturnType<typeof setTimeout> | undefined;
 
     const hbTimer = setInterval(() => {
       void sendHeartbeat();
@@ -784,6 +788,9 @@ export class WorkerRunnerLoop {
         if (managedBuild) {
           checkoutBudgetUsed = true;
           clearTimeout(timeoutTimer);
+          // Both clocks start together. A claimed job can drop only the shorter
+          // queue limit. Progress never moves the absolute checkout deadline.
+          claimTimer = startTimeout(CHECKOUT_CLAIM_TIMEOUT_MS, "CHECKOUT_BUILD_TIMED_OUT");
           timeoutTimer = startTimeout(MANAGED_CHECKOUT_TIMEOUT_MS, "CHECKOUT_BUILD_TIMED_OUT");
         }
         let pollMs = 400;
@@ -795,6 +802,10 @@ export class WorkerRunnerLoop {
           abortController.signal.throwIfAborted();
           if (state.job_id !== job.job_id) {
             throw new Error("Odpowiedź provisionera dotyczy innego zadania.");
+          }
+          if (managedBuild && claimTimer && (state.status === "running" || state.status === "ready")) {
+            clearTimeout(claimTimer);
+            claimTimer = undefined;
           }
           if (state.status === "failed") {
             throw new Error(state.error || "Provisioner Fullmaga zgłosił niepowodzenie.");
@@ -1060,6 +1071,7 @@ export class WorkerRunnerLoop {
       try {
         outcome = await this.options.executor(ctx);
       } finally {
+        clearTimeout(claimTimer);
         clearInterval(logFlushTimer);
         await flushLogs();
       }

@@ -12,10 +12,11 @@ async function run(t: TestContext, options: {
   executeMs?: number;
   noProvision?: boolean;
   unpinned?: boolean;
+  needsFrontend?: boolean;
   wrongJob?: boolean;
   cancelled?: boolean;
   cancelDuringBuild?: boolean;
-  pendingFirst?: boolean;
+  progress?: ("pending" | "running")[];
   repeat?: boolean;
 }) {
   t.mock.timers.enable({ apis: options.cancelDuringBuild ? ["setTimeout", "setInterval"] : ["setTimeout"] });
@@ -41,9 +42,10 @@ async function run(t: TestContext, options: {
     getProvisionJob: async () => {
       polls++;
       t.mock.timers.tick(options.buildMs ?? 0);
-      if (polls === 1 && options.pendingFirst) {
+      const status = options.progress?.[polls - 1];
+      if (status && !context.signal.aborted) {
         setImmediate(() => t.mock.timers.tick(5000));
-        return { job_id: "job", status: "running" };
+        return { job_id: "job", status };
       }
       return options.wrongJob ? { ...ready, job_id: "other" } : ready;
     },
@@ -57,7 +59,7 @@ async function run(t: TestContext, options: {
     supportedModes: ["solver_headless"], logger: () => {},
     executor: async (ctx) => {
       context = ctx;
-      const checkout = { checkoutId: "master", needsFrontend: false };
+      const checkout = { checkoutId: "master", needsFrontend: options.needsFrontend ?? false };
       if (!options.noProvision) {
         await ctx.provisionFullmagCheckout(checkout);
         result.afterBuild = true;
@@ -69,7 +71,7 @@ async function run(t: TestContext, options: {
     },
   });
   assert.equal(await loop.runOnce(), true);
-  return result;
+  return { ...result, polls };
 }
 
 test("a cold managed checkout can take hours without consuming solver time", async (t) => {
@@ -84,7 +86,7 @@ test("even a warm checkout grants only the declared solver time", async (t) => {
   assert.equal(result.cause, "ATTEMPT_TIMED_OUT");
 });
 
-test("late readiness after the checkout deadline cannot start a solver", async (t) => {
+test("a first response after the unclaimed checkout deadline cannot start a solver", async (t) => {
   const result = await run(t, { buildMs: 8 * 60 * minute });
   assert.equal(result.verdict, "timed_out");
   assert.equal(result.cause, "CHECKOUT_BUILD_TIMED_OUT");
@@ -105,8 +107,40 @@ test("a heartbeat cancellation during build wins over a concurrent ready respons
   assert.equal(result.cause, "ATTEMPT_CANCELLED_BY_OPERATOR");
 });
 
-test("a running progress response cannot reset the original checkout deadline", async (t) => {
-  const result = await run(t, { pendingFirst: true, buildMs: 4 * 60 * minute });
+test("building the toolchain before publishing the backend leaves the full solver interval", async (t) => {
+  const result = await run(t, {
+    progress: ["running", "running"], buildMs: 400 * minute - 4_000, executeMs: 20 * minute - 1,
+  });
+  assert.equal(result.verdict, "passed");
+  assert.equal(result.starts, 1);
+});
+
+test("claimed build time cannot leak into solver execution", async (t) => {
+  const result = await run(t, {
+    progress: ["running"], buildMs: 300 * minute, executeMs: 20 * minute,
+  });
+  assert.equal(result.verdict, "timed_out");
+  assert.equal(result.cause, "ATTEMPT_TIMED_OUT");
+  assert.equal(result.starts, 1);
+});
+
+test("a frontend request cannot claim the cold solver build allowance", async (t) => {
+  const result = await run(t, { needsFrontend: true, progress: ["running"], buildMs: 21 * minute });
+  assert.equal(result.verdict, "timed_out");
+  assert.equal(result.cause, "ATTEMPT_TIMED_OUT");
+  assert.equal(result.starts, 0);
+});
+
+test("an unclaimed checkout still expires after eight hours", async (t) => {
+  const result = await run(t, { progress: ["pending"], buildMs: 4 * 60 * minute });
+  assert.equal(result.verdict, "timed_out");
+  assert.equal(result.cause, "CHECKOUT_BUILD_TIMED_OUT");
+  assert.equal(result.starts, 0);
+});
+
+test("progress cannot extend the twenty-hour deadline measured from the first request", async (t) => {
+  const result = await run(t, { progress: ["running", "running", "running"], buildMs: 5 * 60 * minute });
+  assert.equal(result.polls, 4);
   assert.equal(result.verdict, "timed_out");
   assert.equal(result.cause, "CHECKOUT_BUILD_TIMED_OUT");
   assert.equal(result.starts, 0);

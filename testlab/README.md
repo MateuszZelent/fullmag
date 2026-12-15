@@ -2,12 +2,19 @@
 
 Samodzielna, centralna platforma walidacji zespołu Fullmag do zarządzania testami solverów bez UI (`solver_headless`) oraz testami UI / UI z solverem (`ui`), z logowaniem GitHub OAuth, odwoływalnymi tokenami stacji roboczych (`fmv_...`), międzyzespołową deduplikacją commitów oraz automatycznym zgłaszaniem regresji do GitHub Issues.
 
-W trybie `solver_headless` dla konkretnego commita Fullmaga wykonawca
-przeznacza maksymalnie 8 godzin na oczekiwanie na pierwsze zlecenie
-przygotowania środowiska wraz z budowaniem. Po uzyskaniu gotowego backendu
-obowiązuje czas badania `timeout_s`. Ponowne odpytywanie o stan lub kolejne
-żądanie przygotowania w tej samej próbie nie odnawia limitu. Operator może
+W trybie `solver_headless` dla konkretnego commita Fullmaga wykonawca czeka
+do 8 godzin na podjęcie pierwszego zlecenia przygotowania środowiska przez
+provisioner. Po podjęciu zlecenia obowiązuje limit 20 godzin liczony od
+złożenia tego samego zlecenia. Obejmuje on czas w kolejce, budowanie
+zależności CUDA od zera, synchronizację źródeł i kompilację backendu.
+Odczyt postępu i kolejne zlecenia nie odnawiają limitu. Czas na obliczenia
+`timeout_s` zaczyna biec po uzyskaniu gotowego backendu. Operator może
 anulować próbę również podczas przygotowania.
+
+Jeśli przygotowanie zakończy się po anulowaniu lub błędzie etapu budowania,
+Hub sprawdzi właściciela środowiska, commit i stan wykonania. Gdy obliczenia
+nie ruszyły i zwolniono rezerwacje, Hub zleci provisionerowi sprzątanie
+tej próby. Status i historia próby pozostaną bez zmian.
 
 ## Tryby wdrożenia
 
