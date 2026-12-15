@@ -380,6 +380,9 @@ Sprawdzono powiązania binarium z obiema bibliotekami z `/opt/fullmag/package/li
 
 ### 15.2. Wynik obliczeń
 
+**Uwaga dotycząca G1.** Po sprawdzeniu liczby kroków wycofano część wniosku
+o pomiarze po pierwszym kroku FDM CPU. Szczegóły podano w punkcie 15.5.
+
 | Próba | Zakres | Wynik |
 | --- | --- | --- |
 | [G1](../../examples/validation/magnetoelastic_g1_variational_fd.py) | 112 archiwów, po 28 na każdą realizację | 36/36 kontroli. Maksymalne błędy względne pochodnych po m i u wyniosły odpowiednio `1,41e-10` i `5,45e-13` po zaokrągleniu w górę. Swobodna bryła dała 20 ppm. Maksymalna względna nadwyżka energii wyniosła `1,011e-29` lub mniej. |
@@ -434,3 +437,42 @@ Na hoście WSL w katalogu `results/magnetoelastic-audit-20261215` skonfigurowane
 **Wniosek praktyczny.** Najpierw należy przejrzeć istniejące eksperymenty FDM CUDA z naprężeniem zewnętrznym, FEM sterowane małym przemieszczeniem oraz porównania ABL między CPU i GPU. Wcześniejszy plik wynikowy może być poprawny strukturalnie mimo błędnej odpowiedzi fizycznej. Przy odtwarzaniu projektu trzeba sprawdzić, czy starszy eksport zachował wszystkie warunki brzegowe, źródła i ustawienia etapów. Brakujących danych nie da się wiarygodnie odzyskać z samych wartości domyślnych.
 
 Pełne G2–G11, G12.2, G12.3, G13.1 i G13.2 na tym pakiecie oraz kwalifikacja wydania pozostają `NOT VERIFIED`. Odrzucenie niedostępnego połączenia modelu i solvera chroni wynik użytkownika. Nie stanowi implementacji brakującego prawa konstytutywnego. Rozszerzenie FEM o nieliniową magnetostrykcję wymaga zdefiniowania energii w jednej konfiguracji odniesienia, implementacji obu pochodnych i spójnej linearyzacji oraz testów rozciągania, obrotu i wymiany energii z aktywnym sprzężeniem.
+
+### 15.5. Korekta po ponownym przeliczeniu archiwów
+
+**Wynik G1 z punktu 15.2 wymaga korekty.** Pierwotne 36 kontroli wartości
+przeszło także wtedy, gdy referencyjny FDM CPU nie wykonał kroku. W 25 ze
+112 archiwów końcowego G1 ostatnia ramka miała `step = 0` i `time_s = 0`,
+a licznik `accepted_solver_steps` wskazywał 1. Te pliki opisują stan początkowy.
+Nie potwierdzają pochodnych energii po jednym kroku. Te same 25 wejść
+powtarzało się w historii, w sumie w 100 archiwach.
+
+Na rewizji `49b89a53bf2c83117b995550f038056f8c33d3f0` ponownie obliczono
+240 różnych par wejścia ProblemIR i czasu końcowego. Pochodziły z 736
+katalogów, w tym 719 zakończonych, 15 testów odrzucenia i dwóch prób
+przerwanych. Solver ponownie zwrócił tylko stan początkowy we wszystkich 25
+krótkich przebiegach G1 dla FDM CPU. Ich horyzont `10⁻²² s` był mniejszy od
+bezwzględnej tolerancji końca etapu. Pierwszą akceptację odzyskano kontrolnie
+przez wydłużenie horyzontu bez zmiany kroku i odczyt próbki z `10⁻²² s`.
+Namagnesowanie zmieniło się we wszystkich 25 przypadkach. Maksymalna różnica
+jednej składowej wyniosła `1,401 × 10⁻¹⁰` po zaokrągleniu w górę.
+Przemieszczenia pozostały stałe, więc ich zgodność nie wykrywała pomyłki.
+
+**Zapis mieszany.** W 333 wcześniejszych archiwach znaleziono 633 tablice
+`m.zarr` i `H_eff.zarr` z zerowym rozmiarem osi próbek. Czytnik Zarr 2.18.3
+widział puste tablice. Indeksy obejmowały 1240 próbek. Wszystkie 146 949 liczb
+w plikach danych zgadzało się bitowo z kopią w `state.zarr`. W odtworzeniu
+240 unikatowych wejść problem wystąpił w 159 tablicach. Błąd publikacji
+metadanych może zatem ukryć prawidłowe dane. Brak kroku integracji wymaga
+osobnego przeliczenia. Zachowano oryginalne pliki.
+
+**Kryterium ponownego użycia.** W próbach jednokrokowych G1, G2, G4, G7, G8
+i G10 [walidator](../../examples/validation/_mechanical_run_evidence.py)
+sprawdza zakończenie, liczbę akceptacji, czas i długość kroku, ostatnią ramkę,
+tablice etapu oraz zgodność wartości z zapisem JSON lub Zarr.
+[Nota o czasie](../physics/0710-fdm-magnetoelastic-small-strain.md) wyjaśnia
+skracanie ostatniego kroku. Przy rzadszym próbkowaniu ostatnia okresowa
+próbka może legalnie poprzedzać stan końcowy. W etapie trwającym 2,5 kroku
+przy okresie zapisu wynoszącym dwa kroki oczekuje się ramek 0, 2 i 3 oraz
+próbek okresowych 0 i 2. Kryterium jednego kroku nie dotyczy minimalizacji
+statycznej już spełniającej warunki równowagi.
