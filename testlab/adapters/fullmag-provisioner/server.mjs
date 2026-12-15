@@ -1487,6 +1487,26 @@ async function executeReconcileJob(job, ctx) {
   }
 }
 
+// A transport failure after POST /complete can mean that the worker already
+// owns this slot. Only an explicit refusal permits local rollback at that point.
+async function confirmCheckout(ctx, jobId, action, body) {
+  let response;
+  try {
+    response = await ctx.portalRequest(
+      `/api/provisioner/jobs/${encodeURIComponent(jobId)}/${action}`, body,
+      { signal: AbortSignal.timeout(30_000) },
+    );
+  } catch (error) {
+    if (action !== "complete") throw error;
+  }
+  if (response?.status === 200 && response.data?.ok === true) return;
+  const refused = response?.status === 409 || response?.status === 404;
+  const code = refused ? "CHECKOUT_LEASE_REJECTED"
+    : action === "complete" ? "CHECKOUT_HANDOFF_UNKNOWN" : "CHECKOUT_LEASE_UNCONFIRMED";
+  const reason = response ? `HTTP ${response.status}` : "brak odpowiedzi";
+  throw Object.assign(new Error(`Hub nie potwierdził operacji ${action} dla zadania ${jobId} (${reason}).`), { code });
+}
+
 export async function executeBuildUpOrExecJob(job, ctx) {
   const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
   const mode = String(job.mode ?? payload.mode ?? "reuse_or_build").trim();
@@ -1862,10 +1882,14 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         forceRebuild: mode === "rebuild",
       });
       ctx.attemptToSlot.set(attemptKey, lease.slotId);
+      const backendContainer = `${lease.composeProject}-backend-1`;
+      const ephemeralDir = buildEphemeralDir(attemptKey);
+      let workspaceCreated = false;
 
       try {
+        // The build may have outlived its job. Check ownership before attaching a runner.
+        await confirmCheckout(ctx, job.job_id, "heartbeat", { claimed_by: claimedBy, lease_ttl_s: 120 });
         const containers = await listDockerContainersAsync(ctx.execCmd);
-        const backendContainer = `${lease.composeProject}-backend-1`;
         const frontendName = `${lease.composeProject}-frontend-1`;
         const matchedBackend = containers.find(c => c.project === lease.composeProject && c.name === backendContainer);
         const matchedFrontend = containers.find(c => c.project === lease.composeProject && c.name === frontendName);
@@ -1879,8 +1903,8 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         }
         const frontendPort = matchedFrontend?.frontendPort ?? null;
 
-        const ephemeralDir = buildEphemeralDir(attemptKey);
         await createEphemeralWorkspaceInContainerAsync(backendContainer, ephemeralDir, ctx.execCmd);
+        workspaceCreated = true;
         pushLog(
           `[PROVISIONER] Przygotowano katalog efemeryczny ${ephemeralDir} na slocie ${lease.slotId} (${backendContainer}).`,
           "system",
@@ -1928,14 +1952,21 @@ export async function executeBuildUpOrExecJob(job, ctx) {
           attached_network: frontendNetwork,
           attached_container: runnerContainer,
         };
-        await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
-          claimed_by: claimedBy,
-          status: "ready",
-          result,
-        });
-        await ctx.onBuildSettled?.();
+        await confirmCheckout(ctx, job.job_id, "complete", { claimed_by: claimedBy, status: "ready", result });
+        // The Hub has acknowledged ownership. A refresh failure cannot undo that transfer.
+        try {
+          await ctx.onBuildSettled?.();
+        } catch {
+          console.warn(JSON.stringify({ event: "testlab.fullmag_provisioner.refresh_failed", job_id: job.job_id }));
+        }
         return result;
       } catch (postAcquireErr) {
+        if (postAcquireErr?.code === "CHECKOUT_HANDOFF_UNKNOWN") throw postAcquireErr;
+        if (workspaceCreated && postAcquireErr?.code === "CHECKOUT_LEASE_REJECTED") {
+          await cleanupEphemeralWorkspaceInContainerAsync(backendContainer, ephemeralDir, ctx.execCmd).catch(() => {
+            console.warn(JSON.stringify({ event: "testlab.fullmag_provisioner.workspace_cleanup_failed", job_id: job.job_id }));
+          });
+        }
         if (ctx.attemptToSlot.get(attemptKey) === lease.slotId) {
           ctx.attemptToSlot.delete(attemptKey);
         }
@@ -2162,6 +2193,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const code = typeof err?.code === "string" ? err.code : "PROVISIONER_BUILD_FAILED";
+    if (code === "CHECKOUT_HANDOFF_UNKNOWN" || code === "CHECKOUT_LEASE_REJECTED") throw err;
     pushLog(`[PROVISIONER] BŁĄD: ${message}`, "stderr");
     await flushLogs();
     await ctx
