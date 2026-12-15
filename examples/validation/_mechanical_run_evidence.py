@@ -190,11 +190,14 @@ def extract_lane_and_receipt(
     return lane, receipt
 
 
-_SPECTRAL_ENGINE_IDS = {
-    ("fdm", "cpu"): {"fdm_cpu_native_hpc", "fdm_cpu_reference"},
-    ("fdm", "gpu"): {"fdm_cuda"},
-    ("fem", "cpu"): {"fem_cpu_native"},
-    ("fem", "gpu"): {"fem_native_gpu"},
+# Spectrum and response artifacts carry the concrete execution engine.
+# G13 groups their comparisons under four backend/device names.
+_SPECTRAL_LANES = {
+    # (backend, device): (lane, eigen engine, response engine)
+    ("fdm", "cpu"): ("fdm_cpu_native_hpc", "fdm_cpu_native_hpc", "fdm_cpu_native_hpc"),
+    ("fdm", "gpu"): ("fdm_gpu_cuda", "fdm_cuda", "fdm_cuda"),
+    ("fem", "cpu"): ("fem_cpu_native", "fem_eigen_cpu_baseline", "fem_cpu_native"),
+    ("fem", "gpu"): ("fem_native_gpu", "fem_eigen_native_gpu", "fem_native_gpu"),
 }
 
 
@@ -220,16 +223,6 @@ def _validate_spectral_device_name(
             raise ValueError("Missing actual CUDA device name or CPU device reported for GPU execution")
     elif any(token in folded for token in ("gpu", "cuda", "nvidia", "geforce", "quadro", "tesla")):
         raise ValueError("CPU spectral execution reports a GPU device name")
-
-
-def _spectral_lane(engine_id: str) -> str:
-    return {
-        "fdm_cpu_reference": "fdm_cpu_reference",
-        "fdm_cpu_native_hpc": "fdm_cpu_native_hpc",
-        "fdm_cuda": "fdm_gpu_cuda",
-        "fem_cpu_native": "fem_cpu_native",
-        "fem_native_gpu": "fem_native_gpu",
-    }[engine_id]
 
 
 def _spectral_finite_number(value: Any, label: str, *, positive: bool = False) -> float:
@@ -282,16 +275,6 @@ def _validate_spectral_gpu_flags(
         _validate_spectral_cudss(document, label)
 
 
-def _load_g13_spectrum(out_dir: Path) -> dict[str, Any]:
-    path = out_dir / "eigen/spectrum.v2.json"
-    if not path.is_file():
-        raise ValueError(f"Missing current eigen spectrum v2 artifact in {out_dir}")
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict) or value.get("schema_version") != "eigen_spectrum.v2":
-        raise ValueError(f"Malformed current eigen spectrum v2 artifact at {path}")
-    return value
-
-
 def _g13_modes(payload: dict[str, Any]) -> list[dict[str, Any]]:
     modes = payload.get("modes")
     samples = payload.get("samples")
@@ -313,7 +296,7 @@ def _g13_modes(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _validate_g13_eigen_spectrum(
-    out_dir: Path,
+    diagnostics: dict[str, Any],
     payload: dict[str, Any],
     manifest: dict[str, Any] | None,
     provenance: dict[str, Any],
@@ -380,10 +363,6 @@ def _validate_g13_eigen_spectrum(
         residual = _spectral_finite_number(mode.get("max_block_residual"), f"mode {index} residual")
         if residual > 1.0e-8:
             raise ValueError(f"Eigen mode residual exceeds the G13 tolerance: {residual!r}")
-    diagnostics_path = out_dir / "eigen/diagnostics/solver.v1.json"
-    if not diagnostics_path.is_file():
-        raise ValueError("Missing current eigen solver.v1 diagnostics artifact")
-    diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
     if not isinstance(diagnostics, dict) or diagnostics.get("backend_engine_id") != engine_id:
         raise ValueError("Eigen solver diagnostics backend_engine_id differs from the resolved engine")
     if diagnostics.get("status") != "ready":
@@ -549,10 +528,31 @@ def extract_spectral_lane_and_receipt(
     if (runtime.get("backend") != expected_engine or runtime.get("device") != expected_device
             or expected_precision != "double" or expected_mode != "strict"):
         raise ValueError(f"{out_dir}: spectral plan differs from the expected strict FP64 lane")
-    metadata_path = out_dir / "metadata.json"
-    if not metadata_path.is_file():
-        raise ValueError(f"{out_dir}: missing metadata for spectral run")
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    from scripts.frequency_domain_generation import capture
+
+    generation = capture(out_dir)
+    if spectral_kind == "eigenmodes":
+        if generation is None:
+            raise ValueError(f"{out_dir}: missing modal generation marker")
+        if generation.producer is not None and generation.producer.stage_kind != spectral_kind:
+            raise ValueError(f"{out_dir}: generation producer is not an eigenmodes stage")
+        metadata = generation.read_json_member("metadata.json")
+        manifest = generation.read_json_member("frequency_domain/manifest.v1.json")
+    else:
+        # The harmonic solver publishes distinct v1/v2 sweeps and loose
+        # complex arrays. Never combine these with a modal generation.
+        if generation is not None:
+            raise ValueError(f"{out_dir}: cannot pair loose G13 response arrays with a generation marker")
+        metadata_path = out_dir / "metadata.json"
+        if not metadata_path.is_file():
+            raise ValueError(f"{out_dir}: missing metadata for spectral run")
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        manifest_path = out_dir / "frequency_domain/manifest.v1.json"
+        if not manifest_path.is_file():
+            raise ValueError(f"{out_dir}: missing frequency-domain manifest")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != "frequency_domain_manifest.v1":
+        raise ValueError(f"{out_dir}: malformed frequency-domain manifest")
     if not isinstance(metadata, dict) or metadata.get("status") != "completed":
         raise ValueError(f"{out_dir}: spectral metadata status is not completed")
     provenance = metadata.get("execution_provenance")
@@ -569,8 +569,10 @@ def extract_spectral_lane_and_receipt(
         if not isinstance(request, dict) or any(request.get(k) != v for k, v in expected_resolution.items()):
             raise ValueError(f"{out_dir}: {request_name} differs from the spectral plan")
     engine_id = provenance.get("execution_engine")
-    if engine_id not in _SPECTRAL_ENGINE_IDS[(expected_engine, expected_device)]:
-        raise ValueError(f"{out_dir}: execution engine does not match the requested spectral lane")
+    lane, modal, harmonic = _SPECTRAL_LANES[(expected_engine, expected_device)]
+    expected_id = modal if spectral_kind == "eigenmodes" else harmonic
+    if engine_id != expected_id:
+        raise ValueError(f"{out_dir}: execution engine {engine_id!r} differs from {expected_id} for {spectral_kind}")
     _validate_spectral_device_name(
         provenance, expected_device=expected_device,
         required=(expected_engine == "fem" and expected_device == "gpu" and spectral_kind == "eigenmodes"),
@@ -584,12 +586,6 @@ def extract_spectral_lane_and_receipt(
     solver = provenance.get("resolved_linear_solver")
     if not isinstance(solver, str) or not solver.strip():
         raise ValueError(f"{out_dir}: missing resolved_linear_solver for spectral run")
-    manifest_path = out_dir / "frequency_domain/manifest.v1.json"
-    manifest = None
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict):
-            raise ValueError(f"{out_dir}: malformed frequency-domain manifest")
     receipt: dict[str, Any] = {
         "execution_engine": engine_id,
         "resolved_engine_id": provenance.get("resolved_engine_id") or summary.get("resolved_engine_id"),
@@ -601,17 +597,29 @@ def extract_spectral_lane_and_receipt(
         "fallback_occurred": False,
     }
     if spectral_kind == "eigenmodes":
-        spectrum = _load_g13_spectrum(out_dir)
+        assert generation is not None
+        if "eigen/spectrum.v2.json" not in generation.members:
+            raise ValueError(f"Missing current eigen spectrum v2 artifact in {out_dir}")
+        if "eigen/diagnostics/solver.v1.json" not in generation.members:
+            raise ValueError("Missing current eigen solver.v1 diagnostics artifact")
+        spectrum = generation.read_json_member("eigen/spectrum.v2.json")
+        diagnostics = generation.read_json_member("eigen/diagnostics/solver.v1.json")
+        if not isinstance(spectrum, dict) or spectrum.get("schema_version") != "eigen_spectrum.v2":
+            raise ValueError(f"Malformed current eigen spectrum v2 artifact in {out_dir}")
         planned_count = study.get("count")
         if type(planned_count) is not int or planned_count <= 0:
             raise ValueError(f"{out_dir}: eigenmode plan has no positive count")
         if expected_mode_count is not None and expected_mode_count != planned_count:
             raise ValueError(f"{out_dir}: requested mode count differs from the authored plan")
         _validate_g13_eigen_spectrum(
-            out_dir, spectrum, manifest, provenance, backend=expected_engine, device=expected_device,
+            diagnostics, spectrum, manifest, provenance, backend=expected_engine, device=expected_device,
             engine_id=engine_id, mode_count=planned_count,
         )
-        return _spectral_lane(str(engine_id)), receipt, spectrum
+        generation.ensure_current()
+        receipt["generation_id"] = generation.generation_id
+        receipt["generation_marker_sha256"] = generation.marker_sha256
+        receipt["generation_producer"] = vars(generation.producer) if generation.producer is not None else None
+        return lane, receipt, spectrum
     raw_frequencies = (study.get("frequencies_hz") or {}).get("values_hz")
     if not isinstance(raw_frequencies, list) or not raw_frequencies:
         raise ValueError(f"{out_dir}: frequency-response plan has no frequencies")
@@ -620,7 +628,9 @@ def extract_spectral_lane_and_receipt(
         out_dir, manifest, provenance, backend=expected_engine, device=expected_device,
         engine_id=engine_id, expected_frequencies_hz=frequencies,
     )
-    return _spectral_lane(str(engine_id)), receipt, response
+    if capture(out_dir) is not None:
+        raise ValueError(f"{out_dir}: generation appeared during response validation")
+    return lane, receipt, response
 
 
 def extract_spectral_response_pair(

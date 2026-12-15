@@ -24,7 +24,7 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 # The documented script entry point starts Python in scripts/, outside the checkout packages.
-sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "packages/fullmag-py/src")]
+sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "packages/fullmag-py/src"), str(REPO_ROOT / "scripts")]
 
 G_SCRIPTS: tuple[tuple[str, str], ...] = (
     ("G1", "examples/validation/magnetoelastic_g1_variational_fd.py"),
@@ -289,12 +289,27 @@ class G13SpectralEvidenceTests(unittest.TestCase):
     """Bind selected G13 spectra to their requested plan and completed native artifacts."""
 
     @staticmethod
+    def _publish_modes(out: Path, *, immutable: bool = False, kind: str = "eigenmodes") -> str:
+        from test_frequency_domain_generation import install_generation
+        from scripts.frequency_domain_generation import SCHEMA_V1, SCHEMA_V2
+
+        names = (
+            "metadata.json", "frequency_domain/manifest.v1.json",
+            "eigen/spectrum.v2.json", "eigen/diagnostics/solver.v1.json",
+        )
+        payloads = {name: (out / name).read_bytes() for name in names if (out / name).is_file()}
+        owner = {"run_id": "run-test", "stage_id": "stage-001", "stage_kind": kind} if immutable else None
+        return install_generation(out, SCHEMA_V2 if immutable else SCHEMA_V1, payloads, owner)[0]
+
+    @staticmethod
     def _fixture(root: Path, *, backend: str, device: str, kind: str,
                  frequencies: tuple[float, ...] = (4.5e9, 7.5e9, 11.5e9)) -> tuple[Path, dict[str, object], dict[str, object], str]:
         engine_id = {
             ("fdm", "cpu"): "fdm_cpu_native_hpc", ("fdm", "gpu"): "fdm_cuda",
             ("fem", "cpu"): "fem_cpu_native", ("fem", "gpu"): "fem_native_gpu",
         }[(backend, device)]
+        if backend == "fem" and kind == "eigenmodes":
+            engine_id = "fem_eigen_native_gpu" if device == "gpu" else "fem_eigen_cpu_baseline"
         if backend == "fdm" and kind == "frequency_response":
             model = f"fdm_virieux_harmonic_balance_3d_{'gpu_cudss_c64f' if device == 'gpu' else 'cpu_mkl_pardiso_mtype13'}"
         elif backend == "fdm":
@@ -405,6 +420,8 @@ class G13SpectralEvidenceTests(unittest.TestCase):
         fd = out / "frequency_domain"
         fd.mkdir()
         (fd / "manifest.v1.json").write_text(json.dumps(manifest))
+        if kind == "eigenmodes":
+            G13SpectralEvidenceTests._publish_modes(out)
         return out, plan, {"status": "completed"}, model
 
     def test_fdm_gpu_frequency_response_uses_native_spectral_proof_without_generic_dynamic_receipt(self) -> None:
@@ -433,6 +450,8 @@ class G13SpectralEvidenceTests(unittest.TestCase):
                 doc = json.loads((out / file).read_bytes())
                 del doc["used_gpu"]
                 (out / file).write_text(json.dumps(doc))
+                if kind == "eigenmodes":
+                    self._publish_modes(out)
                 with self.assertRaisesRegex(ValueError, "used_gpu"):
                     extract_spectral_lane_and_receipt(
                         out, summary, problem_ir=plan, expected_engine="fdm", expected_device="gpu",
@@ -447,11 +466,45 @@ class G13SpectralEvidenceTests(unittest.TestCase):
                 Path(directory), backend="fem", device="cpu", kind="eigenmodes",
             )
             (out / "eigen/diagnostics/solver.v1.json").unlink()
+            self._publish_modes(out)
             with self.assertRaisesRegex(ValueError, "Missing current eigen solver.v1"):
                 extract_spectral_lane_and_receipt(
                     out, summary, problem_ir=plan, expected_engine="fem", expected_device="cpu",
                     spectral_kind="eigenmodes",
                 )
+
+    def test_modal_generation_selects_verified_bytes_and_fails_closed(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        with TemporaryDirectory() as directory:
+            out, plan, summary, _ = self._fixture(Path(directory), backend="fem", device="cpu", kind="eigenmodes")
+
+            def read_modes():
+                return extract_spectral_lane_and_receipt(
+                    out, summary, problem_ir=plan, expected_engine="fem", expected_device="cpu",
+                    spectral_kind="eigenmodes",
+                )
+
+            marker = out / "frequency_domain/generation.v1.json"
+            marker.unlink()
+            with self.assertRaisesRegex(ValueError, "generation"):
+                read_modes()
+            old_id = self._publish_modes(out)
+            self.assertEqual(read_modes()[1]["generation_id"], old_id)
+            wrong = self._publish_modes(out, immutable=True, kind="frequency_response")
+            with self.assertRaisesRegex(ValueError, "producer"):
+                read_modes()
+            current = self._publish_modes(out, immutable=True)
+            self.assertNotEqual(wrong, current)
+            (out / "metadata.json").write_bytes(b"stale")
+            self.assertEqual(read_modes()[1]["generation_id"], current)
+            member = out / "frequency_domain/generations" / current[7:] / "eigen/spectrum.v2.json"
+            member.write_bytes(member.read_bytes().replace(b"2000000000", b"2100000000"))
+            with self.assertRaisesRegex(ValueError, "changed"):
+                read_modes()
+            (out / "frequency_domain/generation.v2.json").write_bytes(b"{}")
+            with self.assertRaises(ValueError):
+                read_modes()
 
     def test_g13_scattering_requires_independent_matching_sweeps_on_both_boundaries(self) -> None:
         from examples.validation._mechanical_run_evidence import extract_spectral_response_pair
@@ -512,6 +565,7 @@ class G13SpectralEvidenceTests(unittest.TestCase):
             canonical = out / "eigen/spectrum.v2.json"
             legacy = out / "eigen/spectrum.json"
             canonical.replace(legacy)
+            self._publish_modes(out)
             with self.assertRaisesRegex(ValueError, "current eigen spectrum v2"):
                 extract_spectral_lane_and_receipt(
                     out, summary, problem_ir=plan, expected_engine="fdm", expected_device="cpu",
@@ -527,6 +581,35 @@ class G13SpectralEvidenceTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(AssertionError, "GPU execution receipt"):
                 extract_lane_and_receipt(out, summary, expected_engine="fdm", expected_device="gpu")
+
+    def test_fem_eigen_and_response_engines_cannot_be_substituted(self) -> None:
+        from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
+
+        for device, modal, harmonic in (
+            ("cpu", "fem_eigen_cpu_baseline", "fem_cpu_native"),
+            ("gpu", "fem_eigen_native_gpu", "fem_native_gpu"),
+        ):
+            for kind, expected, other in (
+                ("eigenmodes", modal, harmonic), ("frequency_response", harmonic, modal),
+            ):
+                with self.subTest(device=device, kind=kind), TemporaryDirectory() as directory:
+                    out, plan, summary, _ = self._fixture(Path(directory), backend="fem", device=device, kind=kind)
+                    def validate():
+                        return extract_spectral_lane_and_receipt(
+                            out, summary, problem_ir=plan, expected_engine="fem", expected_device=device,
+                            spectral_kind=kind,
+                        )
+                    lane, receipt, _ = validate()
+                    self.assertEqual(lane, harmonic)
+                    self.assertEqual(receipt["execution_engine"], expected)
+                    # Corrupt all copies consistently. Looking only for disagreement
+                    # between metadata and spectrum would accept the wrong engine.
+                    for path in out.rglob("*.json"):
+                        path.write_text(path.read_text().replace(expected, other))
+                    if kind == "eigenmodes":
+                        self._publish_modes(out)
+                    with self.assertRaisesRegex(ValueError, "engine"):
+                        validate()
 
     def test_fem_eigen_requires_actual_solver_cuda_name_and_no_conflicting_gpu_flags(self) -> None:
         from examples.validation._mechanical_run_evidence import extract_spectral_lane_and_receipt
@@ -545,12 +628,14 @@ class G13SpectralEvidenceTests(unittest.TestCase):
             metadata = json.loads((out / "metadata.json").read_text())
             metadata["execution_provenance"]["device_name"] = "Tesla V100-SXM2-32GB"
             (out / "metadata.json").write_text(json.dumps(metadata))
+            self._publish_modes(out)
             self.assertEqual(extract_spectral_lane_and_receipt(
                 out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
                 spectral_kind="eigenmodes", expected_mode_count=2,
             )[0], "fem_native_gpu")
             metadata["execution_provenance"]["device_name"] = "gpu"
             (out / "metadata.json").write_text(json.dumps(metadata))
+            self._publish_modes(out)
             with self.assertRaisesRegex(ValueError, "device name"):
                 extract_spectral_lane_and_receipt(
                     out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
@@ -558,6 +643,7 @@ class G13SpectralEvidenceTests(unittest.TestCase):
                 )
             metadata["execution_provenance"]["device_name"] = "CPU-only execution"
             (out / "metadata.json").write_text(json.dumps(metadata))
+            self._publish_modes(out)
             with self.assertRaisesRegex(ValueError, "CPU device"):
                 extract_spectral_lane_and_receipt(
                     out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
@@ -565,10 +651,12 @@ class G13SpectralEvidenceTests(unittest.TestCase):
                 )
             metadata["execution_provenance"]["device_name"] = "NVIDIA GeForce RTX 4080 SUPER"
             (out / "metadata.json").write_text(json.dumps(metadata))
+            self._publish_modes(out)
             spectrum_path = out / "eigen" / "spectrum.v2.json"
             spectrum = json.loads(spectrum_path.read_text())
             spectrum["used_gpu"] = False
             spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
             with self.assertRaisesRegex(ValueError, "used_gpu"):
                 extract_spectral_lane_and_receipt(
                     out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
@@ -576,8 +664,10 @@ class G13SpectralEvidenceTests(unittest.TestCase):
                 )
             spectrum["used_gpu"] = True
             spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
             metadata["execution_provenance"]["resolved_linear_solver"] = "coupled_magnon_polaron_gpu_cudss_wrong"
             (out / "metadata.json").write_text(json.dumps(metadata))
+            self._publish_modes(out)
             with self.assertRaisesRegex(ValueError, "Unexpected spectral solver"):
                 extract_spectral_lane_and_receipt(
                     out, summary, problem_ir=plan, expected_engine="fem", expected_device="gpu",
@@ -593,6 +683,7 @@ class G13SpectralEvidenceTests(unittest.TestCase):
             spectrum = json.loads(spectrum_path.read_text())
             del spectrum["modes"][0]["max_block_residual"]
             spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
             with self.assertRaisesRegex(ValueError, "residual"):
                 extract_spectral_lane_and_receipt(
                     out, summary, problem_ir=plan, expected_engine="fdm", expected_device="gpu",
@@ -601,6 +692,7 @@ class G13SpectralEvidenceTests(unittest.TestCase):
             spectrum["modes"][0]["max_block_residual"] = 1.0e-12
             spectrum["mode_count"] = 1
             spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
             with self.assertRaisesRegex(ValueError, "mode_count"):
                 extract_spectral_lane_and_receipt(
                     out, summary, problem_ir=plan, expected_engine="fdm", expected_device="gpu",
@@ -617,6 +709,7 @@ class G13SpectralEvidenceTests(unittest.TestCase):
             spectrum["samples"] = [{"sample_index": 0, "modes": json.loads(json.dumps(spectrum["modes"]))}]
             spectrum["samples"][0]["modes"][0]["frequency_hz"] = 2.1e9
             spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
             with self.assertRaisesRegex(ValueError, "root modes differ"):
                 extract_spectral_lane_and_receipt(
                     out, summary, problem_ir=plan, expected_engine="fdm", expected_device="cpu",
@@ -624,6 +717,7 @@ class G13SpectralEvidenceTests(unittest.TestCase):
                 )
             spectrum["samples"][0]["modes"] = list(spectrum["modes"])
             spectrum_path.write_text(json.dumps(spectrum))
+            self._publish_modes(out)
             plan["study"]["count"] = 3
             with self.assertRaisesRegex(ValueError, "mode_count"):
                 extract_spectral_lane_and_receipt(
@@ -694,6 +788,7 @@ class G13SpectralEvidenceTests(unittest.TestCase):
             metadata = json.loads(metadata_path.read_text())
             metadata["execution_provenance"]["uses_cuda_kernels"] = False
             metadata_path.write_text(json.dumps(metadata))
+            self._publish_modes(out)
             with self.assertRaisesRegex(ValueError, "CUDA kernels"):
                 extract_spectral_lane_and_receipt(
                     out, summary, problem_ir=plan, expected_engine="fdm", expected_device="gpu",

@@ -16,7 +16,7 @@ Synchronized 1:1 with Track B2 Implementation Contract (#239 §4):
        severely on flexural A0 (> 5% error) vs locking-free Taylor-Hood P2/P1 at nu = 0.4995.
    - G13.1b: Coupled magnetoelastic YIG / elastomer bilayer (t_YIG = 40 nm, t_el = 80 nm,
      nu_el = 0.4995): driven FrequencyResponse resonance peak matches Eigenmodes (< 1e-4),
-     strictly positive absorbed power, susceptibility Kramers-Kronig passivity
+     strictly positive absorbed power, passivity at the sampled frequencies
      (chi'' = (i/2)(chi - chi^H) >= 0 and exact power-susceptibility identity), and CPU
      (PARDISO mtype=13) <-> GPU (cuDSS CUDSS_C_64F, cudss_npivots_max == 0) parity < 1e-8.
 
@@ -86,6 +86,7 @@ for _p in (
     Path("/opt/fullmag/source/packages/fullmag-py/src"),
     REPO_ROOT / "packages" / "fullmag-py" / "src",
     REPO_ROOT / "python",
+    REPO_ROOT,
 ):
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
@@ -1309,7 +1310,7 @@ def oracle_bilayer_clamped_free_shear_modes(
 def oracle_lorentzian_peak_frequency(freqs_hz: Sequence[float], response_sq: Sequence[float]) -> float:
     """Locate resonance peak frequency to sub-grid precision via inverse-Lorentzian 3-point fit.
 
-    Near a damped resonance, 1 / |R(f)|^2 = a * (f - f_0)^2 + b is strictly quadratic in f.
+    The fit approximates the local inverse response by a quadratic near an isolated peak.
     """
     f = np.asarray(freqs_hz, dtype=np.float64)
     y = np.asarray(response_sq, dtype=np.float64)
@@ -1340,7 +1341,10 @@ def oracle_check_kramers_kronig_passivity(
     v_fm_m3: float,
     p_abs_w: float,
 ) -> dict[str, float]:
-    """Verify Kramers-Kronig passivity and power-susceptibility identity under exp(+i*omega*t).
+    """Check passivity and the power identity at one frequency under exp(+i*omega*t).
+
+    The historical function name is retained for compatibility. Checking the
+    Kramers-Kronig dispersion relations would require additional spectral data.
 
     Under exp(+i*omega*t), the dissipative Hermitian tensor is chi'' = (i / 2) * (chi - chi^H) >= 0,
     and absorbed magnetic power satisfies P_abs = 0.5 * mu0 * omega * V_FM * Re(h^H chi'' h).
@@ -3296,7 +3300,7 @@ def run_g13_1(
             min_kk_eig = min(min_kk_eig, kk["chi_diss_eig_min"] / max(kk["chi_diss_eig_max"], 1.0e-30))
             max_pow_id_err = max(max_pow_id_err, kk["power_identity_rel_err"])
             assert kk["chi_diss_eig_min"] >= -1.0e-8 * max(kk["chi_diss_eig_max"], 1.0e-30), (
-                f"[G13.1b:fr:fem_{dev}] Kramers-Kronig passivity violated: {kk}"
+                f"[G13.1b:fr:fem_{dev}] Negative dissipation at a sampled frequency: {kk}"
             )
             assert kk["power_identity_rel_err"] < 1.0e-5, (
                 f"[G13.1b:fr:fem_{dev}] Power-susceptibility identity mismatch: {kk}"
@@ -3332,8 +3336,8 @@ def run_g13_1(
                     "alpha": alpha_g,
                     "rayleigh_alpha_r_s_inv": alpha_r,
                 },
-                "observable_definition": "Driven FR peak matches Eigenmodes (<1e-4), P_abs > 0, Kramers-Kronig chi'' >= 0 & exact power-susceptibility identity, block residual < 1e-8",
-                "reference_oracle": {"f_eigen_hz": f_eig, "kk_passivity": "chi'' >= 0"},
+                "observable_definition": "Driven FR peak matches Eigenmodes (<1e-4), P_abs > 0, passive chi'' at sampled frequencies and power-susceptibility identity (<1e-5), block residual < 1e-8",
+                "reference_oracle": {"f_eigen_hz": f_eig, "kk_passivity": "chi'' >= 0 at the sampled frequencies"},
                 "measured_value": {
                     "f_peak_hz": f_peak,
                     "peak_absorbed_power_w": max(powers),
@@ -3347,7 +3351,10 @@ def run_g13_1(
                     "power_identity_rel_err": max_pow_id_err,
                     "max_block_residual": max(eig_res, max_fr_res),
                 },
-                "tolerance": {"peak_vs_eigen_rel": 1.0e-4, "block_residual": 1.0e-8},
+                "tolerance": {
+                    "peak_vs_eigen_rel": 1.0e-4, "block_residual": 1.0e-8,
+                    "power_identity_rel": 1.0e-5, "min_normalized_chi_diss_eig": -1.0e-8,
+                },
                 "passed": True,
                 "resolved_execution_lane": lane_fr,
                 "execution_receipt": {"eigenmodes": rec_eig, "frequency_response": rec_fr},
@@ -3356,7 +3363,7 @@ def run_g13_1(
         )
         print(
             f"  PASS G13.1b ({lane_fr}): f_peak vs f_eig err={peak_rel_err:.2e}, "
-            f"P_max={max(powers):.2e} W, KK_pow_err={max_pow_id_err:.2e}"
+            f"P_max={max(powers):.2e} W, power_identity_error={max_pow_id_err:.2e}"
         )
 
     if "cpu" in coupled_fr_by_dev and "gpu" in coupled_fr_by_dev:
