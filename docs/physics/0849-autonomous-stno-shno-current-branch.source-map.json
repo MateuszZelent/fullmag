@@ -86,10 +86,12 @@
         "symbol-037",
         "symbol-038",
         "symbol-039",
-        "symbol-040"
+        "symbol-040",
+        "sot-profile"
       ],
       "sources": [
         "cpp-helper",
+        "gilbert-torque-test",
         "native-cpp-kernel",
         "cpp-oracle-test",
         "material-ms-test",
@@ -240,6 +242,7 @@
       ],
       "sources": [
         "sot-helper",
+        "gilbert-torque-test",
         "sot-fem-kernel",
         "sot-cone-test",
         "native-sot-anchor",
@@ -500,7 +503,7 @@
     {
       "id": "symbol-034",
       "latex": "P",
-      "meaning": "Efektywność polaryzacji CPP",
+      "meaning": "Efektywna polaryzacja CPP, iloczyn obu współczynników referencji",
       "si_unit": "1"
     },
     {
@@ -684,6 +687,12 @@
       "path": "backends/fem/cpu/mfem/interactions/stt_slonczewski.cpp",
       "symbol": "add_slonczewski_stt_rhs_aos",
       "responsibility": "Istniejąca konwencja podpisanego prądu i mieszania damping-like/field-like CPP v2."
+    },
+    {
+      "id": "gilbert-torque-test",
+      "path": "packages/fullmag-py/tests/test_nonlinear_autonomous_oscillators.py",
+      "symbol": "test_signed_torques_match_implicit_gilbert_solve",
+      "responsibility": "Sprawdza podpisane momenty CPP i SOT względem niezależnego rozwiązania liniowego równania Gilberta."
     },
     {
       "id": "cpp-oracle-test",
@@ -1346,7 +1355,7 @@
         "default": "required",
         "si_unit": "1",
         "validation": "Dodatnia, skończona wartość.",
-        "meaning": "Efektywność $P$ w kątkowej funkcji Slonczewskiego.",
+        "meaning": "Efektywność mnożona przez parametr degree w celu wyznaczenia $P$.",
         "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
         "problem_ir": "None: offline analysis API, no simulation IR."
       },
@@ -1376,7 +1385,7 @@
         "default": "1.0",
         "si_unit": "1",
         "validation": "Dodatnia, skończona wartość.",
-        "meaning": "Mnożnik stopnia sprawności Slonczewskiego.",
+        "meaning": "Mnożnik efektywności polaryzacji w $P$, niezależny od składowej polowej.",
         "backend_support": "NumPy/SciPy reference CPU only; production FEM/FDM/GPU unsupported.",
         "problem_ir": "None: offline analysis API, no simulation IR."
       },

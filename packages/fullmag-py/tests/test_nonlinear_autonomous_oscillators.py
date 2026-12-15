@@ -380,6 +380,43 @@ def test_off_grid_certificate_separates_local_motion_and_conservative_power(azim
         )
 
 
+@pytest.mark.parametrize("current", [-5.0e9, 5.0e9])
+@pytest.mark.parametrize("source", ["cpp", "sot"])
+def test_signed_torques_match_implicit_gilbert_solve(current, source):
+    m = np.array([[0.6, 0.0, 0.8], [0.0, -0.8, 0.6]])
+    axis = np.array([2.0, -1.0, 2.0]) / 3.0
+    ms = np.array([MS, 0.6 * MS])
+    alpha = np.array([0.07, 0.03])
+    weights = np.array([0.75, 0.4])
+    if source == "cpp":
+        torque = SlonczewskiCPP(
+            ms, THICKNESS, axis, POLARIZATION, LAMBDA,
+            epsilon_prime=-0.08, degree=0.65, drive_weights=weights,
+        )
+    else:
+        torque = SpinHallSOT(
+            ms, THICKNESS, axis, damping_like_efficiency=0.21,
+            field_like_efficiency=-0.08, drive_weights=weights,
+        )
+
+    actual = torque(m, current, alpha, GAMMA0, np.array([0.0]))
+    for i, spin in enumerate(m):
+        # Build the unconverted torques, then invert I - alpha [m]x.
+        skew = np.cross(spin, np.eye(3)).T
+        dl = (spin @ axis) * spin - axis
+        fl = skew @ axis
+        rate = GAMMA0 * HBAR * current * weights[i] / (ELEMENTARY_CHARGE * MU0 * ms[i] * THICKNESS)
+        if source == "cpp":
+            g = 0.65 * POLARIZATION * LAMBDA**2 / (
+                LAMBDA**2 + 1.0 + (LAMBDA**2 - 1.0) * (spin @ axis)
+            )
+            raw = rate * (g * dl - 0.08 * fl)
+        else:
+            raw = 0.5 * rate * (-0.21 * dl - 0.08 * fl)
+        expected = np.linalg.solve(np.eye(3) - alpha[i] * skew, raw)
+        np.testing.assert_allclose(actual[i], expected, rtol=2e-14, atol=0.0)
+
+
 def test_cpp_drive_weights_are_elementwise_and_per_spin_alpha_is_accepted():
     torque = cpp_torque(drive_weights=[1.0, 0.0])
     m = np.array([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
