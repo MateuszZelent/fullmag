@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
@@ -203,6 +205,19 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertLess(gate_idx, verify_script_idx)
         self.assertLess(verify_script_idx, bind_tag_idx)
         self.assertLess(bind_tag_idx, gh_release_idx)
+
+    def test_public_release_contains_only_user_packages_and_their_checksums(self) -> None:
+        steps = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["publish-release"]["steps"]
+        publish = next(step for step in steps if step.get("name") == "Create GitHub Release")
+        base = "release-artifacts/fullmag-${{ needs.prepare-release.outputs.tag_name }}"
+        self.assertEqual(publish["with"]["files"].splitlines(), [
+            f"{base}-linux-x86_64.tar.gz",
+            f"{base}-windows-x86_64.zip",
+            "release-artifacts/SHA256SUMS",
+        ])
+        gate = next(step for step in steps if step.get("name") == "Verify FullMagValid Release Gate")
+        self.assertNotIn(">> SHA256SUMS", gate["run"])
+        self.assertNotIn("release-artifacts/release-qualification-", gate["run"])
 
     def test_version_tag_computation_format(self) -> None:
         prefix = "0.1.0"
