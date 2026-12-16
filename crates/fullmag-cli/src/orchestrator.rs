@@ -11682,7 +11682,21 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
         }
 
+        let stop_before_compute = || {
+            eprintln!("[fullmag] aborted by user during wait_for_solve");
+            crate::script_launch::mark_failure(crate::script_launch::ExitKind::Stopped);
+            live_workspace.push_log("system", "Aborted by user");
+            live_workspace.update(|state| {
+                state.session.status = "stopped".to_string();
+                state.run.status = "stopped".to_string();
+                set_live_state_status(&mut state.live_state, "stopped", Some(true));
+            });
+        };
         loop {
+            if crate::script_launch::stop_before_compute_requested() {
+                stop_before_compute();
+                return Ok(());
+            }
             if display_selection_handle.grid_refresh_command_refused() {
                 bail!("grid-only control receiver refused an unpinned command");
             }
@@ -12058,14 +12072,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     }
                 }
                 WaitForSolveCommandAction::Stop => {
-                    eprintln!("[fullmag] aborted by user during wait_for_solve");
-                    crate::script_launch::mark_failure(crate::script_launch::ExitKind::Stopped);
-                    live_workspace.push_log("system", "Aborted by user");
-                    live_workspace.update(|state| {
-                        state.session.status = "stopped".to_string();
-                        state.run.status = "stopped".to_string();
-                        set_live_state_status(&mut state.live_state, "stopped", Some(true));
-                    });
+                    stop_before_compute();
                     return Ok(());
                 }
                 WaitForSolveCommandAction::Ignore => {

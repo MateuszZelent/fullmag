@@ -63,7 +63,11 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path) -> 
     outcome = json.loads(receipt.read_text(encoding="utf-8"))["outcome"]
     if process.returncode != 130 or outcome["status"] != "cancelled":
         raise RuntimeError(f"Desktop script did not acknowledge Stop: {outcome}")
-    print("Verified the desktop script workspace, wait for Compute and Stop")
+    with socket.socket() as check:
+        check.settimeout(3)
+        if check.connect_ex(("127.0.0.1", port)) == 0:
+            raise RuntimeError("The cancelled script left its API running")
+    print("Verified the desktop script workspace, wait for Compute, Stop and API exit")
 
 
 def smoke(root: Path, example: Path) -> None:

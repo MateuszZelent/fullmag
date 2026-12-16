@@ -493,6 +493,11 @@ fn stage_now() -> Stage {
     with_report(|report| report.stage.unwrap_or(Stage::Starting)).unwrap_or(Stage::Starting)
 }
 
+/// Let the waiting loop unwind its ControlRoomGuard before returning exit 130.
+pub(crate) fn stop_before_compute_requested() -> bool {
+    with_report(|report| report.failure == Some(ExitKind::Stopped)).unwrap_or(false)
+}
+
 fn spawn_stop_watcher(stop_file: PathBuf) {
     let spawned = std::thread::Builder::new()
         .name("fullmag-stop-watch".to_string())
@@ -502,6 +507,18 @@ fn spawn_stop_watcher(stop_file: PathBuf) {
                 continue;
             }
             eprintln!("[fullmag] stop requested by the launching application");
+            if stage_now() == Stage::WaitingForSolve {
+                // process::exit skips destructors. In particular, Windows would
+                // keep the API child alive when the CLI is run without a job.
+                mark_failure(ExitKind::Stopped);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if FINALIZED.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(STOP_WATCH_INTERVAL);
+                }
+            }
             let outcome = classify_outcome(None, Some(ExitKind::Stopped), stage_now(), None, None);
             finalize(&outcome);
             std::process::exit(ExitKind::Stopped.code());
