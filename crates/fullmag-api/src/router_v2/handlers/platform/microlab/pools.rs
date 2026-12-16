@@ -504,7 +504,7 @@ pub(super) trait PoolControlDriver: Send + Sync + 'static {
         num_cpus: u32,
         memory_gb: u32,
         time_limit: &'a str,
-        request_id: &'a str,
+        request_id: Uuid,
     ) -> BoxFuture<'a, Result<u64, String>>;
 
     fn connect_worker<'a>(
@@ -559,6 +559,29 @@ impl ReqwestPoolControlDriver {
     }
 }
 
+fn worker_enqueue_body(
+    project_id: u64,
+    name: &str,
+    partition: Partition,
+    num_cpus: u32,
+    memory_gb: u32,
+    time_limit: &str,
+    request_id: Uuid,
+) -> serde_json::Value {
+    serde_json::json!({
+        "operation": "enqueue",
+        "project_id": project_id,
+        "name": name,
+        "mode": "remote-controlled",
+        "scripts": [],
+        "partition": partition,
+        "num_cpus": num_cpus,
+        "memory_gb": memory_gb,
+        "time_limit": time_limit,
+        "request_id": request_id.to_string(),
+    })
+}
+
 impl PoolControlDriver for ReqwestPoolControlDriver {
     fn enqueue_worker<'a>(
         &'a self,
@@ -569,22 +592,13 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
         num_cpus: u32,
         memory_gb: u32,
         time_limit: &'a str,
-        request_id: &'a str,
+        request_id: Uuid,
     ) -> BoxFuture<'a, Result<u64, String>> {
         Box::pin(async move {
             let client = self.microlab_client()?;
-            let body = serde_json::json!({
-                "operation": "enqueue",
-                "project_id": project_id,
-                "name": name,
-                "mode": "remote-controlled",
-                "scripts": ["worker.py"],
-                "partition": partition,
-                "num_cpus": num_cpus,
-                "memory_gb": memory_gb,
-                "time_limit": time_limit,
-                "request_id": request_id,
-            });
+            let body = worker_enqueue_body(
+                project_id, name, partition, num_cpus, memory_gb, time_limit, request_id,
+            );
             let resp = client
                 .post(QUEUE_URL)
                 .bearer_auth(access_token)
@@ -1367,7 +1381,7 @@ impl PoolManager {
             )
         };
 
-        let request_id = Uuid::new_v4().to_string();
+        let request_id = Uuid::new_v4();
         let task_id = match self
             .driver
             .enqueue_worker(
@@ -1378,7 +1392,7 @@ impl PoolManager {
                 num_cpus,
                 memory_gb,
                 &time_limit,
-                &request_id,
+                request_id,
             )
             .await
         {
@@ -2757,6 +2771,23 @@ mod tests {
     const TEST_CLI_TOKEN: &str = "A_valid_cli_token-123";
     const TEST_USER_ID: i64 = 17;
 
+    #[test]
+    fn interactive_worker_enqueue_preserves_uuid_and_has_no_headless_scripts() {
+        let id = Uuid::new_v4();
+        for (partition, wire_name) in [
+            (Partition::Proxima, "proxima"),
+            (Partition::ProximaCpu, "proxima-cpu"),
+            (Partition::Standard, "standard"),
+        ] {
+            let body = worker_enqueue_body(1, "test-engine", partition, 8, 32, "01:00:00", id);
+            assert_eq!(body["operation"], "enqueue");
+            assert_eq!(body["mode"], "remote-controlled");
+            assert_eq!(body["partition"], wire_name);
+            assert_eq!(body["scripts"], serde_json::json!([]));
+            assert_eq!(Uuid::parse_str(body["request_id"].as_str().unwrap()).unwrap(), id);
+        }
+    }
+
     struct MockPoolAuth;
 
     impl MicroLabAuthenticator for MockPoolAuth {
@@ -3171,7 +3202,7 @@ mod tests {
             _num_cpus: u32,
             _memory_gb: u32,
             _time_limit: &'a str,
-            _request_id: &'a str,
+            _request_id: Uuid,
         ) -> BoxFuture<'a, Result<u64, String>> {
             Box::pin(async move {
                 let idx = (self.next_task_id.fetch_add(1, Ordering::SeqCst) - 1000) as usize;
