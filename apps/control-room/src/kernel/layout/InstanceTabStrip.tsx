@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import { ChartSpline, ExternalLink, Globe, House, Plus, X } from "lucide-react";
 
 import { Button } from "@/shared/ui/Button";
@@ -172,6 +173,15 @@ export function InstanceTabStrip() {
     awaitingSession,
   });
 
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const activeTab = listRef.current?.querySelector<HTMLElement>(
+      '[role="tab"][data-state="active"]',
+    );
+    activeTab?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [value]);
+
   const selectTab = (next: string) => {
     const remoteId = next.startsWith(REMOTE_TAB_PREFIX) ? next.slice(REMOTE_TAB_PREFIX.length) : null;
     if (
@@ -221,7 +231,7 @@ export function InstanceTabStrip() {
       data-instance-tabs=""
     >
       <Tabs onValueChange={selectTab} value={value}>
-        <TabsList aria-label="Open sessions" className="fm-instance-tabs__list">
+        <TabsList aria-label="Open sessions" className="fm-instance-tabs__list" ref={listRef}>
           <TabsTrigger
             className="fm-instance-tabs__tab"
             data-tab-kind="home"
@@ -377,7 +387,7 @@ export function InstanceTabStrip() {
                 title={`${conn.label} — ${conn.baseUrl} (${conn.kind === "microlab" ? "MicroLab" : "Direct"} remote API)`}
                 value={`${REMOTE_TAB_PREFIX}${conn.id}`}
               >
-                <Globe aria-hidden="true" className="fm-instance-tabs__remote-icon" size={12} />
+                <Globe aria-hidden="true" className="fm-instance-tabs__remote-icon" size={13} />
                 <span className="fm-instance-tabs__name">{conn.label}</span>
                 <span className="fm-instance-tabs__remote-badge">
                   {conn.kind === "microlab" ? "MicroLab" : "Remote"}

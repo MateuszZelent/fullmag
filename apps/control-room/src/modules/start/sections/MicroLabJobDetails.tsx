@@ -50,19 +50,21 @@ export function JobTimeline({ job }: { job: Workload }) {
   if (!data) return null;
   return (
     <div className="fm-ml-timeline">
-      <Clock3 size={13} aria-hidden="true" />
-      <Timestamp label="Queued" date={data.created_at} />
-      <Timestamp label="Started" date={data.started_at} />
-      {!data.started_at && data.submitted_at && <Timestamp label="Submitted" date={data.submitted_at} />}
-      {job.phase === "Running" && (data.started_at || data.expires_at) &&
-        <Countdown start={data.started_at} end={data.expires_at} />}
-      {job.phase === "Running" && !data.expires_at && <span>Time left unavailable</span>}
-      <Timestamp label="Finished" date={data.finished_at} />
-      {data.exit_code != null && <span>Exit code <strong>{data.exit_code}</strong></span>}
-      {data.retry_count > 0 && <span>Retries <strong>{data.retry_count}</strong></span>}
-      <Timestamp label="Next retry" date={data.next_retry_at} />
-      {data.error_code && <span className="fm-ml-cause">{data.error_code.replaceAll("_", " ").toLowerCase()}</span>}
-      {job.phase === "Ended" && !job.slurm && <span>No Slurm ID</span>}
+      <Clock3 aria-hidden="true" className="fm-ml-timeline__icon" size={13} />
+      <div className="fm-ml-timeline__items">
+        <Timestamp label="Queued" date={data.created_at} />
+        <Timestamp label="Started" date={data.started_at} />
+        {!data.started_at && data.submitted_at && <Timestamp label="Submitted" date={data.submitted_at} />}
+        {job.phase === "Running" && (data.started_at || data.expires_at) &&
+          <Countdown start={data.started_at} end={data.expires_at} />}
+        {job.phase === "Running" && !data.expires_at && <span>Time left unavailable</span>}
+        <Timestamp label="Finished" date={data.finished_at} />
+        {data.exit_code != null && <span>Exit code <strong>{data.exit_code}</strong></span>}
+        {data.retry_count > 0 && <span>Retries <strong>{data.retry_count}</strong></span>}
+        <Timestamp label="Next retry" date={data.next_retry_at} />
+        {data.error_code && <span className="fm-ml-cause">{data.error_code.replaceAll("_", " ").toLowerCase()}</span>}
+        {job.phase === "Ended" && !job.slurm && <span>No Slurm ID</span>}
+      </div>
     </div>
   );
 }

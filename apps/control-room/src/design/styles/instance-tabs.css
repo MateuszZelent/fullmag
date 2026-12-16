@@ -3,7 +3,10 @@
    page backdrop whose active tab fuses seamlessly into the rounded glass
    header card below it. */
 .fm-instance-tabs {
+  --fm-instance-tab-height: 32px;
+  --fm-tab-flare: 10px;
   --fm-chrome-tab-surface: var(--fm-bg-panel-raised);
+  --fm-chrome-tab-border: color-mix(in srgb, var(--fm-text-primary) 15%, var(--fm-chrome-tab-surface));
   position: relative;
   z-index: 2;
   display: flex;
@@ -15,8 +18,9 @@
   padding: var(--fm-space-1-5) calc(var(--fm-space-1) + var(--fm-radius-section)) 0;
 }
 
-/* Overlap the header card's top 1px hairline border + 1px inner glass highlight
-   directly beneath the strip so the active tab fuses seamlessly into the card. */
+/* Overlap the header card's top 1px hairline border + 1px inner highlight
+   directly beneath the strip so the active tab and its concave flares fuse
+   seamlessly into the card. */
 .fm-instance-tabs:has(+ .fm-instance-stage) {
   margin-bottom: -2px;
 }
@@ -81,13 +85,17 @@
   > .fm-instance-tabs .fm-instance-tabs__list {
   align-items: center;
   padding-inline: 0;
+  padding-bottom: 0;
   scroll-padding-inline: 0;
 }
 
 .fm-workspace-frame[data-workspace-fullscreen="true"]:has(.fm-workspace-shell > .fm-workspace-body):not(:has(.fm-workspace-shell > .fm-home-overlay))
-  > .fm-instance-tabs .fm-instance-tabs__tab {
+  > .fm-instance-tabs .fm-instance-tabs__list > .fm-instance-tabs__tab,
+.fm-workspace-frame[data-workspace-fullscreen="true"]:has(.fm-workspace-shell > .fm-workspace-body):not(:has(.fm-workspace-shell > .fm-home-overlay))
+  > .fm-instance-tabs .fm-instance-tabs__item {
   height: var(--fm-control-height-compact);
   min-height: var(--fm-control-height-compact);
+  padding-bottom: 0;
   border-radius: var(--fm-radius-pill);
   border-bottom: 1px solid transparent;
 }
@@ -96,8 +104,10 @@
   > .fm-instance-tabs .fm-instance-tabs__list > .fm-instance-tabs__tab[data-state="active"]:not(:disabled),
 .fm-workspace-frame[data-workspace-fullscreen="true"]:has(.fm-workspace-shell > .fm-workspace-body):not(:has(.fm-workspace-shell > .fm-home-overlay))
   > .fm-instance-tabs .fm-instance-tabs__item:has(> .fm-instance-tabs__tab[data-state="active"]) {
+  padding-bottom: 0;
   border-radius: var(--fm-radius-pill);
   border-bottom: 1px solid var(--fm-glass-line);
+  box-shadow: inset 0 1px 0 var(--fm-glass-highlight);
 }
 
 .fm-workspace-frame[data-workspace-fullscreen="true"]:has(.fm-workspace-shell > .fm-workspace-body):not(:has(.fm-workspace-shell > .fm-home-overlay))
@@ -111,15 +121,17 @@
   display: none;
 }
 
-/* Horizontal strip with 10px side padding so the active tab's 10px concave
-   Chrome corner flares never clip at the scrollport edge. */
+/* Horizontal strip with side padding equal to the flare width so active
+   concave corners never clip at the scrollport edge. */
 .fm-instance-tabs__list {
   display: flex;
   align-items: flex-end;
   gap: var(--fm-space-1);
   min-height: 0;
-  padding-inline: 10px;
-  scroll-padding-inline: 10px;
+  padding-inline: var(--fm-tab-flare);
+  padding-bottom: 1px;
+  scroll-padding-inline: var(--fm-tab-flare);
+  scroll-snap-type: inline proximity;
   overflow-x: auto;
   overflow-y: hidden;
   border-bottom: 0;
@@ -130,53 +142,70 @@
   display: none;
 }
 
-.fm-instance-tabs__item {
+/* Uniform 32px outer chrome box for both direct tabs (Home, local session,
+   preview) and wrapped tabs (Analyze, peer instance, remote). Inactive tabs
+   sit cleanly above the header card border (border-bottom: 3px transparent +
+   padding-box background) so hovering never touches the header border. */
+.fm-instance-tabs__item,
+.fm-instance-tabs__list > .fm-instance-tabs__tab {
   position: relative;
-  display: flex;
+  box-sizing: border-box;
   flex: none;
-  align-items: center;
+  height: var(--fm-instance-tab-height);
+  min-height: var(--fm-instance-tab-height);
   border: 1px solid transparent;
-  border-bottom: 0;
-  border-radius: var(--fm-radius-field) var(--fm-radius-field) 0 0;
+  border-bottom: 3px solid transparent;
+  border-radius: var(--fm-radius-field);
   background: transparent;
-  transition: background-color var(--fm-duration-micro) var(--fm-ease-out-soft);
+  background-clip: padding-box;
+  scroll-snap-align: start;
+  transition:
+    background-color var(--fm-duration-micro) var(--fm-ease-out-soft),
+    border-color var(--fm-duration-micro) var(--fm-ease-out-soft),
+    color var(--fm-duration-micro) var(--fm-ease-out-soft);
 }
 
-.fm-instance-tabs__item:hover:not(:has(> .fm-instance-tabs__tab[data-state="active"])) {
-  background: color-mix(in srgb, var(--fm-glass-strong) 48%, transparent);
+.fm-instance-tabs__item {
+  display: flex;
+  align-items: center;
+  max-width: 264px;
 }
 
-.fm-instance-tabs__tab {
-  position: relative;
+.fm-instance-tabs__list > .fm-instance-tabs__tab {
   gap: var(--fm-space-1-5);
-  height: 31px;
-  min-height: 31px;
   max-width: 240px;
   padding-inline: var(--fm-space-3);
-  border: 1px solid transparent;
-  border-bottom: 0;
-  border-radius: var(--fm-radius-field) var(--fm-radius-field) 0 0;
+  box-shadow: none;
+  color: var(--fm-text-muted);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+}
+
+.fm-instance-tabs__item:hover:not(:has(> .fm-instance-tabs__tab[data-state="active"])),
+.fm-instance-tabs__list > .fm-instance-tabs__tab:hover:not([data-state="active"]) {
+  background: color-mix(in oklab, var(--fm-text-primary) 7%, transparent);
+  color: var(--fm-text-primary);
+}
+
+/* Paired tab trigger + close button share the outer Chrome tab shell. */
+.fm-instance-tabs__item .fm-instance-tabs__tab {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  gap: var(--fm-space-1-5);
+  border: 0;
+  border-radius: var(--fm-radius-field) 0 0 var(--fm-radius-field);
   background: transparent;
   box-shadow: none;
   color: var(--fm-text-muted);
   font-size: var(--fm-font-size-xs);
   font-weight: var(--fm-font-weight-medium);
-  transition:
-    background-color var(--fm-duration-micro) var(--fm-ease-out-soft),
-    color var(--fm-duration-micro) var(--fm-ease-out-soft);
+  padding-inline: var(--fm-space-3) var(--fm-space-1);
 }
 
-.fm-instance-tabs__list > .fm-instance-tabs__tab:hover:not([data-state="active"]) {
-  background: color-mix(in srgb, var(--fm-glass-strong) 48%, transparent);
+.fm-instance-tabs__item:hover:not(:has(> .fm-instance-tabs__tab[data-state="active"])) .fm-instance-tabs__tab {
   color: var(--fm-text-primary);
-}
-
-/* Paired instance tab + close button share the outer Chrome tab shell. */
-.fm-instance-tabs__item .fm-instance-tabs__tab {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  padding-inline: var(--fm-space-3) var(--fm-space-1-5);
 }
 
 .fm-instance-tabs__item .fm-instance-tabs__tab:hover:not(:disabled) {
@@ -191,63 +220,71 @@
   font-weight: var(--fm-font-weight-medium);
 }
 
-/* Active Chrome tab: rises out of the rounded header card with matching border,
-   surface fill, inner highlight and smooth concave bottom corner flares.
-   Font weight and box metrics stay identical to inactive tabs so switching
-   never shifts adjacent tabs. */
+/* Active Chrome tab: swaps the 3px transparent bottom gap for 3px bottom
+   padding so label metrics stay pixel-locked while extending cleanly over
+   the header card's 1px top border + 1px inner highlight. */
 .fm-instance-tabs__list > .fm-instance-tabs__tab[data-state="active"]:not(:disabled),
 .fm-instance-tabs__item:has(> .fm-instance-tabs__tab[data-state="active"]) {
   z-index: 2;
-  border-color: var(--fm-glass-line);
+  padding-bottom: 3px;
+  border-color: var(--fm-chrome-tab-border);
   border-bottom: 0;
+  border-radius: var(--fm-radius-field) var(--fm-radius-field) 0 0;
   background: var(--fm-chrome-tab-surface);
-  box-shadow: inset 0 1px 0 var(--fm-glass-highlight);
+  background-clip: border-box;
+  box-shadow:
+    inset 0 1px 0 var(--fm-glass-highlight),
+    0 1px 0 0 var(--fm-chrome-tab-surface);
   color: var(--fm-text-primary);
   font-weight: var(--fm-font-weight-medium);
 }
 
+/* Vector concave bottom corner flares (border-radius + box-shadow + clip-path):
+   crisp 1px border arc that meets both the tab side border and the header card
+   top border seamlessly with zero vertical seam or gradient blur. */
 .fm-instance-tabs__list > .fm-instance-tabs__tab[data-state="active"]::before,
 .fm-instance-tabs__list > .fm-instance-tabs__tab[data-state="active"]::after,
 .fm-instance-tabs__item:has(> .fm-instance-tabs__tab[data-state="active"])::before,
 .fm-instance-tabs__item:has(> .fm-instance-tabs__tab[data-state="active"])::after {
   position: absolute;
-  bottom: 1px;
-  width: 10px;
-  height: 10px;
+  bottom: 0;
+  width: calc(var(--fm-tab-flare) + 2px);
+  height: calc(var(--fm-tab-flare) + 2px);
+  border: 1px solid var(--fm-chrome-tab-border);
   pointer-events: none;
   content: "";
 }
 
 .fm-instance-tabs__list > .fm-instance-tabs__tab[data-state="active"]::before,
 .fm-instance-tabs__item:has(> .fm-instance-tabs__tab[data-state="active"])::before {
-  left: -10px;
-  background: radial-gradient(
-    circle at 0 0,
-    transparent 8.5px,
-    var(--fm-glass-line) 9px,
-    var(--fm-glass-line) 9.8px,
-    var(--fm-chrome-tab-surface) 10.2px
-  );
+  left: calc(-1 * (var(--fm-tab-flare) + 2px));
+  border-bottom-right-radius: var(--fm-tab-flare);
+  box-shadow: 6px 6px 0 5px var(--fm-chrome-tab-surface);
+  clip-path: inset(2px 0 0 2px);
 }
 
 .fm-instance-tabs__list > .fm-instance-tabs__tab[data-state="active"]::after,
 .fm-instance-tabs__item:has(> .fm-instance-tabs__tab[data-state="active"])::after {
-  right: -10px;
-  background: radial-gradient(
-    circle at 100% 0,
-    transparent 8.5px,
-    var(--fm-glass-line) 9px,
-    var(--fm-glass-line) 9.8px,
-    var(--fm-chrome-tab-surface) 10.2px
-  );
+  right: calc(-1 * (var(--fm-tab-flare) + 2px));
+  border-bottom-left-radius: var(--fm-tab-flare);
+  box-shadow: -6px 6px 0 5px var(--fm-chrome-tab-surface);
+  clip-path: inset(2px 2px 0 0);
 }
 
 .fm-instance-tabs__close {
-  width: 22px;
-  height: 22px;
   flex: none;
-  margin-inline: 0 var(--fm-space-1-5);
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  margin-inline: 0 var(--fm-space-1);
   border-radius: var(--fm-radius-pill);
+  color: var(--fm-text-muted);
+}
+
+.fm-instance-tabs__close:hover:not(:disabled) {
+  color: var(--fm-text-primary);
 }
 
 .fm-instance-tabs__analyze-icon {
@@ -266,7 +303,6 @@
   min-width: 26px;
   min-height: 26px;
   margin-inline-start: var(--fm-space-1);
-  margin-block-end: 3px;
   border-radius: var(--fm-radius-pill);
   color: var(--fm-text-muted);
 }
@@ -276,6 +312,7 @@
 }
 
 .fm-instance-tabs__name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -323,14 +360,22 @@
   color: var(--fm-text-muted);
 }
 
-.fm-instance-tabs__item[data-remote-tab="true"] {
-  border-top: 2px solid #14b8a6;
-  background: color-mix(in srgb, #14b8a6 10%, transparent);
+/* Remote tab: uniform height and resting surface; subtle teal tint on hover
+   and an upper-edge teal sheen when active that fades to 100% pure
+   --fm-chrome-tab-surface above the 10px concave flares for a seamless join. */
+.fm-instance-tabs__item[data-remote-tab="true"]:hover:not(:has(> .fm-instance-tabs__tab[data-state="active"])) {
+  background: color-mix(in oklab, var(--fm-live) 11%, transparent);
 }
 
 .fm-instance-tabs__item[data-remote-tab="true"]:has(> .fm-instance-tabs__tab[data-state="active"]) {
-  border-top-color: #2dd4bf;
-  background: color-mix(in srgb, #14b8a6 18%, var(--fm-chrome-tab-surface));
+  background: linear-gradient(
+    to bottom,
+    color-mix(in oklab, var(--fm-live) 13%, var(--fm-chrome-tab-surface)) 0%,
+    var(--fm-chrome-tab-surface) 58%
+  );
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklab, var(--fm-live) 48%, var(--fm-glass-highlight)),
+    0 1px 0 0 var(--fm-chrome-tab-surface);
 }
 
 .fm-instance-tabs__remote-icon {
@@ -339,23 +384,30 @@
 }
 
 .fm-instance-tabs__remote-badge {
+  display: inline-flex;
   flex: none;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, #14b8a6 22%, transparent);
+  align-items: center;
+  height: var(--fm-chip-height);
+  padding-inline: var(--fm-space-1-5);
+  border: 1px solid color-mix(in oklab, var(--fm-live) 30%, transparent);
+  border-radius: var(--fm-radius-pill);
+  background: color-mix(in oklab, var(--fm-live) 14%, transparent);
   color: var(--fm-teal-text);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  font-size: var(--fm-font-size-2xs);
+  font-weight: var(--fm-font-weight-semibold);
+  letter-spacing: 0.03em;
+  line-height: 1;
   text-transform: uppercase;
 }
 
 .fm-instance-tabs__add-remote {
   flex: none;
-  margin-left: 4px;
-  height: 24px;
-  padding: 0 8px;
-  font-size: 11px;
+  height: 26px;
+  min-height: 26px;
+  margin-left: var(--fm-space-1);
+  padding-inline: var(--fm-space-2);
+  border-radius: var(--fm-radius-pill);
+  font-size: var(--fm-font-size-xs);
   color: var(--fm-teal-text);
 }
 
@@ -363,9 +415,33 @@
   color: var(--fm-text-primary);
 }
 
+/* Rounded glass surface for remote lobby, connecting, and error states so
+   an active remote tab fuses directly into the card below it without a gap. */
+.fm-remote-lobby-surface {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  margin: 0 var(--fm-space-1) var(--fm-space-1);
+  overflow: hidden;
+  border: 1px solid var(--fm-glass-line);
+  border-radius: var(--fm-radius-section);
+  background: var(--fm-glass-strong);
+  box-shadow: inset 0 1px 0 var(--fm-glass-highlight);
+  -webkit-backdrop-filter: var(--fm-glass-backdrop);
+  backdrop-filter: var(--fm-glass-backdrop);
+}
+
 @media (prefers-reduced-transparency: reduce) {
   .fm-instance-tabs {
     --fm-chrome-tab-surface: var(--fm-bg-panel);
+  }
+
+  .fm-remote-lobby-surface {
+    background: var(--fm-bg-panel);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }
 

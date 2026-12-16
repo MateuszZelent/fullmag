@@ -70,6 +70,8 @@ import { DiagnosticRecorderDialog } from "./diagnostic-recorder/DiagnosticRecord
 import { useHomeViewOpen } from "./homeView";
 import { NewProblemDialog, useNewProblemRequest } from "./NewProblemDialog";
 import { ReadinessHelperHeaderControl } from "./ReadinessHelperDialog";
+import { RemoteConnectionControl } from "./RemoteConnectionDialog";
+import { useActiveRemoteConnection } from "../remote/RemoteBackendContext";
 import { WorkspaceFullscreenButton } from "./WorkspaceFullscreenButton";
 
 const THEME_COMMAND_PREFERENCE: Record<string, ThemePreference> = {
@@ -587,6 +589,7 @@ function NoSessionAppMenuBar({
 }) {
   const kernel = useKernel();
   const { preference, setTheme } = useTheme();
+  const activeRemoteConnection = useActiveRemoteConnection();
   const homeOpen = useHomeViewOpen();
   const activeAnalyzeTab = useActiveAnalyzeSessionTab();
   const project = useProjectDocumentSnapshot();
@@ -661,6 +664,9 @@ function NoSessionAppMenuBar({
         isCommandDisabled={isCommandDisabled}
         onCommand={runCommand}
       />
+      {activeRemoteConnection ? (
+        <RemoteConnectionControl connection={activeRemoteConnection} variant="header" />
+      ) : null}
       <button
         className="fm-header__search"
         disabled={isCommandDisabled("workspace.command-palette")}
@@ -694,6 +700,7 @@ function NoSessionAppMenuBar({
 function SessionAppMenuBar() {
   const kernel = useKernel();
   const { preference, setTheme } = useTheme();
+  const activeRemoteConnection = useActiveRemoteConnection();
   const sessionIdentity = useSessionResourceIdentity();
   const sessionScopeKey = sessionRequestScopeKey(sessionIdentity);
   const [dialogState, dispatchDialogState] = useReducer(
@@ -810,6 +817,9 @@ function SessionAppMenuBar() {
         isCommandDisabled={isCommandDisabled}
         onCommand={runCommand}
       />
+      {activeRemoteConnection ? (
+        <RemoteConnectionControl connection={activeRemoteConnection} variant="header" />
+      ) : null}
 
       {/* Home shows neither document edits nor simulation transport. */}
       {homeOpen ? null : (

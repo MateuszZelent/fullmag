@@ -78,6 +78,8 @@ Transport globalny korzysta z jednego renderera dla stanu z sesją i bez niej. P
 
 Przycisk zamknięcia obcej instancji ma własne pole co najmniej 24 px i nie nachodzi na nazwę lub port karty. Delete na karcie zamyka wyłącznie kartę, bez Stop; focus wraca do sąsiedniej karty lub Home. Przewijanie listy jest widoczne.
 
+Aktywna karta zdalnego backendu (`remote`) nie renderuje pośredniego paska informacyjnego pomiędzy paskiem kart instancji a kartą nagłówka `app-menu`. Zamiast tego szczegóły i akcje połączenia zdalnego (adres endpointu z kopiowaniem i otwarciem linku, tryb uwierzytelniania, aktywna sesja lub projekt, powrót do lobby zdalnych sesji oraz `Disconnect`) są dostępne z dedykowanego przycisku połączenia zdalnego obok menu `Help` w głównym pasku aplikacji (oraz w nagłówku lobby zdalnego), który otwiera dedykowane okno modalne połączenia zdalnego.
+
 ## 2. Workspace Contexts
 
 Top-level contexts are:
