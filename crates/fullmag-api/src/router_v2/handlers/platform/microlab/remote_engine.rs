@@ -1496,8 +1496,8 @@ impl HybridEngineCoordinator {
         }
 
         let time_limit = minutes_to_slurm_hms(req.duration_minutes);
-        let reservation_id = Uuid::new_v4().to_string();
-        let request_id = format!("res-{}", &reservation_id[..8]);
+        let request_id = Uuid::new_v4();
+        let reservation_id = request_id.to_string();
         let worker_name = format!(
             "{}-engine",
             sanitize_worker_label(name)
@@ -1522,7 +1522,7 @@ impl HybridEngineCoordinator {
                 req.num_cpus,
                 req.memory_gb,
                 &time_limit,
-                &request_id,
+                request_id,
             )
             .await
             .map_err(|err| {
@@ -2929,7 +2929,7 @@ impl HybridEngineCoordinator {
             None,
         );
 
-        let request_id = format!("pc-{}", &Uuid::new_v4().to_string()[..8]);
+        let request_id = Uuid::new_v4();
         let worker_name = format!(
             "pc-{}-{}",
             sanitize_worker_label(&stage.stage_kind),
@@ -2945,7 +2945,7 @@ impl HybridEngineCoordinator {
                 policy.pcss_defaults.num_cpus,
                 policy.pcss_defaults.memory_gb,
                 &policy.pcss_defaults.per_compute_time_limit,
-                &request_id,
+                request_id,
             )
             .await?;
 
@@ -3739,7 +3739,7 @@ mod tests {
             _num_cpus: u32,
             _memory_gb: u32,
             _time_limit: &'a str,
-            _request_id: &'a str,
+            _request_id: Uuid,
         ) -> super::super::BoxFuture<'a, Result<u64, String>> {
             let id = self.next_task_id.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { Ok(id) })
