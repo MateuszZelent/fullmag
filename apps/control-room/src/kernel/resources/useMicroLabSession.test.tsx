@@ -8,6 +8,8 @@ import type { MicroLabWorkspaceResource } from "../api/apiTypes";
 import { microLabModule } from "../remote/microLabModule";
 import { toastStore } from "@/shared/ui/toastStore";
 
+import { MicroLabResume } from "./microLabResume";
+
 import {
   useMicroLabWorkspace,
   useRestoreMicroLab,
@@ -269,6 +271,31 @@ describe("useMicroLabSession resilience, pause, host token vault, and toast aler
     });
   });
 
+  it("does not restore a saved local handle when shared auto sign-in is disabled", async () => {
+    api.device.mockResolvedValue({
+      available: true,
+      host_token_saved: true,
+      can_resume: true,
+      preferences: {
+        module_enabled: true,
+        remember_on_host: true,
+        auto_sign_in: false,
+        profile_revision: "a".repeat(32),
+      },
+    });
+    const forget = vi.spyOn(MicroLabResume.prototype, "forget").mockResolvedValue();
+    await act(async () => root.render(<Probe restore />));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latest.device?.preferences?.auto_sign_in).toBe(false);
+    expect(api.check).not.toHaveBeenCalled();
+    expect(api.deviceLogin).not.toHaveBeenCalled();
+    expect(api.signOut).not.toHaveBeenCalled();
+    expect(forget).toHaveBeenCalledWith(true);
+  });
+
   it("silently ignores AbortError on deviceLogin and supports explicit host token resume and forget", async () => {
     api.deviceLogin.mockRejectedValueOnce(new DOMException("Aborted", "AbortError"));
     await act(async () => root.render(<Probe restore />));
@@ -288,6 +315,11 @@ describe("useMicroLabSession resilience, pause, host token vault, and toast aler
     expect(api.deviceLogin).toHaveBeenLastCalledWith({ explicit: true });
     expect(latest.account?.username).toBe("marie");
 
+    api.device.mockResolvedValueOnce({
+      available: true,
+      host_token_saved: false,
+      can_resume: false,
+    });
     await act(async () => {
       await latest.forgetHostToken();
     });

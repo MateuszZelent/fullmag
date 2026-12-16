@@ -19,6 +19,7 @@ function Read-MicroLabProfile {
         signed_out = $false
         auto_sign_in = $true
         auth_revision = [guid]::Empty.ToString('N')
+        account_id = ''
         token = ''
     }
     if (![IO.File]::Exists($file)) { return $profileData }
@@ -37,9 +38,13 @@ function Read-MicroLabProfile {
         return $profileData
     }
     $p = ConvertFrom-Json -InputObject $value
+    if ($p.PSObject.Properties.Name -notcontains 'account_id') {
+        $p | Add-Member -NotePropertyName account_id -NotePropertyValue ''
+    }
     if ($p.version -ne 1 -or $p.revision -cnotmatch '\A[0-9a-f]{32}\z' -or
         $p.enabled -isnot [bool] -or $p.remember -isnot [bool] -or $p.signed_out -isnot [bool] -or
         $p.auto_sign_in -isnot [bool] -or $p.auth_revision -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $p.account_id -isnot [string] -or ($p.account_id -and $p.account_id -cnotmatch '\A[1-9][0-9]{0,18}\z') -or
         $p.token -isnot [string] -or ($p.token -and ($p.token -cnotmatch $format -or !$p.remember))) {
         throw 'Invalid profile'
     }
@@ -74,10 +79,13 @@ function Invoke-MicroLabRequest($request) {
         'load' {}
         'save' {
             if ($request.token -isnot [string] -or $request.token -cnotmatch $format) { throw 'Invalid token' }
-            if ($p.token -cne $request.token) {
+            $accountId = if ($null -eq $request.account_id) { '' } else { $request.account_id }
+            if ($accountId -isnot [string] -or ($accountId -and $accountId -cnotmatch '\A[1-9][0-9]{0,18}\z')) { throw 'Invalid account' }
+            if ($p.token -cne $request.token -or $p.account_id -cne $accountId) {
                 $p.auth_revision = [guid]::NewGuid().ToString('N')
             }
             $p.token = $request.token
+            $p.account_id = $accountId
             $p.enabled = $true
             $p.remember = $true
             $p.signed_out = $false
@@ -90,6 +98,7 @@ function Invoke-MicroLabRequest($request) {
             $p.signed_out = $true
             $p.auth_revision = [guid]::NewGuid().ToString('N')
             $p.token = ''
+            $p.account_id = ''
             $write = $true
         }
         'configure' {
@@ -100,7 +109,10 @@ function Invoke-MicroLabRequest($request) {
             $p.enabled = $request.enabled
             $p.remember = $request.remember
             $p.auto_sign_in = $request.auto_sign_in
-            if (!$p.remember) { $p.token = '' }
+            if (!$p.remember) {
+                $p.token = ''
+                $p.account_id = ''
+            }
         }
         'unlock' {
             if (!$p.enabled -or !$p.token -or !$request.revision) { throw 'No saved account' }
@@ -114,6 +126,7 @@ function Invoke-MicroLabRequest($request) {
         }
         'forget' {
             $p.token = ''
+            $p.account_id = ''
             $p.remember = $false
             $p.signed_out = $true
             $p.auth_revision = [guid]::NewGuid().ToString('N')

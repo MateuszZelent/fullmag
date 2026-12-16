@@ -1219,11 +1219,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Check whether encrypted MicroLab host token persistence and 1-click resume are available for this local loopback UI */
+        /** Read safe shared MicroLab profile preferences and local resume status for this loopback UI */
         get: operations["platform_get_platform_microlab_device"];
-        put?: never;
+        /** Update shared encrypted MicroLab preferences with compare-and-swap */
+        put: operations["platform_put_platform_microlab_device"];
         post?: never;
-        /** Delete any encrypted MicroLab CLI token and /dev/shm grant saved on this local host */
+        /** Forget the shared encrypted MicroLab CLI token and invalidate saved sessions */
         delete: operations["platform_delete_platform_microlab_device"];
         options?: never;
         head?: never;
@@ -1309,9 +1310,9 @@ export interface paths {
         /** Check the current MicroLab identity and access */
         get: operations["platform_get_platform_microlab_session"];
         put?: never;
-        /** Sign in to MicroLab with a CLI token or resume a saved local host login */
+        /** Sign in to MicroLab with a CLI token or resume the shared local Windows-user profile */
         post: operations["platform_post_platform_microlab_session"];
-        /** Discard the Fullmag session and optionally remove any saved encrypted host CLI token */
+        /** Sign out of the shared local MicroLab profile and optionally forget its saved token */
         delete: operations["platform_delete_platform_microlab_session"];
         options?: never;
         head?: never;
@@ -32370,7 +32371,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Local loopback host vault capability and saved-token status */
+            /** @description Safe local profile preferences and saved-token status; credential contents are never returned */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -32380,6 +32381,12 @@ export interface operations {
                         available: boolean;
                         can_resume: boolean;
                         host_token_saved: boolean;
+                        preferences?: {
+                            auto_sign_in: boolean;
+                            module_enabled: boolean;
+                            profile_revision: string;
+                            remember_on_host: boolean;
+                        };
                     };
                 };
             };
@@ -32388,6 +32395,92 @@ export interface operations {
                 headers: {
                     /** @description Authentication challenge scheme */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_put_platform_microlab_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    auto_sign_in: boolean;
+                    module_enabled: boolean;
+                    profile_revision: string;
+                    remember_on_host: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Updated safe profile preferences */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        available: boolean;
+                        can_resume: boolean;
+                        host_token_saved: boolean;
+                        preferences?: {
+                            auto_sign_in: boolean;
+                            module_enabled: boolean;
+                            profile_revision: string;
+                            remember_on_host: boolean;
+                        };
+                    };
+                };
+            };
+            /** @description Invalid preference update */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Preference updates require a same-origin local loopback Fullmag UI */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The shared profile changed since it was read */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The shared Windows-user profile helper is unavailable */
+            503: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -32405,7 +32498,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Saved host token and container session grant cleared */
+            /** @description Shared saved token removed and authentication generation invalidated across local builds */
             204: {
                 headers: {
                     [name: string]: unknown;
@@ -33026,12 +33119,12 @@ export interface operations {
                 "application/json": {
                     /** Format: password */
                     cli_token: string;
-                    /** @description Encrypt and store the CLI token in the local host vault for 1-click and automatic local resumption. */
+                    /** @description Encrypt and store the CLI token in the shared Windows-user profile for 1-click and automatic local resumption. False clears any older saved token. */
                     remember_on_host?: boolean;
                 } | {
                     /** @enum {boolean} */
                     device_login: true;
-                    /** @description When true, overrides the current runtime sign-out tombstone for explicit 1-click resume. */
+                    /** @description When true, allows this local UI to explicitly resume the saved profile after sign-out. */
                     explicit?: boolean;
                 };
             };
@@ -33047,6 +33140,7 @@ export interface operations {
                         /** Format: int64 */
                         expires_at_ms: number;
                         host_token_saved: boolean;
+                        profile_revision?: string;
                         /** Format: uuid */
                         session_handle: string;
                         /** Format: int64 */
@@ -33120,7 +33214,7 @@ export interface operations {
     platform_delete_platform_microlab_session: {
         parameters: {
             query?: {
-                /** @description When true on a local loopback origin, also deletes cli-token-v1.enc and the /dev/shm grant. */
+                /** @description When true on a local loopback origin, also removes the shared encrypted token. Sign-out invalidates sessions in other local builds. */
                 forget_host?: boolean;
             };
             header?: {
@@ -33132,7 +33226,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Session discarded */
+            /** @description Session discarded and the shared authentication generation rotated when available */
             204: {
                 headers: {
                     [name: string]: unknown;

@@ -1,7 +1,7 @@
 {
   "post": {
     "tags": ["platform"],
-    "summary": "Sign in to MicroLab with a CLI token or resume a saved local host login",
+    "summary": "Sign in to MicroLab with a CLI token or resume the shared local Windows-user profile",
     "requestBody": {
       "required": true,
       "content": {
@@ -21,7 +21,7 @@
                   },
                   "remember_on_host": {
                     "type": "boolean",
-                    "description": "Encrypt and store the CLI token in the local host vault for 1-click and automatic local resumption."
+                    "description": "Encrypt and store the CLI token in the shared Windows-user profile for 1-click and automatic local resumption. False clears any older saved token."
                   }
                 }
               },
@@ -33,7 +33,7 @@
                   "device_login": { "type": "boolean", "enum": [true] },
                   "explicit": {
                     "type": "boolean",
-                    "description": "When true, overrides the current runtime sign-out tombstone for explicit 1-click resume."
+                    "description": "When true, allows this local UI to explicitly resume the saved profile after sign-out."
                   }
                 }
               }
@@ -55,7 +55,8 @@
                 "username": { "type": "string" },
                 "expires_at_ms": { "type": "integer", "format": "int64" },
                 "session_handle": { "type": "string", "format": "uuid" },
-                "host_token_saved": { "type": "boolean" }
+                "host_token_saved": { "type": "boolean" },
+                "profile_revision": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
               }
             }
           }
@@ -111,7 +112,7 @@
   },
   "delete": {
     "tags": ["platform"],
-    "summary": "Discard the Fullmag session and optionally remove any saved encrypted host CLI token",
+    "summary": "Sign out of the shared local MicroLab profile and optionally forget its saved token",
     "parameters": [
       {
         "name": "x-fullmag-microlab-session",
@@ -124,12 +125,12 @@
         "name": "forget_host",
         "in": "query",
         "required": false,
-        "description": "When true on a local loopback origin, also deletes cli-token-v1.enc and the /dev/shm grant.",
+        "description": "When true on a local loopback origin, also removes the shared encrypted token. Sign-out invalidates sessions in other local builds.",
         "schema": { "type": "boolean" }
       }
     ],
     "responses": {
-      "204": { "description": "Session discarded" },
+      "204": { "description": "Session discarded and the shared authentication generation rotated when available" },
       "401": { "description": "Missing or rejected credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
       "403": { "description": "Host token operations require a local loopback Fullmag session" }
     }

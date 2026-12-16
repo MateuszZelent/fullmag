@@ -25,6 +25,7 @@ const VAULT_MAGIC: &[u8; 8] = b"FMMLV1\0\x01";
 const HOST_KEY_FILE: &str = "host.key";
 const TOKEN_VAULT_FILE: &str = "cli-token-v1.enc";
 const DEFAULT_SHM_GRANT_PATH: &str = "/dev/shm/fullmag-microlab-v1.json";
+const DEFAULT_PROFILE_SOCKET_PATH: &str = "/dev/shm/fullmag-profile.sock";
 const HOST_KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 16;
 const PADDED_PLAINTEXT_LEN: usize = 2 + super::MAX_CLI_TOKEN_BYTES; // 514 bytes
@@ -43,12 +44,15 @@ pub(super) struct DeviceStatusResponse {
     pub(super) available: bool,
     pub(super) host_token_saved: bool,
     pub(super) can_resume: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) preferences: Option<super::profile::Preferences>,
 }
 
 #[derive(Clone)]
 pub(super) struct HostVault {
     vault_dir: Option<PathBuf>,
     shm_grant_path: Option<PathBuf>,
+    profile_socket_path: Option<PathBuf>,
     local_mode_override: Option<bool>,
 }
 
@@ -60,6 +64,10 @@ impl HostVault {
             shm_grant_path: Some(PathBuf::from(DEFAULT_SHM_GRANT_PATH)),
             #[cfg(not(target_os = "linux"))]
             shm_grant_path: None,
+            #[cfg(target_os = "linux")]
+            profile_socket_path: Some(PathBuf::from(DEFAULT_PROFILE_SOCKET_PATH)),
+            #[cfg(not(target_os = "linux"))]
+            profile_socket_path: None,
             local_mode_override: None,
         }
     }
@@ -73,7 +81,36 @@ impl HostVault {
         Self {
             vault_dir,
             shm_grant_path,
+            profile_socket_path: None,
             local_mode_override: Some(local_mode),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_profile_tests(profile_socket_path: PathBuf, local_mode: bool) -> Self {
+        Self {
+            vault_dir: None,
+            shm_grant_path: None,
+            profile_socket_path: Some(profile_socket_path),
+            local_mode_override: Some(local_mode),
+        }
+    }
+
+    pub(super) fn profile_path(&self) -> Option<&Path> {
+        if !self.is_local_mode() {
+            return None;
+        }
+        let path = self.profile_socket_path.as_deref()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let metadata = fs::symlink_metadata(path).ok()?;
+            (!metadata.file_type().is_symlink() && metadata.file_type().is_socket()).then_some(path)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
         }
     }
 
@@ -688,6 +725,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     get(get_device_status)
+        .put(put_device_settings)
         .delete(delete_device_token)
         .route_layer(Extension(sessions))
         .route_layer(axum::middleware::from_fn(no_store))
@@ -696,8 +734,34 @@ where
 async fn get_device_status(
     Extension(sessions): Extension<Arc<MicroLabSessions>>,
     headers: HeaderMap,
-) -> Json<DeviceStatusResponse> {
-    Json(sessions.device_status(&headers))
+) -> Result<Json<DeviceStatusResponse>, ApiError> {
+    if let (Some(port), Some(path)) = (
+        allowed_status_read(&headers),
+        sessions.vault.profile_path(),
+    ) {
+        return Ok(Json(super::profile::status(path, port).await?));
+    }
+    Ok(Json(sessions.device_status(&headers)))
+}
+
+async fn put_device_settings(
+    Extension(sessions): Extension<Arc<MicroLabSessions>>,
+    headers: HeaderMap,
+    payload: Result<Json<super::profile::Settings>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<DeviceStatusResponse>, ApiError> {
+    if !sessions.can_manage_host_vault(&headers) {
+        return Err(vault_unavailable_error());
+    }
+    let path = sessions.vault.profile_path().ok_or_else(super::profile::unavailable)?;
+    let port = loopback_origin_port(&headers).ok_or_else(vault_unavailable_error)?;
+    let settings = payload.map_err(|_| {
+        ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "microlab_profile_request_invalid",
+            "The MicroLab settings update is invalid.",
+        )
+    })?.0;
+    Ok(Json(super::profile::configure(path, port, settings).await?))
 }
 
 async fn delete_device_token(
@@ -706,6 +770,9 @@ async fn delete_device_token(
 ) -> Result<StatusCode, ApiError> {
     if !sessions.can_manage_host_vault(&headers) {
         return Err(vault_unavailable_error());
+    }
+    if let Some(path) = sessions.vault.profile_path() {
+        super::profile::logout(path, &headers, true, None).await?;
     }
     sessions.forget_host_device();
     Ok(StatusCode::NO_CONTENT)
@@ -718,6 +785,12 @@ pub(super) async fn resume(
 ) -> Result<Response, ApiError> {
     if !sessions.vault.is_local_mode() {
         return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    if let Some(path) = sessions.vault.profile_path() {
+        let Some(origin_port) = loopback_origin_port(headers) else {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        };
+        return super::profile::resume(sessions, path, headers, origin_port, explicit).await;
     }
     let Some(origin_port) = loopback_origin_port(headers) else {
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -777,14 +850,14 @@ pub(super) async fn restore(
     else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    let host_token_saved = sessions.vault.has_saved_token();
     match sessions.status(&handle).await {
         Ok(identity) => Ok(Json(CreateSessionResponse {
             user_id: identity.user_id,
             username: identity.username,
             expires_at_ms: identity.expires_at_ms,
-            session_handle: handle,
-            host_token_saved,
+            session_handle: handle.clone(),
+            host_token_saved: identity.host_token_saved,
+            profile_revision: sessions.profile_revision(&handle)?,
         })
         .into_response()),
         Err(error) if error.status == StatusCode::UNAUTHORIZED => {

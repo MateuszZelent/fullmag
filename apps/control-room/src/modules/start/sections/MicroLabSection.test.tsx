@@ -43,6 +43,7 @@ function client() {
   return {
     resumeTarget: (): string | null => null,
     device: vi.fn(async () => ({ available: false, host_token_saved: false, can_resume: false })),
+    configureDevice: vi.fn(async () => ({ available: false, host_token_saved: false, can_resume: false })),
     deviceLogin: vi.fn(async () => null),
     queue: vi.fn(),
     chunk: vi.fn(),
@@ -163,19 +164,18 @@ it("distinguishes an unsupported task queue from an empty queue on refresh", asy
   expect(host.textContent).toContain("No active Fullmag tasks");
 });
 
-it("does not resurrect a session from a previous login after disabling the module", async () => {
+it("keeps the session signed in while the disabled module pauses an in-flight refresh", async () => {
   await signIn();
   const late = Promise.withResolvers<MicroLabWorkspaceResource>();
   api.workspace.mockReturnValueOnce(late.promise);
   await show();
   expect(findButton("Refresh jobs").disabled).toBe(true);
   await act(async () => microLabModule.setEnabled(false));
-  expect(api.signOut).toHaveBeenCalledWith(handle);
+  expect(api.signOut).not.toHaveBeenCalled();
   await act(async () => microLabModule.setEnabled(true));
   await act(async () => late.resolve(workspace));
-  expect(host.textContent).not.toContain("Magnetic disk");
-  expect(host.textContent).not.toContain("test-user");
-  expect(host.querySelector('input[type="password"]')).not.toBeNull();
+  expect(api.check).toHaveBeenCalledWith(handle);
+  expect(host.textContent).toContain("test-user");
 });
 
 it("reports an unavailable workspace separately from account sign-in", async () => {

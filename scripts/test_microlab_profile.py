@@ -62,6 +62,7 @@ if ([IO.Directory]::GetFiles($dir).Length -ne 1) { exit 1 }
             {"op": "configure", "enabled": True, "remember": True, "auto_sign_in": False},
             {"op": "load"}, {"op": "load", "explicit": True})
         self.assertFalse(auto_off["auto_sign_in"])
+        self.assertEqual(auto_off["auth_revision"], signed_out["auth_revision"])
         self.assertNotIn("token", denied_auto)
         self.assertEqual(manual["token"], self.sample)
         disabled, denied, conflict, removed, after = self.request(
@@ -71,6 +72,7 @@ if ([IO.Directory]::GetFiles($dir).Length -ne 1) { exit 1 }
             {"op": "forget"}, {"op": "status"})
         self.assertFalse(disabled["enabled"])
         self.assertFalse(disabled["auto_sign_in"])
+        self.assertEqual(disabled["auth_revision"], signed_out["auth_revision"])
         self.assertNotIn("token", denied)
         self.assertIn("error", conflict)
         self.assertFalse(removed["saved"])
@@ -78,14 +80,23 @@ if ([IO.Directory]::GetFiles($dir).Length -ne 1) { exit 1 }
         self.assertNotIn("token", self.request({"op": "load", "explicit": True})[0])
 
     def test_token_replacement_and_session_only_login_revoke_old_auth_generation(self):
-        first = self.request({"op": "save", "token": self.sample})[0]
-        same = self.request({"op": "save", "token": self.sample})[0]
+        first = self.request({"op": "save", "token": self.sample, "account_id": "42"})[0]
+        same = self.request({"op": "save", "token": self.sample, "account_id": "42"})[0]
         self.assertEqual(same["auth_revision"], first["auth_revision"])
         replacement = "replacement-synthetic-token-only"
-        changed = self.request({"op": "save", "token": replacement})[0]
-        self.assertNotEqual(changed["auth_revision"], same["auth_revision"])
+        changed_token = self.request({"op": "save", "token": replacement, "account_id": "42"})[0]
+        self.assertNotEqual(changed_token["auth_revision"], same["auth_revision"])
+        switched_account = self.request({"op": "save", "token": replacement, "account_id": "43"})[0]
+        self.assertNotEqual(switched_account["auth_revision"], changed_token["auth_revision"])
+        remember_off = self.request({"op": "configure", "enabled": True,
+                                     "remember": False, "auto_sign_in": True})[0]
+        self.assertEqual(remember_off["auth_revision"], switched_account["auth_revision"])
+        self.assertFalse(remember_off["saved"])
+        self.assertNotIn("token", self.request({"op": "load", "explicit": True})[0])
+        remember_on = self.request({"op": "save", "token": replacement, "account_id": "43"})[0]
+        self.assertNotEqual(remember_on["auth_revision"], remember_off["auth_revision"])
         temporary = self.request({"op": "temporary"})[0]
-        self.assertNotEqual(temporary["auth_revision"], changed["auth_revision"])
+        self.assertNotEqual(temporary["auth_revision"], remember_on["auth_revision"])
         self.assertFalse(temporary["saved"])
         self.assertNotIn("token", self.request({"op": "load", "explicit": True})[0])
 

@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { MicroLabProfileSettings } from "../api/apiTypes";
 import { microLabModule, useMicroLabEnabled } from "./microLabModule";
 
 const STORAGE_KEY = "fullmag.modules.microlab.enabled.v1";
@@ -77,6 +78,7 @@ describe("microLabModule", () => {
   let restoreWindow: (() => void) | null = null;
 
   afterEach(() => {
+    microLabModule.applyDeviceStatus({ available: false, host_token_saved: false, can_resume: false });
     microLabModule.setEnabled(false);
     restoreWindow?.();
     restoreWindow = null;
@@ -159,6 +161,67 @@ describe("microLabModule", () => {
     expect(microLabModule.getSnapshot()).toBe(true);
     microLabModule.setEnabled(false);
     expect(microLabModule.getSnapshot()).toBe(false);
+  });
+
+  it("uses the shared profile as authority and updates it with compare-and-swap settings", async () => {
+    const fake = installWindow([[STORAGE_KEY, "true"]]);
+    restoreWindow = fake.restore;
+    const initial = {
+      available: true,
+      host_token_saved: true,
+      can_resume: true,
+      preferences: {
+        module_enabled: false,
+        remember_on_host: true,
+        auto_sign_in: true,
+        profile_revision: "a".repeat(32),
+      },
+    };
+    microLabModule.applyDeviceStatus(initial);
+    expect(microLabModule.getSnapshot()).toBe(false);
+    microLabModule.setEnabled(true);
+    fake.state.values.set(STORAGE_KEY, "true");
+    dispatchStorage(fake.state, STORAGE_KEY);
+    expect(microLabModule.getSnapshot()).toBe(false);
+
+    const configureDevice = async (settings: MicroLabProfileSettings) => ({
+      ...initial,
+      preferences: { ...settings, profile_revision: "b".repeat(32) },
+    });
+    await microLabModule.setEnabledFromClient(true, {
+      device: async () => initial,
+      configureDevice,
+    });
+    expect(microLabModule.getSnapshot()).toBe(true);
+    expect(microLabModule.profileSettings()).toMatchObject({
+      module_enabled: true,
+      profile_revision: "b".repeat(32),
+    });
+  });
+
+  it("refreshes the shared profile after a compare-and-swap conflict", async () => {
+    const updated = {
+      available: true,
+      host_token_saved: false,
+      can_resume: false,
+      preferences: {
+        module_enabled: false,
+        remember_on_host: false,
+        auto_sign_in: false,
+        profile_revision: "c".repeat(32),
+      },
+    };
+    microLabModule.applyDeviceStatus({
+      ...updated,
+      preferences: { ...updated.preferences, profile_revision: "b".repeat(32) },
+    });
+    const conflict = Object.assign(new Error("changed"), { status: 409 });
+    await expect(microLabModule.setEnabledFromClient(true, {
+      device: async () => updated,
+      configureDevice: async () => { throw conflict; },
+    })).rejects.toBe(conflict);
+    expect(microLabModule.getSnapshot()).toBe(false);
+    expect(microLabModule.profileSettings()?.profile_revision).toBe("c".repeat(32));
   });
 
   it("works with a window mock that does not implement storage events", () => {
