@@ -344,6 +344,24 @@ class NativeDesktopReleaseTests(unittest.TestCase):
             with self.subTest(readings=readings), self.assertRaisesRegex(ValueError, "Compute blocked"):
                 check(*readings)
 
+    def test_prepared_fem_mesh_gates_compute_even_when_solver_is_waiting(self):
+        check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_waiting_fem_mesh"]
+        ready = dict(ready_to_run=True, blockers=[])
+        done = dict(id="postprocessing", status="done")
+        last = dict(id="ready", status="active")
+        build = dict(active_build=None, mesh_pipeline_status=[done, last])
+        check(build, ready)
+        for mesh, model in (
+            (dict(build, mesh_pipeline_status=[dict(done, status="active"), dict(last, status="idle")]), ready),
+            (dict(build, mesh_pipeline_status=[dict(done, status="active"), last]), ready),
+            (dict(build, active_build={"status": "running"}), ready),
+            (dict(build, mesh_pipeline_status=[]), ready),
+            (build, dict(ready, ready_to_run=False)),
+            (build, dict(ready, blockers=["stale mesh"])),
+        ):
+            with self.subTest(mesh=mesh, model=model), self.assertRaisesRegex(ValueError, "FEM Compute"):
+                check(mesh, model)
+
     def test_mpi_relaxation_includes_a_separate_initial_sample(self):
         smoke = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))
         check = smoke["check_demag_samples"]

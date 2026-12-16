@@ -4537,6 +4537,82 @@ mod tests {
     }
 
     #[test]
+    fn script_mode_prepared_fem_domain_finishes_serialization_after_the_build_summary() {
+        let workspace = workspace_in_preparation_stage(PreparationStageId::DomainPreparation);
+        let summary = serde_json::json!({"n_nodes": 70, "duration_ms": 42});
+        apply_python_progress_event(
+            &workspace,
+            structured_event("mesh_build_summary", summary.clone()),
+        );
+        // ProblemIR export emits a separate phase after the mesher has returned.
+        for status in ["started", "heartbeat", "completed"] {
+            apply_python_progress_event(
+                &workspace,
+                structured_event(
+                    "mesh_build_phase",
+                    serde_json::json!({
+                        "phase": "postprocessing",
+                        "status": status,
+                        "progress_kind": "indeterminate",
+                        "progress_label": "serializing and validating shared-domain mesh",
+                    }),
+                ),
+            );
+        }
+        let detailed = workspace.snapshot().mesh_workspace.unwrap();
+        let planned = serde_json::json!({
+            "mesh_summary": {"backend": "fem", "node_count": 70, "element_count": 140},
+        });
+        let merged = merge_detailed_mesh_workspace(Some(planned.clone()), Some(&detailed)).unwrap();
+        assert_eq!(merged["last_build_summary"], summary);
+        assert!(merged["active_build"].is_null());
+        let phases = merged["mesh_pipeline_status"].as_array().unwrap();
+        assert!(phases
+            .iter()
+            .any(|p| p["id"] == "ready" && p["status"] == "active"));
+        assert!(phases
+            .iter()
+            .all(|p| p["id"] == "ready" || p["status"] == "done"));
+
+        // Reusing a cached domain can skip the Python mesher summary.
+        let mut cached = detailed.clone();
+        cached["last_build_summary"] = serde_json::Value::Null;
+        let revived = merge_detailed_mesh_workspace(Some(planned.clone()), Some(&cached)).unwrap();
+        assert!(revived["last_build_summary"].is_null());
+        assert!(revived["mesh_pipeline_status"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "ready" && p["status"] == "active"));
+
+        // An intermediate phase ending does not finish a new job or recover a failure.
+        for (key, value) in [
+            ("active_build", serde_json::json!({"status": "running"})),
+            ("last_build_error", serde_json::json!("validation failed")),
+        ] {
+            let mut other = detailed.clone();
+            other[key] = value;
+            let merged =
+                merge_detailed_mesh_workspace(Some(planned.clone()), Some(&other)).unwrap();
+            assert_eq!(merged[key], other[key]);
+            assert_eq!(
+                merged["mesh_pipeline_status"],
+                other["mesh_pipeline_status"]
+            );
+        }
+        for other in [
+            None,
+            Some(serde_json::json!({"mesh_summary": {"backend": "fdm"}})),
+        ] {
+            let merged = merge_detailed_mesh_workspace(other, Some(&detailed)).unwrap();
+            assert_eq!(
+                merged["mesh_pipeline_status"],
+                detailed["mesh_pipeline_status"]
+            );
+        }
+    }
+
+    #[test]
     fn mesh_events_update_canonical_preparation_stages() {
         let workspace = workspace_in_preparation_stage(PreparationStageId::DomainPreparation);
 
@@ -4712,7 +4788,7 @@ mod tests {
     }
 
     #[test]
-    fn mesh_failure_uses_safe_preparation_summary_and_keeps_raw_mesh_diagnostics() {
+    fn script_mode_mesh_failure_uses_safe_preparation_summary_and_keeps_raw_mesh_diagnostics() {
         let workspace = workspace_in_preparation_stage(PreparationStageId::Meshing);
 
         apply_python_progress_event(
@@ -4724,6 +4800,13 @@ mod tests {
                     "error": "raw mesher stderr with /private/model/path",
                     "message": "Shared-domain mesh build failed",
                 }),
+            ),
+        );
+        apply_python_progress_event(
+            &workspace,
+            structured_event(
+                "mesh_build_phase",
+                serde_json::json!({"phase": "postprocessing", "status": "completed"}),
             ),
         );
 
@@ -7067,6 +7150,15 @@ fn mesh_active_build_with_attempt_telemetry(
     payload: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     let telemetry = mesh_attempt_telemetry_from_payload(payload)?;
+    // The indicator for an indeterminate phase belongs on that phase. By
+    // itself it identifies neither an active build nor a meshing attempt.
+    if telemetry
+        .as_object()?
+        .keys()
+        .all(|key| key == "progress_kind")
+    {
+        return None;
+    }
     let mut active_build = active_build.unwrap_or_else(|| serde_json::json!({}));
     if !active_build.is_object() {
         active_build = serde_json::json!({ "intent": active_build });
@@ -7337,6 +7429,47 @@ pub(crate) fn merge_detailed_mesh_workspace(
             planned.insert(key.to_string(), value.clone());
         }
     }
+    // ProblemIR serialization follows the mesher summary, including on
+    // cache hits without a fresh summary. Individual Python phases can
+    // finish while more work is pending. Only the successfully planned
+    // FEM domain closes this last phase, before its first publication.
+    let prepared_fem = planned.get("mesh_summary").is_some_and(|mesh| {
+        mesh["backend"] == "fem"
+            && mesh["node_count"].as_u64().unwrap_or_default() > 0
+            && mesh["element_count"].as_u64().unwrap_or_default() > 0
+    });
+    if prepared_fem
+        && planned
+            .get("active_build")
+            .is_none_or(serde_json::Value::is_null)
+        && planned
+            .get("last_build_error")
+            .is_none_or(serde_json::Value::is_null)
+        && planned
+            .get("mesh_pipeline_status")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|stages| {
+                stages
+                    .iter()
+                    .any(|p| p["id"] == "postprocessing" && p["status"] == "active")
+            })
+    {
+        let duration = planned
+            .get("last_build_summary")
+            .and_then(mesh_duration_ms_from_payload);
+        planned.insert(
+            "mesh_pipeline_status".to_string(),
+            mesh_build_pipeline_status_json(
+                Some("ready"),
+                false,
+                None,
+                Some(100),
+                Some("mesh ready"),
+                duration,
+                None,
+            ),
+        );
+    }
     planned_resource
 }
 
@@ -7452,11 +7585,28 @@ pub(crate) fn apply_python_progress_event(
                             false,
                         );
                     }
+                    // A late phase from the failed build cannot start a new one.
+                    "mesh_build_phase"
+                        if state
+                            .mesh_workspace
+                            .as_ref()
+                            .and_then(|workspace| workspace.get("last_build_error"))
+                            .is_some_and(|error| !error.is_null()) => {}
                     "mesh_build_phase" => {
                         let phase = payload
                             .get("phase")
                             .and_then(|value| value.as_str())
                             .unwrap_or("queued");
+                        let summary =
+                            if phase == "postprocessing" && existing_active_build.is_none() {
+                                state
+                                    .mesh_workspace
+                                    .as_mut()
+                                    .and_then(|workspace| workspace.get_mut("last_build_summary"))
+                                    .map(serde_json::Value::take)
+                            } else {
+                                None
+                            };
                         upsert_mesh_build_overlay(
                             state,
                             mesh_active_build_with_attempt_telemetry(
@@ -7466,7 +7616,7 @@ pub(crate) fn apply_python_progress_event(
                             .or(existing_active_build),
                             existing_airbox_target,
                             existing_object_targets,
-                            None,
+                            summary,
                             None,
                             Some(phase),
                             mesh_progress_percent_from_payload(&payload),

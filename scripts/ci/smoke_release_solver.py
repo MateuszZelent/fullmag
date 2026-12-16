@@ -30,6 +30,16 @@ def check_waiting_controls(status, solver, queue):
                          f"solver={solver['runtime_state']}, solve={solve}")
 
 
+def check_waiting_fem_mesh(build, readiness):
+    # The script may be waiting even while the GUI still sees a stale mesh job.
+    phases = build["mesh_pipeline_status"]
+    if (build["active_build"] is not None or not readiness["ready_to_run"] or readiness["blockers"]
+            or not any(p["id"] == "ready" and p["status"] in {"active", "done"} for p in phases)
+            or any(p["id"] != "ready" and p["status"] != "done" for p in phases)):
+        raise ValueError(f"FEM Compute blocked: active_build={build['active_build']}, "
+                         f"phases={phases}, blockers={readiness['blockers']}")
+
+
 def check_result_close(results: Path, *, solve: bool) -> None:
     if (results / ".fullmag-active.lock").exists():
         raise RuntimeError("The closed desktop script left its output directory locked")
@@ -39,7 +49,7 @@ def check_result_close(results: Path, *, solve: bool) -> None:
             raise RuntimeError(f"Unfinished desktop output storage: {storage['state']}")
 
 
-def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, solve=False) -> None:
+def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, solve=False, fem=False) -> None:
     """Close the interactive workspace before Compute or after a completed solve."""
     directory.mkdir()
     with socket.socket() as listener:
@@ -95,6 +105,11 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, 
 
             check_waiting_controls(read_resource("status"), read_resource("simulation/solver/status"),
                                    read_resource("simulation/commands"))
+            if fem:
+                # The desktop hydrates the scene before requesting readiness.
+                read_resource("model/scene")
+                check_waiting_fem_mesh(read_resource("meshing/builds/current"), read_resource("model/readiness"))
+                print("Verified FEM mesh readiness before the first desktop Compute")
     finally:
         if process.poll() is None:
             (directory / "stop-request").touch()
@@ -387,6 +402,16 @@ finally:
     script = work / "fdm-cpu/fdm_cpu_relax_smoke.py"
     check_script_window(cli, script, env, work / "desktop")
     check_script_window(cli, script, env, work / "desktop-solved", solve=True)
+    if native:
+        # Exercise Gmsh and ProblemIR export on both native profiles. Only
+        # the MPI archive includes the demag example for users.
+        fem_script = work / "demag-cpu/fem_relax_gpu_smoke.py"
+        if not mpi:
+            fem_script = work / "fem_relax_gpu_smoke.py"
+            shutil.copyfile(examples / fem_script.name, fem_script)
+        fem_env = dict(env, FULLMAG_RELAX_DEVICE="cpu", FULLMAG_RELAX_MAX_STEPS="4",
+                       FULLMAG_RELAX_ALGORITHM="projected_gradient_bb", FULLMAG_RELAX_ENABLE_DEMAG="1" if mpi else "0")
+        check_script_window(cli, fem_script, fem_env, work / "desktop-fem", fem=True)
 
 
 if __name__ == "__main__":
