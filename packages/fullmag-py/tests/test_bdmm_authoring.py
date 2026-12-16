@@ -45,6 +45,19 @@ def load_stage(path: Path, text: str):
     return loaded, loaded.stages[0].problem.to_ir(include_geometry_assets=False)["study"]
 
 
+def test_stripe_example_replays_without_external_magnetization(tmp_path):
+    source = Path(__file__).resolve().parents[3] / "examples/validation/bdmm_stripes.py"
+    loaded, stage = load_stage(tmp_path / "stripes.py", source.read_text(encoding="utf-8"))
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    exported = render_scene_document_as_script(scene)
+    restored, reloaded = load_stage(tmp_path / "export.py", exported)
+    original_ir = loaded.stages[0].problem.to_ir(include_geometry_assets=False)
+    restored_ir = restored.stages[0].problem.to_ir(include_geometry_assets=False)
+    assert reloaded["operator"] == stage["operator"]
+    assert reloaded["k_sampling"] == stage["k_sampling"]
+    assert restored_ir["magnets"][0]["initial_magnetization"] == original_ir["magnets"][0]["initial_magnetization"]
+
+
 def test_bdmm_ir_and_scene_export(tmp_path):
     loaded, stage = load_stage(tmp_path / "input.py", SCRIPT)
     assert stage["operator"] == {

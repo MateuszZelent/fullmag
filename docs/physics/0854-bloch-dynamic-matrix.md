@@ -194,9 +194,10 @@ study.stages.add_eigenmodes(
 )
 ```
 
-W [przykładzie pasków](../../examples/validation/bdmm_stripes.py) podajemy
-próbki magnetyzacji w kolejności x, potem z. Można w ten sam sposób podać
-stan z zewnętrznej relaksacji po sprawdzeniu okresu, osi, kolejności i siatki.
+W [przykładzie pasków](../../examples/validation/bdmm_stripes.py) inicjalizujemy
+jeden obrót magnetyzacji w płaszczyźnie xz przez `fm.init.texture.spiral`.
+Można też podać stan z zewnętrznej relaksacji po sprawdzeniu okresu, osi,
+kolejności próbek (x, potem z) i siatki.
 Ustawienie `provided` sprawdza jego stacjonarność dla energii BDMM.
 
 W Control Room wybierz etap **Eigenmodes** i w polu **Linearized operator**
@@ -209,8 +210,11 @@ oznaczają kolejno składowe x, y i z magnetyzacji.
 
 Zarządzane wykonanie wymaga samodzielnego etapu FDM CPU w trybie
 `strict` z precyzją `double`. Relaksacja `relax` odbywa się w tej samej
-komórce i przy tej samej energii co obliczenie modów. Stan początkowy
-można podać przez `SampledMagnetization`. Ten wariant nie korzysta
+komórce i przy tej samej energii co obliczenie modów. Dla próbek
+przekazanych w pamięci przez `SampledMagnetization` dostępne jest
+`solve_bdmm`. Do odtworzenia takiej tekstury w scenie wymagany jest plik
+źródłowy, który można wskazać przez `fm.init.load_magnetization`.
+Ten wariant nie korzysta
 z przekazania stanu od wcześniejszego etapu Relax FEM.
 
 | Python | Typ | Domyślnie | SI | Walidacja | Znaczenie | Realizacja | ProblemIR |

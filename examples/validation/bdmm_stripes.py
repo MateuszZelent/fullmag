@@ -29,10 +29,11 @@ film.Ku1 = 650e3
 film.anisU = (0, 0, 1)
 film.Dind = -1.82387e-3
 
-# One up/down pair per unit cell. Relaxation determines the wall profile.
-angles = [math.tau * i / nx for i in range(nx)]
-theta = [phi - 0.35 * math.sin(2 * phi) for phi in angles]
-film.m = fm.init.SampledMagnetization([(math.sin(t), 0.0, math.cos(t)) for t in theta])
+# Start at +z in the first cell and rotate once in the xz plane. The
+# serializable preset survives scene export. Relaxation forms the walls.
+film.m = fm.init.texture.spiral(
+    wavelength=period, spiral_kind="cycloidal", phase_rad=math.pi * (0.5 - 1.0 / nx),
+)
 study.exchange()
 study.demag()
 study.solver(gamma=2.211e5)
