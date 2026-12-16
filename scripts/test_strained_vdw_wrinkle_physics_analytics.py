@@ -484,18 +484,49 @@ def test_inhomogeneous_curvilinear_dmi_and_mulkers_gradient():
     assert rel_err < 0.05
 
 
-def _brillouin_function(S: float, y: np.ndarray | float) -> np.ndarray | float:
-    y_arr = np.asarray(y, dtype=np.float64)
-    small = np.abs(y_arr) < 1.0e-5
-    y_safe = np.where(small, 1.0, y_arr)
+def _brillouin_and_deriv(S: float, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Cancellation-free and overflow-safe evaluation of B_S(y) and dB_S/dy."""
     a = (2.0 * S + 1.0) / (2.0 * S)
     b = 1.0 / (2.0 * S)
-    val = a / np.tanh(a * y_safe) - b / np.tanh(b * y_safe)
-    # Taylor expansion B_S(y) = ((S+1)/(3S)) y - (((S+1)*(2S^2+2S+1))/(45 S^3)) y^3 + ...
-    c1 = (S + 1.0) / (3.0 * S)
-    c3 = (S + 1.0) * (2.0 * S * S + 2.0 * S + 1.0) / (45.0 * S**3)
-    taylor = c1 * y_arr - c3 * (y_arr**3)
-    res = np.where(small, taylor, val)
+    ay = a * y
+    small = np.abs(ay) < 0.2
+    y_safe = np.where(small, 1.0, y)
+    ay_s = a * y_safe
+    by_s = b * y_safe
+    coth_a = np.where(ay_s > 25.0, 1.0 + 2.0 * np.exp(-2.0 * ay_s), 1.0 / np.tanh(ay_s))
+    coth_b = np.where(by_s > 25.0, 1.0 + 2.0 * np.exp(-2.0 * by_s), 1.0 / np.tanh(by_s))
+    csch2_a = np.where(ay_s > 25.0, 4.0 * np.exp(-2.0 * ay_s), 1.0 / (np.sinh(ay_s) ** 2))
+    csch2_b = np.where(by_s > 25.0, 4.0 * np.exp(-2.0 * by_s), 1.0 / (np.sinh(by_s) ** 2))
+    B_direct = a * coth_a - b * coth_b
+    dB_direct = -(a * a) * csch2_a + (b * b) * csch2_b
+
+    # Exact Bernoulli expansion: B_S(y) = sum_{k>=1} alpha_{2k-1} (a^{2k} - b^{2k}) y^{2k-1}
+    # Leading terms: c1 = (S+1)/(3S), c3 = (S+1)(2S^2+2S+1)/(90 S^3)
+    y2 = y * y
+    coeffs = (
+        (1.0 / 3.0, a**2 - b**2),
+        (-1.0 / 45.0, a**4 - b**4),
+        (2.0 / 945.0, a**6 - b**6),
+        (-1.0 / 4725.0, a**8 - b**8),
+        (2.0 / 93555.0, a**10 - b**10),
+        (-1382.0 / 638512875.0, a**12 - b**12),
+    )
+    B_ser = np.zeros_like(y)
+    dB_ser = np.zeros_like(y)
+    ypow_even = np.ones_like(y)
+    for k_idx, (alpha_k, diff_ab) in enumerate(coeffs):
+        c_k = alpha_k * diff_ab
+        order = 2 * k_idx + 1
+        B_ser = B_ser + c_k * ypow_even * y
+        dB_ser = dB_ser + (order * c_k) * ypow_even
+        ypow_even = ypow_even * y2
+
+    return np.where(small, B_ser, B_direct), np.where(small, dB_ser, dB_direct)
+
+
+def _brillouin_function(S: float, y: np.ndarray | float) -> np.ndarray | float:
+    y_arr = np.asarray(y, dtype=np.float64)
+    res, _ = _brillouin_and_deriv(S, y_arr)
     return float(res) if np.ndim(y) == 0 else res
 
 
@@ -569,32 +600,29 @@ def test_callen_callen_scaling_limit_and_paramagnetic_mask():
 
 
 def _inv_brillouin_scalar_over_m(S: float, m_norm: np.ndarray) -> np.ndarray:
-    """Compute B_S^{-1}(m) / m cleanly down to m = 0 using analytic Taylor + Newton-Raphson."""
+    """Compute B_S^{-1}(m) / m cleanly down to m = 0 using exact Taylor + cancellation-free Newton-Raphson."""
     m_arr = np.asarray(m_norm, dtype=np.float64)
     # Clamp strictly below 1 to stay inside Brillouin domain (-1, 1)
     m_clamped = np.clip(m_arr, 0.0, 1.0 - 1.0e-9)
     a1 = (3.0 * S) / (S + 1.0)
-    a3 = 9.0 * S * (2.0 * S * S + 2.0 * S + 1.0) / (5.0 * (S + 1.0) ** 3)
-    a5 = (
-        27.0
-        * S
-        * (2.0 * S + 1.0) ** 2  # approximate higher term refined immediately by Newton steps
-    )
+    # Exact series inversion: c3 = (S+1)(2S^2+2S+1)/(90 S^3) => a3 = c3 / c1^4 = 9S(2S^2+2S+1)/(10 (S+1)^3)
+    a3 = 9.0 * S * (2.0 * S * S + 2.0 * S + 1.0) / (10.0 * (S + 1.0) ** 3)
     small = m_clamped < 1.0e-4
     q_small = a1 + a3 * (m_clamped**2)
 
     # Vectorized Newton solve for y = B_S^{-1}(m) initialized by Pade approximation on [1e-4, 1)
     y = np.where(small, a1 * m_clamped, m_clamped * (a1 + a3 * (m_clamped**2)) / (1.0 - m_clamped**2 + 0.1))
-    a = (2.0 * S + 1.0) / (2.0 * S)
-    b = 1.0 / (2.0 * S)
-    for _ in range(12):
-        mask = ~small
-        if not np.any(mask):
-            break
+    mask = ~small
+    if np.any(mask):
         ym = np.maximum(y[mask], 1.0e-7)
-        B = a / np.tanh(a * ym) - b / np.tanh(b * ym)
-        dB = -(a * a) / (np.sinh(a * ym) ** 2) + (b * b) / (np.sinh(b * ym) ** 2)
-        y[mask] = ym - (B - m_clamped[mask]) / dB
+        target = m_clamped[mask]
+        for _ in range(14):
+            B_val, dB_val = _brillouin_and_deriv(S, ym)
+            res = B_val - target
+            if float(np.max(np.abs(res))) < 1.0e-15 * float(np.max(target)):
+                break
+            ym = np.maximum(ym - res / dB_val, 1.0e-7)
+        y[mask] = ym
     return np.where(small, q_small, y / np.where(small, 1.0, m_clamped))
 
 
@@ -621,7 +649,14 @@ def brillouin_landau_llb_rhs_and_equilibrium(
     m_norm = np.sqrt(m_sq)
 
     inv_b_over_m = _inv_brillouin_scalar_over_m(S, m_norm)
-    coeff = (KB / (MU0 * mu_at)) * (Tc_arr - ((S + 1.0) / (3.0 * S)) * T_k * inv_b_over_m)
+    eff_t_term = ((S + 1.0) / (3.0 * S)) * T_k * inv_b_over_m
+    # Low-T saturation wall for m >= 1 - 1e-9 where 1 - m_e(T/Tc) < float64 eps (e.g. T = 4 K, Tc = 126..331 K)
+    m_cap = 1.0 - 1.0e-9
+    over_sat = m_norm >= m_cap
+    if np.any(over_sat):
+        sat_term = np.maximum(eff_t_term, Tc_arr) + (Tc_arr / 0.01) * np.maximum(0.0, m_norm - m_cap)
+        eff_t_term = np.where(over_sat, sat_term, eff_t_term)
+    coeff = (KB / (MU0 * mu_at)) * (Tc_arr - eff_t_term)
     H_par = coeff[..., None] * m_arr
     H_eff = H_ext_perp + H_par
 
@@ -718,6 +753,29 @@ def test_brillouin_landau_llb_singularity_free_and_curie_weiss():
     slope1 = (inv_chis[1] - inv_chis[0]) / (T_vals[1] - T_vals[0])
     slope2 = (inv_chis[2] - inv_chis[1]) / (T_vals[2] - T_vals[1])
     assert abs(slope1 - slope2) / slope1 < 1.0e-2
+
+    # 4. Exact SymPy proof of a3 = 9*S*(2*S^2+2*S+1)/(10*(S+1)^3) & smoothness across m = 1e-4 crossover
+    B3_coeff = sp.simplify(sp.limit(sp.diff(B_sym, y_sym, 3), y_sym, 0) / sp.factorial(3))
+    expected_neg_c3 = -((S_sym + 1) * (2 * S_sym**2 + 2 * S_sym + 1)) / (90 * S_sym**3)
+    assert sp.simplify(B3_coeff - expected_neg_c3) == 0
+    for spin_val in (0.5, 1.5, 2.5):
+        q_lo, q_hi = _inv_brillouin_scalar_over_m(spin_val, np.array([1.0e-4 - 1.0e-9, 1.0e-4 + 1.0e-9]))
+        assert abs(q_hi - q_lo) / abs(q_lo) < 1.0e-11
+    # S = 1/2 closed-form check: B_{1/2}^{-1}(m)/m === atanh(m)/m
+    m_half = np.array([0.0, 5.0e-5, 1.0e-4, 1.0e-3, 0.5, 0.99])
+    q_half = _inv_brillouin_scalar_over_m(0.5, m_half)
+    q_half_exact = np.where(m_half == 0.0, 1.0, np.arctanh(np.where(m_half == 0.0, 0.5, m_half)) / np.where(m_half == 0.0, 1.0, m_half))
+    assert np.max(np.abs(q_half - q_half_exact) / q_half_exact) < 1.0e-12
+
+    # 5. Low-temperature saturation stability check (T = 4 K, Tc = 126 K & 331 K): |m| must converge to 1.0 without blowing up
+    Tc_low_t = np.array([61.0, 126.0, 331.0])
+    m_low_t = np.array([[0.0, 0.0, 0.9], [0.0, 0.0, 0.9], [0.0, 0.0, 0.9]], dtype=np.float64)
+    for _ in range(2000):
+        dm_lt, _ = brillouin_landau_llb_rhs_and_equilibrium(m_low_t, np.zeros_like(m_low_t), Tc_low_t, 4.0)
+        m_low_t += 2.0e-14 * dm_lt
+    norms_low_t = np.linalg.norm(m_low_t, axis=-1)
+    assert np.all(np.isfinite(norms_low_t))
+    assert np.all((norms_low_t >= 0.999) & (norms_low_t <= 1.001))
 
 
 def compute_periodic_terrain_following_mfm_phase(

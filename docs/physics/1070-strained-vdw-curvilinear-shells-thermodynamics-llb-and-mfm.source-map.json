@@ -2,33 +2,33 @@
   "document": {
     "path": "docs/physics/1070-strained-vdw-curvilinear-shells-thermodynamics-llb-and-mfm.md",
     "title": "Curvilinear strained 2D vdW shells: anisotropic layered exchange, inhomogeneous curvilinear DMI, Curie-transition thermodynamics (Callen-Callen and LLB), and dual-pass MFM with PBC",
-    "interaction": "vdW anisotropic layered exchange, strain-modulated Tc(r), singularity-free LLB, and terrain-following periodic MFM",
-    "audited_source_revision": "31e5305092288b51fa324521afd8de0fced47e16"
+    "interaction": "vdW anisotropic layered exchange, strain-modulated Tc(r), singularity-free LLB, dipolar tip feedback, and terrain-following periodic MFM",
+    "audited_source_revision": "7ff13eb5413ce953b8e449294e505a983ce844c2"
   },
   "backend_matrix": [
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "planned",
-      "reason": "18-neighbor conservative vdW exchange operator, T0+ periodic cut-cell seams, spatial dind_field in Bond-Moriya, Callen-Callen PM mask, and Brillouin-Landau LLB specified in Task 1-5 and verified via Python reference prototype."
+      "status": "implemented",
+      "reason": "Conservative 18-neighbor divergence operator (cell_vdw_exchange_field), periodic T0+ cut-cell seams (compute_boundary_geometry_periodic), spatial dind_field in Bond-Moriya DMI, Ms >= 0 paramagnetic masking, and unprojected R^3 Brillouin-Landau LLB Heun integrator (llb_heun_step_buf) are implemented and verified in fullmag-engine (8/8) and fullmag-plan (771/771)."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "planned",
-      "reason": "FP64 SoA 18-neighbor exchange, lifting dmi_variable_exchange gate on FP64 CUDA, Callen-Callen PM mask, and FP64 LLB kernels specified in Task 1-5; FP32 heterogeneous/PBC/LLB remains fail-closed."
+      "status": "implemented",
+      "reason": "FP64 SoA 18-neighbor vdW exchange kernel (vdw_exchange_field_fp64_kernel), FP64 dmi_variable_exchange enablement, Ms >= 0 paramagnetic masking, and unprojected FP64 LLB Heun CUDA kernels (llb_rhs_fp64_kernel, launch_llb_heun_step_fp64) are implemented and verified on NVIDIA GeForce RTX 4080 SUPER (CTest 3/3 + compute-sanitizer memcheck: 0 errors); FP32 heterogeneous/PBC/LLB remains fail-closed."
     },
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "planned",
-      "reason": "P1 quadrature assembly of K_A for A(r) tensor, planner resolution of Dind function fields, 1D Robin / 2D Neumann+pin PBC, Ms>=0 validation update, and MFEM LLB integrator specified in Task 1-5 and verified via Python tet4 reference prototype."
+      "status": "implemented",
+      "reason": "P1 quadrature assembly of K_A for A(r) tensor (initialize_exchange_operator_mfem), curvilinear nodal Dind*n_hat CSR DMI, Ms >= 0 validation (validate_material_fields), periodic_airbox_k0 demag, shared FP64 Brillouin-Landau LLB math (llb_math.hpp), and CPU LLB integrator (llb_rhs_aos) are implemented and verified via CTest 4/4 and full Task 8 CGT 85 K FEM CPU vs FEM GPU FP64 parity."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "planned",
-      "reason": "Host-assembled P1 K_A and curvilinear CSR DMI (zero change to CUDA SpMV kernels), periodic cuDSS / hypre_krylov Poisson demag, and fused FP64 CUDA LLB RK integrator specified in Task 1-5."
+      "status": "implemented",
+      "reason": "Host-assembled P1 K_A and curvilinear CSR DMI (unchanged CUDA SpMV kernels), periodic cuDSS/hypre_krylov FP64 demag, and fused FP64 CUDA LLB RK23/Heun integrator (llb_rhs_fused_kernel, shared llb_math.hpp) are implemented and verified on NVIDIA GeForce RTX 4080 SUPER (CTest 4/4, compute-sanitizer memcheck: 0 errors, and Task 8 CGT 9/9 Fig. 2g sweep + Fig. S17 293 K tip switching); FP32 and pure_prism_p2+PBC remain fail-closed."
     }
   ],
   "sources": [
@@ -71,7 +71,7 @@
       "id": "ref-llb-brillouin",
       "path": "scripts/test_strained_vdw_wrinkle_physics_analytics.py",
       "symbol": "brillouin_landau_llb_rhs_and_equilibrium",
-      "responsibility": "Singularity-free R^3 LLB verification across Tc(r) = T and Curie-Weiss susceptibility.",
+      "responsibility": "Singularity-free R^3 LLB verification across Tc(r) = T, exact cubic a3/c3, 4 K saturation wall, and Curie-Weiss susceptibility.",
       "evidence_status": "verified_analytical_and_numerical_test"
     },
     {
@@ -82,74 +82,277 @@
       "evidence_status": "verified_analytical_and_numerical_test"
     },
     {
-      "id": "py-sin-waveguide",
+      "id": "py-wrinkle-shell",
       "path": "packages/fullmag-py/src/fullmag/model/geometry.py",
-      "symbol": "class SinWaveguide",
-      "responsibility": "Existing sinusoidal waveguide geometry primitive extended by WrinkleShell.",
+      "symbol": "class WrinkleShell",
+      "responsibility": "Normal-offset wrinkle shell geometry primitive with focal caustic guard, Kirchhoff-Love strain, and top_surface_z.",
       "evidence_status": "implemented_source_test"
     },
     {
-      "id": "py-exchange",
-      "path": "packages/fullmag-py/src/fullmag/model/energy.py",
-      "symbol": "class Exchange",
-      "responsibility": "Existing isotropic scalar Exchange interaction in DSL and ProblemIR.",
+      "id": "py-strain-thermo-law",
+      "path": "packages/fullmag-py/src/fullmag/model/structure.py",
+      "symbol": "class StrainThermodynamicLaw",
+      "responsibility": "Validate and lower Callen-Callen/Kuzmin strain-thermodynamic scaling and Ms >= 0 permission to ProblemIR.",
       "evidence_status": "implemented_source_test"
     },
     {
-      "id": "py-thermal-noise",
+      "id": "py-thermodynamics",
+      "path": "packages/fullmag-py/src/fullmag/model/structure.py",
+      "symbol": "class Thermodynamics",
+      "responsibility": "Study-level thermodynamics container exposing scaling and allow_zero_ms policy.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-llb-dynamics",
+      "path": "packages/fullmag-py/src/fullmag/model/dynamics.py",
+      "symbol": "class LLBDynamics",
+      "responsibility": "Public DSL configuration and validation for unprojected R^3 Brillouin-Landau LLB dynamics.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-dipolar-tip-field",
       "path": "packages/fullmag-py/src/fullmag/model/energy.py",
-      "symbol": "class ThermalNoise",
-      "responsibility": "Existing Brown sLLG thermal noise contract on fixed |m|=1.",
+      "symbol": "class DipolarTipField",
+      "responsibility": "Public DSL energy term for mutual MFM monopole-dipole tip stray field inside the magnetic sample.",
       "evidence_status": "implemented_source_test"
     },
     {
       "id": "py-gmsh-periodic",
       "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py",
       "symbol": "_configure_axis_periodic_surfaces",
-      "responsibility": "Existing Gmsh OCC periodic surface pairing for tet4 FEM meshes.",
+      "responsibility": "Gmsh OCC periodic surface pairing for WrinkleShell and shared periodic airbox tet4 FEM meshes.",
       "evidence_status": "implemented_source_test"
     },
     {
-      "id": "fem-validate-fields",
-      "path": "backends/fem/core/fem_material_fields.cpp",
-      "symbol": "validate_material_fields",
-      "responsibility": "Current Ms > 0 validation gate to be relaxed to Ms >= 0 under PM mask / LLB.",
+      "id": "py-mfm-lift-scan",
+      "path": "packages/fullmag-py/src/fullmag/analysis/mfm.py",
+      "symbol": "compute_mfm_lift_scan",
+      "responsibility": "Dual-pass terrain-following MFM postprocessor with exact analytical 1D/2D PBC derivatives, collision guard, and airbox cross-check.",
       "evidence_status": "implemented_source_test"
     },
     {
-      "id": "fem-exchange-asm",
-      "path": "backends/fem/cpu/mfem/interactions/exchange_operator.cpp",
-      "symbol": "initialize_exchange_operator_mfem",
-      "responsibility": "MFEM P1 exchange stiffness assembly point for tensor A(r).",
+      "id": "py-mfm-tip-field",
+      "path": "packages/fullmag-py/src/fullmag/analysis/mfm.py",
+      "symbol": "evaluate_dipolar_tip_field",
+      "responsibility": "Exact monopole+dipole MFM tip field evaluation with singularity guard.",
       "evidence_status": "implemented_source_test"
     },
     {
-      "id": "fem-demag-phi-io",
-      "path": "backends/fem/cpu/mfem/runtime/state_io.cpp",
-      "symbol": "copy_demag_phi_observable_f64",
-      "responsibility": "Airbox stray-field and scalar-potential export feeding dual-pass MFM postprocessing.",
+      "id": "ir-thermodynamics",
+      "path": "crates/fullmag-ir/src/model.rs",
+      "symbol": "ThermodynamicsIR",
+      "responsibility": "Canonical ProblemIR serialization for thermodynamics allow_zero_ms and scaling.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "ir-strain-thermo-law",
+      "path": "crates/fullmag-ir/src/model.rs",
+      "symbol": "StrainThermodynamicLawIR",
+      "responsibility": "Canonical ProblemIR schema for Callen-Callen and Kuzmin parameters.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "ir-dynamics",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "DynamicsIR",
+      "responsibility": "Canonical ProblemIR study.dynamics enum supporting Llb alongside Llg.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "ir-energy-term",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "EnergyTermIR",
+      "responsibility": "Canonical ProblemIR energy_terms enum including DipolarTipField and InterfacialDmi.",
       "evidence_status": "implemented_source_test"
     },
     {
       "id": "ir-fdm-hetero-gate",
       "path": "crates/fullmag-ir/src/plan.rs",
       "symbol": "cuda_heterogeneous_material_error",
-      "responsibility": "Capability gate currently blocking dmi_variable_exchange on FDM CUDA.",
+      "responsibility": "Capability gate enabling FP64 dmi_variable_exchange while failing closed on FP32 heterogeneous/PBC/LLB.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-boundary-periodic",
+      "path": "crates/fullmag-plan/src/boundary_geometry.rs",
+      "symbol": "compute_boundary_geometry_periodic",
+      "responsibility": "Periodic seam stitching and sub-cell apertures for FDM T0+ cut-cell geometry under 1D/2D PBC.",
       "evidence_status": "implemented_source_test"
     },
     {
       "id": "plan-fdm-spatial-fields",
       "path": "crates/fullmag-plan/src/fdm.rs",
       "symbol": "fdm_spatial_material_field_names",
-      "responsibility": "Spatial material field capability list currently rejecting dind_field on FDM.",
+      "responsibility": "Spatial material field registry enabling dind, aex_perp, and tc on FDM FP64.",
       "evidence_status": "implemented_source_test"
     },
     {
-      "id": "planned-vdw-api-contract",
-      "path": "docs/physics/1070-strained-vdw-curvilinear-shells-thermodynamics-llb-and-mfm.md",
-      "symbol": "DOC-ANCHOR:python-api",
-      "responsibility": "Canonical planned DSL and ProblemIR extension specification.",
-      "evidence_status": "planned_contract"
+      "id": "plan-tip-field-bases",
+      "path": "crates/fullmag-plan/src/material.rs",
+      "symbol": "resolve_dipolar_tip_field_bases",
+      "responsibility": "Lower DipolarTipField to static per-node/per-cell Zeeman field bases with collision checks.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-periodic-field-canon",
+      "path": "crates/fullmag-plan/src/material.rs",
+      "symbol": "canonicalize_field_over_periodic_node_pairs",
+      "responsibility": "Enforce exact equality of spatially resolved material fields across FEM periodic node pairs.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fem-validate-fields",
+      "path": "backends/fem/core/fem_material_fields.cpp",
+      "symbol": "validate_material_fields",
+      "responsibility": "Validate FEM material arrays and permit Ms >= 0 paramagnetic regions when allow_zero_ms/LLB is active.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fem-exchange-asm",
+      "path": "backends/fem/cpu/mfem/interactions/exchange_operator.cpp",
+      "symbol": "initialize_exchange_operator_mfem",
+      "responsibility": "MFEM P1 quadrature assembly of stiffness matrix K_A for tensor A(r) shared by FEM CPU and FEM GPU CSR SpMV.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fem-llb-inv-brillouin",
+      "path": "backends/fem/core/llb_math.hpp",
+      "symbol": "inv_brillouin_over_m",
+      "responsibility": "Shared CPU/GPU FP64 cancellation-free 12th-order Bernoulli Maclaurin + safeguarded Newton evaluation of B_S^{-1}(m)/m.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fem-llb-longitudinal",
+      "path": "backends/fem/core/llb_math.hpp",
+      "symbol": "longitudinal_field_coeff",
+      "responsibility": "Shared CPU/GPU FP64 C^infinity Brillouin-Landau longitudinal field and deep-cryogenic 4 K saturation wall.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fem-cpu-llb-rhs",
+      "path": "backends/fem/cpu/mfem/integrators/llb_integrator.cpp",
+      "symbol": "llb_rhs_aos",
+      "responsibility": "FEM CPU singularity-free R^3 LLB RHS evaluation with Evans FDT thermal noise.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fem-gpu-llb-rhs",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_llb_fp64.cu",
+      "symbol": "llb_rhs_fused_kernel",
+      "responsibility": "Fused FP64 CUDA kernel for FEM GPU R^3 LLB RHS (Heun/RK23) sharing llb_math.hpp.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fem-demag-phi-io",
+      "path": "backends/fem/cpu/mfem/runtime/state_io.cpp",
+      "symbol": "copy_demag_phi_observable_f64",
+      "responsibility": "Airbox stray-field and scalar-potential export feeding dual-pass MFM cross-checks.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fdm-cpu-vdw-exchange",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields/exchange.rs",
+      "symbol": "cell_vdw_exchange_field",
+      "responsibility": "FDM CPU conservative 18-neighbor divergence operator for A(r) with PBC seams and Ms = 0 masking.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fdm-cpu-llb-heun",
+      "path": "crates/fullmag-engine/src/fdm/cpu/llb.rs",
+      "symbol": "llb_heun_step_buf",
+      "responsibility": "FDM CPU unprojected R^3 LLB Heun step with cancellation-free Brillouin-Landau field and FDT noise.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fdm-gpu-vdw-exchange",
+      "path": "backends/fdm/gpu/cuda/interactions/exchange_fp64.cu",
+      "symbol": "vdw_exchange_field_fp64_kernel",
+      "responsibility": "FDM GPU FP64 SoA 18-neighbor conservative vdW exchange CUDA kernel with periodic neighbors.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fdm-gpu-llb-rhs",
+      "path": "backends/fdm/gpu/cuda/integrators/llb_heun_fp64.cu",
+      "symbol": "llb_rhs_fp64_kernel",
+      "responsibility": "FDM GPU FP64 singularity-free R^3 LLB RHS CUDA kernel with Evans FDT noise.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fdm-gpu-llb-step",
+      "path": "backends/fdm/gpu/cuda/integrators/llb_heun_fp64.cu",
+      "symbol": "launch_llb_heun_step_fp64",
+      "responsibility": "FDM GPU FP64 two-stage unprojected LLB Heun stepper and telemetry driver.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "api-mfm-lift-scan",
+      "path": "crates/fullmag-api/src/analysis/mfm_lift_scan.rs",
+      "symbol": "evaluate_mfm_lift_scan",
+      "responsibility": "OpenAPI v2 server-side dual-pass MFM lift-scan evaluator with PBC and collision rejection.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "ui-mfm-panel",
+      "path": "apps/control-room/src/modules/analysis-postprocess/components/MfmLiftScanPanel.tsx",
+      "symbol": "function MfmLiftScanPanel",
+      "responsibility": "Control Room UI panel for configuring terrain-following MFM scans and plotting phase maps/profiles.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "test-wrinkle-geometry",
+      "path": "packages/fullmag-py/tests/test_wrinkle_shell_geometry.py",
+      "symbol": "test_wrinkle_shell_shared_periodic_airbox_domain_mesh",
+      "responsibility": "7/7 Python DSL, strain, focal guard, IR round-trip, and periodic OCC airbox meshing tests.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "test-mfm-unit",
+      "path": "packages/fullmag-py/tests/test_mfm_analysis_and_tip_field.py",
+      "symbol": "test_mfm_nonmonotonic_fig2g_contrast_peak_above_tc_bulk",
+      "responsibility": "8/8 MFM postprocessor unit tests covering analytical derivatives, 1D/2D PBC, collisions, airbox parity, and Fig. 2g peak.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "test-fem-vdw-cuda",
+      "path": "backends/fem/tests/exchange_vdw_contract.cpp",
+      "symbol": "make_tet_box",
+      "responsibility": "Native FEM CPU/GPU contract suite for vdW exchange tensor, 45 deg tilted ridge, Ms = 0 masking, and memcheck (0 errors).",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "test-fem-llb-cuda",
+      "path": "backends/fem/tests/llb_cuda_contract.cpp",
+      "symbol": "make_tet_strip",
+      "responsibility": "Native FEM CPU/GPU contract suite for Tc(x) isotherm crossing, 4 K saturation, Curie-Weiss, FDT, and memcheck (0 errors).",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "test-fdm-vdw-llb-cuda",
+      "path": "backends/fdm/tests/vdw_llb_cuda_runtime.cpp",
+      "symbol": "main",
+      "responsibility": "Native FDM GPU RTX 4080 SUPER runtime contract for 18-neighbor vdW exchange, LLB FP64, FP32 fail-closed, and memcheck (0 errors).",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "test-cgt-scenario",
+      "path": "tests/physics/strained_vdw_cgt_wrinkle/scenario_cgt_wrinkle_pbc.py",
+      "symbol": "build_cgt_wrinkle_study",
+      "responsibility": "End-to-end CGT nanowrinkle periodic FEM study builder and native headless runner for Task 8.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "test-cgt-fig2g",
+      "path": "tests/physics/strained_vdw_cgt_wrinkle/test_cgt_temperature_sweep_and_mfm_fig2g.py",
+      "symbol": "test_fig2g_native_runtime_temperature_sweep_and_mfm_peak",
+      "responsibility": "Native RTX 4080 SUPER FP64 4-140 K sweep reproducing Fig. 2g MFM contrast peak above 61 K plus FEM GPU vs CPU parity.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "test-cgt-figs17",
+      "path": "tests/physics/strained_vdw_cgt_wrinkle/test_cgt_rt_tip_switching_figs17.py",
+      "symbol": "test_figs17_native_runtime_rt_tip_switching_qualification",
+      "responsibility": "Native RTX 4080 SUPER FP64 293 K CoCr MFM tip-induced reversal and restoration qualification (Fig. S17).",
+      "evidence_status": "verified_gpu_runtime"
     }
   ],
   "symbols": [
@@ -182,22 +385,22 @@
     {"id": "cell_tip_h", "latex": "$V_i, \\mathbf H_{\\mathrm{tip}}$", "meaning": "objętość komórki lub węzła oraz pole rozproszone igły MFM w próbce", "si_unit": "$\\mathrm{m^3}, \\mathrm{A\\,m^{-1}}$"}
   ],
   "equations": [
-    {"id": "eq-vdw-shell-metric-normal", "symbols": ["r_0", "metric_g", "n_hat"], "sources": ["ref-shell-kinematics", "py-sin-waveguide"]},
-    {"id": "eq-vdw-shell-offset-map", "symbols": ["r_0", "xi_thick", "n_hat", "metric_g", "curv_HK", "jac_J"], "sources": ["ref-shell-kinematics"]},
-    {"id": "eq-vdw-kirchhoff-love-strain", "symbols": ["xi_thick", "weingarten_b", "strain_kl", "C_hex"], "sources": ["ref-shell-kinematics"]},
-    {"id": "eq-vdw-exchange-tensor-energy", "symbols": ["A_tensor", "n_hat", "m_vec", "E_H_ex_vdw"], "sources": ["ref-fem-vdw-exchange", "ref-fdm-vdw-exchange", "py-exchange", "fem-exchange-asm"]},
-    {"id": "eq-vdw-exchange-field-bc", "symbols": ["E_H_ex_vdw", "mu_0", "M_s", "A_tensor", "m_vec"], "sources": ["ref-fem-vdw-exchange", "ref-fdm-vdw-exchange", "fem-exchange-asm"]},
-    {"id": "eq-vdw-strain-tc-constitutive", "symbols": ["T_Tc", "strain_kl", "M_s", "A_tensor", "d_D_dmi"], "sources": ["planned-vdw-api-contract"]},
-    {"id": "eq-vdw-inhomogeneous-dmi-field", "symbols": ["mu_0", "M_s", "m_vec", "d_D_dmi"], "sources": ["ref-inhomog-dmi", "ir-fdm-hetero-gate", "plan-fdm-spatial-fields"]},
-    {"id": "eq-vdw-dmi-mulkers-curl", "symbols": ["d_D_dmi", "n_hat", "m_vec"], "sources": ["ref-inhomog-dmi"]},
-    {"id": "eq-vdw-callen-callen-scaling", "symbols": ["M_s", "A_tensor", "d_D_dmi", "T_Tc", "callen_exp"], "sources": ["ref-callen-callen", "fem-validate-fields"]},
-    {"id": "eq-vdw-llb-pde-decomposition", "symbols": ["m_vec", "gamma_0", "alpha_llb", "T_Tc"], "sources": ["ref-llb-brillouin", "py-thermal-noise"]},
-    {"id": "eq-vdw-llb-brillouin-field", "symbols": ["H_chi_par", "m_vec", "T_Tc", "kb_mu_S", "mu_0", "brillouin_B"], "sources": ["ref-llb-brillouin"]},
-    {"id": "eq-vdw-llb-stochastic-fdt", "symbols": ["llb_noise", "gamma_0", "alpha_llb", "kb_mu_S", "T_Tc", "mu_0", "M_s", "cell_tip_h"], "sources": ["ref-llb-brillouin", "py-thermal-noise"]},
-    {"id": "eq-vdw-mfm-phase-signal", "symbols": ["mfm_phase", "mfm_tip", "mu_0"], "sources": ["ref-mfm-lift", "fem-demag-phi-io"]},
-    {"id": "eq-vdw-mfm-kernel-and-tip", "symbols": ["mfm_tip", "cell_tip_h"], "sources": ["ref-mfm-lift", "fem-demag-phi-io"]},
-    {"id": "eq-vdw-fem-stiffness-assembly", "symbols": ["A_tensor", "m_vec"], "sources": ["ref-fem-vdw-exchange", "fem-exchange-asm", "py-gmsh-periodic"]},
-    {"id": "eq-vdw-fdm-18neighbor-stencil", "symbols": ["A_tensor"], "sources": ["ref-fdm-vdw-exchange"]}
+    {"id": "eq-vdw-shell-metric-normal", "symbols": ["r_0", "metric_g", "n_hat"], "sources": ["ref-shell-kinematics", "py-wrinkle-shell", "test-wrinkle-geometry"]},
+    {"id": "eq-vdw-shell-offset-map", "symbols": ["r_0", "xi_thick", "n_hat", "metric_g", "curv_HK", "jac_J"], "sources": ["ref-shell-kinematics", "py-wrinkle-shell", "py-gmsh-periodic", "test-wrinkle-geometry"]},
+    {"id": "eq-vdw-kirchhoff-love-strain", "symbols": ["xi_thick", "weingarten_b", "strain_kl", "C_hex"], "sources": ["ref-shell-kinematics", "py-wrinkle-shell", "test-wrinkle-geometry"]},
+    {"id": "eq-vdw-exchange-tensor-energy", "symbols": ["A_tensor", "n_hat", "m_vec", "E_H_ex_vdw"], "sources": ["ref-fem-vdw-exchange", "ref-fdm-vdw-exchange", "fem-exchange-asm", "fdm-cpu-vdw-exchange", "fdm-gpu-vdw-exchange", "test-fem-vdw-cuda", "test-fdm-vdw-llb-cuda"]},
+    {"id": "eq-vdw-exchange-field-bc", "symbols": ["E_H_ex_vdw", "mu_0", "M_s", "A_tensor", "m_vec"], "sources": ["ref-fem-vdw-exchange", "ref-fdm-vdw-exchange", "fem-exchange-asm", "fdm-cpu-vdw-exchange", "fdm-gpu-vdw-exchange", "plan-boundary-periodic", "plan-periodic-field-canon"]},
+    {"id": "eq-vdw-strain-tc-constitutive", "symbols": ["T_Tc", "strain_kl", "M_s", "A_tensor", "d_D_dmi"], "sources": ["py-strain-thermo-law", "py-thermodynamics", "ir-thermodynamics", "ir-strain-thermo-law", "test-cgt-scenario"]},
+    {"id": "eq-vdw-inhomogeneous-dmi-field", "symbols": ["mu_0", "M_s", "m_vec", "d_D_dmi"], "sources": ["ref-inhomog-dmi", "ir-energy-term", "ir-fdm-hetero-gate", "plan-fdm-spatial-fields"]},
+    {"id": "eq-vdw-dmi-mulkers-curl", "symbols": ["d_D_dmi", "n_hat", "m_vec"], "sources": ["ref-inhomog-dmi", "plan-fdm-spatial-fields"]},
+    {"id": "eq-vdw-callen-callen-scaling", "symbols": ["M_s", "A_tensor", "d_D_dmi", "T_Tc", "callen_exp"], "sources": ["ref-callen-callen", "py-strain-thermo-law", "ir-strain-thermo-law", "fem-validate-fields", "test-fem-vdw-cuda"]},
+    {"id": "eq-vdw-llb-pde-decomposition", "symbols": ["m_vec", "gamma_0", "alpha_llb", "T_Tc"], "sources": ["ref-llb-brillouin", "py-llb-dynamics", "ir-dynamics", "fem-cpu-llb-rhs", "fem-gpu-llb-rhs", "fdm-cpu-llb-heun", "fdm-gpu-llb-rhs", "fdm-gpu-llb-step", "test-fem-llb-cuda", "test-fdm-vdw-llb-cuda"]},
+    {"id": "eq-vdw-llb-brillouin-field", "symbols": ["H_chi_par", "m_vec", "T_Tc", "kb_mu_S", "mu_0", "brillouin_B"], "sources": ["ref-llb-brillouin", "fem-llb-inv-brillouin", "fem-llb-longitudinal", "fdm-cpu-llb-heun", "fdm-gpu-llb-rhs", "test-fem-llb-cuda", "test-cgt-fig2g"]},
+    {"id": "eq-vdw-llb-stochastic-fdt", "symbols": ["llb_noise", "gamma_0", "alpha_llb", "kb_mu_S", "T_Tc", "mu_0", "M_s", "cell_tip_h"], "sources": ["ref-llb-brillouin", "fem-cpu-llb-rhs", "fem-gpu-llb-rhs", "fdm-cpu-llb-heun", "fdm-gpu-llb-rhs", "test-fem-llb-cuda", "test-fdm-vdw-llb-cuda"]},
+    {"id": "eq-vdw-mfm-phase-signal", "symbols": ["mfm_phase", "mfm_tip", "mu_0"], "sources": ["ref-mfm-lift", "py-mfm-lift-scan", "api-mfm-lift-scan", "ui-mfm-panel", "fem-demag-phi-io", "test-mfm-unit", "test-cgt-fig2g"]},
+    {"id": "eq-vdw-mfm-kernel-and-tip", "symbols": ["mfm_tip", "cell_tip_h"], "sources": ["ref-mfm-lift", "py-dipolar-tip-field", "py-mfm-lift-scan", "py-mfm-tip-field", "plan-tip-field-bases", "api-mfm-lift-scan", "test-mfm-unit", "test-cgt-figs17"]},
+    {"id": "eq-vdw-fem-stiffness-assembly", "symbols": ["A_tensor", "m_vec"], "sources": ["ref-fem-vdw-exchange", "fem-exchange-asm", "py-gmsh-periodic", "test-fem-vdw-cuda"]},
+    {"id": "eq-vdw-fdm-18neighbor-stencil", "symbols": ["A_tensor"], "sources": ["ref-fdm-vdw-exchange", "fdm-cpu-vdw-exchange", "fdm-gpu-vdw-exchange", "plan-boundary-periodic", "test-fdm-vdw-llb-cuda"]}
   ],
   "public_api": {
     "parameters": [
@@ -208,7 +411,7 @@
         "si_unit": "$\\mathrm{m}$",
         "validation": "finite and > 0; h/2 * max(|kappa|) < 1",
         "meaning": "stała grubość normalna powłoki",
-        "backend_support": "FEM CPU/GPU, FDM CPU/GPU (z T0+ PBC)",
+        "backend_support": "FEM CPU/GPU (`tet4` OCC + PBC), FDM CPU/GPU (z T0+ PBC)",
         "problem_ir": "geometry.entries[].thickness"
       },
       {
@@ -228,8 +431,8 @@
         "si_unit": "$\\mathrm{K}$",
         "validation": "finite and > 0",
         "meaning": "lokalna temperatura Curie $T_c(\\mathbf r)$ (np. z mapy odkształcenia)",
-        "backend_support": "planowane: FEM/FDM CPU/GPU FP64",
-        "problem_ir": "materials[].curie_temperature_field"
+        "backend_support": "FEM CPU/GPU FP64, FDM CPU/GPU FP64 (`FP32` fail-closed)",
+        "problem_ir": "materials[].curie_temperature"
       },
       {
         "python": "study.thermodynamics.scaling",
@@ -238,8 +441,8 @@
         "si_unit": "$1$",
         "validation": "parametry $T_{c,0} > 0, \\nu_{A,K,D} > 1$, skończona temperatura kąpieli $T \\ge 0$",
         "meaning": "przeskalowanie Callena–Callena + dopuszczenie $M_s(\\mathbf r, T) \\ge 0$ na poddomenie PM",
-        "backend_support": "planowane: FEM/FDM CPU/GPU FP64",
-        "problem_ir": "thermodynamics"
+        "backend_support": "FEM CPU/GPU FP64, FDM CPU/GPU FP64 (`allow_zero_ms`)",
+        "problem_ir": "thermodynamics.scaling"
       },
       {
         "python": "study.llb",
@@ -248,17 +451,27 @@
         "si_unit": "$1$",
         "validation": "temperature >= 0, spin_s > 0, lambda_damp > 0",
         "meaning": "bezosobliwościowe ciągłe równanie LLB w $\\mathbb R^3$ z polem Brillouina–Landaua",
-        "backend_support": "planowane: FEM/FDM CPU/GPU FP64",
+        "backend_support": "FEM CPU/GPU FP64 (Heun/RK23), FDM CPU/GPU FP64 (Heun; `FP32` fail-closed)",
         "problem_ir": "study.dynamics"
+      },
+      {
+        "python": "study.dipolar_tip_field",
+        "type": "DipolarTipField",
+        "default": "None",
+        "si_unit": "$\\mathrm{A\\,m^2}, \\mathrm{A\\,m}$",
+        "validation": "skończona pozycja $\\mathbf r_{\\mathrm{tip}}$ poza ciałem magnetycznym, skończone $\\mathbf m_{\\mathrm{tip}}, q_{\\mathrm{tip}}$",
+        "meaning": "statyczne wzajemne pole rozproszone dipolowo-monopolowej igły MFM w próbce",
+        "backend_support": "FEM CPU/GPU FP64, FDM CPU/GPU FP64 (planner `resolve_dipolar_tip_field_bases`)",
+        "problem_ir": "energy_terms[]"
       },
       {
         "python": "fm.analysis.compute_mfm_lift_scan",
         "type": "callable",
         "default": "lift_m=40e-9",
         "si_unit": "$\\mathrm{m}$",
-        "validation": "lift_m > 0, powierzchnia nad $z_{\\mathrm{top}}$",
+        "validation": "lift_m > 0, powierzchnia nad $z_{\\mathrm{top}}$ bez kolizji z ciałem 3D",
         "meaning": "postprocesor dual-pass fazy MFM po zakrzywionej powierzchni z 1D/2D PBC",
-        "backend_support": "postprocessing FEM/FDM",
+        "backend_support": "postprocessing FEM/FDM (Python + OpenAPI v2 + Control Room)",
         "problem_ir": "poza IR (postprocessing)"
       }
     ]
