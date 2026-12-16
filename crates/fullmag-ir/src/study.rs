@@ -763,6 +763,17 @@ pub enum EnergyTermIR {
         /// Name of the MagnetostrictionLawIR.
         law: String,
     },
+    /// Stray magnetic field of an MFM probe tip (monopole + dipole) in vacuum,
+    /// lowered into a spatial static external field H_ext(r) [A/m].
+    DipolarTipField {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        position_m: [f64; 3],
+        #[serde(default, rename = "moment_Am2", alias = "moment_am2")]
+        moment_am2: [f64; 3],
+        #[serde(default, rename = "monopole_Am", alias = "monopole_am")]
+        monopole_am: f64,
+    },
 }
 
 impl EnergyTermIR {
@@ -775,6 +786,22 @@ impl EnergyTermIR {
 #[serde(rename_all = "snake_case")]
 pub enum OerstedFieldModelIR {
     FromCurrentSolution,
+}
+
+fn default_llb_gyromagnetic_ratio() -> f64 {
+    2.211e5
+}
+fn default_llb_integrator() -> String {
+    "heun".to_string()
+}
+fn default_llb_spin_s() -> f64 {
+    1.5
+}
+fn default_llb_lambda_damp() -> f64 {
+    0.02
+}
+fn default_llb_m_reg() -> f64 {
+    1.0e-12
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -792,6 +819,100 @@ pub enum DynamicsIR {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mechanics: Option<MechanicsIR>,
     },
+    Llb {
+        #[serde(default = "default_llb_gyromagnetic_ratio")]
+        gyromagnetic_ratio: f64,
+        #[serde(default = "default_llb_integrator")]
+        integrator: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_timestep: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adaptive_timestep: Option<AdaptiveTimeStepIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_refresh: Option<FieldRefreshPolicyIR>,
+        temperature_k: f64,
+        #[serde(default = "default_llb_spin_s")]
+        spin_s: f64,
+        #[serde(default = "default_llb_lambda_damp")]
+        lambda_damp: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mu_at: Option<f64>,
+        #[serde(default)]
+        stochastic: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thermal_seed: Option<u64>,
+        #[serde(default = "default_llb_m_reg")]
+        m_reg: f64,
+    },
+}
+
+impl DynamicsIR {
+    pub fn gyromagnetic_ratio(&self) -> f64 {
+        match self {
+            Self::Llg { gyromagnetic_ratio, .. } | Self::Llb { gyromagnetic_ratio, .. } => {
+                *gyromagnetic_ratio
+            }
+        }
+    }
+
+    pub fn integrator(&self) -> &str {
+        match self {
+            Self::Llg { integrator, .. } | Self::Llb { integrator, .. } => integrator.as_str(),
+        }
+    }
+
+    pub fn integrator_mut(&mut self) -> &mut String {
+        match self {
+            Self::Llg { integrator, .. } | Self::Llb { integrator, .. } => integrator,
+        }
+    }
+
+    pub fn fixed_timestep(&self) -> Option<f64> {
+        match self {
+            Self::Llg { fixed_timestep, .. } | Self::Llb { fixed_timestep, .. } => *fixed_timestep,
+        }
+    }
+
+    pub fn fixed_timestep_mut(&mut self) -> &mut Option<f64> {
+        match self {
+            Self::Llg { fixed_timestep, .. } | Self::Llb { fixed_timestep, .. } => fixed_timestep,
+        }
+    }
+
+    pub fn adaptive_timestep(&self) -> Option<&AdaptiveTimeStepIR> {
+        match self {
+            Self::Llg { adaptive_timestep, .. } | Self::Llb { adaptive_timestep, .. } => {
+                adaptive_timestep.as_ref()
+            }
+        }
+    }
+
+    pub fn adaptive_timestep_mut(&mut self) -> &mut Option<AdaptiveTimeStepIR> {
+        match self {
+            Self::Llg { adaptive_timestep, .. } | Self::Llb { adaptive_timestep, .. } => {
+                adaptive_timestep
+            }
+        }
+    }
+
+    pub fn field_refresh(&self) -> Option<&FieldRefreshPolicyIR> {
+        match self {
+            Self::Llg { field_refresh, .. } | Self::Llb { field_refresh, .. } => {
+                field_refresh.as_ref()
+            }
+        }
+    }
+
+    pub fn mechanics(&self) -> Option<&MechanicsIR> {
+        match self {
+            Self::Llg { mechanics, .. } => mechanics.as_ref(),
+            Self::Llb { .. } => None,
+        }
+    }
+
+    pub fn is_llb(&self) -> bool {
+        matches!(self, Self::Llb { .. })
+    }
 }
 
 /// Adaptive time-stepping configuration for embedded-error RK methods.
@@ -2838,28 +2959,19 @@ impl StudyIR {
                 dynamics,
                 mechanics,
                 ..
-            } => mechanics.as_ref().or_else(|| {
-                let DynamicsIR::Llg { mechanics, .. } = dynamics;
-                mechanics.as_ref()
-            }),
+            } => mechanics.as_ref().or_else(|| dynamics.mechanics()),
             StudyIR::Relaxation {
                 dynamics,
                 mechanics,
                 ..
-            } => mechanics.as_ref().or_else(|| {
-                dynamics.as_ref().and_then(|dynamics| {
-                    let DynamicsIR::Llg { mechanics, .. } = dynamics;
-                    mechanics.as_ref()
-                })
-            }),
+            } => mechanics
+                .as_ref()
+                .or_else(|| dynamics.as_ref().and_then(DynamicsIR::mechanics)),
             StudyIR::NonlinearDispersion { dynamics, .. }
             | StudyIR::FloquetStability { dynamics, .. }
             | StudyIR::DispersiveNep { dynamics, .. }
             | StudyIR::Eigenmodes { dynamics, .. }
-            | StudyIR::FrequencyResponse { dynamics, .. } => {
-                let DynamicsIR::Llg { mechanics, .. } = dynamics;
-                mechanics.as_ref()
-            }
+            | StudyIR::FrequencyResponse { dynamics, .. } => dynamics.mechanics(),
             StudyIR::FieldOnly { .. }
             | StudyIR::AntennaFieldSolve { .. }
             | StudyIR::Hysteresis { .. }
@@ -2879,22 +2991,16 @@ impl StudyIR {
                 dynamics,
                 mechanics: Some(study_mechanics),
                 ..
-            } => {
-                let DynamicsIR::Llg { mechanics, .. } = dynamics;
-                mechanics
-                    .as_ref()
-                    .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics)
-            }
+            } => dynamics
+                .mechanics()
+                .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics),
             StudyIR::Relaxation {
                 dynamics: Some(dynamics),
                 mechanics: Some(study_mechanics),
                 ..
-            } => {
-                let DynamicsIR::Llg { mechanics, .. } = dynamics;
-                mechanics
-                    .as_ref()
-                    .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics)
-            }
+            } => dynamics
+                .mechanics()
+                .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics),
             _ => false,
         }
     }

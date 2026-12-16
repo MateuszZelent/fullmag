@@ -22,6 +22,7 @@ import {
   validateSimplePolygon,
   validateTorusRadii,
   validateTubeRadii,
+  validateWrinkleShell,
   type ObjectGeometrySpecDraft,
   type PolygonVertexRow,
 } from "./geometryShared";
@@ -296,6 +297,11 @@ export function buildGeometryShapeSections({
               group: "Waveguides & extrusions",
             },
             {
+              value: "WrinkleShell",
+              label: "Wrinkle shell (curved vdW flake)",
+              group: "Shells & rings",
+            },
+            {
               value: "PolygonExtrusion",
               label: "Polygon Prism (2D contour)",
               group: "Waveguides & extrusions",
@@ -557,8 +563,11 @@ export function buildGeometryShapeSections({
           defaultDisplayUnit: "nm",
           min: 0,
           minExclusive: true,
-          showWhen: (d) => d.primitiveKind === "ArchWaveguide",
+          showWhen: (d) => d.primitiveKind === "ArchWaveguide" || d.primitiveKind === "WrinkleShell",
           validate: (v, d) => {
+            if (d.primitiveKind === "WrinkleShell") {
+              return validateWrinkleShell({ ...d, width: v }).errors.width ?? null;
+            }
             const res = validateArchWaveguide({ ...d, width: v });
             return res.errors.width ?? res.errors.archRadius ?? null;
           },
@@ -621,7 +630,83 @@ export function buildGeometryShapeSections({
           ),
           units: LENGTH_UNITS,
           defaultDisplayUnit: "nm",
-          showWhen: (d) => d.primitiveKind === "ArchWaveguide",
+          showWhen: (d) =>
+            d.primitiveKind === "ArchWaveguide" || d.primitiveKind === "WrinkleShell",
+        },
+        /* WrinkleShell */
+        {
+          key: "wrinklePeriodY",
+          type: "quantity",
+          label: "Periodic length along Y",
+          symbol: (
+            <>
+              L<sub>y</sub>
+            </>
+          ),
+          units: LENGTH_UNITS,
+          defaultDisplayUnit: "nm",
+          min: 0,
+          minExclusive: true,
+          showWhen: (d) => d.primitiveKind === "WrinkleShell",
+          validate: (v, d) =>
+            validateWrinkleShell({ ...d, wrinklePeriodY: v }).errors.wrinklePeriodY ?? null,
+        },
+        {
+          key: "wrinkleThickness",
+          type: "quantity",
+          label: "Shell thickness",
+          symbol: <>t</>,
+          units: LENGTH_UNITS,
+          defaultDisplayUnit: "nm",
+          min: 0,
+          minExclusive: true,
+          showWhen: (d) => d.primitiveKind === "WrinkleShell",
+          hint: "Normal shell thickness t; must satisfy t/2 < min R_curv to prevent focal caustics.",
+          validate: (v, d) =>
+            validateWrinkleShell({ ...d, wrinkleThickness: v }).errors.wrinkleThickness ?? null,
+        },
+        {
+          key: "wrinkleProfileExpr",
+          type: "expression",
+          label: "Mid-surface profile h(x)",
+          symbol: <>h(x)</>,
+          placeholder: "45e-9 * exp(-(x / 120e-9)**2)",
+          allowedVariables: ["x"],
+          showWhen: (d) => d.primitiveKind === "WrinkleShell",
+          hint: "Analytic 1D wrinkle profile h(x) in meters extruded along y with exact normal offset ±t/2.",
+          validate: (v, d) =>
+            validateWrinkleShell({ ...d, wrinkleProfileExpr: v }).errors.wrinkleProfileExpr ?? null,
+        },
+        {
+          key: "wrinkleMembraneStrain",
+          type: "number",
+          label: "In-plane membrane strain",
+          symbol: (
+            <>
+              &epsilon;<sub>0</sub>
+            </>
+          ),
+          step: 0.001,
+          showWhen: (d) => d.primitiveKind === "WrinkleShell",
+          hint: "Uniform membrane strain ε_0 superposed on Kirchhoff–Love bending strain −ζ κ(x).",
+          validate: (v, d) =>
+            validateWrinkleShell({ ...d, wrinkleMembraneStrain: v }).errors.wrinkleMembraneStrain ??
+            null,
+        },
+        {
+          key: "wrinkleC13OverC33",
+          type: "number",
+          label: "Plane-stress ratio C13 / C33",
+          symbol: (
+            <>
+              C<sub>13</sub>/C<sub>33</sub>
+            </>
+          ),
+          step: 0.05,
+          showWhen: (d) => d.primitiveKind === "WrinkleShell",
+          hint: "Out-of-plane relaxation ε_nn = −(C13/C33) ε_ss (≈ 0.25 for layered CGT).",
+          validate: (v, d) =>
+            validateWrinkleShell({ ...d, wrinkleC13OverC33: v }).errors.wrinkleC13OverC33 ?? null,
         },
         {
           type: "readonly",

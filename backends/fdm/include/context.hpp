@@ -611,6 +611,37 @@ struct Context {
     bool has_bulk_dmi = false;
     double D_bulk = 0.0;
 
+    // Curvilinear vdW 18-neighbor anisotropic exchange, zero-Ms masking, and LLB (FP64 only)
+    bool allow_zero_ms = false;
+    std::vector<double> a_field_host;
+    bool has_vdw_exchange = false;
+    bool vdw_has_a_perp_scalar = false;
+    double vdw_a_perp_scalar = 0.0;
+    bool vdw_has_uniform_normal = false;
+    double vdw_uniform_normal[3] = {0.0, 0.0, 1.0};
+    double *vdw_a_par_field = nullptr;
+    double *vdw_a_perp_field = nullptr;
+    double *vdw_normal_x = nullptr;
+    double *vdw_normal_y = nullptr;
+    double *vdw_normal_z = nullptr;
+    std::vector<double> vdw_a_perp_host;
+    std::vector<double> vdw_normal_host;
+    double vdw_min_axial_margin = 0.0;
+    bool vdw_monotonic_all_nonnegative = true;
+
+    bool has_llb = false;
+    double llb_temperature_k = 0.0;
+    double llb_spin_s = 1.5;
+    double llb_lambda_damp = 0.02;
+    double llb_mu_at_j_per_t = 0.0;
+    double llb_curie_temperature_k = 0.0;
+    double llb_m_reg = 1.0e-12;
+    bool llb_enable_thermal_noise = false;
+    uint64_t llb_thermal_seed = 0;
+    double *llb_tc_field = nullptr;
+    std::vector<double> llb_tc_host;
+    std::vector<double> ms_field_override_host;
+
     // Magnetoelastic coupling (prescribed strain, B1/B2 model)
     bool has_magnetoelastic = false;
     DevicePrescribedMagneticEnergy prescribed_mel;
@@ -3503,6 +3534,9 @@ bool context_upload_single_grid_curvilinear_dmi(
     const double uniform_normal_xyz[3],
     const double *dmi_vector_xyz,
     uint64_t cell_count);
+bool context_upload_single_grid_vdw_thermo_llb_v1(
+    Context &ctx,
+    const fullmag_fdm_vdw_thermo_llb_desc_v1 &desc);
 bool context_upload_layer_curvilinear_dmi(
     Context &ctx,
     DeviceMultilayerLayer &layer,

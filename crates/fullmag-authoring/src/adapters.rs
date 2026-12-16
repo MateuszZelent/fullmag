@@ -125,6 +125,8 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
             fdm: scene_fdm,
             external_field: builder.external_field,
             thermal_noise: Some(builder.thermal_noise.clone()),
+            dynamics: builder.dynamics.as_ref().map(|value| Some(value.clone())),
+            thermodynamics: builder.thermodynamics.as_ref().map(|value| Some(value.clone())),
             rotated_interfacial_dmi: builder.rotated_interfacial_dmi,
             rotated_interfacial_dmi_object_ids: builder.rotated_interfacial_dmi_object_ids.clone(),
             solver: builder.solver.clone(),
@@ -286,6 +288,8 @@ pub fn scene_document_to_script_builder(
         ),
         external_field: normalized_scene.study.external_field,
         thermal_noise: normalized_scene.study.thermal_noise.clone().flatten(),
+        dynamics: normalized_scene.study.dynamics.clone().flatten(),
+        thermodynamics: normalized_scene.study.thermodynamics.clone().flatten(),
         rotated_interfacial_dmi: normalized_scene.study.rotated_interfacial_dmi,
         rotated_interfacial_dmi_object_ids: normalized_scene.study.rotated_interfacial_dmi_object_ids.clone(),
         solver: normalized_scene.study.solver.clone(),
@@ -873,6 +877,8 @@ pub fn scene_document_to_script_builder_overrides(
             .map(|value| serde_json::json!([value[0], value[1], value[2]]))
             .unwrap_or(Value::Null),
         "thermal_noise": builder.thermal_noise,
+        "dynamics": builder.dynamics,
+        "thermodynamics": builder.thermodynamics,
         "rotated_interfacial_dmi_object_ids": builder.rotated_interfacial_dmi_object_ids,
         "rotated_interfacial_dmi": builder.rotated_interfacial_dmi
             .map(Value::from)
@@ -1209,6 +1215,18 @@ pub fn scene_document_to_script_builder_overrides(
     if scene.study.thermal_noise.is_none() {
         overrides.as_object_mut().expect("script builder overrides are an object")
             .remove("thermal_noise");
+    }
+    if scene.study.dynamics.is_none() {
+        overrides
+            .as_object_mut()
+            .expect("script builder overrides are an object")
+            .remove("dynamics");
+    }
+    if scene.study.thermodynamics.is_none() {
+        overrides
+            .as_object_mut()
+            .expect("script builder overrides are an object")
+            .remove("thermodynamics");
     }
     if scene.study.pbc.is_none() {
         overrides
@@ -2793,6 +2811,10 @@ impl From<crate::SceneMaterialParameterName> for fullmag_ir::MaterialParameterNa
         match name {
             crate::SceneMaterialParameterName::Ms => fullmag_ir::MaterialParameterNameIR::Ms,
             crate::SceneMaterialParameterName::Aex => fullmag_ir::MaterialParameterNameIR::Aex,
+            crate::SceneMaterialParameterName::AexPerp => {
+                fullmag_ir::MaterialParameterNameIR::AexPerp
+            }
+            crate::SceneMaterialParameterName::Tc => fullmag_ir::MaterialParameterNameIR::Tc,
             crate::SceneMaterialParameterName::Alpha => fullmag_ir::MaterialParameterNameIR::Alpha,
             crate::SceneMaterialParameterName::Ku1 => fullmag_ir::MaterialParameterNameIR::Ku1,
             crate::SceneMaterialParameterName::Ku2 => fullmag_ir::MaterialParameterNameIR::Ku2,
@@ -3552,6 +3574,8 @@ mod tests {
             fdm: None,
             external_field: Some([0.0, 0.0, 0.015]),
             thermal_noise: None,
+            dynamics: None,
+            thermodynamics: None,
             rotated_interfacial_dmi: None,
             rotated_interfacial_dmi_object_ids: None,
             solver: ScriptBuilderSolverState {

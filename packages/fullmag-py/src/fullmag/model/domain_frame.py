@@ -23,6 +23,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
     rotation_matrix_from_quaternion,
 )
@@ -120,6 +121,8 @@ def geometry_bounds(
         z_min = min(geometry.z0, geometry.z0 + geometry.arch_height) - half_height
         z_max = max(geometry.z0, geometry.z0 + geometry.arch_height) + half_height
         return (-half_length, -half_width, z_min), (half_length, half_width, z_max)
+    if isinstance(geometry, WrinkleShell):
+        return geometry.bounds()
     if isinstance(geometry, Ellipsoid):
         return (-geometry.rx, -geometry.ry, -geometry.rz), (
             geometry.rx,

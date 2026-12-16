@@ -7,7 +7,7 @@ from typing import Annotated, Literal, Mapping, Sequence
 
 from fullmag._schema_meta import ParamMeta
 from fullmag.model.constraints import FrozenSpins
-from fullmag.model.dynamics import LLG
+from fullmag.model.dynamics import LLBDynamics, LLG, MagneticDynamics
 from fullmag.model.eigen import BiasFieldSweep, BlochBasis, ModeTracking, coerce_k_sampling
 from fullmag.model.mechanics import EquilibriumMechanicalState
 from fullmag.model.outputs import (
@@ -941,7 +941,7 @@ class AntennaFieldSolve:
 
 @dataclass(frozen=True, slots=True)
 class TimeEvolution:
-    dynamics: LLG
+    dynamics: MagneticDynamics
     outputs: Sequence[TimeOutputSpec]
     constraints: Sequence[FrozenSpins]
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
@@ -970,7 +970,7 @@ class TimeEvolution:
 
     def __init__(
         self,
-        dynamics: LLG,
+        dynamics: MagneticDynamics,
         outputs: Sequence[TimeOutputSpec],
         constraints: Sequence[FrozenSpins] = (),
         table_autosave: TableAutosave | None = None,
@@ -1251,7 +1251,7 @@ class Relaxation:
     outputs: Sequence[TimeOutputSpec]
     algorithm: str = "llg_overdamped"
     stop: RelaxStop = field(default_factory=RelaxStop)
-    dynamics: LLG | None = None
+    dynamics: MagneticDynamics | None = None
     constraints: Sequence[FrozenSpins] = ()
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
     mechanics: Literal["none", "prescribed_strain", "quasistatic"] | None = None
@@ -1279,7 +1279,7 @@ class Relaxation:
         max_relaxation_time_s: object = _UNSET,
         max_pseudotime_s: object = _UNSET,
         max_physical_time_s: object = _UNSET,
-        dynamics: LLG | None = None,
+        dynamics: MagneticDynamics | None = None,
         constraints: Sequence[FrozenSpins] = (),
         table_autosave: TableAutosave | None = None,
         torque_tolerance_unit: str = "T",

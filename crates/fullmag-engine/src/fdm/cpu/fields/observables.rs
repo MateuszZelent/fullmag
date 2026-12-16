@@ -85,7 +85,11 @@ impl ExchangeLlgProblem {
         self.direct_torques_add_into(magnetization, &mut rhs);
 
         let exchange_energy_joules = if self.terms.exchange {
-            self.exchange_energy_from_field(magnetization, &exchange_field)
+            if self.vdw_exchange.is_some() {
+                self.vdw_exchange_energy_from_vectors(magnetization)
+            } else {
+                self.exchange_energy_from_field(magnetization, &exchange_field)
+            }
         } else {
             0.0
         };

@@ -4886,6 +4886,9 @@ fn build_native_stacked_cuda_plan(
             oersted_realization: None,
             elastodynamics: None,
             voronoi_realizations: Vec::new(),
+            allow_zero_ms: false,
+            llb: None,
+            vdw_exchange_monotonicity: None,
         },
         layers,
         global_grid,
@@ -5563,6 +5566,9 @@ fn single_layer_cuda_plan(plan: &FdmMultilayerPlanIR, layer: &FdmLayerPlanIR) ->
         oersted_realization: None,
         elastodynamics: None,
         voronoi_realizations: Vec::new(),
+        allow_zero_ms: false,
+        llb: None,
+        vdw_exchange_monotonicity: None,
     }
 }
 

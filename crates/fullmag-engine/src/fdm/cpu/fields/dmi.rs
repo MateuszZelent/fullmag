@@ -662,7 +662,10 @@ impl ExchangeLlgProblem {
                 if !self.is_active(flat) {
                     return [0.0, 0.0, 0.0];
                 }
-                let ms = self.ms_at(flat).max(1e-30);
+                let ms = self.ms_at(flat);
+                if ms <= 0.0 {
+                    return [0.0, 0.0, 0.0];
+                }
                 let pf = 2.0 * d / (MU0 * ms);
                 let x = flat % nx;
                 let y = (flat / nx) % ny;
@@ -713,7 +716,10 @@ impl ExchangeLlgProblem {
                 if !self.is_active(flat) {
                     return [0.0, 0.0, 0.0];
                 }
-                let ms = self.ms_at(flat).max(1e-30);
+                let ms = self.ms_at(flat);
+                if ms <= 0.0 {
+                    return [0.0, 0.0, 0.0];
+                }
                 let pf = 2.0 * d / (MU0 * ms);
                 let x = flat % nx;
                 let y = (flat / nx) % ny;
@@ -768,7 +774,10 @@ impl ExchangeLlgProblem {
                 if !self.is_active(flat) {
                     return [0.0, 0.0, 0.0];
                 }
-                let ms = self.ms_at(flat).max(1e-30);
+                let ms = self.ms_at(flat);
+                if ms <= 0.0 {
+                    return [0.0, 0.0, 0.0];
+                }
                 let pf = -2.0 * d / (MU0 * ms);
                 let x = flat % nx;
                 let y = (flat / nx) % ny;
@@ -837,7 +846,10 @@ impl ExchangeLlgProblem {
             if !self.is_active(flat) {
                 continue;
             }
-            let ms = self.ms_at(flat).max(1e-30);
+            let ms = self.ms_at(flat);
+            if ms <= 0.0 {
+                continue;
+            }
             let pf = 2.0 * d / (MU0 * ms);
             let x = flat % nx;
             let y = (flat / nx) % ny;
@@ -903,7 +915,10 @@ impl ExchangeLlgProblem {
             if !self.is_active(flat) {
                 continue;
             }
-            let ms = self.ms_at(flat).max(1e-30);
+            let ms = self.ms_at(flat);
+            if ms <= 0.0 {
+                continue;
+            }
             let pf = -2.0 * d / (MU0 * ms);
             let x = flat % nx;
             let y = (flat / nx) % ny;
@@ -970,7 +985,10 @@ impl ExchangeLlgProblem {
             if !self.is_active(flat) {
                 continue;
             }
-            let ms = self.ms_at(flat).max(1e-30);
+            let ms = self.ms_at(flat);
+            if ms <= 0.0 {
+                continue;
+            }
             let pf = 2.0 * d / (MU0 * ms);
             let x = flat % nx;
             let y = (flat / nx) % ny;
@@ -1054,7 +1072,10 @@ impl ExchangeLlgProblem {
             if !self.is_active(flat) {
                 return;
             }
-            let ms = self.ms_at(flat).max(1e-30);
+            let ms = self.ms_at(flat);
+            if ms <= 0.0 {
+                return;
+            }
             let pf = 2.0 * d / (MU0 * ms);
             let x = flat % nx;
             let y = (flat / nx) % ny;
@@ -1121,7 +1142,10 @@ impl ExchangeLlgProblem {
             if !self.is_active(flat) {
                 return;
             }
-            let ms = self.ms_at(flat).max(1e-30);
+            let ms = self.ms_at(flat);
+            if ms <= 0.0 {
+                return;
+            }
             let pf = -2.0 * d / (MU0 * ms);
             let x = flat % nx;
             let y = (flat / nx) % ny;
@@ -1190,7 +1214,10 @@ impl ExchangeLlgProblem {
             if !self.is_active(flat) {
                 return;
             }
-            let ms = self.ms_at(flat).max(1e-30);
+            let ms = self.ms_at(flat);
+            if ms <= 0.0 {
+                return;
+            }
             let pf = 2.0 * d / (MU0 * ms);
             let x = flat % nx;
             let y = (flat / nx) % ny;

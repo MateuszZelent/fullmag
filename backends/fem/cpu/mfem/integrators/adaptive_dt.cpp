@@ -276,7 +276,11 @@ bool compute_adaptive_attempt_guard_metric(
     const std::vector<uint8_t> &frozen_node_mask,
     double &acceptance_metric,
     AdaptiveAttemptGuardMetrics &metrics,
-    std::string &error)
+    std::string &error,
+    bool unprojected_r3,
+    const std::vector<double> *ms_field,
+    double uniform_ms,
+    bool allow_zero_ms)
 {
     metrics = {};
     acceptance_metric = embedded_error_metric;
@@ -327,6 +331,17 @@ bool compute_adaptive_attempt_guard_metric(
                 std::to_string(node);
             return false;
         }
+        if (unprojected_r3) {
+            continue;
+        }
+        if (allow_zero_ms) {
+            const double ms_i = (ms_field != nullptr && node < ms_field->size())
+                ? (*ms_field)[node]
+                : uniform_ms;
+            if (!(ms_i > 0.0)) {
+                continue;
+            }
+        }
         const double old_norm = std::hypot(ox, oy, oz);
         const double candidate_norm = std::hypot(cx, cy, cz);
         if (!(old_norm >= std::numeric_limits<double>::min()) ||
@@ -352,12 +367,12 @@ bool compute_adaptive_attempt_guard_metric(
         metrics.max_spin_rotation = std::max(metrics.max_spin_rotation, rotation);
     }
 
-    if (policy.has_norm_tolerance) {
+    if (!unprojected_r3 && policy.has_norm_tolerance) {
         acceptance_metric = std::max(
             acceptance_metric,
             metrics.max_norm_defect / policy.norm_tolerance);
     }
-    if (policy.has_max_spin_rotation) {
+    if (!unprojected_r3 && policy.has_max_spin_rotation) {
         acceptance_metric = std::max(
             acceptance_metric,
             metrics.max_spin_rotation / policy.max_spin_rotation);

@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use utoipa::{IntoParams, ToSchema};
 
+use crate::analysis::mfm_lift_scan::{
+    build_terrain_following_scan_grid, evaluate_mfm_lift_scan, extract_fdm_magnetic_body,
+    extract_fem_magnetic_body, validate_kernel_params, MfmKernelParams, MfmLiftScanError,
+    DEFAULT_MIN_CLEARANCE_M,
+};
 use crate::analysis::topological_charge::{
     compute_oriented_charge, fdm_weighted_mean, fem_midpoint_weights, qualify_boundary,
     qualify_support_topology, BoundaryQualification, OrientedChargeInput, OrientedChargeQuality,
@@ -25,6 +30,7 @@ use crate::router_v2::handlers::data::resolved_vector_field::{
 };
 use crate::router_v2::handlers::sessions::status::{domain_generation_id, field_quantity_revision};
 use crate::schemas::analysis_extensions::{
+    MfmLiftScanRequest, MfmLiftScanResource, MfmLiftScanStatus, MfmTipSpecResource,
     TopologicalChargeExecutionProvenance as TopologicalChargeExecutionProvenanceV2,
     TopologicalChargeLayerSample as TopologicalChargeLayerSampleV2,
     TopologicalChargeMethod as TopologicalChargeMethodV2,
@@ -1945,9 +1951,330 @@ fn fdm_result_warnings(
         .collect()
 }
 
+fn resolve_scene_ms_for_mfm(
+    scene: Option<&fullmag_authoring::SceneDocument>,
+    object_id: Option<&str>,
+) -> f64 {
+    let Some(scene) = scene else {
+        return 800.0e3;
+    };
+    if let Some(target_id) = object_id {
+        if let Some(obj) = scene
+            .objects
+            .iter()
+            .find(|obj| obj.id == target_id || obj.name == target_id)
+        {
+            if let Some(ms) = scene
+                .materials
+                .iter()
+                .find(|mat| mat.id == obj.material_ref)
+                .and_then(|mat| mat.properties.ms)
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                return ms;
+            }
+        }
+    }
+    scene
+        .materials
+        .iter()
+        .filter_map(|mat| mat.properties.ms)
+        .find(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(800.0e3)
+}
+
+fn resolve_scene_pbc_periods_and_images(
+    scene: Option<&fullmag_authoring::SceneDocument>,
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+    requested_images: Option<[u32; 2]>,
+) -> ([Option<f64>; 2], [u32; 2]) {
+    let pbc = scene.and_then(|doc| doc.study.pbc.as_ref().and_then(|inner| inner.as_ref()));
+    let lx = (bounds_max[0] - bounds_min[0]).abs();
+    let ly = (bounds_max[1] - bounds_min[1]).abs();
+    let (px, py, default_ix, default_iy) = if let Some(pbc) = pbc {
+        let x_periodic = pbc.axes[0] == fullmag_ir::AxisBoundary::Periodic && lx > 0.0;
+        let y_periodic = pbc.axes[1] == fullmag_ir::AxisBoundary::Periodic && ly > 0.0;
+        let px = x_periodic.then_some(lx);
+        let py = y_periodic.then_some(ly);
+        let counts = pbc.image_counts.unwrap_or([4, 4, 0]);
+        (
+            px,
+            py,
+            if px.is_some() { counts[0].clamp(1, 16) } else { 0 },
+            if py.is_some() { counts[1].clamp(1, 16) } else { 0 },
+        )
+    } else {
+        (None, None, 0, 0)
+    };
+    let images = if let Some([ix, iy]) = requested_images {
+        [
+            if px.is_some() { ix.min(16) } else { 0 },
+            if py.is_some() { iy.min(16) } else { 0 },
+        ]
+    } else {
+        [default_ix, default_iy]
+    };
+    ([px, py], images)
+}
+
+/// Evaluate a dual-pass terrain-following MFM lift scan from the current session's
+/// authoritative FDM or FEM magnetization state (`eq-vdw-mfm-phase-signal`).
+#[utoipa::path(
+    post,
+    path = "/v2/sessions/current/analysis/extensions/mfm-lift-scan",
+    request_body = MfmLiftScanRequest,
+    responses(
+        (status = 200, description = "Dual-pass terrain-following MFM lift-scan result", body = MfmLiftScanResource),
+        (status = 400, description = "Invalid MFM tip/lift input or fail-closed collision"),
+        (status = 404, description = "No active live workspace or requested object not found")
+    ),
+    tag = "analysis"
+)]
+pub async fn post_mfm_lift_scan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MfmLiftScanRequest>,
+) -> Result<Json<MfmLiftScanResource>, ApiError> {
+    let tip_spec = MfmTipSpecResource {
+        tip_moment_am2: req.tip_moment_am2,
+        tip_moment_vector_am2: req.tip_moment_am2,
+        tip_monopole_am: req.tip_monopole_am,
+        cantilever_q_over_k: req.cantilever_q_over_k,
+    };
+    let preliminary_params = MfmKernelParams {
+        lift_m: req.lift_m,
+        tip_moment_am2: req.tip_moment_am2,
+        tip_monopole_am: req.tip_monopole_am,
+        cantilever_q_over_k: req.cantilever_q_over_k,
+        pbc_periods_m: [None, None],
+        pbc_images: req.pbc_images.unwrap_or([0, 0]),
+        min_clearance_m: DEFAULT_MIN_CLEARANCE_M,
+    };
+    if let Err(err) = validate_kernel_params(&preliminary_params) {
+        return Err(ApiError::bad_request(err.to_string()));
+    }
+    if let Some(nx) = req.nx {
+        if !(2..=128).contains(&nx) {
+            return Err(ApiError::bad_request("nx must be between 2 and 128"));
+        }
+    }
+    if let Some(ny) = req.ny {
+        if !(1..=128).contains(&ny) {
+            return Err(ApiError::bad_request("ny must be between 1 and 128"));
+        }
+    }
+    if let Some([ix, iy]) = req.pbc_images {
+        if ix > 16 || iy > 16 {
+            return Err(ApiError::bad_request(
+                "pbc_images entries must be between 0 and 16",
+            ));
+        }
+    }
+
+    let snapshot = state
+        .current_live_state
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+    let scene = snapshot.scene_document.as_ref();
+    let scene_revision = scene.map(|doc| doc.revision);
+    let computed_at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let resolved_object_id = if let Some(requested_id) = req.object_id.as_deref() {
+        let trimmed = requested_id.trim();
+        if trimmed.is_empty() {
+            None
+        } else if let Some(scene_doc) = scene {
+            let found = scene_doc
+                .objects
+                .iter()
+                .find(|obj| obj.id == trimmed || obj.name == trimmed)
+                .ok_or_else(|| ApiError::not_found(format!("object not found: {trimmed}")))?;
+            Some(found.id.clone())
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else {
+        None
+    };
+
+    let resolved_field = resolve_topological_charge_magnetization(
+        &state,
+        &snapshot,
+        req.snapshot_id.as_deref(),
+        req.stage_id.as_deref(),
+    )
+    .await?;
+
+    let Some(field) = resolved_field else {
+        return Ok(Json(MfmLiftScanResource {
+            schema_version: "mfm_lift_scan.v1".to_string(),
+            status: MfmLiftScanStatus::NoCurrentMagnetization,
+            object_id: resolved_object_id,
+            nx: 0,
+            ny: 0,
+            scan_points_m: Vec::new(),
+            hz_apm: Vec::new(),
+            dhz_dz: Vec::new(),
+            d2hz_dz2: Vec::new(),
+            dfz_dz: Vec::new(),
+            phase_rad: Vec::new(),
+            phase_deg: Vec::new(),
+            lift_m: req.lift_m,
+            top_surface_z_m: Vec::new(),
+            tip_spec,
+            pbc_periods_m: [None, None],
+            pbc_images: [0, 0],
+            source_kind: "none".to_string(),
+            source_count: 0,
+            active_source_count: 0,
+            phase_peak_to_peak_rad: 0.0,
+            phase_peak_to_peak_deg: 0.0,
+            min_clearance_m: req.lift_m,
+            airbox_cross_check: None,
+            field_revision: None,
+            scene_revision,
+            computed_at_unix_ms,
+            warnings: vec![
+                "No qualified live or materialized magnetization state is currently available for MFM evaluation.".to_string(),
+            ],
+        }));
+    };
+
+    let ms_default = resolve_scene_ms_for_mfm(scene, resolved_object_id.as_deref());
+    let is_fem = snapshot.fem_mesh.is_some() && !is_fdm_snapshot(&snapshot);
+    let body = if is_fem {
+        let mesh = snapshot
+            .fem_mesh
+            .as_deref()
+            .ok_or_else(|| ApiError::internal("missing FEM mesh for MFM evaluation"))?;
+        let expanded_m = if let Some(node_ids) = field.global_node_ids.as_deref() {
+            expand_compact_fem_node_values(&field.values, node_ids, mesh.nodes.len())
+                .map_err(ApiError::bad_request)?
+        } else {
+            field.values.clone()
+        };
+        extract_fem_magnetic_body(mesh, &expanded_m, ms_default, resolved_object_id.as_deref())
+    } else {
+        let grid = field.grid.unwrap_or([field.values.len() as u32, 1, 1]);
+        let fdm_geom = fdm_profile_geometry(&snapshot).unwrap_or(FdmProfileGeometry {
+            origin_m: [0.0, 0.0, 0.0],
+            cell_size_m: [5.0e-9, 5.0e-9, 5.0e-9],
+        });
+        extract_fdm_magnetic_body(
+            grid,
+            fdm_geom.origin_m,
+            fdm_geom.cell_size_m,
+            &field.values,
+            ms_default,
+        )
+    };
+
+    let body = match body {
+        Ok(body) => body,
+        Err(MfmLiftScanError::EmptySupport(msg)) => {
+            return Ok(Json(MfmLiftScanResource {
+                schema_version: "mfm_lift_scan.v1".to_string(),
+                status: MfmLiftScanStatus::EmptySupport,
+                object_id: resolved_object_id,
+                nx: 0,
+                ny: 0,
+                scan_points_m: Vec::new(),
+                hz_apm: Vec::new(),
+                dhz_dz: Vec::new(),
+                d2hz_dz2: Vec::new(),
+                dfz_dz: Vec::new(),
+                phase_rad: Vec::new(),
+                phase_deg: Vec::new(),
+                lift_m: req.lift_m,
+                top_surface_z_m: Vec::new(),
+                tip_spec,
+                pbc_periods_m: [None, None],
+                pbc_images: [0, 0],
+                source_kind: if is_fem { "fem_element" } else { "fdm" }.to_string(),
+                source_count: 0,
+                active_source_count: 0,
+                phase_peak_to_peak_rad: 0.0,
+                phase_peak_to_peak_deg: 0.0,
+                min_clearance_m: req.lift_m,
+                airbox_cross_check: None,
+                field_revision: Some(field.field_revision),
+                scene_revision,
+                computed_at_unix_ms,
+                warnings: vec![msg],
+            }));
+        }
+        Err(err) => return Err(ApiError::bad_request(err.to_string())),
+    };
+
+    let nx = req.nx.unwrap_or(32).clamp(2, 128);
+    let ny = req.ny.unwrap_or(1).clamp(1, 128);
+    let (scan_xy, top_surface_z) = build_terrain_following_scan_grid(&body, nx, ny);
+    let (pbc_periods_m, pbc_images) =
+        resolve_scene_pbc_periods_and_images(scene, body.bounds_min, body.bounds_max, req.pbc_images);
+
+    let kernel_params = MfmKernelParams {
+        lift_m: req.lift_m,
+        tip_moment_am2: req.tip_moment_am2,
+        tip_monopole_am: req.tip_monopole_am,
+        cantilever_q_over_k: req.cantilever_q_over_k,
+        pbc_periods_m,
+        pbc_images,
+        min_clearance_m: DEFAULT_MIN_CLEARANCE_M,
+    };
+
+    let eval = evaluate_mfm_lift_scan(&body.sources, &scan_xy, &top_surface_z, &kernel_params)
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+
+    let mut warnings = Vec::new();
+    if eval.active_source_count == 0 {
+        warnings.push("All extracted magnetic sources have zero dipole moment (paramagnetic or zero-Ms state).".to_string());
+    }
+
+    Ok(Json(MfmLiftScanResource {
+        schema_version: "mfm_lift_scan.v1".to_string(),
+        status: MfmLiftScanStatus::Ready,
+        object_id: resolved_object_id,
+        nx,
+        ny,
+        scan_points_m: eval.scan_points_m,
+        hz_apm: eval.hz_apm,
+        dhz_dz: eval.dhz_dz,
+        d2hz_dz2: eval.d2hz_dz2,
+        dfz_dz: eval.dfz_dz,
+        phase_rad: eval.phase_rad,
+        phase_deg: eval.phase_deg,
+        lift_m: req.lift_m,
+        top_surface_z_m: eval.top_surface_z_m,
+        tip_spec,
+        pbc_periods_m,
+        pbc_images,
+        source_kind: body.source_kind.to_string(),
+        source_count: eval.source_count,
+        active_source_count: eval.active_source_count,
+        phase_peak_to_peak_rad: eval.phase_peak_to_peak_rad,
+        phase_peak_to_peak_deg: eval.phase_peak_to_peak_deg,
+        min_clearance_m: eval.min_clearance_m,
+        airbox_cross_check: None,
+        field_revision: Some(field.field_revision),
+        scene_revision,
+        computed_at_unix_ms,
+        warnings,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::analysis::topological_charge::{
+    use crate::analysis::mfm_lift_scan::{
+    build_terrain_following_scan_grid, evaluate_mfm_lift_scan, extract_fdm_magnetic_body,
+    extract_fem_magnetic_body, validate_kernel_params, MfmKernelParams, MfmLiftScanError,
+    DEFAULT_MIN_CLEARANCE_M,
+};
+use crate::analysis::topological_charge::{
         TopologicalChargeResult, TopologicalChargeWarning as CoreTopologicalChargeWarning,
         TopologicalChargeWarningCode,
     };

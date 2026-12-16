@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -105,6 +106,27 @@ std::uint64_t hash_mesh_geometry(const Context &ctx, const mfem::Mesh &mesh)
     return state;
 }
 
+std::array<double, 3> resolve_fallback_exchange_normal(const Context &ctx)
+{
+    auto normalize_or_default = [](const std::array<double, 3> &v) -> std::array<double, 3> {
+        const double norm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (std::isfinite(norm) && norm > 1.0e-15) {
+            return {v[0] / norm, v[1] / norm, v[2] / norm};
+        }
+        return {0.0, 0.0, 1.0};
+    };
+    if (ctx.material_fields.has_exchange_normal) {
+        return normalize_or_default(ctx.material_fields.exchange_normal);
+    }
+    if (ctx.anisotropy.uniaxial_enabled) {
+        return normalize_or_default(ctx.anisotropy.uniaxial_axis);
+    }
+    if (ctx.dmi.interfacial_enabled) {
+        return normalize_or_default(ctx.dmi.interface_normal);
+    }
+    return {0.0, 0.0, 1.0};
+}
+
 std::uint64_t hash_material_coefficients(const Context &ctx)
 {
     std::uint64_t state = kFnvOffsetBasis;
@@ -114,8 +136,108 @@ std::uint64_t hash_material_coefficients(const Context &ctx)
     hash_vector(state, ctx.material_fields.Ms_element_field);
     hash_vector(state, ctx.material_fields.A_field);
     hash_vector(state, ctx.material_fields.A_element_field);
+    hash_scalar(state, ctx.material_fields.allow_zero_ms);
+    hash_scalar(state, ctx.material_fields.has_exchange_stiffness_perp);
+    hash_scalar(state, ctx.material_fields.exchange_stiffness_perp);
+    hash_vector(state, ctx.material_fields.A_perp_field);
+    if (ctx.material_fields.has_exchange_stiffness_perp ||
+        !ctx.material_fields.A_perp_field.empty()) {
+        // Hash only the normal source actually consumed by VdwExchangeTensorCoefficient
+        // (priority: exchange_normal_field > anisotropy_axis_field > dmi_interface_normal_field
+        // > scalar fallback) so post-create DMI normal updates do not falsely invalidate
+        // an exchange operator that uses an explicit exchange_normal_field or anisotropy axis.
+        const auto fallback_normal = resolve_fallback_exchange_normal(ctx);
+        hash_bytes(state, fallback_normal.data(), fallback_normal.size());
+        if (!ctx.material_fields.exchange_normal_x_field.empty()) {
+            hash_scalar(state, std::uint32_t{1u});
+            hash_vector(state, ctx.material_fields.exchange_normal_x_field);
+            hash_vector(state, ctx.material_fields.exchange_normal_y_field);
+            hash_vector(state, ctx.material_fields.exchange_normal_z_field);
+        } else if (!ctx.anisotropy.uniaxial_axis_x_field.empty() &&
+                   !ctx.anisotropy.uniaxial_axis_y_field.empty() &&
+                   !ctx.anisotropy.uniaxial_axis_z_field.empty()) {
+            hash_scalar(state, std::uint32_t{2u});
+            hash_vector(state, ctx.anisotropy.uniaxial_axis_x_field);
+            hash_vector(state, ctx.anisotropy.uniaxial_axis_y_field);
+            hash_vector(state, ctx.anisotropy.uniaxial_axis_z_field);
+        } else if (!ctx.dmi.interface_normal_x_field.empty() &&
+                   !ctx.dmi.interface_normal_y_field.empty() &&
+                   !ctx.dmi.interface_normal_z_field.empty()) {
+            hash_scalar(state, std::uint32_t{3u});
+            hash_vector(state, ctx.dmi.interface_normal_x_field);
+            hash_vector(state, ctx.dmi.interface_normal_y_field);
+            hash_vector(state, ctx.dmi.interface_normal_z_field);
+        } else {
+            hash_scalar(state, std::uint32_t{0u});
+        }
+    }
     return state;
 }
+
+class VdwExchangeTensorCoefficient final : public mfem::MatrixCoefficient {
+public:
+    VdwExchangeTensorCoefficient(
+        int dim,
+        mfem::Coefficient &a_par_coeff,
+        mfem::Coefficient *a_perp_coeff,
+        double uniform_a_perp,
+        mfem::Coefficient *nx_coeff,
+        mfem::Coefficient *ny_coeff,
+        mfem::Coefficient *nz_coeff,
+        std::array<double, 3> fallback_normal)
+        : mfem::MatrixCoefficient(dim),
+          a_par_coeff_(a_par_coeff),
+          a_perp_coeff_(a_perp_coeff),
+          uniform_a_perp_(uniform_a_perp),
+          nx_coeff_(nx_coeff),
+          ny_coeff_(ny_coeff),
+          nz_coeff_(nz_coeff),
+          fallback_normal_(fallback_normal)
+    {
+    }
+
+    void Eval(
+        mfem::DenseMatrix &K,
+        mfem::ElementTransformation &T,
+        const mfem::IntegrationPoint &ip) override
+    {
+        const int dim = GetHeight();
+        K.SetSize(dim, dim);
+        const double a_par = std::max(0.0, a_par_coeff_.Eval(T, ip));
+        const double a_perp = std::max(
+            0.0,
+            a_perp_coeff_ != nullptr ? a_perp_coeff_->Eval(T, ip) : uniform_a_perp_);
+
+        std::array<double, 3> n = fallback_normal_;
+        if (nx_coeff_ != nullptr && ny_coeff_ != nullptr && nz_coeff_ != nullptr) {
+            const double nx = nx_coeff_->Eval(T, ip);
+            const double ny = ny_coeff_->Eval(T, ip);
+            const double nz = nz_coeff_->Eval(T, ip);
+            const double norm = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (std::isfinite(norm) && norm > 1.0e-15) {
+                n = {nx / norm, ny / norm, nz / norm};
+            }
+        }
+
+        const double delta = a_perp - a_par;
+        for (int r = 0; r < dim; ++r) {
+            for (int c = 0; c < dim; ++c) {
+                const double nr = (r < 3) ? n[static_cast<size_t>(r)] : 0.0;
+                const double nc = (c < 3) ? n[static_cast<size_t>(c)] : 0.0;
+                K(r, c) = (r == c ? a_par : 0.0) + delta * nr * nc;
+            }
+        }
+    }
+
+private:
+    mfem::Coefficient &a_par_coeff_;
+    mfem::Coefficient *a_perp_coeff_;
+    double uniform_a_perp_;
+    mfem::Coefficient *nx_coeff_;
+    mfem::Coefficient *ny_coeff_;
+    mfem::Coefficient *nz_coeff_;
+    std::array<double, 3> fallback_normal_;
+};
 
 std::uint64_t hash_boundary_data(const Context &ctx, const mfem::Mesh &mesh)
 {
@@ -485,9 +607,119 @@ bool initialize_exchange_operator_mfem(
     // can abort in `GetDofToQuad(..., DofToQuad::FULL)` before startup. Use the
     // assembled operator path so FEM can execute through device-backed SpMV.
     exchange_form->SetAssemblyLevel(mfem::AssemblyLevel::LEGACY);
-    exchange_form->AddDomainIntegrator(
-        new mfem::DiffusionIntegrator(a_coeff),
-        magnetic_attr_marker);
+    const bool use_vdw_anisotropic_exchange =
+        ctx.material_fields.has_exchange_stiffness_perp ||
+        !ctx.material_fields.A_perp_field.empty();
+    std::unique_ptr<mfem::GridFunction> gf_a_perp;
+    std::unique_ptr<mfem::GridFunctionCoefficient> a_perp_coeff;
+    std::unique_ptr<mfem::GridFunction> gf_nx;
+    std::unique_ptr<mfem::GridFunction> gf_ny;
+    std::unique_ptr<mfem::GridFunction> gf_nz;
+    std::unique_ptr<mfem::GridFunctionCoefficient> nx_coeff;
+    std::unique_ptr<mfem::GridFunctionCoefficient> ny_coeff;
+    std::unique_ptr<mfem::GridFunctionCoefficient> nz_coeff;
+    std::unique_ptr<VdwExchangeTensorCoefficient> vdw_matrix_coeff;
+
+    if (use_vdw_anisotropic_exchange) {
+        const int ndofs = fes.GetNDofs();
+        auto build_host_gf = [&](const std::vector<double> &values,
+                                 const char *name,
+                                 std::unique_ptr<mfem::GridFunction> &out_gf,
+                                 std::unique_ptr<mfem::GridFunctionCoefficient> &out_coeff) -> bool {
+            if (values.size() != static_cast<size_t>(ndofs)) {
+                error = std::string("vdW anisotropic exchange field '") + name +
+                    "' length " + std::to_string(values.size()) +
+                    " does not match MFEM FE space ndofs=" + std::to_string(ndofs);
+                return false;
+            }
+            out_gf = std::make_unique<mfem::GridFunction>(&fes);
+            out_gf->UseDevice(false);
+            std::copy(values.begin(), values.end(), out_gf->HostWrite());
+            out_coeff = std::make_unique<mfem::GridFunctionCoefficient>(out_gf.get());
+            return true;
+        };
+
+        if (!ctx.material_fields.A_perp_field.empty()) {
+            if (!build_host_gf(
+                    ctx.material_fields.A_perp_field, "A_perp_field", gf_a_perp, a_perp_coeff)) {
+                return false;
+            }
+        }
+        const std::vector<double> *src_nx = nullptr;
+        const std::vector<double> *src_ny = nullptr;
+        const std::vector<double> *src_nz = nullptr;
+        const char *normal_src_name = nullptr;
+        if (!ctx.material_fields.exchange_normal_x_field.empty()) {
+            src_nx = &ctx.material_fields.exchange_normal_x_field;
+            src_ny = &ctx.material_fields.exchange_normal_y_field;
+            src_nz = &ctx.material_fields.exchange_normal_z_field;
+            normal_src_name = "exchange_normal_field";
+        } else if (!ctx.anisotropy.uniaxial_axis_x_field.empty() &&
+                   !ctx.anisotropy.uniaxial_axis_y_field.empty() &&
+                   !ctx.anisotropy.uniaxial_axis_z_field.empty()) {
+            src_nx = &ctx.anisotropy.uniaxial_axis_x_field;
+            src_ny = &ctx.anisotropy.uniaxial_axis_y_field;
+            src_nz = &ctx.anisotropy.uniaxial_axis_z_field;
+            normal_src_name = "anisotropy_axis_field";
+        } else if (!ctx.dmi.interface_normal_x_field.empty() &&
+                   !ctx.dmi.interface_normal_y_field.empty() &&
+                   !ctx.dmi.interface_normal_z_field.empty()) {
+            src_nx = &ctx.dmi.interface_normal_x_field;
+            src_ny = &ctx.dmi.interface_normal_y_field;
+            src_nz = &ctx.dmi.interface_normal_z_field;
+            normal_src_name = "dmi_interface_normal_field";
+        }
+        if (src_nx != nullptr) {
+            if (!build_host_gf(*src_nx, normal_src_name, gf_nx, nx_coeff) ||
+                !build_host_gf(*src_ny, normal_src_name, gf_ny, ny_coeff) ||
+                !build_host_gf(*src_nz, normal_src_name, gf_nz, nz_coeff)) {
+                return false;
+            }
+        }
+
+        const double uniform_a_perp = ctx.material_fields.has_exchange_stiffness_perp
+            ? ctx.material_fields.exchange_stiffness_perp
+            : ctx.material_fields.material.exchange_stiffness;
+        vdw_matrix_coeff = std::make_unique<VdwExchangeTensorCoefficient>(
+            mesh.SpaceDimension(),
+            a_coeff,
+            a_perp_coeff.get(),
+            uniform_a_perp,
+            nx_coeff.get(),
+            ny_coeff.get(),
+            nz_coeff.get(),
+            resolve_fallback_exchange_normal(ctx));
+
+        auto *diff_integrator = new mfem::DiffusionIntegrator(*vdw_matrix_coeff);
+        // Use degree-(2*fe_order) quadrature when all magnetic elements share one
+        // geometry so spatially varying A(x_q) and n_hat(x_q) integrate accurately.
+        mfem::Geometry::Type single_geom = mfem::Geometry::INVALID;
+        bool uniform_magnetic_geom = true;
+        for (int e = 0; e < mesh.GetNE(); ++e) {
+            if (!ctx.mesh.magnetic_element_mask.empty() &&
+                static_cast<size_t>(e) < ctx.mesh.magnetic_element_mask.size() &&
+                ctx.mesh.magnetic_element_mask[e] == 0u) {
+                continue;
+            }
+            const mfem::Geometry::Type g = mesh.GetElementBaseGeometry(e);
+            if (single_geom == mfem::Geometry::INVALID) {
+                single_geom = g;
+            } else if (single_geom != g) {
+                uniform_magnetic_geom = false;
+                break;
+            }
+        }
+        if (uniform_magnetic_geom && single_geom != mfem::Geometry::INVALID) {
+            const int quad_order =
+                2 * std::max(1, static_cast<int>(ctx.base_plan.fe_order));
+            diff_integrator->SetIntRule(&mfem::IntRules.Get(single_geom, quad_order));
+        }
+        exchange_form->AddDomainIntegrator(diff_integrator, magnetic_attr_marker);
+    } else {
+        exchange_form->AddDomainIntegrator(
+            new mfem::DiffusionIntegrator(a_coeff),
+            magnetic_attr_marker);
+    }
     exchange_form->Assemble();
     exchange_form->Finalize();
 

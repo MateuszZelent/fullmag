@@ -75,9 +75,12 @@ impl ExchangeLlgProblem {
             if !self.is_active(i) {
                 continue;
             }
-            let ms_safe = self.ms_at(i).max(1e-30);
+            let ms = self.ms_at(i);
+            if ms <= 0.0 {
+                continue;
+            }
             if let Some(ref uni) = uni_prepared {
-                uniaxial[i] = uni.field_at(i, *m, ms_safe);
+                uniaxial[i] = uni.field_at(i, *m, ms);
             }
             if let Some(ref cub) = self.terms.cubic_anisotropy {
                 let n1 = norm(cub.axis1).max(1e-30);
@@ -89,7 +92,7 @@ impl ExchangeLlgProblem {
                 let m2 = dot(*m, c2);
                 let m3 = dot(*m, c3);
                 let sigma = m1 * m1 * m2 * m2 + m2 * m2 * m3 * m3 + m1 * m1 * m3 * m3;
-                let pf = 2.0 / (MU0 * ms_safe);
+                let pf = 2.0 / (MU0 * ms);
                 let g1 = -pf
                     * (cub.kc1 * m1 * (m2 * m2 + m3 * m3)
                         + cub.kc2 * m1 * m2 * m2 * m3 * m3
@@ -137,7 +140,7 @@ impl ExchangeLlgProblem {
         let cell_volume = self.cell_size.volume();
 
         (0..magnetization.len())
-            .filter(|&i| self.is_active(i))
+            .filter(|&i| self.is_magnetic_cell(i))
             .map(|i| {
                 let m = [magnetization.x[i], magnetization.y[i], magnetization.z[i]];
                 let uni_data = uni_prepared.as_ref().map(|uni| uni.params_at(i));
@@ -170,13 +173,16 @@ impl ExchangeLlgProblem {
             if !self.is_active(i) {
                 continue;
             }
-            let ms_safe = self.ms_at(i).max(1e-30);
+            let ms = self.ms_at(i);
+            if ms <= 0.0 {
+                continue;
+            }
             let mx = magnetization.x[i];
             let my = magnetization.y[i];
             let mz = magnetization.z[i];
 
             if let Some(ref uni) = uni_prepared {
-                let f = uni.field_at(i, [mx, my, mz], ms_safe);
+                let f = uni.field_at(i, [mx, my, mz], ms);
                 h_eff.x[i] += f[0];
                 h_eff.y[i] += f[1];
                 h_eff.z[i] += f[2];
@@ -186,7 +192,7 @@ impl ExchangeLlgProblem {
                 let m2 = mx * c2[0] + my * c2[1] + mz * c2[2];
                 let m3 = mx * c3[0] + my * c3[1] + mz * c3[2];
                 let sigma = m1 * m1 * m2 * m2 + m2 * m2 * m3 * m3 + m1 * m1 * m3 * m3;
-                let pf = 2.0 / (MU0 * ms_safe);
+                let pf = 2.0 / (MU0 * ms);
                 let g1 = -pf
                     * (kc1 * m1 * (m2 * m2 + m3 * m3)
                         + kc2 * m1 * m2 * m2 * m3 * m3
@@ -230,16 +236,19 @@ impl ExchangeLlgProblem {
             if !self.is_active(i) {
                 return;
             }
-            let ms_safe = self.ms_at(i).max(1e-30);
+            let ms = self.ms_at(i);
+            if ms <= 0.0 {
+                return;
+            }
             if let Some(ref uni) = uni_prepared {
-                *h = add(*h, uni.field_at(i, *m, ms_safe));
+                *h = add(*h, uni.field_at(i, *m, ms));
             }
             if let Some((c1, c2, c3, kc1, kc2, kc3)) = &cub_data {
                 let m1 = dot(*m, *c1);
                 let m2 = dot(*m, *c2);
                 let m3 = dot(*m, *c3);
                 let sigma = m1 * m1 * m2 * m2 + m2 * m2 * m3 * m3 + m1 * m1 * m3 * m3;
-                let pf = 2.0 / (MU0 * ms_safe);
+                let pf = 2.0 / (MU0 * ms);
                 let g1 = -pf
                     * (kc1 * m1 * (m2 * m2 + m3 * m3)
                         + kc2 * m1 * m2 * m2 * m3 * m3

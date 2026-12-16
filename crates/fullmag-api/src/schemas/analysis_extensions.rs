@@ -326,6 +326,147 @@ pub struct TopologicalChargeResourceV2 {
     pub warnings: Vec<TopologicalChargeWarning>,
 }
 
+fn default_mfm_lift_m() -> f64 {
+    40.0e-9
+}
+
+fn default_mfm_tip_moment_am2() -> [f64; 3] {
+    [0.0, 0.0, 1.0e-16]
+}
+
+fn default_mfm_cantilever_q_over_k() -> f64 {
+    1.0e3
+}
+
+/// Point-dipole + point-monopole MFM probe specification matching `fullmag.analysis.MfmTipSpec.to_dict()`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MfmTipSpecResource {
+    #[serde(rename = "tip_moment_Am2")]
+    pub tip_moment_am2: [f64; 3],
+    #[serde(rename = "tip_moment_vector_Am2")]
+    pub tip_moment_vector_am2: [f64; 3],
+    #[serde(rename = "tip_monopole_Am")]
+    pub tip_monopole_am: f64,
+    pub cantilever_q_over_k: f64,
+}
+
+/// Optional cross-check comparing dipolar vacuum `Hz_Apm` against FEM airbox `H_demag`/`demag_phi`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MfmAirboxCrossCheckResource {
+    pub sampled_count: usize,
+    pub total_scan_points: usize,
+    #[serde(rename = "airbox_Hz_Apm")]
+    pub airbox_hz_apm: Vec<f64>,
+    #[serde(rename = "max_abs_diff_Apm")]
+    pub max_abs_diff_apm: f64,
+    #[serde(rename = "rms_diff_Apm")]
+    pub rms_diff_apm: f64,
+    pub rel_l2_diff: f64,
+    #[serde(
+        rename = "phi_grad_Hz_Apm",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub phi_grad_hz_apm: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phi_rel_l2_diff: Option<f64>,
+}
+
+/// Scientific status of a dual-pass terrain-following MFM lift scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MfmLiftScanStatus {
+    Ready,
+    NoCurrentMagnetization,
+    EmptySupport,
+    InvalidInput,
+    Collision,
+    UnsupportedDiscretization,
+}
+
+/// Request payload for `POST /v2/sessions/current/analysis/extensions/mfm-lift-scan`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MfmLiftScanRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    /// Strictly positive terrain-following lift height in meters (`> 0`).
+    #[serde(default = "default_mfm_lift_m")]
+    pub lift_m: f64,
+    /// Tip magnetic dipole moment `(m_x, m_y, m_z)` in `A * m^2`.
+    #[serde(
+        rename = "tip_moment_Am2",
+        alias = "tip_moment_vector_Am2",
+        default = "default_mfm_tip_moment_am2"
+    )]
+    pub tip_moment_am2: [f64; 3],
+    /// Effective magnetic monopole charge `q_tip` in `A * m`.
+    #[serde(rename = "tip_monopole_Am", default)]
+    pub tip_monopole_am: f64,
+    /// Cantilever quality factor divided by spring constant `Q_c / k_c` in `m / N` (`> 0`).
+    #[serde(default = "default_mfm_cantilever_q_over_k")]
+    pub cantilever_q_over_k: f64,
+    /// Scan grid sample count along x (`2..=128`; omit for automatic resolution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nx: Option<u32>,
+    /// Scan grid sample count along y (`1..=128`; `1` yields a 1D cross-section profile).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ny: Option<u32>,
+    /// Optional explicit PBC image summation half-counts `[ix, iy]` (`0..=16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pbc_images: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+}
+
+/// Response resource for `POST /v2/sessions/current/analysis/extensions/mfm-lift-scan`.
+/// Mirrors `fullmag.analysis.MfmScanResult.to_dict()` with Control Room provenance fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MfmLiftScanResource {
+    pub schema_version: String,
+    pub status: MfmLiftScanStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    pub nx: u32,
+    pub ny: u32,
+    pub scan_points_m: Vec<[f64; 3]>,
+    #[serde(rename = "Hz_Apm")]
+    pub hz_apm: Vec<f64>,
+    #[serde(rename = "dHz_dz")]
+    pub dhz_dz: Vec<f64>,
+    #[serde(rename = "d2Hz_dz2")]
+    pub d2hz_dz2: Vec<f64>,
+    #[serde(rename = "dFz_dz")]
+    pub dfz_dz: Vec<f64>,
+    pub phase_rad: Vec<f64>,
+    pub phase_deg: Vec<f64>,
+    pub lift_m: f64,
+    pub top_surface_z_m: Vec<f64>,
+    pub tip_spec: MfmTipSpecResource,
+    pub pbc_periods_m: [Option<f64>; 2],
+    pub pbc_images: [u32; 2],
+    pub source_kind: String,
+    pub source_count: usize,
+    pub active_source_count: usize,
+    pub phase_peak_to_peak_rad: f64,
+    pub phase_peak_to_peak_deg: f64,
+    pub min_clearance_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub airbox_cross_check: Option<MfmAirboxCrossCheckResource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_revision: Option<u64>,
+    pub computed_at_unix_ms: u64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

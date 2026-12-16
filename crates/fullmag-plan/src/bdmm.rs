@@ -626,7 +626,10 @@ pub(crate) fn plan_fdm_bdmm(
     }
     let fullmag_ir::DynamicsIR::Llg {
         gyromagnetic_ratio, ..
-    } = dynamics;
+    } = dynamics
+    else {
+        return Err(unsupported("requires LLG dynamics"));
+    };
     proxy.study = StudyIR::TimeEvolution {
         dynamics: fullmag_ir::DynamicsIR::Llg {
             gyromagnetic_ratio: *gyromagnetic_ratio,

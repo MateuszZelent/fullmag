@@ -153,6 +153,46 @@ bool context_build_workspace_dependency_identity_v1(
                 append_double(material, layer.D_rotated_interfacial);
             }
         }
+        if (ctx.allow_zero_ms || ctx.has_vdw_exchange || ctx.has_llb) {
+            append_domain(material, "fullmag.fdm.workspace.vdw-thermo-llb.v1");
+            append_u32(material, ctx.allow_zero_ms ? 1U : 0U);
+            append_u32(material, ctx.has_vdw_exchange ? 1U : 0U);
+            append_u32(material, ctx.vdw_has_a_perp_scalar ? 1U : 0U);
+            append_double(material, ctx.vdw_a_perp_scalar);
+            append_u32(material, ctx.vdw_has_uniform_normal ? 1U : 0U);
+            for (double value : ctx.vdw_uniform_normal) append_double(material, value);
+            if (!ctx.vdw_a_perp_host.empty()) {
+                append_double_array(
+                    material, ctx.vdw_a_perp_host.data(),
+                    static_cast<uint64_t>(ctx.vdw_a_perp_host.size()));
+            }
+            if (!ctx.vdw_normal_host.empty()) {
+                append_double_array(
+                    material, ctx.vdw_normal_host.data(),
+                    static_cast<uint64_t>(ctx.vdw_normal_host.size()));
+            }
+            if (!ctx.ms_field_override_host.empty()) {
+                append_double_array(
+                    material, ctx.ms_field_override_host.data(),
+                    static_cast<uint64_t>(ctx.ms_field_override_host.size()));
+            }
+            append_u32(material, ctx.has_llb ? 1U : 0U);
+            if (ctx.has_llb) {
+                append_double(material, ctx.llb_temperature_k);
+                append_double(material, ctx.llb_spin_s);
+                append_double(material, ctx.llb_lambda_damp);
+                append_double(material, ctx.llb_mu_at_j_per_t);
+                append_double(material, ctx.llb_curie_temperature_k);
+                append_double(material, ctx.llb_m_reg);
+                append_u32(material, ctx.llb_enable_thermal_noise ? 1U : 0U);
+                append_u64(material, ctx.llb_thermal_seed);
+                if (!ctx.llb_tc_host.empty()) {
+                    append_double_array(
+                        material, ctx.llb_tc_host.data(),
+                        static_cast<uint64_t>(ctx.llb_tc_host.size()));
+                }
+            }
+        }
 
         std::vector<uint8_t> spectra;
         append_domain(spectra, "fullmag.fdm.workspace.spectra.v1");

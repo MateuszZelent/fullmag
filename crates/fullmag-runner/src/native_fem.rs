@@ -3927,6 +3927,10 @@ fn make_test_plan() -> fullmag_ir::FemPlanIR {
             bulk_dmi: None,
             dind_field: None,
             dbulk_field: None,
+            exchange_stiffness_perp: None,
+            a_perp_field: None,
+            curie_temperature: None,
+            curie_temperature_field: None,
         },
         anisotropy_axis_field: None,
         ms_element_field: None,
@@ -3993,6 +3997,9 @@ fn make_test_plan() -> fullmag_ir::FemPlanIR {
         use_consistent_mass: None,
         mtj_interfaces: None,
         voronoi_realizations: Vec::new(),
+        exchange_normal_field: None,
+        allow_zero_ms: false,
+        llb: None,
     }
 }
 
@@ -6127,6 +6134,97 @@ impl NativeFemBackend {
             reserved: 0,
             base: plan_desc_v4,
         };
+        let (exchange_normal_x_vec, exchange_normal_y_vec, exchange_normal_z_vec): (
+            Vec<f64>,
+            Vec<f64>,
+            Vec<f64>,
+        ) = if let Some(ref field) = plan.exchange_normal_field {
+            let mut nx = Vec::with_capacity(field.len());
+            let mut ny = Vec::with_capacity(field.len());
+            let mut nz = Vec::with_capacity(field.len());
+            for v in field {
+                nx.push(v[0]);
+                ny.push(v[1]);
+                nz.push(v[2]);
+            }
+            (nx, ny, nz)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let a_perp_field_ref = plan.material.a_perp_field.as_deref();
+        let tc_field_ref = plan
+            .llb
+            .as_ref()
+            .and_then(|llb| llb.curie_temperature_field.as_deref())
+            .or(plan.material.curie_temperature_field.as_deref());
+        let needs_vdw_thermo_llb_ext = plan.material.exchange_stiffness_perp.is_some()
+            || a_perp_field_ref.is_some()
+            || !exchange_normal_x_vec.is_empty()
+            || plan.allow_zero_ms
+            || plan.llb.is_some();
+        let vdw_thermo_llb_ext = needs_vdw_thermo_llb_ext.then(|| {
+            let llb = plan.llb.as_ref();
+            let resolved_llb_seed = llb
+                .and_then(|cfg| cfg.thermal_seed)
+                .unwrap_or(0);
+            ffi::fullmag_fem_vdw_thermo_llb_ext_v1 {
+                abi_version: ffi::FULLMAG_FEM_VDW_THERMO_LLB_EXT_V1_ABI_VERSION,
+                struct_size: std::mem::size_of::<ffi::fullmag_fem_vdw_thermo_llb_ext_v1>() as u32,
+                has_exchange_stiffness_perp: i32::from(
+                    plan.material.exchange_stiffness_perp.is_some() || a_perp_field_ref.is_some(),
+                ),
+                has_exchange_normal: i32::from(plan.material.anisotropy_axis.is_some()),
+                exchange_stiffness_perp: plan
+                    .material
+                    .exchange_stiffness_perp
+                    .unwrap_or(plan.material.exchange_stiffness),
+                exchange_normal: plan.material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]),
+                a_perp_field: a_perp_field_ref.map_or(std::ptr::null(), |v| v.as_ptr()),
+                a_perp_field_len: a_perp_field_ref.map_or(0, |v| v.len() as u64),
+                exchange_normal_x_field: if exchange_normal_x_vec.is_empty() {
+                    std::ptr::null()
+                } else {
+                    exchange_normal_x_vec.as_ptr()
+                },
+                exchange_normal_x_field_len: exchange_normal_x_vec.len() as u64,
+                exchange_normal_y_field: if exchange_normal_y_vec.is_empty() {
+                    std::ptr::null()
+                } else {
+                    exchange_normal_y_vec.as_ptr()
+                },
+                exchange_normal_y_field_len: exchange_normal_y_vec.len() as u64,
+                exchange_normal_z_field: if exchange_normal_z_vec.is_empty() {
+                    std::ptr::null()
+                } else {
+                    exchange_normal_z_vec.as_ptr()
+                },
+                exchange_normal_z_field_len: exchange_normal_z_vec.len() as u64,
+                allow_zero_ms: i32::from(plan.allow_zero_ms),
+                enable_llb: i32::from(llb.is_some()),
+                llb_temperature_k: llb.map_or(0.0, |cfg| cfg.temperature_k),
+                llb_spin_s: llb.map_or(1.5, |cfg| cfg.spin_s),
+                llb_lambda_damp: llb.map_or(0.02, |cfg| cfg.lambda_damp),
+                llb_mu_at_j_per_t: llb.map_or(0.0, |cfg| cfg.mu_at),
+                llb_curie_temperature_k: llb
+                    .map(|cfg| cfg.curie_temperature_k)
+                    .or(plan.material.curie_temperature)
+                    .unwrap_or(0.0),
+                llb_m_reg: llb.map_or(1.0e-12, |cfg| cfg.m_reg),
+                llb_enable_thermal_noise: i32::from(llb.is_some_and(|cfg| cfg.stochastic)),
+                reserved0: 0,
+                llb_thermal_seed: resolved_llb_seed,
+                tc_field: tc_field_ref.map_or(std::ptr::null(), |v| v.as_ptr()),
+                tc_field_len: tc_field_ref.map_or(0, |v| v.len() as u64),
+            }
+        });
+        let plan_desc_v6 = ffi::fullmag_fem_plan_desc_v6 {
+            abi_version: ffi::FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_plan_desc_v6>() as u32,
+            vdw_thermo_llb_ext: vdw_thermo_llb_ext
+                .as_ref()
+                .map_or(std::ptr::null(), |ext| ext as *const _),
+            base: plan_desc_v5,
+        };
         let adaptive_ptr = adaptive_cfg
             .as_ref()
             .map_or(std::ptr::null(), |cfg| cfg as *const _);
@@ -6148,7 +6246,36 @@ impl NativeFemBackend {
             let _create_guard = NATIVE_FEM_CREATE_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !tie_pairs_flat.is_empty() {
+            if vdw_thermo_llb_ext.is_some() {
+                if !tie_pairs_flat.is_empty() {
+                    let nm_ptr = if nm_solid_markers.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        nm_solid_markers.as_ptr()
+                    };
+                    unsafe {
+                        ffi::fullmag_fem_backend_create_v7_with_mtj_ties_v1(
+                            &plan_desc_v6,
+                            adaptive_ptr,
+                            nm_ptr,
+                            nm_solid_markers.len() as u64,
+                            tie_pairs_flat.as_ptr(),
+                            (tie_pairs_flat.len() / 2) as u64,
+                        )
+                    }
+                } else if nm_solid_markers.is_empty() {
+                    unsafe { ffi::fullmag_fem_backend_create_v7(&plan_desc_v6, adaptive_ptr) }
+                } else {
+                    unsafe {
+                        ffi::fullmag_fem_backend_create_v7_with_nm_markers_v1(
+                            &plan_desc_v6,
+                            adaptive_ptr,
+                            nm_solid_markers.as_ptr(),
+                            nm_solid_markers.len() as u64,
+                        )
+                    }
+                }
+            } else if !tie_pairs_flat.is_empty() {
                 let nm_ptr = if nm_solid_markers.is_empty() {
                     std::ptr::null()
                 } else {
@@ -11044,12 +11171,15 @@ fn tetra_dg0_p1_dot_integral(
             continue;
         }
         let ms = saturation_magnetisation_by_element[element_index];
-        if !ms.is_finite() || ms <= 0.0 {
+        if !ms.is_finite() || ms < 0.0 {
             return Err(RunError {
                 message: format!(
-                    "DG0 energy projection requires positive finite Ms on magnetic element {element_index}"
+                    "DG0 energy projection requires non-negative finite Ms on magnetic element {element_index}"
                 ),
             });
+        }
+        if ms == 0.0 {
+            continue;
         }
         let volume = tetrahedron_volume(nodes, element)?;
         let mut left_sum = [0.0; 3];
@@ -11101,12 +11231,15 @@ fn conservative_dg0_p1_dot_projection(
             continue;
         }
         let ms = saturation_magnetisation_by_element[element_index];
-        if !ms.is_finite() || ms <= 0.0 {
+        if !ms.is_finite() || ms < 0.0 {
             return Err(RunError {
                 message: format!(
-                    "DG0 energy projection requires positive finite Ms on magnetic element {element_index}"
+                    "DG0 energy projection requires non-negative finite Ms on magnetic element {element_index}"
                 ),
             });
+        }
+        if ms == 0.0 {
+            continue;
         }
         let volume = tetrahedron_volume(nodes, element)?;
         let mut left_sum = [0.0; 3];
@@ -14606,6 +14739,10 @@ mod tests {
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             anisotropy_axis_field: None,
             ms_element_field: None,
@@ -14672,6 +14809,9 @@ mod tests {
             use_consistent_mass: None,
             mtj_interfaces: None,
             voronoi_realizations: Vec::new(),
+            exchange_normal_field: None,
+            allow_zero_ms: false,
+            llb: None,
         }
     }
 

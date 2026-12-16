@@ -186,6 +186,43 @@ bool initialize_context_gpu_state(Context &ctx, std::string &error) {
             return gpu_bootstrap_failed(ctx, error);
         }
     }
+    if (ctx.gpu_state.device.lifecycle.allocated && ctx.llb.enabled) {
+        if (!gpu_state_upload_llb_tc_field(
+                ctx.gpu_state.device,
+                ctx.llb.tc_field.empty() ? nullptr : ctx.llb.tc_field.data(),
+                static_cast<uint64_t>(ctx.llb.tc_field.size()),
+                ctx.llb.curie_temperature_k,
+                ctx.transfer_audit.audit,
+                error)) {
+            return gpu_bootstrap_failed(ctx, error);
+        }
+    }
+    if (ctx.gpu_state.device.lifecycle.allocated && ctx.material_fields.allow_zero_ms) {
+        const size_t n = static_cast<size_t>(ctx.mesh.n_nodes);
+        std::vector<uint8_t> active_nonzero_ms(n, 0u);
+        const double uniform_ms = ctx.material_fields.material.saturation_magnetisation;
+        for (size_t i = 0; i < n; ++i) {
+            const bool is_mag = ctx.mesh.magnetic_node_mask.empty() ||
+                ctx.mesh.magnetic_node_mask[i] != 0u;
+            const bool is_frozen = ctx.frozen_spins.enabled() &&
+                i < ctx.frozen_spins.mask().size() &&
+                ctx.frozen_spins.mask()[i] != 0u;
+            const double ms_i = (i < ctx.material_fields.Ms_field.size())
+                ? ctx.material_fields.Ms_field[i]
+                : uniform_ms;
+            if (is_mag && !is_frozen && ms_i > 0.0) {
+                active_nonzero_ms[i] = 1u;
+            }
+        }
+        if (!gpu_state_upload_active_nonzero_ms_mask(
+                ctx.gpu_state.device,
+                active_nonzero_ms.data(),
+                static_cast<uint64_t>(active_nonzero_ms.size()),
+                ctx.transfer_audit.audit,
+                error)) {
+            return gpu_bootstrap_failed(ctx, error);
+        }
+    }
     // Keep Slonczewski STT and prescribed SOT target-node masks in independent
     // device slots so enabling both modules never aliases one mask onto the
     // other.

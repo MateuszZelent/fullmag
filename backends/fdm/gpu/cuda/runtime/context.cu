@@ -5725,6 +5725,28 @@ static void free_anisotropy_fields(Context &ctx) {
     ctx.dmi_interface_normal[0] = 0.0;
     ctx.dmi_interface_normal[1] = 0.0;
     ctx.dmi_interface_normal[2] = 1.0;
+    free_f64(ctx.vdw_a_par_field);
+    free_f64(ctx.vdw_a_perp_field);
+    free_f64(ctx.vdw_normal_x);
+    free_f64(ctx.vdw_normal_y);
+    free_f64(ctx.vdw_normal_z);
+    free_f64(ctx.llb_tc_field);
+    ctx.a_field_host.clear();
+    ctx.vdw_a_perp_host.clear();
+    ctx.vdw_normal_host.clear();
+    ctx.llb_tc_host.clear();
+    ctx.ms_field_override_host.clear();
+    ctx.has_vdw_exchange = false;
+    ctx.vdw_has_a_perp_scalar = false;
+    ctx.vdw_a_perp_scalar = 0.0;
+    ctx.vdw_has_uniform_normal = false;
+    ctx.vdw_uniform_normal[0] = 0.0;
+    ctx.vdw_uniform_normal[1] = 0.0;
+    ctx.vdw_uniform_normal[2] = 1.0;
+    ctx.vdw_min_axial_margin = 0.0;
+    ctx.vdw_monotonic_all_nonnegative = true;
+    ctx.allow_zero_ms = false;
+    ctx.has_llb = false;
 }
 
 bool context_upload_anisotropy_fields(Context &ctx, const double *ku1, const double *ku2, uint64_t len) {
@@ -5993,6 +6015,339 @@ bool context_upload_single_grid_curvilinear_dmi(
     if (next_x != nullptr) {
         ctx.has_interfacial_dmi = true;
     }
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
+    }
+    return true;
+}
+
+bool context_upload_single_grid_vdw_thermo_llb_v1(
+    Context &ctx,
+    const fullmag_fdm_vdw_thermo_llb_desc_v1 &desc)
+{
+    if (ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx.last_error =
+            "vdw_thermo_llb_requires_fp64: vdW exchange, zero-Ms masking, and LLB require FP64 double precision";
+        return false;
+    }
+
+    const uint64_t n = ctx.cell_count;
+    if (n == 0) {
+        ctx.last_error = "vdw_thermo_llb_v1 requires non-empty grid";
+        return false;
+    }
+
+    const bool has_a_perp_scalar = desc.has_exchange_stiffness_perp != 0;
+    const bool has_a_perp_field = desc.a_perp_field != nullptr;
+    const bool has_normal_uniform = desc.has_exchange_normal != 0;
+    const bool has_normal_field = desc.exchange_normal_xyz_field != nullptr;
+    const bool want_vdw =
+        has_a_perp_scalar || has_a_perp_field || has_normal_uniform || has_normal_field;
+    const bool want_allow_zero_ms = desc.allow_zero_ms != 0;
+    const bool want_llb = desc.enable_llb != 0;
+    const bool has_tc_field = desc.tc_field != nullptr;
+    const bool has_ms_override = desc.ms_field_override != nullptr;
+
+    if ((desc.a_perp_field == nullptr) != (desc.a_perp_field_len == 0) ||
+        (has_a_perp_field && desc.a_perp_field_len != n)) {
+        ctx.last_error = "vdw_thermo_llb_v1 a_perp_field length mismatch";
+        return false;
+    }
+    if ((desc.exchange_normal_xyz_field == nullptr) != (desc.exchange_normal_xyz_field_len == 0) ||
+        (has_normal_field &&
+         (n > std::numeric_limits<uint64_t>::max() / 3u ||
+          desc.exchange_normal_xyz_field_len != n * 3u))) {
+        ctx.last_error = "vdw_thermo_llb_v1 exchange_normal_xyz_field length mismatch";
+        return false;
+    }
+    if ((desc.tc_field == nullptr) != (desc.tc_field_len == 0) ||
+        (has_tc_field && desc.tc_field_len != n)) {
+        ctx.last_error = "vdw_thermo_llb_v1 tc_field length mismatch";
+        return false;
+    }
+    if ((desc.ms_field_override == nullptr) != (desc.ms_field_override_len == 0) ||
+        (has_ms_override && desc.ms_field_override_len != n)) {
+        ctx.last_error = "vdw_thermo_llb_v1 ms_field_override length mismatch";
+        return false;
+    }
+
+    if (has_a_perp_scalar &&
+        (!std::isfinite(desc.exchange_stiffness_perp) || desc.exchange_stiffness_perp < 0.0)) {
+        ctx.last_error = "vdw_thermo_llb_v1 exchange_stiffness_perp must be finite and >= 0";
+        return false;
+    }
+    if (has_a_perp_field) {
+        for (uint64_t i = 0; i < n; ++i) {
+            const double v = desc.a_perp_field[i];
+            if (!std::isfinite(v) || v < 0.0) {
+                ctx.last_error = "vdw_thermo_llb_v1 a_perp_field must be finite and >= 0";
+                return false;
+            }
+        }
+    }
+
+    double resolved_normal[3] = {0.0, 0.0, 1.0};
+    if (has_normal_uniform) {
+        if (!std::isfinite(desc.exchange_normal_xyz[0]) ||
+            !std::isfinite(desc.exchange_normal_xyz[1]) ||
+            !std::isfinite(desc.exchange_normal_xyz[2])) {
+            ctx.last_error = "vdw_thermo_llb_v1 exchange_normal_xyz contains non-finite values";
+            return false;
+        }
+        const double nrm = std::sqrt(
+            desc.exchange_normal_xyz[0] * desc.exchange_normal_xyz[0] +
+            desc.exchange_normal_xyz[1] * desc.exchange_normal_xyz[1] +
+            desc.exchange_normal_xyz[2] * desc.exchange_normal_xyz[2]);
+        if (!std::isfinite(nrm) || nrm <= 1e-8) {
+            ctx.last_error = "vdw_thermo_llb_v1 exchange_normal_xyz has near-zero norm";
+            return false;
+        }
+        resolved_normal[0] = desc.exchange_normal_xyz[0] / nrm;
+        resolved_normal[1] = desc.exchange_normal_xyz[1] / nrm;
+        resolved_normal[2] = desc.exchange_normal_xyz[2] / nrm;
+    }
+
+    std::vector<double> nx_host, ny_host, nz_host, normal_interleaved;
+    if (has_normal_field) {
+        if (!normalize_anisotropy_axis_soa(
+                ctx,
+                desc.exchange_normal_xyz_field,
+                n,
+                resolved_normal,
+                ctx.has_active_mask,
+                ctx.active_mask_host,
+                "vdw_exchange_normal",
+                nx_host,
+                ny_host,
+                nz_host,
+                &normal_interleaved)) {
+            return false;
+        }
+    }
+
+    const bool effective_allow_zero_ms = ctx.allow_zero_ms || want_allow_zero_ms;
+    if (has_ms_override) {
+        for (uint64_t i = 0; i < n; ++i) {
+            const double v = desc.ms_field_override[i];
+            const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+            if (!std::isfinite(v) || v < 0.0 || (!effective_allow_zero_ms && is_active && v == 0.0)) {
+                ctx.last_error = effective_allow_zero_ms
+                    ? "vdw_thermo_llb_v1 ms_field_override must be finite and >= 0"
+                    : "vdw_thermo_llb_v1 ms_field_override must be finite and > 0 on active cells";
+                return false;
+            }
+        }
+    }
+
+    double resolved_mu_at = desc.llb_mu_at_j_per_t;
+    double resolved_m_reg = desc.llb_m_reg;
+    if (want_llb) {
+        if (!std::isfinite(desc.llb_temperature_k) || desc.llb_temperature_k < 0.0) {
+            ctx.last_error = "vdw_thermo_llb_v1 llb_temperature_k must be finite and >= 0";
+            return false;
+        }
+        if (!std::isfinite(desc.llb_spin_s) || desc.llb_spin_s <= 0.0) {
+            ctx.last_error = "vdw_thermo_llb_v1 llb_spin_s must be finite and > 0";
+            return false;
+        }
+        if (!std::isfinite(desc.llb_lambda_damp) || desc.llb_lambda_damp <= 0.0) {
+            ctx.last_error = "vdw_thermo_llb_v1 llb_lambda_damp must be finite and > 0";
+            return false;
+        }
+        if (resolved_mu_at == 0.0) {
+            constexpr double kBohrMagneton = 9.2740100783e-24;
+            resolved_mu_at = 2.0 * desc.llb_spin_s * kBohrMagneton;
+        }
+        if (!std::isfinite(resolved_mu_at) || resolved_mu_at <= 0.0) {
+            ctx.last_error = "vdw_thermo_llb_v1 llb_mu_at_j_per_t must be finite and > 0";
+            return false;
+        }
+        if (!std::isfinite(desc.llb_curie_temperature_k) || desc.llb_curie_temperature_k <= 0.0) {
+            ctx.last_error = "vdw_thermo_llb_v1 llb_curie_temperature_k must be finite and > 0";
+            return false;
+        }
+        if (resolved_m_reg == 0.0) {
+            resolved_m_reg = 1.0e-12;
+        }
+        if (!std::isfinite(resolved_m_reg) || resolved_m_reg <= 0.0) {
+            ctx.last_error = "vdw_thermo_llb_v1 llb_m_reg must be finite and > 0";
+            return false;
+        }
+        if (has_tc_field) {
+            for (uint64_t i = 0; i < n; ++i) {
+                const double tc = desc.tc_field[i];
+                const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                if (!std::isfinite(tc) || tc < 0.0 || (is_active && tc <= 0.0)) {
+                    ctx.last_error = "vdw_thermo_llb_v1 tc_field must be finite and > 0 on active cells";
+                    return false;
+                }
+            }
+        }
+    }
+
+    const bool setup_extension =
+        ctx.gpu_workspace_setup_complete &&
+        !ctx.gpu_workspace_step_active &&
+        ctx.gpu_workspace_observed_step_count == 0;
+
+    double *next_a_par = nullptr;
+    double *next_a_perp = nullptr;
+    double *next_nx = nullptr;
+    double *next_ny = nullptr;
+    double *next_nz = nullptr;
+    double *next_tc = nullptr;
+    double *next_ms = nullptr;
+
+    auto cleanup_next = [&]() {
+        if (next_a_par) { cudaFree(next_a_par); next_a_par = nullptr; }
+        if (next_a_perp) { cudaFree(next_a_perp); next_a_perp = nullptr; }
+        if (next_nx) { cudaFree(next_nx); next_nx = nullptr; }
+        if (next_ny) { cudaFree(next_ny); next_ny = nullptr; }
+        if (next_nz) { cudaFree(next_nz); next_nz = nullptr; }
+        if (next_tc) { cudaFree(next_tc); next_tc = nullptr; }
+        if (next_ms) { cudaFree(next_ms); next_ms = nullptr; }
+        if (setup_extension) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+    };
+
+    if (want_vdw && ctx.a_field_host.size() == n) {
+        if (!upload_f64_array(ctx, next_a_par, ctx.a_field_host.data(), n, "cudaMalloc(vdw_a_par_field)")) {
+            cleanup_next();
+            return false;
+        }
+    }
+    if (has_a_perp_field) {
+        if (!upload_f64_array(ctx, next_a_perp, desc.a_perp_field, n, "cudaMalloc(vdw_a_perp_field)")) {
+            cleanup_next();
+            return false;
+        }
+    }
+    if (has_normal_field) {
+        if (!upload_f64_array(ctx, next_nx, nx_host.data(), n, "cudaMalloc(vdw_normal_x)") ||
+            !upload_f64_array(ctx, next_ny, ny_host.data(), n, "cudaMalloc(vdw_normal_y)") ||
+            !upload_f64_array(ctx, next_nz, nz_host.data(), n, "cudaMalloc(vdw_normal_z)")) {
+            cleanup_next();
+            return false;
+        }
+    }
+    if (want_llb && has_tc_field) {
+        if (!upload_f64_array(ctx, next_tc, desc.tc_field, n, "cudaMalloc(llb_tc_field)")) {
+            cleanup_next();
+            return false;
+        }
+    }
+    if (has_ms_override) {
+        if (!upload_f64_array(ctx, next_ms, desc.ms_field_override, n, "cudaMalloc(ms_field_override)")) {
+            cleanup_next();
+            return false;
+        }
+    }
+
+    if (ctx.vdw_a_par_field) cudaFree(ctx.vdw_a_par_field);
+    if (ctx.vdw_a_perp_field) cudaFree(ctx.vdw_a_perp_field);
+    if (ctx.vdw_normal_x) cudaFree(ctx.vdw_normal_x);
+    if (ctx.vdw_normal_y) cudaFree(ctx.vdw_normal_y);
+    if (ctx.vdw_normal_z) cudaFree(ctx.vdw_normal_z);
+    if (ctx.llb_tc_field) cudaFree(ctx.llb_tc_field);
+
+    ctx.vdw_a_par_field = next_a_par;
+    ctx.vdw_a_perp_field = next_a_perp;
+    ctx.vdw_normal_x = next_nx;
+    ctx.vdw_normal_y = next_ny;
+    ctx.vdw_normal_z = next_nz;
+    ctx.llb_tc_field = next_tc;
+
+    if (has_ms_override) {
+        if (ctx.ms_field) cudaFree(ctx.ms_field);
+        ctx.ms_field = next_ms;
+        ctx.ms_field_override_host.assign(desc.ms_field_override, desc.ms_field_override + n);
+    }
+
+    ctx.allow_zero_ms = effective_allow_zero_ms;
+    ctx.has_vdw_exchange = want_vdw;
+    ctx.vdw_has_a_perp_scalar = has_a_perp_scalar;
+    ctx.vdw_a_perp_scalar = has_a_perp_scalar ? desc.exchange_stiffness_perp : ctx.A;
+    ctx.vdw_has_uniform_normal = has_normal_uniform;
+    ctx.vdw_uniform_normal[0] = resolved_normal[0];
+    ctx.vdw_uniform_normal[1] = resolved_normal[1];
+    ctx.vdw_uniform_normal[2] = resolved_normal[2];
+    if (has_a_perp_field) {
+        ctx.vdw_a_perp_host.assign(desc.a_perp_field, desc.a_perp_field + n);
+    } else {
+        ctx.vdw_a_perp_host.clear();
+    }
+    ctx.vdw_normal_host = std::move(normal_interleaved);
+
+    if (want_vdw) {
+        const double deltas[3] = {ctx.dx, ctx.dy, ctx.dz};
+        double min_margin = std::numeric_limits<double>::infinity();
+        bool visited = false;
+        for (uint64_t i = 0; i < n; ++i) {
+            if (ctx.has_active_mask && ctx.active_mask_host[i] == 0) continue;
+            visited = true;
+            const double a_par = (ctx.a_field_host.size() == n) ? ctx.a_field_host[i] : ctx.A;
+            const double a_perp = has_a_perp_field
+                ? desc.a_perp_field[i]
+                : (has_a_perp_scalar ? desc.exchange_stiffness_perp : a_par);
+            double nv[3] = {resolved_normal[0], resolved_normal[1], resolved_normal[2]};
+            if (has_normal_field) {
+                nv[0] = nx_host[i];
+                nv[1] = ny_host[i];
+                nv[2] = nz_host[i];
+            } else if (!has_normal_uniform) {
+                if (ctx.anisotropy_axis_host.size() == n * 3u) {
+                    nv[0] = ctx.anisotropy_axis_host[3u * i + 0u];
+                    nv[1] = ctx.anisotropy_axis_host[3u * i + 1u];
+                    nv[2] = ctx.anisotropy_axis_host[3u * i + 2u];
+                } else if (ctx.has_curvilinear_dmi) {
+                    nv[0] = ctx.dmi_interface_normal[0];
+                    nv[1] = ctx.dmi_interface_normal[1];
+                    nv[2] = ctx.dmi_interface_normal[2];
+                }
+            }
+            const double diff = a_perp - a_par;
+            const double A_ten[3][3] = {
+                {a_par + diff * nv[0] * nv[0], diff * nv[0] * nv[1], diff * nv[0] * nv[2]},
+                {diff * nv[1] * nv[0], a_par + diff * nv[1] * nv[1], diff * nv[1] * nv[2]},
+                {diff * nv[2] * nv[0], diff * nv[2] * nv[1], a_par + diff * nv[2] * nv[2]},
+            };
+            for (int axis = 0; axis < 3; ++axis) {
+                double margin = A_ten[axis][axis];
+                for (int other = 0; other < 3; ++other) {
+                    if (other != axis) {
+                        margin -= std::abs(A_ten[axis][other]) * (deltas[axis] / deltas[other]);
+                    }
+                }
+                if (margin < min_margin) min_margin = margin;
+            }
+        }
+        ctx.vdw_min_axial_margin = visited ? min_margin : 0.0;
+        ctx.vdw_monotonic_all_nonnegative = (ctx.vdw_min_axial_margin >= -1.0e-18);
+    } else {
+        ctx.vdw_min_axial_margin = 0.0;
+        ctx.vdw_monotonic_all_nonnegative = true;
+    }
+
+    ctx.has_llb = want_llb;
+    if (want_llb) {
+        ctx.llb_temperature_k = desc.llb_temperature_k;
+        ctx.llb_spin_s = desc.llb_spin_s;
+        ctx.llb_lambda_damp = desc.llb_lambda_damp;
+        ctx.llb_mu_at_j_per_t = resolved_mu_at;
+        ctx.llb_curie_temperature_k = desc.llb_curie_temperature_k;
+        ctx.llb_m_reg = resolved_m_reg;
+        ctx.llb_enable_thermal_noise = desc.llb_enable_thermal_noise != 0;
+        ctx.llb_thermal_seed = desc.llb_thermal_seed;
+        if (has_tc_field) {
+            ctx.llb_tc_host.assign(desc.tc_field, desc.tc_field + n);
+        } else {
+            ctx.llb_tc_host.clear();
+        }
+    } else {
+        ctx.llb_tc_host.clear();
+    }
+
     if (setup_extension) {
         context_mark_gpu_workspace_setup_complete(ctx);
     }

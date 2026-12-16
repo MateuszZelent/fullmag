@@ -247,6 +247,23 @@ bool gpu_state_upload_ms_weighted_node_volumes(
     TransferAudit &audit,
     std::string &error);
 
+/* Upload the optional per-node LLB Curie temperature Tc(r) [K] on demand. */
+bool gpu_state_upload_llb_tc_field(
+    FemGpuState &state,
+    const double *tc_field,
+    uint64_t tc_field_len,
+    double uniform_tc_k,
+    TransferAudit &audit,
+    std::string &error);
+
+/* Upload active magnetic && !frozen && Ms > 0 node mask when allow_zero_ms is enabled. */
+bool gpu_state_upload_active_nonzero_ms_mask(
+    FemGpuState &state,
+    const uint8_t *active_mask,
+    uint64_t active_mask_len,
+    TransferAudit &audit,
+    std::string &error);
+
 /* Upload the optional canonical Slonczewski target-node mask. */
 bool gpu_state_upload_stt_target_mask(
     FemGpuState &state,

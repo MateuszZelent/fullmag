@@ -3,6 +3,7 @@
 import {
   Compass,
   Radio,
+  ScanLine,
   SlidersHorizontal,
   Sparkles,
   Waves,
@@ -10,6 +11,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { createElement, useContext, type ComponentType } from "react";
+
+import { MfmLiftScanPanel } from "./components/MfmLiftScanPanel";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import {
@@ -424,3 +427,47 @@ export const nonlinearStoOptionalPlugin: AnalyzeModulePlugin = buildOptionalPlug
     "Configure current/field sweep normalization, STFT spectrogram resolution, and phase-noise linewidth fitting.",
   primaryToolIcon: Zap,
 });
+
+const baseMfmPlugin = buildOptionalPlugin({
+  id: "analysis.mfm",
+  label: "MFM Lift-Scan",
+  icon: ScanLine,
+  order: 95,
+  tagline: "Dual-pass terrain-following Magnetic Force Microscopy phase contrast Δφ(x, y).",
+  equationText: "Δφ = −(Q_c / k_c) ∂F_z/∂z,   ∂F_z/∂z = μ₀ (q_tip ∂H_z/∂z + m_tip · ∂²H/∂z²)",
+  summary:
+    "Computes analytical vacuum dipolar stray field H_z, vertical derivatives ∂H_z/∂z and ∂²H_z/∂z², force gradient ∂F_z/∂z, and cantilever phase shift Δφ along a non-penetrating terrain-following dual-pass trajectory z_scan(x, y) = z_top(x, y) + lift_m.",
+  acceptsSources: ["active-study", "saved-run", "standalone-file"],
+  acceptsDatasetKinds: ["time_trajectory", "hysteresis_loop"],
+  supportsBatchFolder: false,
+  spatialCapabilities: {
+    supports2D: true,
+    supports3D: false,
+    supportsCompareAB: false,
+    supportsRoiBrushing: false,
+    defaultSplitMode: "solo",
+  },
+  upstreamModuleId: "analysis.postprocess",
+  upstreamCtaLabel: "Open Postprocess Studio",
+  primaryToolId: "mfm-tip-lift",
+  primaryToolLabel: "Tip & Lift Parameters",
+  primaryToolDescription:
+    "Configure strictly positive dual-pass lift height lift_m, tip dipole moment m_tip, monopole charge q_tip, cantilever Q_c/k_c, and periodic image summation.",
+  primaryToolIcon: ScanLine,
+});
+
+const MfmCenterWorkspace: ComponentType<AnalyzeModuleWorkspaceProps> = () =>
+  createElement(
+    "div",
+    {
+      className:
+        "flex h-full min-w-0 flex-col gap-fm-3 overflow-y-auto overflow-x-clip bg-fm-app p-fm-4 [overscroll-behavior:contain] [scrollbar-gutter:stable]",
+      "data-slot": "optional-workspace-analysis.mfm",
+    },
+    createElement(MfmLiftScanPanel),
+  );
+
+export const mfmLiftScanOptionalPlugin: AnalyzeModulePlugin = {
+  ...baseMfmPlugin,
+  CenterWorkspace: MfmCenterWorkspace,
+};

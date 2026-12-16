@@ -7175,15 +7175,9 @@ mod tests {
             } => dynamics,
             _ => unreachable!("fixture uses LLG dynamics"),
         };
-        let DynamicsIR::Llg {
-            integrator,
-            fixed_timestep,
-            adaptive_timestep,
-            ..
-        } = dynamics;
-        *integrator = "rk45".into();
-        *fixed_timestep = None;
-        *adaptive_timestep = Some(AdaptiveTimeStepIR {
+        *dynamics.integrator_mut() = "rk45".into();
+        *dynamics.fixed_timestep_mut() = None;
+        *dynamics.adaptive_timestep_mut() = Some(AdaptiveTimeStepIR {
             tolerance_mode: AdaptiveToleranceModeIR::Advanced,
             atol: 1.0e-6,
             rtol: 1.0e-4,
@@ -7724,8 +7718,7 @@ mod tests {
         let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut problem.study else {
             unreachable!()
         };
-        let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-        *integrator = "coupled_imex_ark2".into();
+        *dynamics.integrator_mut() = "coupled_imex_ark2".into();
 
         let plans = resolve_spin_transport(
             &problem,
@@ -7780,8 +7773,7 @@ mod tests {
         let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut problem.study else {
             unreachable!()
         };
-        let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-        *integrator = "coupled_imex_ark2".into();
+        *dynamics.integrator_mut() = "coupled_imex_ark2".into();
 
         let plans = resolve_spin_transport(
             &problem,
@@ -7818,8 +7810,7 @@ mod tests {
         let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut problem.study else {
             unreachable!()
         };
-        let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-        *integrator = "coupled_imex_ark2".into();
+        *dynamics.integrator_mut() = "coupled_imex_ark2".into();
 
         let error = resolve_spin_transport(
             &problem,

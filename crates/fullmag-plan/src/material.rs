@@ -692,7 +692,8 @@ fn resolve_spatial_parameter_for_owners_excluding_regions(
                     point,
                     object_translation,
                 )?;
-                validate_resolved_parameter_value(parameter, value).map_err(|error| {
+                validate_resolved_parameter_value(parameter, value, problem.allows_zero_ms())
+                    .map_err(|error| {
                     if matches!(selected.2, MaterialParameterFieldIR::Function { .. }) {
                         // The equation decides where a value leaves the range.
                         format!(
@@ -1138,6 +1139,7 @@ pub(crate) fn resolve_spatial_vector_parameter_for_owners_with_context(
 fn validate_resolved_parameter_value(
     parameter: MaterialParameterNameIR,
     value: f64,
+    allow_zero_ms: bool,
 ) -> Result<(), String> {
     if !value.is_finite() {
         return Err(format!(
@@ -1146,8 +1148,17 @@ fn validate_resolved_parameter_value(
         ));
     }
     let valid = match parameter {
-        MaterialParameterNameIR::Ms => value > 0.0,
-        MaterialParameterNameIR::Aex | MaterialParameterNameIR::Alpha => value >= 0.0,
+        MaterialParameterNameIR::Ms => {
+            if allow_zero_ms {
+                value >= 0.0
+            } else {
+                value > 0.0
+            }
+        }
+        MaterialParameterNameIR::Aex
+        | MaterialParameterNameIR::AexPerp
+        | MaterialParameterNameIR::Alpha => value >= 0.0,
+        MaterialParameterNameIR::Tc => value > 0.0,
         _ => true,
     };
     if valid {
@@ -1193,6 +1204,373 @@ fn universe_bounds(problem: &ProblemIR) -> Option<[f64; 6]> {
     ])
 }
 
+pub(crate) const BOHR_MAGNETON_J_PER_T: f64 = 9.274_010_078_3e-24;
+
+/// Kuz'min analytical spontaneous magnetization m_e(T / Tc) for T < Tc, 0.0 for T >= Tc.
+pub(crate) fn evaluate_kuzmin_me(tau: f64, kuzmin_s: f64, kuzmin_beta: f64) -> f64 {
+    if !tau.is_finite() || tau >= 1.0 {
+        return 0.0;
+    }
+    if tau <= 0.0 {
+        return 1.0;
+    }
+    let inner = (1.0 - kuzmin_s * tau.powf(1.5) - (1.0 - kuzmin_s) * tau.powf(2.5)).max(0.0);
+    if inner <= 0.0 {
+        0.0
+    } else {
+        inner.powf(kuzmin_beta)
+    }
+}
+
+/// Resolve the bath temperature for Callen-Callen / Kuz'min scaling.
+pub(crate) fn resolve_thermodynamic_temperature_k(
+    problem: &ProblemIR,
+    law: &fullmag_ir::StrainThermodynamicLawIR,
+) -> Result<f64, String> {
+    let temp = law.temperature_k.or(problem.temperature).unwrap_or(0.0);
+    if !temp.is_finite() || temp < 0.0 {
+        return Err(format!(
+            "thermodynamics.scaling temperature must be finite and >= 0 K, got {temp}"
+        ));
+    }
+    Ok(temp)
+}
+
+/// Compute 18-neighbor conservative FDM vdW exchange monotonicity diagnostic
+/// (`min_axial_margin = min_{i,a} (A_aa(i) - sum_{b!=a} |A_ab(i)| * dx_a / dx_b)`).
+pub(crate) fn compute_fdm_vdw_monotonicity(
+    a_par: &[f64],
+    a_perp: &[f64],
+    normals: &[[f64; 3]],
+    cell_size: [f64; 3],
+    active_mask: Option<&[bool]>,
+) -> fullmag_ir::FdmVdwExchangeMonotonicityIR {
+    let mut min_axial_margin = f64::INFINITY;
+    let mut violating_cell_count = 0usize;
+    let n = a_par.len().min(a_perp.len()).min(normals.len());
+    for idx in 0..n {
+        if active_mask.is_some_and(|m| !m[idx]) {
+            continue;
+        }
+        let n_raw = normals[idx];
+        let norm = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt();
+        let u = if norm > 1.0e-12 {
+            [n_raw[0] / norm, n_raw[1] / norm, n_raw[2] / norm]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let ap = a_par[idx];
+        let az = a_perp[idx];
+        let mut a_ten = [[0.0_f64; 3]; 3];
+        for a in 0..3 {
+            for b in 0..3 {
+                let delta_ab = if a == b { 1.0 } else { 0.0 };
+                a_ten[a][b] = ap * (delta_ab - u[a] * u[b]) + az * (u[a] * u[b]);
+            }
+        }
+        let mut cell_min = f64::INFINITY;
+        for a in 0..3 {
+            let mut margin = a_ten[a][a];
+            for b in 0..3 {
+                if b != a {
+                    margin -= a_ten[a][b].abs() * (cell_size[a] / cell_size[b]);
+                }
+            }
+            cell_min = cell_min.min(margin);
+        }
+        if cell_min < -1.0e-18 {
+            violating_cell_count += 1;
+        }
+        min_axial_margin = min_axial_margin.min(cell_min);
+    }
+    if !min_axial_margin.is_finite() {
+        min_axial_margin = 0.0;
+    }
+    fullmag_ir::FdmVdwExchangeMonotonicityIR {
+        min_axial_margin,
+        monotonic_all_nonnegative: violating_cell_count == 0 && min_axial_margin >= -1.0e-18,
+        violating_cell_count,
+    }
+}
+
+/// Evaluate analytical monopole + dipole tip field H_tip(r; r_tip) [A/m] (eq-vdw-mfm-kernel-and-tip)
+/// lowered into static `ResolvedMaskFieldTermBasisIR` entries for both FEM and FDM lanes.
+/// When periodic axes are supplied (`Some(period_m)`), applies minimum-image wrapping plus symmetric
+/// periodic image summation (`n in [-4, 4]`) so periodic seam nodes/faces match identically.
+#[inline]
+fn periodic_image_taper(abs_r: f64, r_cut: f64) -> f64 {
+    let s = abs_r / r_cut;
+    if s <= 0.5 {
+        1.0
+    } else if s >= 1.0 {
+        0.0
+    } else {
+        let t = 2.0 * s - 1.0;
+        1.0 - t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+    }
+}
+
+fn canonicalize_field_over_periodic_node_pairs(
+    field_xyz: &mut [[f64; 3]],
+    periodic_node_pairs: &[fullmag_ir::MeshPeriodicNodePairIR],
+) {
+    let n = field_xyz.len();
+    if n == 0 || periodic_node_pairs.is_empty() {
+        return;
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut has_any_pair = false;
+    for pair in periodic_node_pairs {
+        let a = pair.node_a as usize;
+        let b = pair.node_b as usize;
+        if a < n && b < n && a != b {
+            let ra = find(&mut parent, a);
+            let rb = find(&mut parent, b);
+            if ra != rb {
+                if ra < rb {
+                    parent[rb] = ra;
+                } else {
+                    parent[ra] = rb;
+                }
+            }
+            has_any_pair = true;
+        }
+    }
+    if !has_any_pair {
+        return;
+    }
+    let mut sums: Vec<[f64; 3]> = vec![[0.0; 3]; n];
+    let mut counts: Vec<usize> = vec![0; n];
+    for idx in 0..n {
+        let root = find(&mut parent, idx);
+        sums[root][0] += field_xyz[idx][0];
+        sums[root][1] += field_xyz[idx][1];
+        sums[root][2] += field_xyz[idx][2];
+        counts[root] += 1;
+    }
+    for idx in 0..n {
+        let root = find(&mut parent, idx);
+        let count = counts[root];
+        if count > 1 {
+            let inv = 1.0 / (count as f64);
+            field_xyz[idx] = [
+                sums[root][0] * inv,
+                sums[root][1] * inv,
+                sums[root][2] * inv,
+            ];
+        }
+    }
+}
+
+pub(crate) fn resolve_dipolar_tip_field_bases(
+    problem: &ProblemIR,
+    points_m: &[[f64; 3]],
+    active_mask: Option<&[bool]>,
+    periodic_periods_m: [Option<f64>; 3],
+    periodic_node_pairs: &[fullmag_ir::MeshPeriodicNodePairIR],
+) -> Result<Vec<fullmag_ir::ResolvedMaskFieldTermBasisIR>, String> {
+    use sha2::{Digest, Sha256};
+
+    const INV_4PI: f64 = 1.0 / (4.0 * std::f64::consts::PI);
+    const STATIC_TIME_PROGRAM: [f64; 3] = [1.0, 1.0, 0.0];
+    const PBC_IMAGES: i32 = 8;
+
+    let mut bases = Vec::new();
+    for (term_idx, term) in problem.energy_terms.iter().enumerate() {
+        let fullmag_ir::EnergyTermIR::DipolarTipField {
+            id,
+            position_m,
+            moment_am2,
+            monopole_am,
+        } = term
+        else {
+            continue;
+        };
+        let drive_id = id
+            .clone()
+            .unwrap_or_else(|| format!("dipolar_tip_field_{term_idx}"));
+        let periods: [Option<f64>; 3] =
+            std::array::from_fn(|ax| periodic_periods_m[ax].filter(|&p| p > 0.0));
+        let r_cuts: [Option<f64>; 3] = periods.map(|p_opt| p_opt.map(|p| (PBC_IMAGES as f64) * p));
+        // For any wrapped u in [0, L], k in -(PBC_IMAGES + 1)..=PBC_IMAGES covers the
+        // entire open taper support (-PBC_IMAGES * L, +PBC_IMAGES * L) with zero branch cut.
+        let nx_range = if periods[0].is_some() {
+            -(PBC_IMAGES + 1)..=PBC_IMAGES
+        } else {
+            0..=0
+        };
+        let ny_range = if periods[1].is_some() {
+            -(PBC_IMAGES + 1)..=PBC_IMAGES
+        } else {
+            0..=0
+        };
+        let nz_range = if periods[2].is_some() {
+            -(PBC_IMAGES + 1)..=PBC_IMAGES
+        } else {
+            0..=0
+        };
+
+        let mut field_xyz = vec![[0.0_f64; 3]; points_m.len()];
+
+        for (i, &p) in points_m.iter().enumerate() {
+            if active_mask.is_some_and(|mask| !mask[i]) {
+                continue;
+            }
+            // Euclidean-wrap onto [0, L) on periodic axes and sum with a smooth C^2 taper
+            // so periodic boundaries have zero half-period branch cut and exact periodicity.
+            let mut base_r = [
+                p[0] - position_m[0],
+                p[1] - position_m[1],
+                p[2] - position_m[2],
+            ];
+            for ax in 0..3 {
+                if let Some(period) = periods[ax] {
+                    base_r[ax] = base_r[ax].rem_euclid(period);
+                }
+            }
+            let mut hx = 0.0_f64;
+            let mut hy = 0.0_f64;
+            let mut hz = 0.0_f64;
+            for ix in nx_range.clone() {
+                let rx = base_r[0] + (ix as f64) * periods[0].unwrap_or(0.0);
+                let wx = r_cuts[0].map_or(1.0, |rc| periodic_image_taper(rx.abs(), rc));
+                if wx == 0.0 {
+                    continue;
+                }
+                for iy in ny_range.clone() {
+                    let ry = base_r[1] + (iy as f64) * periods[1].unwrap_or(0.0);
+                    let wy = r_cuts[1].map_or(1.0, |rc| periodic_image_taper(ry.abs(), rc));
+                    if wy == 0.0 {
+                        continue;
+                    }
+                    let wxy = wx * wy;
+                    for iz in nz_range.clone() {
+                        let rz = base_r[2] + (iz as f64) * periods[2].unwrap_or(0.0);
+                        let wz = r_cuts[2].map_or(1.0, |rc| periodic_image_taper(rz.abs(), rc));
+                        let w = wxy * wz;
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let r2 = rx * rx + ry * ry + rz * rz;
+                        if r2 <= 1.0e-24 {
+                            return Err(format!(
+                                "dipolar_tip_field '{drive_id}' position {position_m:?} coincides with magnetic sample point {p:?} (r <= 1e-12 m)"
+                            ));
+                        }
+                        let r = r2.sqrt();
+                        let inv_r3 = 1.0 / (r2 * r);
+                        let inv_r5 = inv_r3 / r2;
+                        let m_dot_r = moment_am2[0] * rx + moment_am2[1] * ry + moment_am2[2] * rz;
+                        let coeff = w * INV_4PI;
+                        hx += coeff * (monopole_am * rx * inv_r3 + 3.0 * m_dot_r * rx * inv_r5 - moment_am2[0] * inv_r3);
+                        hy += coeff * (monopole_am * ry * inv_r3 + 3.0 * m_dot_r * ry * inv_r5 - moment_am2[1] * inv_r3);
+                        hz += coeff * (monopole_am * rz * inv_r3 + 3.0 * m_dot_r * rz * inv_r5 - moment_am2[2] * inv_r3);
+                    }
+                }
+            }
+            if !hx.is_finite() || !hy.is_finite() || !hz.is_finite() {
+                return Err(format!(
+                    "dipolar_tip_field '{drive_id}' produced non-finite field at {p:?}"
+                ));
+            }
+            field_xyz[i] = [hx, hy, hz];
+        }
+
+        canonicalize_field_over_periodic_node_pairs(&mut field_xyz, periodic_node_pairs);
+
+        let mut hasher = Sha256::new();
+        hasher.update(drive_id.as_bytes());
+        for c in position_m {
+            hasher.update(c.to_le_bytes());
+        }
+        for c in moment_am2 {
+            hasher.update(c.to_le_bytes());
+        }
+        hasher.update(monopole_am.to_le_bytes());
+        for h in &field_xyz {
+            hasher.update(h[0].to_le_bytes());
+            hasher.update(h[1].to_le_bytes());
+            hasher.update(h[2].to_le_bytes());
+        }
+
+        let signature = format!("{:x}", hasher.finalize());
+        bases.push(fullmag_ir::ResolvedMaskFieldTermBasisIR {
+            drive_id,
+            term_index: 0,
+            time_origin: fullmag_ir::FieldTimeOriginIR::StageLocal,
+            time_expression: "1.0".to_string(),
+            time_program: STATIC_TIME_PROGRAM.to_vec(),
+            time_dependent: false,
+            field_xyz,
+            projection_signature: signature,
+        });
+    }
+    Ok(bases)
+}
+
+pub(crate) fn resolve_llb_plan(
+    problem: &ProblemIR,
+    scalar_tc_fallback: Option<f64>,
+    tc_field: Option<Vec<f64>>,
+    precision: fullmag_ir::ExecutionPrecision,
+) -> Result<Option<fullmag_ir::ResolvedLlbPlanIR>, String> {
+    let Some(fullmag_ir::DynamicsIR::Llb {
+        temperature_k,
+        spin_s,
+        lambda_damp,
+        mu_at,
+        stochastic,
+        thermal_seed,
+        m_reg,
+        ..
+    }) = problem.study.optional_dynamics()
+    else {
+        return Ok(None);
+    };
+    if precision != fullmag_ir::ExecutionPrecision::Double {
+        return Err(
+            "llb_requires_fp64: LLB dynamics requires execution_precision='double'; FP32 is rejected fail-closed"
+                .to_string(),
+        );
+    }
+    let resolved_tc = scalar_tc_fallback
+        .or_else(|| {
+            problem
+                .thermodynamics
+                .as_ref()
+                .and_then(|t| t.scaling.as_ref().map(|s| s.tc0_k))
+        })
+        .or_else(|| tc_field.as_ref().and_then(|v| v.first().copied()))
+        .ok_or_else(|| {
+            "llb_missing_curie_temperature: LLB dynamics requires material.curie_temperature (Tc), Material.Tc_field, or thermodynamics.scaling.tc0_k"
+                .to_string()
+        })?;
+    if !resolved_tc.is_finite() || resolved_tc <= 0.0 {
+        return Err(format!(
+            "llb_invalid_curie_temperature: Curie temperature Tc must be finite and > 0 K, got {resolved_tc}"
+        ));
+    }
+    let resolved_mu_at = mu_at.unwrap_or(2.0 * BOHR_MAGNETON_J_PER_T * (*spin_s));
+    Ok(Some(fullmag_ir::ResolvedLlbPlanIR {
+        temperature_k: *temperature_k,
+        spin_s: *spin_s,
+        lambda_damp: *lambda_damp,
+        mu_at: resolved_mu_at,
+        stochastic: *stochastic,
+        thermal_seed: *thermal_seed,
+        m_reg: *m_reg,
+        curie_temperature_k: resolved_tc,
+        curie_temperature_field: tc_field,
+    }))
+}
+
 #[path = "spatial_absorber.rs"]
 mod spatial_absorber;
 use spatial_absorber::apply_absorbing_boundary_layer;
@@ -1216,10 +1594,13 @@ pub(crate) fn build_material_field_plans_for_owners(
     let parameters = [
         MaterialParameterNameIR::Ms,
         MaterialParameterNameIR::Aex,
+        MaterialParameterNameIR::AexPerp,
         MaterialParameterNameIR::Alpha,
         MaterialParameterNameIR::Ku1,
         MaterialParameterNameIR::Ku2,
         MaterialParameterNameIR::AnisotropyAxis,
+        MaterialParameterNameIR::Dind,
+        MaterialParameterNameIR::Tc,
     ];
 
     let enabled_regions = problem

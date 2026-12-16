@@ -65,19 +65,14 @@ pub(crate) fn resolve(
             if orbit.action_target_j_s.is_some() {
                 errors.push("TW-Bloch-S2 uses waveguide.action_target_j_s_per_m".to_string());
             }
-            match dynamics {
-                DynamicsIR::Llg {
-                    gyromagnetic_ratio, ..
-                } if gyromagnetic_ratio.is_finite() && *gyromagnetic_ratio > 0.0 => {
-                    *gyromagnetic_ratio
-                }
-                DynamicsIR::Llg { .. } => {
-                    errors.push(
-                        "nonlinear waveguide gyromagnetic_ratio must be finite and positive"
-                            .to_string(),
-                    );
-                    0.0
-                }
+            let gyromagnetic_ratio = dynamics.gyromagnetic_ratio();
+            if gyromagnetic_ratio.is_finite() && gyromagnetic_ratio > 0.0 {
+                gyromagnetic_ratio
+            } else {
+                errors.push(
+                    "nonlinear waveguide gyromagnetic_ratio must be finite and positive".to_string(),
+                );
+                0.0
             }
         }
         _ => {

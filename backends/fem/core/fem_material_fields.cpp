@@ -9,7 +9,9 @@
 #include "core/fem_material_fields.hpp"
 
 #include "context.hpp"
+#include "core/llb_math.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -105,7 +107,8 @@ bool validate_elementwise_ms_values(const Context &ctx, std::string &error)
             return false;
         }
         const bool active = magnetic_mask.empty() || magnetic_mask[i] != 0u;
-        if ((active && value <= 0.0) || (!active && value < 0.0)) {
+        const bool require_strictly_positive = active && !ctx.material_fields.allow_zero_ms;
+        if ((require_strictly_positive && value <= 0.0) || (!require_strictly_positive && value < 0.0)) {
             error = std::string("material field 'Ms_element_field'") +
                     " contains invalid value " + std::to_string(value) +
                     " at index " + std::to_string(i);
@@ -223,6 +226,123 @@ void initialize_material_plan_fields(Context &ctx, const fullmag_fem_plan_desc &
     copy_plan_material_fields(ctx, plan);
 }
 
+bool initialize_vdw_thermo_llb_ext(
+    Context &ctx,
+    const fullmag_fem_vdw_thermo_llb_ext_v1 *ext,
+    std::string &error)
+{
+    ctx.material_fields.allow_zero_ms = false;
+    ctx.material_fields.has_exchange_stiffness_perp = false;
+    ctx.material_fields.exchange_stiffness_perp = 0.0;
+    ctx.material_fields.A_perp_field.clear();
+    ctx.material_fields.has_exchange_normal = false;
+    ctx.material_fields.exchange_normal = {0.0, 0.0, 1.0};
+    ctx.material_fields.exchange_normal_x_field.clear();
+    ctx.material_fields.exchange_normal_y_field.clear();
+    ctx.material_fields.exchange_normal_z_field.clear();
+    ctx.llb = {};
+
+    if (ext == nullptr) {
+        return true;
+    }
+    if (ext->abi_version != FULLMAG_FEM_VDW_THERMO_LLB_EXT_V1_ABI_VERSION ||
+        ext->struct_size != sizeof(fullmag_fem_vdw_thermo_llb_ext_v1) ||
+        ext->reserved0 != 0u) {
+        error = "vdw_thermo_llb_ext ABI version/size/reserved mismatch";
+        return false;
+    }
+    auto check_flag = [&](int32_t flag, const char *name) -> bool {
+        if (flag != 0 && flag != 1) {
+            error = std::string("vdw_thermo_llb_ext.") + name + " must be 0 or 1";
+            return false;
+        }
+        return true;
+    };
+    if (!check_flag(ext->has_exchange_stiffness_perp, "has_exchange_stiffness_perp") ||
+        !check_flag(ext->has_exchange_normal, "has_exchange_normal") ||
+        !check_flag(ext->allow_zero_ms, "allow_zero_ms") ||
+        !check_flag(ext->enable_llb, "enable_llb") ||
+        !check_flag(ext->llb_enable_thermal_noise, "llb_enable_thermal_noise")) {
+        return false;
+    }
+
+    struct ExtSpan {
+        const double *ptr;
+        uint64_t len;
+        const char *name;
+    };
+    const ExtSpan spans[] = {
+        {ext->a_perp_field, ext->a_perp_field_len, "a_perp_field"},
+        {ext->exchange_normal_x_field, ext->exchange_normal_x_field_len, "exchange_normal_x_field"},
+        {ext->exchange_normal_y_field, ext->exchange_normal_y_field_len, "exchange_normal_y_field"},
+        {ext->exchange_normal_z_field, ext->exchange_normal_z_field_len, "exchange_normal_z_field"},
+        {ext->tc_field, ext->tc_field_len, "tc_field"},
+    };
+    for (const ExtSpan &span : spans) {
+        if (span.len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            error = std::string("vdw_thermo_llb_ext.") + span.name +
+                " length exceeds addressable memory";
+            return false;
+        }
+        if (span.len != 0u && span.ptr == nullptr) {
+            error = std::string("vdw_thermo_llb_ext.") + span.name +
+                " pointer is null for non-zero length";
+            return false;
+        }
+    }
+
+    ctx.material_fields.allow_zero_ms = (ext->allow_zero_ms != 0);
+    ctx.material_fields.has_exchange_stiffness_perp = (ext->has_exchange_stiffness_perp != 0);
+    ctx.material_fields.exchange_stiffness_perp = ext->exchange_stiffness_perp;
+    if (ctx.material_fields.has_exchange_stiffness_perp) {
+        if (!std::isfinite(ext->exchange_stiffness_perp) || ext->exchange_stiffness_perp < 0.0) {
+            error = "vdw_thermo_llb_ext.exchange_stiffness_perp must be finite and >= 0";
+            return false;
+        }
+    }
+    copy_field(ctx.material_fields.A_perp_field, ext->a_perp_field, ext->a_perp_field_len);
+
+    ctx.material_fields.has_exchange_normal = (ext->has_exchange_normal != 0);
+    if (ctx.material_fields.has_exchange_normal) {
+        const double nx = ext->exchange_normal[0];
+        const double ny = ext->exchange_normal[1];
+        const double nz = ext->exchange_normal[2];
+        const double norm = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) ||
+            !std::isfinite(norm) || norm <= 1.0e-15) {
+            error = "vdw_thermo_llb_ext.exchange_normal must be finite and non-zero";
+            return false;
+        }
+        ctx.material_fields.exchange_normal = {nx / norm, ny / norm, nz / norm};
+    }
+    copy_field(
+        ctx.material_fields.exchange_normal_x_field,
+        ext->exchange_normal_x_field,
+        ext->exchange_normal_x_field_len);
+    copy_field(
+        ctx.material_fields.exchange_normal_y_field,
+        ext->exchange_normal_y_field,
+        ext->exchange_normal_y_field_len);
+    copy_field(
+        ctx.material_fields.exchange_normal_z_field,
+        ext->exchange_normal_z_field,
+        ext->exchange_normal_z_field_len);
+
+    ctx.llb.enabled = (ext->enable_llb != 0);
+    if (ctx.llb.enabled) {
+        ctx.llb.temperature_k = ext->llb_temperature_k;
+        ctx.llb.spin_s = ext->llb_spin_s;
+        ctx.llb.lambda_damp = ext->llb_lambda_damp;
+        ctx.llb.mu_at_j_per_t = ext->llb_mu_at_j_per_t;
+        ctx.llb.curie_temperature_k = ext->llb_curie_temperature_k;
+        ctx.llb.m_reg = (ext->llb_m_reg == 0.0) ? llb_math::kDefaultMReg : ext->llb_m_reg;
+        ctx.llb.enable_thermal_noise = (ext->llb_enable_thermal_noise != 0);
+        ctx.llb.thermal_seed = ext->llb_thermal_seed;
+        copy_field(ctx.llb.tc_field, ext->tc_field, ext->tc_field_len);
+    }
+    return true;
+}
+
 void copy_plan_material_fields(Context &ctx, const fullmag_fem_plan_desc &plan) {
     copy_field(ctx.material_fields.Ms_field, plan.ms_field, plan.ms_field_len);
     copy_field(ctx.material_fields.A_field, plan.a_field, plan.a_field_len);
@@ -264,7 +384,21 @@ bool validate_material_fields(const Context &ctx, std::string &error) {
             ctx,
             ctx.material_fields.A_element_field,
             "A_element_field",
-            error)) {
+            error) ||
+        !check_node_field_len(ctx, ctx.material_fields.A_perp_field, "A_perp_field", error) ||
+        !check_node_field_len(
+            ctx, ctx.material_fields.exchange_normal_x_field, "exchange_normal_x_field", error) ||
+        !check_node_field_len(
+            ctx, ctx.material_fields.exchange_normal_y_field, "exchange_normal_y_field", error) ||
+        !check_node_field_len(
+            ctx, ctx.material_fields.exchange_normal_z_field, "exchange_normal_z_field", error)) {
+        return false;
+    }
+    const bool has_ex_nx = !ctx.material_fields.exchange_normal_x_field.empty();
+    const bool has_ex_ny = !ctx.material_fields.exchange_normal_y_field.empty();
+    const bool has_ex_nz = !ctx.material_fields.exchange_normal_z_field.empty();
+    if (has_ex_nx != has_ex_ny || has_ex_nx != has_ex_nz) {
+        error = "exchange_normal_{x,y,z}_field must either all be provided or all be omitted";
         return false;
     }
     if (!ctx.material_fields.Ms_field.empty() &&
@@ -277,8 +411,14 @@ bool validate_material_fields(const Context &ctx, std::string &error) {
         error = "FEM material coefficient 'A' has conflicting nodal P1 'a_field' and element DG0 'a_element_field' realizations";
         return false;
     }
-    if (!validate_field_values(ctx.material_fields.Ms_field, "Ms_field", true, false, error) ||
+    if (!validate_field_values(
+            ctx.material_fields.Ms_field,
+            "Ms_field",
+            true,
+            ctx.material_fields.allow_zero_ms,
+            error) ||
         !validate_field_values(ctx.material_fields.A_field, "A_field", true, true, error) ||
+        !validate_field_values(ctx.material_fields.A_perp_field, "A_perp_field", true, true, error) ||
         !validate_field_values(ctx.material_fields.alpha_field, "alpha_field", true, true, error) ||
         !validate_field_values(ctx.material_fields.Ku_field, "Ku_field", false, true, error) ||
         !validate_field_values(ctx.material_fields.Ku2_field, "Ku2_field", false, true, error) ||
@@ -296,14 +436,36 @@ bool validate_material_fields(const Context &ctx, std::string &error) {
             error)) {
         return false;
     }
+    if (has_ex_nx) {
+        const bool use_magnetic_mask =
+            !ctx.mesh.magnetic_node_mask.empty() &&
+            ctx.mesh.magnetic_node_mask.size() == ctx.material_fields.exchange_normal_x_field.size();
+        for (size_t i = 0; i < ctx.material_fields.exchange_normal_x_field.size(); ++i) {
+            const double nx = ctx.material_fields.exchange_normal_x_field[i];
+            const double ny = ctx.material_fields.exchange_normal_y_field[i];
+            const double nz = ctx.material_fields.exchange_normal_z_field[i];
+            const double norm = std::sqrt(nx * nx + ny * ny + nz * nz);
+            const bool is_magnetic = !use_magnetic_mask || ctx.mesh.magnetic_node_mask[i] != 0u;
+            if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) ||
+                !std::isfinite(norm) || (is_magnetic && norm <= 1.0e-15)) {
+                error = "material field 'exchange_normal_{x,y,z}_field' has non-finite or zero vector at index " +
+                    std::to_string(i);
+                return false;
+            }
+        }
+    }
     const bool has_magnetic_element = std::any_of(
         ctx.mesh.magnetic_element_mask.begin(),
         ctx.mesh.magnetic_element_mask.end(),
         [](uint8_t value) { return value != 0u; });
+    const bool scalar_ms_requires_positive =
+        has_magnetic_element && !ctx.material_fields.allow_zero_ms;
     if (!std::isfinite(ctx.material_fields.material.saturation_magnetisation) ||
-        (has_magnetic_element && ctx.material_fields.material.saturation_magnetisation <= 0.0) ||
+        (scalar_ms_requires_positive && ctx.material_fields.material.saturation_magnetisation <= 0.0) ||
         ctx.material_fields.material.saturation_magnetisation < 0.0) {
-        error = "material.saturation_magnetisation must be finite and > 0";
+        error = ctx.material_fields.allow_zero_ms
+            ? "material.saturation_magnetisation must be finite and >= 0"
+            : "material.saturation_magnetisation must be finite and > 0";
         return false;
     }
     if (!std::isfinite(ctx.material_fields.material.exchange_stiffness) ||

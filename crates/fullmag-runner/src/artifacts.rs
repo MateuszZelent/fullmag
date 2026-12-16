@@ -4588,6 +4588,7 @@ fn material_field_parameter_id(parameter: fullmag_ir::MaterialParameterNameIR) -
     match parameter {
         fullmag_ir::MaterialParameterNameIR::Ms => "ms",
         fullmag_ir::MaterialParameterNameIR::Aex => "aex",
+        fullmag_ir::MaterialParameterNameIR::AexPerp => "aex_perp",
         fullmag_ir::MaterialParameterNameIR::Alpha => "alpha",
         fullmag_ir::MaterialParameterNameIR::Ku1 => "ku1",
         fullmag_ir::MaterialParameterNameIR::Ku2 => "ku2",
@@ -4598,6 +4599,7 @@ fn material_field_parameter_id(parameter: fullmag_ir::MaterialParameterNameIR) -
         fullmag_ir::MaterialParameterNameIR::Dind => "dind",
         fullmag_ir::MaterialParameterNameIR::Dbulk => "dbulk",
         fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal => "dmi_interface_normal",
+        fullmag_ir::MaterialParameterNameIR::Tc => "tc",
     }
 }
 
@@ -4636,7 +4638,9 @@ fn material_field_location_id(location: fullmag_ir::MaterialFieldLocationIR) -> 
 fn material_field_unit(parameter: fullmag_ir::MaterialParameterNameIR) -> &'static str {
     match parameter {
         fullmag_ir::MaterialParameterNameIR::Ms => "A/m",
-        fullmag_ir::MaterialParameterNameIR::Aex => "J/m",
+        fullmag_ir::MaterialParameterNameIR::Aex | fullmag_ir::MaterialParameterNameIR::AexPerp => {
+            "J/m"
+        }
         fullmag_ir::MaterialParameterNameIR::Alpha => "1",
         fullmag_ir::MaterialParameterNameIR::Ku1
         | fullmag_ir::MaterialParameterNameIR::Ku2
@@ -4648,6 +4652,7 @@ fn material_field_unit(parameter: fullmag_ir::MaterialParameterNameIR) -> &'stat
         fullmag_ir::MaterialParameterNameIR::Dind | fullmag_ir::MaterialParameterNameIR::Dbulk => {
             "J/m^2"
         }
+        fullmag_ir::MaterialParameterNameIR::Tc => "K",
     }
 }
 
@@ -9779,6 +9784,10 @@ mod tests {
                     bulk_dmi: None,
                     dind_field: None,
                     dbulk_field: None,
+                    exchange_stiffness_perp: None,
+                    a_perp_field: None,
+                    curie_temperature: None,
+                    curie_temperature_field: None,
                 },
                 anisotropy_axis_field: None,
                 ms_element_field: None,
@@ -9845,6 +9854,9 @@ mod tests {
                 use_consistent_mass: None,
                 mtj_interfaces: None,
                 voronoi_realizations: Vec::new(),
+                exchange_normal_field: None,
+                allow_zero_ms: false,
+                llb: None,
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -9954,6 +9966,10 @@ mod tests {
                     bulk_dmi: None,
                     dind_field: None,
                     dbulk_field: None,
+                    exchange_stiffness_perp: None,
+                    a_perp_field: None,
+                    curie_temperature: None,
+                    curie_temperature_field: None,
                 },
                 operator: fullmag_ir::EigenOperatorConfigIR {
                     kind: fullmag_ir::EigenOperatorIR::LinearizedLlg,

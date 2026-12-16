@@ -66,6 +66,10 @@ fn make_test_plan() -> FemPlanIR {
             bulk_dmi: None,
             dind_field: None,
             dbulk_field: None,
+            exchange_stiffness_perp: None,
+            a_perp_field: None,
+            curie_temperature: None,
+            curie_temperature_field: None,
         },
         region_materials: Vec::new(),
         enable_exchange: true,
@@ -120,6 +124,9 @@ fn make_test_plan() -> FemPlanIR {
         mfem_device_string: None,
         use_consistent_mass: None,
         mtj_interfaces: None,
+        exchange_normal_field: None,
+        allow_zero_ms: false,
+        llb: None,
     }
 }
 fn make_exchange_only_plan() -> FemPlanIR {
@@ -190,6 +197,10 @@ fn make_exchange_only_plan() -> FemPlanIR {
             bulk_dmi: None,
             dind_field: None,
             dbulk_field: None,
+            exchange_stiffness_perp: None,
+            a_perp_field: None,
+            curie_temperature: None,
+            curie_temperature_field: None,
         },
         region_materials: Vec::new(),
         enable_exchange: true,
@@ -244,6 +255,9 @@ fn make_exchange_only_plan() -> FemPlanIR {
         mfem_device_string: None,
         use_consistent_mass: None,
         mtj_interfaces: None,
+        exchange_normal_field: None,
+        allow_zero_ms: false,
+        llb: None,
     }
 }
 

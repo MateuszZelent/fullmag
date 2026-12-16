@@ -1770,12 +1770,20 @@ fn resolve_interactive_llg_policy(
     dynamics: &mut fullmag_ir::DynamicsIR,
     command: &crate::types::SessionCommand,
 ) -> Result<()> {
-    let fullmag_ir::DynamicsIR::Llg {
-        integrator,
-        fixed_timestep,
-        adaptive_timestep,
-        ..
-    } = dynamics;
+    let (integrator, fixed_timestep, adaptive_timestep) = match dynamics {
+        fullmag_ir::DynamicsIR::Llg {
+            integrator,
+            fixed_timestep,
+            adaptive_timestep,
+            ..
+        }
+        | fullmag_ir::DynamicsIR::Llb {
+            integrator,
+            fixed_timestep,
+            adaptive_timestep,
+            ..
+        } => (integrator, fixed_timestep, adaptive_timestep),
+    };
     if let Some(policy) = command.solver_policy.as_ref() {
         if command.integrator.is_some()
             || command.fixed_timestep.is_some()
@@ -2804,7 +2812,10 @@ mod tests {
             fixed_timestep,
             adaptive_timestep,
             ..
-        } = dynamics;
+        } = dynamics
+        else {
+            panic!("expected LLG dynamics");
+        };
         let adaptive = adaptive_timestep.expect("canonical adaptive policy must reach execution");
         assert_eq!(integrator, "rk45");
         assert!(fixed_timestep.is_none());
@@ -2913,6 +2924,10 @@ mod tests {
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             operator: fullmag_ir::EigenOperatorConfigIR {
                 kind: fullmag_ir::EigenOperatorIR::LinearizedLlg,

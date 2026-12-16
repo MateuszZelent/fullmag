@@ -6,6 +6,7 @@
 #include "core/fem_state.hpp"
 #include "core/fem_plan_fields.hpp"
 #include "cpu/mfem/integrators/adaptive_dt.hpp"
+#include "cpu/mfem/integrators/llb_integrator.hpp"
 #include "cpu/mfem/integrators/rk_stepper_workspace.hpp"
 #include "cpu/mfem/interactions/anisotropy.hpp"
 #include "cpu/mfem/interactions/demag.hpp"
@@ -104,6 +105,7 @@ struct Context {
     Tier2SpinTransportRuntimeState tier2_spin_transport{};
 
     ThermalBrownRuntimeState thermal_brown{};
+    LlbRuntimeState llb{};
 
     FemIntegrationWeightsRuntimeState integration_weights{};
 

@@ -17,6 +17,12 @@ import {
   SURFACE_NORMAL_SOURCE_OPTIONS,
   VECTOR_FUNCTION_FRAME_OPTIONS,
 } from "../curvilinearNormalField";
+import {
+  formatCurvilinearScalarSampledSummary,
+  SCALAR_FIELD_MODE_OPTIONS,
+  SCALAR_FUNCTION_FRAME_OPTIONS,
+  serializeCurvilinearScalarFieldToSceneField,
+} from "../curvilinearScalarField";
 import type { PhysicsModuleDraft } from "./physicsShared";
 
 export function buildExchangeAndDmiRows(): InspectorRowSpec<PhysicsModuleDraft>[] {
@@ -48,6 +54,122 @@ export function buildExchangeAndDmiRows(): InspectorRowSpec<PhysicsModuleDraft>[
         !d.hasAssignedMaterial
           ? "Assign a material on Object Material before editing A_ex."
           : null,
+    },
+    {
+      key: "vdwAnisotropicExchange",
+      type: "switch",
+      label: "Anisotropic vdW interlayer exchange",
+      symbol: (
+        <>
+          A<sub>&perp;</sub>
+        </>
+      ),
+      structural: true,
+      hint: "Enable out-of-plane exchange stiffness A_⊥ along local shell normal n̂ (off = isotropic A_⊥ = A_∥).",
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "exchange" && d.scopeKind === "object",
+    },
+    {
+      key: "aPerpMode",
+      type: "segmented",
+      label: "Interlayer exchange distribution",
+      symbol: (
+        <>
+          A<sub>&perp;</sub>(r)
+        </>
+      ),
+      structural: true,
+      options: SCALAR_FIELD_MODE_OPTIONS,
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "exchange" &&
+        d.scopeKind === "object" &&
+        d.vdwAnisotropicExchange,
+      hint: "Uniform scalar A_⊥ on material or spatial field expression aex_perp(x, y, z) in J/m.",
+    },
+    {
+      key: "aPerp",
+      type: "quantity",
+      label: "Interlayer exchange stiffness",
+      symbol: (
+        <>
+          A<sub>&perp;</sub>
+        </>
+      ),
+      units: EXCHANGE_UNITS,
+      defaultDisplayUnit: "pJ/m",
+      min: 0,
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "exchange" &&
+        d.scopeKind === "object" &&
+        d.vdwAnisotropicExchange &&
+        d.aPerpMode === "uniform",
+      validate: (v: number, d: PhysicsModuleDraft) =>
+        d.vdwAnisotropicExchange && d.aPerpMode === "uniform" && v < 0
+          ? "Interlayer exchange A_perp must be non-negative (>= 0 J/m)."
+          : null,
+    },
+    {
+      type: "readonly",
+      label: "In-plane / interlayer ratio",
+      symbol: (
+        <>
+          A<sub>&parallel;</sub> / A<sub>&perp;</sub>
+        </>
+      ),
+      mono: true,
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "exchange" &&
+        d.scopeKind === "object" &&
+        d.vdwAnisotropicExchange &&
+        d.aPerpMode === "uniform",
+      format: (d: PhysicsModuleDraft) =>
+        d.aPerp <= 0
+          ? "\u221e (decoupled 2D layers)"
+          : `${Number((d.aex / d.aPerp).toPrecision(4))}\u00d7`,
+    },
+    {
+      key: "aPerpFrame",
+      type: "segmented",
+      label: "A_perp expression frame",
+      options: SCALAR_FUNCTION_FRAME_OPTIONS,
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "exchange" &&
+        d.scopeKind === "object" &&
+        d.vdwAnisotropicExchange &&
+        d.aPerpMode === "function",
+    },
+    {
+      key: "aPerpExpr",
+      type: "expression",
+      label: "Interlayer exchange expression (J/m)",
+      symbol: (
+        <>
+          A<sub>&perp;</sub>(r)
+        </>
+      ),
+      placeholder: "0.1e-12 * (1 + 0.2 * exp(-(x / 120e-9)**2))",
+      allowedVariables: ["x", "y", "z"],
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "exchange" &&
+        d.scopeKind === "object" &&
+        d.vdwAnisotropicExchange &&
+        d.aPerpMode === "function",
+      validate: (v: string, d: PhysicsModuleDraft) =>
+        d.vdwAnisotropicExchange && d.aPerpMode === "function" && v.trim().length === 0
+          ? "Expression for A_perp(r) is required."
+          : null,
+    },
+    {
+      type: "readonly",
+      label: "Authored sampled A_perp field",
+      mono: true,
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "exchange" &&
+        d.scopeKind === "object" &&
+        d.vdwAnisotropicExchange &&
+        d.aPerpMode === "sampled",
+      format: (d: PhysicsModuleDraft) =>
+        formatCurvilinearScalarSampledSummary(d.aPerpSampledField),
     },
     /* Interfacial DMI */
     {
@@ -203,10 +325,42 @@ export function buildExchangeAndDmiRows(): InspectorRowSpec<PhysicsModuleDraft>[
   ];
 }
 
+export function buildExchangeObjectParams(
+  draft: PhysicsModuleDraft,
+): JsonObject {
+  if (!draft.vdwAnisotropicExchange) {
+    return {
+      a_perp: null,
+      a_perp_field: null,
+    };
+  }
+  const fieldPayload = serializeCurvilinearScalarFieldToSceneField({
+    mode: draft.aPerpMode,
+    uniform: draft.aPerp,
+    expr: draft.aPerpExpr,
+    frame: draft.aPerpFrame,
+    unit: "J/m",
+    preservedFunctionMeta: draft.aPerpFunctionMeta,
+    preservedSampledField: draft.aPerpSampledField,
+  });
+  if (fieldPayload) {
+    return {
+      a_perp: null,
+      a_perp_field: fieldPayload,
+    };
+  }
+  return {
+    a_perp: draft.aPerp,
+    a_perp_field: null,
+  };
+}
+
 export function buildExchangeOrDmiObjectParams(
   draft: PhysicsModuleDraft,
 ): JsonObject | null {
   switch (draft.moduleKind) {
+    case "exchange":
+      return buildExchangeObjectParams(draft);
     case "interfacial_dmi": {
       const normalField = serializeCurvilinearVectorFieldToSceneField({
         mode: draft.interfaceNormalMode,

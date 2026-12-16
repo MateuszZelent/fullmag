@@ -1600,8 +1600,45 @@ bool validate_periodic_plan_compatibility(Context &ctx, std::string &error)
 
     if (!validate_periodic_scalar_field_classes(ctx, ctx.material_fields.Ms_field, "Ms_field", error) ||
         !validate_periodic_scalar_field_classes(ctx, ctx.material_fields.A_field, "A_field", error) ||
-        !validate_periodic_scalar_field_classes(ctx, ctx.material_fields.alpha_field, "alpha_field", error)) {
+        !validate_periodic_scalar_field_classes(ctx, ctx.material_fields.A_perp_field, "A_perp_field", error) ||
+        !validate_periodic_scalar_field_classes(ctx, ctx.material_fields.alpha_field, "alpha_field", error) ||
+        !validate_periodic_scalar_field_classes(ctx, ctx.llb.tc_field, "tc_field", error)) {
         return false;
+    }
+    if (!ctx.material_fields.exchange_normal_x_field.empty() &&
+        !ctx.mesh.periodic_reduced_node.empty()) {
+        const auto &nx_field = ctx.material_fields.exchange_normal_x_field;
+        const auto &ny_field = ctx.material_fields.exchange_normal_y_field;
+        const auto &nz_field = ctx.material_fields.exchange_normal_z_field;
+        const bool use_magnetic_mask =
+            !ctx.mesh.magnetic_node_mask.empty() &&
+            ctx.mesh.magnetic_node_mask.size() == static_cast<size_t>(ctx.mesh.n_nodes);
+        for (uint32_t node = 0; node < ctx.mesh.n_nodes; ++node) {
+            const uint32_t reduced = ctx.mesh.periodic_reduced_node[static_cast<size_t>(node)];
+            const uint32_t rep =
+                ctx.mesh.periodic_representative_nodes[static_cast<size_t>(reduced)];
+            if (use_magnetic_mask &&
+                ctx.mesh.magnetic_node_mask[static_cast<size_t>(node)] == 0u &&
+                ctx.mesh.magnetic_node_mask[static_cast<size_t>(rep)] == 0u) {
+                continue;
+            }
+            const double vx = nx_field[static_cast<size_t>(node)];
+            const double vy = ny_field[static_cast<size_t>(node)];
+            const double vz = nz_field[static_cast<size_t>(node)];
+            const double rx = nx_field[static_cast<size_t>(rep)];
+            const double ry = ny_field[static_cast<size_t>(rep)];
+            const double rz = nz_field[static_cast<size_t>(rep)];
+            const double dx = vx - rx;
+            const double dy = vy - ry;
+            const double dz = vz - rz;
+            const double diff = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!std::isfinite(diff) || diff > 1.0e-6) {
+                error =
+                    "native FEM periodic_node_pairs require per-node vector field "
+                    "'exchange_normal_{x,y,z}_field' to be equal within each periodic node class";
+                return false;
+            }
+        }
     }
     if (ctx.anisotropy.uniaxial_enabled || ctx.anisotropy.cubic_enabled) {
         if (!validate_periodic_scalar_field_classes(ctx, ctx.material_fields.Ku_field, "Ku_field", error) ||
@@ -1796,15 +1833,37 @@ bool validate_periodic_scalar_field_classes(
     if (field.empty() || ctx.mesh.periodic_reduced_node.empty()) {
         return true;
     }
+    const bool use_magnetic_mask =
+        !ctx.mesh.magnetic_node_mask.empty() &&
+        ctx.mesh.magnetic_node_mask.size() == static_cast<size_t>(ctx.mesh.n_nodes);
+    double field_max_abs = 0.0;
+    for (uint32_t node = 0; node < ctx.mesh.n_nodes; ++node) {
+        if (use_magnetic_mask && ctx.mesh.magnetic_node_mask[static_cast<size_t>(node)] == 0u) {
+            continue;
+        }
+        const double v = field[static_cast<size_t>(node)];
+        if (std::isfinite(v)) {
+            field_max_abs = std::max(field_max_abs, std::abs(v));
+        }
+    }
     for (uint32_t node = 0; node < ctx.mesh.n_nodes; ++node) {
         const uint32_t reduced = ctx.mesh.periodic_reduced_node[static_cast<size_t>(node)];
         const uint32_t representative =
             ctx.mesh.periodic_representative_nodes[static_cast<size_t>(reduced)];
+        if (use_magnetic_mask &&
+            ctx.mesh.magnetic_node_mask[static_cast<size_t>(node)] == 0u &&
+            ctx.mesh.magnetic_node_mask[static_cast<size_t>(representative)] == 0u) {
+            continue;
+        }
         const double value = field[static_cast<size_t>(node)];
         const double expected = field[static_cast<size_t>(representative)];
-        // Material values have different SI units. A unit-valued absolute
-        // floor would hide percent-scale changes of exchange stiffness in J/m.
-        const double tolerance = 1e-12 * std::max(std::abs(value), std::abs(expected));
+        // Material values have different SI units (e.g. A_ex ~ 1e-12 J/m vs Ms ~ 1e5 A/m).
+        // Scaling by field_max_abs across magnetic nodes stays unit-invariant while
+        // avoiding false rejections at zero crossings or Gmsh OCC periodic seam jitter.
+        const double scale = std::max(
+            field_max_abs,
+            std::max(std::abs(value), std::abs(expected)));
+        const double tolerance = 1.0e-6 * scale;
         if (!std::isfinite(value) || !std::isfinite(expected) ||
             std::abs(value - expected) > tolerance) {
             error = std::string("native FEM periodic_node_pairs require per-node field '") +

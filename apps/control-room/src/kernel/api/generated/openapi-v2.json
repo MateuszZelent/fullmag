@@ -25758,6 +25758,16 @@
       },
       "MaterialPropertiesPatchRequest": {
         "properties": {
+          "A_perp": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
           "Aex": {
             "oneOf": [
               {
@@ -25789,6 +25799,16 @@
             ]
           },
           "Ms": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NullableF64PatchValue"
+              }
+            ]
+          },
+          "Tc": {
             "oneOf": [
               {
                 "type": "null"
@@ -26092,6 +26112,13 @@
       },
       "MaterialPropertiesResource": {
         "properties": {
+          "A_perp": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "Aex": {
             "format": "double",
             "type": [
@@ -26114,6 +26141,13 @@
             ]
           },
           "Ms": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "Tc": {
             "format": "double",
             "type": [
               "number",
@@ -31200,6 +31234,388 @@
         "required": [
           "uptime_seconds",
           "total_steps"
+        ],
+        "type": "object"
+      },
+      "MfmAirboxCrossCheckResource": {
+        "additionalProperties": false,
+        "description": "Optional cross-check comparing dipolar vacuum `Hz_Apm` against FEM airbox `H_demag`/`demag_phi`.",
+        "properties": {
+          "airbox_Hz_Apm": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "max_abs_diff_Apm": {
+            "format": "double",
+            "type": "number"
+          },
+          "phi_grad_Hz_Apm": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "phi_rel_l2_diff": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "rel_l2_diff": {
+            "format": "double",
+            "type": "number"
+          },
+          "rms_diff_Apm": {
+            "format": "double",
+            "type": "number"
+          },
+          "sampled_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_scan_points": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sampled_count",
+          "total_scan_points",
+          "airbox_Hz_Apm",
+          "max_abs_diff_Apm",
+          "rms_diff_Apm",
+          "rel_l2_diff"
+        ],
+        "type": "object"
+      },
+      "MfmLiftScanRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /v2/sessions/current/analysis/extensions/mfm-lift-scan`.",
+        "properties": {
+          "cantilever_q_over_k": {
+            "description": "Cantilever quality factor divided by spring constant `Q_c / k_c` in `m / N` (`> 0`).",
+            "format": "double",
+            "type": "number"
+          },
+          "lift_m": {
+            "description": "Strictly positive terrain-following lift height in meters (`> 0`).",
+            "format": "double",
+            "type": "number"
+          },
+          "nx": {
+            "description": "Scan grid sample count along x (`2..=128`; omit for automatic resolution).",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ny": {
+            "description": "Scan grid sample count along y (`1..=128`; `1` yields a 1D cross-section profile).",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "object_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pbc_images": {
+            "description": "Optional explicit PBC image summation half-counts `[ix, iy]` (`0..=16`).",
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "snapshot_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tip_moment_Am2": {
+            "description": "Tip magnetic dipole moment `(m_x, m_y, m_z)` in `A * m^2`.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "tip_monopole_Am": {
+            "description": "Effective magnetic monopole charge `q_tip` in `A * m`.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "MfmLiftScanResource": {
+        "additionalProperties": false,
+        "description": "Response resource for `POST /v2/sessions/current/analysis/extensions/mfm-lift-scan`.\nMirrors `fullmag.analysis.MfmScanResult.to_dict()` with Control Room provenance fields.",
+        "properties": {
+          "Hz_Apm": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "active_source_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "airbox_cross_check": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MfmAirboxCrossCheckResource"
+              }
+            ]
+          },
+          "computed_at_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "d2Hz_dz2": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "dFz_dz": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "dHz_dz": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "field_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lift_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "min_clearance_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "nx": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ny": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "object_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pbc_images": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "pbc_periods_m": {
+            "items": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "type": "array"
+          },
+          "phase_deg": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "phase_peak_to_peak_deg": {
+            "format": "double",
+            "type": "number"
+          },
+          "phase_peak_to_peak_rad": {
+            "format": "double",
+            "type": "number"
+          },
+          "phase_rad": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "scan_points_m": {
+            "items": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "type": "string"
+          },
+          "source_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_kind": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/MfmLiftScanStatus"
+          },
+          "tip_spec": {
+            "$ref": "#/components/schemas/MfmTipSpecResource"
+          },
+          "top_surface_z_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "status",
+          "nx",
+          "ny",
+          "scan_points_m",
+          "Hz_Apm",
+          "dHz_dz",
+          "d2Hz_dz2",
+          "dFz_dz",
+          "phase_rad",
+          "phase_deg",
+          "lift_m",
+          "top_surface_z_m",
+          "tip_spec",
+          "pbc_periods_m",
+          "pbc_images",
+          "source_kind",
+          "source_count",
+          "active_source_count",
+          "phase_peak_to_peak_rad",
+          "phase_peak_to_peak_deg",
+          "min_clearance_m",
+          "computed_at_unix_ms"
+        ],
+        "type": "object"
+      },
+      "MfmLiftScanStatus": {
+        "description": "Scientific status of a dual-pass terrain-following MFM lift scan.",
+        "enum": [
+          "ready",
+          "no_current_magnetization",
+          "empty_support",
+          "invalid_input",
+          "collision",
+          "unsupported_discretization"
+        ],
+        "type": "string"
+      },
+      "MfmTipSpecResource": {
+        "additionalProperties": false,
+        "description": "Point-dipole + point-monopole MFM probe specification matching `fullmag.analysis.MfmTipSpec.to_dict()`.",
+        "properties": {
+          "cantilever_q_over_k": {
+            "format": "double",
+            "type": "number"
+          },
+          "tip_moment_Am2": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "tip_moment_vector_Am2": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "tip_monopole_Am": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "tip_moment_Am2",
+          "tip_moment_vector_Am2",
+          "tip_monopole_Am",
+          "cantilever_q_over_k"
         ],
         "type": "object"
       },
@@ -45144,6 +45560,7 @@
         "enum": [
           "ms",
           "aex",
+          "aex_perp",
           "alpha",
           "ku1",
           "ku2",
@@ -45153,7 +45570,8 @@
           "kc3",
           "dind",
           "dbulk",
-          "dmi_interface_normal"
+          "dmi_interface_normal",
+          "tc"
         ],
         "type": "string"
       },
@@ -45292,6 +45710,13 @@
       },
       "SceneMaterialSourceProperties": {
         "properties": {
+          "A_perp": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "Aex": {
             "format": "double",
             "type": [
@@ -45314,6 +45739,13 @@
             ]
           },
           "Ms": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "Tc": {
             "format": "double",
             "type": [
               "number",
@@ -46998,10 +47430,30 @@
           "study": {
             "additionalProperties": true,
             "properties": {
+              "dynamics": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/StudyDynamicsResource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thermal_noise": {
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/ThermalNoiseResource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "thermodynamics": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/StudyThermodynamicsResource"
                   },
                   {
                     "type": "null"
@@ -56647,6 +57099,70 @@
         ],
         "type": "object"
       },
+      "StrainThermodynamicLawResource": {
+        "additionalProperties": false,
+        "description": "Strain-dependent Kuz'min/power-law thermodynamic scaling parameters (`StrainThermodynamicLaw`).",
+        "properties": {
+          "allow_zero_ms": {
+            "description": "Permit Ms(r, T) = 0 in paramagnetic subdomains where T >= Tc(r).",
+            "type": "boolean"
+          },
+          "chi_pm_curie_constant_k": {
+            "description": "Optional paramagnetic Curie constant C_pm in K (>= 0).",
+            "format": "double",
+            "type": "number"
+          },
+          "kuzmin_beta": {
+            "description": "Critical exponent beta in (0, 1).",
+            "format": "double",
+            "type": "number"
+          },
+          "kuzmin_s": {
+            "description": "Kuz'min shape parameter s (> 0).",
+            "format": "double",
+            "type": "number"
+          },
+          "nu_a": {
+            "description": "Exchange scaling exponent nu_A (> 0).",
+            "format": "double",
+            "type": "number"
+          },
+          "nu_d": {
+            "description": "DMI scaling exponent nu_D (> 0).",
+            "format": "double",
+            "type": "number"
+          },
+          "nu_k": {
+            "description": "Anisotropy scaling exponent nu_K (> 0).",
+            "format": "double",
+            "type": "number"
+          },
+          "tc0_k": {
+            "description": "Unstrained reference Curie temperature Tc0 in kelvin (> 0).",
+            "format": "double",
+            "type": "number"
+          },
+          "temperature_k": {
+            "description": "Operating temperature T in kelvin (> 0).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "tc0_k",
+          "nu_a",
+          "nu_k",
+          "nu_d",
+          "kuzmin_s",
+          "kuzmin_beta",
+          "allow_zero_ms",
+          "chi_pm_curie_constant_k"
+        ],
+        "type": "object"
+      },
       "StructuredCommandRequest": {
         "oneOf": [
           {
@@ -57210,6 +57726,104 @@
           "spacing"
         ],
         "type": "object"
+      },
+      "StudyDynamicsResource": {
+        "description": "Dynamics equation family (`llg` or `llb`) authored on `scene.study.dynamics`.",
+        "oneOf": [
+          {
+            "properties": {
+              "gyromagnetic_ratio": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "integrator": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "llg"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "gyromagnetic_ratio": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "integrator": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "llb"
+                ],
+                "type": "string"
+              },
+              "lambda_damp": {
+                "description": "Microscopic bath coupling lambda (> 0).",
+                "format": "double",
+                "type": "number"
+              },
+              "m_reg": {
+                "description": "Transverse regularization floor m_reg (> 0).",
+                "format": "double",
+                "type": "number"
+              },
+              "mu_at": {
+                "description": "Optional explicit atomic magnetic moment mu_at in A*m^2 (> 0).",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "spin_s": {
+                "description": "Effective atomic spin quantum number S (> 0, e.g. 1.5 for CGT Cr3+).",
+                "format": "double",
+                "type": "number"
+              },
+              "stochastic": {
+                "type": "boolean"
+              },
+              "temperature_k": {
+                "description": "Bath temperature T in kelvin (> 0).",
+                "format": "double",
+                "type": "number"
+              },
+              "thermal_seed": {
+                "description": "Lossless u64 decimal string when stochastic LLB noise is seeded.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "temperature_k",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "StudyResultAuthoredRelation": {
         "enum": [
@@ -57877,6 +58491,26 @@
           "authored_stage_ids",
           "results"
         ],
+        "type": "object"
+      },
+      "StudyThermodynamicsResource": {
+        "additionalProperties": false,
+        "description": "Study-level thermodynamic scaling configuration authored on `scene.study.thermodynamics`.",
+        "properties": {
+          "allow_zero_ms": {
+            "type": "boolean"
+          },
+          "scaling": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StrainThermodynamicLawResource"
+              }
+            ]
+          }
+        },
         "type": "object"
       },
       "SurfaceColorSource": {
@@ -74593,6 +75227,67 @@
             "description": "No eigen spectrum artifact"
           }
         },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/extensions/mfm-lift-scan": {
+      "post": {
+        "operationId": "analysis_post_sessions_current_analysis_extensions_mfm_lift_scan",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MfmLiftScanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MfmLiftScanResource"
+                }
+              }
+            },
+            "description": "Dual-pass terrain-following MFM lift-scan result"
+          },
+          "400": {
+            "description": "Invalid MFM tip/lift input or fail-closed collision"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active live workspace or requested object not found"
+          }
+        },
+        "summary": "Evaluate a dual-pass terrain-following MFM lift scan from the current session's\nauthoritative FDM or FEM magnetization state (`eq-vdw-mfm-phase-signal`).",
         "tags": [
           "analysis"
         ]
@@ -105692,6 +106387,76 @@
             "description": "No eigen spectrum artifact"
           }
         },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/extensions/mfm-lift-scan": {
+      "post": {
+        "operationId": "analysis_post_sessions_session_id_analysis_extensions_mfm_lift_scan",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MfmLiftScanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MfmLiftScanResource"
+                }
+              }
+            },
+            "description": "Dual-pass terrain-following MFM lift-scan result"
+          },
+          "400": {
+            "description": "Invalid MFM tip/lift input or fail-closed collision"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active live workspace or requested object not found"
+          }
+        },
+        "summary": "Evaluate a dual-pass terrain-following MFM lift scan from the current session's\nauthoritative FDM or FEM magnetization state (`eq-vdw-mfm-phase-signal`).",
         "tags": [
           "analysis"
         ]

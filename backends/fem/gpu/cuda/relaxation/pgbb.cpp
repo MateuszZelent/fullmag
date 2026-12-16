@@ -62,6 +62,7 @@ bool gpu_relax_pgbb_field_reuse_key(
     if (ctx.state.current_time != 0.0 ||
         ctx.stage_completion.relax_torque_confirmation_count != 0 ||
         ctx.thermal_brown.temperature > 0.0 ||
+        ctx.llb.enabled ||
         ctx.oersted.has_stage_callback ||
         ctx.stage_transport.has_stage_callback ||
         (ctx.oersted.has_cylinder && ctx.oersted.time_dep_kind != 0u) ||
@@ -204,6 +205,17 @@ bool gpu_relax_pgbb_field_reuse_key(
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Ms_element_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.A_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.A_element_field);
+    material_fields_digest = mix(material_fields_digest, number(ctx.material_fields.allow_zero_ms));
+    material_fields_digest = mix(material_fields_digest, number(ctx.material_fields.has_exchange_stiffness_perp));
+    material_fields_digest = mix(material_fields_digest, bits(ctx.material_fields.exchange_stiffness_perp));
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.A_perp_field);
+    material_fields_digest = mix(material_fields_digest, number(ctx.material_fields.has_exchange_normal));
+    material_fields_digest = mix(material_fields_digest, bits(ctx.material_fields.exchange_normal[0]));
+    material_fields_digest = mix(material_fields_digest, bits(ctx.material_fields.exchange_normal[1]));
+    material_fields_digest = mix(material_fields_digest, bits(ctx.material_fields.exchange_normal[2]));
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.exchange_normal_x_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.exchange_normal_y_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.exchange_normal_z_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Ku_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Ku2_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Kc1_field);
@@ -328,6 +340,11 @@ static_assert(
 const uint8_t *gpu_relax_pgbb_node_mask(const Context &ctx)
 {
     const auto &regions = ctx.gpu_state.device.mesh_regions;
+    if (ctx.material_fields.allow_zero_ms &&
+        regions.active_nonzero_ms_node_mask != nullptr &&
+        regions.active_nonzero_ms_node_count == regions.node_count) {
+        return regions.active_nonzero_ms_node_mask;
+    }
     return ctx.frozen_spins.enabled()
         ? regions.free_node_mask
         : regions.magnetic_node_mask;

@@ -14,7 +14,7 @@ impl ExchangeLlgProblem {
         let external = self.terms.external_field.unwrap_or([0.0, 0.0, 0.0]);
         (0..self.grid.cell_count())
             .map(|i| {
-                if !self.is_active(i) {
+                if !self.is_magnetic_cell(i) {
                     return [0.0, 0.0, 0.0];
                 }
                 let mut value = external;
@@ -71,7 +71,7 @@ impl ExchangeLlgProblem {
                             let base = chunk_idx * AOS_PAR_CHUNK;
                             for (j, h) in chunk.iter_mut().enumerate() {
                                 let i = base + j;
-                                if self.is_active(i) {
+                                if self.is_magnetic_cell(i) {
                                     h[0] += ext[0];
                                     h[1] += ext[1];
                                     h[2] += ext[2];
@@ -90,7 +90,7 @@ impl ExchangeLlgProblem {
                         });
                 } else {
                     for (i, h) in h_eff.iter_mut().enumerate() {
-                        if self.is_active(i) {
+                        if self.is_magnetic_cell(i) {
                             h[0] += ext[0];
                             h[1] += ext[1];
                             h[2] += ext[2];
@@ -111,7 +111,7 @@ impl ExchangeLlgProblem {
             #[cfg(not(feature = "parallel"))]
             {
                 for i in 0..h_eff.len() {
-                    if self.is_active(i) {
+                    if self.is_magnetic_cell(i) {
                         h_eff[i][0] += ext[0];
                         h_eff[i][1] += ext[1];
                         h_eff[i][2] += ext[2];
@@ -143,7 +143,7 @@ impl ExchangeLlgProblem {
         {
             let multiplier = drive.multiplier_at(time_seconds);
             for (index, basis) in drive.basis_field.iter().enumerate().take(h_eff.len()) {
-                if self.is_active(index) {
+                if self.is_magnetic_cell(index) {
                     h_eff[index][0] += multiplier * basis[0];
                     h_eff[index][1] += multiplier * basis[1];
                     h_eff[index][2] += multiplier * basis[2];
@@ -162,7 +162,7 @@ impl ExchangeLlgProblem {
         }
 
         for i in 0..self.grid.cell_count() {
-            if self.is_active(i) {
+            if self.is_magnetic_cell(i) {
                 h_eff.x[i] += ext[0];
                 h_eff.y[i] += ext[1];
                 h_eff.z[i] += ext[2];
@@ -192,7 +192,7 @@ impl ExchangeLlgProblem {
         {
             let multiplier = drive.multiplier_at(time_seconds);
             for (index, basis) in drive.basis_field.iter().enumerate().take(h_eff.len()) {
-                if self.is_active(index) {
+                if self.is_magnetic_cell(index) {
                     h_eff.x[index] += multiplier * basis[0];
                     h_eff.y[index] += multiplier * basis[1];
                     h_eff.z[index] += multiplier * basis[2];

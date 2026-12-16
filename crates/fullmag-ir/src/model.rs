@@ -139,6 +139,19 @@ pub enum GeometryEntryIR {
         #[serde(default)]
         z0: f64,
     },
+    WrinkleShell {
+        name: String,
+        width: f64,
+        period_y: f64,
+        thickness: f64,
+        profile_expr: String,
+        #[serde(default)]
+        membrane_strain: f64,
+        #[serde(default = "default_wrinkle_c13_over_c33")]
+        c13_over_c33: f64,
+        #[serde(default)]
+        z0: f64,
+    },
     #[serde(rename = "microstrip")]
     MicrostripAntenna {
         name: String,
@@ -263,6 +276,10 @@ fn default_slice_keep_side() -> String {
     "positive".to_string()
 }
 
+fn default_wrinkle_c13_over_c33() -> f64 {
+    0.25
+}
+
 impl GeometryEntryIR {
     pub fn name(&self) -> &str {
         match self {
@@ -271,6 +288,7 @@ impl GeometryEntryIR {
             | Self::Cylinder { name, .. }
             | Self::SinWaveguide { name, .. }
             | Self::ArchWaveguide { name, .. }
+            | Self::WrinkleShell { name, .. }
             | Self::MicrostripAntenna { name, .. }
             | Self::CpwAntenna { name, .. }
             | Self::Ellipsoid { name, .. }
@@ -417,6 +435,8 @@ pub struct RegionMaterialOverrideIR {
 pub enum MaterialParameterNameIR {
     Ms,
     Aex,
+    #[serde(alias = "a_perp", alias = "exchange_stiffness_perp")]
+    AexPerp,
     Alpha,
     Ku1,
     Ku2,
@@ -427,6 +447,8 @@ pub enum MaterialParameterNameIR {
     Dind,
     Dbulk,
     DmiInterfaceNormal,
+    #[serde(alias = "tc_field", alias = "curie_temperature")]
+    Tc,
 }
 
 impl MaterialParameterNameIR {
@@ -434,10 +456,11 @@ impl MaterialParameterNameIR {
     pub fn canonical_unit(self) -> &'static str {
         match self {
             Self::Ms => "A/m",
-            Self::Aex => "J/m",
+            Self::Aex | Self::AexPerp => "J/m",
             Self::Alpha | Self::AnisotropyAxis | Self::DmiInterfaceNormal => "1",
             Self::Ku1 | Self::Ku2 | Self::Kc1 | Self::Kc2 | Self::Kc3 => "J/m^3",
             Self::Dind | Self::Dbulk => "J/m^2",
+            Self::Tc => "K",
         }
     }
 
@@ -775,6 +798,8 @@ pub struct MaterialIR {
     pub name: String,
     pub saturation_magnetisation: f64,
     pub exchange_stiffness: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_stiffness_perp: Option<f64>,
     pub damping: f64,
     pub uniaxial_anisotropy: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -796,6 +821,8 @@ pub struct MaterialIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a_perp_field: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ku_field: Option<Vec<f64>>,
@@ -815,6 +842,10 @@ pub struct MaterialIR {
     pub dind_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dbulk_field: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curie_temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curie_temperature_field: Option<Vec<f64>>,
 }
 
 /// Non-physical zero/default material scaffold for programmatic plan builders.
@@ -827,6 +858,7 @@ impl Default for MaterialIR {
             name: String::new(),
             saturation_magnetisation: 0.0,
             exchange_stiffness: 0.0,
+            exchange_stiffness_perp: None,
             damping: 0.0,
             uniaxial_anisotropy: None,
             uniaxial_anisotropy_k2: None,
@@ -838,6 +870,7 @@ impl Default for MaterialIR {
             cubic_anisotropy_axis2: None,
             ms_field: None,
             a_field: None,
+            a_perp_field: None,
             alpha_field: None,
             ku_field: None,
             ku2_field: None,
@@ -848,8 +881,60 @@ impl Default for MaterialIR {
             bulk_dmi: None,
             dind_field: None,
             dbulk_field: None,
+            curie_temperature: None,
+            curie_temperature_field: None,
         }
     }
+}
+
+fn default_nu_a() -> f64 {
+    1.8
+}
+fn default_nu_k() -> f64 {
+    3.0
+}
+fn default_nu_d() -> f64 {
+    1.8
+}
+fn default_kuzmin_s() -> f64 {
+    1.6
+}
+fn default_kuzmin_beta() -> f64 {
+    0.36
+}
+fn default_true_thermodynamics() -> bool {
+    true
+}
+
+/// Callen-Callen / Kuz'min temperature rescaling law with paramagnetic subdomain masking.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StrainThermodynamicLawIR {
+    pub tc0_k: f64,
+    #[serde(default = "default_nu_a")]
+    pub nu_a: f64,
+    #[serde(default = "default_nu_k")]
+    pub nu_k: f64,
+    #[serde(default = "default_nu_d")]
+    pub nu_d: f64,
+    #[serde(default = "default_kuzmin_s")]
+    pub kuzmin_s: f64,
+    #[serde(default = "default_kuzmin_beta")]
+    pub kuzmin_beta: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_k: Option<f64>,
+    #[serde(default = "default_true_thermodynamics")]
+    pub allow_zero_ms: bool,
+    #[serde(default)]
+    pub chi_pm_curie_constant_k: f64,
+}
+
+/// Problem-level thermodynamic scaling and paramagnetic subdomain configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ThermodynamicsIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaling: Option<StrainThermodynamicLawIR>,
+    #[serde(default)]
+    pub allow_zero_ms: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

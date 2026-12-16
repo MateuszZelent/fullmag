@@ -77,6 +77,11 @@ constexpr size_t kNcgCurrentScalarTailCount = 4;
 const uint8_t *gpu_relax_ncg_node_mask(const Context &ctx)
 {
     const auto &regions = ctx.gpu_state.device.mesh_regions;
+    if (ctx.material_fields.allow_zero_ms &&
+        regions.active_nonzero_ms_node_mask != nullptr &&
+        regions.active_nonzero_ms_node_count == regions.node_count) {
+        return regions.active_nonzero_ms_node_mask;
+    }
     return ctx.frozen_spins.enabled()
         ? regions.free_node_mask
         : regions.magnetic_node_mask;
@@ -217,6 +222,12 @@ uint64_t ncg_configuration_signature(const Context &ctx) noexcept
     }
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.exchange.mfem.use_consistent_mass));
     signature = mix_signature(signature, ctx.material_fields.A_field.size());
+    signature = mix_signature(signature, static_cast<uint64_t>(ctx.material_fields.allow_zero_ms));
+    signature = mix_signature(signature, static_cast<uint64_t>(ctx.material_fields.has_exchange_stiffness_perp));
+    signature = mix_signature(signature, double_signature(ctx.material_fields.exchange_stiffness_perp));
+    signature = mix_signature(signature, ctx.material_fields.A_perp_field.size());
+    signature = mix_signature(signature, ctx.material_fields.exchange_normal_x_field.size());
+    signature = mix_signature(signature, static_cast<uint64_t>(ctx.llb.enabled));
     signature = mix_signature(signature, ctx.material_fields.Ku_field.size());
     signature = mix_signature(signature, ctx.material_fields.Ku2_field.size());
     return signature;

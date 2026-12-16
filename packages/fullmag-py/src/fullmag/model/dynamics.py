@@ -202,6 +202,138 @@ class LLG:
         return d
 
 
+MU_B_J_PER_T = 9.2740100783e-24
+SUPPORTED_LLB_INTEGRATORS = {"heun", "rk23", "rk4", "rk45", "auto"}
+
+
+@dataclass(frozen=True, slots=True)
+class LLBDynamics:
+    """Singularity-free Brillouin-Landau Landau-Lifshitz-Bloch (LLB) dynamics in R^3.
+
+    Evolves the unnormalized reduced magnetization vector ``m(r, t) = M(r, t) / Ms0(r)``
+    smoothly across spatial Curie isotherms ``T = Tc(r)`` without projecting onto ``S^2``.
+    Requires FP64 (``ExecutionPrecision::Double``) on both FEM and FDM lanes.
+    """
+
+    temperature: float
+    spin_s: float = 1.5
+    lambda_damp: float = 0.02
+    mu_at: float | None = None
+    gamma: float = DEFAULT_GAMMA
+    integrator: str = "heun"
+    fixed_timestep: float | None = None
+    adaptive_timestep: AdaptiveTimestep | None = None
+    field_refresh: FieldRefreshPolicy | None = None
+    stochastic: bool = False
+    seed: int | None = None
+    m_reg: float = 1.0e-12
+
+    def __init__(
+        self,
+        temperature: float,
+        *,
+        spin_s: float = 1.5,
+        lambda_damp: float = 0.02,
+        mu_at: float | None = None,
+        gamma: float | None = None,
+        gyromagnetic_ratio: float | None = None,
+        integrator: str = "heun",
+        dt: float | None = None,
+        fixed_timestep: float | None = None,
+        adaptive_timestep: AdaptiveTimestep | None = None,
+        field_refresh: FieldRefreshPolicy | None = None,
+        stochastic: bool = False,
+        seed: int | None = None,
+        thermal_seed: int | None = None,
+        m_reg: float = 1.0e-12,
+    ) -> None:
+        if gamma is not None and gyromagnetic_ratio is not None and gamma != gyromagnetic_ratio:
+            raise ValueError("specify either 'gamma' or 'gyromagnetic_ratio', not both")
+        resolved_gamma = (
+            gyromagnetic_ratio
+            if gyromagnetic_ratio is not None
+            else (gamma if gamma is not None else DEFAULT_GAMMA)
+        )
+        if dt is not None and fixed_timestep is not None and dt != fixed_timestep:
+            raise ValueError("specify either 'dt' or 'fixed_timestep', not both")
+        resolved_dt = fixed_timestep if fixed_timestep is not None else dt
+        if seed is not None and thermal_seed is not None and seed != thermal_seed:
+            raise ValueError("specify either 'seed' or 'thermal_seed', not both")
+        resolved_seed = thermal_seed if thermal_seed is not None else seed
+
+        canonical_integrator = INTEGRATOR_ALIASES.get(integrator, integrator)
+        if canonical_integrator not in SUPPORTED_LLB_INTEGRATORS:
+            supported = ", ".join(sorted(SUPPORTED_LLB_INTEGRATORS))
+            raise ValueError(
+                f"LLBDynamics.integrator must be one of: {supported}, got {integrator!r}"
+            )
+        require_non_negative(temperature, "temperature")
+        require_positive(spin_s, "spin_s")
+        require_positive(lambda_damp, "lambda_damp")
+        require_positive(resolved_gamma, "gamma")
+        if mu_at is not None:
+            require_positive(mu_at, "mu_at")
+        if resolved_dt is not None:
+            require_positive(resolved_dt, "fixed_timestep")
+        if adaptive_timestep is not None and resolved_dt is not None:
+            raise ValueError("adaptive_timestep and fixed_timestep are mutually exclusive")
+        if (
+            adaptive_timestep is not None
+            and canonical_integrator not in ADAPTIVE_INTEGRATORS
+            and canonical_integrator != "auto"
+        ):
+            raise ValueError(
+                f"adaptive_timestep requires an adaptive integrator "
+                f"({', '.join(sorted(ADAPTIVE_INTEGRATORS))}), got '{canonical_integrator}'"
+            )
+        require_positive(m_reg, "m_reg")
+        if resolved_seed is not None:
+            if isinstance(resolved_seed, bool) or not isinstance(resolved_seed, int) or resolved_seed <= 0:
+                raise ValueError("LLBDynamics.seed must be a positive integer")
+
+        object.__setattr__(self, "temperature", float(temperature))
+        object.__setattr__(self, "spin_s", float(spin_s))
+        object.__setattr__(self, "lambda_damp", float(lambda_damp))
+        object.__setattr__(
+            self,
+            "mu_at",
+            float(mu_at) if mu_at is not None else float(2.0 * MU_B_J_PER_T * float(spin_s)),
+        )
+        object.__setattr__(self, "gamma", float(resolved_gamma))
+        object.__setattr__(self, "integrator", canonical_integrator)
+        object.__setattr__(self, "fixed_timestep", float(resolved_dt) if resolved_dt is not None else None)
+        object.__setattr__(self, "adaptive_timestep", adaptive_timestep)
+        object.__setattr__(self, "field_refresh", field_refresh)
+        object.__setattr__(self, "stochastic", bool(stochastic))
+        object.__setattr__(self, "seed", resolved_seed)
+        object.__setattr__(self, "m_reg", float(m_reg))
+
+    def to_ir(self) -> dict[str, object]:
+        d: dict[str, object] = {
+            "kind": "llb",
+            "gyromagnetic_ratio": self.gamma,
+            "integrator": self.integrator,
+            "temperature_k": self.temperature,
+            "spin_s": self.spin_s,
+            "lambda_damp": self.lambda_damp,
+            "mu_at": self.mu_at,
+            "stochastic": self.stochastic,
+            "m_reg": self.m_reg,
+        }
+        if self.fixed_timestep is not None:
+            d["fixed_timestep"] = self.fixed_timestep
+        if self.adaptive_timestep is not None:
+            d["adaptive_timestep"] = self.adaptive_timestep.to_ir()
+        if self.field_refresh is not None:
+            d["field_refresh"] = self.field_refresh.to_ir()
+        if self.seed is not None:
+            d["thermal_seed"] = self.seed
+        return d
+
+
+MagneticDynamics = LLG | LLBDynamics
+
+
 # ── Mechanical dynamics modes ─────────────────────────────
 
 
