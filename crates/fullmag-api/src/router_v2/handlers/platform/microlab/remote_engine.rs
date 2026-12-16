@@ -2110,6 +2110,9 @@ impl HybridEngineCoordinator {
                 &norm_kind,
                 stage.target_override,
             );
+            if resolved_target == EngineTarget::Local {
+                blockers.push(unsupported_local_stage(&stage.stage_id));
+            }
             if resolved_target.is_remote() {
                 any_remote = true;
             }
@@ -2360,6 +2363,20 @@ impl HybridEngineCoordinator {
             policy.pcss_defaults.requested_device,
             policy.pcss_defaults.partition,
         )?;
+
+        // Validate the entire route before reading assets or dispatching any PCSS stage.
+        // The local workspace executor has not been wired into this coordinator.
+        for stage in &req.stages {
+            let kind = normalize_stage_kind(&stage.stage_kind);
+            let (target, _) =
+                policy.resolve_stage_target(&stage.stage_id, &kind, stage.target_override);
+            if target == EngineTarget::Local {
+                return Err(bad_request(
+                    "remote_engine_local_stage_unavailable",
+                    unsupported_local_stage(&stage.stage_id),
+                ));
+            }
+        }
 
         let shared_files = resolve_staged_files(&req.shared_assets, &self.fs_policy)?;
         let run_id = Uuid::new_v4().to_string();
@@ -2703,36 +2720,8 @@ impl HybridEngineCoordinator {
             set_stage_status(&entry, stage.stage_index, HybridStageStatus::Running, Some(started), None);
 
             let stage_result = match stage.resolved_target {
-                EngineTarget::Local => {
-                    // Local stages record a verified local execution checkpoint so downstream remote stages
-                    // can hand off via SHA-256 delta-sync without blocking the UI thread.
-                    let checkpoint_payload = serde_json::json!({
-                        "stage_id": stage.stage_id,
-                        "stage_kind": stage.stage_kind,
-                        "resolved_target": "local",
-                        "local_lane": policy.local_lane.as_str(),
-                        "script_sha256": stage.script_sha256,
-                        "completed_at_ms": unix_time_ms(),
-                    });
-                    let checkpoint_bytes = serde_json::to_vec_pretty(&checkpoint_payload).unwrap_or_default();
-                    let _ = write_confined_output_atomic(&stage_dir, "checkpoint.json", &checkpoint_bytes);
-                    Ok(StageExecOutcome {
-                        worker_task_ids: Vec::new(),
-                        cache_hits: 0,
-                        uploaded_bytes: 0,
-                        downloaded_bytes: 0,
-                        resolved_execution: serde_json::json!({
-                            "requested_target": "local",
-                            "local_lane": policy.local_lane.as_str(),
-                        }),
-                        output_files: vec![PoolOutputFile {
-                            path: "checkpoint.json".to_string(),
-                            size: checkpoint_bytes.len() as u64,
-                            sha256: Some(sha256_hex(&checkpoint_bytes)),
-                        }],
-                        checkpoint_path: Some(stage_dir.join("checkpoint.json").to_string_lossy().into_owned()),
-                    })
-                }
+                // Defensive check for any locally routed stage reaching execution.
+                EngineTarget::Local => Err(unsupported_local_stage(&stage.stage_id)),
                 EngineTarget::PcssReserved => {
                     self.execute_stage_on_reserved(
                         &entry,
@@ -3686,6 +3675,12 @@ fn load_persisted_state(path: &Path) -> Option<PersistedCoordinatorState> {
     serde_json::from_slice(&bytes).ok()
 }
 
+fn unsupported_local_stage(stage_id: &str) -> String {
+    format!(
+        "Remote Engine stage '{stage_id}' targets Local, but local stage execution and artifact handoff are not implemented. Run it in the local workspace; submit only remote stages with explicitly staged inputs."
+    )
+}
+
 fn bad_request(code: &'static str, message: String) -> ApiError {
     ApiError::with_status_and_code(StatusCode::BAD_REQUEST, code, message)
 }
@@ -4115,7 +4110,10 @@ mod tests {
         let plan_json: serde_json::Value =
             serde_json::from_slice(&to_bytes(plan_resp.into_body(), 32_768).await.unwrap())
                 .unwrap();
-        assert_eq!(plan_json["ready"], true);
+        assert_eq!(plan_json["ready"], false);
+        assert!(plan_json["blockers"].as_array().unwrap().iter().any(|message| {
+            message.as_str().is_some_and(|text| text.contains("s_mesh"))
+        }));
         assert_eq!(plan_json["stages"][0]["resolved_target"], "local");
         assert_eq!(plan_json["stages"][1]["resolved_target"], "pcss_reserved");
         assert_eq!(plan_json["stages"][2]["resolved_target"], "pcss_per_compute");
@@ -4126,6 +4124,46 @@ mod tests {
             "remote_to_remote_lustre_cas"
         );
         assert_eq!(plan_json["handoffs"][1]["zero_home_bounce"], true);
+
+        // A fresh run without a prepared mesh may not execute, even when a remote
+        // stage precedes the unsupported local stage. Reject before dispatch.
+        let before_enqueue = driver.next_task_id.load(Ordering::SeqCst);
+        let before_requests = upload_count.load(Ordering::SeqCst);
+        for stages in [
+            serde_json::json!([
+                {"stage_id": "s_mesh", "label": "FEM Mesh", "stage_kind": "mesh", "script_source": "import fullmag as fm"},
+                {"stage_id": "s_run", "label": "Pulse LLG", "stage_kind": "run", "script_source": "import fullmag as fm"}
+            ]),
+            serde_json::json!([
+                {"stage_id": "s_remote", "label": "Remote solve", "stage_kind": "eigenmodes", "script_source": "import fullmag as fm"},
+                {"stage_id": "s_mesh", "label": "FEM Mesh", "stage_kind": "mesh", "script_source": "import fullmag as fm"}
+            ]),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/runs")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(super::super::SESSION_HEADER, &login.session_handle)
+                        .body(Body::from(serde_json::json!({
+                            "name": "Mesh handoff without a prepared mesh",
+                            "project_id": 9,
+                            "reservation_id": res_id,
+                            "stages": stages
+                        }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = String::from_utf8(
+                to_bytes(response.into_body(), 16_384).await.unwrap().to_vec(),
+            ).unwrap();
+            assert!(error.contains("remote_engine_local_stage_unavailable"), "{error}");
+            assert!(error.contains("s_mesh"), "{error}");
+        }
+        assert_eq!(driver.next_task_id.load(Ordering::SeqCst), before_enqueue);
+        assert_eq!(upload_count.load(Ordering::SeqCst), before_requests);
 
         // 4. Sync a shared mesh asset twice -> second sync must be a SHA-256 cache hit (0 extra uploads).
         let before_uploads = upload_count.load(Ordering::SeqCst);
@@ -4158,7 +4196,7 @@ mod tests {
             "Identical SHA-256 asset must not be uploaded twice to the warm Reserved worker"
         );
 
-        // 5. Launch a 3-stage hybrid run and verify completion + ephemeral Per-Compute worker release!
+        // 5. Run remote-only with an explicitly pre-staged asset; no local mesh is claimed.
         let run_resp = app
             .clone()
             .oneshot(
@@ -4176,7 +4214,6 @@ mod tests {
                                 "content_utf8": "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n"
                             }],
                             "stages": [
-                                {"stage_id": "s_mesh", "label": "FEM Mesh", "stage_kind": "mesh", "script_source": "import fullmag as fm\n# mesh"},
                                 {"stage_id": "s_run", "label": "Pulse LLG", "stage_kind": "run", "script_source": "import fullmag as fm\n# run"},
                                 {"stage_id": "s_eig", "label": "Eigenmodes", "stage_kind": "eigenmodes", "script_source": "import fullmag as fm\n# eigen"}
                             ]
@@ -4216,11 +4253,10 @@ mod tests {
         assert_eq!(final_run["stages"][0]["status"], "completed");
         assert_eq!(final_run["stages"][1]["status"], "completed");
         assert_eq!(
-            final_run["stages"][1]["cache_hits"].as_u64().unwrap(),
+            final_run["stages"][0]["cache_hits"].as_u64().unwrap(),
             1,
             "Warm reserved worker should hit SHA-256 cache for shared mesh"
         );
-        assert_eq!(final_run["stages"][2]["status"], "completed");
 
         // Ephemeral per-compute worker (task 701) must be released automatically, while reserved (700) stays live!
         {

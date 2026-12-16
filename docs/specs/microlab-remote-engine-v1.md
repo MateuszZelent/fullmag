@@ -60,7 +60,7 @@ Węzły z `StudyPrimitiveStageKind::is_pipeline_input_configuration()` oraz węz
 
 ## 4. Przekazywanie danych, spójność i bezpieczeństwo
 
-1. **Spójność numeracji węzłów FEM (`Local Mesh → Remote Solve`)**: przy lokalnej budowie siatki i zdalnym solverze transferowany jest gotowy plik `.msh` wraz z `mesh_content_sha256` oraz `node_indexing_sha256`; worker zdalny nigdy nie uruchamia ponownie Gmsha.
+1. **Spójność numeracji węzłów FEM (`Local Mesh → Remote Solve`)**: wymagany kontrakt automatycznego handoffu to gotowy plik `.msh` wraz z `mesh_content_sha256` oraz `node_indexing_sha256`; solver ma użyć tej siatki bez ponownego uruchamiania Gmsha. **Tego handoffu jeszcze nie ma w koordynatorze Remote Engine.** Plan z etapem `local` jest zablokowany, a uruchomienie zwraca `remote_engine_local_stage_unavailable` przed wysłaniem jakiegokolwiek etapu do PCSS. Sam `checkpoint.json` nie dowodzi wykonania meshera. Tymczasowo wykonaj etap w lokalnym workspace i zgłoś wyłącznie etapy zdalne, deklarując potrzebne pliki jako wejścia i wskazując je jawnie w skrypcie zdalnym. Koordynator nie weryfikuje w tej ścieżce, czy skrypt rzeczywiście użył zadeklarowanej siatki.
 2. **Brak „bouncingu” przez łącze domowe (`Remote k → Remote k+1`)**: dwa kolejne etapy na tej samej rezerwacji `pcss_reserved` mają `0 B` transferu przez host lokalny; między różnymi workerami `pcss_per_compute` w tym samym projekcie PCSS plan używa wspólnego CAS na PCSS Lustre scratch (`.fullmag_cas/<sha256>`).
 3. **Fail-closed dla linii GPU**: wymuszone `requested_device = "gpu"` odrzuca partycje CPU (`proxima-cpu`, `standard`) bez cichego fallbacku; `auto` zachowuje jawnie `requested` i `resolved` w provenance.
 4. **Granica trwałości (`.fms` vs stan lokalny hosta)**:
