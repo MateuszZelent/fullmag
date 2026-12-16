@@ -1,6 +1,7 @@
 """Contract tests for the CUDA desktop release recipe, without a compiler."""
 import hashlib
 import io
+import json
 from pathlib import Path
 import runpy
 import tarfile
@@ -68,6 +69,39 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertTrue((lib / "libcudadevrt.a").is_file())
         self.assertTrue((lib / "libcudart_static.a").is_file())
         self.assertFalse((lib / "libcublas_static.a").exists())
+
+    def test_native_manifests_require_real_shared_libraries_and_one_packaged_worker(self):
+        stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_runtime.py"))["stage"]
+        for windows in (True, False):
+            with self.subTest(windows=windows):
+                root = self.work / ("win" if windows else "linux")
+                (root / "bin").mkdir(parents=True)
+                worker = root / "bin" / ("fullmag.exe" if windows else "fullmag")
+                worker.write_bytes(b"cli")
+                lib = root / ("bin" if windows else "lib")
+                lib.mkdir(exist_ok=True)
+                targets = (("fullmag_fdm.dll", "fullmag_fem.dll", "fullmag_postprocess.dll")
+                           if windows else ("libfullmag_fdm.so.0", "libfullmag_fem.so.0", "libfullmag_postprocess.so"))
+                for target in targets:
+                    with self.assertRaisesRegex(ValueError, "Missing native"):
+                        stage(root, "v1", native=True, windows=windows)
+                    self.assertFalse((root / "runtimes").exists())
+                    (lib / target).write_bytes(b"lib")
+                stage(root, "v1", native=True, windows=windows)
+                packs = {}
+                for path in (root / "runtimes").glob("*/manifest.json"):
+                    manifest = json.loads(path.read_text())
+                    self.assertTrue((path.parent / manifest["worker"]).samefile(worker))
+                    self.assertEqual(manifest["family"], path.parent.name)
+                    packs[manifest["family"]] = manifest["engines"]
+                self.assertEqual(set(packs), {"cpu-reference", "fdm-cuda", "fem-cpu-native", "fem-gpu"})
+                self.assertEqual({e["precision"] for e in packs["fdm-cuda"]}, {"double", "single"})
+                for device, family in (("cpu", "fem-cpu-native"), ("gpu", "fem-gpu")):
+                    self.assertEqual(packs[family], [{
+                        "backend": "fem", "device": device, "precision": "double", "mode": "strict",
+                        "public": False, "stability": "experimental",
+                    }])
+                self.assertIn("CUDA 12.8", (root / "readme.md").read_text(encoding="utf-8"))
 
     def test_enable_msvc_math_constants_for_host_and_cuda(self):
         for flag in self.native["msvc_compiler_flags"]():

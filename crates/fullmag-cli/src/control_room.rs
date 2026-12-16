@@ -1734,12 +1734,14 @@ fn desktop_release_root(executable: &Path) -> Option<PathBuf> {
     packaged_install_root(executable).filter(|root| root.join("release-manifest.json").is_file())
 }
 
-/// The reference engine runs in the CLI itself. Use the same worker path
+/// Desktop engines run in the CLI itself. Use the same worker path
 /// as runtime doctor without letting package metadata override dispatch.
 pub(crate) fn with_installed_worker(
     mut runtime: fullmag_runner::ResolvedSessionRuntime,
 ) -> fullmag_runner::ResolvedSessionRuntime {
-    if runtime.resolved_runtime_family.as_deref() == Some("cpu-reference") {
+    if let Some(family @ ("cpu-reference" | "fdm-cuda" | "fem-cpu-native" | "fem-gpu")) =
+        runtime.resolved_runtime_family.as_deref()
+    {
         if let Some(root) = std::env::current_exe()
             .ok()
             .and_then(|exe| desktop_release_root(&exe))
@@ -1751,7 +1753,7 @@ pub(crate) fn with_installed_worker(
                         &runtime.resolved_device,
                         &runtime.resolved_precision,
                     )
-                    .filter(|entry| entry.runtime_family == "cpu-reference")
+                    .filter(|entry| entry.runtime_family == family)
                     .map(|entry| entry.worker);
         }
     }
