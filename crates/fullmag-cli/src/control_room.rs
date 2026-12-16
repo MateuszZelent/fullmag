@@ -1730,6 +1730,34 @@ fn packaged_install_root(self_exe: &Path) -> Option<PathBuf> {
     .then_some(install_root)
 }
 
+fn desktop_release_root(executable: &Path) -> Option<PathBuf> {
+    packaged_install_root(executable).filter(|root| root.join("release-manifest.json").is_file())
+}
+
+/// The reference engine runs in the CLI itself. Use the same worker path
+/// as runtime doctor without letting package metadata override dispatch.
+pub(crate) fn with_installed_worker(
+    mut runtime: fullmag_runner::ResolvedSessionRuntime,
+) -> fullmag_runner::ResolvedSessionRuntime {
+    if runtime.resolved_runtime_family.as_deref() == Some("cpu-reference") {
+        if let Some(root) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| desktop_release_root(&exe))
+        {
+            runtime.resolved_worker =
+                fullmag_runner::RuntimeRegistry::discover(&root.join("runtimes"))
+                    .resolve(
+                        &runtime.resolved_backend,
+                        &runtime.resolved_device,
+                        &runtime.resolved_precision,
+                    )
+                    .filter(|entry| entry.runtime_family == "cpu-reference")
+                    .map(|entry| entry.worker);
+        }
+    }
+    runtime
+}
+
 /// Return the writable per-user state directory used by the launcher.
 ///
 /// Source checkouts keep the historical `.fullmag` directory in the checkout,
@@ -8357,7 +8385,8 @@ pub(crate) fn command_exists(cmd: &str) -> bool {
 
 pub(crate) fn repo_root() -> PathBuf {
     if let Some(root) = std::env::current_exe().ok().and_then(|executable| {
-        fullmag_runtime_control::python_runtime::packaged_windows_root(&executable)
+        desktop_release_root(&executable)
+            .or_else(|| fullmag_runtime_control::python_runtime::packaged_windows_root(&executable))
     }) {
         return root;
     }

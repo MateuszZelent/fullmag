@@ -3709,7 +3709,7 @@ fn resolve_stage_runtime_selection(
         .unwrap_or_else(|| {
             fullmag_runner::resolve_session_runtime_for_preview(problem, field_every_n)
         });
-    match resolved_runtime {
+    match resolved_runtime.map(with_installed_worker) {
         Ok(resolved) => {
             selection.requested_device = resolved.requested_device;
             selection.requested_cpu_threads = resolved

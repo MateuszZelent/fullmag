@@ -109,6 +109,10 @@ def smoke(root: Path, example: Path) -> None:
         if not selected.samefile(python):
             raise ValueError(f"Script used an external Python interpreter: {selected}")
         actual = report["resolved"]
+        pack = root / "runtimes" / "cpu-reference"
+        manifest = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
+        if actual["worker"] != manifest["worker"] or not (pack / actual["worker"]).samefile(cli):
+            raise ValueError(f"Receipt does not identify the packaged worker: {actual['worker']}")
         if (run["status"] != "completed" or run["total_steps"] != 4 or not math.isfinite(run["final_e_total"])
                 or actual["engine_id"] != "fdm_cpu_reference" or actual["device"] != "cpu"
                 or actual["backend"] != "fdm" or actual["runtime_family"] != "cpu-reference"

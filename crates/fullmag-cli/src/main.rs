@@ -1459,7 +1459,9 @@ fn resolve_runtime_invocation(raw_args: Vec<OsString>) -> Result<RuntimeResoluti
         &preferred_runtime_family,
         explicit_selection,
     );
-    let resolved_session_runtime = fullmag_runner::resolve_session_runtime(problem).ok();
+    let resolved_session_runtime = fullmag_runner::resolve_session_runtime(problem)
+        .map(crate::control_room::with_installed_worker)
+        .ok();
 
     Ok(RuntimeResolutionSummary {
         script_mode: true,
