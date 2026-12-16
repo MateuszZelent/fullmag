@@ -250,10 +250,14 @@ impl Model {
         if !scale.is_finite() {
             return Err("BDMM field scale is not finite".into());
         }
+        // A residual torque acceptable for user-supplied states can mask the
+        // sign of the curvature of an almost free domain-wall translation.
+        // Resolve it more tightly when minimizing, up to the field noise floor.
+        let target = (64.0 * f64::EPSILON * scale).clamp(1.0e-6, self.tolerance());
         let volume = self.spacing.iter().product::<f64>();
         let mut step = 1.0 / scale;
         for iteration in 0..=MAX_RELAX_ITERATIONS {
-            if torque <= self.tolerance() {
+            if torque <= target {
                 return Ok(Equilibrium {
                     torque,
                     energy_j: energy,
@@ -337,7 +341,7 @@ impl Model {
             torque = next_torque;
         }
         Err(format!(
-            "BDMM relaxation did not converge, torque={torque:e} A/m"
+            "BDMM relaxation did not converge, torque={torque:e} A/m, target={target:e} A/m"
         ))
     }
 

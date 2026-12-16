@@ -278,11 +278,20 @@ korzysta ze średniej harmonicznej, a granica obiektów bez IEC rozłącza
 ich wymianę. Sprzężenie dipolowe pozostaje aktywne przy włączonym demag.
 
 Relaksacja stosuje krok Barzilaia–Borweina z kontrolą spadku energii Armijo.
-Warunek końcowy to $r\le10^{-3}$ A/m przy limicie 20 000 iteracji.
+Stan dostarczony przez użytkownika musi spełniać $r\le10^{-3}$ A/m.
+Relaksacja własna ma limit 20 000 iteracji i cel
+$r\le\min(10^{-3},\max(10^{-6},64\epsilon H_s))$ w A/m.
+$H_s$ to skala pola z wymiany, anizotropii, DMI, pola zewnętrznego,
+magnetyzacji i sprzężeń warstw, a $\epsilon$ to precyzja maszynowa FP64.
+Dokładność relaksacji ma znaczenie zwłaszcza w pobliżu modu translacji.
+Pozostały moment siły może tam zmienić znak najmniejszej krzywizny.
 Dla $K_P=P^\dagger K P=LL^\dagger$ diagonalizujemy
-$-i\gamma_0 L^\dagger J L$. Jeżeli faktoryzacja Choleskiego nie daje
-bezpiecznych dodatnich pivotów, rozkład spektralny rozróżnia ujemną
-krzywiznę i jądro w tolerancji proporcjonalnej do precyzji maszynowej.
+$-i\gamma_0 L^\dagger J L$. Dla wymiaru $d$ stosujemy próg
+$\tau=256\epsilon d\max_{ij}|(K_P)_{ij}|$. Rozkład Choleskiego
+macierzy $K_P-\tau I$ sprawdza, czy cała sztywność leży powyżej progu.
+Właściwe częstości liczymy zawsze z macierzy bez przesunięcia.
+Jeśli test zawodzi, rozkład spektralny rozróżnia jądro numeryczne
+($|\lambda|\le\tau$) i niestabilność ($\lambda<-\tau$).
 W zredukowanej bazie badana stabilność dotyczy tej podprzestrzeni.
 
 (implementation-mapping)=
@@ -352,6 +361,15 @@ częstości względnej i normy residuum podzielonej przez $|\omega|$
 oraz $10^{-10}$ dla składowej normalnej i wag. To test dyskretnego
 modelu dla ustalonego okresu. Porównanie z dynamiką czasową wymaga
 osobnego przebiegu.
+
+Przed dopasowaniem powtórz relaksację i obliczenie dyspersji dla kilku
+wartości `nx`, zachowując okres, grubość i parametry materiałowe.
+Przykład z 41 komórkami służy do sprawdzania równań na ustalonej siatce.
+W tym przykładzie siatka przypina położenie ścian i daje pozorną przerwę
+około 0,68 GHz w punkcie $q=0$. Przy zagęszczaniu siatki najniższy mod
+zbliża się do zera. Przed wykorzystaniem przerwy w dopasowaniu trzeba
+sprawdzić jej zbieżność w jednostkach częstotliwości. Błąd względny
+względem zera jest nieokreślony.
 
 (limitations)=
 ## Granice weryfikacji

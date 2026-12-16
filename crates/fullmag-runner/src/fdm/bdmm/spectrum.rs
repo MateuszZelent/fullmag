@@ -338,14 +338,23 @@ pub(super) fn solve(
     // below this bound is unstable, while the numerical kernel is retained.
     let tol = 256.0 * f64::EPSILON * dim as f64 * scale.max(f64::MIN_POSITIVE);
     let mut nulls = Vec::<DVector<C>>::new();
-    let lower = Cholesky::new(k.clone()).map(|c| c.l()).filter(|l| {
-        (0..dim).all(|i| {
-            l[(i, i)].re.is_finite()
-                && l[(i, i)].re > 0.0
-                && l[(i, i)].im.abs() <= 64.0 * f64::EPSILON * l[(i, i)].re
-                && l[(i, i)].re.powi(2) > tol
+    // Pivots of K need not expose a soft eigenvector distributed across
+    // several cells. Certify K > tol I, then factor the unshifted operator.
+    let positive_factor = |matrix: DMatrix<C>| {
+        Cholesky::new(matrix).map(|c| c.l()).filter(|l| {
+            (0..dim).all(|i| {
+                let pivot = l[(i, i)];
+                pivot.re.is_finite()
+                    && pivot.re > 0.0
+                    && pivot.im.abs() <= 64.0 * f64::EPSILON * pivot.re
+            })
         })
-    });
+    };
+    let mut shifted = k.clone();
+    for i in 0..dim {
+        shifted[(i, i)].re -= tol;
+    }
+    let lower = positive_factor(shifted).and_then(|_| positive_factor(k.clone()));
     let factor = if let Some(l) = lower {
         l
     } else {

@@ -75,6 +75,55 @@ fn goldstone_kernel_is_retained_and_negative_curvature_is_rejected() {
 }
 
 #[test]
+fn stripe_translation_survives_refinement_at_gamma() {
+    let mut m = model(81, 1);
+    let dx = 116e-9 / m.nx as f64;
+    m.spacing = [dx, dx, 8e-9];
+    m.bias = [0.0; 3];
+    for i in 0..m.nx {
+        let angle = std::f64::consts::TAU * i as f64 / m.nx as f64;
+        m.m0[i] = [angle.sin(), 0.0, angle.cos()];
+        m.cells[i].aex = 10e-12;
+        m.cells[i].ku1 = 650e3;
+        m.cells[i].dmi = -1.82387e-3;
+    }
+    let equilibrium = m.prepare(true).unwrap();
+    let modes = m
+        .prepared()
+        .unwrap()
+        .solve_lowest([0.0; 2], None, None, 2)
+        .unwrap();
+    assert!(equilibrium.torque < 1e-5, "{equilibrium:?}");
+    assert_eq!(modes.len(), 2);
+    assert!(modes[0].zero && modes[0].residual < 1e-7);
+    // Independent planar stiffness blocks after minimization on this grid.
+    let f = modes[1].omega / std::f64::consts::TAU;
+    assert!((f - 2.79715149e9).abs() < 1e5, "{f}");
+}
+
+#[test]
+fn stiffness_kernel_depends_on_eigenvalues_instead_of_diagonal_pivots() {
+    let mut m = model(1, 1);
+    m.demag = false;
+    m.bias[0] = 1e6;
+    let u = std::f64::consts::FRAC_1_SQRT_2;
+    m.cells[0].axis = [0.0, u, u];
+    // A rotated soft axis has a second squared pivot close to 2 * lambda.
+    // Here lambda is 0.75 times the spectral cutoff, below both pivots.
+    let cutoff = 256.0 * f64::EPSILON * 2.0 * 5e5;
+    let factor = 0.5 * MU0 * m.cells[0].ms;
+    m.cells[0].ku1 = factor * (m.bias[0] - 0.75 * cutoff);
+    assert!(m.solve([0.0; 2], None, None).unwrap()[0].zero);
+    m.cells[0].ku1 = factor * (m.bias[0] - 100.0 * cutoff);
+    assert!(!m.solve([0.0; 2], None, None).unwrap()[0].zero);
+    m.cells[0].ku1 = factor * (m.bias[0] + 100.0 * cutoff);
+    assert!(m
+        .solve([0.0; 2], None, None)
+        .unwrap_err()
+        .contains("unstable"));
+}
+
+#[test]
 fn supplied_state_must_be_stationary_and_relaxation_decreases_energy() {
     let mut m = model(1, 1);
     m.demag = false;
