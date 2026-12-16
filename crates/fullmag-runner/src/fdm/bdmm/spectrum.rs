@@ -1,7 +1,7 @@
 //! Fourier/DCT Galerkin projection of the tangent LLG pencil.
 
 use super::{cross, dot, field::FieldPlan, normalize, Mode, Model, MAX_TANGENT_DIMENSION};
-use nalgebra::{Cholesky, DMatrix, DVector, SymmetricEigen};
+use nalgebra::{Cholesky, DMatrix, DVector, Dyn, SymmetricEigen};
 use num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 use std::sync::Arc;
@@ -307,6 +307,25 @@ fn norm(v: &DVector<C>) -> f64 {
     v.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt()
 }
 
+fn hermitian_modes(matrix: &DMatrix<C>, name: &str) -> Result<SymmetricEigen<C, Dyn>, String> {
+    let dim = matrix.nrows();
+    let mut eig = SymmetricEigen::try_new(matrix.clone(), 8.0 * f64::EPSILON, (64 * dim).max(256))
+        .ok_or_else(|| format!("BDMM {name} eigensolver did not converge"))?;
+    // Close eigenvalues can be returned in the opposite order to their
+    // vectors. Pair each column by its Rayleigh quotient before thresholding,
+    // sorting or truncating, including when a pair straddles the mode limit.
+    let images = matrix * &eig.eigenvectors;
+    for j in 0..dim {
+        let v = eig.eigenvectors.column(j);
+        let value = v.dotc(&images.column(j)).re / v.norm_squared();
+        if !value.is_finite() {
+            return Err(format!("BDMM nonfinite {name} eigenpair"));
+        }
+        eig.eigenvalues[j] = value;
+    }
+    Ok(eig)
+}
+
 pub(super) fn solve(
     model: &Model,
     field: &FieldPlan,
@@ -358,9 +377,8 @@ pub(super) fn solve(
     let factor = if let Some(l) = lower {
         l
     } else {
-        let eig = SymmetricEigen::try_new(k.clone(), 8.0 * f64::EPSILON, (64 * dim).max(256))
-            .ok_or("BDMM stiffness eigendecomposition did not converge")?;
-        if eig.eigenvalues.iter().any(|v| !v.is_finite() || *v < -tol) {
+        let eig = hermitian_modes(&k, "stiffness")?;
+        if eig.eigenvalues.iter().any(|v| *v < -tol) {
             let min = eig
                 .eigenvalues
                 .iter()
@@ -390,8 +408,7 @@ pub(super) fn solve(
     let rotated = rotate_rows(&factor);
     let mut s = factor.adjoint() * rotated * C::new(0.0, -model.gamma0);
     hermitianize(&mut s)?;
-    let eig = SymmetricEigen::try_new(s, 8.0 * f64::EPSILON, (64 * dim).max(256))
-        .ok_or("BDMM frequency eigensolver did not converge")?;
+    let eig = hermitian_modes(&s, "frequency")?;
     let frequency_tol = model.gamma0 * tol;
     let mut modes = Vec::new();
     let limit = count.unwrap_or(usize::MAX);

@@ -74,9 +74,8 @@ fn goldstone_kernel_is_retained_and_negative_curvature_is_rejected() {
     assert!(error.contains("unstable"), "{error}");
 }
 
-#[test]
-fn stripe_translation_survives_refinement_at_gamma() {
-    let mut m = model(81, 1);
+fn stripe_film(nx: usize) -> Model {
+    let mut m = model(nx, 1);
     let dx = 116e-9 / m.nx as f64;
     m.spacing = [dx, dx, 8e-9];
     m.bias = [0.0; 3];
@@ -87,6 +86,12 @@ fn stripe_translation_survives_refinement_at_gamma() {
         m.cells[i].ku1 = 650e3;
         m.cells[i].dmi = -1.82387e-3;
     }
+    m
+}
+
+#[test]
+fn stripe_translation_survives_refinement_at_gamma() {
+    let mut m = stripe_film(81);
     let equilibrium = m.prepare(true).unwrap();
     let modes = m
         .prepared()
@@ -99,6 +104,25 @@ fn stripe_translation_survives_refinement_at_gamma() {
     // Independent planar stiffness blocks after minimization on this grid.
     let f = modes[1].omega / std::f64::consts::TAU;
     assert!((f - 2.79715149e9).abs() < 1e5, "{f}");
+}
+
+#[test]
+fn stripe_zone_edge_retains_each_close_frequency_with_its_own_profile() {
+    let mut m = stripe_film(61);
+    m.prepare(true).unwrap();
+    let state = m.prepared().unwrap();
+    for sign in [-1.0, 1.0] {
+        let q = [sign * std::f64::consts::PI / 116e-9, 0.0];
+        let modes = state.solve_lowest(q, None, None, 8).unwrap();
+        assert_eq!(modes.len(), 8);
+        // The last two bands are about 12 kHz apart at 48 GHz. Frequency
+        // comparisons alone would miss assigning their envelopes in reverse.
+        let gap_hz = (modes[7].omega - modes[6].omega) / std::f64::consts::TAU;
+        assert!((10_000.0..15_000.0).contains(&gap_hz), "{gap_hz}");
+        for mode in &modes {
+            assert!(mode.residual < 1e-10, "{}", mode.residual);
+        }
+    }
 }
 
 #[test]

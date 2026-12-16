@@ -294,6 +294,14 @@ Jeśli test zawodzi, rozkład spektralny rozróżnia jądro numeryczne
 ($|\lambda|\le\tau$) i niestabilność ($\lambda<-\tau$).
 W zredukowanej bazie badana stabilność dotyczy tej podprzestrzeni.
 
+Dla obu rozkładów hermitowskich przypisujemy wartość własną do
+konkretnej kolumny $y$ przez iloraz Rayleigha
+$\operatorname{Re}(y^\dagger A y)/(y^\dagger y)$, gdzie $A$ oznacza
+sztywność albo operator częstości. Robimy to przed wyborem liczby modów.
+Przy bliskich częstościach samo porównanie uporządkowanych wartości
+nie wykrywa zamiany profili. Dlatego sprawdzamy też residuum każdej
+pary w oryginalnym równaniu ruchu.
+
 (implementation-mapping)=
 ## Własność
 
