@@ -15,6 +15,7 @@
   grid-template-columns: var(--fm-start-rail-width) minmax(0, 1fr) var(--fm-start-inspector-width);
   grid-template-rows: minmax(0, 1fr) auto;
   height: 100%;
+  min-width: 0;
   min-height: 0;
   background: transparent;
   color: var(--fm-text-primary);
@@ -37,7 +38,46 @@
   box-shadow: var(--fm-focus-ring);
 }
 
-/* ── Shared atoms ─────────────────────────────────────────────────────── */
+/* ── Shared atoms & 2026-11 Start surfaces ────────────────────────────── */
+
+/* Depth 1: elevated glass section/card surface for Mocha & Latte. */
+.fm-start-surface {
+  border: 1px solid var(--fm-glass-line);
+  border-radius: var(--fm-radius-panel);
+  background: var(--fm-glass-strong);
+  box-shadow: var(--fm-elevation-sm), inset 0 1px 0 var(--fm-glass-highlight);
+  -webkit-backdrop-filter: var(--fm-glass-backdrop);
+  backdrop-filter: var(--fm-glass-backdrop);
+}
+
+/* Depth 2: recessed inner control/code/metric well inside a surface. */
+.fm-start-well {
+  border: 1px solid var(--fm-border-control);
+  border-radius: var(--fm-radius-field);
+  background: var(--fm-field-bg);
+}
+
+/* Single-line filename truncation keeping the trailing extension visible (MWG single-line-overflow). */
+.fm-start-filename,
+.fm-start .fm-filename {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+}
+
+.fm-start-filename > span:first-child,
+.fm-start-filename__stem,
+.fm-start .fm-filename > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fm-start-filename__ext {
+  flex: none;
+}
 
 .fm-start-kbd {
   border: 1px solid var(--fm-border-subtle);
@@ -147,6 +187,10 @@
   padding: var(--fm-space-3) var(--fm-space-2);
 }
 
+.fm-start-rail__landmark {
+  min-width: 0;
+}
+
 .fm-start-rail__nav {
   display: flex;
   flex-direction: column;
@@ -156,12 +200,17 @@
   list-style: none;
 }
 
+.fm-start-rail__entry {
+  min-width: 0;
+}
+
 .fm-start-rail__item {
   position: relative;
   display: flex;
   align-items: center;
   gap: var(--fm-space-2);
   width: 100%;
+  min-width: 0;
   height: 34px;
   border: 1px solid transparent;
   border-radius: var(--fm-radius-field);
@@ -173,6 +222,7 @@
   font-weight: var(--fm-font-weight-medium);
   padding-inline: var(--fm-space-3);
   text-align: left;
+  text-decoration: none;
   transition:
     background-color var(--fm-duration-micro) var(--fm-ease-out-soft),
     border-color var(--fm-duration-micro) var(--fm-ease-out-soft),
@@ -180,17 +230,49 @@
     color var(--fm-duration-micro) var(--fm-ease-out-soft);
 }
 
+.fm-start-rail__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .fm-start-rail__item:hover {
   background: color-mix(in oklab, var(--fm-text-primary) 7%, transparent);
   color: var(--fm-text-primary);
 }
 
+/* Constant font-weight across inactive/active states prevents horizontal layout shift. */
 .fm-start-rail__item[aria-current="page"] {
   border-color: var(--fm-glass-line);
   background: var(--fm-raised-bg);
   box-shadow: var(--fm-elevation-sm);
   color: var(--fm-start-nav-active);
-  font-weight: var(--fm-font-weight-semibold);
+}
+
+.fm-start-rail__tooltip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fm-space-2);
+}
+
+.fm-start-rail__tooltip-kbd {
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-xs);
+  background: var(--fm-bg-panel-raised);
+  color: var(--fm-start-meta);
+  font-family: var(--fm-font-ui);
+  font-size: var(--fm-font-size-2xs);
+  line-height: var(--fm-line-height-normal);
+  padding-inline: var(--fm-space-1);
+  white-space: nowrap;
+}
+
+/* Tooltips are needed only while the vertical rail is collapsed to 56px icons. */
+@media (min-width: 1101px), (max-width: 599px) {
+  .fm-start-rail__tooltip {
+    display: none;
+  }
 }
 
 .fm-start-rail__item[aria-current="page"]::before {
@@ -257,6 +339,7 @@
   --fm-scrollbar-thumb: color-mix(in oklab, var(--fm-text-muted) 42%, transparent);
   --fm-scrollbar-track: transparent;
   container: fm-start-content / inline-size;
+  min-width: 0;
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
@@ -279,8 +362,10 @@
 .fm-start-page-head {
   position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   gap: var(--fm-space-4);
+  min-width: 0;
   overflow: clip;
   margin-bottom: var(--fm-space-6);
   border: 1px solid var(--fm-glass-line);
@@ -387,26 +472,18 @@
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--fm-space-3);
+  min-width: 0;
 }
 
-@container fm-start-tiles (inline-size < 740px) {
+@container fm-start-content (inline-size < 740px) {
   .fm-start-tiles {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-
-  .fm-start-tile:last-child:nth-child(odd) {
-    grid-column: 1 / -1;
-    min-height: auto;
-  }
 }
 
-@container fm-start-tiles (inline-size < 440px) {
+@container fm-start-content (inline-size < 460px) {
   .fm-start-tiles {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .fm-start-tile:last-child:nth-child(odd) {
-    grid-column: auto;
   }
 }
 
@@ -460,6 +537,7 @@
 .fm-start-tile--import { --fm-start-tile-tone: var(--fm-chart-peach); }
 .fm-start-tile--analyze { --fm-start-tile-tone: var(--fm-analyze-accent); }
 .fm-start-tile--script { --fm-start-tile-tone: var(--fm-chart-sky); }
+.fm-start-tile--remote { --fm-start-tile-tone: var(--fm-hue-visualization); }
 
 .fm-start-tile:hover:not(:disabled) {
   border-color: color-mix(in oklab, var(--fm-start-tile-tone) 42%, var(--fm-glass-line));
@@ -2055,21 +2133,33 @@
 
 .fm-start-status {
   display: flex;
+  flex-wrap: wrap;
   grid-column: 1 / -1;
   align-items: center;
-  gap: var(--fm-space-4);
+  column-gap: var(--fm-space-4);
+  row-gap: var(--fm-space-1);
+  min-width: 0;
+  max-width: 100%;
   min-height: var(--fm-status-height);
+  overflow: hidden;
   border-top: 1px solid var(--fm-glass-line);
   background: color-mix(in oklab, var(--fm-bg-chrome) 74%, transparent);
   -webkit-backdrop-filter: var(--fm-glass-backdrop);
   backdrop-filter: var(--fm-glass-backdrop);
   color: var(--fm-start-meta);
   font-size: var(--fm-font-size-2xs);
-  padding: 0 var(--fm-space-3);
+  padding: var(--fm-space-1) var(--fm-space-3);
 }
 
 .fm-start-status__item {
+  min-width: 0;
+  max-width: 100%;
   white-space: nowrap;
+}
+
+.fm-start-status__item[data-status-text] {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .fm-start-status__item + .fm-start-status__item {
@@ -3124,9 +3214,11 @@
   font-size: var(--fm-font-size-2xs);
 }
 
-/* ── Narrow start screen ──────────────────────────────────────────────── */
+/* ── Responsive rail & narrow start screen ───────────────────────────── */
 
-@media (max-width: 760px) {
+/* Tablet / compact desktop (600px..1100px, including 1024px & 768px):
+   collapse the vertical rail to 56px icon-only with accessible right tooltips. */
+@media (min-width: 600px) and (max-width: 1100px) {
   .fm-start,
   .fm-start[data-inspector="hidden"],
   .fm-start[data-section="docs"] {
@@ -3147,11 +3239,23 @@
     padding-inline: 0;
   }
 
-  .fm-start-rail__item > span,
+  /* Keep full label text in the accessibility tree & find-in-page while visually hidden. */
+  .fm-start-rail__label {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .fm-start-rail__count,
   .fm-start-rail__item > .fm-start-kbd {
     display: none;
   }
+}
 
+@media (max-width: 768px) {
   .fm-start .fm-start-env {
     display: flex;
     flex-direction: row;
@@ -3186,11 +3290,106 @@
     align-items: flex-start;
     flex-direction: column;
     gap: var(--fm-space-2);
+    padding: var(--fm-space-4);
   }
 
   .fm-start-page-head__meta {
     margin-left: 0;
     text-align: left;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .fm-start-status {
+    column-gap: var(--fm-space-2);
+  }
+
+  .fm-start-status__item + .fm-start-status__item {
+    padding-left: var(--fm-space-2);
+  }
+}
+
+/* Mobile (< 600px, including 390px): switch the 56px vertical rail into a
+   horizontal scrollable single-row section strip with visible labels so
+   content reclaims the full viewport width. */
+@media (max-width: 599px) {
+  .fm-start,
+  .fm-start[data-inspector="hidden"],
+  .fm-start[data-section="docs"] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+
+  .fm-start:has(> .fm-start__compute-dock) {
+    grid-template-rows: auto minmax(0, 1fr) auto auto;
+  }
+
+  .fm-start__inspector {
+    display: none;
+  }
+
+  .fm-start__rail {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    margin: 0 var(--fm-space-1) var(--fm-space-1);
+    padding: var(--fm-space-1);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    scroll-snap-type: inline proximity;
+  }
+
+  .fm-start__rail::-webkit-scrollbar {
+    display: none;
+  }
+
+  .fm-start-rail__landmark {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .fm-start-rail__nav {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: var(--fm-space-1);
+    width: max-content;
+  }
+
+  .fm-start-rail__entry {
+    flex: none;
+    scroll-snap-align: start;
+  }
+
+  .fm-start-rail__item {
+    width: auto;
+    height: auto;
+    min-height: 36px;
+    gap: var(--fm-space-1-5);
+    padding-inline: var(--fm-space-3);
+    white-space: nowrap;
+    outline-offset: -2px;
+  }
+
+  .fm-start-rail__item[aria-current="page"]::before {
+    top: auto;
+    bottom: 2px;
+    left: var(--fm-space-3);
+    right: var(--fm-space-3);
+    width: auto;
+    height: 2px;
+  }
+
+  .fm-start-rail__item > .fm-start-kbd {
+    display: none;
+  }
+}
+
+@media (max-width: 599px) and (pointer: coarse) {
+  .fm-start-rail__item {
+    min-height: 40px;
   }
 }
 
@@ -3227,7 +3426,13 @@
     display: flex;
     justify-content: flex-end;
     padding: var(--fm-space-2) var(--fm-space-3);
-    background: var(--fm-bg-app);
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklab, var(--fm-glass-strong) 88%, transparent),
+      transparent
+    );
+    -webkit-backdrop-filter: var(--fm-glass-backdrop);
+    backdrop-filter: var(--fm-glass-backdrop);
   }
 }
 
@@ -3270,6 +3475,7 @@
 @media (prefers-reduced-transparency: reduce) {
   .fm-start__rail,
   .fm-start__inspector,
+  .fm-start-surface,
   .fm-start-page-head,
   .fm-start-tile,
   .fm-start-recent-panel,
@@ -3285,6 +3491,8 @@
 @media (forced-colors: active) {
   .fm-start__rail,
   .fm-start__inspector,
+  .fm-start-surface,
+  .fm-start-well,
   .fm-start-page-head,
   .fm-start-tile,
   .fm-start-recent-panel,

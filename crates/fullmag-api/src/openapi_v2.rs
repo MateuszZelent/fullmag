@@ -1755,7 +1755,7 @@ fn add_bearer_security_scheme(doc: &mut Value) {
                     .entry("responses")
                     .or_insert_with(|| json!({}));
                 if let Some(responses_obj) = responses.as_object_mut() {
-                    responses_obj.entry("401".to_string()).or_insert_with(|| {
+                    let resp_401 = responses_obj.entry("401".to_string()).or_insert_with(|| {
                         json!({
                             "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
                             "headers": {
@@ -1776,6 +1776,33 @@ fn add_bearer_security_scheme(doc: &mut Value) {
                             }
                         })
                     });
+                    if let Some(resp_obj) = resp_401.as_object_mut() {
+                        let headers = resp_obj
+                            .entry("headers")
+                            .or_insert_with(|| json!({}));
+                        if let Some(headers_obj) = headers.as_object_mut() {
+                            headers_obj
+                                .entry("WWW-Authenticate".to_string())
+                                .or_insert_with(|| {
+                                    json!({
+                                        "description": "Authentication challenge scheme",
+                                        "schema": {
+                                            "type": "string",
+                                            "example": "Bearer"
+                                        }
+                                    })
+                                });
+                        }
+                        resp_obj.entry("content").or_insert_with(|| {
+                            json!({
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "#/components/schemas/ApiErrorResponse"
+                                    }
+                                }
+                            })
+                        });
+                    }
                 }
             }
         }
@@ -1804,6 +1831,13 @@ fn add_platform_document_paths(doc: &mut Value) {
         .expect("MicroLab session path must be valid OpenAPI JSON"),
     );
     paths.insert(
+        "/v2/platform/microlab/device".to_string(),
+        serde_json::from_str(include_str!(
+            "router_v2/handlers/platform/microlab.device.openapi.json"
+        ))
+        .expect("MicroLab device path must be valid OpenAPI JSON"),
+    );
+    paths.insert(
         "/v2/platform/microlab/workspace".to_string(),
         serde_json::from_str(include_str!(
             "router_v2/handlers/platform/microlab.workspace.openapi.json"
@@ -1823,6 +1857,27 @@ fn add_platform_document_paths(doc: &mut Value) {
             "router_v2/handlers/platform/microlab.chunk.openapi.json"
         ))
         .expect("MicroLab chunk path must be valid OpenAPI JSON"),
+    );
+    paths.insert(
+        "/v2/platform/microlab/pools".to_string(),
+        serde_json::from_str(include_str!(
+            "router_v2/handlers/platform/microlab.pools.openapi.json"
+        ))
+        .expect("MicroLab pools path must be valid OpenAPI JSON"),
+    );
+    paths.insert(
+        "/v2/platform/microlab/pools/{pool_id}".to_string(),
+        serde_json::from_str(include_str!(
+            "router_v2/handlers/platform/microlab.pool_detail.openapi.json"
+        ))
+        .expect("MicroLab pool detail path must be valid OpenAPI JSON"),
+    );
+    paths.insert(
+        "/v2/platform/microlab/pools/{pool_id}/control".to_string(),
+        serde_json::from_str(include_str!(
+            "router_v2/handlers/platform/microlab.pool_control.openapi.json"
+        ))
+        .expect("MicroLab pool control path must be valid OpenAPI JSON"),
     );
     paths.insert(
         "/v2/platform/openapi.json".to_string(),
@@ -2151,7 +2206,10 @@ mod tests {
         assert_eq!(output["properties"]["sessions"]["type"], "array");
         assert_eq!(output["properties"]["tasks"]["type"], "array");
         assert_eq!(output["properties"]["tasks_available"]["type"], "boolean");
-        for list in ["sessions", "tasks"] {
+        assert_eq!(output["properties"]["history_sessions"]["type"], "array");
+        assert_eq!(output["properties"]["history_tasks"]["type"], "array");
+        assert_eq!(output["properties"]["fetched_at_ms"]["type"], "integer");
+        for list in ["sessions", "tasks", "history_sessions", "history_tasks"] {
             let item = &output["properties"][list]["items"]["properties"];
             for key in [
                 "cli_token",
@@ -2162,6 +2220,32 @@ mod tests {
             ] {
                 assert!(item.get(key).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn router_v2_microlab_device_and_pools_document_contracts_without_secrets() {
+        let doc = openapi_json();
+        let json = "application/json";
+
+        let device_props =
+            &doc["paths"]["/v2/platform/microlab/device"]["get"]["responses"]["200"]["content"][json]
+                ["schema"]["properties"];
+        assert_eq!(device_props["available"]["type"], "boolean");
+        assert_eq!(device_props["host_token_saved"]["type"], "boolean");
+        assert_eq!(device_props["can_resume"]["type"], "boolean");
+        assert!(device_props.get("cli_token").is_none());
+
+        for (path, method) in [
+            ("/v2/platform/microlab/pools", "get"),
+            ("/v2/platform/microlab/pools", "post"),
+            ("/v2/platform/microlab/pools/{pool_id}", "get"),
+            ("/v2/platform/microlab/pools/{pool_id}/control", "post"),
+        ] {
+            let op = &doc["paths"][path][method];
+            assert_eq!(op["parameters"][0]["name"], "x-fullmag-microlab-session");
+            assert_eq!(op["parameters"][0]["in"], "header");
+            assert_eq!(op["parameters"][0]["required"], true);
         }
     }
 

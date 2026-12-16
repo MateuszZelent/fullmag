@@ -251,6 +251,58 @@ describe("MicroLab account in Home settings", () => {
     expect(host.querySelector("input")).toBeNull();
     expect(host.textContent).toContain("local");
   });
+
+  it("disables Sign in when empty with DisabledReason, toggles password visibility, and supports host token vault actions", async () => {
+    const localApi = {
+      ...client(),
+      resumeTarget: () => "http://127.0.0.1:3241",
+      device: vi.fn(async () => ({
+        available: true,
+        host_token_saved: true,
+        can_resume: true,
+      })),
+    };
+    await act(async () => root.render(<MicroLabAccountSettings client={localApi} />));
+
+    const submitBtn = host.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(submitBtn.disabled).toBe(true);
+    expect(host.querySelector("[data-disabled-reason]")?.textContent).toContain(
+      "Paste your MicroLab CLI token",
+    );
+
+    // Accessible Enable MicroLab Switch label + zero premature :invalid state before interaction
+    const switchEl = host.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    const labelId = switchEl.getAttribute("aria-labelledby")!;
+    expect(labelId).toBeTruthy();
+    expect(document.getElementById(labelId)?.textContent).toBe("Enable MicroLab");
+    expect(input().required).toBe(false);
+    expect(input().matches(":invalid")).toBe(false);
+    expect(input().getAttribute("aria-invalid")).toBeNull();
+
+    // Password visibility toggle
+    const toggleReveal = host.querySelector<HTMLButtonElement>('[aria-label="Show CLI token"]')!;
+    expect(toggleReveal.getAttribute("aria-pressed")).toBe("false");
+    await act(async () => toggleReveal.click());
+    expect(input().type).toBe("text");
+    expect(
+      host.querySelector<HTMLButtonElement>('[aria-label="Hide CLI token"]')?.getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(host.textContent).toContain("Displays your CLI token as plain text on screen.");
+
+    // Controlled typing enables Sign in and sends rememberOnHost: true by default on local host
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(input(), token);
+      input().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
+
+    // Saved host token banner offers 1-click resume and forget
+    expect(host.textContent).toContain("Host token saved");
+    await click("Forget saved host token");
+    expect(localApi.signOut).toHaveBeenCalledWith(null, { forgetHost: true });
+    expect(host.textContent).not.toContain("Resume with saved host token");
+  });
 });
 
 describe("Reopening a local window", () => {

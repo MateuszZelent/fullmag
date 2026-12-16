@@ -1,7 +1,7 @@
 "use client";
 
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { FileCode2, FilePlus2, FolderOpen, LayoutGrid, List, RefreshCw, Search } from "lucide-react";
+import { ArrowUpDown, FileCode2, FilePlus2, FolderClosed, FolderOpen, LayoutGrid, List, RefreshCw, Search, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -16,9 +16,24 @@ import {
 
 import { useOptionalKernel } from "@/kernel/KernelContext";
 import { Button } from "@/shared/ui/Button";
+import { DisabledReason } from "@/shared/ui/DisabledReason";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/shared/ui/InputGroup";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/shared/ui/Select";
 import { cn } from "@/shared/utils/className";
 
+import { formatBytes, formatOpened, shortenPath } from "../model/recentIndex";
 import {
   SORT_LABELS,
   buildRows,
@@ -31,23 +46,29 @@ import {
   type RecentRow,
   type SortKey,
 } from "../model/recentRows";
+import { resultChip, resultSourceName } from "../model/resultModel";
+import { displayPath, folderOf, runChip } from "../model/scriptRowModel";
 import { startScreenStore, type SelectionActionKind } from "../model/startScreenState";
 import { startSettings } from "../model/startSettings";
 import type { RecentEntry, RecentFilter } from "../model/types";
 import type { RecentIndexController } from "../model/useRecentIndex";
 import type { WorkspaceArchivedResultsController } from "../model/useWorkspaceArchivedResults";
-import type { WorkspaceItemId } from "../model/workspaceItems";
+import type { WorkspaceItem, WorkspaceItemId } from "../model/workspaceItems";
+import { thumbnailSource } from "../model/workspaceApiAdapters";
 import type { ApiWorkspaceArchivedResult, ApiWorkspaceItem } from "../model/workspaceApiTypes";
 import {
   addPathOutcome,
   type WorkspaceResultsView,
   type WorkspaceScriptsView,
 } from "../model/workspaceSource";
+import { ProjectThumb } from "../ui/ProjectThumb";
 import { SectionHeader } from "../ui/SectionHeader";
+import { StatusPill } from "../ui/StatusPill";
 
+import { ArchivedResultRow } from "./ArchivedResultRow";
+import { FilenameLabel } from "./filenameParts";
 import { ProjectCard } from "./ProjectCard";
 import { ProjectRow } from "./ProjectRow";
-import { ArchivedResultRow } from "./ArchivedResultRow";
 import { rowDomId } from "./ProjectRow.model";
 import { VIRTUALISE_ABOVE, buildListItems, type RecentListItem } from "./recentListModel";
 import { ResultRow } from "./ResultRow";
@@ -211,9 +232,7 @@ export function RecentProjects({
       : filter;
   // The settings default applies until the user picks a view in this session.
   const [chosenView, setView] = useState<"list" | "grid" | null>(null);
-  // Cards need a project's thumbnail; scripts have none, so the grid is for
-  // the Projects kind only.
-  const view = kind === "project" ? (chosenView ?? settings.defaultView) : "list";
+  const view = chosenView ?? settings.defaultView;
   const [query, setQuery] = useState("");
   const [notice, setNotice] = useState<Notice | null>(null);
   const [addOpen, setAddOpen] = useState(false);
@@ -611,6 +630,7 @@ export function RecentProjects({
   };
 
   const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       if (query) setQuery("");
@@ -688,6 +708,19 @@ export function RecentProjects({
     const { row } = item;
     const position = { index: item.ordinal, count: selectable.length };
     if (row.kind === "result") {
+      if (view === "grid") {
+        return (
+          <ResultGridCard
+            item={row.item}
+            key={row.key}
+            onActivate={activateResult}
+            onSelect={(id) => startScreenStore.setSelectedResult(id)}
+            position={position}
+            selected={row.key === selectedKey}
+            thumbnailUrl={results.thumbnailUrl}
+          />
+        );
+      }
       return (
         <ResultRow
           item={row.item}
@@ -702,6 +735,18 @@ export function RecentProjects({
       );
     }
     if (row.kind === "script") {
+      if (view === "grid") {
+        return (
+          <ScriptGridCard
+            item={row.item}
+            key={row.key}
+            onActivate={(id) => void activateScript(id)}
+            onSelect={(id) => startScreenStore.setSelectedScript(id)}
+            position={position}
+            selected={row.key === selectedKey}
+          />
+        );
+      }
       return (
         <ScriptRow
           item={row.item}
@@ -781,10 +826,15 @@ export function RecentProjects({
               />
             </div>
           )}
-          <div className="fm-start-recent-toolbar">
-            <label className="fm-start-search">
-              <Search aria-hidden="true" size={14} />
-              <input
+          <search
+            aria-label={`Search and filter ${noun.title.toLowerCase()}`}
+            className="fm-start-recent-toolbar"
+          >
+            <InputGroup className="fm-start-search-group">
+              <InputGroupAddon align="inline-start">
+                <Search aria-hidden="true" size={14} />
+              </InputGroupAddon>
+              <InputGroupInput
                 aria-keyshortcuts="/"
                 aria-label={`Filter ${noun.title.toLowerCase()}`}
                 onChange={(event) => setQuery(event.target.value)}
@@ -794,7 +844,25 @@ export function RecentProjects({
                 type="search"
                 value={query}
               />
-            </label>
+              <InputGroupAddon align="inline-end">
+                {query.length > 0 ? (
+                  <InputGroupButton
+                    aria-label="Clear filter"
+                    className="fm-start-search-clear"
+                    onClick={() => {
+                      setQuery("");
+                      inputRef.current?.focus();
+                    }}
+                  >
+                    <X aria-hidden="true" size={13} />
+                  </InputGroupButton>
+                ) : (
+                  <kbd aria-hidden="true" className="fm-start-kbd">
+                    /
+                  </kbd>
+                )}
+              </InputGroupAddon>
+            </InputGroup>
             <SegmentedControl
               aria-label={
                 kind === "script"
@@ -807,24 +875,30 @@ export function RecentProjects({
               options={kind === "script" || kind === "result" ? SCRIPT_FILTERS : SOLVER_FILTERS}
               value={effectiveFilter}
             />
-            <select
-              aria-label={`Sort ${noun.title.toLowerCase()}`}
-              className="fm-start-sort"
-              onChange={(event) => startSettings.update({ recentSort: event.target.value as SortKey })}
+            <Select
+              onValueChange={(value) => startSettings.update({ recentSort: value as SortKey })}
               value={sort}
             >
-              {sortKeysFor(kind).map((key) => (
-                <option key={key} value={key}>
-                  {SORT_LABELS[key]}
-                </option>
-              ))}
-            </select>
+              <SelectTrigger
+                aria-label={`Sort ${noun.title.toLowerCase()}`}
+                className="fm-start-sort-trigger"
+              >
+                <ArrowUpDown aria-hidden="true" className="shrink-0" size={13} />
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {sortKeysFor(kind).map((key) => (
+                  <SelectItem key={key} value={key}>
+                    {SORT_LABELS[key]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             <div aria-label="View" className="fm-start-viewtoggle" role="group">
               <button
                 aria-label="List view"
                 aria-pressed={view === "list"}
                 onClick={() => setView("list")}
-                title="List view"
                 type="button"
               >
                 <List aria-hidden="true" size={14} />
@@ -832,15 +906,13 @@ export function RecentProjects({
               <button
                 aria-label="Grid view"
                 aria-pressed={view === "grid"}
-                disabled={kind !== "project"}
                 onClick={() => setView("grid")}
-                title={kind === "project" ? "Grid view" : "The grid shows projects only"}
                 type="button"
               >
                 <LayoutGrid aria-hidden="true" size={14} />
               </button>
             </div>
-          </div>
+          </search>
         </>
       ) : null}
 
@@ -1033,19 +1105,34 @@ export function RecentProjects({
       ) : null}
 
       <div className="fm-start-list-foot">
-        <Button
-          aria-keyshortcuts="Control+O"
-          data-command-id="start.browse"
-          disabled={browseDisabledReason !== null}
-          onClick={onBrowse}
-          size="sm"
-          title={browseDisabledReason ?? "Open a project archive (Ctrl+O)"}
-          type="button"
-          variant="secondary"
-        >
-          <FolderOpen aria-hidden="true" size={14} />
-          Browse…
-        </Button>
+        {browseDisabledReason !== null ? (
+          <DisabledReason reason={browseDisabledReason}>
+            <Button
+              aria-keyshortcuts="Control+O"
+              data-command-id="start.browse"
+              disabled
+              onClick={onBrowse}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              <FolderOpen aria-hidden="true" size={14} />
+              Browse…
+            </Button>
+          </DisabledReason>
+        ) : (
+          <Button
+            aria-keyshortcuts="Control+O"
+            data-command-id="start.browse"
+            onClick={onBrowse}
+            size="sm"
+            type="button"
+            variant="secondary"
+          >
+            <FolderOpen aria-hidden="true" size={14} />
+            Browse…
+          </Button>
+        )}
         {onAddPath ? (
           <Button
             aria-expanded={addOpen}
@@ -1187,6 +1274,114 @@ function SkeletonRows({ label }: { readonly label: string }) {
       {[0, 1, 2].map((key) => (
         <span className="fm-start-skeleton__row" key={key} />
       ))}
+    </div>
+  );
+}
+
+function ScriptGridCard({
+  item,
+  selected,
+  position,
+  onSelect,
+  onActivate,
+}: {
+  readonly item: WorkspaceItem;
+  readonly selected: boolean;
+  readonly position: { readonly index: number; readonly count: number };
+  readonly onSelect: (id: WorkspaceItemId) => void;
+  readonly onActivate: (id: WorkspaceItemId) => void;
+}) {
+  const chip = runChip(item.meta.lastRun);
+  const path = displayPath(item.path);
+  return (
+    <div
+      aria-posinset={position.index + 1}
+      aria-selected={selected}
+      aria-setsize={position.count}
+      className={cn("fm-start-card", selected && "fm-start-card--selected")}
+      data-kind="script"
+      data-status={item.status}
+      id={scriptRowDomId(item.id)}
+      onClick={() => onSelect(item.id)}
+      onDoubleClick={() => onActivate(item.id)}
+      role="option"
+    >
+      <span className="fm-start-card__media">
+        <span aria-hidden="true" className="fm-start-card__glyph-hero">
+          <FileCode2 size={28} />
+        </span>
+        <span className="fm-start-badge fm-start-badge--script fm-start-card__badge">.py</span>
+      </span>
+      <span className="fm-start-card__name">
+        <FilenameLabel className="fm-start-card__name-text" value={item.name} />
+      </span>
+      <span className="fm-start-card__sub">{shortenPath(folderOf(path), 3)}</span>
+      <span className="fm-start-card__foot">
+        {item.status !== "ready" ? (
+          <StatusPill status={item.status} />
+        ) : chip ? (
+          <StatusPill label={chip.label} status={chip.status} />
+        ) : (
+          <span aria-hidden="true" />
+        )}
+        <span className="fm-start-card__date">{formatOpened(item.lastUsedAt)}</span>
+      </span>
+    </div>
+  );
+}
+
+function ResultGridCard({
+  item,
+  selected,
+  position,
+  thumbnailUrl,
+  onSelect,
+  onActivate,
+}: {
+  readonly item: ApiWorkspaceItem;
+  readonly selected: boolean;
+  readonly position: { readonly index: number; readonly count: number };
+  readonly thumbnailUrl?: (id: string) => string;
+  readonly onSelect: (id: string) => void;
+  readonly onActivate: (id: string) => void;
+}) {
+  const chip = resultChip(item);
+  const path = displayPath(item.path);
+  const source = resultSourceName(item);
+  const preview = thumbnailSource(item, thumbnailUrl);
+  return (
+    <div
+      aria-posinset={position.index + 1}
+      aria-selected={selected}
+      aria-setsize={position.count}
+      className={cn("fm-start-card", selected && "fm-start-card--selected")}
+      data-kind="result"
+      data-status={item.status}
+      id={resultRowDomId(item.id)}
+      onClick={() => onSelect(item.id)}
+      onDoubleClick={() => onActivate(item.id)}
+      role="option"
+    >
+      <span className="fm-start-card__media">
+        {preview ? (
+          <ProjectThumb size="card" src={preview} status={item.status === "missing" ? "missing" : "ready"} />
+        ) : (
+          <span aria-hidden="true" className="fm-start-card__glyph-hero">
+            <FolderClosed size={28} />
+          </span>
+        )}
+        <span className="fm-start-badge fm-start-badge--script fm-start-card__badge">.zarr</span>
+      </span>
+      <span className="fm-start-card__name">
+        <FilenameLabel className="fm-start-card__name-text" value={item.name} />
+      </span>
+      <span className="fm-start-card__sub">
+        {source ? `from ${source}` : shortenPath(folderOf(path), 3)} · {formatBytes(item.sizeBytes)}
+      </span>
+      <span className="fm-start-card__foot">
+        {chip ? <StatusPill label={chip.label || undefined} status={chip.status} /> : <span aria-hidden="true" />}
+        <span className="fm-start-card__date">{formatOpened(item.modifiedAt ?? item.lastUsedAt)}</span>
+      </span>
     </div>
   );
 }

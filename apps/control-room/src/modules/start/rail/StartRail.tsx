@@ -1,17 +1,59 @@
 "use client";
 
-import { useRef, type KeyboardEvent, type Ref } from "react";
+import type { MouseEvent, Ref } from "react";
 
+import { useEmbeddedInstanceTab } from "@/kernel/layout/instanceTabs";
 import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/shared/ui/Tooltip";
 
 import type { StartSection } from "../model/startScreenState";
 
-import { RAIL_SECTIONS } from "./StartRail.model";
+import { RAIL_SECTIONS, type RailEntry } from "./StartRail.model";
 
 export interface StartRailProps {
   readonly onRunCommand: (commandId: string) => void;
   readonly ref?: Ref<HTMLDivElement>;
   readonly section: StartSection;
+}
+
+function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+  return (
+    !event.defaultPrevented &&
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey
+  );
+}
+
+function RailItemContent({ entry }: { readonly entry: RailEntry }) {
+  const Icon = entry.icon;
+  return (
+    <>
+      <Icon aria-hidden="true" size={16} />
+      <span className="fm-start-rail__label">{entry.label}</span>
+      {entry.count !== undefined ? (
+        <span
+          aria-label={`${entry.count} available`}
+          className="fm-start-rail__count"
+          role="group"
+        >
+          {entry.count}
+        </span>
+      ) : null}
+      {entry.shortcut ? (
+        <kbd aria-hidden="true" className="fm-start-kbd">
+          {entry.shortcut}
+        </kbd>
+      ) : null}
+    </>
+  );
 }
 
 export function StartRail({
@@ -20,64 +62,67 @@ export function StartRail({
   section,
 }: StartRailProps) {
   const microLabEnabled = useMicroLabEnabled();
-  const sections = RAIL_SECTIONS.filter((entry) => entry.id !== "microlab" || microLabEnabled);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-
-  // One tab stop for the whole rail: arrows move focus, Enter or click navigates.
-  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const last = sections.length - 1;
-    const next =
-      event.key === "ArrowDown"
-        ? (index + 1) % sections.length
-        : event.key === "ArrowUp"
-          ? (index + last) % sections.length
-          : event.key === "Home"
-            ? 0
-            : event.key === "End"
-              ? last
-              : null;
-    if (next === null) return;
-    event.preventDefault();
-    itemRefs.current[next]?.focus();
-  };
+  const embedded = useEmbeddedInstanceTab();
+  const sections = RAIL_SECTIONS.filter(
+    (entry) => entry.id !== "microlab" || microLabEnabled,
+  );
 
   return (
     <div className="fm-start__rail" ref={ref}>
-      <nav aria-label="Start screen sections">
-        <ul className="fm-start-rail__nav">
-          {sections.map((entry, index) => {
-            const Icon = entry.icon;
-            const active = entry.id === section;
-            return (
-              <li key={entry.id}>
-                <button
-                  aria-current={active ? "page" : undefined}
-                  aria-label={entry.label}
-                  aria-keyshortcuts={entry.keys}
-                  className="fm-start-rail__item"
-                  data-section={entry.id}
-                  onClick={() => onRunCommand(entry.commandId)}
-                  onKeyDown={(event) => onKeyDown(event, index)}
-                  ref={(node) => {
-                    itemRefs.current[index] = node;
-                  }}
-                  tabIndex={active ? 0 : -1}
-                  title={entry.label}
-                  type="button"
-                >
-                  <Icon aria-hidden="true" size={16} />
-                  <span>{entry.label}</span>
-                  {entry.count !== undefined ? (
-                    <span role="group" aria-label={`${entry.count} available`} className="fm-start-rail__count">
-                      {entry.count}
-                    </span>
-                  ) : null}
-                  {entry.shortcut ? <kbd className="fm-start-kbd">{entry.shortcut}</kbd> : null}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+      <nav aria-label="Start screen sections" className="fm-start-rail__landmark">
+        <TooltipProvider delayDuration={250}>
+          <ul className="fm-start-rail__nav">
+            {sections.map((entry) => {
+              const active = entry.id === section;
+              return (
+                <li className="fm-start-rail__entry" key={entry.id}>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      {embedded ? (
+                        <button
+                          aria-current={active ? "page" : undefined}
+                          aria-keyshortcuts={entry.keys}
+                          className="fm-start-rail__item"
+                          data-section={entry.id}
+                          onClick={() => onRunCommand(entry.commandId)}
+                          type="button"
+                        >
+                          <RailItemContent entry={entry} />
+                        </button>
+                      ) : (
+                        <a
+                          aria-current={active ? "page" : undefined}
+                          aria-keyshortcuts={entry.keys}
+                          className="fm-start-rail__item"
+                          data-section={entry.id}
+                          href={entry.href}
+                          onClick={(event) => {
+                            if (!isPlainLeftClick(event)) return;
+                            event.preventDefault();
+                            onRunCommand(entry.commandId);
+                          }}
+                        >
+                          <RailItemContent entry={entry} />
+                        </a>
+                      )}
+                    </TooltipTrigger>
+                    <TooltipContent
+                      className="fm-start-rail__tooltip"
+                      side="right"
+                    >
+                      <span aria-hidden="true">{entry.label}</span>
+                      {entry.shortcut ? (
+                        <kbd className="fm-start-rail__tooltip-kbd">
+                          {entry.shortcut}
+                        </kbd>
+                      ) : null}
+                    </TooltipContent>
+                  </Tooltip>
+                </li>
+              );
+            })}
+          </ul>
+        </TooltipProvider>
       </nav>
     </div>
   );

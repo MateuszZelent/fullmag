@@ -30,12 +30,23 @@ export function docsSearchUrl(query: string): string {
 export type DocsAvailability = "checking" | "available" | "missing";
 
 /** The bundled docs exist only if their home page can be fetched. */
-export async function probeDocs(fetcher: typeof fetch = fetch): Promise<DocsAvailability> {
+export async function probeDocs(
+  fetcher: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<DocsAvailability> {
   try {
-    const response = await fetcher(docsPageUrl(), { method: "HEAD", cache: "no-store" });
+    const response = await fetcher(docsPageUrl(), {
+      method: "HEAD",
+      cache: "no-store",
+      signal,
+    });
     if (response.ok) return "available";
     if (response.status === 405) {
-      const getResponse = await fetcher(docsPageUrl(), { method: "GET", cache: "no-store" });
+      const getResponse = await fetcher(docsPageUrl(), {
+        method: "GET",
+        cache: "no-store",
+        signal,
+      });
       return getResponse.ok ? "available" : "missing";
     }
     return "missing";

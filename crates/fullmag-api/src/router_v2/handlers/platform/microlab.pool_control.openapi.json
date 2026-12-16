@@ -1,0 +1,57 @@
+{
+  "post": {
+    "tags": ["platform"],
+    "summary": "Pause, resume, or cancel an autonomous MicroLab parallel headless pool",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      {
+        "name": "pool_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action"],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["pause", "resume", "cancel"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "200": {
+        "description": "Updated MicroLab pool status",
+        "content": {
+          "application/json": {
+            "schema": { "type": "object" }
+          }
+        }
+      },
+      "401": {
+        "description": "Missing or rejected credentials",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "404": {
+        "description": "Pool not found",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

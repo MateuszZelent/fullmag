@@ -9,9 +9,10 @@ import {
   ExternalLink,
   Globe,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type MouseEvent } from "react";
 
 import { Button } from "@/shared/ui/Button";
+import { OverflowText } from "@/shared/ui/OverflowText";
 
 import {
   FULLMAG_BIBTEX,
@@ -29,11 +30,22 @@ import { buildDiagnostics } from "../model/diagnostics";
 import { startScreenStore } from "../model/startScreenState";
 import type { ComputeProbeState, RecentIndexState } from "../model/types";
 import { useDesktopInvoke } from "../model/useDesktopInvoke";
+
 import { StartInspectorTemplateFrame } from "./StartScreenInspectorSpecs";
 
 export interface AboutInspectorProps {
   readonly compute: ComputeProbeState;
   readonly index?: RecentIndexState;
+}
+
+function isPlainLeftClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+  return (
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey
+  );
 }
 
 export function AboutInspector({ compute, index }: AboutInspectorProps) {
@@ -105,21 +117,33 @@ export function AboutInspector({ compute, index }: AboutInspectorProps) {
           <h3 className="fm-about-inspector__card-title">Quick Actions</h3>
           <div className="fm-about-inspector__btn-group">
             <Button onClick={handleCopyBibtex} size="sm" type="button" variant="secondary">
-              {copiedBibtex ? <Check size={14} className="fm-about-icon--success" /> : <Copy size={14} />}
+              {copiedBibtex ? (
+                <Check aria-hidden="true" className="fm-about-icon--success" size={14} />
+              ) : (
+                <Copy aria-hidden="true" size={14} />
+              )}
               {copiedBibtex ? "BibTeX Copied!" : "Copy BibTeX"}
             </Button>
             <Button onClick={handleCopyDiagnostics} size="sm" type="button" variant="secondary">
-              {copiedDiag ? <Check size={14} className="fm-about-icon--success" /> : <Cpu size={14} />}
+              {copiedDiag ? (
+                <Check aria-hidden="true" className="fm-about-icon--success" size={14} />
+              ) : (
+                <Cpu aria-hidden="true" size={14} />
+              )}
               {copiedDiag ? "Diagnostics Copied!" : "Copy Diagnostics"}
             </Button>
-            <Button
-              onClick={() => startScreenStore.requestDocs("index.html")}
-              size="sm"
-              type="button"
-              variant="secondary"
-            >
-              <BookOpen size={14} />
-              Open Bundled Docs
+            <Button asChild size="sm" variant="secondary">
+              <a
+                href="/home/docs"
+                onClick={(event) => {
+                  if (!isPlainLeftClick(event)) return;
+                  event.preventDefault();
+                  startScreenStore.requestDocs("index.html");
+                }}
+              >
+                <BookOpen aria-hidden="true" size={14} />
+                Open Bundled Docs
+              </a>
             </Button>
           </div>
         </div>
@@ -127,40 +151,44 @@ export function AboutInspector({ compute, index }: AboutInspectorProps) {
         {/* Compute & Runtime Probe */}
         <div className="fm-about-inspector__card">
           <h3 className="fm-about-inspector__card-title">Runtime Environment</h3>
-          <dl className="fm-about-spec-row fm-about-flush">
-            <dt>Platform Host</dt>
-            <dd>{desktopInvoke ? "Desktop (Tauri)" : "Web Browser"}</dd>
+          <dl className="fm-about-inspector__specs">
+            <div className="fm-about-spec-row fm-about-flush">
+              <dt>Platform Host</dt>
+              <dd>{desktopInvoke ? "Desktop (Tauri)" : "Web Browser"}</dd>
+            </div>
+            <div className="fm-about-spec-row fm-about-flush">
+              <dt>CPU Threads</dt>
+              <dd>{compute ? `${compute.cpuThreads} threads` : "Probing…"}</dd>
+            </div>
+            <div className="fm-about-spec-row fm-about-flush">
+              <dt>GPU Device</dt>
+              <dd className="fm-about-spec-dd-trunc">
+                <OverflowText className="fm-about-spec-ellipsis">
+                  {gpu ? gpu.name : "None (CPU only)"}
+                </OverflowText>
+              </dd>
+            </div>
+            {gpu?.cudaVersion && (
+              <div className="fm-about-spec-row fm-about-flush">
+                <dt>CUDA Version</dt>
+                <dd>CUDA {gpu.cudaVersion}</dd>
+              </div>
+            )}
+            {build && (
+              <>
+                <div className="fm-about-spec-row fm-about-flush">
+                  <dt>Build Target</dt>
+                  <dd>
+                    {build.os} / {build.arch} ({build.profile})
+                  </dd>
+                </div>
+                <div className="fm-about-spec-row fm-about-flush">
+                  <dt>Schema Version</dt>
+                  <dd>{build.projectSchema}</dd>
+                </div>
+              </>
+            )}
           </dl>
-          <dl className="fm-about-spec-row fm-about-flush">
-            <dt>CPU Threads</dt>
-            <dd>{compute ? `${compute.cpuThreads} threads` : "Probing…"}</dd>
-          </dl>
-          <dl className="fm-about-spec-row fm-about-flush">
-            <dt>GPU Device</dt>
-            <dd className="fm-about-spec-ellipsis">
-              {gpu ? gpu.name : "None (CPU only)"}
-            </dd>
-          </dl>
-          {gpu?.cudaVersion && (
-            <dl className="fm-about-spec-row fm-about-flush">
-              <dt>CUDA Version</dt>
-              <dd>CUDA {gpu.cudaVersion}</dd>
-            </dl>
-          )}
-          {build && (
-            <>
-              <dl className="fm-about-spec-row fm-about-flush">
-                <dt>Build Target</dt>
-                <dd>
-                  {build.os} / {build.arch} ({build.profile})
-                </dd>
-              </dl>
-              <dl className="fm-about-spec-row fm-about-flush">
-                <dt>Schema Version</dt>
-                <dd>{build.projectSchema}</dd>
-              </dl>
-            </>
-          )}
         </div>
 
         {/* Project Leadership & Coordination */}
@@ -171,21 +199,22 @@ export function AboutInspector({ compute, index }: AboutInspectorProps) {
               <strong>Coordination:</strong> {FULLMAG_COORDINATION}
             </p>
             <p className="fm-about-inspector__para">
-              <strong>EU Grant:</strong> MSCA No. {FULLMAG_GRANT_INFO.grantNumber} ({FULLMAG_GRANT_INFO.projectAcronym})
+              <strong>EU Grant:</strong> MSCA No. {FULLMAG_GRANT_INFO.grantNumber} (
+              {FULLMAG_GRANT_INFO.projectAcronym})
             </p>
             <p className="fm-about-inspector__fineprint">
-              One study model · FDM & FEM engines · Explicit provenance
+              One study model · FDM &amp; FEM engines · Explicit provenance
             </p>
           </div>
         </div>
 
         {/* External Resources */}
         <div className="fm-about-inspector__card">
-          <h3 className="fm-about-inspector__card-title">Resources & Links</h3>
+          <h3 className="fm-about-inspector__card-title">Resources &amp; Links</h3>
           <a
             className="fm-about-inspector__link-item"
             href={FULLMAG_DOI_URL}
-            rel="noreferrer"
+            rel="noopener noreferrer"
             target="_blank"
           >
             <span>FullMag on Zenodo</span>
@@ -194,7 +223,7 @@ export function AboutInspector({ compute, index }: AboutInspectorProps) {
           <a
             className="fm-about-inspector__link-item"
             href={FULLMAG_NOTICE_URL}
-            rel="noreferrer"
+            rel="noopener noreferrer"
             target="_blank"
           >
             <span>FullMag attribution terms</span>
@@ -203,38 +232,38 @@ export function AboutInspector({ compute, index }: AboutInspectorProps) {
           <a
             className="fm-about-inspector__link-item"
             href={FULLMAG_REPOSITORY_URL}
-            rel="noreferrer"
+            rel="noopener noreferrer"
             target="_blank"
           >
             <span>GitHub Repository</span>
-            <ExternalLink size={12} />
+            <ExternalLink aria-hidden="true" size={12} />
           </a>
           <a
             className="fm-about-inspector__link-item"
             href={FULLMAG_DOCS_URL}
-            rel="noreferrer"
+            rel="noopener noreferrer"
             target="_blank"
           >
             <span>Online Documentation</span>
-            <Globe size={12} />
+            <Globe aria-hidden="true" size={12} />
           </a>
           <a
             className="fm-about-inspector__link-item"
             href={FULLMAG_PYTHON_API_URL}
-            rel="noreferrer"
+            rel="noopener noreferrer"
             target="_blank"
           >
             <span>Python API Reference</span>
-            <ExternalLink size={12} />
+            <ExternalLink aria-hidden="true" size={12} />
           </a>
           <a
             className="fm-about-inspector__link-item"
             href={FULLMAG_CAPABILITY_MATRIX_URL}
-            rel="noreferrer"
+            rel="noopener noreferrer"
             target="_blank"
           >
             <span>Capability Matrix</span>
-            <Compass size={12} />
+            <Compass aria-hidden="true" size={12} />
           </a>
         </div>
       </div>

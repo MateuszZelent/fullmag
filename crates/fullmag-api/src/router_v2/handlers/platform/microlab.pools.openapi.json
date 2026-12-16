@@ -1,0 +1,208 @@
+{
+  "get": {
+    "tags": ["platform"],
+    "summary": "List autonomous MicroLab parallel headless pools owned by the signed-in user",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "responses": {
+      "200": {
+        "description": "Autonomous parallel pool summaries",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["pools"],
+              "properties": {
+                "pools": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "pool_id",
+                      "name",
+                      "status",
+                      "project_id",
+                      "partition",
+                      "requested_device",
+                      "failure_policy",
+                      "max_workers",
+                      "num_cpus",
+                      "memory_gb",
+                      "time_limit",
+                      "total_tasks",
+                      "completed_tasks",
+                      "running_tasks",
+                      "failed_tasks",
+                      "queued_tasks",
+                      "output_directory",
+                      "created_at_ms",
+                      "updated_at_ms"
+                    ],
+                    "properties": {
+                      "pool_id": { "type": "string", "format": "uuid" },
+                      "name": { "type": "string" },
+                      "status": {
+                        "type": "string",
+                        "enum": ["provisioning", "running", "paused", "completed", "failed", "cancelled"]
+                      },
+                      "project_id": { "type": "integer", "minimum": 1 },
+                      "partition": { "type": "string", "enum": ["proxima", "proxima-cpu", "standard"] },
+                      "requested_device": { "type": "string", "enum": ["auto", "gpu", "cpu"] },
+                      "failure_policy": {
+                        "type": "string",
+                        "enum": ["continue_independent", "stop_on_first_error"]
+                      },
+                      "max_workers": { "type": "integer", "minimum": 1, "maximum": 32 },
+                      "num_cpus": { "type": "integer", "minimum": 1 },
+                      "memory_gb": { "type": "integer", "minimum": 1 },
+                      "time_limit": { "type": "string" },
+                      "total_tasks": { "type": "integer", "minimum": 1 },
+                      "completed_tasks": { "type": "integer", "minimum": 0 },
+                      "running_tasks": { "type": "integer", "minimum": 0 },
+                      "failed_tasks": { "type": "integer", "minimum": 0 },
+                      "queued_tasks": { "type": "integer", "minimum": 0 },
+                      "output_directory": { "type": "string" },
+                      "created_at_ms": { "type": "integer", "format": "int64" },
+                      "updated_at_ms": { "type": "integer", "format": "int64" },
+                      "ended_at_ms": { "type": "integer", "format": "int64" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "Missing or rejected credentials",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "403": { "description": "Local deployment required" }
+    }
+  },
+  "post": {
+    "tags": ["platform"],
+    "summary": "Create and launch an autonomous MicroLab parallel headless worker pool",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "project_id",
+              "partition",
+              "max_workers",
+              "num_cpus",
+              "memory_gb",
+              "time_limit",
+              "requested_device",
+              "tasks"
+            ],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "project_id": { "type": "integer", "minimum": 1 },
+              "partition": { "type": "string", "enum": ["proxima", "proxima-cpu", "standard"] },
+              "max_workers": { "type": "integer", "minimum": 1, "maximum": 32 },
+              "num_cpus": { "type": "integer", "minimum": 1, "maximum": 256 },
+              "memory_gb": { "type": "integer", "minimum": 1, "maximum": 2048 },
+              "time_limit": { "type": "string" },
+              "requested_device": { "type": "string", "enum": ["auto", "gpu", "cpu"] },
+              "failure_policy": {
+                "type": "string",
+                "enum": ["continue_independent", "stop_on_first_error"]
+              },
+              "output_directory": { "type": "string" },
+              "shared_files": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["remote_name"],
+                  "properties": {
+                    "remote_name": { "type": "string" },
+                    "local_path": { "type": "string" },
+                    "content_utf8": { "type": "string" },
+                    "content_base64": { "type": "string" },
+                    "expected_sha256": { "type": "string" }
+                  }
+                }
+              },
+              "tasks": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1000,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["shard_id", "label", "script_source"],
+                  "properties": {
+                    "shard_id": { "type": "string" },
+                    "label": { "type": "string" },
+                    "script_source": { "type": "string" },
+                    "input_files": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["remote_name"],
+                        "properties": {
+                          "remote_name": { "type": "string" },
+                          "local_path": { "type": "string" },
+                          "content_utf8": { "type": "string" },
+                          "content_base64": { "type": "string" },
+                          "expected_sha256": { "type": "string" }
+                        }
+                      }
+                    },
+                    "parameters": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "201": {
+        "description": "Created autonomous MicroLab parallel pool",
+        "content": {
+          "application/json": {
+            "schema": { "type": "object" }
+          }
+        }
+      },
+      "400": {
+        "description": "Invalid pool configuration or GPU partition mismatch",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "401": {
+        "description": "Missing or rejected credentials",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "403": {
+        "description": "Local deployment required or unconfined storage path",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

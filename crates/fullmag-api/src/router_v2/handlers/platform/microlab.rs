@@ -8,13 +8,16 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     body::Body,
-    extract::Extension,
+    extract::{Extension, Query},
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     middleware::Next,
     response::Response,
@@ -28,6 +31,7 @@ use uuid::Uuid;
 use crate::error::ApiError;
 
 mod device;
+mod pools;
 mod queue;
 mod workspace;
 
@@ -47,8 +51,16 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum CreateSessionRequest {
-    Cli { cli_token: String },
-    Device { device_login: bool },
+    Cli {
+        cli_token: String,
+        #[serde(default)]
+        remember_on_host: Option<bool>,
+    },
+    Device {
+        device_login: bool,
+        #[serde(default)]
+        explicit: Option<bool>,
+    },
 }
 
 #[derive(Serialize)]
@@ -57,6 +69,7 @@ struct CreateSessionResponse {
     username: String,
     expires_at_ms: u64,
     session_handle: String,
+    host_token_saved: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,11 +77,13 @@ struct SessionStatusResponse {
     user_id: i64,
     username: String,
     expires_at_ms: u64,
+    host_token_saved: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct SignOutResponse {
-    signed_out: bool,
+#[derive(Default, Deserialize)]
+struct DeleteSessionQuery {
+    #[serde(default)]
+    forget_host: bool,
 }
 
 struct UpstreamToken {
@@ -108,6 +123,24 @@ trait MicroLabAuthenticator: Send + Sync {
         page: usize,
         page_size: usize,
     ) -> BoxFuture<'a, Result<workspace::ActiveTasksPage, UpstreamError>>;
+
+    fn inactive_jobs_page<'a>(
+        &'a self,
+        _access_token: &'a str,
+        _skip: usize,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<workspace::ActiveJobsPage, UpstreamError>> {
+        Box::pin(async { Err(UpstreamError::Unavailable) })
+    }
+
+    fn inactive_tasks_page<'a>(
+        &'a self,
+        _access_token: &'a str,
+        _page: usize,
+        _page_size: usize,
+    ) -> BoxFuture<'a, Result<workspace::ActiveTasksPage, UpstreamError>> {
+        Box::pin(async { Err(UpstreamError::Unavailable) })
+    }
 }
 
 struct ReqwestMicroLabAuthenticator {
@@ -217,6 +250,29 @@ impl MicroLabAuthenticator for ReqwestMicroLabAuthenticator {
             workspace::fetch_tasks_page(self.client()?, access_token, page, page_size).await
         })
     }
+
+    fn inactive_jobs_page<'a>(
+        &'a self,
+        access_token: &'a str,
+        skip: usize,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<workspace::ActiveJobsPage, UpstreamError>> {
+        Box::pin(async move {
+            workspace::fetch_inactive_jobs_page(self.client()?, access_token, skip, limit).await
+        })
+    }
+
+    fn inactive_tasks_page<'a>(
+        &'a self,
+        access_token: &'a str,
+        page: usize,
+        page_size: usize,
+    ) -> BoxFuture<'a, Result<workspace::ActiveTasksPage, UpstreamError>> {
+        Box::pin(async move {
+            workspace::fetch_inactive_tasks_page(self.client()?, access_token, page, page_size)
+                .await
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -225,6 +281,7 @@ enum RequestStage {
     CurrentUser,
     ActiveJobs,
     ActiveTasks,
+    History,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -358,22 +415,43 @@ impl SessionRegistry {
 }
 
 /// Router-scoped service state. Every `build_v2_router` instance owns its own
-/// registry and upstream client; no sessions survive a process restart.
+/// registry and upstream client; no in-memory sessions survive a process restart,
+/// though local loopback deployments may resume via the encrypted host vault.
 struct MicroLabSessions {
     authenticator: Arc<dyn MicroLabAuthenticator>,
     registry: Mutex<SessionRegistry>,
+    vault: device::HostVault,
+    device_signed_out: AtomicBool,
+    history_cache: Mutex<HashMap<i64, workspace::CachedHistory>>,
 }
 
 impl MicroLabSessions {
     fn new() -> Self {
-        Self::with_authenticator(Arc::new(ReqwestMicroLabAuthenticator::new()))
+        Self::with_authenticator_and_vault(
+            Arc::new(ReqwestMicroLabAuthenticator::new()),
+            device::HostVault::from_env(),
+        )
     }
 
-    fn with_authenticator(authenticator: Arc<dyn MicroLabAuthenticator>) -> Self {
+    fn with_authenticator_and_vault(
+        authenticator: Arc<dyn MicroLabAuthenticator>,
+        vault: device::HostVault,
+    ) -> Self {
         Self {
             authenticator,
             registry: Mutex::default(),
+            vault,
+            device_signed_out: AtomicBool::new(false),
+            history_cache: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_authenticator(authenticator: Arc<dyn MicroLabAuthenticator>) -> Self {
+        Self::with_authenticator_and_vault(
+            authenticator,
+            device::HostVault::for_tests(None, None, true),
+        )
     }
 
     fn start_expiry_sweeper(sessions: &Arc<Self>) {
@@ -396,8 +474,72 @@ impl MicroLabSessions {
     }
 
     fn prune_expired(&self) {
+        let now = Instant::now();
         if let Ok(mut registry) = self.registry.lock() {
-            registry.prune_expired(Instant::now());
+            registry.prune_expired(now);
+        }
+        if let Ok(mut cache) = self.history_cache.lock() {
+            cache.retain(|_, entry| entry.expires_at > now);
+        }
+    }
+
+    fn is_device_signed_out(&self) -> bool {
+        self.device_signed_out.load(AtomicOrdering::SeqCst)
+    }
+
+    fn set_device_signed_out(&self, signed_out: bool) {
+        self.device_signed_out
+            .store(signed_out, AtomicOrdering::SeqCst);
+    }
+
+    fn can_manage_host_vault(&self, headers: &HeaderMap) -> bool {
+        self.vault.is_local_mode() && device::loopback_origin_port(headers).is_some()
+    }
+
+    fn has_live_handle(&self, handle: &str) -> bool {
+        let Ok(mut registry) = self.registry.lock() else {
+            return false;
+        };
+        registry.session(handle).is_ok()
+    }
+
+    fn device_status(&self, headers: &HeaderMap) -> device::DeviceStatusResponse {
+        if !self.vault.is_local_mode() {
+            return device::DeviceStatusResponse {
+                available: false,
+                host_token_saved: false,
+                can_resume: false,
+            };
+        }
+        let Some(origin_port) = device::allowed_status_read(headers) else {
+            return device::DeviceStatusResponse {
+                available: false,
+                host_token_saved: false,
+                can_resume: false,
+            };
+        };
+        let host_token_saved = self.vault.has_saved_token();
+        let shm_resumable = !self.is_device_signed_out()
+            && origin_port > 0
+            && self
+                .vault
+                .read_shm_grant()
+                .is_some_and(|grant| grant.port == origin_port && self.has_live_handle(&grant.handle));
+        device::DeviceStatusResponse {
+            available: true,
+            host_token_saved,
+            can_resume: host_token_saved || shm_resumable,
+        }
+    }
+
+    fn forget_host_device(&self) {
+        self.set_device_signed_out(true);
+        self.vault.forget_token();
+    }
+
+    fn invalidate_history_cache(&self, user_id: i64) {
+        if let Ok(mut cache) = self.history_cache.lock() {
+            cache.remove(&user_id);
         }
     }
 
@@ -429,6 +571,7 @@ impl MicroLabSessions {
         let expires_at_ms = upstream_token.expires_at_ms;
         let username = user.username;
         let user_id = user.id;
+        let host_token_saved = self.vault.has_saved_token();
         let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
         let handle = registry.insert(upstream_token, user_id)?;
         Ok(CreateSessionResponse {
@@ -436,6 +579,7 @@ impl MicroLabSessions {
             username,
             expires_at_ms,
             session_handle: handle,
+            host_token_saved,
         })
     }
 
@@ -445,6 +589,7 @@ impl MicroLabSessions {
             user_id: user.id,
             username: user.username,
             expires_at_ms: session.expires_at_ms,
+            host_token_saved: self.vault.has_saved_token(),
         })
     }
 
@@ -628,20 +773,32 @@ fn parse_session_handle(value: &HeaderValue) -> Option<String> {
     (parsed.get_version_num() == 4).then(|| parsed.to_string())
 }
 
-pub(crate) fn routes<S: Clone + Send + Sync + 'static>() -> (
-    axum::routing::MethodRouter<S>,
-    axum::routing::MethodRouter<S>,
-    axum::routing::MethodRouter<S>,
-    axum::routing::MethodRouter<S>,
-) {
+pub(crate) struct MicroLabRoutes<S> {
+    pub(crate) session: axum::routing::MethodRouter<S>,
+    pub(crate) device: axum::routing::MethodRouter<S>,
+    pub(crate) workspace: axum::routing::MethodRouter<S>,
+    pub(crate) queue: axum::routing::MethodRouter<S>,
+    pub(crate) chunk: axum::routing::MethodRouter<S>,
+    pub(crate) pools: axum::routing::MethodRouter<S>,
+    pub(crate) pool_detail: axum::routing::MethodRouter<S>,
+    pub(crate) pool_control: axum::routing::MethodRouter<S>,
+}
+
+pub(crate) fn routes<S: Clone + Send + Sync + 'static>() -> MicroLabRoutes<S> {
     let sessions = Arc::new(MicroLabSessions::new());
     MicroLabSessions::start_expiry_sweeper(&sessions);
-    (
-        routes_with_sessions(sessions.clone()),
-        workspace::routes_with_sessions(sessions.clone()),
-        queue::routes(sessions.clone(), false),
-        queue::routes(sessions, true),
-    )
+    let pool_manager = Arc::new(pools::PoolManager::new(sessions.clone()));
+    let (pools, pool_detail, pool_control) = pools::routes(pool_manager);
+    MicroLabRoutes {
+        session: routes_with_sessions(sessions.clone()),
+        device: device::routes_with_sessions(sessions.clone()),
+        workspace: workspace::routes_with_sessions(sessions.clone()),
+        queue: queue::routes(sessions.clone(), false),
+        chunk: queue::routes(sessions, true),
+        pools,
+        pool_detail,
+        pool_control,
+    }
 }
 
 fn routes_with_sessions<S: Clone + Send + Sync + 'static>(
@@ -669,29 +826,57 @@ async fn create_session(
         )
     };
     match payload.map_err(|_| invalid())?.0 {
-        CreateSessionRequest::Cli { cli_token } => {
-            Ok(Json(sessions.create(&cli_token).await?).into_response())
-        }
-        CreateSessionRequest::Device { device_login: true } => {
-            device::resume(&sessions, &headers).await
+        CreateSessionRequest::Cli {
+            cli_token,
+            remember_on_host,
+        } => {
+            if !is_valid_cli_token(&cli_token) {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "microlab_cli_token_format",
+                    "The MicroLab CLI token must contain 16 to 512 URL-safe characters.",
+                ));
+            }
+            if remember_on_host == Some(true) && !sessions.can_manage_host_vault(&headers) {
+                return Err(device::vault_unavailable_error());
+            }
+            let mut created = sessions.create(&cli_token).await?;
+            sessions.set_device_signed_out(false);
+            if remember_on_host == Some(true) {
+                sessions.vault.save_token(&cli_token)?;
+                if let Some(port) = device::loopback_origin_port(&headers) {
+                    sessions
+                        .vault
+                        .write_shm_grant(port, &created.session_handle);
+                }
+                created.host_token_saved = true;
+            }
+            Ok(Json(created).into_response())
         }
         CreateSessionRequest::Device {
+            device_login: true,
+            explicit,
+        } => device::resume(&sessions, &headers, explicit.unwrap_or(false)).await,
+        CreateSessionRequest::Device {
             device_login: false,
+            ..
         } => Err(invalid()),
     }
+}
+
+fn session_handle_required_error() -> ApiError {
+    ApiError::with_status_and_code(
+        StatusCode::UNAUTHORIZED,
+        "microlab_session_required",
+        "A valid Fullmag MicroLab session handle is required.",
+    )
 }
 
 fn session_handle(headers: &HeaderMap) -> Result<String, ApiError> {
     headers
         .get(SESSION_HEADER)
         .and_then(parse_session_handle)
-        .ok_or_else(|| {
-            ApiError::with_status_and_code(
-                StatusCode::UNAUTHORIZED,
-                "microlab_session_required",
-                "A valid Fullmag MicroLab session handle is required.",
-            )
-        })
+        .ok_or_else(session_handle_required_error)
 }
 
 async fn get_session(
@@ -705,9 +890,31 @@ async fn get_session(
 async fn delete_session(
     Extension(sessions): Extension<Arc<MicroLabSessions>>,
     headers: HeaderMap,
-) -> Result<Json<SignOutResponse>, ApiError> {
-    sessions.sign_out(&session_handle(&headers)?)?;
-    Ok(Json(SignOutResponse { signed_out: true }))
+    Query(query): Query<DeleteSessionQuery>,
+) -> Result<StatusCode, ApiError> {
+    if let Some(raw_header) = headers.get(SESSION_HEADER) {
+        let handle = parse_session_handle(raw_header).ok_or_else(session_handle_required_error)?;
+        sessions.sign_out(&handle)?;
+        sessions.vault.clear_shm_grant_if_handle(&handle);
+        sessions.set_device_signed_out(true);
+        if query.forget_host {
+            if !sessions.can_manage_host_vault(&headers) {
+                return Err(device::vault_unavailable_error());
+            }
+            sessions.forget_host_device();
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    if query.forget_host {
+        if !sessions.can_manage_host_vault(&headers) {
+            return Err(device::vault_unavailable_error());
+        }
+        sessions.forget_host_device();
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    Err(session_handle_required_error())
 }
 
 async fn no_store(request: Request<Body>, next: Next) -> Response {
@@ -1046,8 +1253,8 @@ mod tests {
         for (method, handle, expected) in [
             ("GET", "", StatusCode::UNAUTHORIZED),
             ("GET", handles[0].as_str(), StatusCode::OK),
-            ("DELETE", handles[0].as_str(), StatusCode::OK),
-            ("DELETE", handles[0].as_str(), StatusCode::OK),
+            ("DELETE", handles[0].as_str(), StatusCode::NO_CONTENT),
+            ("DELETE", handles[0].as_str(), StatusCode::NO_CONTENT),
             ("GET", handles[0].as_str(), StatusCode::UNAUTHORIZED),
             ("GET", handles[1].as_str(), StatusCode::OK),
         ] {
@@ -1061,12 +1268,17 @@ mod tests {
             assert_eq!(response.status(), expected);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             let body = to_bytes(response.into_body(), 2048).await.unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            for key in ["session_handle", "access_token", "cli_token"] {
-                assert!(json.get(key).is_none());
-            }
-            if method == "GET" && expected == StatusCode::OK {
-                assert_eq!(json["username"], "researcher");
+            if expected == StatusCode::NO_CONTENT {
+                assert!(body.is_empty());
+            } else {
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                for key in ["session_handle", "access_token", "cli_token"] {
+                    assert!(json.get(key).is_none());
+                }
+                if method == "GET" && expected == StatusCode::OK {
+                    assert_eq!(json["username"], "researcher");
+                    assert_eq!(json["host_token_saved"], false);
+                }
             }
         }
     }
@@ -1145,5 +1357,253 @@ mod tests {
             error.code.as_deref(),
             Some("microlab_two_fa_setup_required")
         );
+    }
+
+    #[tokio::test]
+    async fn encrypted_host_vault_saves_resumes_across_restart_and_honors_signout_tombstone() {
+        const SESSION_PATH: &str = "/v2/platform/microlab/session";
+        const DEVICE_PATH: &str = "/v2/platform/microlab/device";
+
+        let temp = tempfile::tempdir().unwrap();
+        let vault_dir = temp.path().join("user-data").join("microlab");
+        let shm_path = temp.path().join("shm-grant.json");
+        let vault = device::HostVault::for_tests(
+            Some(vault_dir.clone()),
+            Some(shm_path.clone()),
+            true,
+        );
+
+        let sessions = Arc::new(MicroLabSessions::with_authenticator_and_vault(
+            Arc::new(MockUpstream::active(future_expiry_ms())),
+            vault.clone(),
+        ));
+        let app = Router::new()
+            .route(SESSION_PATH, routes_with_sessions(sessions.clone()))
+            .route(DEVICE_PATH, device::routes_with_sessions(sessions.clone()));
+
+        // Cross-origin remember_on_host must be rejected with 403 before saving.
+        let forbidden = app
+            .clone()
+            .oneshot(
+                Request::post(SESSION_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "https://evil.invalid")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "cli_token": TEST_CLI_TOKEN,
+                            "remember_on_host": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert!(!vault_dir.join("cli-token-v1.enc").exists());
+
+        // Valid loopback same-origin login with remember_on_host encrypts token + writes shm grant.
+        let save_resp = app
+            .clone()
+            .oneshot(
+                Request::post(SESSION_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://localhost:3281")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "cli_token": TEST_CLI_TOKEN,
+                            "remember_on_host": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let save_body = to_bytes(save_resp.into_body(), 2048).await.unwrap();
+        let save_json: serde_json::Value = serde_json::from_slice(&save_body).unwrap();
+        assert_eq!(save_json["host_token_saved"], true);
+        let first_handle = save_json["session_handle"].as_str().unwrap().to_owned();
+
+        let enc_bytes = std::fs::read(vault_dir.join("cli-token-v1.enc")).unwrap();
+        assert_eq!(enc_bytes.len(), 570);
+        assert!(!String::from_utf8_lossy(&enc_bytes).contains(TEST_CLI_TOKEN));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&vault_dir).unwrap().permissions().mode() & 0o777;
+            let key_mode = std::fs::metadata(vault_dir.join("host.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let enc_mode = std::fs::metadata(vault_dir.join("cli-token-v1.enc"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(key_mode, 0o600);
+            assert_eq!(enc_mode, 0o600);
+        }
+
+        // Device status works on browser same-origin GET (without Origin header, using Referer/X-Forwarded-Host)
+        // and rejects non-loopback X-Forwarded-Host even if Host is backend:8081.
+        let status_ok = app
+            .clone()
+            .oneshot(
+                Request::get(DEVICE_PATH)
+                    .header("sec-fetch-site", "same-origin")
+                    .header("x-forwarded-host", "localhost:3281")
+                    .header(header::HOST, "backend:8081")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_ok.status(), StatusCode::OK);
+        let status_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(status_ok.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(
+            status_json,
+            serde_json::json!({
+                "available": true,
+                "host_token_saved": true,
+                "can_resume": true
+            })
+        );
+
+        let spoofed_status = app
+            .clone()
+            .oneshot(
+                Request::get(DEVICE_PATH)
+                    .header("sec-fetch-site", "same-origin")
+                    .header("x-forwarded-host", "remote.example.org:3281")
+                    .header(header::HOST, "backend:8081")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let spoofed_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(spoofed_status.into_body(), 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            spoofed_json,
+            serde_json::json!({
+                "available": false,
+                "host_token_saved": false,
+                "can_resume": false
+            })
+        );
+
+        // Sign out without forget_host sets tombstone so automatic device_login returns 204,
+        // while explicit 1-click resume succeeds with 200.
+        let signout_resp = app
+            .clone()
+            .oneshot(
+                Request::delete(SESSION_PATH)
+                    .header(SESSION_HEADER, &first_handle)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(signout_resp.status(), StatusCode::NO_CONTENT);
+
+        let auto_resume = app
+            .clone()
+            .oneshot(
+                Request::post(SESSION_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://localhost:3281")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(r#"{"device_login":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_resume.status(), StatusCode::NO_CONTENT);
+
+        let explicit_resume = app
+            .clone()
+            .oneshot(
+                Request::post(SESSION_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://localhost:3281")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(r#"{"device_login":true,"explicit":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(explicit_resume.status(), StatusCode::OK);
+
+        // Simulate backend process restart (empty in-memory registry + missing /dev/shm grant):
+        // automatic device_login decrypts cli-token-v1.enc and mints a fresh session.
+        let _ = std::fs::remove_file(&shm_path);
+        let restarted_sessions = Arc::new(MicroLabSessions::with_authenticator_and_vault(
+            Arc::new(MockUpstream::active(future_expiry_ms())),
+            vault,
+        ));
+        let restarted_app = Router::new()
+            .route(
+                SESSION_PATH,
+                routes_with_sessions(restarted_sessions.clone()),
+            )
+            .route(
+                DEVICE_PATH,
+                device::routes_with_sessions(restarted_sessions.clone()),
+            );
+
+        let cold_resume = restarted_app
+            .clone()
+            .oneshot(
+                Request::post(SESSION_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://localhost:3241")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(r#"{"device_login":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cold_resume.status(), StatusCode::OK);
+        let cold_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(cold_resume.into_body(), 2048).await.unwrap())
+                .unwrap();
+        assert_eq!(cold_json["host_token_saved"], true);
+        let resumed_handle = cold_json["session_handle"].as_str().unwrap().to_owned();
+
+        // Sign out first, then test signed-out DELETE ?forget_host=true without session header (#22).
+        let _ = restarted_app
+            .clone()
+            .oneshot(
+                Request::delete(SESSION_PATH)
+                    .header(SESSION_HEADER, &resumed_handle)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(vault_dir.join("cli-token-v1.enc").exists());
+
+        let signed_out_forget = restarted_app
+            .clone()
+            .oneshot(
+                Request::delete("/v2/platform/microlab/session?forget_host=true")
+                    .header(header::ORIGIN, "http://localhost:3241")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(signed_out_forget.status(), StatusCode::NO_CONTENT);
+        assert!(!vault_dir.join("cli-token-v1.enc").exists());
+        assert!(!shm_path.exists());
     }
 }

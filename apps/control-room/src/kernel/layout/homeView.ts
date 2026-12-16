@@ -3,9 +3,46 @@ import { useSyncExternalStore } from "react";
 import { workspaceViewGeneration } from "./localViewGeneration";
 
 /**
- * Whether the start screen is laid over an open workspace. It is a view, not a
- * navigation: the workspace beneath stays mounted, so its viewport, drafts and
- * undo history survive a visit to Home.
+ * Canonical sections of the `/home` workspace hub. Stored here in the layout
+ * kernel so `tabRoutes`, `TabRouteSync`, `InstanceTabStrip` and `StartScreen`
+ * share one route state without crossing the kernel -> module boundary.
+ */
+export const HOME_SECTIONS = [
+  "home",
+  "templates",
+  "import",
+  "analyze",
+  "microlab",
+  "learn",
+  "docs",
+  "settings",
+  "about",
+] as const;
+
+export type HomeSection = (typeof HOME_SECTIONS)[number];
+
+export function isHomeSection(value: string): value is HomeSection {
+  return (HOME_SECTIONS as readonly string[]).includes(value);
+}
+
+export const HOME_SECTION_LABELS: Readonly<Record<HomeSection, string>> = {
+  home: "Overview",
+  templates: "Templates",
+  import: "Import",
+  analyze: "Analyze Studio",
+  microlab: "MicroLab",
+  learn: "Learn",
+  docs: "Docs",
+  settings: "Settings",
+  about: "About",
+};
+
+/**
+ * Whether the start screen is laid over an open workspace, together with its
+ * active `/home/<section>` route state. It is a view, not a document reload:
+ * the workspace beneath stays mounted, so its viewport, drafts and undo history
+ * survive a visit to Home, and unmounting `StartScreen` across shell transitions
+ * (`HomeShell` -> `HomeOverlay`) never resets the active section.
  */
 type Listener = () => void;
 type DocsListener = (page: string) => void;
@@ -16,42 +53,134 @@ export interface HomeViewTransitionOptions {
   readonly source?: HomeViewTransitionSource;
 }
 
+export interface HomeViewSnapshot {
+  readonly open: boolean;
+  readonly section: HomeSection;
+  readonly docPage: string | null;
+}
+
+const SERVER_SNAPSHOT: HomeViewSnapshot = {
+  open: false,
+  section: "home",
+  docPage: null,
+};
+
 const listeners = new Set<Listener>();
+const permanentListeners = new Set<Listener>();
 const docsListeners = new Set<DocsListener>();
 let open = false;
-let snapshot: { readonly open: boolean } = { open: false };
+let section: HomeSection = "home";
+let docPage: string | null = null;
+let snapshot: HomeViewSnapshot = SERVER_SNAPSHOT;
 
-function publish(next: boolean, source: HomeViewTransitionSource = "user"): void {
-  if (open === next) return;
-  open = next;
-  snapshot = { open };
-  if (source === "user") {
+function normalizeDocPage(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed || trimmed === "index.html") {
+    return null;
+  }
+  return trimmed;
+}
+
+function notifyAll(): void {
+  for (const listener of permanentListeners) listener();
+  for (const listener of listeners) listener();
+}
+
+function updateSnapshot(
+  next: {
+    readonly open?: boolean;
+    readonly section?: HomeSection;
+    readonly docPage?: string | null;
+  },
+  options?: { readonly bumpGeneration?: boolean },
+): void {
+  const nextOpen = next.open ?? open;
+  const nextSection = next.section ?? section;
+  const nextDocPage =
+    next.docPage !== undefined
+      ? nextSection === "docs"
+        ? normalizeDocPage(next.docPage)
+        : null
+      : nextSection === "docs"
+        ? docPage
+        : null;
+
+  const openChanged = nextOpen !== open;
+  const sectionChanged = nextSection !== section;
+  const docPageChanged = nextDocPage !== docPage;
+  if (!openChanged && !sectionChanged && !docPageChanged) return;
+
+  open = nextOpen;
+  section = nextSection;
+  docPage = nextDocPage;
+  snapshot = { open, section, docPage };
+
+  if (options?.bumpGeneration && (openChanged || sectionChanged)) {
     workspaceViewGeneration.bump();
   }
-  for (const listener of listeners) listener();
+  notifyAll();
 }
 
 export const homeView = {
   isOpen: (): boolean => open,
-  getSnapshot: (): { readonly open: boolean } => snapshot,
-  open: (): void => publish(true, "user"),
-  openDocs: (page = "index.html"): void => {
-    for (const listener of docsListeners) listener(page);
-    publish(true, "user");
+  getSection: (): HomeSection => section,
+  setSection: (nextSection: HomeSection): void => {
+    updateSnapshot({ section: nextSection });
   },
-  close: (options?: HomeViewTransitionOptions): void =>
-    publish(false, options?.source ?? "user"),
+  getDocPage: (): string | null => docPage,
+  setDocPage: (nextDocPage: string | null): void => {
+    updateSnapshot({ docPage: nextDocPage });
+  },
+  getSnapshot: (): HomeViewSnapshot => snapshot,
+  getServerSnapshot: (): HomeViewSnapshot => SERVER_SNAPSHOT,
+  open: (nextSection?: HomeSection, nextDocPage?: string | null): void => {
+    updateSnapshot(
+      {
+        open: true,
+        ...(nextSection !== undefined ? { section: nextSection } : {}),
+        ...(nextDocPage !== undefined ? { docPage: nextDocPage } : {}),
+      },
+      { bumpGeneration: true },
+    );
+  },
+  openDocs: (page = "index.html"): void => {
+    updateSnapshot(
+      {
+        open: true,
+        section: "docs",
+        docPage: page,
+      },
+      { bumpGeneration: true },
+    );
+    for (const listener of docsListeners) listener(page);
+  },
+  close: (options?: HomeViewTransitionOptions): void => {
+    const source = options?.source ?? "user";
+    updateSnapshot({ open: false }, { bumpGeneration: source === "user" });
+  },
   /**
    * Automatic shell reconciliation when a live session activates or replaces
    * the current workspace scope. Closes Home without bumping the explicit
    * user-navigation generation so an import started from Home can finish
    * restoring its `ui_state`.
    */
-  closeForActiveSession: (): void => publish(false, "system"),
-  toggle: (): void => publish(!open, "user"),
+  closeForActiveSession: (): void => {
+    updateSnapshot({ open: false }, { bumpGeneration: false });
+  },
+  toggle: (): void => {
+    updateSnapshot({ open: !open }, { bumpGeneration: true });
+  },
   subscribe: (listener: Listener): (() => void) => {
     listeners.add(listener);
     return () => listeners.delete(listener);
+  },
+  /**
+   * Module-singleton subscription that survives `resetForTests()` so stores
+   * registered at module initialization stay synchronized across test cases.
+   */
+  subscribePermanent: (listener: Listener): (() => void) => {
+    permanentListeners.add(listener);
+    return () => permanentListeners.delete(listener);
   },
   subscribeDocs: (listener: DocsListener): (() => void) => {
     docsListeners.add(listener);
@@ -59,11 +188,22 @@ export const homeView = {
   },
   resetForTests: (): void => {
     open = false;
-    snapshot = { open: false };
+    section = "home";
+    docPage = null;
+    snapshot = SERVER_SNAPSHOT;
     listeners.clear();
+    for (const listener of permanentListeners) listener();
   },
 };
 
 export function useHomeViewOpen(): boolean {
   return useSyncExternalStore(homeView.subscribe, homeView.isOpen, () => false);
+}
+
+export function useHomeViewSnapshot(): HomeViewSnapshot {
+  return useSyncExternalStore(
+    homeView.subscribe,
+    homeView.getSnapshot,
+    homeView.getServerSnapshot,
+  );
 }

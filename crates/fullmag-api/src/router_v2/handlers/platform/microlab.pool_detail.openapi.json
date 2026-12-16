@@ -1,0 +1,141 @@
+{
+  "get": {
+    "tags": ["platform"],
+    "summary": "Inspect live shard progress, worker slots, provenance, and output files for a MicroLab parallel pool",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      {
+        "name": "pool_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "responses": {
+      "200": {
+        "description": "Detailed MicroLab pool status",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "pool_id",
+                "name",
+                "status",
+                "project_id",
+                "partition",
+                "requested_device",
+                "failure_policy",
+                "max_workers",
+                "num_cpus",
+                "memory_gb",
+                "time_limit",
+                "total_tasks",
+                "completed_tasks",
+                "running_tasks",
+                "failed_tasks",
+                "queued_tasks",
+                "output_directory",
+                "workers",
+                "shards",
+                "created_at_ms",
+                "updated_at_ms"
+              ],
+              "properties": {
+                "pool_id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "status": {
+                  "type": "string",
+                  "enum": ["provisioning", "running", "paused", "completed", "failed", "cancelled"]
+                },
+                "project_id": { "type": "integer" },
+                "partition": { "type": "string", "enum": ["proxima", "proxima-cpu", "standard"] },
+                "requested_device": { "type": "string", "enum": ["auto", "gpu", "cpu"] },
+                "failure_policy": {
+                  "type": "string",
+                  "enum": ["continue_independent", "stop_on_first_error"]
+                },
+                "max_workers": { "type": "integer" },
+                "num_cpus": { "type": "integer" },
+                "memory_gb": { "type": "integer" },
+                "time_limit": { "type": "string" },
+                "total_tasks": { "type": "integer" },
+                "completed_tasks": { "type": "integer" },
+                "running_tasks": { "type": "integer" },
+                "failed_tasks": { "type": "integer" },
+                "queued_tasks": { "type": "integer" },
+                "output_directory": { "type": "string" },
+                "workers": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["slot", "status"],
+                    "properties": {
+                      "slot": { "type": "integer" },
+                      "task_id": { "type": "integer" },
+                      "status": { "type": "string" },
+                      "current_shard_id": { "type": "string" },
+                      "last_error": { "type": "string" }
+                    }
+                  }
+                },
+                "shards": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["shard_id", "label", "status", "attempts", "output_files"],
+                    "properties": {
+                      "shard_id": { "type": "string" },
+                      "label": { "type": "string" },
+                      "status": {
+                        "type": "string",
+                        "enum": ["queued", "running", "completed", "failed", "cancelled"]
+                      },
+                      "worker_task_id": { "type": "integer" },
+                      "attempts": { "type": "integer" },
+                      "started_at_ms": { "type": "integer", "format": "int64" },
+                      "ended_at_ms": { "type": "integer", "format": "int64" },
+                      "elapsed_ms": { "type": "integer", "format": "int64" },
+                      "resolved_execution": {},
+                      "output_files": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "required": ["path", "size"],
+                          "properties": {
+                            "path": { "type": "string" },
+                            "size": { "type": "integer" },
+                            "sha256": { "type": "string" }
+                          }
+                        }
+                      },
+                      "error_summary": { "type": "string" },
+                      "error_details": { "type": "string" }
+                    }
+                  }
+                },
+                "created_at_ms": { "type": "integer", "format": "int64" },
+                "updated_at_ms": { "type": "integer", "format": "int64" },
+                "ended_at_ms": { "type": "integer", "format": "int64" }
+              }
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "Missing or rejected credentials",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "404": {
+        "description": "Pool not found",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

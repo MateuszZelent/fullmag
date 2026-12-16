@@ -7,6 +7,7 @@ import { cn } from "@/shared/utils/className";
 
 import { formatBytes, formatOpened, shortenPath } from "../model/recentIndex";
 import type { ApiWorkspaceArchivedResult } from "../model/workspaceApiTypes";
+import { FilenameLabel } from "./filenameParts";
 
 export interface ArchivedResultRowProps {
   readonly entry: ApiWorkspaceArchivedResult;
@@ -29,7 +30,7 @@ export function ArchivedResultRow({ entry, busy, disabled, onOpen }: ArchivedRes
       </span>
       <span className="fm-start-row__main">
         <span className="fm-start-row__name">
-          <span className="fm-start-row__name-text">{entry.name}</span>
+          <FilenameLabel className="fm-start-row__name-text" value={entry.name} />
           <span className="fm-start-badge fm-start-badge--archive">TrueNAS</span>
         </span>
         <span className="fm-start-row__path" title={entry.source_folder}>

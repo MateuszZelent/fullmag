@@ -67,6 +67,24 @@ pub struct FemRelaxStageHandoff {
     pub producer_provenance_json: Vec<u8>,
 }
 
+impl FemRelaxStageHandoff {
+    /// Validate producer identity, required JSON members, and duplicate-key absence.
+    pub fn validate(&self) -> Result<(), ExecutionError> {
+        validate_handoff(self)
+    }
+
+    /// Return the canonical `sha256:<hex>` digest of every present JSON member.
+    pub fn member_sha256_digests(&self) -> BTreeMap<&'static str, String> {
+        let mut digests = BTreeMap::new();
+        for (name, bytes) in member_refs(self) {
+            if let Some(bytes) = bytes {
+                digests.insert(name, digest(bytes));
+            }
+        }
+        digests
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MemberDescriptor {
@@ -476,5 +494,14 @@ mod tests {
         invalid_owner.producer.lease_token_sha256 = "lease-secret".into();
         assert!(encode_fem_relax_stage_handoff(&invalid_owner, FEM_RELAX_STAGE_HANDOFF_MAX_BYTES)
             .is_err());
+        assert!(invalid_owner.validate().is_err());
+
+        let valid = sample();
+        valid.validate().unwrap();
+        let digests = valid.member_sha256_digests();
+        assert_eq!(digests.len(), 8);
+        assert!(digests
+            .values()
+            .all(|sha| sha.starts_with("sha256:") && sha.len() == 71));
     }
 }

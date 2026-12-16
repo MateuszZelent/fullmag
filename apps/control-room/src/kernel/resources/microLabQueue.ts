@@ -1,4 +1,8 @@
-import type { MicroLabCommand, MicroLabQueueReply } from "../api/apiTypes";
+import type {
+  MicroLabCommand,
+  MicroLabQueueReply,
+  MicroLabTaskDetailsReply,
+} from "../api/apiTypes";
 import type { RemoteTab } from "./microLabResume";
 import { remoteBackends } from "../remote/remoteBackends";
 import { copyFile } from "./microLabCopy";
@@ -7,7 +11,30 @@ import type { MicroLabClient } from "./useMicroLabSession";
 export type Enqueue = Extract<MicroLabCommand, { operation: "enqueue" }>;
 type Catalog = Extract<MicroLabQueueReply, { operation: "catalog" }>;
 type SessionTab = { slurmJobId: string; sessionId: string | null; tabId?: string };
-type Snapshot = {
+
+export interface SyncedTaskSummary {
+  readonly folderName: string;
+  readonly files: readonly string[];
+  readonly active: boolean;
+  readonly verified: boolean;
+  readonly error?: string;
+}
+
+export type MicroLabQueueEvent =
+  | {
+      readonly kind: "remote-ready";
+      readonly taskId: number;
+      readonly workerName: string;
+      readonly connectionId: string;
+    }
+  | {
+      readonly kind: "sync-completed";
+      readonly taskId: number;
+      readonly folderName: string;
+      readonly fileCount: number;
+    };
+
+export type MicroLabQueueSnapshot = {
   joining: readonly number[];
   joined: readonly number[];
   joinError: { jobId: number; message: string } | null;
@@ -17,15 +44,45 @@ type Snapshot = {
   lastRemoteId?: number;
   status: string | null;
   copying: string | null;
+  paused: boolean;
+  activeConnections: Readonly<Record<number, string>>;
+  transfers: Readonly<Record<number, SyncedTaskSummary>>;
+  detailsByTaskId: Readonly<Record<number, MicroLabTaskDetailsReply>>;
+  detailsLoadingId: number | null;
 };
+
 type Transfer = {
   folder: FileSystemDirectoryHandle;
   copied: Map<string, string>;
   controller: AbortController;
   busy?: boolean;
 };
+
 const unavailable = "MicroLab queue unavailable. Refresh to try again.";
-const initial: Snapshot = { joined: [], joining: [], joinError: null, waiting: [], catalog: null, pending: false, status: null, copying: null };
+const initial: MicroLabQueueSnapshot = {
+  joined: [],
+  joining: [],
+  joinError: null,
+  waiting: [],
+  catalog: null,
+  pending: false,
+  status: null,
+  copying: null,
+  paused: false,
+  activeConnections: {},
+  transfers: {},
+  detailsByTaskId: {},
+  detailsLoadingId: null,
+};
+
+function isAbortError(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === "object" &&
+      "name" in error &&
+      (error as { name?: unknown }).name === "AbortError",
+  );
+}
 
 // Lives with the authenticated local API, independently of the visible tab.
 export class MicroLabQueue {
@@ -39,17 +96,22 @@ export class MicroLabQueue {
   #sessions = new Map<number, SessionTab>();
   #joining = new Set<number>();
   #transfers = new Map<number, Transfer>();
+  #transferHistory = new Map<number, SyncedTaskSummary>();
+  #details = new Map<number, MicroLabTaskDetailsReply>();
   #timer?: ReturnType<typeof setTimeout>;
   #listeners = new Set<() => void>();
   #running = false;
+  #paused = false;
   #closed = false;
   #handle: string;
   #controller = new AbortController();
+
   constructor(
     private client: MicroLabClient,
     handle: string,
     private remember?: (tabs: RemoteTab[]) => void | Promise<void>,
     private onRequestError?: (error: unknown) => void,
+    private onEvent?: (event: MicroLabQueueEvent) => void,
   ) {
     this.#handle = handle;
     this.#unsubscribe = remoteBackends.subscribe(this.#onTabsChanged);
@@ -60,6 +122,40 @@ export class MicroLabQueue {
       ...Array.from(this.#tabs, ([taskId, sessionId]) => ({ taskId, sessionId })),
       ...Array.from(this.#sessions, ([jobId, { slurmJobId, sessionId }]) => ({ jobId, slurmJobId, sessionId })),
     ]);
+  }
+
+  #serializeActive(): Readonly<Record<number, string>> {
+    const out: Record<number, string> = {};
+    for (const [taskId, connId] of this.#active) {
+      out[taskId] = connId;
+    }
+    return out;
+  }
+
+  #serializeTransfers(): Readonly<Record<number, SyncedTaskSummary>> {
+    const out: Record<number, SyncedTaskSummary> = {};
+    for (const [taskId, summary] of this.#transferHistory) {
+      out[taskId] = summary;
+    }
+    for (const [taskId, transfer] of this.#transfers) {
+      const prior = out[taskId];
+      out[taskId] = {
+        folderName: transfer.folder.name,
+        files: [...transfer.copied.keys()],
+        active: true,
+        verified: Boolean(prior?.verified && transfer.copied.size > 0 && !transfer.busy),
+        error: prior?.error,
+      };
+    }
+    return out;
+  }
+
+  #serializeDetails(): Readonly<Record<number, MicroLabTaskDetailsReply>> {
+    const out: Record<number, MicroLabTaskDetailsReply> = {};
+    for (const [taskId, detail] of this.#details) {
+      out[taskId] = detail;
+    }
+    return out;
   }
 
   #onTabsChanged = () => {
@@ -85,7 +181,7 @@ export class MicroLabQueue {
       if (!tab) {
         this.#sessions.delete(jobId);
         changed = true;
-      } else if (entry.sessionId !== tab.activeSessionId) {
+      } else if (entry.sessionId !== (tab.activeSessionId ?? null)) {
         entry.sessionId = tab.activeSessionId ?? null;
         changed = true;
       }
@@ -93,6 +189,21 @@ export class MicroLabQueue {
     if (changed) {
       this.#patch({});
       void this.#save();
+    }
+  };
+
+  setPaused = (paused: boolean) => {
+    if (this.#closed || this.#paused === paused) return;
+    this.#paused = paused;
+    if (paused) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+      this.#patch({ paused: true });
+    } else {
+      this.#patch({ paused: false });
+      if (this.#waiting.size || this.#transfers.size || this.#active.size || this.#sessions.size) {
+        void this.refresh();
+      }
     }
   };
 
@@ -119,20 +230,41 @@ export class MicroLabQueue {
     };
   };
   snapshot = () => this.#state;
-  #patch(changes: Partial<Snapshot>) {
+  #patch(changes: Partial<MicroLabQueueSnapshot>) {
     if (this.#closed) return;
     this.#state = {
-      ...this.#state, ...changes, waiting: [...this.#waiting], joining: [...this.#joining],
+      ...this.#state,
+      ...changes,
+      paused: this.#paused,
+      waiting: [...this.#waiting],
+      joining: [...this.#joining],
       joined: [...this.#sessions].filter(([, entry]) => entry.tabId).map(([id]) => id),
+      activeConnections: this.#serializeActive(),
+      transfers: this.#serializeTransfers(),
+      detailsByTaskId: this.#serializeDetails(),
     };
     for (const listener of this.#listeners) listener();
   }
-  async #command(command: MicroLabCommand) {
-    const reply = await this.client.queue(this.#handle, command, this.#controller.signal).catch((error: unknown) => {
-      if (!this.#closed) this.onRequestError?.(error);
+  async #command(command: MicroLabCommand, extraSignal?: AbortSignal): Promise<MicroLabQueueReply> {
+    const signal =
+      extraSignal && typeof AbortSignal.any === "function"
+        ? AbortSignal.any([this.#controller.signal, extraSignal])
+        : this.#controller.signal;
+    const reply = await this.client.queue(this.#handle, command, signal).catch((error: unknown) => {
+      if (!this.#closed && !isAbortError(error)) this.onRequestError?.(error);
       throw error;
     });
-    this.#controller.signal.throwIfAborted();
+    signal.throwIfAborted();
+    if (
+      reply &&
+      typeof reply === "object" &&
+      !("operation" in reply && (reply as { operation?: unknown }).operation !== undefined) &&
+      (command.operation === "cancel" ||
+        command.operation === "cancel_job" ||
+        command.operation === "details")
+    ) {
+      return { ...(reply as Record<string, unknown>), operation: command.operation } as MicroLabQueueReply;
+    }
     if (reply?.operation !== command.operation) throw new Error("Incorrect MicroLab reply");
     return reply;
   }
@@ -193,10 +325,14 @@ export class MicroLabQueue {
       if (command.mode === "remote-controlled") {
         this.#patch({ lastRemoteId: result.ids[0]! });
         await this.attach(result.ids[0]!, folder);
-      } else
+      } else {
+        if (folder && result.ids.length === 1) {
+          this.attach(result.ids[0]!, folder, true);
+        }
         this.#patch({
           status: `Queued ${result.ids.length} ${result.ids.length === 1 ? "task" : "independent tasks"}. MicroLab IDs: ${result.ids.slice(0, 4).join(", ")}${result.ids.length > 4 ? "…" : ""}`,
         });
+      }
       return true;
     } catch {
       this.#patch({
@@ -209,8 +345,71 @@ export class MicroLabQueue {
     }
   };
 
+  cancelTask = async (taskId: number): Promise<boolean> => {
+    if (this.#closed) return false;
+    try {
+      await this.#command({ operation: "cancel", task_id: taskId });
+      this.#waiting.delete(taskId);
+      const tab = this.#active.get(taskId);
+      this.#active.delete(taskId);
+      if (this.#tabs.delete(taskId)) void this.#save();
+      if (tab) remoteBackends.remove(tab);
+      this.#patch({ status: `Cancellation requested for task #${taskId}.` });
+      void this.refresh();
+      return true;
+    } catch {
+      this.#patch({ status: `Could not cancel task #${taskId}. Refresh and check its state.` });
+      return false;
+    }
+  };
+
+  cancelJob = async (jobId: number): Promise<boolean> => {
+    if (this.#closed) return false;
+    try {
+      await this.#command({ operation: "cancel_job", job_id: jobId });
+      this.#patch({ status: `Cancellation requested for session #${jobId}.` });
+      void this.refresh();
+      return true;
+    } catch {
+      this.#patch({ status: `Could not cancel session #${jobId}. Refresh and check its state.` });
+      return false;
+    }
+  };
+
+  fetchTaskDetails = async (
+    taskId: number,
+    signal?: AbortSignal,
+  ): Promise<MicroLabTaskDetailsReply | null> => {
+    if (this.#closed) return null;
+    this.#patch({ detailsLoadingId: taskId });
+    try {
+      const reply = await this.#command({ operation: "details", task_id: taskId }, signal);
+      if (reply.operation !== "details") return null;
+      this.#details.set(taskId, reply);
+      this.#patch({ detailsLoadingId: null });
+      return reply;
+    } catch (error) {
+      if (!isAbortError(error)) {
+        this.#patch({ detailsLoadingId: null });
+      }
+      return null;
+    }
+  };
+
   attach = (taskId: number, folder: FileSystemDirectoryHandle | null, onlyCopy = false) => {
     if (this.#closed) return;
+    const existingConn = !onlyCopy ? this.#active.get(taskId) : undefined;
+    if (existingConn && remoteBackends.getSnapshot().connections.some((c) => c.id === existingConn)) {
+      if (folder) {
+        this.#transfers.get(taskId)?.controller.abort();
+        this.#transfers.set(taskId, { folder, copied: new Map(), controller: new AbortController() });
+        this.#patch({ copying: `Watching #${taskId} for completed results → ${folder.name}` });
+        void this.refresh();
+      }
+      remoteBackends.closeDialog();
+      remoteBackends.activate(existingConn);
+      return;
+    }
     if (folder) {
       this.#transfers.get(taskId)?.controller.abort();
       this.#transfers.set(taskId, { folder, copied: new Map(), controller: new AbortController() });
@@ -255,12 +454,19 @@ export class MicroLabQueue {
     this.#active.set(worker.id, connection.id);
     this.#waiting.delete(worker.id);
     this.#patch({ status: `Connected to Remote #${worker.id}.` });
+    this.onEvent?.({
+      kind: "remote-ready",
+      taskId: worker.id,
+      workerName: worker.name,
+      connectionId: connection.id,
+    });
   }
 
   async #copy(id: number, transfer: Transfer) {
     let cursor: number | null = 0;
     const { controller, folder, copied } = transfer;
     const signal = controller.signal;
+    let newlyCopied = 0;
     do {
       const result: MicroLabQueueReply = await this.#command({ operation: "results", task_id: id, cursor });
       signal.throwIfAborted();
@@ -277,12 +483,27 @@ export class MicroLabQueue {
           signal,
         );
         copied.set(file.path, file.version);
+        newlyCopied++;
       }
       cursor = result.next_cursor;
     } while (cursor !== null);
-    this.#patch({
-      copying: `Remote #${id} · ${copied.size} files verified in ${folder.name}. PCSS copy retained.`,
+    this.#transferHistory.set(id, {
+      folderName: folder.name,
+      files: [...copied.keys()],
+      active: false,
+      verified: true,
     });
+    this.#patch({
+      copying: `Workload #${id} · ${copied.size} files verified in ${folder.name}. PCSS copy retained.`,
+    });
+    if (newlyCopied > 0) {
+      this.onEvent?.({
+        kind: "sync-completed",
+        taskId: id,
+        folderName: folder.name,
+        fileCount: copied.size,
+      });
+    }
   }
   // A large download must not delay connections to other workers.
   async #syncResults(id: number, transfer: Transfer, terminal: boolean) {
@@ -290,13 +511,24 @@ export class MicroLabQueue {
     transfer.busy = true;
     try {
       await this.#copy(id, transfer);
-      if (terminal && this.#transfers.get(id) === transfer) this.#transfers.delete(id);
+      if (terminal && this.#transfers.get(id) === transfer) {
+        this.#transfers.delete(id);
+        this.#patch({});
+      }
     } catch {
-      if (!transfer.controller.signal.aborted)
+      if (!transfer.controller.signal.aborted) {
+        this.#transferHistory.set(id, {
+          folderName: transfer.folder.name,
+          files: [...transfer.copied.keys()],
+          active: true,
+          verified: false,
+          error: "Copy paused. Retrying in the background.",
+        });
         this.#patch({
           copying:
             "Copy paused. Retrying in the background. Select the same folder after signing in again, or an empty folder if a file changed.",
         });
+      }
     } finally {
       transfer.busy = false;
     }
@@ -316,7 +548,10 @@ export class MicroLabQueue {
       });
       let tabsChanged = false;
       const connecting: Promise<void>[] = [];
-      const sessions = new Map(result.activity?.filter(row => row.mode === "remote").map(row => [row.id, row]));
+      const seenWorkerIds = new Set<number>();
+      const sessions = new Map(
+        result.activity?.filter((row) => row.mode === "remote").map((row) => [row.id, row]),
+      );
       for (const [jobId, entry] of this.#sessions) {
         const job = sessions.get(jobId);
         if (!job || job.slurm_job_id !== entry.slurmJobId || job.status !== "RUNNING") {
@@ -328,8 +563,13 @@ export class MicroLabQueue {
           connecting.push(this.join({ jobId, slurmJobId: entry.slurmJobId, name: job.name }));
         }
       }
-      const retrying = new Set(result.activity?.filter(row => row.mode === "remote-controlled" && row.next_retry_at).map(row => row.id));
+      const retrying = new Set(
+        result.activity
+          ?.filter((row) => row.mode === "remote-controlled" && row.next_retry_at)
+          .map((row) => row.id),
+      );
       for (const worker of result.workers) {
+        seenWorkerIds.add(worker.id);
         this.#restored.delete(worker.id);
         const terminal = !retrying.has(worker.id) && [
           "COMPLETED",
@@ -357,6 +597,11 @@ export class MicroLabQueue {
         if (!transfer || !(terminal || worker.status === "RUNNING")) continue;
         void this.#syncResults(worker.id, transfer, terminal);
       }
+      for (const [taskId, transfer] of this.#transfers) {
+        if (!seenWorkerIds.has(taskId)) {
+          void this.#syncResults(taskId, transfer, false);
+        }
+      }
       for (const taskId of this.#restored) {
         this.#waiting.delete(taskId);
         if (this.#tabs.delete(taskId)) tabsChanged = true;
@@ -371,7 +616,11 @@ export class MicroLabQueue {
       this.#patch({ status: unavailable });
     } finally {
       this.#running = false;
-      if (!this.#closed && (this.#waiting.size || this.#transfers.size || this.#active.size || this.#sessions.size)) {
+      if (
+        !this.#closed &&
+        !this.#paused &&
+        (this.#waiting.size || this.#transfers.size || this.#active.size || this.#sessions.size)
+      ) {
         this.#timer = setTimeout(() => void this.refresh(), this.#waiting.size ? 6000 : 30000);
       }
     }
@@ -392,6 +641,8 @@ export class MicroLabQueue {
     for (const transfer of this.#transfers.values()) transfer.controller.abort();
     this.#active.clear();
     this.#transfers.clear();
+    this.#transferHistory.clear();
+    this.#details.clear();
     this.#waiting.clear();
   }
 }

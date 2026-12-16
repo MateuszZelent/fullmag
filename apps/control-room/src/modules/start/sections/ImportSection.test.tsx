@@ -102,4 +102,22 @@ describe("ImportSection Python source", () => {
       expect(container.textContent).toContain("return to Import and choose the STL file again");
     }, "Desktop file opening is unavailable.", "none");
   });
+
+  it("places the dropzone card first and wraps the formats matrix in a focusable responsive table region", async () => {
+    await withImport(async ({ container }) => {
+      const html = container.innerHTML;
+      expect(html.indexOf("fm-authoring-dropzone")).toBeGreaterThan(-1);
+      expect(html.indexOf("fm-authoring-dropzone")).toBeLessThan(html.indexOf("fm-start-formats"));
+      const region = findElement(
+        container,
+        (el) =>
+          el.getAttribute("role") === "region" &&
+          (el.getAttribute("class") ?? "").includes("fm-authoring-table-region"),
+        "responsive table region",
+      );
+      expect(region.getAttribute("tabindex")).toBe("0");
+      expect(region.innerHTML).toContain('data-label="Extension"');
+      expect(region.innerHTML).toContain('data-label="Status"');
+    });
+  });
 });

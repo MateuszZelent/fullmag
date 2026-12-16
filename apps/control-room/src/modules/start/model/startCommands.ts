@@ -94,17 +94,31 @@ function navigationCommand(
 // Register only while Home can display the module. Disabled commands would
 // otherwise still show up in the global palette.
 export function registerMicroLabNavigation(commands: CommandRegistry) {
-  const command = navigationCommand("start.section.microlab", "Start: MicroLab", "microlab");
+  const command = navigationCommand(
+    "start.section.microlab",
+    "Start: MicroLab",
+    "microlab",
+    "Ctrl+6",
+  );
+  let wasEnabled = microLabModule.getSnapshot();
   const detach = () => {
     if (commands.get(command.id) === command) commands.unregister(command.id);
   };
   const sync = () => {
-    if (microLabModule.getSnapshot()) {
+    const enabled = microLabModule.getSnapshot();
+    if (enabled) {
+      wasEnabled = true;
       if (!commands.get(command.id)) commands.register(command);
       return;
     }
     detach();
-    if (startScreenStore.getSnapshot().section === "microlab") startScreenStore.setSection("home");
+    // Leave a cold-loaded direct `/home/microlab` visit in place so MicroLabSection
+    // can show its opt-in "Enable MicroLab" card, while returning to Overview if
+    // MicroLab is toggled off after having been active.
+    if (wasEnabled && startScreenStore.getSnapshot().section === "microlab") {
+      startScreenStore.setSection("home");
+    }
+    wasEnabled = false;
   };
   const unsubscribe = microLabModule.subscribe(sync);
   sync();

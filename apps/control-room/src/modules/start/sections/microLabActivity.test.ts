@@ -3,7 +3,7 @@ import { afterEach, expect, it } from "vitest";
 
 import type { MicroLabWorkspaceResource } from "@/kernel/api/apiTypes";
 
-import { activity, matches, type Catalog } from "./microLabActivity";
+import { activity, matches, sortWorkloads, type Catalog } from "./microLabActivity";
 import { defaults, readPreferences, savePreferences, validTime } from "./microLabPreferences";
 
 const catalog: Catalog = {
@@ -66,4 +66,51 @@ it("discards broken settings and rejects invalid resource limits", () => {
   expect(readPreferences(3, "headless", catalog)).toEqual(defaults(catalog));
   expect(["00:00:00", "01:60:00", "168:00:01", "oops"].some(validTime)).toBe(false);
   expect(validTime("168:00:00")).toBe(true);
+});
+
+it("unifies history_sessions, history_tasks, and ended catalog workers and sorts naturally", () => {
+  const enriched: MicroLabWorkspaceResource = {
+    ...workspace,
+    history_sessions: [
+      {
+        id: 50,
+        name: "Run 10",
+        project_id: 8,
+        project_name: "Próba Łódź",
+        status: "COMPLETED",
+        num_cpus: 16,
+        num_gpus: 1,
+        partition: "proxima",
+        memory_gb: 64,
+        time_limit: "02:00:00",
+        slurm_job_id: "7050",
+        ended_at_ms: 1_700_000_200_000,
+      },
+    ],
+    history_tasks: [
+      {
+        id: 51,
+        name: "Run 2",
+        mode: "headless",
+        project_id: 9,
+        status: "OUT_OF_MEMORY",
+        slurm_job_id: "7051",
+        progress: 65,
+        exit_code: 137,
+        error_summary: "Slurm OOM kill",
+        ended_at_ms: 1_700_000_500_000,
+      },
+    ],
+  };
+
+  const { history } = activity(enriched, catalog);
+  expect(history.map((w) => w.name).sort()).toEqual(["Old", "Run 10", "Run 2"]);
+  expect(history.find((w) => w.id === 51)?.isFailure).toBe(true);
+
+  const byNameAsc = sortWorkloads(history, "name", "asc");
+  // Natural numeric collator orders "Run 2" before "Run 10"
+  expect(byNameAsc.map((w) => w.name)).toEqual(["Old", "Run 2", "Run 10"]);
+
+  const byUpdatedDesc = sortWorkloads(history, "updated", "desc");
+  expect(byUpdatedDesc[0]?.id).toBe(51);
 });

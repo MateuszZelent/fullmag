@@ -47,6 +47,8 @@ describe("Mx3ImportReport", () => {
     const html = render("standardproblem4");
     expect(/<button[^>]* disabled=""[^>]*>[\s\S]*?Save translated script…/.test(html)).toBe(true);
     expect(html).toContain(SCRIPT_SAVE_NEEDS_DESKTOP);
+    expect(html).toContain('data-disabled-reason=""');
+    expect(html).toContain("fm-authoring-details");
     expect(html).toContain("Download script");
     expect(html).toContain("Copy script");
   });

@@ -27,7 +27,7 @@ export function StartStatusBar({ compute, index, preferences, sessionLabel = "No
   return (
     <footer aria-label="Status" className="fm-start-status">
       {items.map((item) => (
-        <span className="fm-start-status__item" key={item}>
+        <span className="fm-start-status__item" data-status-text="" key={item}>
           {item}
         </span>
       ))}

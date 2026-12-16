@@ -65,7 +65,16 @@
 .fm-tabs-list--line .fm-tabs-trigger[data-state="active"]:not(:disabled) {
   border-bottom-color: var(--fm-accent);
   color: var(--fm-text-primary);
-  font-weight: 650;
+}
+
+@media (forced-colors: active) {
+  .fm-tabs-trigger[data-state="active"]:not(:disabled) {
+    border-color: Highlight;
+  }
+
+  .fm-tabs-list--line .fm-tabs-trigger[data-state="active"]:not(:disabled) {
+    border-bottom-color: Highlight;
+  }
 }
 
 .fm-tabs-trigger:focus-visible {

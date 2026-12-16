@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowRight, Check, Cpu, Database, ExternalLink, FolderDown, Gpu, Layers, Laptop, RotateCcw } from "lucide-react";
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import type { MicroLabQueue } from "@/kernel/resources/microLabQueue";
 import { Button } from "@/shared/ui/Button";
@@ -21,6 +21,13 @@ function validScripts(paths: string[]) {
   );
 }
 
+export interface MicroLabLaunchDraft {
+  readonly name?: string;
+  readonly scriptPath?: string | null;
+  readonly projectId?: number | null;
+  readonly partition?: string | null;
+}
+
 interface Props {
   queue: MicroLabQueue;
   catalog: Catalog;
@@ -29,18 +36,44 @@ interface Props {
   pending: boolean;
   onMode: (mode: Mode) => void;
   submitted: (id?: number) => void;
+  initialDraft?: MicroLabLaunchDraft | null;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function MicroLabLaunchForm({ queue, user, catalog, mode, pending, onMode, submitted }: Props) {
+export function MicroLabLaunchForm({
+  queue,
+  user,
+  catalog,
+  mode,
+  pending,
+  onMode,
+  submitted,
+  initialDraft,
+  onDirtyChange,
+}: Props) {
   const id = useId();
   const remote = mode === "remote-controlled";
-  const [options, setOptions] = useState(() => ({
-    "remote-controlled": readPreferences(user, "remote-controlled", catalog),
-    headless: readPreferences(user, "headless", catalog),
-  }));
+  const [options, setOptions] = useState(() => {
+    const base = {
+      "remote-controlled": readPreferences(user, "remote-controlled", catalog),
+      headless: readPreferences(user, "headless", catalog),
+    };
+    if (initialDraft?.projectId && catalog.projects.some((p) => p.id === initialDraft.projectId)) {
+      base[mode] = { ...base[mode], project: initialDraft.projectId };
+    }
+    return base;
+  });
   const [saved, setSaved] = useState<boolean | null>(null);
-  const [scripts, setScripts] = useState("");
-  const [name, setName] = useState({ "remote-controlled": "Fullmag", headless: "Fullmag" });
+  const [scripts, setScripts] = useState(() => initialDraft?.scriptPath ?? "");
+  const [name, setName] = useState(() => ({
+    "remote-controlled":
+      mode === "remote-controlled" && initialDraft?.name ? initialDraft.name : "Fullmag",
+    headless: mode === "headless" && initialDraft?.name ? initialDraft.name : "Fullmag",
+  }));
+  const isDirty = scripts.trim().length > 0 || name[mode].trim() !== "Fullmag";
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
   const [attempted, setAttempted] = useState(false);
   const retry = useRef<{ fingerprint: string; id: string } | null>(null);
   const { canCopy, folder, setFolder, pick, pickerError } = useCopyFolder(queue);
