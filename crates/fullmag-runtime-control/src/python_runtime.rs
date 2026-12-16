@@ -152,6 +152,9 @@ pub const PYTHON_ENV: &str = "FULLMAG_PYTHON";
 /// Minimum supported CPython (`requires-python = ">=3.10"` in packages/fullmag-py).
 pub const MIN_PYTHON_VERSION: (u32, u32, u32) = (3, 10, 0);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+// Only the application-owned Windows interpreter can take this longer
+// cold-start path. A search through local/PATH candidates stays bounded.
+const BUNDLE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Prints the version, the executable and the comma-separated list of missing
 /// hard dependencies of the `fullmag` package (`find_spec` only: nothing is imported).
 const PROBE_CODE: &str = "import sys,importlib.util as u;print(*sys.version_info[:3],sep='.');print(sys.executable);print(','.join(n for n in ('numpy','zarr','h5py') if u.find_spec(n) is None))";
@@ -324,10 +327,7 @@ impl fmt::Display for InterpreterError {
                 "{origin}={path} is not a usable Python interpreter: {rejection}"
             ),
             Self::BundleBroken { reason } => {
-                write!(
-                    f,
-                    "bundled Python runtime is incomplete or invalid: {reason}"
-                )
+                write!(f, "could not verify the bundled Python runtime: {reason}")
             }
         }
     }
@@ -422,9 +422,9 @@ fn summarize_output(bytes: &[u8]) -> String {
     line.chars().take(160).collect()
 }
 
-fn probe(mut command: Command) -> Result<Probed, Rejection> {
+fn probe(mut command: Command, timeout: Duration) -> Result<Probed, Rejection> {
     command.args(UTF8_FLAGS).arg("-c").arg(PROBE_CODE);
-    let output = run_with_timeout(command, PROBE_TIMEOUT)?;
+    let output = run_with_timeout(command, timeout)?;
     if !output.status.success() {
         let mut text = summarize_output(&output.stderr);
         if text.is_empty() {
@@ -623,8 +623,17 @@ fn resolve_with(
             &[],
             InterpreterSource::Bundle,
         );
-        let probed = probe(command).map_err(|rejection| InterpreterError::BundleBroken {
-            reason: format!("{}: {rejection}", bundle_python.display()),
+        let probed = probe(command, BUNDLE_PROBE_TIMEOUT).map_err(|rejection| {
+            let detail = match rejection {
+                Rejection::Timeout => format!(
+                    "probe did not finish within {} s",
+                    BUNDLE_PROBE_TIMEOUT.as_secs()
+                ),
+                other => other.to_string(),
+            };
+            InterpreterError::BundleBroken {
+                reason: format!("{}: {detail}", bundle_python.display()),
+            }
         })?;
         return Ok(resolved_from(&candidate, probed, true, Vec::new(), notes));
     }
@@ -634,7 +643,7 @@ fn resolve_with(
     };
     if let Some(value) = chosen {
         let candidate = Candidate::new(&value.to_string_lossy(), PathBuf::from(&value), &[], source);
-        return match probe(candidate_command(root, &candidate)) {
+        return match probe(candidate_command(root, &candidate), PROBE_TIMEOUT) {
             Ok(probed) => Ok(resolved_from(
                 &candidate,
                 probed,
@@ -651,7 +660,7 @@ fn resolve_with(
     }
     let mut tried = Vec::new();
     for candidate in fallbacks {
-        match probe(candidate_command(root, &candidate)) {
+        match probe(candidate_command(root, &candidate), PROBE_TIMEOUT) {
             Ok(probed) if !probed.missing_packages.is_empty() => tried.push(Tried {
                 candidate: candidate.label.clone(),
                 source: candidate.source,
@@ -1166,10 +1175,7 @@ mod tests {
         assert!(configure_packaged_python(&mut command, root).is_err());
     }
 
-    #[test]
-    fn packaged_command_is_isolated_and_rejects_changed_configuration() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
+    fn python_bundle_fixture(root: &Path) -> PathBuf {
         let python = root.join("python");
         std::fs::create_dir_all(python.join("site-packages/fullmag")).unwrap();
         for name in [
@@ -1187,6 +1193,35 @@ mod tests {
             b"python312.zip\n.\nsite-packages\nimport site\n",
         )
         .unwrap();
+        python
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn packaged_probe_allows_a_slow_start_without_trying_host_python() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let executable = python_bundle_fixture(root).join("python.exe");
+        // Exercise the Windows bundle selection on CI with a stand-in
+        // that needs longer than the ordinary interpreter search budget.
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\n/bin/sleep 5.25 || exit 1\nprintf '3.12.10\\n%s\\n\\n' \"$0\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = resolve_with(root, None, None, Some(executable.clone()), vec![]).unwrap();
+        assert_eq!(result.source, InterpreterSource::Bundle);
+        assert!(result.isolated);
+        assert_eq!(result.path, executable);
+    }
+
+    #[test]
+    fn packaged_command_is_isolated_and_rejects_changed_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let python = python_bundle_fixture(root);
         let mut command = Command::new(python.join("python.exe"));
         configure_packaged_python(&mut command, root).unwrap();
         assert_eq!(

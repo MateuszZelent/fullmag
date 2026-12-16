@@ -12,7 +12,8 @@ rejected, `-X utf8` for helper children) and `fullmag script inspect <path>
 `inspect-script`. Deviations from 6.5: an explicit `FULLMAG_PYTHON`/`--python`
 that fails the probe is an error, never a fallthrough; discovered interpreters
 that lack numpy/zarr/h5py are rejected with that reason; the probe timeout is
-5 s. **Phase 1 (architecture A) is implemented** (2026-10-05): the script-mode
+5 s per candidate, with a 15 s startup budget for the interpreter bundled
+with the Windows app. **Phase 1 (architecture A) is implemented** (2026-10-05): the script-mode
 flags and exit codes of 6.2 (`crates/fullmag-cli/src/script_launch.rs`), the host
 commands of 6.1 (`apps/desktop/src-tauri/src/script_run*.rs`) and the inspector
 flow in `apps/control-room/src/modules/start`. Deviations: `--ui desktop` with
