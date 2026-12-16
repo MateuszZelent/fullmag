@@ -317,7 +317,6 @@ pub(crate) fn execute(
     interrupt: Option<&AtomicBool>,
 ) -> Result<AcceptedRunnerExecution> {
     let identity = worker_execution_receipt_identity(start, step, case_id)?;
-    let runtime = resolve_accepted_fem_runtime(store, step)?;
     let session_id = accepted
         .run
         .specification
@@ -335,15 +334,12 @@ pub(crate) fn execute(
             step.claim.ownership_epoch.value(),
         ),
     )?;
-    let prepared = adapter::prepare(
-        store,
-        accepted,
-        step,
-        study_step,
-        case_id,
-        &runtime,
-        artifact_identity,
-    )?;
+    let prepared = if step.execution_plan.backend_plan.bdmm_eigen().is_some() {
+        adapter::prepare_bdmm(store, accepted, step, study_step, case_id, artifact_identity)?
+    } else {
+        let runtime = resolve_accepted_fem_runtime(store, step)?;
+        adapter::prepare(store, accepted, step, study_step, case_id, &runtime, artifact_identity)?
+    };
     let recover = |attempt: PathBuf| -> Result<AcceptedRunnerExecution> {
         let current = retry_worker_claim_store_busy(
             store,
@@ -977,6 +973,7 @@ mod tests {
         )
         .unwrap();
         let context = adapter::ModalManifestPublishContext {
+            bdmm_basis: None,
             identity: artifact_identity,
             task_id: claim.task_id.as_str().to_owned(),
             attempt_id: claim.attempt_id.as_str().to_owned(),

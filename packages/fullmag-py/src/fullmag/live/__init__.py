@@ -28,10 +28,18 @@ from .microlab_pool import (
     MicroLabWorkerTerminatedError,
     microlab_pool,
 )
+from .remote_engine import (
+    COMPUTE_STAGE_CATALOG,
+    PIPELINE_INPUT_NODE_KINDS,
+    MicroLabRemoteEngine,
+    StageRoutingPolicy,
+    remote_engine,
+)
 from .sweep import ArtifactIntegrityError, SweepError, SweepResult, SweepTarget
 
 __all__ = [
     "ArtifactIntegrityError",
+    "COMPUTE_STAGE_CATALOG",
     "ExecutionLaneViolationError",
     "LiveCommandResult",
     "LiveModeError",
@@ -40,7 +48,10 @@ __all__ = [
     "MicroLabDisabledError",
     "MicroLabPool",
     "MicroLabPoolError",
+    "MicroLabRemoteEngine",
     "MicroLabWorkerTerminatedError",
+    "PIPELINE_INPUT_NODE_KINDS",
+    "StageRoutingPolicy",
     "SweepError",
     "SweepResult",
     "SweepTarget",
@@ -53,6 +64,7 @@ __all__ = [
     "on",
     "pause",
     "paused",
+    "remote_engine",
     "require_session",
     "resume",
     "run_until",

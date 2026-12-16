@@ -1,4 +1,6 @@
 pub(crate) mod artifacts;
+pub(crate) mod bdmm;
+pub(crate) mod bdmm_run;
 pub(crate) mod bloch_slab_eigen;
 pub(crate) mod cpu;
 pub(crate) mod exchange_operator;

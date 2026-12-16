@@ -22,6 +22,7 @@ import {
   buildFrequencyResponseChartModel,
   buildFmrPeakTableModel,
   eigenModeFieldAvailable,
+  readBdmmSpectrumModeMetadata,
   readEigenSpectrumPayload,
   frequencyResponseSeriesUnit,
   frequencyDomainChartRouteOverrideFromSelection,
@@ -109,6 +110,30 @@ describe("frequencyDomainChartModels memoization", () => {
 });
 
 describe("frequencyDomainChartModels", () => {
+  it("reads all BDMM samples and resolves Inspector metadata by raw mode identity", () => {
+    const first = {
+      sample_index: 0, raw_mode_index: 4, mode_index: 0, band_index: 3,
+      branch_id: 3, frequency_hz: 5e9, projected_residual_relative_l2: 1e-8,
+      envelope_offset_bytes: 0,
+    };
+    const second = {
+      ...first, sample_index: 1, raw_mode_index: 7, band_index: 9,
+      branch_id: 9, frequency_hz: 6e9, envelope_offset_bytes: 48,
+    };
+    const payload = {
+      schema_version: "eigen_spectrum.v2", solver_model: "fdm_bdmm",
+      phase_convention: "fixture convention", modes: [first],
+      samples: [{ sample_index: 0, modes: [first] }, { sample_index: 1, modes: [second] }],
+    };
+    expect(readEigenSpectrumPayload(payload)?.modes.map((mode) =>
+      [mode.sampleIndex, mode.rawModeIndex, mode.displayModeIndex, mode.branchId],
+    )).toEqual([[0, 4, 0, "3"], [1, 7, 0, "9"]]);
+    expect(readBdmmSpectrumModeMetadata(payload, 1, 7)).toEqual({
+      modeIndex: 0, bandIndex: 9, projectedResidual: 1e-8, phaseConvention: "fixture convention",
+    });
+    expect(readBdmmSpectrumModeMetadata(payload, 1, 0)).toBeNull();
+  });
+
   it("maps eigen spectrum rows into finite Hz chart points with mode identity", () => {
     const model = buildEigenSpectrumChartModel(
       jsonResource({

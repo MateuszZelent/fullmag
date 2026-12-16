@@ -10,8 +10,14 @@ const handle = "deadbeef-0000-4000-8000-0123456789ab";
 const identity = { user_id: 17, username: "test-user", expires_at_ms: 2_000_000_000_000 };
 
 describe("MicroLab through the Fullmag API", () => {
-  beforeEach(() => microLabModule.setEnabled(true));
-  afterEach(() => microLabModule.setEnabled(false));
+  beforeEach(() => {
+    microLabModule.applyDeviceStatus({ available: false, host_token_saved: false, can_resume: false });
+    microLabModule.setEnabled(true);
+  });
+  afterEach(() => {
+    microLabModule.applyDeviceStatus({ available: false, host_token_saved: false, can_resume: false });
+    microLabModule.setEnabled(false);
+  });
 
   it("blocks MicroLab operations when disabled while allowing local session cleanup", async () => {
     microLabModule.setEnabled(false);
@@ -43,6 +49,37 @@ describe("MicroLab through the Fullmag API", () => {
       const [, init] = fetchImpl.mock.calls[0]!;
       expect(init?.method).toBe("POST");
       expect(await new Response(init?.body).json()).toEqual({ device_login: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+
+  it("reads and updates shared profile preferences while disabled only from its same-origin loopback", async () => {
+    const baseUrl = "http://127.0.0.1:3281";
+    const preferences = {
+      module_enabled: false,
+      remember_on_host: true,
+      auto_sign_in: false,
+      profile_revision: "a".repeat(32),
+    };
+    const status = { available: true, host_token_saved: true, can_resume: true, preferences };
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json(status, { headers: { "x-api-contract-version": "1.0.0" } }));
+    vi.stubGlobal("window", { location: new URL(baseUrl) });
+    try {
+      microLabModule.setEnabled(false);
+      const current = new ControlRoomApi({ baseUrl, fetchImpl });
+      const foreign = new ControlRoomApi({ baseUrl: "http://127.0.0.1:3282", fetchImpl, allowLocalAuthoringPin: true });
+      await expect(current.microLab.device()).resolves.toEqual(status);
+      await expect(foreign.microLab.device()).resolves.toMatchObject({ available: false });
+      await expect(current.microLab.configureDevice({ ...preferences, module_enabled: true })).resolves.toEqual(status);
+      expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "PUT"]);
+      expect(await new Response(fetchImpl.mock.calls[1]?.[1]?.body).json()).toEqual({
+        ...preferences,
+        module_enabled: true,
+      });
+      expect(microLabModule.getSnapshot()).toBe(false);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -277,6 +314,97 @@ it("manages parallel headless sweep pools with strict opt-in and GPU partition f
 
     microLabModule.setEnabled(false);
     await expect(api.microLab.listPools(handle)).rejects.toMatchObject({ status: 403 });
+  } finally {
+    microLabModule.setEnabled(false);
+  }
+});
+
+it("gates Remote Engine PCSS reservations and enforces GPU fail-closed before network", async () => {
+  microLabModule.setEnabled(true);
+  try {
+    const headers = { "x-api-contract-version": "1.0.0" };
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
+      const target = String(url);
+      if (target.endsWith("/remote-engine/catalog")) {
+        return Response.json(
+          {
+            schema_version: "fullmag.compute_stage_routing_catalog.v1",
+            groups: [],
+            compute_stages: [],
+            pipeline_input_nodes: [],
+            reserved_duration_presets_minutes: [30, 10080],
+            min_reserved_minutes: 30,
+            max_reserved_minutes: 10080,
+          },
+          { headers },
+        );
+      }
+      return Response.json(
+        {
+          reservation_id: "res-01",
+          name: "Warm GPU",
+          project_id: 9,
+          partition: "proxima",
+          requested_device: "gpu",
+          num_cpus: 8,
+          memory_gb: 32,
+          duration_minutes: 240,
+          time_limit: "04:00:00",
+          idle_auto_release_minutes: 60,
+          status: "provisioning",
+          cached_assets_count: 0,
+          cached_bytes: 0,
+          jwt_auto_refresh_ready: true,
+          warnings: [],
+          created_at_ms: 1,
+          updated_at_ms: 1,
+        },
+        { status: 201, headers },
+      );
+    });
+    const api = new ControlRoomApi({ baseUrl: "http://localhost:3217", fetchImpl });
+
+    // GPU on CPU partition fails closed before sending HTTP
+    await expect(
+      api.microLab.remoteEngine.createReservation(handle, {
+        name: "Invalid",
+        project_id: 9,
+        partition: "standard",
+        requested_device: "gpu",
+        num_cpus: 4,
+        memory_gb: 16,
+        duration_minutes: 240,
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "microlab_gpu_partition_required" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    const lease = await api.microLab.remoteEngine.createReservation(handle, {
+      name: "Warm GPU",
+      project_id: 9,
+      partition: "proxima",
+      requested_device: "gpu",
+      num_cpus: 8,
+      memory_gb: 32,
+      duration_minutes: 240,
+    });
+    expect(lease.reservation_id).toBe("res-01");
+
+    // Disabled MicroLab blocks remote reservation creation while still allowing static local catalog read
+    microLabModule.setEnabled(false);
+    await expect(
+      api.microLab.remoteEngine.createReservation(handle, {
+        name: "Blocked",
+        project_id: 9,
+        partition: "proxima",
+        requested_device: "gpu",
+        num_cpus: 8,
+        memory_gb: 32,
+        duration_minutes: 60,
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+    const catalog = await api.microLab.remoteEngine.catalog();
+    expect(catalog.min_reserved_minutes).toBe(30);
+    expect(catalog.max_reserved_minutes).toBe(10080);
   } finally {
     microLabModule.setEnabled(false);
   }

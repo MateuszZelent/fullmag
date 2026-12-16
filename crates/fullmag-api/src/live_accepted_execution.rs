@@ -3519,7 +3519,7 @@ fn prepare_live_accepted_with_session_dir(
         )
     })?;
     let mut step_ids = Vec::new();
-    let mut response_outputs_derived = false;
+    let mut spectral_outputs_derived = false;
     for execution_step in &lowered.steps {
         if !matches!(execution_step.status, fullmag_plan::StudyStepLoweringStatus::Planned) {
             continue;
@@ -3545,6 +3545,32 @@ fn prepare_live_accepted_with_session_dir(
             if !problem.is_some_and(|problem| bounded_fdm_gpu_bb_plan(problem, execution_plan)) {
                 return Err(accepted_gpu_scope_error(&execution_step.step_id));
             }
+        }
+        if let Some(eigen) = execution_plan.backend_plan.bdmm_eigen() {
+            let step = study.steps.iter_mut().find(|step| step.step_id == execution_step.step_id)
+                .ok_or_else(|| ApiError::internal("missing BDMM step for output binding"))?;
+            let unsupported = |error: String| ApiError::unprocessable_with_code("accepted_bdmm_unsupported", error);
+            if requested_execution.device != "cpu" || requested_execution.precision != "double"
+                || requested_execution.backend != "fdm" || requested_execution.mode != "strict"
+                || initial_state.is_some() || solver_profile.is_some() || cuda_trace.is_some()
+                || !step.inputs.is_empty() || !matches!(step.acceptance, fullmag_authoring::StudyAcceptancePolicy::Any)
+            {
+                return Err(unsupported("BDMM requires a standalone strict FDM CPU double stage with its own equilibrium".into()));
+            }
+            spectral_outputs_derived |= step.outputs.is_empty();
+            if step.outputs.is_empty() {
+                step.outputs.push(fullmag_authoring::StudyOutputPort {
+                    port_id: fullmag_application::MODAL_EIGEN_OUTPUT_PORT.into(),
+                    data_kind: fullmag_authoring::StudyPortDataKind::Artifact,
+                });
+            }
+            crate::accepted_fem_modal_worker::validate_declared_outputs(&step.outputs)
+                .map_err(|error| unsupported(error.to_string()))?;
+            let bytes = crate::accepted_fem_modal_worker::bdmm_generation_budget(eigen)
+                .map_err(|error| unsupported(error.to_string()))?;
+            let budget = run_budget.as_mut().ok_or_else(|| ApiError::internal("missing BDMM resource budget"))?;
+            budget.storage_bytes = budget.storage_bytes.max(bytes.saturating_mul(3));
+            budget.memory_bytes = budget.memory_bytes.max(bytes.saturating_mul(4).saturating_add(128 << 20));
         }
         if let fullmag_ir::BackendPlanIR::FemFrequencyResponse(plan) = &execution_plan.backend_plan {
             if !cfg!(feature = "fem-gpu") {
@@ -3574,7 +3600,7 @@ fn prepare_live_accepted_with_session_dir(
             let estimate = fullmag_runner::preflight_frequency_response_artifact_resources(plan, Default::default())
                 .map_err(|error| unsupported(error.to_string()))?;
             let count = plan.frequencies_hz.values_hz.len();
-            response_outputs_derived |= step.outputs.is_empty();
+            spectral_outputs_derived |= step.outputs.is_empty();
             bind_live_frequency_response_outputs(step, count)
                 .map_err(|error| unsupported(error.to_string()))?;
             let budget = run_budget.as_mut().ok_or_else(|| ApiError::internal("missing response resource budget"))?;
@@ -3613,7 +3639,7 @@ fn prepare_live_accepted_with_session_dir(
     // Lowering supplied the exact sweep sizes above. Output declarations are
     // part of the Study digest, so bind the preserved captured inputs to the
     // final derived Study before RunIntent materialization lowers it again.
-    if response_outputs_derived {
+    if spectral_outputs_derived {
         catalog = rebind_live_frequency_response_catalog(&study, catalog)
             .map_err(|error| ApiError::unprocessable_with_code(
                 "accepted_execution_materialization_failed", error.to_string(),

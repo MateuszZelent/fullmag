@@ -1,5 +1,6 @@
 import { requestThemeToggle } from "@/design/theme/themeEvents";
 
+import { requestComputeEngineDialogOpen } from "./compute-engine/computeEngineDialogRequest";
 import { homeView } from "./homeView";
 import { canPairAsViewportCompanion } from "./ViewportTabHost.model";
 import {
@@ -1058,6 +1059,22 @@ export const SHELL_COMMANDS: CommandContribution[] = [
         if (context.isCurrentSessionScope?.() === false) return;
         applyAuthoringHistoryWorkspaceTransition(context, transition);
       });
+    },
+  },
+  {
+    id: "simulation.compute-engine",
+    title: "Compute Engine…",
+    group: "workspace-simulation",
+    category: "Simulation",
+    scope: "global",
+    shortcut: "Ctrl+Shift+E",
+    isEnabled: () => true,
+    run: async () => {
+      requestComputeEngineDialogOpen();
+      return {
+        message: "Opened Compute Engine configuration.",
+        status: "completed",
+      };
     },
   },
   disabledPlaceholder("workspace.view-2d", "2D Slice Workspace", "View", "2"),

@@ -463,6 +463,12 @@ def format_number(
     return repr(numeric) if exact else format(numeric, ".12g")
 
 
+def format_compact_roundtrip(value: float) -> str:
+    """Keep compact literals such as 0 without rounding lattice data."""
+    compact = format_number(value, exact=False)
+    return compact if float(compact) == value else format_float_roundtrip(value)
+
+
 def format_literal(
     value: object,
     *,
@@ -547,6 +553,7 @@ __all__ = [
     "StyleHints",
     "SurfaceKind",
     "UNSET",
+    "format_compact_roundtrip",
     "format_float_roundtrip",
     "format_literal",
     "format_number",

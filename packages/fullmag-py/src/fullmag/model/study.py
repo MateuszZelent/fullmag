@@ -8,7 +8,7 @@ from typing import Annotated, Literal, Mapping, Sequence
 from fullmag._schema_meta import ParamMeta
 from fullmag.model.constraints import FrozenSpins
 from fullmag.model.dynamics import LLBDynamics, LLG, MagneticDynamics
-from fullmag.model.eigen import BiasFieldSweep, ModeTracking, coerce_k_sampling
+from fullmag.model.eigen import BiasFieldSweep, BlochBasis, ModeTracking, coerce_k_sampling
 from fullmag.model.mechanics import EquilibriumMechanicalState
 from fullmag.model.outputs import (
     SaveDispersion,
@@ -1570,10 +1570,34 @@ class Eigenmodes:
     equilibrium_mechanics: EquilibriumMechanicalState | None = None
     mechanical_damping_policy: str | None = None
     dynamics: LLG = field(default_factory=LLG)
+    method: str | None = None
+    basis: BlochBasis | None = None
 
     def __post_init__(self) -> None:
         if not self.outputs:
             raise ValueError("Eigenmodes requires at least one output")
+        if self.method not in (None, "bdmm"):
+            raise ValueError("Eigenmodes method must be 'bdmm' or None")
+        if self.method == "bdmm":
+            if self.basis is None:
+                object.__setattr__(self, "basis", BlochBasis())
+            elif not isinstance(self.basis, BlochBasis):
+                raise TypeError("BDMM basis must be a BlochBasis")
+            if (self.operator != "full_2x2" or _spin_wave_bc_kind(self.spin_wave_bc) != "floquet"
+                    or self.magnetostatic_bc != "open" or self.damping_policy != "ignore"
+                    or self.equilibrium_source not in ("relax", "provided")
+                    or self.equilibrium_acceptance != "certified"
+                    or self.normalization != "unit_l2"):
+                raise ValueError(
+                    "BDMM requires full_2x2, bc='floquet', open magnetostatics, unit_l2, "
+                    "ignored damping and a certified provided or relaxed equilibrium"
+                )
+            if (self.include_mechanics or self.equilibrium_mechanics is not None
+                    or self.mechanical_damping_policy is not None or self.solver_policy is not None
+                    or self.bias_field_sweep is not None or self.mode_tracking is not None):
+                raise ValueError("BDMM does not accept mechanics, solver overrides or bias sweeps")
+        elif self.basis is not None:
+            raise ValueError("basis requires method='bdmm'")
         if any(isinstance(output, SaveResponse) for output in self.outputs):
             raise ValueError("Eigenmodes outputs do not support frequency response observables")
         if self.count <= 0:
@@ -1585,7 +1609,10 @@ class Eigenmodes:
             supported = ", ".join(sorted(SUPPORTED_EIGEN_TARGETS))
             raise ValueError(f"target must be one of: {supported}")
         if self.target == "nearest":
-            require_positive(self.target_frequency, "target_frequency")
+            if self.method == "bdmm" and self.target_frequency is not None:
+                require_non_negative(self.target_frequency, "target_frequency")
+            else:
+                require_positive(self.target_frequency, "target_frequency")
             if self.frequency_min is not None or self.frequency_max is not None:
                 raise ValueError(
                     "frequency_min/frequency_max require target='frequency_window'"
@@ -1736,7 +1763,7 @@ class Eigenmodes:
             "kind": "eigenmodes",
             "dynamics": self.dynamics.to_ir(),
             "operator": {
-                "kind": self.operator,
+                "kind": self.operator if self.basis is None else {"bdmm": self.basis.to_ir()},
                 "include_demag": self.include_demag,
             },
             "count": self.count,

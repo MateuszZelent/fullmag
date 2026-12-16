@@ -1,3 +1,4 @@
+import { isMicroLabDeviceRead, NO_MICROLAB_ACCOUNT } from "./lib/microlab-device-fixture.mjs";
 import { createSessionErrorHistoryFixture } from "./lib/session-error-history-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -362,6 +363,9 @@ async function openStudyInspector(browser, { id, stage, realtime = false }) {
         status: "ok",
         uptime_seconds: 1,
       });
+    }
+    if (isMicroLabDeviceRead(path, method)) {
+      return fulfillJson(route, NO_MICROLAB_ACCOUNT);
     }
     if (method === "GET" && path === "/v2/platform/public-context") {
       return fulfillJson(route, {

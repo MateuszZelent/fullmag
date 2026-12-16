@@ -19,6 +19,8 @@ const login = () => ({ ...identity(), session_handle: handle });
 function client() {
   return {
     resumeTarget: (): string | null => null,
+    device: vi.fn(async () => ({ available: false, host_token_saved: false, can_resume: false })),
+    configureDevice: vi.fn(async () => ({ available: false, host_token_saved: false, can_resume: false })),
     deviceLogin: vi.fn(async (): Promise<ReturnType<typeof login> | null> => null),
     queue: vi.fn(),
     chunk: vi.fn(),
@@ -44,6 +46,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  microLabModule.applyDeviceStatus({ available: false, host_token_saved: false, can_resume: false });
   microLabModule.setEnabled(false);
   host.remove();
   vi.restoreAllMocks();
@@ -83,26 +86,67 @@ it("only shows an opt-in before activation and never requests credentials while 
 describe("MicroLab account in Home settings", () => {
   beforeEach(toggleModule);
 
-  it("disconnects even when Settings has unmounted and never resumes when re-enabled", async () => {
+  it("pauses without signing out when Settings unmounts and retains the session when re-enabled", async () => {
     await submit(token);
     await act(async () => root.render(null));
     microLabModule.setEnabled(false);
-    expect(api.signOut).toHaveBeenCalledWith(handle);
+    expect(api.signOut).not.toHaveBeenCalled();
     microLabModule.setEnabled(true);
     await act(async () => root.render(<MicroLabAccountSettings client={api} />));
-    expect(host.textContent).not.toContain("test-user");
-    expect(api.check).not.toHaveBeenCalled();
-    expect(input().value).toBe("");
+    expect(api.check).toHaveBeenCalledWith(handle);
+    expect(api.signOut).not.toHaveBeenCalled();
   });
 
-  it("discards and revokes a late login after disabling and re-enabling", async () => {
+  it("persists shared enablement without signing out an active account", async () => {
+    const base = {
+      available: true,
+      host_token_saved: true,
+      can_resume: true,
+      preferences: {
+        module_enabled: true,
+        remember_on_host: true,
+        auto_sign_in: true,
+        profile_revision: "a".repeat(32),
+      },
+    };
+    api.resumeTarget = () => "http://127.0.0.1:3281";
+    let latestDevice = base;
+    api.device.mockImplementation(async () => latestDevice);
+    api.configureDevice.mockImplementation(async (settings) => {
+      latestDevice = {
+        ...base,
+        preferences: { ...settings, profile_revision: "b".repeat(32) },
+      };
+      return latestDevice;
+    });
+    microLabModule.applyDeviceStatus(base);
+    await act(async () => root.render(<MicroLabAccountSettings client={api} />));
+    await submit(token);
+    expect(host.textContent).toContain("test-user");
+
+    const enabledSwitch = host.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    await act(async () => enabledSwitch.click());
+    expect(api.configureDevice).toHaveBeenCalledWith(expect.objectContaining({ module_enabled: false }));
+    expect(api.signOut).not.toHaveBeenCalled();
+    expect({
+      enabled: microLabModule.getSnapshot(),
+      profileEnabled: microLabModule.profileSettings()?.module_enabled,
+    }).toEqual({ enabled: false, profileEnabled: false });
+
+    await act(async () => enabledSwitch.click());
+    expect(api.configureDevice).toHaveBeenLastCalledWith(expect.objectContaining({ module_enabled: true }));
+    expect(api.check).toHaveBeenCalledWith(handle);
+    expect(api.signOut).not.toHaveBeenCalled();
+  });
+
+  it("discards a late login after disabling and re-enabling without global logout", async () => {
     const pending = Promise.withResolvers<ReturnType<typeof login>>();
     api.signIn.mockReturnValueOnce(pending.promise);
     await submit(token);
     await toggleModule();
     await toggleModule();
     await act(async () => pending.resolve(login()));
-    expect(api.signOut).toHaveBeenCalledWith(handle);
+    expect(api.signOut).not.toHaveBeenCalled();
     expect(host.textContent).not.toContain("test-user");
     expect(input().disabled).toBe(false);
   });
@@ -299,6 +343,11 @@ describe("MicroLab account in Home settings", () => {
 
     // Saved host token banner offers 1-click resume and forget
     expect(host.textContent).toContain("Host token saved");
+    localApi.device.mockResolvedValueOnce({
+      available: true,
+      host_token_saved: false,
+      can_resume: false,
+    });
     await click("Forget saved host token");
     expect(localApi.signOut).toHaveBeenCalledWith(null, { forgetHost: true });
     expect(host.textContent).not.toContain("Resume with saved host token");

@@ -181,6 +181,9 @@ fn load_and_validate_fdm_equilibrium_u0(
 pub(crate) fn validate_fdm_eigen_execution_support(
     plan: &FdmEigenPlanIR,
 ) -> Result<(), RunError> {
+    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        return super::bdmm_run::validate(plan);
+    }
     let Some(elasto) = plan.elastodynamics.as_ref() else {
         return validate_fdm_bloch_slab_eigen(plan);
     };
@@ -650,6 +653,9 @@ pub(crate) fn execute_fdm_eigen(
     outputs: &[fullmag_ir::OutputIR],
 ) -> Result<ExecutedRun, RunError> {
     validate_fdm_eigen_engine(plan, engine)?;
+    if let fullmag_ir::EigenOperatorIR::Bdmm(basis) = plan.operator.kind {
+        return super::bdmm_run::execute(plan, basis, outputs);
+    }
     if plan.elastodynamics.is_some() {
         return execute_fdm_coupled_eigen(plan, engine == FdmEngine::CudaFdm, outputs);
     }

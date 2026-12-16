@@ -1053,6 +1053,8 @@ pub fn scene_document_to_script_builder_overrides(
             );
             for key in [
                 "eigen_operator",
+                "bdmm_harmonics",
+                "bdmm_thickness_modes",
                 "eigen_frequency_min",
                 "eigen_frequency_max",
                 "eigen_k_path",
@@ -3201,6 +3203,27 @@ impl From<crate::SceneCoupling> for fullmag_ir::CouplingIR {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bdmm_basis_survives_scene_and_builder_overrides() {
+        let mut builder = sample_builder();
+        builder.stages[0].kind = "eigenmodes".to_string();
+        for (key, value) in [
+            ("eigen_operator", serde_json::json!("bdmm")),
+            ("bdmm_harmonics", serde_json::json!(0)),
+            ("bdmm_thickness_modes", serde_json::json!(3)),
+        ] {
+            builder.stages[0].extra.insert(key.to_string(), value);
+        }
+        let scene = scene_document_from_script_builder(&builder);
+        let scene: SceneDocument = serde_json::from_value(serde_json::to_value(scene).unwrap()).unwrap();
+        let restored = scene_document_to_script_builder(&scene).unwrap();
+        let overrides = scene_document_to_script_builder_overrides(&scene).unwrap();
+        for key in ["eigen_operator", "bdmm_harmonics", "bdmm_thickness_modes"] {
+            assert_eq!(restored.stages[0].extra.get(key), builder.stages[0].extra.get(key));
+            assert_eq!(overrides["stages"][0].get(key), builder.stages[0].extra.get(key));
+        }
+    }
 
     #[test]
     fn execution_intent_serde_preserves_absent_false_true() {

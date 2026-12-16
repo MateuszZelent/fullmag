@@ -21,6 +21,7 @@ from fullmag.runtime.script_builder.domains.runtime_solver import (
     _non_negative_int,
     _normalize_vec3,
     _positive_int,
+    _py_lattice_tuple,
     _py_tuple3,
     _python_keyword_args,
     _python_literal,
@@ -37,6 +38,7 @@ from fullmag.runtime.script_builder.statement_ir import (
     StatementMeta,
     StatementNode,
     SurfaceKind,
+    format_compact_roundtrip,
     format_float_roundtrip,
     format_literal,
     format_number,
@@ -647,7 +649,7 @@ def _render_geometry_and_materials(
         if canonical_fdm and fdm is not None and fdm.per_magnet:
             grid = fdm.per_magnet.get(magnet.name)
             if grid is not None:
-                lines.append(f"{var_name}.mesh(cell_size={_py_tuple3(grid.cell)})")
+                lines.append(f"{var_name}.mesh(cell_size={_py_lattice_tuple(grid.cell)})")
         if magnet.region is not None and magnet.region.name != magnet.name:
             lines.append(f"{var_name}.region_name = {_py_repr(magnet.region.name)}")
         lines.append(f"{var_name}.Ms = {_py_float_roundtrip(magnet.material.Ms)}")
@@ -1461,7 +1463,7 @@ def _render_geometries_from_override(
         ):
             grid = fdm.per_magnet.get(name)
             if isinstance(grid, FDMGrid):
-                lines.append(f"{var_name}.mesh(cell_size={_py_tuple3(grid.cell)})")
+                lines.append(f"{var_name}.mesh(cell_size={_py_lattice_tuple(grid.cell)})")
         region_name = g.get("region_name")
         if isinstance(region_name, str) and region_name and region_name != name:
             lines.append(f"{var_name}.region_name = {_py_repr(region_name)}")
@@ -2353,7 +2355,7 @@ def _render_texture_factory_call(
         if wavelength is None:
             return None
         kwargs = [
-            f"wavelength={_py_number(float(wavelength))}",
+            f"wavelength={format_compact_roundtrip(float(wavelength))}",
             f"spiral_kind={_py_repr(str(params.get('spiral_kind', 'cycloidal')))}",
         ]
         propagation_axis = params.get("propagation_axis")
@@ -2364,7 +2366,7 @@ def _render_texture_factory_call(
             kwargs.append(f"spin_plane_normal={_render_vector_literal(spin_plane_normal)}")
         kwargs.append(f"chirality={int(str(params.get('chirality', 1)))}")
         if params.get("phase_rad") not in {None, 0.0}:
-            kwargs.append(f"phase_rad={_py_number(float(params['phase_rad']))}")
+            kwargs.append(f"phase_rad={format_compact_roundtrip(float(params['phase_rad']))}")
         return f"fm.texture.spiral({', '.join(kwargs)})"
     if preset_kind == "bloch_point":
         kwargs = [

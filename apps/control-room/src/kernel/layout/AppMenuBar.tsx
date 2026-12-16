@@ -57,6 +57,9 @@ import {
   type HeaderQuickAction,
 } from "./appMenuModel";
 import { CommunicationPolicyDialog } from "./CommunicationPolicyDialog";
+import { ComputeEngineDialog } from "./compute-engine/ComputeEngineDialog";
+import { subscribeComputeEngineDialogOpenRequest } from "./compute-engine/computeEngineDialogRequest";
+import { ComputeEngineStatusChip } from "./compute-engine/ComputeEngineStatusChip";
 import { WorkspaceLimitsSettings } from "./WorkspaceLimitsSettings";
 import {
   subscribeStageRecoverySettingsRequest,
@@ -70,6 +73,8 @@ import { DiagnosticRecorderDialog } from "./diagnostic-recorder/DiagnosticRecord
 import { useHomeViewOpen } from "./homeView";
 import { NewProblemDialog, useNewProblemRequest } from "./NewProblemDialog";
 import { ReadinessHelperHeaderControl } from "./ReadinessHelperDialog";
+import { RemoteConnectionControl } from "./RemoteConnectionDialog";
+import { useActiveRemoteConnection } from "../remote/RemoteBackendContext";
 import { WorkspaceFullscreenButton } from "./WorkspaceFullscreenButton";
 
 const THEME_COMMAND_PREFERENCE: Record<string, ThemePreference> = {
@@ -552,23 +557,60 @@ function appMenuDialogReducer(
 }
 
 export function AppMenuBar() {
+  const kernel = useKernel();
   const savedRun = useSavedRunSelection();
   const activeAnalyzeTab = useActiveAnalyzeSessionTab();
   const sessions = useSessionCollection();
   const identity = useSessionResourceIdentity();
   const [newProblem, setNewProblemOpen] = useNewProblemRequest();
+  const [computeEngineOpen, setComputeEngineOpen] = useState(false);
   const hasLiveSession = sessions.state === "ready" && Boolean(identity);
   const showLiveMenuBar = !savedRun && !activeAnalyzeTab && hasLiveSession;
+
+  useEffect(
+    () => subscribeComputeEngineDialogOpenRequest(() => setComputeEngineOpen(true)),
+    [],
+  );
+
+  const navigateToHomeSection = (section: "settings" | "microlab") => {
+    const commandId =
+      section === "microlab" ? "start.section.microlab" : "start.section.settings";
+    const ctx = createCommandContext("menu", kernel, {
+      sessionScopeKey: null,
+      sourceDetail: "compute-engine-dialog",
+    });
+    if (typeof window !== "undefined") {
+      try {
+        window.history.pushState(null, "", `/home/${section}`);
+      } catch {
+        // Ignore history push errors in constrained test environments.
+      }
+    }
+    if (kernel.commands.get("workspace.home")) {
+      void kernel.commands.execute("workspace.home", ctx);
+    }
+    if (kernel.commands.get(commandId) && kernel.commands.isEnabled(commandId, ctx)) {
+      void kernel.commands.execute(commandId, ctx);
+    }
+  };
 
   return (
     <>
       {showLiveMenuBar ? (
-        <SessionAppMenuBar />
+        <SessionAppMenuBar onOpenComputeEngine={() => setComputeEngineOpen(true)} />
       ) : (
         <NoSessionAppMenuBar
           state={sessions.state === "ready" ? "loading" : sessions.state}
+          onOpenComputeEngine={() => setComputeEngineOpen(true)}
         />
       )}
+      {computeEngineOpen ? (
+        <ComputeEngineDialog
+          open={computeEngineOpen}
+          onOpenChange={setComputeEngineOpen}
+          onNavigateToHomeSection={navigateToHomeSection}
+        />
+      ) : null}
       <NewProblemDialog
         hasActiveSession={hasLiveSession}
         initialBackend={newProblem.backend}
@@ -582,11 +624,14 @@ export function AppMenuBar() {
 
 function NoSessionAppMenuBar({
   state,
+  onOpenComputeEngine,
 }: {
   readonly state: "error" | "loading" | "no-session";
+  readonly onOpenComputeEngine: () => void;
 }) {
   const kernel = useKernel();
   const { preference, setTheme } = useTheme();
+  const activeRemoteConnection = useActiveRemoteConnection();
   const homeOpen = useHomeViewOpen();
   const activeAnalyzeTab = useActiveAnalyzeSessionTab();
   const project = useProjectDocumentSnapshot();
@@ -661,6 +706,9 @@ function NoSessionAppMenuBar({
         isCommandDisabled={isCommandDisabled}
         onCommand={runCommand}
       />
+      {activeRemoteConnection ? (
+        <RemoteConnectionControl connection={activeRemoteConnection} variant="header" />
+      ) : null}
       <button
         className="fm-header__search"
         disabled={isCommandDisabled("workspace.command-palette")}
@@ -676,6 +724,7 @@ function NoSessionAppMenuBar({
       {homeVisible || activeAnalyzeTab ? null : (
         <>
           <div className="fm-header__separator" />
+          <ComputeEngineStatusChip onOpen={onOpenComputeEngine} />
           <HeaderRunControls
             commandDisabledReason={commandDisabledReason}
             isCommandDisabled={isCommandDisabled}
@@ -691,9 +740,14 @@ function NoSessionAppMenuBar({
   );
 }
 
-function SessionAppMenuBar() {
+function SessionAppMenuBar({
+  onOpenComputeEngine,
+}: {
+  readonly onOpenComputeEngine: () => void;
+}) {
   const kernel = useKernel();
   const { preference, setTheme } = useTheme();
+  const activeRemoteConnection = useActiveRemoteConnection();
   const sessionIdentity = useSessionResourceIdentity();
   const sessionScopeKey = sessionRequestScopeKey(sessionIdentity);
   const [dialogState, dispatchDialogState] = useReducer(
@@ -810,6 +864,9 @@ function SessionAppMenuBar() {
         isCommandDisabled={isCommandDisabled}
         onCommand={runCommand}
       />
+      {activeRemoteConnection ? (
+        <RemoteConnectionControl connection={activeRemoteConnection} variant="header" />
+      ) : null}
 
       {/* Home shows neither document edits nor simulation transport. */}
       {homeOpen ? null : (
@@ -898,6 +955,7 @@ function SessionAppMenuBar() {
       {homeOpen ? null : (
         <>
           <div className="fm-header__separator" />
+          <ComputeEngineStatusChip onOpen={onOpenComputeEngine} />
           <ComputeGpuPopover />
           <HeaderRunControls
             commandDisabledReason={commandDisabledReason}

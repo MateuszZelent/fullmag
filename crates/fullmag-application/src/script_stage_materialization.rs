@@ -5418,6 +5418,17 @@ fn payload_eigen_operator(
     let Some(value) = payload_string_value(payload.get("eigen_operator"), "eigen_operator")? else {
         return Ok(default);
     };
+    if value == "bdmm" {
+        let harmonics = payload_u32(payload, "bdmm_harmonics")?;
+        let thickness_modes = payload_u32(payload, "bdmm_thickness_modes")?;
+        if thickness_modes == Some(0) {
+            bail!("bdmm_thickness_modes must be at least 1");
+        }
+        return Ok(fullmag_ir::EigenOperatorIR::Bdmm(fullmag_ir::BlochBasisIR {
+            harmonics,
+            thickness_modes,
+        }));
+    }
     serde_json::from_value(Value::String(value))
         .context("invalid eigen_operator in study pipeline payload")
 }
@@ -6645,6 +6656,35 @@ mod pipeline_eigen_solver_policy_tests {
         .expect("eigenmodes pipeline should materialize");
         assert_eq!(stages.len(), 1, "expected exactly one pipeline stage");
         stages.remove(0)
+    }
+
+    #[test]
+    fn authored_bdmm_basis_survives_pipeline_lowering() {
+        let payload = serde_json::from_value::<BTreeMap<String, Value>>(serde_json::json!({
+            "eigen_operator": "bdmm",
+            "bdmm_harmonics": 0,
+            "bdmm_thickness_modes": 3
+        }))
+        .unwrap();
+        assert_eq!(
+            payload_eigen_operator(&payload, fullmag_ir::EigenOperatorIR::LinearizedLlg).unwrap(),
+            fullmag_ir::EigenOperatorIR::Bdmm(fullmag_ir::BlochBasisIR {
+                harmonics: Some(0),
+                thickness_modes: Some(3),
+            })
+        );
+        let mut full = payload.clone();
+        full.remove("bdmm_harmonics");
+        full.remove("bdmm_thickness_modes");
+        assert_eq!(
+            payload_eigen_operator(&full, fullmag_ir::EigenOperatorIR::LinearizedLlg).unwrap(),
+            fullmag_ir::EigenOperatorIR::Bdmm(fullmag_ir::BlochBasisIR::default())
+        );
+        for invalid in [serde_json::json!(0), serde_json::json!(-1), serde_json::json!(1.5)] {
+            let mut invalid_payload = payload.clone();
+            invalid_payload.insert("bdmm_thickness_modes".to_string(), invalid);
+            assert!(payload_eigen_operator(&invalid_payload, fullmag_ir::EigenOperatorIR::LinearizedLlg).is_err());
+        }
     }
 
     #[test]

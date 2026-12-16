@@ -883,6 +883,7 @@ fn verify_under_writer(
     preverify_all_generation_members_on_disk(&capture, &generation_root)?;
 
     let context = modal_adapter::ModalManifestPublishContext {
+        bdmm_basis: None,
         identity,
         task_id: request.task_id.clone(),
         attempt_id: request.attempt_id.clone(),

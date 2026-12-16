@@ -3598,7 +3598,9 @@ fn execute_accepted_worker_start_with_snapshot(
         return frequency_response_lifecycle::execute(
             store, accepted, start, accepted_step, study_step, case_id, interrupt_requested);
     }
-    if matches!(&accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::FemEigen(_)) {
+    if matches!(&accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::FemEigen(_))
+        || accepted_step.execution_plan.backend_plan.bdmm_eigen().is_some()
+    {
         validate_accepted_worker_parameters(&specification.parameters, &accepted_step.step_id, false, false)?;
         return modal_lifecycle::execute(
             store, accepted, start, accepted_step, study_step, case_id, interrupt_requested);
@@ -4989,6 +4991,7 @@ fn apply_accepted_start_effect(
     accepted_worker_test_delay_after_started(&control.interrupt_requested)?;
     // The modal worker combines this with its disk, RAM and VRAM preflight.
     if !matches!(&accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::FemEigen(_))
+        && accepted_step.execution_plan.backend_plan.bdmm_eigen().is_none()
         && !check_source_capture_limit(store, accepted, &accepted_step, &control.interrupt_requested)?
     {
         let control_result = finish_worker_control(store, claim, control)?;
@@ -5041,6 +5044,7 @@ fn apply_accepted_start_effect(
     // Evaluate immutable terminal observables while this process still owns
     // the solver's resource lease. HTTP handlers only adopt the CAS bundle.
     if !control.interrupt_requested.load(Ordering::Acquire)
+        && accepted_step.execution_plan.backend_plan.bdmm_eigen().is_none()
         && !matches!(
             accepted_step.execution_plan.backend_plan,
             fullmag_ir::BackendPlanIR::FemFrequencyResponse(_) | fullmag_ir::BackendPlanIR::FemEigen(_)

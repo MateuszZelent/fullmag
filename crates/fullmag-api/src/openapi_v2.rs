@@ -1904,6 +1904,7 @@ fn add_platform_document_paths(doc: &mut Value) {
         ))
         .expect("MicroLab pool control path must be valid OpenAPI JSON"),
     );
+    insert_microlab_remote_engine_paths(paths);
     paths.insert(
         "/v2/platform/openapi.json".to_string(),
         json!({
@@ -1914,6 +1915,62 @@ fn add_platform_document_paths(doc: &mut Value) {
             }
         }),
     );
+}
+
+#[inline(never)]
+fn insert_microlab_remote_engine_paths(paths: &mut serde_json::Map<String, Value>) {
+    for (route, raw_json) in [
+        (
+            "/v2/platform/microlab/remote-engine/catalog",
+            include_str!("router_v2/handlers/platform/microlab.remote_engine_catalog.openapi.json"),
+        ),
+        (
+            "/v2/platform/microlab/remote-engine/state",
+            include_str!("router_v2/handlers/platform/microlab.remote_engine_state.openapi.json"),
+        ),
+        (
+            "/v2/platform/microlab/remote-engine/policy",
+            include_str!("router_v2/handlers/platform/microlab.remote_engine_policy.openapi.json"),
+        ),
+        (
+            "/v2/platform/microlab/remote-engine/reservations",
+            include_str!(
+                "router_v2/handlers/platform/microlab.remote_engine_reservations.openapi.json"
+            ),
+        ),
+        (
+            "/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
+            include_str!(
+                "router_v2/handlers/platform/microlab.remote_engine_reservation_control.openapi.json"
+            ),
+        ),
+        (
+            "/v2/platform/microlab/remote-engine/plan",
+            include_str!("router_v2/handlers/platform/microlab.remote_engine_plan.openapi.json"),
+        ),
+        (
+            "/v2/platform/microlab/remote-engine/runs",
+            include_str!("router_v2/handlers/platform/microlab.remote_engine_runs.openapi.json"),
+        ),
+        (
+            "/v2/platform/microlab/remote-engine/runs/{run_id}",
+            include_str!(
+                "router_v2/handlers/platform/microlab.remote_engine_run_detail.openapi.json"
+            ),
+        ),
+        (
+            "/v2/platform/microlab/remote-engine/runs/{run_id}/control",
+            include_str!(
+                "router_v2/handlers/platform/microlab.remote_engine_run_control.openapi.json"
+            ),
+        ),
+    ] {
+        paths.insert(
+            route.to_string(),
+            serde_json::from_str(raw_json)
+                .expect("MicroLab remote engine path must be valid OpenAPI JSON"),
+        );
+    }
 }
 
 fn add_session_collection_paths(doc: &mut Value) {

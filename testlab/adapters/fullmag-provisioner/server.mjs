@@ -2342,7 +2342,10 @@ export async function runConcurrentProvisionerLoops(config = {}) {
         signal?.removeEventListener("abort", onAbort);
         resolve();
       }, ms);
-      timer.unref?.();
+      // Keep the sleep timer ref'd while the claim loop is active: unref() allows
+      // Node.js to exit with status 13 ("unsettled top-level await") when all claim
+      // loops back off simultaneously (e.g. during a brief Hub HTTP 502 restart).
+      // Abort cleanup still calls clearTimeout(timer) immediately on shutdown.
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   };
@@ -2511,15 +2514,27 @@ async function publishLocalRemoteSnapshot(portalRequest, repoDir = mainRepo) {
   }
 }
 
+export function resolveDefaultMaxSlots({ envMaxSlots, gpuCount = 0, hasUiRunner = false } = {}) {
+  const parsedEnv =
+    envMaxSlots !== undefined && envMaxSlots !== null && String(envMaxSlots).trim() !== ""
+      ? Number(envMaxSlots)
+      : NaN;
+  if (Number.isFinite(parsedEnv) && parsedEnv > 0) {
+    return Math.min(6, Math.max(2, Math.trunc(parsedEnv)));
+  }
+  const normalizedGpus = Number.isFinite(Number(gpuCount)) ? Math.max(0, Math.trunc(Number(gpuCount))) : 0;
+  return Math.min(6, Math.max(2, normalizedGpus + (hasUiRunner ? 1 : 0)));
+}
+
 export async function runProvisioner() {
   mainRepo = resolveMainRepo(process.env.FULLMAG_MAIN_REPO || MODULE_REPO_ROOT);
   const portalRequest = createPortalClient({ portalUrl: PORTAL_URL, token: TOKEN });
   let gpuInfo = detectHostGpus();
-  const rawMaxSlots = Number(process.env.FULLMAG_PROVISIONER_MAX_SLOTS);
-  const maxSlots =
-    Number.isFinite(rawMaxSlots) && rawMaxSlots > 0
-      ? Math.min(6, Math.max(2, Math.trunc(rawMaxSlots)))
-      : Math.min(6, Math.max(2, gpuInfo.gpu_devices.length));
+  const maxSlots = resolveDefaultMaxSlots({
+    envMaxSlots: process.env.FULLMAG_PROVISIONER_MAX_SLOTS,
+    gpuCount: gpuInfo.gpu_devices.length,
+    hasUiRunner: Boolean(RUNNER_UI_CONTAINER && String(RUNNER_UI_CONTAINER).trim()),
+  });
 
   let startupCheckouts = await discoverRegisteredCheckouts(mainRepo, NODE_ID);
   console.log(

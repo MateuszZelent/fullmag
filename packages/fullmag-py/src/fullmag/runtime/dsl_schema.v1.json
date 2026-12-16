@@ -6296,6 +6296,41 @@
         "build_fn"
       ]
     },
+    "fm.BlochBasis": {
+      "aliases": [
+        "BlochBasis"
+      ],
+      "domain": "stages",
+      "id": "fm.BlochBasis",
+      "name": "BlochBasis",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Harmonics parameter for BlochBasis (int | None).",
+          "name": "harmonics",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Thickness modes parameter for BlochBasis (int | None).",
+          "name": "thickness_modes",
+          "required": false
+        }
+      ],
+      "summary": "BDMM trial space. None retains every grid degree of freedom on that axis.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.Box": {
       "aliases": [
         "Box"
@@ -9946,6 +9981,24 @@
           "problem_ir": "`dynamics`",
           "required": false,
           "validation": "Typed `LLG` dynamics contract"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Method parameter for Eigenmodes (str | None).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "BlochBasis | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Basis parameter for Eigenmodes (BlochBasis | None).",
+          "name": "basis",
+          "required": false
         }
       ],
       "summary": "Construct a Fullmag Eigenmodes model object.",
@@ -33063,6 +33116,24 @@
       "owner": "fullmag",
       "params": [
         {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Method parameter for fm.eigenmodes (str | None).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "BlochBasis | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Basis parameter for fm.eigenmodes (BlochBasis | None).",
+          "name": "basis",
+          "required": false
+        },
+        {
           "annotation": "int",
           "control": "number",
           "default": 10,
@@ -33279,6 +33350,24 @@
       "name": "eigenmodes_stage",
       "owner": "fullmag",
       "params": [
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Method parameter for fm.eigenmodes_stage (str | None).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "BlochBasis | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Basis parameter for fm.eigenmodes_stage (BlochBasis | None).",
+          "name": "basis",
+          "required": false
+        },
         {
           "annotation": "int",
           "control": "number",
@@ -45437,6 +45526,24 @@
       "owner": "StudyBuilder",
       "params": [
         {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Method parameter for study.eigenmodes (str | None).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "BlochBasis | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Basis parameter for study.eigenmodes (BlochBasis | None).",
+          "name": "basis",
+          "required": false
+        },
+        {
           "annotation": "int",
           "control": "number",
           "default": 10,
@@ -48988,6 +49095,24 @@
           "kind": "keyword_only",
           "meaning": "Unique identifier for this study stage in the execution pipeline.",
           "name": "stage_id",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Method parameter for study.stages.add_eigenmodes (str | None).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "BlochBasis | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Basis parameter for study.stages.add_eigenmodes (BlochBasis | None).",
+          "name": "basis",
           "required": false
         },
         {
@@ -53966,6 +54091,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "cd8df7dd1b0297b702e9999ab26430d58f32a4bd39a2ed41ae8746931f49faeb",
+  "schema_sha256": "67b5fcda98a92feb51d90b1f1ce6f3eef7b15130a6c302499c3cd0dd54173189",
   "schema_version": "dsl_schema.v1"
 }

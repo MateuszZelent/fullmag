@@ -43,6 +43,7 @@ function client() {
   return {
     resumeTarget: (): string | null => null,
     device: vi.fn(async () => ({ available: false, host_token_saved: false, can_resume: false })),
+    configureDevice: vi.fn(async () => ({ available: false, host_token_saved: false, can_resume: false })),
     deviceLogin: vi.fn(async () => null),
     queue: vi.fn(),
     chunk: vi.fn(),
@@ -163,19 +164,18 @@ it("distinguishes an unsupported task queue from an empty queue on refresh", asy
   expect(host.textContent).toContain("No active Fullmag tasks");
 });
 
-it("does not resurrect a session from a previous login after disabling the module", async () => {
+it("keeps the session signed in while the disabled module pauses an in-flight refresh", async () => {
   await signIn();
   const late = Promise.withResolvers<MicroLabWorkspaceResource>();
   api.workspace.mockReturnValueOnce(late.promise);
   await show();
   expect(findButton("Refresh jobs").disabled).toBe(true);
   await act(async () => microLabModule.setEnabled(false));
-  expect(api.signOut).toHaveBeenCalledWith(handle);
+  expect(api.signOut).not.toHaveBeenCalled();
   await act(async () => microLabModule.setEnabled(true));
   await act(async () => late.resolve(workspace));
-  expect(host.textContent).not.toContain("Magnetic disk");
-  expect(host.textContent).not.toContain("test-user");
-  expect(host.querySelector('input[type="password"]')).not.toBeNull();
+  expect(api.check).toHaveBeenCalledWith(handle);
+  expect(host.textContent).toContain("test-user");
 });
 
 it("reports an unavailable workspace separately from account sign-in", async () => {
@@ -307,8 +307,18 @@ it("supports Pause sync, accessible sortable table headers, 8-slot exception ins
   await act(async () => inspectFailed.click());
   const inspector = host.querySelector('[data-slot="inspector-root"]')!;
   expect(inspector).not.toBeNull();
+  expect(inspector.querySelector('.fm-inspector__identity > .fm-inspector__identity-icon')).not.toBeNull();
+  expect(inspector.querySelector('.fm-inspector__identity > .fm-inspector-state-pill')?.getAttribute("data-tone")).toBe("err");
   expect(inspector.textContent).toContain("SIGKILL (137)");
   expect(inspector.textContent).toContain("Traceback: cudaMalloc failed");
+
+  // Also inspect active RUNNING workload and check ok state pill + timeline structure
+  await tab("All Workloads");
+  const inspectRunning = host.querySelector<HTMLButtonElement>('[aria-label="Inspect Magnetic disk #1"]')!;
+  await act(async () => inspectRunning.click());
+  const runningInspector = host.querySelector('[data-slot="inspector-root"]')!;
+  expect(runningInspector.querySelector('.fm-inspector__identity > .fm-inspector__identity-icon')).not.toBeNull();
+  expect(runningInspector.querySelector('.fm-inspector__identity > .fm-inspector-state-pill')?.getAttribute("data-tone")).toBe("ok");
 });
 
 it("polls once per interval across Home and the dialog and pauses while hidden", async () => {
@@ -487,6 +497,8 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
     (b) => b.textContent?.includes("0.5000 T"),
   )!;
   await act(async () => failedChip.click());
+  expect(host.querySelector('.fm-inspector__identity > .fm-inspector__identity-icon')).not.toBeNull();
+  expect(host.querySelector('.fm-inspector__identity > .fm-inspector-state-pill')?.getAttribute("data-tone")).toBe("err");
   expect(host.textContent).toContain("RelaxHandoffBudgetExhausted");
   expect(host.textContent).toContain("Equilibrium handoff certificate failed strict convergence gate");
 
@@ -564,6 +576,8 @@ it("shows a WebUI join action and failed PCSS submissions with distinct dates, d
   )!;
   expect(connectBtn).toBeTruthy();
   expect(sessions.querySelector('time[datetime="2026-12-15T12:19:00Z"]')).toBeTruthy();
+  expect(sessions.querySelector('.fm-ml-timeline > .fm-ml-timeline__icon')).not.toBeNull();
+  expect(sessions.querySelector('.fm-ml-timeline > .fm-ml-timeline__items')).not.toBeNull();
   expect(sessions.textContent).not.toContain("Batch");
   await act(async () => connectBtn.click());
   expect(sessions.textContent).toContain("Could not connect");

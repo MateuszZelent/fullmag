@@ -96,6 +96,42 @@ test("evaluateNumericClose supports abs, rel with scaleFloor, and TOLERANCE_PROF
   assert.equal(profileFail.passed, false);
 });
 
+test("series.close accepts one identical MuMax3 autosave and TableSave endpoint only", () => {
+  const rule = {
+    assertion_id: "sp4_mx",
+    kind: "series.close",
+    metric: "mx",
+    unit: "1",
+    baseline_source: "oracle_mumax3",
+    max_rel_l2: 0.08,
+    max_linf: 0.2,
+    max_switch_time_err_s: 25e-12,
+  } as const;
+  const curve = { x: [0, 100e-12, 200e-12, 1e-9], y: [1, 0.4, -0.6, -0.98] };
+  const oracle = { x: [...curve.x, 1e-9], y: [...curve.y, -0.98] };
+  const expected = evaluateSeriesClose(curve, curve, rule);
+  assert.equal(expected.passed, true);
+  assert.deepEqual(evaluateSeriesClose(oracle, curve, rule), expected);
+  assert.equal(oracle.x.length, 5);
+  assert.equal(oracle.y.length, 5);
+
+  for (const invalid of [
+    { ...oracle, y: [...curve.y, -0.97] },
+    { ...oracle, x: [...curve.x, 0.9e-9] },
+    { x: [0, 100e-12, 100e-12, 200e-12, 1e-9], y: [1, 0.4, 0.4, -0.6, -0.98] },
+    { x: [...oracle.x, 1e-9], y: [...oracle.y, -0.98] },
+    { x: [1e-9, 1e-9], y: [-0.98, -0.98] },
+    { x: oracle.x, y: curve.y },
+  ]) {
+    assert.equal(evaluateSeriesClose(invalid, curve, rule).reason, "INVALID_SERIES_DATA");
+  }
+  assert.equal(evaluateSeriesClose(curve, oracle, rule).reason, "INVALID_SERIES_DATA");
+  for (const baseline_source of ["baseline_variant", "analytical"] as const) {
+    const other = evaluateSeriesClose(oracle, curve, { ...rule, baseline_source });
+    assert.equal(other.reason, "INVALID_SERIES_DATA");
+  }
+});
+
 test("evaluateSeriesClose rejects opposite precession chirality that relaxes to identical final state", () => {
   const t = Array.from({ length: 201 }, (_, i) => i * 5e-12); // 0..1 ns
   const refY = t.map((x) => Math.exp(-5e9 * x) * Math.sin(2 * Math.PI * 8e9 * x));

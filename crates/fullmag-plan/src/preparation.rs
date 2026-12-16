@@ -3317,6 +3317,7 @@ mod tests {
                 damping_policy: fullmag_ir::EigenDampingPolicyIR::Ignore,
                 mechanical_damping_policy: None,
                 spin_wave_bc: fullmag_ir::SpinWaveBoundaryConditionIR::default(),
+                bdmm_interfaces: Vec::new(),
             }),
             output_plan: base_plan.output_plan.clone(),
             provenance: base_plan.provenance.clone(),

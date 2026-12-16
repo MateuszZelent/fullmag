@@ -1,3 +1,4 @@
+import { isMicroLabDeviceRead, NO_MICROLAB_ACCOUNT } from "./lib/microlab-device-fixture.mjs";
 import { spawn } from "node:child_process";
 import { accessSync, constants, mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
@@ -738,6 +739,10 @@ export async function startFixtureServer() {
         code: "unsupported_fixture_mutation",
         message: `Transport authoring smoke fixture does not implement ${request.method} ${path}.`,
       }, 404);
+      return;
+    }
+    if (isMicroLabDeviceRead(path, request.method)) {
+      writeJson(response, NO_MICROLAB_ACCOUNT);
       return;
     }
     if (path === "/v2/platform/public-context") {

@@ -1508,6 +1508,20 @@ pub struct FdmEigenPlanIR {
     pub mechanical_damping_policy: Option<EigenDampingPolicyIR>,
     #[serde(default)]
     pub spin_wave_bc: SpinWaveBoundaryConditionIR,
+    /// Resolved surface coupling between adjacent z cells for the BDMM operator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bdmm_interfaces: Vec<BdmmInterfaceIR>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BdmmInterfaceIR {
+    /// Zero-based global z indices of the magnetic planes on either side.
+    pub lower: u32,
+    pub upper: u32,
+    /// Bilinear and biquadratic surface energy densities, in J/m².
+    pub j1: f64,
+    pub j2: f64,
 }
 
 /// Coupled magnon-phonon frequency-response plan for the FDM lane (execution pending Task 14).
@@ -2723,9 +2737,199 @@ pub struct FemFrequencyResponsePlanIR {
     pub mechanical_damping_policy: Option<EigenDampingPolicyIR>,
 }
 
+impl BackendPlanIR {
+    /// Only the Bloch dynamic matrix uses the FDM modal publication contract.
+    pub fn bdmm_eigen(&self) -> Option<&FdmEigenPlanIR> {
+        match self {
+            Self::FdmEigen(plan) if matches!(plan.operator.kind, crate::EigenOperatorIR::Bdmm(_)) => Some(plan),
+            _ => None,
+        }
+    }
+}
+
 impl FdmEigenPlanIR {
     pub fn is_elastic_only(&self) -> bool {
         self.fdm_base.is_elastic_only()
+    }
+
+    /// Validate the bounded CPU-double BDMM execution contract before allocating
+    /// or applying an operator. This also protects deserialized plans.
+    pub fn validate_bdmm(&self) -> Result<(), String> {
+        use crate::{EigenOperatorIR, SpinWaveBoundaryKindIR};
+
+        let EigenOperatorIR::Bdmm(basis) = self.operator.kind else {
+            return Err("bdmm_operator_required".into());
+        };
+        let base = &self.fdm_base;
+        let [nx, ny, nz] = base.grid.cells;
+        let cells = u64::from(nx) * u64::from(nz);
+        if nx == 0 || ny != 1 || !(1..=128).contains(&nz) || cells > 2048 {
+            return Err("bdmm_grid_requires_nx_by_1_by_nz_with_nz_le_128_and_cells_le_2048".into());
+        }
+        let n = cells as usize;
+        if base.cell_size.iter().any(|v| !v.is_finite() || *v <= 0.0)
+            || base.origin_m.iter().any(|v| !v.is_finite())
+            || base.precision != ExecutionPrecision::Double
+        {
+            return Err("bdmm_requires_finite_grid_and_double_precision".into());
+        }
+        base.precision_policy.validate_for(ExecutionPrecision::Double)?;
+        let pbc = base.periodicity.as_ref().ok_or("bdmm_requires_periodic_xy_open_z")?;
+        if !pbc.is_periodic(0) || !pbc.is_periodic(1) || pbc.is_periodic(2)
+            || pbc.demag != FdmDemagPeriodicityIR::Open
+            || self.spin_wave_bc.kind() != SpinWaveBoundaryKindIR::Floquet
+            || !self.spin_wave_bc.boundary_pair_ids().is_empty()
+        {
+            return Err("bdmm_requires_grid_floquet_xy_and_open_z_magnetostatics".into());
+        }
+        if self.normalization != EigenNormalizationIR::UnitL2 {
+            return Err("bdmm_requires_unit_l2_normalization".into());
+        }
+        if !base.enable_exchange || base.enable_demag != self.operator.include_demag
+            || self.damping_policy != EigenDampingPolicyIR::Ignore
+            || !matches!(self.equilibrium, EquilibriumSourceIR::Provided | EquilibriumSourceIR::RelaxedInitialState)
+            || self.elastodynamics.is_some() || self.equilibrium_mechanics.is_some()
+            || self.mechanical_damping_policy.is_some() || base.elastodynamics.is_some()
+            || base.mel_b1.is_some() || base.mel_b2.is_some() || base.mel_uniform_strain.is_some()
+        {
+            return Err("bdmm_requires_conservative_magnetic_exchange_and_matching_demag".into());
+        }
+        if base.frozen_spins.is_some()
+            || base.active_mask.as_ref().is_some_and(|m| m.len() != n || m.iter().any(|v| !v))
+            || base.boundary_geometry.is_some()
+            || base.boundary_correction.as_deref().is_some_and(|v| v != "none")
+            || !base.inter_region_exchange.is_empty()
+            || !base.field_drives.is_empty() || !base.antenna_zeeman_masks.is_empty()
+            || !base.regional_field_drive_bases.is_empty() || !base.mask_field_term_bases.is_empty()
+            || !base.solved_antenna_drive_bases.is_empty() || !base.spin_transport_plans.is_empty()
+            || !base.fdm_gpu_charge_transports.is_empty()
+            || base.current_density.is_some() || base.slonczewski_formula_version.is_some()
+            || base.sot_current_density.is_some() || base.sot_formula_version.is_some()
+            || base.has_oersted_cylinder || base.oersted_field_xyz.is_some()
+            || base.static_external_field_xyz.is_some() || base.temperature.is_some_and(|v| v != 0.0)
+        {
+            return Err("bdmm_requires_fully_active_cells_without_drives_constraints_or_custom_exchange".into());
+        }
+        let nh = match basis.harmonics {
+            Some(m) => 2 * u64::from(m) + 1,
+            None => u64::from(nx),
+        };
+        let nt = basis.thickness_modes.unwrap_or(nz);
+        if nh > u64::from(nx) || nt == 0 || nt > nz {
+            return Err("bdmm_invalid_fourier_or_thickness_basis".into());
+        }
+        let half_dimension = nh * u64::from(nt);
+        if half_dimension * 2 > 512 || self.count == 0 || u64::from(self.count) > half_dimension {
+            return Err("bdmm_reduced_dimension_or_count_out_of_range".into());
+        }
+        if base.region_mask.len() != n || base.initial_magnetization.len() != n
+            || base.region_mask.iter().any(|&r| !base.region_owner.is_empty() && r as usize >= base.region_owner.len())
+        {
+            return Err("bdmm_grid_payload_length_mismatch".into());
+        }
+        if let Some(cert) = &base.grid_certificate {
+            if cert.counts != base.grid.cells || cert.cell_m != base.cell_size || cert.origin_m != base.origin_m {
+                return Err("bdmm_grid_certificate_mismatch".into());
+            }
+            cert.validate_against_masks(base.active_mask.as_deref(), &base.region_mask)?;
+        }
+        let norm = |v: &[f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if base.initial_magnetization.iter().any(|v| {
+            !v.iter().all(|x| x.is_finite()) || (norm(v) - 1.0).abs() > 1.0e-6
+        }) || !base.gyromagnetic_ratio.is_finite() || base.gyromagnetic_ratio <= 0.0
+            || base.external_field.is_some_and(|v| v.iter().any(|x| !x.is_finite()))
+        {
+            return Err("bdmm_invalid_magnetization_or_bias".into());
+        }
+        let mat = &base.material;
+        let scalar_fields = [
+            (&mat.ms_field, mat.saturation_magnetisation, true),
+            (&mat.a_field, mat.exchange_stiffness, false),
+            (&mat.alpha_field, mat.damping, false),
+            (&mat.ku1_field, mat.uniaxial_anisotropy_ku1.unwrap_or(0.0), false),
+        ];
+        for (field, scalar, positive) in scalar_fields {
+            if !scalar.is_finite() || (positive && scalar <= 0.0)
+                || field.as_ref().is_some_and(|v| v.len() != n || v.iter().any(|x| !x.is_finite() || (positive && *x <= 0.0)))
+            {
+                return Err("bdmm_invalid_material_field".into());
+            }
+        }
+        if mat.exchange_stiffness < 0.0
+            || mat.a_field.as_ref().is_some_and(|v| v.iter().any(|x| *x < 0.0))
+        {
+            return Err("bdmm_exchange_stiffness_must_be_nonnegative".into());
+        }
+        if mat.anisotropy_axis.is_some_and(|v| !v.iter().all(|x| x.is_finite()) || norm(&v) <= 0.0)
+            || mat.anisotropy_axis_field.as_ref().is_some_and(|v| v.len() != n || v.iter().any(|x| {
+                !x.iter().all(|a| a.is_finite()) || norm(x) <= 0.0
+            }))
+            || mat.ku2_field.as_ref().is_some_and(|v| v.len() != n || v.iter().any(|x| *x != 0.0))
+            || mat.uniaxial_anisotropy_ku2.is_some_and(|x| x != 0.0)
+            || mat.cubic_anisotropy_kc1.is_some_and(|x| x != 0.0)
+            || mat.cubic_anisotropy_kc2.is_some_and(|x| x != 0.0)
+            || mat.cubic_anisotropy_kc3.is_some_and(|x| x != 0.0)
+            || mat.exchange_face_x_plus.is_some() || mat.exchange_face_y_plus.is_some()
+            || mat.exchange_face_z_plus.is_some()
+        {
+            return Err("bdmm_supports_only_ku1_and_harmonic_exchange".into());
+        }
+        let plus_z = |v: &[f64; 3]| {
+            let length = norm(v);
+            length.is_finite() && length > 0.0 && v[0].abs() <= 1e-12 * length
+                && v[1].abs() <= 1e-12 * length && (v[2] / length - 1.0).abs() <= 1e-12
+        };
+        if base.rotated_interfacial_dmi.is_some() || base.bulk_dmi.is_some()
+            || base.dind_field.is_some() || base.dbulk_field.is_some()
+            || base.dmi_interface_normal.as_ref().is_some_and(|v| !plus_z(v))
+            || base.interfacial_dmi.is_some_and(|x| !x.is_finite())
+            || mat.dmi_vector_field.as_ref().is_some_and(|v| v.len() != n || v.iter().any(|x| {
+                !x.iter().all(|a| a.is_finite()) || x[0] != 0.0 || x[1] != 0.0
+            }))
+        {
+            return Err("bdmm_requires_interfacial_dmi_along_z".into());
+        }
+        let mut interfaces = std::collections::BTreeSet::new();
+        for interface in &self.bdmm_interfaces {
+            if interface.lower.checked_add(1) != Some(interface.upper) || interface.upper >= nz
+                || !interface.j1.is_finite() || !interface.j2.is_finite()
+                || !interfaces.insert(interface.upper)
+            {
+                return Err("bdmm_invalid_or_duplicate_z_interface".into());
+            }
+        }
+        if !base.region_owner.is_empty() {
+            let owner = |i: usize| base.region_owner[base.region_mask[i] as usize];
+            for z in 0..nz as usize {
+                let first = owner(z * nx as usize);
+                if (0..nx as usize).any(|x| owner(z * nx as usize + x) != first) {
+                    return Err("bdmm_requires_one_object_per_z_plane".into());
+                }
+                if z > 0 && first != owner((z - 1) * nx as usize) && !interfaces.contains(&(z as u32)) {
+                    return Err("bdmm_missing_object_interface".into());
+                }
+            }
+        }
+        let valid_k = |k: &[f64; 3]| crate::bdmm_wavevector_in_first_bz(k, nx, base.cell_size);
+        if let Some(k) = &self.k_sampling {
+            if !k.validation_errors("bdmm.k_sampling").is_empty() || k.sample_count_hint() > 1025
+                || !match k {
+                    KSamplingIR::Single { k_vector } => valid_k(k_vector),
+                    KSamplingIR::Path { points, .. } => points.iter().all(|p| valid_k(&p.k_vector)),
+                }
+            {
+                return Err("bdmm_invalid_signed_wavevector_path".into());
+            }
+        }
+        match self.target {
+            EigenTargetIR::Lowest => {}
+            EigenTargetIR::Nearest { frequency_hz } if frequency_hz.is_finite() && frequency_hz >= 0.0 => {}
+            EigenTargetIR::FrequencyWindow { frequency_min_hz, frequency_max_hz }
+                if frequency_min_hz.is_finite() && frequency_max_hz.is_finite()
+                    && frequency_min_hz >= 0.0 && frequency_max_hz > frequency_min_hz => {}
+            _ => return Err("bdmm_invalid_frequency_target".into()),
+        }
+        Ok(())
     }
 }
 

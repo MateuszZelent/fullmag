@@ -19,6 +19,7 @@ from fullmag.runtime.script_builder.statement_ir import (
     StatementMeta,
     StatementNode,
     SurfaceKind,
+    format_compact_roundtrip,
     format_float_roundtrip,
     format_literal,
     format_number,
@@ -39,6 +40,12 @@ def _py_number(value: float) -> str:
 
 def _py_float_roundtrip(value: float) -> str:
     return format_float_roundtrip(value)
+
+
+def _py_lattice_tuple(value: Sequence[float]) -> str:
+    # Rounding either the cell pitch or k can move an exported endpoint
+    # outside the first Brillouin zone.
+    return "(" + ", ".join(format_compact_roundtrip(v) for v in value) + ")"
 
 
 def _py_literal(value: object) -> str:
@@ -697,12 +704,12 @@ def _render_runtime(
             if fdm.default_cell is not None:
                 lines.append(
                     "study.objects.mesh.defaults("
-                    f"cell_size={_py_tuple3(fdm.default_cell)})"
+                    f"cell_size={_py_lattice_tuple(fdm.default_cell)})"
                 )
             if fdm.demag is not None and fdm.demag.common_cell_size is not None:
                 lines.append(
                     "study.universe.mesh("
-                    f"cell_size={_py_tuple3(fdm.demag.common_cell_size)})"
+                    f"cell_size={_py_lattice_tuple(fdm.demag.common_cell_size)})"
                 )
         has_extended_policy = (
             fdm.demag is not None
@@ -715,10 +722,10 @@ def _render_runtime(
         elif fdm.per_magnet or has_extended_policy:
             fdm_kwargs: list[str] = []
             if fdm.default_cell is not None:
-                fdm_kwargs.append(f"default_cell={_py_tuple3(fdm.default_cell)}")
+                fdm_kwargs.append(f"default_cell={_py_lattice_tuple(fdm.default_cell)}")
             if fdm.per_magnet:
                 per_magnet = ", ".join(
-                    f"{_py_repr(name)}: fm.FDMGrid(cell={_py_tuple3(grid.cell)})"
+                    f"{_py_repr(name)}: fm.FDMGrid(cell={_py_lattice_tuple(grid.cell)})"
                     for name, grid in sorted(fdm.per_magnet.items())
                 )
                 fdm_kwargs.append(f"per_magnet={{{per_magnet}}}")
@@ -759,7 +766,7 @@ def _render_runtime(
             lines.append(f"{_surface_call(surface, 'fdm')}({', '.join(fdm_kwargs)})")
         elif fdm.default_cell is not None:
             lines.append(
-                f"{_surface_call(surface, 'cell')}({_py_number(fdm.default_cell[0])}, {_py_number(fdm.default_cell[1])}, {_py_number(fdm.default_cell[2])})"
+                f"{_surface_call(surface, 'cell')}{_py_lattice_tuple(fdm.default_cell)}"
             )
             if fdm.boundary_correction is not None:
                 lines.append(
@@ -781,7 +788,7 @@ def _render_runtime(
                 universe_kwargs.append(f"mode={_py_repr(mode)}")
             size = _optional_vec3(universe.get("size"))
             if size is not None:
-                universe_kwargs.append(f"size={_py_tuple3(size)}")
+                universe_kwargs.append(f"size={_py_lattice_tuple(size)}")
             center = _optional_vec3(universe.get("center"))
             if center is not None:
                 universe_kwargs.append(f"center={_py_tuple3(center)}")

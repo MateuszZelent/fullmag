@@ -54,6 +54,29 @@ function activeLaneSnapshot({
 }
 
 describe("StudyStageAuthoringModel", () => {
+  it("round-trips the BDMM basis and validates its execution constraints", () => {
+    const draft = {
+      ...createDefaultStudyStageDraft("eigenmodes", 0),
+      operator: "bdmm", bdmmHarmonics: "0", bdmmThicknessModes: "3",
+      bc: "floquet", includeDemag: true, dampingPolicy: "ignore",
+      magnetostaticBc: "open", equilibriumSource: "provided",
+    };
+    expect(validateStudyStageDraft(draft)).toEqual([]);
+    const stage = studyStageDraftToSceneStage(draft);
+    expect(stage).toMatchObject({ eigen_operator: "bdmm", bdmm_harmonics: 0,
+      bdmm_thickness_modes: 3, eigen_spin_wave_bc: "floquet" });
+    const hydrated = createStudyStageDraft(stage, 0);
+    expect(hydrated).toMatchObject({ operator: "bdmm", bdmmHarmonics: "0",
+      bdmmThicknessModes: "3", bc: "floquet" });
+    expect(studyStageDraftToSceneStage({ ...draft, bdmmHarmonics: "", bdmmThicknessModes: "" }))
+      .toMatchObject({ bdmm_harmonics: null, bdmm_thickness_modes: null });
+    expect(validateStudyStageDraft({ ...draft, bdmmThicknessModes: "0" }).some((issue) => issue.message.includes("BDMM thickness"))).toBe(true);
+    const cpu = { backend: "fdm", device: "cpu", mode: "strict", precision: "double", demagEnabled: false };
+    expect(validateStudyStageDraft({ ...draft, target: "nearest", targetFrequency: "0", includeDemag: false }, cpu)).toEqual([]);
+    expect(validateStudyStageDraft(draft, cpu).some(issue => issue.message.includes("demagnetization"))).toBe(true);
+    expect(validateStudyStageDraft(draft, { backend: "fdm", device: "gpu", mode: "strict", precision: "double" })
+      .some((issue) => issue.message.includes("FDM CPU"))).toBe(true);
+  });
   it.each([
     ["cpu", "double", "strict"],
     ["gpu", "single", "extended"],

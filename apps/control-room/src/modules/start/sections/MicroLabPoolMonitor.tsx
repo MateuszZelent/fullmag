@@ -290,6 +290,9 @@ export function MicroLabPoolShardInspector({
           </div>
 
           <div className="fm-inspector__identity" data-slot="inspector-identity">
+            <span aria-hidden="true" className="fm-inspector__identity-icon">
+              <Layers size={15} />
+            </span>
             <div className="fm-inspector__identity-copy">
               <h2 className="fm-inspector__title">{shard.label}</h2>
               <div className="fm-inspector__subtitle">
@@ -298,17 +301,20 @@ export function MicroLabPoolShardInspector({
                 </span>
               </div>
             </div>
-            <Badge
-              variant={
+            <span
+              className="fm-inspector-state-pill"
+              data-slot="inspector-state-pill"
+              data-tone={
                 shard.status === "failed"
-                  ? "danger"
+                  ? "err"
                   : shard.status === "completed"
-                    ? "success"
-                    : "accent"
+                    ? "ok"
+                    : "info"
               }
             >
-              {shard.status}
-            </Badge>
+              <span aria-hidden="true" className="fm-inspector-state-pill__dot" />
+              <span>{shard.status}</span>
+            </span>
           </div>
         </div>
 

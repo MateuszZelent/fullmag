@@ -74,6 +74,23 @@ fn open_project_json(path: String) -> PyResult<String> {
     .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+/// Short-lived parameter trials use the same validated plan as archived studies.
+#[pyfunction]
+#[pyo3(signature = (ir_json, k_min=None, k_max=None))]
+fn solve_bdmm_json(
+    py: Python<'_>, ir_json: &str, k_min: Option<f64>, k_max: Option<f64>,
+) -> PyResult<String> {
+    let problem: ProblemIR = serde_json::from_str(ir_json)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let window = match (k_min, k_max) {
+        (None, None) => None,
+        (Some(lo), Some(hi)) => Some([lo, hi]),
+        _ => return Err(PyValueError::new_err("BDMM requires both wavevector bounds")),
+    };
+    py.detach(move || fullmag_runner::solve_bdmm_spectrum_json(&problem, window))
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 /// Run a ProblemIR JSON through the reference runner with owned project storage.
 #[pyfunction]
 #[pyo3(signature = (
@@ -499,6 +516,7 @@ fn fullmag_py_core(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()
     module.add_function(wrap_pyfunction!(validate_ir_json, module)?)?;
     module.add_function(wrap_pyfunction!(validate_mesh_ir_json, module)?)?;
     module.add_function(wrap_pyfunction!(open_project_json, module)?)?;
+    module.add_function(wrap_pyfunction!(solve_bdmm_json, module)?)?;
     module.add_function(wrap_pyfunction!(run_problem_json, module)?)?;
     module.add_function(wrap_pyfunction!(sample_preset_texture_v2_json, module)?)?;
     module.add_function(wrap_pyfunction!(resample_fem_to_fdm_grid_json, module)?)?;
