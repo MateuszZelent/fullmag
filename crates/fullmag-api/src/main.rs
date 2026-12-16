@@ -8676,6 +8676,43 @@ mod live_publisher_epoch_tests {
         .await
     }
 
+    async fn publish_scoped(
+        state: &Arc<AppState>,
+        path: &str,
+        frame: serde_json::Value,
+    ) -> serde_json::Value {
+        use crate::router_v2::middleware::session_scope;
+        use tower::ServiceExt;
+
+        let scope = {
+            let current = state.current_live_state.read().await;
+            current_live_publisher_scope_header(state, current.as_ref().unwrap())
+        };
+        let app = Router::new()
+            .route("/snapshot", post(sync_current_live_snapshot))
+            .route("/session", post(sync_current_live_session_frame))
+            .route_layer(axum::middleware::from_fn(
+                session_scope::session_scope_middleware,
+            ))
+            .with_state(state.clone());
+        let response = app
+            .oneshot(
+                axum::http::Request::post(path)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope)
+                    .body(axum::body::Body::from(serde_json::to_vec(&frame).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{bytes:?}");
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     #[tokio::test]
     async fn desktop_compute_gate_invalidates_solver_only_on_lifecycle_change() {
         let state = crate::router_v2::tests::test_app_state();
@@ -8683,24 +8720,12 @@ mod live_publisher_epoch_tests {
         let _ = publish(&state, id, false).await.unwrap();
         let mut events = state.current_live_realtime_events.subscribe();
         for changed in [true, false] {
-            let Json(ack) = sync_current_live_frame_update(
+            let ack = publish_scoped(
                 &state,
-                CurrentLiveSyncKind::Session,
-                id,
-                false,
-                false,
-                false,
-                false,
-                None,
-                false,
-                false,
-                |snapshot| {
-                    snapshot.session.status = "waiting_for_compute".to_string();
-                    Ok(true)
-                },
+                "/session",
+                json!({"session_id": id, "session_status": "waiting_for_compute"}),
             )
-            .await
-            .unwrap();
+            .await;
             let mut observed = Vec::new();
             while let Ok(event) = events.try_recv() {
                 let event: LiveRealtimeServerEvent = serde_json::from_str(&event.json).unwrap();
@@ -8729,9 +8754,20 @@ mod live_publisher_epoch_tests {
     #[tokio::test]
     async fn first_accepted_publisher_frame_allocates_epoch_once() {
         let state = crate::router_v2::tests::test_app_state();
-        assert!(publish(&state, "publisher-session", false).await.is_ok());
+        let Json(first) = publish(&state, "publisher-session", false).await.unwrap();
         assert_eq!(state.current_live_session_epoch.load(Ordering::Acquire), 1);
-        assert!(publish(&state, "publisher-session", false).await.is_ok());
+        let unscoped = publish(&state, "publisher-session", false)
+            .await
+            .unwrap_err();
+        assert_eq!(unscoped.status, StatusCode::CONFLICT);
+        assert_eq!(unscoped.message, "current_live_publisher_scope_required");
+        let next = publish_scoped(
+            &state,
+            "/snapshot",
+            json!({"session_id": "publisher-session"}),
+        )
+        .await;
+        assert_eq!(next["session_scope"], first["session_scope"]);
         assert_eq!(state.current_live_session_epoch.load(Ordering::Acquire), 1);
         assert!(publish(&state, "foreign-session", false).await.is_err());
         assert_eq!(state.current_live_session_epoch.load(Ordering::Acquire), 1);
