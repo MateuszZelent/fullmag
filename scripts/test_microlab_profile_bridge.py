@@ -1,5 +1,6 @@
 """The local Docker relay never publishes a network port or logs its payload."""
 from pathlib import Path
+import errno
 import json
 import os
 import socket
@@ -15,6 +16,29 @@ import microlab_device as device
 
 
 class BridgeTest(unittest.TestCase):
+    def test_wsl_retries_only_an_unrecognized_executable_with_the_same_pipes(self):
+        import microlab_profile_bridge as bridge
+
+        shell = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+        start = mock.Mock(side_effect=[OSError(errno.ENOEXEC, "not recognized"), "started"])
+        pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "close_fds": True}
+        with mock.patch.object(bridge, "_wsl_interop_available", return_value=True):
+            self.assertEqual(bridge.launch_profile(start, shell, **pipes), "started")
+        direct, retry = start.call_args_list
+        self.assertEqual(direct.kwargs, pipes)
+        self.assertEqual(retry.kwargs, {**pipes, "executable": "/init"})
+        self.assertEqual(retry.args[0], [str(shell), str(shell), shell.name, *direct.args[0][1:]])
+
+    def test_does_not_retry_on_denied_access_or_without_wsl_interop(self):
+        import microlab_profile_bridge as bridge
+
+        for code, available in [(errno.EACCES, True), (errno.ENOEXEC, False)]:
+            start = mock.Mock(side_effect=OSError(code, "unavailable"))
+            with mock.patch.object(bridge, "_wsl_interop_available", return_value=available):
+                with self.assertRaises(OSError):
+                    bridge.launch_profile(start, device._powershell())
+            start.assert_called_once()
+
     def test_selects_verified_gui_before_opening_any_profile(self):
         with mock.patch.object(device, "_powershell", return_value=Path(sys.executable)), \
              mock.patch.object(device, "_verified_group", side_effect=device.DeviceError), \

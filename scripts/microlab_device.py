@@ -25,9 +25,9 @@ def _powershell():
 
 
 def _forget_profile(shell):
-    from microlab_profile_bridge import powershell_command
-    result = subprocess.run(
-        powershell_command(shell), input=b'{"op":"forget"}\n', stdout=subprocess.PIPE,
+    from microlab_profile_bridge import launch_profile
+    result = launch_profile(
+        subprocess.run, shell, input=b'{"op":"forget"}\n', stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, timeout=12,
     )
     if result.returncode or json.loads(result.stdout).get("saved") is not False:

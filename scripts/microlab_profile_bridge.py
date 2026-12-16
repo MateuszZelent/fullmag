@@ -5,6 +5,7 @@ The helper exits on the API's exit or on either end of the pipe closing.
 """
 from __future__ import annotations
 
+import errno
 import inspect
 import os
 from pathlib import Path
@@ -95,9 +96,26 @@ def serve(directory="/dev/shm", pid=None, port=None):
     return 0
 
 
-def powershell_command(shell):
-    script = Path(__file__).with_name("microlab_profile.ps1").read_text(encoding="utf-8")
-    return [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
+def _wsl_interop_available(shell):
+    endpoint = os.environ.get("WSL_INTEROP")
+    init = Path("/init")
+    return (os.name == "posix" and bool(endpoint) and Path(endpoint).is_socket()
+            and Path(shell) == Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+            and init.is_file() and not init.is_symlink() and os.access(init, os.X_OK))
+
+
+def launch_profile(launch, shell, *, script=None, **options):
+    if script is None:
+        script = Path(__file__).with_name("microlab_profile.ps1").read_text(encoding="utf-8")
+    args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
+    try:
+        return launch([str(shell), *args], **options)
+    except OSError as error:
+        if error.errno != errno.ENOEXEC or not _wsl_interop_available(shell):
+            raise
+    # A WSL session can keep its interop socket after losing the binfmt
+    # registration. Supply the original argv to WSL's interpreter directly.
+    return launch([str(shell), str(shell), Path(shell).name, *args], executable="/init", **options)
 
 
 def connect(group, shell):
@@ -111,7 +129,7 @@ def connect(group, shell):
     if type(group.port) is not int or not 1 <= group.port <= 65535:
         raise RuntimeError("The local API profile port is unavailable")
     program = inspect.getsource(serve) + f"\nraise SystemExit(serve(port={group.port}))\n"
-    host = subprocess.Popen(powershell_command(shell), stdin=subprocess.PIPE, stdout=subprocess.PIPE, **options)
+    host = launch_profile(subprocess.Popen, shell, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **options)
     try:
         relay = subprocess.Popen(
             docker_argv("exec", "-i", group.backend_id, "/usr/local/bin/python3", "-I", "-B", "-c", program),

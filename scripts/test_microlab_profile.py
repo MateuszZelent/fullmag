@@ -8,6 +8,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import microlab_device as device
+from microlab_profile_bridge import launch_profile
 
 
 @unittest.skipUnless(device._powershell().is_file(), "needs Windows or WSL with PowerShell")
@@ -27,9 +28,8 @@ if ([IO.Directory]::Exists($dir)) { [IO.Directory]::Delete($dir) }
 
     @staticmethod
     def run_ps(script, data=b""):
-        return subprocess.run([str(device._powershell()), "-NoProfile", "-NonInteractive",
-                               "-Command", script], input=data, capture_output=True,
-                              timeout=15, check=True).stdout
+        return launch_profile(subprocess.run, device._powershell(), script=script,
+                              input=data, capture_output=True, timeout=15, check=True).stdout
 
     def request(self, *commands):
         data = b"".join(json.dumps(c).encode() + b"\n" for c in commands)
