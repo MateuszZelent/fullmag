@@ -2,11 +2,12 @@
 
 Stan wejściowy z 15 grudnia 2026 r. obejmuje commit `b2ff3839a2522ba3a1b2bde164db0c31e5aaa46d` z czystego `master`. Numery wierszy w diagnozie odnoszą się do tej wersji. Wyniki po zmianach podano osobno na końcu. Ten dokument jest wewnętrznym raportem. Wspólną definicję modelu zawiera [nota 0700](../physics/0700-shared-magnetoelastic-semantics.md).
 
-**Aktualizacja z 16 grudnia 2026 r.** Punkty 15.5 i 15.6 korygują
+**Aktualizacja z 16 grudnia 2026 r.** Punkty 15.5–15.7 korygują
 wcześniejszą ocenę G1. Wśród 736 zapisów odnaleziono 220 z błędem czasu
 lub wyniku i dwie przerwane próby. Przeliczono wszystkie 240 różnych par
 wejścia i czasu końcowego. W punkcie 15.6 podano, które wyniki zastąpić
-i jak sprawdzić nowe archiwum.
+i jak sprawdzić nowe archiwum. Punkt 15.7 rozszerza wykaz o kontrolę
+liczników relaksacji i opisuje wybór kroku pod obciążeniem.
 
 ## 1. Co może zmienić wynik eksperymentu
 
@@ -698,3 +699,66 @@ W osobnych próbach HPC zastosowano jednorodną magnetyzację w równowadze,
 magnetyzacji w każdej zapisanej klatce oraz zgodność danych mechanicznych
 z próbami referencyjnymi i CUDA. Nie oznacza to obsługi modelu bez magnesu
 przez ścieżkę HPC.
+
+### 15.7. Weryfikacja statycznej relaksacji pod obciążeniem
+
+**Korekta zakresu.** W zestawieniu z punktu 15.6 sprawdzano licznik
+dla dynamiki. Po sprawdzeniu wszystkich 719 zakończonych archiwów do 227
+błędnych liczników doszły 24 statyczne przypadki FDM i 21 statycznych
+przypadków FEM. W tych ostatnich potwierdzenie zbieżności w kroku zerowym
+dopisano jako następny wiersz z tym samym indeksem do CSV i tabeli Zarr.
+Spośród 45 dodatkowych przypadków 12 archiwów FDM CPU nie było wcześniej
+ujętych w wykazie korekt. Zaktualizowany wykaz obejmuje **476 archiwów
+ze 131 wejść**. Obejmuje on 220 błędów czasu lub wyniku, 2 przerwane
+próby, 33 pozostałe błędy licznika i 221 pozostałych błędów metadanych.
+Pierwsze 222 archiwa zachowują najwyższy priorytet. Wykaz 464 archiwów
+opisuje wcześniejszy etap analizy.
+
+**Powtarzalność.** Wersję `abc7e9968e5e5c4d2419bf9c155b99a95fcc5791`
+sprawdzono na 240 wejściach, 42 przypadkach granicy materiałów i 45
+powtórzeniach statycznych FDM. W ośmiu powtórzeniach CUDA brakowało
+32 zapisów pól. Wersja `8552a736056e08dc9146efb2b17646ba27813e10`
+zapisała wszystkie 796 żądanych próbek pól w 116 obliczeniach statycznych
+i 45 powtórzeniach. W każdej próbie wymagane indeksy wynikają z liczby
+zaakceptowanych kroków. Przy tym samym pakiecie CUDA osiągała zbieżność
+po 0, 1 lub 2 krokach. Maksymalny moment w 51 obliczeniach sześcianu FDM
+wyniósł 3,226 × 10⁻¹² A/m. W sześciu przypadkach równowagi FEM
+zapisano po jednym wierszu w kroku zerowym i zero zaakceptowanych kroków.
+Osobna obserwacja końcowa zachowuje diagnostykę zbieżności.
+
+**Ujawniony błąd P1.** Osiowy stan równowagi nie wymusza sprawdzenia
+kroku próbnego. Dlatego w 32 dodatkowych próbach zmieniono kierunek
+początkowy na `(0.8, 0.6, 0)`. Pozostały te same stałe materiałowe,
+bok 40 nm i naprężenie `diag(a, −a/2, −a/2)` dla obu znaków 1,613 MPa.
+Przy ujemnej wartości a pochodna energii wewnętrznej po kącie w płaszczyźnie
+xy wynosi +18,228672 J/m³ na radian, a pochodna potencjału z pracą
+obciążenia wynosi −51,452928 J/m³ na radian. Druga wartość odpowiada
+momentowi 292,463851 A/m. W FDM porównywano energie wewnętrzne, choć
+kierunek kroku wynikał z równowagi pod obciążeniem. Dla ujemnego a
+CUDA odrzuciła krok w ośmiu próbach. PG-BB wyczerpał 20 redukcji kroku,
+a nieliniowy gradient sprzężony 30. FDM CPU przyjął większy krok, przy
+którym obie energie zmalały. W ośmiu próbach CPU zapisał tylko krok
+końcowy mimo zlecenia zapisu co krok.
+
+W FEM CPU i GPU przy ujemnym a po pierwszym kroku energia wewnętrzna
+wzrosła o około 0,00533 J/m³, a potencjał zmalał o 0,01505 J/m³.
+Dwa wyniki FEM GPU odrzucił walidator wymagający PG-BB. Sprawdzono
+osobno właściwy identyfikator NCG i maski wykonanych operatorów GPU.
+Niezmienione dane wejściowe, odmowy i wyniki zawiera zbiór
+`magnetoelastic-pr824-8552a736056e` z raportem `weryfikacja.mdx`.
+SHA-256 jego manifestu to
+`a1b36b1659f054c038cdfa77597d719e92969eb0db0c36e5539f01abf82060a2`.
+
+**Plan naprawy i sprawdzenia**
+
+1. Zastosować [potencjał z pracą obciążenia](../physics/0710-fdm-magnetoelastic-small-strain.md)
+   przy wyborze kroku FDM. Zachować energię wewnętrzną w `E_total`.
+   Sprawdzić znak pracy, ścinanie i siły na stopniach swobody siatki.
+2. Zapisywać stan początkowy i wymagane kroki pośrednie na CPU.
+   Wykluczyć próby odrzucone oraz powielone zakończenie etapu.
+3. Weryfikować algorytm i jego własne operatory dla każdej próby GPU.
+   Zachować odmowę przy rozbieżności algorytmu lub przełączeniu na CPU.
+4. Przeliczyć przypadki z obu znakami obciążenia, porównać kroki
+   pośrednie z osobno zakończonymi próbami i ponowić kontrole zegara,
+   pól, licznika oraz granicy materiałów. Każde porównanie wymaga
+   identyfikacji wykonanego pakietu i archiwum wejść.
