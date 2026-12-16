@@ -5664,22 +5664,29 @@ pub(crate) async fn publish_current_live_realtime_batch_changed(
     .await
 }
 
-pub(crate) async fn publish_current_live_realtime_batch_changed_since(
-    state: &AppState,
+fn current_live_frame_changes(
     realtime_state: &CurrentLiveRealtimeState,
     previous_revisions: Option<&RealtimeResourceRevisionMap>,
-    coalesced: bool,
-    window_ms: u32,
-) -> Result<(), ApiError> {
-    publish_current_live_realtime_resource_changes(
-        state,
-        realtime_state.session_id.clone(),
-        realtime_state.run_id.clone(),
-        current_live_realtime_changes_since(realtime_state, previous_revisions),
-        coalesced,
-        window_ms,
-    )
-    .await
+    previous: Option<&SessionStateResponse>,
+    next: &SessionStateResponse,
+) -> Vec<RealtimeResourceChange> {
+    let mut changes = current_live_realtime_changes_since(realtime_state, previous_revisions);
+    // Materializing a script can enable Compute without changing the command
+    // ledger or the stage list. Notify the same resource that the toolbar reads.
+    if previous.is_some_and(|prior| {
+        effective_runtime_status_code(prior) != effective_runtime_status_code(next)
+    }) {
+        changes.push(RealtimeResourceChange {
+            resource: RealtimeResourceName::Simulation,
+            resource_id: Some("solver-status".to_string()),
+            revision: next.state_version,
+            quantity_ids: Vec::new(),
+            broad: false,
+            domain_generation_id: None,
+            recommended_fetch: Some("/v2/sessions/current/simulation/solver/status".to_string()),
+        });
+    }
+    changes
 }
 
 pub(crate) async fn publish_current_live_realtime_resource_changes(
@@ -8670,6 +8677,56 @@ mod live_publisher_epoch_tests {
     }
 
     #[tokio::test]
+    async fn desktop_compute_gate_invalidates_solver_only_on_lifecycle_change() {
+        let state = crate::router_v2::tests::test_app_state();
+        let id = "desktop-waiting";
+        let _ = publish(&state, id, false).await.unwrap();
+        let mut events = state.current_live_realtime_events.subscribe();
+        for changed in [true, false] {
+            let Json(ack) = sync_current_live_frame_update(
+                &state,
+                CurrentLiveSyncKind::Session,
+                id,
+                false,
+                false,
+                false,
+                false,
+                None,
+                false,
+                false,
+                |snapshot| {
+                    snapshot.session.status = "waiting_for_compute".to_string();
+                    Ok(true)
+                },
+            )
+            .await
+            .unwrap();
+            let mut observed = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                let event: LiveRealtimeServerEvent = serde_json::from_str(&event.json).unwrap();
+                if let LiveRealtimeServerEvent::ResourceBatchChanged { payload, .. } = event {
+                    for change in payload.changes {
+                        if change.resource_id.as_deref() == Some("solver-status") {
+                            assert!(matches!(change.resource, RealtimeResourceName::Simulation));
+                            assert!(!payload.coalesced);
+                            assert_eq!(
+                                change.recommended_fetch.as_deref(),
+                                Some("/v2/sessions/current/simulation/solver/status")
+                            );
+                            observed.push(change.revision);
+                        }
+                    }
+                }
+            }
+            if changed {
+                assert_eq!(observed, [ack["revision"].as_u64().unwrap()]);
+            } else {
+                assert!(observed.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn first_accepted_publisher_frame_allocates_epoch_once() {
         let state = crate::router_v2::tests::test_app_state();
         assert!(publish(&state, "publisher-session", false).await.is_ok());
@@ -8940,6 +8997,12 @@ where
     );
     let realtime_state =
         current_live_realtime_state_from_snapshot(&state, &next, display_selection.revision).await;
+    let frame_changes = current_live_frame_changes(
+        &realtime_state,
+        previous_revisions.as_ref(),
+        previous_snapshot.as_ref(),
+        &next,
+    );
     let scalar_sample =
         if has_scalar_row_update
             && !has_nonphysical_latest_step(&next)
@@ -9028,16 +9091,17 @@ where
             state.as_ref(),
             realtime_state.session_id.clone(),
             realtime_state.run_id.clone(),
-            current_live_realtime_changes_since(&realtime_state, previous_revisions.as_ref()),
+            frame_changes,
             false,
             0,
         )
         .await?;
     } else {
-        publish_current_live_realtime_batch_changed_since(
-            &state,
-            &realtime_state,
-            previous_revisions.as_ref(),
+        publish_current_live_realtime_resource_changes(
+            state.as_ref(),
+            realtime_state.session_id,
+            realtime_state.run_id,
+            frame_changes,
             true,
             CURRENT_LIVE_REALTIME_COALESCE_WINDOW_MS,
         )
