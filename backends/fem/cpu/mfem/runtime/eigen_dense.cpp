@@ -56,7 +56,9 @@ CachedCusolverRegistry &cached_cusolver_registry() {
     return *registry;
 }
 
-void teardown_cached_cusolver_handles() noexcept {
+} // namespace
+
+void finalize_dense_eigen_runtime() noexcept {
     auto &registry = cached_cusolver_registry();
     std::vector<std::pair<int, std::shared_ptr<CachedCusolverDeviceSlot>>> drained;
     {
@@ -92,6 +94,8 @@ void teardown_cached_cusolver_handles() noexcept {
     }
 }
 
+namespace {
+
 class CusolverDnHandleLease {
 public:
     CusolverDnHandleLease() = default;
@@ -110,7 +114,7 @@ public:
     cusolverStatus_t acquire(int device) {
         static std::once_flag register_atexit_once;
         std::call_once(register_atexit_once, [] {
-            (void)std::atexit(teardown_cached_cusolver_handles);
+            (void)std::atexit(finalize_dense_eigen_runtime);
         });
         auto &registry = cached_cusolver_registry();
         std::shared_ptr<CachedCusolverDeviceSlot> slot;
@@ -340,12 +344,8 @@ int solve_dense_generalized_eigenproblem(fullmag_fem_eigen_dense_desc *desc) {
     return FULLMAG_FEM_ERR_UNAVAILABLE;
 }
 
-#endif
+void finalize_dense_eigen_runtime() noexcept {}
 
-void finalize_dense_eigen_runtime() noexcept {
-#if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_CUSOLVER
-    teardown_cached_cusolver_handles();
 #endif
-}
 
 } // namespace fullmag::fem
