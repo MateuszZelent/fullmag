@@ -842,6 +842,7 @@ jobs:
           cargo test --locked -p fullmag-runner --lib cuda_wait_mode_provenance_tests -- --nocapture
           cargo test --locked -p fullmag-runner --lib fdm_gpu_execution_receipt_contract_tests -- --nocapture
           cargo test -p fullmag-runner --lib fem_gpu_execution_receipt_contract_tests
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib dispatch::tests::fem_gpu_requires_device_poisson_only_for_demag_models -- --exact
           cargo test -p fullmag-session --lib host_resource_ledger
           cargo test --locked -p fullmag-session --lib slurm_allocation
           cargo test -p fullmag-runtime-control --lib compute_node_probe

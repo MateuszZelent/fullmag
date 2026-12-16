@@ -1220,7 +1220,7 @@ fn resolve_fem_engine_with_availability(
                     })
                 }
             } else if !availability.native_fem_gpu_full_demag_available
-                && fem_policy_requires_gpu(policy)
+                && crate::solver_runtime::selection::fem_problem_uses_demag(problem)
             {
                 Err(RunError {
                     message: format!(
@@ -7588,6 +7588,43 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn fem_gpu_requires_device_poisson_only_for_demag_models() {
+        use crate::solver_runtime::{engine, fem_selection};
+        use fullmag_ir::{EnergyTermIR, RequestedFemDemagIR};
+
+        let mut problem = fem_policy_problem();
+        problem.validation_profile.execution_mode = fullmag_ir::ExecutionMode::Strict;
+        problem.energy_terms = vec![EnergyTermIR::Exchange];
+        let mut gpu = native_fem_availability_for_test(true, true, "CUDA without device hypre");
+        gpu.native_fem_gpu_full_demag_available = false;
+        gpu.hypre_gpu_available = false;
+
+        let selected = resolve_fem_engine_with_availability(&problem, "gpu", true, 1, &gpu)
+            .expect("an exchange-only model does not require the Poisson solver");
+        assert_eq!(selected.engine, FemEngine::NativeGpu);
+        assert!(selected.fallback.is_none());
+        let retained =
+            fem_selection::resolve_fem_engine_with_availability(&problem, "gpu", true, 1, &gpu)
+                .expect("both resolvers must admit the same exchange-only request");
+        assert_eq!(retained.engine, engine::FemEngine::NativeGpu);
+        assert!(retained.fallback.is_none());
+
+        problem.energy_terms.push(EnergyTermIR::Demag {
+            realization: RequestedFemDemagIR::Auto,
+        });
+        let error = resolve_fem_engine_with_availability(&problem, "gpu", true, 1, &gpu)
+            .expect_err("strict demag requires device hypre");
+        let retained_error =
+            fem_selection::resolve_fem_engine_with_availability(&problem, "gpu", true, 1, &gpu)
+                .expect_err("the retained resolver must reject the same demag request");
+        for error in [error, retained_error] {
+            assert!(error
+                .message
+                .contains("native_fem_gpu_full_demag_unavailable"));
+        }
     }
 
     #[test]

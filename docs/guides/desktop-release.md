@@ -16,11 +16,15 @@ Both editions include the **FDM CPU reference solver** in double precision and
 a private Python interpreter for local studies. The CUDA edition adds FDM GPU
 and experimental native FEM CPU and GPU solvers. It includes Gmsh, the
 Python meshing dependencies and CUDA runtime libraries. GPU execution requires
-a compatible NVIDIA driver and a GPU with compute capability 8.0 or later. Run `bin/fullmag runtime doctor` to check
-the engines on this computer. On Windows use `bin\fullmag.exe runtime doctor`.
+a compatible NVIDIA driver and a GPU with compute capability 8.0 or later.
+Run `bin/fullmag runtime doctor` to check the engines on this computer.
+On Windows use `bin\fullmag.exe runtime doctor`.
 
 The desktop FEM build uses serial MFEM and hypre, with cuDSS for supported
-GPU solves. MPI, parallel hypre, libCEED, oneMKL and SLEPc are unavailable.
+GPU solves. **FEM GPU models with a demagnetizing field require a separate
+build with MPI and GPU-enabled hypre.** Fullmag rejects these requests in
+this edition. FDM GPU uses its own FFT solver for the demagnetizing field.
+MPI, parallel hypre, libCEED, oneMKL and SLEPc are unavailable.
 The Windows build runs the native C++ loops without OpenMP. Features that use
 a managed compute service require a separate service configuration.
 

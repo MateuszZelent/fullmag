@@ -57,7 +57,9 @@ Sprawdź też otwarcie okna, uruchomienie skryptu, wynik i zamknięcie API.
 Do dowodów wykonania na GPU dołącz ślad kerneli z Nsight Systems dla
 procesu solvera, model karty, wersję sterownika oraz ścieżki i sumy
 załadowanych bibliotek. Sam wynik `runtime doctor` opisuje dostępność.
-Próbki obejmują krótką relaksację FDM i dynamikę FEM na ustalonej siatce.
+Próbki obejmują krótką relaksację FDM z polem odmagnesowania i dynamikę
+FEM bez tego pola na ustalonej siatce. [Warunki wyboru FEM na GPU](../specs/capability-matrix-v0.md#fem-gpu-selection-for-models-without-demagnetization)
+rozróżniają dostępność CUDA i dostępność solvera Poissona na urządzeniu.
 Szczegóły ograniczeń tej edycji opisuje instrukcja w paczce.
 
 ## Publikacja
