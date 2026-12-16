@@ -73,6 +73,24 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertTrue((lib / "libcudart_static.a").is_file())
         self.assertFalse((lib / "libcublas_static.a").exists())
 
+    def test_device_poisson_pairs_cuda_hypre_with_mpi_mfem(self):
+        for mpi in (False, True):
+            with self.subTest(mpi=mpi):
+                flags = self.native["hypre_flags"](self.work, mpi=mpi)
+                mfem = self.native["mfem_flags"](self.work, mpi=mpi)
+                setting = "ON" if mpi else "OFF"
+                self.assertIn(f"-DHYPRE_ENABLE_MPI={setting}", flags)
+                self.assertIn(f"-DHYPRE_ENABLE_CUDA={setting}", flags)
+                self.assertIn(f"-DMFEM_USE_MPI={setting}", mfem)
+                self.assertIn("-DMFEM_USE_CUDA=ON", mfem)
+                self.assertEqual("-DHYPRE_DIR=" + (self.work / "hypre").as_posix() in mfem, mpi)
+        action = yaml.safe_load((ROOT / ".github/actions/desktop-native/action.yml").read_text())
+        steps = action["runs"]["steps"]
+        stages = {s.get("id"): i for i, s in enumerate(steps) if s.get("id")}
+        self.assertLess(stages["hypre"], stages["mfem"])
+        for key in ("hypre", "mfem"):
+            self.assertIn("env.DESKTOP_MPI", steps[stages[key]]["with"]["key"])
+
     def test_driverless_build_keeps_production_transport_sources(self):
         flags = self.native["fullmag_flags"](self.work)
         self.assertIn("-DFULLMAG_FEM_BUILD_TESTS=OFF", flags)

@@ -18,7 +18,7 @@ gh workflow run release.yml --ref master -f solver_profile=native -f platform=bo
 |---|---|
 | `native` | Tauri z FDM i FEM na CPU oraz GPU, bibliotekami CUDA i narzędziami do tworzenia siatki |
 | `reference` | Tauri z referencyjnym FDM na CPU |
-| `native-check` | Kontrola kompilacji bibliotek C++ i CUDA bez pakowania aplikacji |
+| `native-check` | Próba kompilacji bibliotek C++ i CUDA z MPI oraz hypre na GPU, bez pakowania aplikacji |
 
 `platform=linux` i `platform=windows` skracają diagnostykę do jednego
 systemu. Wymagają `publish=false`, podobnie jak `native-check`.

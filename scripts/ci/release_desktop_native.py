@@ -29,6 +29,7 @@ COMPONENTS = (
 # sm_80 SASS also runs on sm_86 and sm_89. Retain PTX for later devices.
 ARCH = "80"
 WINDOWS = sys.platform == "win32"
+DEVICE_POISSON = os.environ.get("DESKTOP_MPI") == "1"
 MFEM_REF = "d964264cdb9a13e94a201b6c236c7721e0c8765f"
 
 
@@ -134,12 +135,43 @@ def install_cudss(work):
         unpack_cuda(archive, work / "cudss", info["sha256"])
 
 
+def prepare_mpi_sdk(work):
+    # The pinned MS-MPI SDK is an administrative extraction for this hosted
+    # build only. Its import library is not the redistributable runtime.
+    if not WINDOWS or not DEVICE_POISSON:
+        return
+    msi = work / "msmpisdk.msi"
+    download("https://download.microsoft.com/download/7/2/7/72731ebb-b63c-4170-ade7-836966263a8f/msmpisdk.msi", msi)
+    with msi.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha512").hexdigest()
+    if digest != ("5083f186b463895e804ae73bb36a16f7d5706340a6dc929c0c511b510ad80bd8"
+                  "9d97bdde58d2dd836ebab032258c262f0601a9950f9f26f7c05f9b9ea0073cd0"):
+        raise ValueError("Unexpected Microsoft MPI SDK digest")
+    dest = work / "msmpi"
+    subprocess.run(["msiexec.exe", "/a", msi, "/qn", f"TARGETDIR={dest}"], check=True, timeout=120)
+    root = dest / "PFiles/Microsoft SDKs/MPI"
+    if not (root / "Include/mpi.h").is_file() or not (root / "Lib/x64/msmpi.lib").is_file():
+        raise ValueError("Microsoft MPI SDK does not have the expected x64 layout")
+
+
+def mpi_flags():
+    if not DEVICE_POISSON:
+        return []
+    flags = ["-DMPI_CXX_SKIP_MPICXX=ON"]
+    if WINDOWS:
+        return flags + ["-DMPI_GUESS_LIBRARY_NAME=MSMPI"]
+    return flags + ["-DMPI_C_COMPILER=/usr/bin/mpicc.mpich", "-DMPI_CXX_COMPILER=/usr/bin/mpicxx.mpich"]
+
+
 def cmake_env(work):
     cuda = work / "cuda"
     nvcc = cuda / "bin" / ("nvcc.exe" if WINDOWS else "nvcc")
     env = dict(os.environ, CUDA_PATH=str(cuda), CUDA_HOME=str(cuda), CUDACXX=str(nvcc))
     env["PATH"] = str(cuda / "bin") + os.pathsep + env["PATH"]
     if WINDOWS:
+        if DEVICE_POISSON:
+            sdk = work / "msmpi/PFiles/Microsoft SDKs/MPI"
+            env.update(MSMPI_INC=str(sdk / "Include"), MSMPI_LIB64=str(sdk / "Lib/x64"))
         env["NVCC_PREPEND_FLAGS"] = "--forward-unknown-to-host-compiler --forward-slash-prefix-opts -Xcompiler=/Zc:preprocessor"
     else:
         env["LD_LIBRARY_PATH"] = str(cuda / "lib")
@@ -163,7 +195,7 @@ def configure(work, src, dest, flags, env):
     ]
     if WINDOWS:
         args.extend(msvc_compiler_flags())
-    subprocess.run([*args, *flags], env=env, check=True)
+    subprocess.run([*args, *mpi_flags(), *flags], env=env, check=True)
 
 
 def select_portable_mfem_reducer(header):
@@ -231,6 +263,18 @@ def prepare_windows_mfem(src):
         raise ValueError(f"Unexpected number of MFEM CUDA helpers: {count}")
 
 
+def mfem_flags(work, *, mpi):
+    flags = [
+        "-DCMAKE_INSTALL_PREFIX=" + (work / "mfem").as_posix(), "-DBUILD_SHARED_LIBS=OFF",
+        "-DMFEM_PRECISION=double", "-DMFEM_USE_MPI=" + ("ON" if mpi else "OFF"), "-DMFEM_USE_METIS=OFF",
+        "-DMFEM_USE_CUDA=ON", "-DMFEM_USE_EXCEPTIONS=ON", "-DMFEM_ENABLE_TESTING=OFF",
+        "-DMFEM_ENABLE_EXAMPLES=OFF", "-DMFEM_ENABLE_MINIAPPS=OFF",
+    ]
+    if mpi:
+        flags += ["-DHYPRE_DIR=" + (work / "hypre").as_posix(), "-DHYPRE_VERSION=30100"]
+    return flags
+
+
 def build_mfem(work, src):
     if subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip() != MFEM_REF:
         raise ValueError("Unexpected MFEM source revision")
@@ -238,28 +282,36 @@ def build_mfem(work, src):
         prepare_windows_mfem(src)
     build = work / "mfem-build"
     env = cmake_env(work)
-    configure(work, src, build, [
-        "-DCMAKE_INSTALL_PREFIX=" + (work / "mfem").as_posix(), "-DBUILD_SHARED_LIBS=OFF",
-        "-DMFEM_PRECISION=double", "-DMFEM_USE_MPI=OFF", "-DMFEM_USE_METIS=OFF",
-        "-DMFEM_USE_CUDA=ON", "-DMFEM_USE_EXCEPTIONS=ON", "-DMFEM_ENABLE_TESTING=OFF",
-        "-DMFEM_ENABLE_EXAMPLES=OFF", "-DMFEM_ENABLE_MINIAPPS=OFF",
-    ], env)
+    configure(work, src, build, mfem_flags(work, mpi=DEVICE_POISSON), env)
     subprocess.run(["cmake", "--build", build, "--target", "mfem", "--parallel", "3", "--", "-k", "8"], env=env, check=True)
     subprocess.run(["cmake", "--install", build], env=env, check=True)
+
+
+def hypre_flags(work, *, mpi):
+    enabled = "ON" if mpi else "OFF"
+    return [
+        "-DCMAKE_INSTALL_PREFIX=" + (work / "hypre").as_posix(), "-DCMAKE_INSTALL_LIBDIR=lib",
+        "-DBUILD_SHARED_LIBS=OFF", "-DHYPRE_ENABLE_MPI=" + enabled, "-DHYPRE_ENABLE_CUDA=" + enabled,
+        "-DHYPRE_ENABLE_OPENMP=OFF", "-DHYPRE_BUILD_TESTS=OFF", "-DHYPRE_BUILD_EXAMPLES=OFF",
+    ]
 
 
 def build_hypre(work, src):
     if subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip() != HYPRE_REF:
         raise ValueError("Unexpected hypre source revision")
     build = work / "hypre-build"
+    flags = hypre_flags(work, mpi=DEVICE_POISSON)
+    env = cmake_env(work)
+    if DEVICE_POISSON:
+        configure(work, src / "src", build, flags, env)
+    else:
+        subprocess.run([
+            "cmake", "-G", "Ninja", "-S", src / "src", "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", *flags,
+        ], check=True)
     subprocess.run([
-        "cmake", "-G", "Ninja", "-S", src / "src", "-B", build, "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_INSTALL_PREFIX=" + (work / "hypre").as_posix(), "-DCMAKE_INSTALL_LIBDIR=lib",
-        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", "-DBUILD_SHARED_LIBS=OFF", "-DHYPRE_ENABLE_MPI=OFF",
-        "-DHYPRE_ENABLE_OPENMP=OFF", "-DHYPRE_ENABLE_CUDA=OFF", "-DHYPRE_BUILD_TESTS=OFF",
-        "-DHYPRE_BUILD_EXAMPLES=OFF",
-    ], check=True)
-    subprocess.run(["cmake", "--build", build, "--target", "install", "--parallel", "3"], check=True)
+        "cmake", "--build", build, "--target", "install", "--parallel", "3", "--", "-k", "10",
+    ], check=True, env=env)
 
 
 def fullmag_flags(work):
@@ -320,6 +372,7 @@ if __name__ == "__main__":
     if step == "toolkit":
         install_cuda(workspace)
         install_cudss(workspace)
+        prepare_mpi_sdk(workspace)
     elif step == "hypre":
         build_hypre(workspace, repo / "_deps/hypre")
     elif step == "mfem":
