@@ -31,6 +31,9 @@ use fullmag_session::{
 
 const NVIDIA_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 const NVIDIA_NVML_SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
+// Docker initialization can collect three inventories within its 60 s parent timeout.
+// Each SMI + NVML scan may spend at most 2 + 12 s on discovery.
+const NVIDIA_NVML_INITIAL_SCAN_TIMEOUT: Duration = Duration::from_secs(12);
 const NVIDIA_MEMORY_MIB: u64 = 1024 * 1024;
 
 #[derive(serde::Deserialize)]
@@ -2329,8 +2332,22 @@ fn validate_memory(memory: MemoryObservation) -> Result<MemoryObservation> {
     Ok(memory)
 }
 
-/// `previous_devices` is the GPU inventory of the last published sample of
-/// this node and boot; it is consulted only when NVML gives no observation.
+/// During discovery, earlier UUIDs must not consume the entire budget of later
+/// probes. Keep a single absolute deadline across all devices for live sampling.
+fn nvml_device_deadline(
+    scan_started: Instant,
+    device_started: Instant,
+    previous_devices: Option<&[GpuDeviceSnapshot]>,
+) -> Instant {
+    if previous_devices.is_some() {
+        return scan_started + NVIDIA_NVML_SAMPLE_TIMEOUT;
+    }
+    (device_started + NVIDIA_NVML_SAMPLE_TIMEOUT)
+        .min(scan_started + NVIDIA_NVML_INITIAL_SCAN_TIMEOUT)
+}
+
+/// A previous inventory from this node and boot selects the live sampling
+/// budget. Its device facts are consulted only when NVML gives no observation.
 fn discover_nvidia_gpus(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Result<Vec<GpuDeviceSnapshot>> {
     const QUERY_WITH_MIG_MODE: &str =
         "uuid,pci.bus_id,name,memory.total,utilization.gpu,temperature.gpu,mig.mode.current";
@@ -2380,7 +2397,7 @@ fn discover_nvidia_gpus(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Resul
     // NVML is a separate, bounded evidence path. Do not spend the remaining
     // nvidia-smi budget on a child probe: a slow SMI query must not turn a
     // valid physical GPU into an unobserved partition.
-    let nvml_deadline = Instant::now() + NVIDIA_NVML_SAMPLE_TIMEOUT;
+    let nvml_started = Instant::now();
     for device in &mut devices {
         if matches!(
             &device.partition,
@@ -2390,7 +2407,7 @@ fn discover_nvidia_gpus(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Resul
         ) {
             let report = crate::nvml_gpu_partition::full_device_probe_until(
                 &device.uuid,
-                nvml_deadline,
+                nvml_device_deadline(nvml_started, Instant::now(), previous_devices),
             );
             match report.outcome {
                 crate::nvml_gpu_partition::FullDeviceProbeOutcome::FullDevice => {
@@ -3209,6 +3226,33 @@ mod tests {
         }
         assert_eq!(observed_temperature("N/A").unwrap(),
                    Observation::Unavailable { reason: UnavailableReason::NotReported });
+    }
+
+    #[test]
+    fn nvml_initial_inventory_does_not_starve_later_gpus() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Three serial child processes take two seconds each on a busy host.
+        for ms in [0, 2_000, 4_000] {
+            let deadline = nvml_device_deadline(start, at(ms), None);
+            assert!(at(ms + 2_000) < deadline);
+            assert_eq!(deadline, at(ms + 5_000));
+        }
+        // Keep the entire scan bounded even for a long list or a stalled driver.
+        assert_eq!(nvml_device_deadline(start, at(11_000), None), at(12_000));
+        assert!(nvml_device_deadline(start, at(12_100), None) <= at(12_100));
+    }
+
+    #[test]
+    fn nvml_recurring_inventory_shares_the_original_deadline() {
+        let start = Instant::now();
+        for elapsed in [0, 2, 4, 6] {
+            let now = start + Duration::from_secs(elapsed);
+            assert_eq!(
+                nvml_device_deadline(start, now, Some(&[])),
+                start + Duration::from_secs(5)
+            );
+        }
     }
 
     #[test]
