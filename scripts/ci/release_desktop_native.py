@@ -1,0 +1,203 @@
+"""Build the native C ABI used by the desktop CLI and API on hosted CI."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import zipfile
+
+
+REDIST = "https://developer.download.nvidia.com/compute/cuda/redist/"
+CUDA = "12.8.1"
+MANIFEST_HASH = "249e28a83008d711d5f72880541c8be6253f6d61608461de4fcb715554a6cf17"
+COMPONENTS = (
+    "cuda_cccl", "cuda_cudart", "cuda_nvcc", "cuda_nvtx", "cuda_profiler_api",
+    "libcublas", "libcufft", "libcurand", "libcusolver", "libcusparse", "libnvjitlink",
+)
+# sm_80 SASS also runs on sm_86 and sm_89. Retain PTX for later devices.
+ARCH = "80"
+WINDOWS = sys.platform == "win32"
+MFEM_REF = "d964264cdb9a13e94a201b6c236c7721e0c8765f"
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def member_path(name):
+    parts = PurePosixPath(name).parts
+    if not parts or ".." in parts or parts[0] == "/" or ":" in name or "\\" in name:
+        raise ValueError(f"Invalid CUDA member {name!r}")
+    # Each official redistributable has one versioned top-level directory.
+    if len(parts) == 1:
+        return None
+    relative = Path(*parts[1:])
+    if relative.name.endswith(("_static.lib", "_static.a")) and relative.name not in (
+        "cudart_static.lib", "libcudart_static.a",
+    ):
+        return None
+    if relative.suffix == ".a" and relative.name not in ("libcudart_static.a", "libcudadevrt.a", "libculibos.a"):
+        return None
+    return relative
+
+
+def unpack_cuda(archive, dest, expected):
+    if sha256(archive) != expected:
+        raise ValueError(f"CUDA SHA-256 mismatch for {archive.name}")
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as source:
+            for entry in source.infolist():
+                path = member_path(entry.filename)
+                if path is None or entry.is_dir():
+                    continue
+                if stat.S_ISLNK(entry.external_attr >> 16):
+                    raise ValueError("Unexpected Windows SDK link")
+                target = dest / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with source.open(entry) as src, target.open("wb") as out:
+                    shutil.copyfileobj(src, out, length=1024**2)
+    else:
+        with tarfile.open(archive, "r|xz") as source:
+            for entry in source:
+                path = member_path(entry.name)
+                if path is None or entry.isdir():
+                    continue
+                if entry.islnk():
+                    raise ValueError(f"Unexpected CUDA archive hardlink {entry.name}")
+                entry.name = path.as_posix()
+                source.extract(entry, path=dest, filter="data")
+
+
+def download(url, target):
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=100) as response, target.open("wb") as file:
+                shutil.copyfileobj(response, file, length=1024**2)
+                if "Content-Length" in response.headers and file.tell() != int(response.headers["Content-Length"]):
+                    raise OSError("Truncated NVIDIA download")
+            return
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(5 * (1 + attempt))
+
+
+def install_cuda(work):
+    manifest = work / "redistrib.json"
+    download(f"{REDIST}redistrib_{CUDA}.json", manifest)
+    if sha256(manifest) != MANIFEST_HASH:
+        raise ValueError("NVIDIA redistribution manifest SHA-256 mismatch")
+    data = json.loads(manifest.read_bytes())
+    platform = "windows-x86_64" if WINDOWS else "linux-x86_64"
+    cuda = work / "cuda"
+    for component in COMPONENTS:
+        info = data[component][platform]
+        rel = info["relative_path"]
+        print("Staging", rel, info["size"], flush=True)
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            archive = Path(tmp) / Path(rel).name
+            download(REDIST + rel, archive)
+            unpack_cuda(archive, cuda, info["sha256"])
+    if not WINDOWS:
+        (cuda / "lib64").symlink_to("lib", target_is_directory=True)
+    subprocess.run([cuda / "bin" / ("nvcc.exe" if WINDOWS else "nvcc"), "--version"], check=True)
+
+
+def cmake_env(work):
+    cuda = work / "cuda"
+    nvcc = cuda / "bin" / ("nvcc.exe" if WINDOWS else "nvcc")
+    env = dict(os.environ, CUDA_PATH=str(cuda), CUDA_HOME=str(cuda), CUDACXX=str(nvcc))
+    env["PATH"] = str(cuda / "bin") + os.pathsep + env["PATH"]
+    if WINDOWS:
+        env["NVCC_PREPEND_FLAGS"] = "--forward-unknown-to-host-compiler --forward-slash-prefix-opts -Xcompiler=/Zc:preprocessor"
+    else:
+        env["LD_LIBRARY_PATH"] = str(cuda / "lib")
+    return env
+
+
+def configure(work, src, dest, flags, env):
+    args = [
+        "cmake", "-G", "Ninja", "-S", src, "-B", dest, "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_CUDA_ARCHITECTURES=" + ARCH, "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+        "-DCUDAToolkit_ROOT=" + (work / "cuda").as_posix(), "-DCMAKE_CXX_STANDARD=17",
+    ]
+    if WINDOWS:
+        args.extend(["-DCMAKE_CXX_FLAGS=/EHsc /bigobj /Zc:preprocessor /utf-8",
+                     "-DCMAKE_CUDA_FLAGS=-Xcompiler=/bigobj,/utf-8"])
+    subprocess.run([*args, *flags], env=env, check=True)
+
+
+def build_mfem(work, src):
+    if subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip() != MFEM_REF:
+        raise ValueError("Unexpected MFEM source revision")
+    build = work / "mfem-build"
+    env = cmake_env(work)
+    configure(work, src, build, [
+        "-DCMAKE_INSTALL_PREFIX=" + (work / "mfem").as_posix(), "-DBUILD_SHARED_LIBS=OFF",
+        "-DMFEM_PRECISION=double", "-DMFEM_USE_MPI=OFF", "-DMFEM_USE_METIS=OFF",
+        "-DMFEM_USE_CUDA=ON", "-DMFEM_USE_EXCEPTIONS=ON", "-DMFEM_ENABLE_TESTING=OFF",
+        "-DMFEM_ENABLE_EXAMPLES=OFF", "-DMFEM_ENABLE_MINIAPPS=OFF",
+    ], env)
+    subprocess.run(["cmake", "--build", build, "--target", "mfem", "--parallel", "3"], env=env, check=True)
+    subprocess.run(["cmake", "--install", build], env=env, check=True)
+
+
+def fullmag_flags(work):
+    prefix = (work / "mfem").as_posix()
+    return [
+        "-DFULLMAG_USE_MFEM_STACK=ON", "-DFULLMAG_ENABLE_CUDA=ON", "-DFULLMAG_ENABLE_FEM_GPU=ON",
+        "-DFULLMAG_FEM_REQUIRE_GPU=ON", "-DFULLMAG_FEM_WITH_SLEPC=OFF",
+        "-DFULLMAG_FEM_WITH_MKL=OFF", "-DFULLMAG_FDM_ENABLE_MKL=OFF", "-DFULLMAG_FDM_ENABLE_MPI=OFF",
+        "-DFULLMAG_FEM_DEPENDENCY_PREFIX=" + prefix, "-DCMAKE_PREFIX_PATH=" + prefix,
+        "-DFULLMAG_FDM_CUDA_ARCHITECTURES=" + ARCH, "-DFULLMAG_ENABLE_CUPTI_ACTIVITY_TRACE=OFF",
+    ]
+
+
+def build_fullmag(work, repo):
+    env = cmake_env(work)
+    build = work / "build"
+    flags = fullmag_flags(work)
+    if WINDOWS:
+        prefix = repo / "_deps/vcpkg/installed/x64-windows"
+        pkgconf = next((prefix / "tools").rglob("pkgconf.exe"))
+        env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
+        env["LIB"] = str(prefix / "lib") + os.pathsep + env["LIB"]
+        flags += ["-DPKG_CONFIG_EXECUTABLE=" + pkgconf.as_posix()]
+    configure(work, repo / "native", build, flags, env)
+    subprocess.run([
+        "cmake", "--build", build, "--parallel", "3", "--target",
+        "fullmag_fdm", "fullmag_fem", "fullmag_postprocess", "--", "-k", "15",
+    ], env=env, check=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("step", choices=["toolkit", "mfem", "backends"])
+    step = parser.parse_args().step
+    repo = Path(__file__).resolve().parents[2]
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        sys.exit("This recipe requires a GitHub-hosted desktop release job")
+    head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+    if head != os.environ["GITHUB_SHA"] or repo != Path(os.environ["GITHUB_WORKSPACE"]).resolve():
+        sys.exit("The checkout does not match the requested release commit")
+    workspace = Path(os.environ["RUNNER_TEMP"]).resolve() / "fullmag-native"
+    workspace.mkdir(exist_ok=True)
+    print("Release native build", head, step, workspace, "free bytes", shutil.disk_usage(workspace).free, flush=True)
+    if step == "toolkit":
+        install_cuda(workspace)
+    elif step == "mfem":
+        build_mfem(workspace, repo / "_deps/mfem")
+    else:
+        build_fullmag(workspace, repo)

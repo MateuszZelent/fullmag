@@ -3,6 +3,12 @@ name: release
 on:
   workflow_dispatch:
     inputs:
+      solver_profile:
+        description: 'Reference CPU archives or a build-only check for the CUDA backends'
+        required: true
+        type: choice
+        default: reference
+        options: [reference, native-check]
       version_prefix:
         description: 'Iterative version prefix (e.g. 0.1.0)'
         required: true
@@ -41,8 +47,14 @@ jobs:
         env:
           VERSION_PREFIX_INPUT: ${{ inputs.version_prefix }}
           CUSTOM_TAG_INPUT: ${{ inputs.custom_tag }}
+          SOLVER_PROFILE: ${{ inputs.solver_profile }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
+          if [[ "$SOLVER_PROFILE" == native-check && "$PUBLISH" == true ]]; then
+            echo "Native compiler checks cannot be published. Disable publish." >&2
+            exit 2
+          fi
           TIMESTAMP="$(date -u +'%Y%m%d-%H%M%S')"
           PREFIX="$VERSION_PREFIX_INPUT"
           CUSTOM_TAG="$CUSTOM_TAG_INPUT"
@@ -67,8 +79,14 @@ jobs:
           echo "version_prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
           echo "Computed tag: ${TAG_NAME}"
 
+  native-check:
+    needs: prepare-release
+    if: inputs.solver_profile == 'native-check'
+    uses: ./.github/workflows/desktop-native.yml
+
   build-linux:
     needs: prepare-release
+    if: inputs.solver_profile == 'reference'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -223,6 +241,7 @@ jobs:
 
   build-windows:
     needs: prepare-release
+    if: inputs.solver_profile == 'reference'
     runs-on: windows-latest
     steps:
       - name: Checkout repository

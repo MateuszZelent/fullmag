@@ -1,0 +1,99 @@
+name: Build native desktop solvers
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    name: Native FDM and FEM (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgmp-dev libmpfr-dev ninja-build pkg-config patchelf
+
+      - name: Select Visual Studio 2022 x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio 2022 x64 is missing" }
+          $dev = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $vars = & cmd.exe /d /s /c "`"`"$dev`" -no_logo -arch=x64 -host_arch=x64 && set`""
+          if ($LASTEXITCODE) { throw "MSVC configuration failed" }
+          foreach ($line in $vars) {
+            if ($line -match '^(INCLUDE|LIB|LIBPATH|Path|WindowsSDKDir|WindowsSDKVersion|VCToolsInstallDir|VCToolsRedistDir|VCINSTALLDIR|VSINSTALLDIR|VSCMD_ARG_TGT_ARCH)=') {
+              $line >> $env:GITHUB_ENV
+            }
+          }
+
+      - name: Prepare the pinned CUDA development libraries without a driver
+        run: python -B -u scripts/ci/release_desktop_native.py toolkit
+
+      - name: Restore MFEM
+        id: mfem
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/fullmag-native/mfem
+          key: mfem-d964264cdb9a-cuda-12.8.1-sm80-fp64-serial-${{ matrix.os }}-v1
+
+      - name: Fetch MFEM sources
+        if: steps.mfem.outputs.cache-hit != 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: mfem/mfem
+          ref: d964264cdb9a13e94a201b6c236c7721e0c8765f
+          path: _deps/mfem
+          persist-credentials: false
+
+      - name: Build MFEM double precision with CUDA
+        if: steps.mfem.outputs.cache-hit != 'true'
+        run: python -B -u scripts/ci/release_desktop_native.py mfem
+
+      - name: Persist the MFEM installation
+        if: steps.mfem.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/fullmag-native/mfem
+          key: ${{ steps.mfem.outputs.cache-primary-key }}
+
+      - name: Fetch the pinned Windows port definitions
+        if: runner.os == 'Windows'
+        uses: actions/checkout@v7
+        with:
+          repository: microsoft/vcpkg
+          ref: 0e76439d21ed46792307e94b5b1b4c9890f5dae0
+          path: _deps/vcpkg
+          persist-credentials: false
+
+      - name: Install GMP and MPFR for MSVC
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: _deps/vcpkg
+        run: |
+          $env:VCPKG_ROOT = $PWD.Path
+          .\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE) { throw "vcpkg bootstrap failed" }
+          .\vcpkg.exe install gmp:x64-windows mpfr:x64-windows pkgconf:x64-windows --clean-after-build
+
+      - name: Compile the Fullmag native backends
+        run: python -B -u scripts/ci/release_desktop_native.py backends

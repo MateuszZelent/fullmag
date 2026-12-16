@@ -1,0 +1,81 @@
+"""Contract tests for the CUDA desktop release recipe, without a compiler."""
+import hashlib
+import io
+from pathlib import Path
+import runpy
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/ci/release_desktop_native.py"
+
+
+class NativeDesktopReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.native = runpy.run_path(str(SCRIPT))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+
+    def test_scoped_cuda_archives_and_pinned_hash(self):
+        archive = self.work / "sdk.zip"
+        with zipfile.ZipFile(archive, "w") as data:
+            data.writestr("libcufft-archive/bin/cufft64_11.dll", b"runtime")
+            data.writestr("libcufft-archive/lib/x64/cufft.lib", b"link")
+            data.writestr("libcufft-archive/lib/x64/cufft_static.lib", b"unused")
+        dest = self.work / "sdk"
+        unpack = self.native["unpack_cuda"]
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            unpack(archive, dest, "0" * 64)
+        self.assertFalse(dest.exists())
+        unpack(archive, dest, hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.assertEqual((dest / "bin/cufft64_11.dll").read_bytes(), b"runtime")
+        self.assertTrue((dest / "lib/x64/cufft.lib").is_file())
+        self.assertFalse((dest / "lib/x64/cufft_static.lib").exists())
+        self.assertNotIn("nvidia_driver", self.native["COMPONENTS"])
+        self.assertNotIn("cuda_compat", self.native["COMPONENTS"])
+
+    def test_rejects_an_escaping_sdk_path(self):
+        for name in ("pkg/../outside", "pkg/dir/../../../outside", "/absolute", "pkg/C:/outside"):
+            with self.subTest(name=name):
+                path = self.work / "bad.zip"
+                with zipfile.ZipFile(path, "w") as data:
+                    data.writestr(name, b"wrong")
+                with self.assertRaises(ValueError):
+                    self.native["unpack_cuda"](path, self.work / "sdk", hashlib.sha256(path.read_bytes()).hexdigest())
+                self.assertFalse((self.work / "outside").exists())
+
+    def test_linux_toolkit_keeps_sonames_and_cuda_link_inputs_only(self):
+        path = self.work / "sdk.tar.xz"
+        with tarfile.open(path, "w:xz") as data:
+            for name in ("libcublas.so.12.1", "libcudadevrt.a", "libcudart_static.a", "libcublas_static.a"):
+                item = tarfile.TarInfo("pkg/lib/" + name)
+                item.size = 3
+                data.addfile(item, io.BytesIO(b"elf"))
+            link = tarfile.TarInfo("pkg/lib/libcublas.so.12")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "libcublas.so.12.1"
+            data.addfile(link)
+        dest = self.work / "sdk"
+        self.native["unpack_cuda"](path, dest, hashlib.sha256(path.read_bytes()).hexdigest())
+        lib = dest / "lib"
+        self.assertTrue((lib / "libcublas.so.12").samefile(lib / "libcublas.so.12.1"))
+        self.assertTrue((lib / "libcudadevrt.a").is_file())
+        self.assertTrue((lib / "libcudart_static.a").is_file())
+        self.assertFalse((lib / "libcublas_static.a").exists())
+
+    def test_native_build_requires_both_cuda_backends(self):
+        flags = self.native["fullmag_flags"](self.work)
+        self.assertIn("-DFULLMAG_USE_MFEM_STACK=ON", flags)
+        self.assertIn("-DFULLMAG_ENABLE_CUDA=ON", flags)
+        self.assertIn("-DFULLMAG_ENABLE_FEM_GPU=ON", flags)
+        self.assertIn("-DFULLMAG_FEM_REQUIRE_GPU=ON", flags)
+        flow = yaml.safe_load((ROOT / ".github/workflows/desktop-native.yml").read_text())
+        self.assertEqual(flow["permissions"], {"contents": "read"})
+        self.assertEqual(flow["jobs"]["compile"]["strategy"]["fail-fast"], False)
+        self.assertEqual(set(flow["jobs"]["compile"]["strategy"]["matrix"]["os"]), {"ubuntu-22.04", "windows-2022"})
