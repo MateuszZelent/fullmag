@@ -9938,6 +9938,9 @@ void modal_nonzero_k_floquet_shared_domain_nearest_reports_shifted_ksp_diagnosti
     }
     check(window_result.status == FULLMAG_FEM_FD_OK,
           "native Floquet production frequency window accepts a certified mode");
+    check(contains(window_result.diagnostics_json, "\"demag_kind\":\"floquet_airbox\"") &&
+              contains(window_result.result_json, "\"demag_kind\":\"floquet_airbox\""),
+          "the shared-domain window identifies the Bloch potential in both payloads");
     if (count_certificate_only) {
         const double selected_frequency_hz = extract_json_number(
             window_result.result_json,

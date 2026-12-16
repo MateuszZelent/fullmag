@@ -5153,6 +5153,9 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
     const char *kSparseWindowSolverModel = modal_request_is_nonzero_k_floquet(request)
         ? "floquet_multi_shift_invert_slepc_sparse"
         : "slepc_multi_shift_invert_production_cpu_sparse_csr";
+    const char *demag_fields = native_floquet_sparse
+        ? "\"demag_kind\":\"floquet_airbox\","
+        : "";
     const std::string window_diagnostics = production_window_diagnostics_json(
         request,
         partition,
@@ -5419,7 +5422,8 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         std::string(kSparseWindowSolverModel) +
         "\",\"solver_family\":\"" +
         std::string(kSparseWindowSolverModel) +
-        "\",\"spectral_transform\":\"shift_invert\","
+        "\",\"spectral_transform\":\"shift_invert\"," +
+        demag_fields +
         "\"stop_reason\":\"" +
         std::string(window_stop_reason) +
         "\","
@@ -5463,7 +5467,8 @@ FrequencyDomainContractResult solve_sparse_production_modal_window_payload(
         "\","
         "\"solver_adapter\":\"" +
         std::string(kSparseAdapter) +
-        "\","
+        "\"," +
+        demag_fields +
         "\"resolved_solver_family\":\"" +
         std::string(selection.family) +
         "\",\"stop_reason\":\"" +

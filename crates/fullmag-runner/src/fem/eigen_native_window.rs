@@ -4045,6 +4045,30 @@ fn insert_native_poisson_airbox_execution_provenance(
     Ok(())
 }
 
+// The K0 Schur adapter reports production_implication and a certified
+// descriptor residual. Use its explicit evidence for the same availability
+// flags as the signed Floquet samples in a path through Gamma.
+fn bind_periodic_schur_availability(diagnostics: &mut serde_json::Map<String, serde_json::Value>) {
+    let flag = |name: &str| diagnostics.get(name).and_then(serde_json::Value::as_bool);
+    let text = |name: &str| diagnostics.get(name).and_then(serde_json::Value::as_str);
+    if text("solver_adapter") == Some("k0_poisson_airbox_cpu_schur_slepc")
+        && text("execution_lane") == Some("production_cpu")
+        && text("demag_kind") == Some("periodic_airbox_k0")
+        && text("assembly_kind") == Some("mfem_weak_form_shared_domain")
+        && text("status") == Some("ok")
+        && flag("production_implication") == Some(true)
+        && flag("validation_only") == Some(false)
+        && flag("solve_succeeded") == Some(true)
+        && flag("full_residual_certified") == Some(true)
+        && flag("fallback_used") != Some(true)
+        && !diagnostics.contains_key("production_solver_available")
+        && !diagnostics.contains_key("production_native_solver_available")
+    {
+        diagnostics.insert("production_solver_available".into(), serde_json::json!(true));
+        diagnostics.insert("production_native_solver_available".into(), serde_json::json!(true));
+    }
+}
+
 fn insert_native_poisson_airbox_hardened_contract(
     diagnostics: &mut serde_json::Map<String, serde_json::Value>,
     plan: &FemEigenPlanIR,
@@ -4174,6 +4198,9 @@ fn insert_native_poisson_airbox_hardened_contract(
             | "floquet_airbox_gpu_augmented_cudss"
     );
     let contract = native_poisson_airbox_execution_contract(plan, &adapter, gpu)?;
+    if contract.production_periodic_airbox_claim && production_implication && !gpu {
+        bind_periodic_schur_availability(diagnostics);
+    }
     if gpu {
         require_poisson_airbox_gpu_operator(&adapter, gpu_attestation, interrupted)?;
     }
@@ -4437,6 +4464,33 @@ mod tests {
     use crate::fem::eigen_tests::{
         bounded_floquet_gpu_execution_plan, bounded_open_airbox_k0_execution_plan,
     };
+
+    #[test]
+    fn bdmm_gamma_uses_the_certified_schur_lane_and_preserves_explicit_rejections() {
+        let native = serde_json::json!({
+            "solver_adapter":"k0_poisson_airbox_cpu_schur_slepc",
+            "execution_lane":"production_cpu", "demag_kind":"periodic_airbox_k0",
+            "assembly_kind":"mfem_weak_form_shared_domain", "status":"ok",
+            "production_implication":true, "validation_only":false,
+            "solve_succeeded":true, "full_residual_certified":true,
+        });
+        let mut verified = native.clone();
+        super::bind_periodic_schur_availability(verified.as_object_mut().unwrap());
+        assert_eq!(verified["production_solver_available"], true);
+        assert_eq!(verified["production_native_solver_available"], true);
+        for key in ["production_implication", "validation_only", "full_residual_certified",
+                    "solve_succeeded", "assembly_kind", "solver_adapter", "demag_kind"] {
+            let mut missing = native.clone();
+            let fields = missing.as_object_mut().unwrap();
+            fields.remove(key);
+            super::bind_periodic_schur_availability(fields);
+            assert!(!fields.contains_key("production_solver_available"), "{key}");
+        }
+        let mut rejected = native;
+        rejected["production_solver_available"] = serde_json::json!(false);
+        super::bind_periodic_schur_availability(rejected.as_object_mut().unwrap());
+        assert_eq!(rejected["production_solver_available"], false);
+    }
 
     #[test]
     fn native_open_airbox_gpu_contract_never_makes_periodic_validation_claim() {
