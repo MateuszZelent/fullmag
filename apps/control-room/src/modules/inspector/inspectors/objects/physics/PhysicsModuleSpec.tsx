@@ -75,8 +75,14 @@ import {
 import {
   applyExchangeOrDmiStudyPatch,
   buildExchangeAndDmiRows,
+  buildExchangeObjectParams,
   buildExchangeOrDmiObjectParams,
 } from "./ExchangeAndDmiSpecs";
+import {
+  curvilinearScalarDraftEquals,
+  serializeCurvilinearScalarFieldToSceneField,
+  upsertObjectMaterialParameterField,
+} from "../curvilinearScalarField";
 import { PhysicsInteractionHelpDialog } from "./PhysicsInteractionHelpDialog";
 import {
   effectiveFieldMath,
@@ -165,6 +171,7 @@ export function PhysicsModuleInspectorPanel({
     moduleKind === "zeeman" ||
     moduleKind === "thermal_noise" ||
     moduleKind === "periodic_bc" ||
+    moduleKind === "llb_dynamics" ||
     modRef?.physicsScopeKind === "global" ||
     !objectId
       ? "global"
@@ -361,16 +368,34 @@ export function PhysicsModuleInspectorPanel({
           },
         ],
       },
-      identity: {
+        identity: {
         domain: "physics",
-        icon: baseline.moduleKind === "thermal_noise" ? Thermometer : Atom,
+        icon:
+          baseline.moduleKind === "thermal_noise" ||
+          baseline.moduleKind === "thermodynamics"
+            ? Thermometer
+            : Atom,
         title: () => titleLabel,
         kindLabel:
-          scopeKind === "object"
-            ? "Object Hamiltonian term"
-            : "Global Hamiltonian term",
+          baseline.moduleKind === "llb_dynamics"
+            ? "Spin dynamics equation"
+            : baseline.moduleKind === "thermodynamics"
+              ? "Thermodynamic scaling & Tc(r)"
+              : scopeKind === "object"
+                ? "Object Hamiltonian term"
+                : "Global Hamiltonian term",
         entityId: baseline.moduleId,
         statePill: (d) => {
+          if (d.moduleKind === "llb_dynamics") {
+            return d.dynamicsKind === "llb"
+              ? { tone: "info", label: "LLB" }
+              : { tone: "ok", label: "LLG" };
+          }
+          if (d.moduleKind === "thermodynamics") {
+            return d.strainLawEnabled
+              ? { tone: "ok", label: "Scaling On" }
+              : { tone: "neutral", label: "Static Tc" };
+          }
           if (!d.present) return { tone: "neutral", label: "Not in stack" };
           return d.enabled
             ? { tone: "ok", label: "Active" }
@@ -442,6 +467,14 @@ export function PhysicsModuleInspectorPanel({
             });
           }
         }
+        if (d.moduleKind === "llb_dynamics" && d.dynamicsKind === "llb") {
+          list.push({
+            id: "llb-fp64-notice",
+            tone: "info",
+            title: "LLB Unnormalized Longitudinal Dynamics",
+            text: "LLB evolves |m(r,t)| in R^3 without unit-sphere projection and uses FP64 double precision for Brillouin equilibrium and susceptibility convergence near Tc(r).",
+          });
+        }
         if (mutationError) {
           list.push({
             id: "mutation-error",
@@ -476,6 +509,8 @@ export function PhysicsModuleInspectorPanel({
                     structural: true,
                     showWhen: (d: PhysicsModuleDraft) =>
                       d.scopeKind === "object" &&
+                      d.moduleKind !== "thermodynamics" &&
+                      d.moduleKind !== "llb_dynamics" &&
                       !isRequiredModuleKind(d.moduleKind, d.scopeKind),
                     disabledReason: (d: PhysicsModuleDraft) =>
                       isRequiredModuleKind(d.moduleKind, d.scopeKind)
@@ -487,6 +522,9 @@ export function PhysicsModuleInspectorPanel({
                     type: "switch" as const,
                     label: "Enable Hamiltonian term",
                     structural: true,
+                    showWhen: (d: PhysicsModuleDraft) =>
+                      d.moduleKind !== "thermodynamics" &&
+                      d.moduleKind !== "llb_dynamics",
                     disabledReason: (d: PhysicsModuleDraft) =>
                       !d.present
                         ? "Enable 'Present in object physics stack' first."
@@ -680,6 +718,125 @@ export function PhysicsModuleInspectorPanel({
                     return true;
                   }
 
+                  if (draft.moduleKind === "thermodynamics") {
+                    const studyPatch: JsonObject = {};
+                    applyThermalOrPbcStudyPatch(draft, studyPatch);
+                    const tcFieldPayload = serializeCurvilinearScalarFieldToSceneField({
+                      mode: draft.tcMode,
+                      uniform: draft.tcScalar,
+                      expr: draft.tcExpr,
+                      frame: draft.tcFrame,
+                      unit: "K",
+                      preservedFunctionMeta: draft.tcFunctionMeta,
+                      preservedSampledField: draft.tcSampledField,
+                    });
+                    const tcChanged = !curvilinearScalarDraftEquals(
+                      {
+                        mode: draft.tcMode,
+                        uniform: draft.tcScalar,
+                        expr: draft.tcExpr,
+                        frame: draft.tcFrame,
+                        unit: "K",
+                        preservedFunctionMeta: draft.tcFunctionMeta,
+                        preservedSampledField: draft.tcSampledField,
+                      },
+                      {
+                        mode: base.tcMode,
+                        uniform: base.tcScalar,
+                        expr: base.tcExpr,
+                        frame: base.tcFrame,
+                        unit: "K",
+                        preservedFunctionMeta: base.tcFunctionMeta,
+                        preservedSampledField: base.tcSampledField,
+                      },
+                    );
+                    await runAuthoringMutationWithHistory(
+                      {
+                        api: kernel.api,
+                        authoringHistory: kernel.authoringHistory,
+                        sessionScopeKey,
+                      },
+                      "Strain thermodynamics & Tc(r)",
+                      async ({ baseRevision }) => {
+                        let currentRev = baseRevision ?? sceneBaseRevision ?? 0;
+                        if (
+                          mat?.id &&
+                          draft.tcMode === "uniform" &&
+                          (draft.tcScalar !== base.tcScalar || base.tcMode !== "uniform")
+                        ) {
+                          const matResp = await kernel.api.model.patchMaterialAsset(
+                            mat.id,
+                            {
+                              properties: {
+                                ...(asJsonRecord(mat.properties) ?? {}),
+                                Tc: draft.tcScalar,
+                              },
+                            },
+                            authoringWriteOptions(currentRev, sessionScopeKey),
+                          );
+                          currentRev = acknowledgedAuthoringSceneRevision(matResp);
+                          publishCommittedSceneResource(
+                            kernel.resources,
+                            matResp.committed_scene,
+                            currentRev,
+                            undefined,
+                            true,
+                            sessionScopeKey,
+                            kernel.api.resourceCacheScope,
+                          );
+                          kernel.resources.invalidate(
+                            resolveMaterialResourceKey(mat.id),
+                            currentRev,
+                          );
+                        }
+                        const mergePatch: JsonObject = { study: studyPatch };
+                        if (tcChanged && scene.data?.objects) {
+                          const nextObjects = scene.data.objects.map((obj) =>
+                            obj.id === targetObjId
+                              ? {
+                                  ...obj,
+                                  material_parameter_fields: upsertObjectMaterialParameterField(
+                                    obj.material_parameter_fields,
+                                    targetObjId,
+                                    "tc",
+                                    tcFieldPayload,
+                                  ),
+                                }
+                              : obj,
+                          );
+                          mergePatch.objects = structuredClone(nextObjects) as JsonObject[];
+                        }
+                        const tx = await kernel.api.model.commitTransaction(
+                          {
+                            kind: "merge_patch",
+                            base_revision: currentRev,
+                            merge_patch: mergePatch,
+                          },
+                          sessionScopeKey ? { sessionScopeKey } : undefined,
+                        );
+                        const rev = acknowledgedAuthoringSceneRevision(tx);
+                        publishCommittedSceneResource(
+                          kernel.resources,
+                          tx.committed_scene,
+                          rev,
+                          undefined,
+                          true,
+                          sessionScopeKey,
+                          kernel.api.resourceCacheScope,
+                        );
+                        invalidateAuthoringMutationDependents(
+                          kernel.resources,
+                          "interaction",
+                          rev,
+                        );
+                        kernel.resources.invalidate(MODEL_PHYSICS_GRAPH_PATH, rev);
+                        kernel.resources.invalidate(PHYSICS_GRAPH_RESOURCE_KEY, rev);
+                        return tx;
+                      },
+                    );
+                    return true;
+                  }
+
                   const targetKind = draft.moduleKind as ObjectInteractionKind;
 
                   if (!draft.present) {
@@ -724,6 +881,44 @@ export function PhysicsModuleInspectorPanel({
                   }
 
                   if (draft.moduleKind === "exchange") {
+                    const exchangeParams = buildExchangeObjectParams(draft);
+                    const aPerpFieldPayload = draft.vdwAnisotropicExchange
+                      ? serializeCurvilinearScalarFieldToSceneField({
+                          mode: draft.aPerpMode,
+                          uniform: draft.aPerp,
+                          expr: draft.aPerpExpr,
+                          frame: draft.aPerpFrame,
+                          unit: "J/m",
+                          preservedFunctionMeta: draft.aPerpFunctionMeta,
+                          preservedSampledField: draft.aPerpSampledField,
+                        })
+                      : null;
+                    const aPerpFieldChanged =
+                      draft.vdwAnisotropicExchange !== base.vdwAnisotropicExchange ||
+                      !curvilinearScalarDraftEquals(
+                        {
+                          mode: draft.aPerpMode,
+                          uniform: draft.aPerp,
+                          expr: draft.aPerpExpr,
+                          frame: draft.aPerpFrame,
+                          unit: "J/m",
+                          preservedFunctionMeta: draft.aPerpFunctionMeta,
+                          preservedSampledField: draft.aPerpSampledField,
+                        },
+                        {
+                          mode: base.aPerpMode,
+                          uniform: base.aPerp,
+                          expr: base.aPerpExpr,
+                          frame: base.aPerpFrame,
+                          unit: "J/m",
+                          preservedFunctionMeta: base.aPerpFunctionMeta,
+                          preservedSampledField: base.aPerpSampledField,
+                        },
+                      );
+                    const scalarAPerpChanged =
+                      draft.vdwAnisotropicExchange !== base.vdwAnisotropicExchange ||
+                      draft.aPerpMode !== base.aPerpMode ||
+                      draft.aPerp !== base.aPerp;
                     await runAuthoringMutationWithHistory(
                       {
                         api: kernel.api,
@@ -736,11 +931,15 @@ export function PhysicsModuleInspectorPanel({
                           baseRevision ??
                           objectInteraction.data?.scene_revision ??
                           sceneBaseRevision;
-                        if (mat?.id && draft.aex !== base.aex) {
+                        if (mat?.id && (draft.aex !== base.aex || scalarAPerpChanged)) {
                           const matOptions = authoringWriteOptions(
                             currentRev,
                             sessionScopeKey,
                           );
+                          const nextAPerpScalar =
+                            draft.vdwAnisotropicExchange && draft.aPerpMode === "uniform"
+                              ? draft.aPerp
+                              : null;
                           const matResp =
                             await kernel.api.model.patchMaterialAsset(
                               mat.id,
@@ -748,6 +947,7 @@ export function PhysicsModuleInspectorPanel({
                                 properties: {
                                   ...(asJsonRecord(mat.properties) ?? {}),
                                   Aex: draft.aex,
+                                  A_perp: nextAPerpScalar,
                                 },
                               },
                               matOptions,
@@ -773,9 +973,45 @@ export function PhysicsModuleInspectorPanel({
                             currentRev,
                           );
                         }
+                        if (aPerpFieldChanged && scene.data?.objects) {
+                          const nextObjects = scene.data.objects.map((obj) =>
+                            obj.id === targetObjId
+                              ? {
+                                  ...obj,
+                                  material_parameter_fields: upsertObjectMaterialParameterField(
+                                    obj.material_parameter_fields,
+                                    targetObjId,
+                                    "aex_perp",
+                                    aPerpFieldPayload,
+                                  ),
+                                }
+                              : obj,
+                          );
+                          const fieldTx = await kernel.api.model.commitTransaction(
+                            {
+                              kind: "merge_patch",
+                              base_revision: currentRev ?? 0,
+                              merge_patch: {
+                                objects: structuredClone(nextObjects) as JsonObject[],
+                              },
+                            },
+                            sessionScopeKey ? { sessionScopeKey } : undefined,
+                          );
+                          currentRev = acknowledgedAuthoringSceneRevision(fieldTx);
+                          publishCommittedSceneResource(
+                            kernel.resources,
+                            fieldTx.committed_scene,
+                            currentRev,
+                            undefined,
+                            true,
+                            sessionScopeKey,
+                            kernel.api.resourceCacheScope,
+                          );
+                        }
                         return commitObjectExchangeMutation({
                           objectId: targetObjId,
                           enabled: draft.enabled,
+                          params: exchangeParams,
                           baseRevision: currentRev,
                           studyRec: asJsonRecord(scene.data?.study),
                           sceneObjects: scene.data?.objects,

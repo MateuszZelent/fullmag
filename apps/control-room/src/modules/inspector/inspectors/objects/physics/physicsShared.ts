@@ -43,6 +43,7 @@ import type {
   SurfaceNormalSource,
   VectorFunctionFrame,
 } from "../curvilinearNormalField";
+import type { ScalarFieldMode } from "../curvilinearScalarField";
 import { mechanicsModuleHelp, type ModuleHelpContent } from "./physicsModuleHelp";
 import { commitObjectInteractionMutation } from "../../../panels/PhysicsInteractionPanel.model";
 import type { SceneObjectItem as SceneObject } from "../../../panels/model-roots/SpecInspectorHost";
@@ -104,6 +105,12 @@ export interface ObjectPhysicsMatrixDraft {
   transportAndSpinLinks: readonly ScopedPhysicsModuleLink[];
   demagGlobalEnabled: boolean;
   discretization: InteractionDiscretization;
+  vdwAPerpSummary: string;
+  tcFieldSummary: string;
+  strainLawEnabled: boolean;
+  strainLawSummary: string;
+  dynamicsKind: "llg" | "llb";
+  dynamicsSummary: string;
 }
 
 export const ROTATED_DMI_EXCHANGE_ERROR =
@@ -326,6 +333,7 @@ export function resolveTargetStudyExchangeEnabled(input: {
 export async function commitObjectExchangeMutation(input: {
   objectId: string;
   enabled: boolean;
+  params?: JsonObject;
   baseRevision: number | null;
   studyRec: Record<string, unknown> | null;
   sceneObjects: SceneResource["objects"] | undefined;
@@ -337,6 +345,7 @@ export async function commitObjectExchangeMutation(input: {
   const {
     objectId,
     enabled,
+    params,
     baseRevision,
     studyRec,
     sceneObjects,
@@ -350,6 +359,7 @@ export async function commitObjectExchangeMutation(input: {
     base_revision: baseRevision,
     present: true,
     enabled,
+    ...(params ? { params } : {}),
   };
   const committedRev = await commitObjectInteractionMutation({
     interactionKind: "exchange",
@@ -528,6 +538,59 @@ export function buildModuleHelpContent(
       ],
     };
   }
+  if (kind === "thermodynamics") {
+    return {
+      title: "Strain Thermodynamics & Curie Temperature Field",
+      description:
+        "Spatially varying Curie temperature Tc(r) and Kuz'min / power-law strain thermodynamic scaling (StrainThermodynamicLaw) for Ms(r,T), A(r,T), K(r,T), and D(r,T) with optional paramagnetic zero-Ms subdomains.",
+      scope: objectId ? "Object + Global Study" : "Global",
+      storage: "Object material_parameter_fields (tc) & study.thermodynamics",
+      fields: [
+        {
+          id: "tc",
+          label: "Curie temperature Tc / Tc(r)",
+          unit: "K",
+          description: "Uniform scalar Tc or spatial field expression Tc(x, y, z) > 0 K.",
+        },
+        {
+          id: "scaling",
+          label: "StrainThermodynamicLaw",
+          unit: null,
+          description:
+            "Kuz'min spontaneous magnetization law m_e(T/Tc) and exchange/anisotropy/DMI exponents (nu_A, nu_K, nu_D).",
+        },
+      ],
+    };
+  }
+  if (kind === "llb_dynamics") {
+    return {
+      title: "Spin Dynamics Equation (LLG vs LLB)",
+      description:
+        "Cleanly separates constant-length Landau-Lifshitz-Gilbert (LLG, |m| = 1) dynamics from finite-temperature Landau-Lifshitz-Bloch (LLB, m in R^3) longitudinal + transverse relaxation near Tc(r).",
+      scope: "Global",
+      storage: "Study transaction (study.dynamics)",
+      fields: [
+        {
+          id: "temperature_k",
+          label: "Bath temperature T",
+          unit: "K",
+          description: "Strictly positive bath temperature T > 0 K for LLB susceptibilities.",
+        },
+        {
+          id: "spin_s",
+          label: "Atomic spin quantum number S",
+          unit: null,
+          description: "Effective Brillouin spin quantum number (e.g., S = 1.5 for Cr3+ in CGT).",
+        },
+        {
+          id: "lambda_damp",
+          label: "Microscopic bath coupling lambda",
+          unit: null,
+          description: "Dimensionless atomistic coupling lambda > 0 governing alpha_parallel and alpha_perp.",
+        },
+      ],
+    };
+  }
   return {
     title: kind,
     description: "Graph-reported physics module.",
@@ -550,7 +613,9 @@ export type CanonicalPhysicsModuleKind =
   | "magnetoelastic"
   | "piezoelectricity"
   | "thermal_noise"
-  | "periodic_bc";
+  | "periodic_bc"
+  | "thermodynamics"
+  | "llb_dynamics";
 
 export interface GraphModuleProvenanceSummary {
   id: string;
@@ -572,6 +637,13 @@ export interface PhysicsModuleDraft {
   present: boolean;
   enabled: boolean;
   aex: number;
+  vdwAnisotropicExchange: boolean;
+  aPerpMode: ScalarFieldMode;
+  aPerp: number;
+  aPerpExpr: string;
+  aPerpFrame: VectorFunctionFrame;
+  aPerpFunctionMeta: JsonObject | null;
+  aPerpSampledField: JsonObject | null;
   hasAssignedMaterial: boolean;
   demagRealization: string;
   zeemanVectorT: readonly [number, number, number];
@@ -673,6 +745,34 @@ export interface PhysicsModuleDraft {
   pbcImagesX: number;
   pbcImagesY: number;
   pbcImagesZ: number;
+  // Spatial Tc(r) & StrainThermodynamicLaw
+  tcMode: ScalarFieldMode;
+  tcScalar: number;
+  tcExpr: string;
+  tcFrame: VectorFunctionFrame;
+  tcFunctionMeta: JsonObject | null;
+  tcSampledField: JsonObject | null;
+  strainLawEnabled: boolean;
+  strainTc0K: number;
+  strainTemperatureSet: boolean;
+  strainTemperatureK: number;
+  strainNuA: number;
+  strainNuK: number;
+  strainNuD: number;
+  strainKuzminS: number;
+  strainKuzminBeta: number;
+  strainAllowZeroMs: boolean;
+  strainChiPmCurieConstantK: number;
+  // Spin dynamics regime (LLG vs LLB cleanly separated)
+  dynamicsKind: "llg" | "llb";
+  llbTemperatureK: number;
+  llbSpinS: number;
+  llbLambdaDamp: number;
+  llbMuAtSet: boolean;
+  llbMuAt: number;
+  llbStochastic: boolean;
+  llbThermalSeed: string;
+  llbMReg: number;
   provenance: GraphModuleProvenanceSummary | null;
   missingFromGraph: boolean;
 }
@@ -695,7 +795,9 @@ export function resolveCanonicalPhysicsModuleKind(
     k === "magnetoelastic" ||
     k === "piezoelectricity" ||
     k === "thermal_noise" ||
-    k === "periodic_bc"
+    k === "periodic_bc" ||
+    k === "thermodynamics" ||
+    k === "llb_dynamics"
   ) {
     return k;
   }
@@ -704,6 +806,16 @@ export function resolveCanonicalPhysicsModuleKind(
   if (k === "external_field" || k === "zeeman_field") return "zeeman";
   if (k === "thermal" || k === "brown_noise") return "thermal_noise";
   if (k === "pbc" || k === "physics.pbc") return "periodic_bc";
+  if (
+    k === "strain_thermodynamics" ||
+    k === "strain_thermodynamic_law" ||
+    k === "tc_field"
+  ) {
+    return "thermodynamics";
+  }
+  if (k === "llb" || k === "dynamics" || k === "llg_llb") {
+    return "llb_dynamics";
+  }
   return null;
 }
 
@@ -738,6 +850,10 @@ export function moduleTitleForKind(
       return "Thermal Stochastic Field";
     case "periodic_bc":
       return "Periodic Boundary Conditions";
+    case "thermodynamics":
+      return "Strain Thermodynamics & Tc(r)";
+    case "llb_dynamics":
+      return "Spin Dynamics (LLG / LLB)";
     case null:
       return rawKind ? `Physics Module (${rawKind})` : "Physics Module";
   }

@@ -443,6 +443,23 @@ export interface TopologicalChargeQuery {
   snapshot_id?: string | null;
   stage_id?: string | null;
 }
+
+export type MfmTipSpecResource =
+  components["schemas"]["MfmTipSpecResource"];
+export type MfmAirboxCrossCheckResource =
+  components["schemas"]["MfmAirboxCrossCheckResource"];
+export type MfmLiftScanStatus =
+  components["schemas"]["MfmLiftScanStatus"];
+export type MfmLiftScanRequest =
+  components["schemas"]["MfmLiftScanRequest"];
+export type MfmLiftScanResource =
+  components["schemas"]["MfmLiftScanResource"];
+export type StudyDynamicsResource =
+  components["schemas"]["StudyDynamicsResource"];
+export type StrainThermodynamicLawResource =
+  components["schemas"]["StrainThermodynamicLawResource"];
+export type StudyThermodynamicsResource =
+  components["schemas"]["StudyThermodynamicsResource"];
 export type FrequencyDomainManifestResource =
   components["schemas"]["FrequencyDomainManifestResource"];
 export type FrequencyDomainJsonArtifactResource =

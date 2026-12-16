@@ -187,6 +187,10 @@ export const ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/extensions/objects/{object_id}/topological-charge",
 );
 
+export const ANALYSIS_MFM_LIFT_SCAN_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/extensions/mfm-lift-scan",
+);
+
 export const ANALYSIS_FREQUENCY_DOMAIN_MANIFEST_V1_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/frequency-domain/manifest.v1",
 );

@@ -1,4 +1,4 @@
-import { Compass, Radio, Zap } from "lucide-react";
+import { Compass, Radio, ScanLine, Zap } from "lucide-react";
 
 import type { AnalyzeModuleManifest } from "@/kernel/analysis";
 
@@ -81,6 +81,27 @@ export const OPTIONAL_ANALYZE_MANIFESTS: readonly AnalyzeModuleManifest[] = [
     load: async () => {
       const mod = await import("./optionalPluginsRuntime");
       return { default: mod.nonlinearStoOptionalPlugin };
+    },
+  },
+  {
+    id: "analysis.mfm",
+    label: "MFM Lift-Scan",
+    icon: ScanLine,
+    order: 95,
+    core: false,
+    acceptsSources: ["active-study", "saved-run", "standalone-file"],
+    acceptsDatasetKinds: ["time_trajectory", "hysteresis_loop"],
+    supportsBatchFolder: false,
+    spatialCapabilities: {
+      supports2D: true,
+      supports3D: false,
+      supportsCompareAB: false,
+      supportsRoiBrushing: false,
+      defaultSplitMode: "solo",
+    },
+    load: async () => {
+      const mod = await import("./optionalPluginsRuntime");
+      return { default: mod.mfmLiftScanOptionalPlugin };
     },
   },
 ];

@@ -787,11 +787,21 @@ export function buildBaselineMaterialDraft(
   const hasAssignedMaterial = Boolean(sceneMat || (preferAuthoritativeMat && authoritativeMaterial));
   const explicitMs = finiteNumberOrNull(props.Ms);
   const explicitAex = finiteNumberOrNull(props.Aex);
+  const explicitAPerp = firstFiniteNumber(
+    [props.A_perp, props.exchange_stiffness_perp, props.aex_perp],
+    (n) => n >= 0,
+  );
+  const explicitTc = firstFiniteNumber(
+    [props.Tc, props.curie_temperature, props.tc],
+    (n) => n > 0,
+  );
   const explicitDind = finiteNumberOrNull(props.Dind);
   const explicitDbulk = finiteNumberOrNull(props.Dbulk);
 
   const msSet = hasAssignedMaterial ? explicitMs !== null && explicitMs > 0 : isMagneticBody;
   const aexSet = hasAssignedMaterial ? explicitAex !== null && explicitAex >= 0 : isMagneticBody;
+  const aPerpSet = explicitAPerp !== null;
+  const tcSet = explicitTc !== null;
   const dindSet = explicitDind !== null;
   const dbulkSet = explicitDbulk !== null;
 
@@ -828,6 +838,10 @@ export function buildBaselineMaterialDraft(
     ms: explicitMs !== null && explicitMs > 0 ? explicitMs : isMagneticBody ? 8.0e5 : 0,
     aexSet,
     aex: explicitAex !== null && explicitAex >= 0 ? explicitAex : isMagneticBody ? 13e-12 : 0,
+    aPerpSet,
+    aPerp: explicitAPerp ?? (explicitAex !== null && explicitAex > 0 ? explicitAex * 0.1 : 1.0e-12),
+    tcSet,
+    tc: explicitTc ?? 61,
     alpha: finiteNumberOrNull(props.alpha) ?? (isElasticSolidBody ? 0 : 0.008),
     gamma,
     landeG,

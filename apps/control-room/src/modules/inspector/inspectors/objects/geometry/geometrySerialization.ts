@@ -157,6 +157,21 @@ export function serializeGeometryPayload(draft: ObjectGeometrySpecDraft): JsonOb
       };
       break;
     }
+    case "WrinkleShell":
+      primitiveDescriptor = {
+        geometry_kind: "WrinkleShell",
+        geometry_params: {
+          ...baseParams,
+          width: draft.width,
+          period_y: draft.wrinklePeriodY,
+          thickness: draft.wrinkleThickness,
+          profile_expr: draft.wrinkleProfileExpr.trim(),
+          membrane_strain: draft.wrinkleMembraneStrain,
+          c13_over_c33: draft.wrinkleC13OverC33,
+          z0: draft.z0,
+        },
+      };
+      break;
     case "PolygonExtrusion": {
       const {
         vertices: _legacyVerts,
@@ -451,6 +466,24 @@ export function resolvePreviewOverlayDraft(
       len !== null && wid !== null && h !== null && archH !== null
         ? [len, wid, h + archH]
         : null;
+  } else if (draft.primitiveKind === "WrinkleShell") {
+    const wid = positiveValue(draft.width, lastValid?.width, "width", "Wrinkle width");
+    const py = positiveValue(
+      draft.wrinklePeriodY,
+      lastValid?.wrinklePeriodY,
+      "wrinklePeriodY",
+      "Period Y",
+    );
+    const t = positiveValue(
+      draft.wrinkleThickness,
+      lastValid?.wrinkleThickness,
+      "wrinkleThickness",
+      "Thickness",
+    );
+    if (!draft.wrinkleProfileExpr.trim()) {
+      errors.wrinkleProfileExpr ??= "Profile expression h(x) must not be empty.";
+    }
+    dims = wid !== null && py !== null && t !== null ? [wid, py, t] : null;
   } else if (draft.primitiveKind === "PolygonExtrusion") {
     const h = positiveValue(draft.height, lastValid?.height, "height", "Height");
     const verts =
@@ -526,6 +559,10 @@ export function updateLastValidDraftSnapshot(
     length: pos(current.length, prev.length),
     width: pos(current.width, prev.width),
     archHeight: nonNeg(current.archHeight, prev.archHeight),
+    wrinklePeriodY: pos(current.wrinklePeriodY, prev.wrinklePeriodY),
+    wrinkleThickness: pos(current.wrinkleThickness, prev.wrinkleThickness),
+    wrinkleMembraneStrain: fin(current.wrinkleMembraneStrain, prev.wrinkleMembraneStrain),
+    wrinkleC13OverC33: fin(current.wrinkleC13OverC33, prev.wrinkleC13OverC33),
     translation: [
       fin(current.translation[0], prev.translation[0]),
       fin(current.translation[1], prev.translation[1]),
@@ -572,6 +609,11 @@ export function buildBaselineFromScene(
     z0: 0,
     archRadius: 150e-9,
     archAngleRad: Math.PI / 3,
+    wrinklePeriodY: 200e-9,
+    wrinkleThickness: 10e-9,
+    wrinkleProfileExpr: "45e-9 * exp(-(x / 120e-9)**2)",
+    wrinkleMembraneStrain: 0.0,
+    wrinkleC13OverC33: 0.25,
     polygonVertices: defaultPolygon,
     meshAssetPath: "",
     meshUnitScale: 1e-9,
@@ -776,6 +818,22 @@ export function buildBaselineFromScene(
     z0: typeof params.z0 === "number" ? params.z0 : 0,
     archRadius: typeof params.arc_radius === "number" ? params.arc_radius : 150e-9,
     archAngleRad: typeof params.arc_angle_rad === "number" ? params.arc_angle_rad : Math.PI / 3,
+    wrinklePeriodY: typeof params.period_y === "number" ? params.period_y : 200e-9,
+    wrinkleThickness: typeof params.thickness === "number" ? params.thickness : 10e-9,
+    wrinkleProfileExpr:
+      typeof params.profile_expr === "string" && params.profile_expr.trim().length > 0
+        ? params.profile_expr
+        : typeof params.profile === "string" && params.profile.trim().length > 0
+          ? params.profile
+          : "45e-9 * exp(-(x / 120e-9)**2)",
+    wrinkleMembraneStrain:
+      typeof params.membrane_strain === "number" && Number.isFinite(params.membrane_strain)
+        ? params.membrane_strain
+        : 0.0,
+    wrinkleC13OverC33:
+      typeof params.c13_over_c33 === "number" && Number.isFinite(params.c13_over_c33)
+        ? params.c13_over_c33
+        : 0.25,
     polygonVertices: parsedVerts,
     meshAssetPath: typeof params.asset_path === "string" ? params.asset_path : "",
     meshUnitScale: parseImportedMeshUnitScale(params.unit_scale),
@@ -915,6 +973,11 @@ export function computeDraftSummaryMetrics(draft: ObjectGeometrySpecDraft): {
         volumeText: formatVolumeAuto(draft.length * draft.width * draft.height),
       };
     }
+    case "WrinkleShell":
+      return {
+        spanText: formatSpanAuto([draft.width, draft.wrinklePeriodY, draft.wrinkleThickness]),
+        volumeText: formatVolumeAuto(draft.width * draft.wrinklePeriodY * draft.wrinkleThickness),
+      };
     default:
       return { spanText: null, volumeText: null };
   }
