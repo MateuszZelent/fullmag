@@ -18,6 +18,7 @@ const PROJECT_WORKSPACE_COMMAND_IDS = new Set([
   "theme.dark",
   "workspace.fullscreen-toggle",
   "workspace.command-palette",
+  "simulation.compute-engine",
   "panels:explorer:toggle",
   "panels:inspector:toggle",
   "explorer.open-session-files",

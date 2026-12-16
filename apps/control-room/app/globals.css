@@ -74,4 +74,5 @@
 @import "../src/design/styles/start-authoring.css" layer(fm-modules);
 @import "../src/design/styles/start-reference.css" layer(fm-modules);
 @import "../src/design/styles/microlab.css" layer(fm-modules);
+@import "../src/design/styles/dialog-compute-engine.css" layer(fm-modules);
 @import "../src/design/styles/start-compute.css" layer(fm-modules);

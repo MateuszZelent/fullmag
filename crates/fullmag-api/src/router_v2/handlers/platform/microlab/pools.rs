@@ -37,12 +37,12 @@ use crate::{error::ApiError, server_mode::ServerDeploymentMode};
 const QUEUE_URL: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks/fullmag";
 const TASKS_API_PREFIX: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks";
 const WORKLOAD_ORIGIN: &str = "https://workloads.amucontainers.orion.zfns.eu.org";
-const SESSION_SCOPE_HEADER: &str = "x-fullmag-session-scope";
+pub(super) const SESSION_SCOPE_HEADER: &str = "x-fullmag-session-scope";
 
 const MAX_POOLS_IN_REGISTRY: usize = 128;
 const MAX_POOL_WORKERS: usize = 32;
 const MAX_POOL_TASKS: usize = 1000;
-const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_INPUT_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT_FILE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_OUTPUT_FILES_PER_SHARD: usize = 512;
@@ -58,7 +58,7 @@ pub(super) enum RequestedDevice {
 }
 
 impl RequestedDevice {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Gpu => "gpu",
@@ -168,7 +168,7 @@ pub(super) struct CreatePoolRequest {
     tasks: Vec<PoolTaskSpec>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct PoolOutputFile {
     pub(super) path: String,
     pub(super) size: u64,
@@ -418,7 +418,7 @@ impl PoolFsPolicy {
         read_nofollow_bounded(&canon, MAX_INPUT_FILE_BYTES)
     }
 
-    fn resolve_confined_output_dir(
+    pub(super) fn resolve_confined_output_dir(
         &self,
         requested: Option<&str>,
         pool_id: &str,
@@ -2025,12 +2025,12 @@ impl PoolManager {
     }
 }
 
-struct UploadedFileMeta {
-    absolute_path: String,
+pub(super) struct UploadedFileMeta {
+    pub(super) absolute_path: String,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upload_verified_file(
+pub(super) async fn upload_verified_file(
     client: &reqwest::Client,
     base_url: &str,
     token: &str,
@@ -2072,7 +2072,7 @@ async fn upload_verified_file(
     Ok(UploadedFileMeta { absolute_path })
 }
 
-async fn bind_worker_script(
+pub(super) async fn bind_worker_script(
     client: &reqwest::Client,
     base_url: &str,
     token: &str,
@@ -2122,7 +2122,7 @@ async fn bind_worker_script(
     Ok((id, rev))
 }
 
-async fn collect_worker_outputs(
+pub(super) async fn collect_worker_outputs(
     client: &reqwest::Client,
     base_url: &str,
     token: &str,
@@ -2242,7 +2242,7 @@ async fn collect_worker_outputs(
     Ok(collected)
 }
 
-async fn send_worker_request(
+pub(super) async fn send_worker_request(
     builder: reqwest::RequestBuilder,
     session_scope: &mut Option<String>,
 ) -> Result<reqwest::Response, ShardExecError> {
@@ -2261,7 +2261,7 @@ async fn send_worker_request(
     Ok(resp)
 }
 
-async fn ensure_worker_success(
+pub(super) async fn ensure_worker_success(
     resp: reqwest::Response,
     stage: &'static str,
 ) -> Result<(), ShardExecError> {
@@ -2271,7 +2271,7 @@ async fn ensure_worker_success(
     Err(classify_http_failure(resp, stage).await)
 }
 
-async fn parse_worker_json<T: serde::de::DeserializeOwned>(
+pub(super) async fn parse_worker_json<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
     stage: &'static str,
 ) -> Result<T, ShardExecError> {
@@ -2345,7 +2345,7 @@ fn build_session_upload_multipart(
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
-fn resolve_staged_files(
+pub(super) fn resolve_staged_files(
     specs: &[PoolInputFile],
     fs_policy: &PoolFsPolicy,
 ) -> Result<Vec<ResolvedStagedFile>, ApiError> {
@@ -2477,7 +2477,7 @@ fn validate_shard_id(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_owned())
 }
 
-fn is_valid_slurm_time_limit(raw: &str) -> bool {
+pub(super) fn is_valid_slurm_time_limit(raw: &str) -> bool {
     let trimmed = raw.trim();
     let hms_part = match trimmed.split_once('-') {
         Some((days, rest)) => {
@@ -2495,7 +2495,7 @@ fn is_valid_slurm_time_limit(raw: &str) -> bool {
             .all(|p| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn infer_script_backend(source: &str) -> &'static str {
+pub(super) fn infer_script_backend(source: &str) -> &'static str {
     let lower = source.to_ascii_lowercase();
     if lower.contains("backend=\"fdm\"")
         || lower.contains("backend='fdm'")
@@ -2507,7 +2507,7 @@ fn infer_script_backend(source: &str) -> &'static str {
     }
 }
 
-fn sanitize_worker_label(name: &str) -> String {
+pub(super) fn sanitize_worker_label(name: &str) -> String {
     let mut out: String = name
         .chars()
         .map(|c| {
@@ -2537,7 +2537,7 @@ fn percent_encode_query_value(input: &str) -> String {
     out
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -2601,7 +2601,7 @@ fn read_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ApiEr
     Ok(buf)
 }
 
-fn write_confined_output_atomic(
+pub(super) fn write_confined_output_atomic(
     dest_dir: &Path,
     file_name: &str,
     contents: &[u8],

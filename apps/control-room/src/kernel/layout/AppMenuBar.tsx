@@ -57,6 +57,9 @@ import {
   type HeaderQuickAction,
 } from "./appMenuModel";
 import { CommunicationPolicyDialog } from "./CommunicationPolicyDialog";
+import { ComputeEngineDialog } from "./compute-engine/ComputeEngineDialog";
+import { subscribeComputeEngineDialogOpenRequest } from "./compute-engine/computeEngineDialogRequest";
+import { ComputeEngineStatusChip } from "./compute-engine/ComputeEngineStatusChip";
 import { WorkspaceLimitsSettings } from "./WorkspaceLimitsSettings";
 import {
   subscribeStageRecoverySettingsRequest,
@@ -554,23 +557,60 @@ function appMenuDialogReducer(
 }
 
 export function AppMenuBar() {
+  const kernel = useKernel();
   const savedRun = useSavedRunSelection();
   const activeAnalyzeTab = useActiveAnalyzeSessionTab();
   const sessions = useSessionCollection();
   const identity = useSessionResourceIdentity();
   const [newProblem, setNewProblemOpen] = useNewProblemRequest();
+  const [computeEngineOpen, setComputeEngineOpen] = useState(false);
   const hasLiveSession = sessions.state === "ready" && Boolean(identity);
   const showLiveMenuBar = !savedRun && !activeAnalyzeTab && hasLiveSession;
+
+  useEffect(
+    () => subscribeComputeEngineDialogOpenRequest(() => setComputeEngineOpen(true)),
+    [],
+  );
+
+  const navigateToHomeSection = (section: "settings" | "microlab") => {
+    const commandId =
+      section === "microlab" ? "start.section.microlab" : "start.section.settings";
+    const ctx = createCommandContext("menu", kernel, {
+      sessionScopeKey: null,
+      sourceDetail: "compute-engine-dialog",
+    });
+    if (typeof window !== "undefined") {
+      try {
+        window.history.pushState(null, "", `/home/${section}`);
+      } catch {
+        // Ignore history push errors in constrained test environments.
+      }
+    }
+    if (kernel.commands.get("workspace.home")) {
+      void kernel.commands.execute("workspace.home", ctx);
+    }
+    if (kernel.commands.get(commandId) && kernel.commands.isEnabled(commandId, ctx)) {
+      void kernel.commands.execute(commandId, ctx);
+    }
+  };
 
   return (
     <>
       {showLiveMenuBar ? (
-        <SessionAppMenuBar />
+        <SessionAppMenuBar onOpenComputeEngine={() => setComputeEngineOpen(true)} />
       ) : (
         <NoSessionAppMenuBar
           state={sessions.state === "ready" ? "loading" : sessions.state}
+          onOpenComputeEngine={() => setComputeEngineOpen(true)}
         />
       )}
+      {computeEngineOpen ? (
+        <ComputeEngineDialog
+          open={computeEngineOpen}
+          onOpenChange={setComputeEngineOpen}
+          onNavigateToHomeSection={navigateToHomeSection}
+        />
+      ) : null}
       <NewProblemDialog
         hasActiveSession={hasLiveSession}
         initialBackend={newProblem.backend}
@@ -584,8 +624,10 @@ export function AppMenuBar() {
 
 function NoSessionAppMenuBar({
   state,
+  onOpenComputeEngine,
 }: {
   readonly state: "error" | "loading" | "no-session";
+  readonly onOpenComputeEngine: () => void;
 }) {
   const kernel = useKernel();
   const { preference, setTheme } = useTheme();
@@ -682,6 +724,7 @@ function NoSessionAppMenuBar({
       {homeVisible || activeAnalyzeTab ? null : (
         <>
           <div className="fm-header__separator" />
+          <ComputeEngineStatusChip onOpen={onOpenComputeEngine} />
           <HeaderRunControls
             commandDisabledReason={commandDisabledReason}
             isCommandDisabled={isCommandDisabled}
@@ -697,7 +740,11 @@ function NoSessionAppMenuBar({
   );
 }
 
-function SessionAppMenuBar() {
+function SessionAppMenuBar({
+  onOpenComputeEngine,
+}: {
+  readonly onOpenComputeEngine: () => void;
+}) {
   const kernel = useKernel();
   const { preference, setTheme } = useTheme();
   const activeRemoteConnection = useActiveRemoteConnection();
@@ -908,6 +955,7 @@ function SessionAppMenuBar() {
       {homeOpen ? null : (
         <>
           <div className="fm-header__separator" />
+          <ComputeEngineStatusChip onOpen={onOpenComputeEngine} />
           <ComputeGpuPopover />
           <HeaderRunControls
             commandDisabledReason={commandDisabledReason}

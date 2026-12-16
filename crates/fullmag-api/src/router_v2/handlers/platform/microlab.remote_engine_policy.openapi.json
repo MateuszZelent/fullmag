@@ -1,0 +1,125 @@
+{
+  "put": {
+    "tags": ["platform"],
+    "operationId": "platform_put_microlab_remote_engine_policy",
+    "summary": "Validate and persist the active Remote Engine stage routing policy and PCSS defaults",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": false,
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "default_target",
+              "local_lane",
+              "transfer_mode",
+              "stage_kind_routes",
+              "stage_overrides",
+              "pcss_defaults"
+            ],
+            "properties": {
+              "default_target": {
+                "type": "string",
+                "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+              },
+              "local_lane": {
+                "type": "string",
+                "enum": ["auto", "fdm_cpu", "fdm_gpu", "fem_cpu", "fem_gpu"]
+              },
+              "transfer_mode": {
+                "type": "string",
+                "enum": ["smart_sync", "full_mirror", "metadata_only"]
+              },
+              "stage_kind_routes": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+                }
+              },
+              "stage_overrides": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+                }
+              },
+              "pcss_defaults": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "partition",
+                  "requested_device",
+                  "num_cpus",
+                  "memory_gb",
+                  "reserved_duration_minutes",
+                  "idle_auto_release_minutes",
+                  "pool_max_workers",
+                  "per_compute_time_limit",
+                  "failure_policy",
+                  "share_reservation_across_projects",
+                  "non_blocking_per_compute"
+                ],
+                "properties": {
+                  "project_id": { "type": "integer", "minimum": 1 },
+                  "partition": {
+                    "type": "string",
+                    "enum": ["proxima", "proxima-cpu", "standard"]
+                  },
+                  "requested_device": {
+                    "type": "string",
+                    "enum": ["auto", "gpu", "cpu"]
+                  },
+                  "num_cpus": { "type": "integer", "minimum": 1, "maximum": 256 },
+                  "memory_gb": { "type": "integer", "minimum": 1, "maximum": 2048 },
+                  "reserved_duration_minutes": {
+                    "type": "integer",
+                    "minimum": 30,
+                    "maximum": 10080
+                  },
+                  "idle_auto_release_minutes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10080
+                  },
+                  "pool_max_workers": { "type": "integer", "minimum": 1, "maximum": 32 },
+                  "per_compute_time_limit": { "type": "string" },
+                  "failure_policy": {
+                    "type": "string",
+                    "enum": ["continue_independent", "stop_on_first_error"]
+                  },
+                  "share_reservation_across_projects": { "type": "boolean" },
+                  "non_blocking_per_compute": { "type": "boolean" },
+                  "output_directory": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "200": {
+        "description": "Updated Remote Engine state",
+        "content": { "application/json": { "schema": { "type": "object" } } }
+      },
+      "400": {
+        "description": "Invalid stage routing policy or forced GPU partition mismatch",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "403": {
+        "description": "Local deployment required",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

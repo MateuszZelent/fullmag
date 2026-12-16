@@ -26,6 +26,7 @@ import {
   Rows2,
   Save,
   Search,
+  Server,
   Settings,
   SkipForward,
   Square,
@@ -171,6 +172,12 @@ const MAIN_MENU_DEFINITIONS: AppMenuNode[] = [
       { id: "study.resume", label: "Resume", icon: <Play size={14} /> },
       { id: "study.stop", label: "Stop", icon: <Square size={14} /> },
       { id: "study.skip", label: "Skip Stage", icon: <SkipForward size={14} /> },
+      {
+        id: "simulation.compute-engine",
+        label: "Compute Engine…",
+        icon: <Server size={14} />,
+        shortcut: "Ctrl+Shift+E",
+      },
       {
         id: "execution",
         label: "Execution Target",

@@ -34,6 +34,7 @@ mod device;
 mod profile;
 mod pools;
 mod queue;
+mod remote_engine;
 mod workspace;
 
 const MICROLAB_CLI_LOGIN_URL: &str =
@@ -703,6 +704,69 @@ impl MicroLabSessions {
             .remove(handle);
         Ok(())
     }
+
+    /// Silently refreshes the MicroLab JWT for long-running multi-day reservations
+    /// when the current token is within 10 minutes of expiry and a local host CLI
+    /// token is stored in the encrypted vault.
+    pub(super) async fn ensure_fresh_access_token(
+        &self,
+        handle: &str,
+        current_token: &str,
+    ) -> Result<String, ApiError> {
+        const REFRESH_WINDOW_MS: u64 = 10 * 60 * 1000;
+        let now_ms = unix_time_ms();
+        let existing = self
+            .registry
+            .lock()
+            .ok()
+            .and_then(|mut reg| reg.session(handle).ok());
+        if let Some(ref entry) = existing {
+            if entry.expires_at_ms > now_ms.saturating_add(REFRESH_WINDOW_MS) {
+                return Ok(entry.access_token.clone());
+            }
+        }
+        if self.is_device_signed_out() {
+            return Ok(current_token.to_string());
+        }
+        let Some(cli_token) = self.vault.load_token() else {
+            return Ok(existing
+                .map(|e| e.access_token.clone())
+                .unwrap_or_else(|| current_token.to_string()));
+        };
+        let upstream = self
+            .authenticator
+            .cli_login(&cli_token)
+            .await
+            .map_err(|error| map_auth_error(error, RequestStage::Login))?;
+        if upstream.expires_at_ms <= unix_time_ms() {
+            return Ok(current_token.to_string());
+        }
+        let fresh_token = upstream.access_token.clone();
+        if let Ok(mut reg) = self.registry.lock() {
+            if let Some(prev) = reg.entries.get(handle) {
+                let remaining_ms = upstream.expires_at_ms.saturating_sub(unix_time_ms());
+                if let Some(expires_at) = Instant::now().checked_add(Duration::from_millis(remaining_ms)) {
+                    let user_id = prev.user_id;
+                    let profile_revision = prev.profile_revision.clone();
+                    let auth_revision = prev.auth_revision.clone();
+                    let host_token_saved = prev.host_token_saved;
+                    reg.entries.insert(
+                        handle.to_string(),
+                        Arc::new(SessionEntry {
+                            access_token: upstream.access_token,
+                            user_id,
+                            expires_at_ms: upstream.expires_at_ms,
+                            expires_at,
+                            profile_revision,
+                            auth_revision,
+                            host_token_saved,
+                        }),
+                    );
+                }
+            }
+        }
+        Ok(fresh_token)
+    }
 }
 
 fn is_valid_cli_token(token: &str) -> bool {
@@ -844,6 +908,15 @@ pub(crate) struct MicroLabRoutes<S> {
     pub(crate) pools: axum::routing::MethodRouter<S>,
     pub(crate) pool_detail: axum::routing::MethodRouter<S>,
     pub(crate) pool_control: axum::routing::MethodRouter<S>,
+    pub(crate) remote_engine_catalog: axum::routing::MethodRouter<S>,
+    pub(crate) remote_engine_state: axum::routing::MethodRouter<S>,
+    pub(crate) remote_engine_policy: axum::routing::MethodRouter<S>,
+    pub(crate) remote_engine_reservations: axum::routing::MethodRouter<S>,
+    pub(crate) remote_engine_reservation_control: axum::routing::MethodRouter<S>,
+    pub(crate) remote_engine_plan: axum::routing::MethodRouter<S>,
+    pub(crate) remote_engine_runs: axum::routing::MethodRouter<S>,
+    pub(crate) remote_engine_run_detail: axum::routing::MethodRouter<S>,
+    pub(crate) remote_engine_run_control: axum::routing::MethodRouter<S>,
 }
 
 pub(crate) fn routes<S: Clone + Send + Sync + 'static>() -> MicroLabRoutes<S> {
@@ -851,6 +924,8 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>() -> MicroLabRoutes<S> {
     MicroLabSessions::start_expiry_sweeper(&sessions);
     let pool_manager = Arc::new(pools::PoolManager::new(sessions.clone()));
     let (pools, pool_detail, pool_control) = pools::routes(pool_manager);
+    let remote_coordinator = Arc::new(remote_engine::HybridEngineCoordinator::new(sessions.clone()));
+    let remote = remote_engine::routes(remote_coordinator);
     MicroLabRoutes {
         session: routes_with_sessions(sessions.clone()),
         device: device::routes_with_sessions(sessions.clone()),
@@ -860,6 +935,15 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>() -> MicroLabRoutes<S> {
         pools,
         pool_detail,
         pool_control,
+        remote_engine_catalog: remote.catalog,
+        remote_engine_state: remote.state,
+        remote_engine_policy: remote.policy,
+        remote_engine_reservations: remote.reservations,
+        remote_engine_reservation_control: remote.reservation_control,
+        remote_engine_plan: remote.plan,
+        remote_engine_runs: remote.runs,
+        remote_engine_run_detail: remote.run_detail,
+        remote_engine_run_control: remote.run_control,
     }
 }
 

@@ -1300,6 +1300,159 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/microlab/remote-engine/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Return the canonical 19-stage compute routing catalog and 14 pipeline input configuration node kinds */
+        get: operations["platform_get_platform_microlab_remote_engine_catalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/remote-engine/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compute the deterministic multi-stage hybrid execution plan, cross-boundary handoffs, transfer estimates, and preflight checks */
+        post: operations["platform_post_platform_microlab_remote_engine_plan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/remote-engine/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Validate and persist the active Remote Engine stage routing policy and PCSS defaults */
+        put: operations["platform_put_platform_microlab_remote_engine_policy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/remote-engine/reservations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Allocate a persistent warm PCSS Reserved Engine worker (30 minutes to 7 days) */
+        post: operations["platform_post_platform_microlab_remote_engine_reservations"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Attach, detach, pre-sync assets, or release a persistent PCSS Reserved Engine lease */
+        post: operations["platform_post_platform_microlab_remote_engine_reservations_reservation_id_control"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/remote-engine/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Launch a multi-stage hybrid compute run across local, PCSS Reserved, and PCSS Per-Compute / Pool stages */
+        post: operations["platform_post_platform_microlab_remote_engine_runs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/remote-engine/runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect live stage-by-stage progress, handoffs, checkpoints, provenance, and artifacts of a hybrid run */
+        get: operations["platform_get_platform_microlab_remote_engine_runs_run_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/remote-engine/runs/{run_id}/control": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a running hybrid multi-stage run or resume from the first failed stage using saved checkpoints */
+        post: operations["platform_post_platform_microlab_remote_engine_runs_run_id_control"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/remote-engine/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get current Remote Engine stage routing policy, active PCSS reservations, hybrid run ledger, SHA-256 cache stats, and canonical Python snippet */
+        get: operations["platform_get_platform_microlab_remote_engine_state"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/microlab/session": {
         parameters: {
             query?: never;
@@ -33023,6 +33176,757 @@ export interface operations {
                 headers: {
                     /** @description Authentication challenge scheme */
                     "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_remote_engine_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Canonical compute stage routing catalog */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        compute_stages: {
+                            description: string;
+                            display_name: string;
+                            /** @enum {string} */
+                            group_id: "domain_mesh_aux" | "equilibrium_time" | "spectral_modal_nonlinear" | "sweeps_macro";
+                            handoff_artifacts: string[];
+                            /** @enum {string} */
+                            recommended_hybrid_target: "local" | "pcss_reserved" | "pcss_per_compute";
+                            sequential_only: boolean;
+                            stage_kind: string;
+                            supports_pool: boolean;
+                        }[];
+                        groups: {
+                            description: string;
+                            /** @enum {string} */
+                            group_id: "domain_mesh_aux" | "equilibrium_time" | "spectral_modal_nonlinear" | "sweeps_macro";
+                            label: string;
+                        }[];
+                        max_reserved_minutes: number;
+                        min_reserved_minutes: number;
+                        pipeline_input_nodes: {
+                            display_name: string;
+                            role: string;
+                            stage_kind: string;
+                        }[];
+                        reserved_duration_presets_minutes: number[];
+                        schema_version: string;
+                    };
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_remote_engine_plan: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-fullmag-microlab-session"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    reservation_id?: string;
+                    stages: {
+                        estimated_output_bytes?: number;
+                        input_asset_sha256s?: string[];
+                        label: string;
+                        stage_id: string;
+                        stage_kind: string;
+                        sweep_points?: number;
+                        /** @enum {string} */
+                        target_override?: "local" | "pcss_reserved" | "pcss_per_compute";
+                    }[];
+                    workspace_project_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Computed multi-stage hybrid execution plan */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        blockers: string[];
+                        /** Format: int64 */
+                        cache_saved_bytes: number;
+                        handoffs: {
+                            artifacts: string[];
+                            /** @enum {string} */
+                            direction: "local_to_local" | "local_to_remote" | "remote_to_remote_same_worker" | "remote_to_remote_lustre_cas" | "remote_to_local";
+                            /** Format: int64 */
+                            estimated_transfer_bytes: number;
+                            from_stage_id: string;
+                            to_stage_id: string;
+                            transport_channel: string;
+                            zero_home_bounce: boolean;
+                        }[];
+                        ready: boolean;
+                        stages: {
+                            label: string;
+                            planned_workers: number;
+                            requested_device: string;
+                            resolved_lane_label: string;
+                            /** @enum {string} */
+                            resolved_target: "local" | "pcss_reserved" | "pcss_per_compute";
+                            /** @enum {string} */
+                            source: "stage_override" | "stage_kind_policy" | "default_policy";
+                            stage_id: string;
+                            stage_kind: string;
+                            supports_pool: boolean;
+                        }[];
+                        /** Format: int64 */
+                        total_estimated_download_bytes: number;
+                        /** Format: int64 */
+                        total_estimated_upload_bytes: number;
+                        warnings: string[];
+                    };
+                };
+            };
+            /** @description Invalid stage plan input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_put_platform_microlab_remote_engine_policy: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-fullmag-microlab-session"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    default_target: "local" | "pcss_reserved" | "pcss_per_compute";
+                    /** @enum {string} */
+                    local_lane: "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
+                    pcss_defaults: {
+                        /** @enum {string} */
+                        failure_policy: "continue_independent" | "stop_on_first_error";
+                        idle_auto_release_minutes: number;
+                        memory_gb: number;
+                        non_blocking_per_compute: boolean;
+                        num_cpus: number;
+                        output_directory?: string;
+                        /** @enum {string} */
+                        partition: "proxima" | "proxima-cpu" | "standard";
+                        per_compute_time_limit: string;
+                        pool_max_workers: number;
+                        project_id?: number;
+                        /** @enum {string} */
+                        requested_device: "auto" | "gpu" | "cpu";
+                        reserved_duration_minutes: number;
+                        share_reservation_across_projects: boolean;
+                    };
+                    stage_kind_routes: {
+                        [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
+                    };
+                    stage_overrides: {
+                        [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
+                    };
+                    /** @enum {string} */
+                    transfer_mode: "smart_sync" | "full_mirror" | "metadata_only";
+                };
+            };
+        };
+        responses: {
+            /** @description Updated Remote Engine state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, unknown>;
+                };
+            };
+            /** @description Invalid stage routing policy or forced GPU partition mismatch */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_remote_engine_reservations: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    duration_minutes: number;
+                    idle_auto_release_minutes?: number;
+                    memory_gb: number;
+                    name: string;
+                    num_cpus: number;
+                    /** @enum {string} */
+                    partition: "proxima" | "proxima-cpu" | "standard";
+                    project_id: number;
+                    /** @enum {string} */
+                    requested_device: "auto" | "gpu" | "cpu";
+                    workspace_project_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Created Reserved Engine lease */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, unknown>;
+                };
+            };
+            /** @description Invalid reservation parameters or forced GPU partition violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or expired MicroLab session */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_remote_engine_reservations_reservation_id_control: {
+        parameters: {
+            query?: never;
+            header: {
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                reservation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    action: "attach" | "detach" | "release" | "sync_assets";
+                    assets?: {
+                        content_base64?: string;
+                        content_utf8?: string;
+                        expected_sha256?: string;
+                        local_path?: string;
+                        remote_name: string;
+                    }[];
+                    workspace_project_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Updated Reserved Engine lease */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, unknown>;
+                };
+            };
+            /** @description Missing or expired MicroLab session */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Reservation not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_remote_engine_runs: {
+        parameters: {
+            query?: never;
+            header: {
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name: string;
+                    output_directory?: string;
+                    project_id?: number;
+                    /** Format: uuid */
+                    reservation_id?: string;
+                    shared_assets?: {
+                        content_base64?: string;
+                        content_utf8?: string;
+                        expected_sha256?: string;
+                        local_path?: string;
+                        remote_name: string;
+                    }[];
+                    stages: {
+                        input_assets?: {
+                            content_base64?: string;
+                            content_utf8?: string;
+                            expected_sha256?: string;
+                            local_path?: string;
+                            remote_name: string;
+                        }[];
+                        label: string;
+                        max_workers?: number;
+                        script_source: string;
+                        shards?: {
+                            input_assets?: {
+                                content_base64?: string;
+                                content_utf8?: string;
+                                expected_sha256?: string;
+                                local_path?: string;
+                                remote_name: string;
+                            }[];
+                            label: string;
+                            script_source: string;
+                            shard_id: string;
+                        }[];
+                        stage_id: string;
+                        stage_kind: string;
+                        /** @enum {string} */
+                        target_override?: "local" | "pcss_reserved" | "pcss_per_compute";
+                    }[];
+                    /** @enum {string} */
+                    transfer_mode?: "smart_sync" | "full_mirror" | "metadata_only";
+                    workspace_project_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Created and launched hybrid multi-stage run */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, unknown>;
+                };
+            };
+            /** @description Invalid hybrid run specification or GPU lane violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or expired MicroLab session */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_remote_engine_runs_run_id: {
+        parameters: {
+            query?: never;
+            header: {
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Detailed hybrid run status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: int64 */
+                        created_at_ms: number;
+                        /** Format: int64 */
+                        ended_at_ms?: number;
+                        handoffs: Record<string, unknown>[];
+                        name: string;
+                        output_directory: string;
+                        project_id?: number;
+                        reservation_id?: string;
+                        /** Format: uuid */
+                        run_id: string;
+                        stages: {
+                            cache_hits: number;
+                            checkpoint_path?: string;
+                            /** Format: int64 */
+                            downloaded_bytes: number;
+                            /** Format: int64 */
+                            ended_at_ms?: number;
+                            error_summary?: string;
+                            label: string;
+                            output_files: {
+                                path: string;
+                                sha256?: string;
+                                /** Format: int64 */
+                                size: number;
+                            }[];
+                            planned_workers: number;
+                            resolved_execution?: unknown;
+                            /** @enum {string} */
+                            resolved_target: "local" | "pcss_reserved" | "pcss_per_compute";
+                            stage_id: string;
+                            stage_index: number;
+                            stage_kind: string;
+                            /** Format: int64 */
+                            started_at_ms?: number;
+                            /** @enum {string} */
+                            status: "pending" | "provisioning" | "syncing" | "running" | "completed" | "failed" | "cancelled";
+                            /** Format: int64 */
+                            uploaded_bytes: number;
+                            worker_task_ids?: number[];
+                        }[];
+                        /** @enum {string} */
+                        status: "planned" | "running" | "completed" | "failed" | "cancelled";
+                        /** @enum {string} */
+                        transfer_mode: "smart_sync" | "full_mirror" | "metadata_only";
+                        /** Format: int64 */
+                        updated_at_ms: number;
+                        workspace_project_id?: string;
+                    };
+                };
+            };
+            /** @description Missing or expired MicroLab session */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Hybrid run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_remote_engine_runs_run_id_control: {
+        parameters: {
+            query?: never;
+            header: {
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    action: "cancel" | "resume_from_failed_stage";
+                };
+            };
+        };
+        responses: {
+            /** @description Updated hybrid run detail */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, unknown>;
+                };
+            };
+            /** @description Missing or expired MicroLab session */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Hybrid run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_remote_engine_state: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional Fullmag MicroLab session handle. When present, enriches auth preflight and scopes reservations/runs to the signed-in user. */
+                "x-fullmag-microlab-session"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current Hybrid Remote Engine state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        auth_preflight: {
+                            host_token_saved: boolean;
+                            /** Format: int64 */
+                            jwt_expires_at_ms?: number;
+                            multi_day_safe: boolean;
+                            signed_in: boolean;
+                            username?: string;
+                        };
+                        cache_stats: {
+                            entries: number;
+                            hit_count: number;
+                            /** Format: int64 */
+                            saved_bytes: number;
+                            /** Format: int64 */
+                            total_bytes: number;
+                        };
+                        canonical_python_snippet: string;
+                        policy: {
+                            /** @enum {string} */
+                            default_target: "local" | "pcss_reserved" | "pcss_per_compute";
+                            /** @enum {string} */
+                            local_lane: "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
+                            pcss_defaults: {
+                                /** @enum {string} */
+                                failure_policy: "continue_independent" | "stop_on_first_error";
+                                idle_auto_release_minutes: number;
+                                memory_gb: number;
+                                non_blocking_per_compute: boolean;
+                                num_cpus: number;
+                                output_directory?: string;
+                                /** @enum {string} */
+                                partition: "proxima" | "proxima-cpu" | "standard";
+                                per_compute_time_limit: string;
+                                pool_max_workers: number;
+                                project_id?: number;
+                                /** @enum {string} */
+                                requested_device: "auto" | "gpu" | "cpu";
+                                reserved_duration_minutes: number;
+                                share_reservation_across_projects: boolean;
+                            };
+                            stage_kind_routes: {
+                                [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
+                            };
+                            stage_overrides: {
+                                [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
+                            };
+                            /** @enum {string} */
+                            transfer_mode: "smart_sync" | "full_mirror" | "metadata_only";
+                        };
+                        reservations: {
+                            attached_workspace_project_id?: string;
+                            cached_assets_count: number;
+                            /** Format: int64 */
+                            cached_bytes: number;
+                            /** Format: int64 */
+                            created_at_ms: number;
+                            duration_minutes: number;
+                            /** Format: int64 */
+                            expires_at_ms?: number;
+                            idle_auto_release_minutes: number;
+                            jwt_auto_refresh_ready: boolean;
+                            /** Format: int64 */
+                            last_activity_ms?: number;
+                            last_error?: string;
+                            memory_gb: number;
+                            name: string;
+                            num_cpus: number;
+                            /** @enum {string} */
+                            partition: "proxima" | "proxima-cpu" | "standard";
+                            project_id: number;
+                            /** Format: int64 */
+                            ready_at_ms?: number;
+                            /** @enum {string} */
+                            requested_device: "auto" | "gpu" | "cpu";
+                            /** Format: uuid */
+                            reservation_id: string;
+                            resolved_execution?: unknown;
+                            /** @enum {string} */
+                            status: "provisioning" | "ready" | "busy" | "detached" | "releasing" | "released" | "failed";
+                            task_id?: number;
+                            time_limit: string;
+                            /** Format: int64 */
+                            updated_at_ms: number;
+                            warnings: string[];
+                            worker_host_summary?: string;
+                        }[];
+                        runs: {
+                            completed_stages: number;
+                            /** Format: int64 */
+                            created_at_ms: number;
+                            /** Format: int64 */
+                            ended_at_ms?: number;
+                            failed_stages: number;
+                            name: string;
+                            output_directory: string;
+                            /** Format: uuid */
+                            run_id: string;
+                            /** @enum {string} */
+                            status: "planned" | "running" | "completed" | "failed" | "cancelled";
+                            total_stages: number;
+                            /** @enum {string} */
+                            transfer_mode: "smart_sync" | "full_mirror" | "metadata_only";
+                            /** Format: int64 */
+                            updated_at_ms: number;
+                            workspace_project_id?: string;
+                        }[];
+                        schema_version: string;
+                    };
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required */
+            403: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
