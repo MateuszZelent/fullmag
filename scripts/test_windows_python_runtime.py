@@ -88,7 +88,7 @@ def test_embed_inventory_and_staging(tmp_path, distribution, case):
         assert hashlib.sha256((destination / entry["path"]).read_bytes()).hexdigest() == entry["sha256"]
 
 
-@pytest.mark.parametrize("case", ["valid", "tampered", "external_path", "not_isolated", "wrong_version", "wrong_executable"])
+@pytest.mark.parametrize("case", ["valid", "tampered", "external_path", "not_isolated", "user_site_enabled", "wrong_version", "wrong_executable"])
 def test_runtime_verification_poisoned_environment(tmp_path, distribution, monkeypatch, case):
     destination = tmp_path / "application"
     destination.mkdir()
@@ -104,6 +104,8 @@ def test_runtime_verification_poisoned_environment(tmp_path, distribution, monke
         proof["paths"].append(str(tmp_path))
     elif case == "not_isolated":
         proof["isolated"] = 0
+    elif case == "user_site_enabled":
+        proof["no_user_site"] = 0
     elif case == "wrong_version":
         proof["version"] = [3, 13, 0]
     elif case == "wrong_executable":
@@ -112,7 +114,9 @@ def test_runtime_verification_poisoned_environment(tmp_path, distribution, monke
         assert kwargs["env"]["PATH"] == ""
         assert kwargs["env"]["PYTHONHOME"] == "invalid-external-python"
         assert kwargs["env"]["PYTHONPATH"] == "invalid-external-modules"
+        assert kwargs["env"]["PYTHONNOUSERSITE"] == "0"
         assert args[0] == str(python_dir / "python.exe")
+        assert args[1:6] == ["-I", "-u", "-X", "utf8", "-c"]
         return subprocess.CompletedProcess(args, 0, json.dumps(proof), "")
     monkeypatch.setattr(runtime.subprocess, "run", probe)
     if case == "valid":
