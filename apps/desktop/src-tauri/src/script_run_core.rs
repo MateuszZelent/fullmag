@@ -588,6 +588,7 @@ pub fn child_env_changes(
         .collect();
     let mut set: Vec<(String, OsString)> = vec![
         ("FULLMAG_LAUNCHED_BY".into(), "desktop".into()),
+        ("FULLMAG_API_BIND_IP".into(), "127.0.0.1".into()),
         ("FULLMAG_REPO_ROOT".into(), repo_root.as_os_str().to_owned()),
         ("FULLMAG_STATE_ROOT".into(), state_root.as_os_str().to_owned()),
     ];
@@ -1114,6 +1115,7 @@ mod tests {
         assert!(!remove.contains(&"PATH".to_string()));
         let value = |name: &str| set.iter().find(|(n, _)| n == name).map(|(_, v)| v.to_string_lossy().into_owned());
         assert_eq!(value("FULLMAG_LAUNCHED_BY").as_deref(), Some("desktop"));
+        assert_eq!(value("FULLMAG_API_BIND_IP").as_deref(), Some("127.0.0.1"));
         assert_eq!(value("FULLMAG_FDM_EXECUTION").as_deref(), Some("gpu"));
         assert_eq!(value("FULLMAG_FEM_EXECUTION").as_deref(), Some("gpu"));
         assert!(value("FULLMAG_STATE_ROOT").is_some() && value("FULLMAG_REPO_ROOT").is_some());

@@ -5,9 +5,65 @@ import math
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
+import uuid
+
+
+def check_script_window(cli: Path, script: Path, env: dict, directory: Path) -> None:
+    """Check that the desktop child serves its workspace and waits for Compute."""
+    directory.mkdir()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    instance = str(uuid.uuid4())
+    progress = directory / "progress.json"
+    receipt = directory / "receipt.json"
+    child_env = dict(env, FULLMAG_API_INSTANCE_ID=instance, FULLMAG_API_BIND_IP="127.0.0.1",
+                     FULLMAG_LAUNCHED_BY="desktop", FULLMAG_REPO_ROOT=str(cli.parent.parent))
+    process = subprocess.Popen([
+        cli, "--interactive", "--wait-for-solve", "--ui", "desktop", "--launched-by", "desktop",
+        "--api-port", str(port), "--expect-script-sha256", hashlib.sha256(script.read_bytes()).hexdigest(),
+        "--receipt", receipt, "--output-dir", directory / "results", "--existing-output", "error", script,
+    ], cwd=script.parent, env=child_env, stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(f"Desktop script exited early with code {process.returncode}")
+            if progress.is_file():
+                state = json.loads(progress.read_text(encoding="utf-8"))
+                if state["ui_ready"] and state["state"] == "waiting_for_solve" and state["api_port"] == port:
+                    break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("The desktop script never reached the ready state")
+        api = f"http://127.0.0.1:{port}"
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with client.open(api + "/healthz", timeout=5) as response:
+            if response.headers.get("x-fullmag-api-instance") != instance:
+                raise RuntimeError("Unexpected desktop script API")
+        with client.open(api + "/workspace/?fullmag_api_instance=" + instance, timeout=10) as response:
+            web = cli.parent.parent / ".fullmag/local/web/workspace/index.html"
+            if response.read() != web.read_bytes():
+                raise RuntimeError("Desktop script API did not serve the packaged workspace")
+    finally:
+        if process.poll() is None:
+            (directory / "stop-request").touch()
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+    outcome = json.loads(receipt.read_text(encoding="utf-8"))["outcome"]
+    if process.returncode != 130 or outcome["status"] != "cancelled":
+        raise RuntimeError(f"Desktop script did not acknowledge Stop: {outcome}")
+    print("Verified the desktop script workspace, wait for Compute and Stop")
 
 
 def smoke(root: Path, example: Path) -> None:
@@ -39,10 +95,13 @@ def smoke(root: Path, example: Path) -> None:
         doctor = subprocess.check_output([cli, "runtime", "doctor"], cwd=work, env=env, text=True, timeout=30)
         if "OK cpu-reference fdm/cpu/double (strict)" not in doctor.splitlines():
             raise ValueError(f"FDM CPU is missing from the desktop runtime registry:\n{doctor}")
+        # The Tauri launcher passes --existing-output and other options before
+        # the filename. This also exercises the CLI's script-mode detection.
         result = subprocess.check_output([
-            cli, script, "--headless", "--backend", "fdm", "--device", "cpu", "--json",
+            cli, "--headless", "--backend", "fdm", "--device", "cpu", "--json",
             "--workspace-root", work / "history", "--receipt", receipt,
             "--expect-script-sha256", hashlib.sha256(script.read_bytes()).hexdigest(),
+            "--existing-output", "error", script,
         ], cwd=work, env=env, text=True, timeout=90)
         run = json.loads(result)
         report = json.loads(receipt.read_text(encoding="utf-8"))
@@ -58,6 +117,7 @@ def smoke(root: Path, example: Path) -> None:
                 or not (script.with_suffix(".zarr") / "fullmag-run.json").is_file()):
             raise ValueError(f"Packaged FDM CPU simulation failed: {actual}")
         print(f"Verified {actual['engine_id']} with {run['total_steps']} steps and a Zarr result")
+        check_script_window(cli, script, env, work / "desktop")
 
 
 if __name__ == "__main__":

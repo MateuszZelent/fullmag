@@ -3904,6 +3904,16 @@ srv.serve_forever()
         assert_eq!(web_dir, web);
         assert_eq!(static_root, web);
         assert_eq!(available, command_exists("node"));
+
+        // The script window loads its own API port, even on a developer PC
+        // with Node on PATH. Simulate an available Node on either platform.
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let node = root.join("bin").join(format!("node{}", super::EXE_SUFFIX));
+        std::fs::write(node, "node").unwrap();
+        std::fs::write(root.join("release-manifest.json"), "{}").unwrap();
+        let (_, static_root, _, external) = browser_control_room_assets(&root, false).unwrap();
+        assert_eq!(static_root, web);
+        assert!(!external);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -3977,6 +3987,10 @@ fn browser_control_room_assets(
     };
     let external_control_room_available = if dev_mode {
         control_room_node_program(root, dev_mode).is_some() && dev_server.is_file()
+    } else if root.join("release-manifest.json").is_file() {
+        // Desktop archives serve the static export at the API's own origin.
+        // A system Node installation must not disable that route.
+        false
     } else {
         control_room_node_program(root, dev_mode).is_some()
             && dev_server.is_file()
