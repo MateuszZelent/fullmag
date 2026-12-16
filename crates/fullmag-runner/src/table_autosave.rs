@@ -210,7 +210,9 @@ impl TableStore {
             }
             TableAutosaveCadence::AcceptedSteps { every_steps } => {
                 let every_steps = *every_steps;
-                if stats.step != 0 && stats.step % every_steps != 0 {
+                if self.last_sampled_step == Some(stats.step)
+                    || (stats.step != 0 && stats.step % every_steps != 0)
+                {
                     return Ok(false);
                 }
                 Some("accepted_step_cadence".to_string())
@@ -1041,6 +1043,7 @@ mod tests {
 
         for step in 0..=23 {
             store.append_if_due(&stats(step, 0.0)).unwrap();
+            assert!(!store.append_if_due(&stats(step, 0.0)).unwrap());
         }
         assert!(store.append_final_if_needed(&stats(23, 0.0)).unwrap());
         assert!(!store.append_final_if_needed(&stats(23, 0.0)).unwrap());

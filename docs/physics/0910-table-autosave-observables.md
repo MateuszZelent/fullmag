@@ -118,6 +118,16 @@ trust-region, or adaptive-controller candidates are diagnostics, not table
 rows. A relaxation table always includes the initial and final state; a final
 state already on cadence is not duplicated.
 
+Native FEM direct relaxation may confirm the torque at a state already
+observed. The completion records the stopping criterion. The separate
+`solver/terminal_observation.v1.json` artifact retains the native observation
+as `StepStats` with its original index and diagnostics. It does not add
+another scalar row, accepted step or table sample. If the initial
+state satisfies the torque tolerance, the stage has one sample at step zero
+and zero accepted solver steps. For a run with accepted updates, the
+accepted trace takes precedence over the output sampling cadence. A
+standalone field probe still publishes its own observation at step zero.
+
 For single-layer FDM relaxation the same rule applies independently to
 each field requested with `FieldAutosave.every_steps`. Direct minimization
 can keep physical time fixed at zero. Use the accepted step to distinguish
@@ -687,6 +697,11 @@ kwalifikacji pełnego biegu na urządzeniu.
 | `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `record_accepted_state` | Publish scalar data and due fields only after accepting the CUDA trial. |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_fields` | Share per-field cadence and snapshot deduplication with final publication. |
 | `crates/fullmag-runner/src/artifact_pipeline.rs` | `cuda_direct_minimizers_save_each_due_field_at_the_accepted_step` | Check BB and nonlinear CG stage indices at two field cadences and a shared terminal state. |
+| `crates/fullmag-runner/src/fem/relax/finalize.rs` | `finalize_native_fem_relaxation_with_vortex` | Keep the native terminal observation without resampling an already published state. |
+| `crates/fullmag-runner/src/artifacts.rs` | `solver_advance_count` | Use the accepted trace or the final step relative to the checkpoint. |
+| `crates/fullmag-runner/src/artifact_pipeline.rs` | `fem_minimizer_publishes_one_scalar_per_state_including_initial_equilibrium` | Check native FEM minimizer scalar rows and Zarr indices with zero and one accepted update. |
+| `crates/fullmag-runner/src/fem/relax/finalize.rs` | `terminal_confirmation_preserves_the_accepted_minimizer_row` | Preserve the accepted row and its distinct same-step diagnostic after a successful update. |
+| `crates/fullmag-runner/src/artifacts.rs` | `fem_torque_confirmation_does_not_count_as_an_advance` | Count no extra step for initial and terminal torque confirmations. |
 | `crates/fullmag-runner/src/dispatch.rs` | `native_fem_requires_initial_snapshot` | Request initialized native FEM stats for live, minimizer, field, and physical-time table consumers. |
 | `crates/fullmag-runner/src/dispatch.rs` | `native_fem_should_initialize_stage_autosave_table` | Admit the scalar origin event for a fresh physical-time FEM LLG stage. |
 | `crates/fullmag-runner/src/artifact_pipeline.rs` | `record_stage_autosave_scalar` | Enqueue initialized scalar stats for the StageAutosave table. |

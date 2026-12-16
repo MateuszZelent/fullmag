@@ -3065,9 +3065,10 @@ pub(crate) fn is_non_zero_mpi_rank() -> bool {
     false
 }
 
-/// Scalar sampling may omit steps. A dynamic FDM terminal row carries the
-/// cumulative accepted index, including any advances before a recovery.
-fn fdm_step_count(
+/// Output rows can omit advances or include an initial state and terminal
+/// confirmation. The trace counts accepted updates in this run. Without a
+/// trace, use the cumulative terminal step relative to the recovered state.
+fn solver_advance_count(
     rows: &[StepStats],
     trace: Option<&[StepStats]>,
     resumed_at: u64,
@@ -3077,7 +3078,7 @@ fn fdm_step_count(
     }
     let Some(last) = rows.last() else { return Ok(0) };
     last.step.checked_sub(resumed_at).ok_or_else(|| {
-        Error::new(ErrorKind::InvalidData, "terminal FDM step precedes its checkpoint")
+        Error::new(ErrorKind::InvalidData, "terminal solver step precedes its checkpoint")
     })
 }
 
@@ -3235,7 +3236,7 @@ pub(crate) fn write_artifacts(
         fem_gpu_relaxation_qualification: &fem_gpu_relaxation_qualification,
         executed,
         accepted_solver_steps: {
-            let count_fdm_advances = match &plan.backend_plan {
+            let count_advances = match &plan.backend_plan {
                 BackendPlanIR::Fdm(fdm) => {
                     fdm.elastodynamics.is_some()
                         || fdm.mel_uniform_strain.is_some()
@@ -3243,10 +3244,13 @@ pub(crate) fn write_artifacts(
                             && fdm.relaxation.is_none())
                 }
                 BackendPlanIR::FdmMultilayer(fdm) => fdm.elastodynamics.is_some(),
+                BackendPlanIR::Fem(fem) => {
+                    crate::fem::relax::algorithm::native_step_control(fem.relaxation.as_ref()).is_some()
+                }
                 _ => false,
             };
-            if count_fdm_advances {
-                fdm_step_count(
+            if count_advances {
+                solver_advance_count(
                     &executed.result.steps,
                     diagnostic_steps.as_deref(),
                     solver_resume.map_or(0, |resume| resume.step),
@@ -11778,17 +11782,29 @@ mod tests {
     }
 
     #[test]
+    fn fem_torque_confirmation_does_not_count_as_an_advance() {
+        let row = |step| StepStats { step, ..StepStats::default() };
+        assert_eq!(solver_advance_count(&[row(0)], None, 0).unwrap(), 0);
+        assert_eq!(solver_advance_count(&[row(1), row(1)], None, 0).unwrap(), 1);
+        let trace = [row(1), row(2)];
+        assert_eq!(
+            solver_advance_count(&[row(0), row(2), row(2)], Some(&trace), 0).unwrap(),
+            2,
+        );
+    }
+
+    #[test]
     fn coupled_fdm_counts_advances_instead_of_sampled_rows() {
         let row = |step| StepStats { step, ..StepStats::default() };
-        let count = |rows: &[StepStats]| fdm_step_count(rows, None, 0).unwrap();
+        let count = |rows: &[StepStats]| solver_advance_count(rows, None, 0).unwrap();
         assert_eq!(count(&[]), 0);
         assert_eq!(count(&[row(0)]), 0);
         assert_eq!(count(&[row(0), row(1)]), 1);
         assert_eq!(count(&[row(1)]), 1);
         assert_eq!(count(&[row(0), row(8), row(13)]), 13);
-        assert_eq!(fdm_step_count(&[row(13)], None, 8).unwrap(), 5);
-        assert_eq!(fdm_step_count(&[], Some(&[row(8), row(9)]), 7).unwrap(), 2);
-        assert!(fdm_step_count(&[row(6)], None, 7).is_err());
+        assert_eq!(solver_advance_count(&[row(13)], None, 8).unwrap(), 5);
+        assert_eq!(solver_advance_count(&[], Some(&[row(8), row(9)]), 7).unwrap(), 2);
+        assert!(solver_advance_count(&[row(6)], None, 7).is_err());
     }
 
     #[test]

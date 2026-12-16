@@ -664,6 +664,36 @@
       "responsibility": "Check BB and nonlinear CG stage indices at two field cadences and a shared terminal state."
     },
     {
+      "id": "fem-final-observation",
+      "path": "crates/fullmag-runner/src/fem/relax/finalize.rs",
+      "symbol": "finalize_native_fem_relaxation_with_vortex",
+      "responsibility": "Keep the native terminal observation without resampling an already published state."
+    },
+    {
+      "id": "solver-advance-count",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "solver_advance_count",
+      "responsibility": "Use the accepted trace or the final step relative to the checkpoint."
+    },
+    {
+      "id": "fem-observation-test",
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "fem_minimizer_publishes_one_scalar_per_state_including_initial_equilibrium",
+      "responsibility": "Check native FEM minimizer scalar rows and Zarr indices with zero and one accepted update."
+    },
+    {
+      "id": "fem-terminal-test",
+      "path": "crates/fullmag-runner/src/fem/relax/finalize.rs",
+      "symbol": "terminal_confirmation_preserves_the_accepted_minimizer_row",
+      "responsibility": "Preserve the accepted row and its distinct same-step diagnostic after a successful update."
+    },
+    {
+      "id": "fem-count-test",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "fem_torque_confirmation_does_not_count_as_an_advance",
+      "responsibility": "Count no extra step for initial and terminal torque confirmations."
+    },
+    {
       "id": "native-fem-origin-limit",
       "path": "crates/fullmag-runner/src/dispatch.rs",
       "symbol": "native_fem_requires_initial_snapshot",
@@ -1043,6 +1073,21 @@
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "table_store_appends_initial_periodic_and_final_accepted_steps",
       "scope": "Accepted-step cadence and final-state insertion."
+    },
+    {
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "fem_minimizer_publishes_one_scalar_per_state_including_initial_equilibrium",
+      "scope": "Check native FEM minimizer scalar rows and Zarr indices with zero and one accepted update."
+    },
+    {
+      "path": "crates/fullmag-runner/src/fem/relax/finalize.rs",
+      "symbol": "terminal_confirmation_preserves_the_accepted_minimizer_row",
+      "scope": "Preserve the accepted row and its distinct same-step diagnostic after a successful update."
+    },
+    {
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "fem_torque_confirmation_does_not_count_as_an_advance",
+      "scope": "Count no extra step for initial and terminal torque confirmations."
     },
     {
       "path": "crates/fullmag-runner/src/artifact_pipeline.rs",

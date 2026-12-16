@@ -3601,6 +3601,84 @@ mod tests {
         assert!(recorder.due_accepted_step_fields(2, true).is_empty());
     }
 
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn fem_minimizer_publishes_one_scalar_per_state_including_initial_equilibrium() {
+        use crate::autosave_storage::StageSampleCoordinate;
+        use crate::dispatch::{execute_fem, test_tiny_fem_plan, FemEngine};
+        use fullmag_ir::{RelaxStopIR, RelaxationAlgorithmIR, RelaxationControlIR};
+
+        if !crate::native_fem::is_cpu_available() {
+            assert_ne!(std::env::var("FULLMAG_REQUIRE_CUDA_TESTS").as_deref(), Ok("1"));
+            return;
+        }
+        for (tolerance, expected) in [(Some(1.0e30), vec![0_u64]), (None, vec![0, 1])] {
+            let output = tempfile::tempdir().unwrap();
+            let recording = tempfile::tempdir().unwrap();
+            let mut config = physical_field_autosave_config(1.0);
+            config.policy.fields.clear();
+            config.policy.table = Some(fullmag_ir::TableAutosaveIR {
+                kind: "table_autosave".into(),
+                table_id: "default".into(),
+                sample_period_s: None,
+                sample_period_policy: None,
+                resolved_sample_period_s: None,
+                every_steps: Some(1),
+                quantities: vec!["step".into()],
+                expressions: Vec::new(),
+            });
+            let context = FieldArtifactContext {
+                snapshot_owner: None,
+                problem_name: "fem-minimizer".into(),
+                ir_version: "v0".into(),
+                source_hash: None,
+                execution_mode: fullmag_ir::ExecutionMode::Strict,
+                layout: serde_json::json!({"kind": "fem"}),
+                magnetization_field_semantics: Ok(None),
+                execution_resolution: None,
+            };
+            let mut pipeline = ArtifactPipeline::start_with_stage_autosave_roots_and_identity_and_field_storage(
+                output.path().into(), recording.path().into(), context, 2, Some(config),
+                None, Some("run".into()), FieldArtifactStorage::Zarr,
+            ).unwrap();
+            let mut plan = test_tiny_fem_plan();
+            plan.external_field = Some([0.0, 0.0, 2.0e5]);
+            plan.relaxation = Some(RelaxationControlIR {
+                algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+                stop: RelaxStopIR {
+                    torque_tolerance_apm: tolerance,
+                    energy_tolerance_j: None,
+                    max_steps: Some(if tolerance.is_some() { 5 } else { 1 }),
+                    max_relaxation_time_s: None,
+                },
+            });
+            let run = execute_fem(
+                FemEngine::CpuNative, &plan, 1e-12, &[], None, Some(pipeline.sender()),
+            ).unwrap();
+            let rows = run.result.steps.iter().map(|row| row.step).collect::<Vec<_>>();
+            assert_eq!(rows, expected);
+            let confirmation = run.auxiliary_artifacts.iter().find(|item| {
+                item.relative_path == "solver/terminal_observation.v1.json"
+            });
+            if tolerance.is_some() {
+                let obs: StepStats = serde_json::from_slice(&confirmation.unwrap().bytes).unwrap();
+                assert_eq!(obs.step, 0);
+                assert_eq!(run.result.completion.unwrap().reason, Some(fullmag_ir::StageStopReason::Torque));
+            } else {
+                assert!(confirmation.is_none());
+            }
+            assert_eq!(pipeline.finish().unwrap().scalar_rows_written, expected.len());
+            let index = crate::autosave_zarr::read_logical_index(
+                &recording.path().join("state.zarr"),
+            ).unwrap();
+            let steps = index.iter().map(|item| match item.coordinate {
+                StageSampleCoordinate::AcceptedStep { accepted_step } => accepted_step,
+                other => panic!("unexpected table coordinate {other:?}"),
+            }).collect::<Vec<_>>();
+            assert_eq!(steps, expected);
+        }
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_direct_minimizers_save_each_due_field_at_the_accepted_step() {
