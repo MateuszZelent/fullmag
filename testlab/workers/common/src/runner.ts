@@ -300,6 +300,12 @@ export class WorkerRunnerLoop {
     }
   }
 
+  private get leaseTtlS(): number {
+    // Cold native builds can stall the Windows Hub under memory pressure.
+    // Keep renewals frequent and leave the UI and explicit operator leases alone.
+    return this.options.leaseTtlS ?? (this.options.workerType === "runner-solver" ? 30 * 60 : 120);
+  }
+
   private get effectiveNodeId(): string {
     return (
       this.options.nodeId?.trim() ||
@@ -370,7 +376,7 @@ export class WorkerRunnerLoop {
       capabilities: this.options.capabilities,
       environment_ids: this.options.environmentIds,
       ...(gpuDevices !== undefined ? { gpu_devices: gpuDevices } : {}),
-      lease_ttl_s: this.options.leaseTtlS ?? 120,
+      lease_ttl_s: this.leaseTtlS,
     });
 
     if (!assignment) {
@@ -451,7 +457,7 @@ export class WorkerRunnerLoop {
             capabilities: this.options.capabilities,
             environment_ids: this.options.environmentIds,
             ...(this.cachedGpuDevices !== undefined ? { gpu_devices: this.cachedGpuDevices } : {}),
-            lease_ttl_s: this.options.leaseTtlS ?? 120,
+            lease_ttl_s: this.leaseTtlS,
           });
           if (!assignment) {
             break;
@@ -520,7 +526,7 @@ export class WorkerRunnerLoop {
     let timedOut = false;
     let currentTargetExecutionId: string | undefined;
 
-    const leaseTtlS = this.options.leaseTtlS ?? 120;
+    const leaseTtlS = this.leaseTtlS;
     const heartbeatIntervalMs = Math.max(
       1000,
       this.options.heartbeatIntervalMs ?? Math.min(15_000, Math.floor((leaseTtlS * 1000) / 3)),
@@ -762,6 +768,41 @@ export class WorkerRunnerLoop {
         }
       };
 
+      // Only retry reads for an already submitted solver job. Replaying a POST
+      // after a dropped response could launch a second checkout or computation.
+      const readSolverJob = async (jobId: string) => {
+        const { signal } = abortController;
+        const windowMs = Math.min(15 * 60_000, (leaseTtlS * 1000) / 2);
+        const deadline = performance.now() + windowMs;
+        let delayMs = 1000;
+        for (;;) {
+          signal.throwIfAborted();
+          const remaining = Math.ceil(deadline - performance.now());
+          if (remaining <= 0) throw new Error("Przekroczono czas odczytu stanu zadania provisionera.");
+          const readTimeout = AbortSignal.timeout(Math.min(60_000, remaining));
+          let state;
+          try {
+            state = await this.options.client.getProvisionJob(
+              assignment.attempt_id, jobId, AbortSignal.any([signal, readTimeout]),
+            );
+          } catch (error) {
+            signal.throwIfAborted();
+            const status = error instanceof Error && "status" in error ? error.status : null;
+            const transient = typeof status === "number"
+              ? [408, 429, 502, 503, 504].includes(status)
+              : readTimeout.aborted ||
+                (error instanceof TypeError && ["fetch failed", "terminated"].includes(error.message));
+            if (!transient || performance.now() + delayMs >= deadline) throw error;
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            delayMs = Math.min(5000, delayMs * 2);
+            continue;
+          }
+          signal.throwIfAborted();
+          if (state.job_id !== jobId) throw new Error("Odpowiedź provisionera dotyczy innego zadania.");
+          return state;
+        }
+      };
+
       const provisionFullmagCheckout: AttemptExecutionContext["provisionFullmagCheckout"] = async (
         options,
       ) => {
@@ -800,12 +841,11 @@ export class WorkerRunnerLoop {
         }
         let pollMs = 400;
         while (!abortController.signal.aborted) {
-          const state = await this.options.client.getProvisionJob(
-            assignment.attempt_id,
-            job.job_id,
-          );
+          const state = managedBuild
+            ? await readSolverJob(job.job_id)
+            : await this.options.client.getProvisionJob(assignment.attempt_id, job.job_id);
           abortController.signal.throwIfAborted();
-          if (state.job_id !== job.job_id) {
+          if (!managedBuild && state.job_id !== job.job_id) {
             throw new Error("Odpowiedź provisionera dotyczy innego zadania.");
           }
           if (managedBuild && claimTimer && (state.status === "running" || state.status === "ready")) {
@@ -920,7 +960,7 @@ export class WorkerRunnerLoop {
         });
 
         while (!abortController.signal.aborted) {
-          const state = await this.options.client.getProvisionJob(assignment.attempt_id, job.job_id);
+          const state = await readSolverJob(job.job_id);
           if (state.status === "failed") {
             throw new Error(state.error || "Wykonanie skryptu Fullmag w kontenerze backendu nie powiodło się.");
           }

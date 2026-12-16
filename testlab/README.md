@@ -19,6 +19,16 @@ Odczyt postępu i kolejne zlecenia nie odnawiają limitu. Czas na obliczenia
 `timeout_s` zaczyna biec po uzyskaniu gotowego backendu. Operator może
 anulować próbę również podczas przygotowania.
 
+Wykonawca solvera domyślnie odnawia dzierżawę próby co 15 sekund,
+a provisioner odnawia zlecenie przygotowania lub wykonania co 25 sekund.
+Obie dzierżawy trwają 30 minut od ostatniego potwierdzenia przez Hub.
+Po awarii wykonawcy uzgodnienie stanu zasobu może więc zacząć się później.
+Przy przejściowym błędzie łączności wykonawca ponawia tylko odczyt stanu
+istniejącego zadania przygotowania przypiętej wersji lub obliczeń, przez
+najwyżej połowę czasu dzierżawy i do 15 minut. Nie zleca drugi raz
+obliczeń i nie przedłuża limitu przygotowania ani czasu solvera.
+Odrzucenie dzierżawy kończy ponawianie.
+
 Jeśli przygotowanie zakończy się po anulowaniu lub błędzie etapu budowania,
 Hub sprawdzi właściciela środowiska, commit i stan wykonania. Gdy obliczenia
 nie ruszyły i zwolniono rezerwacje, Hub zleci provisionerowi sprzątanie

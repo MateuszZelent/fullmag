@@ -71,8 +71,9 @@ function handoff(t: TestContext, rejectAt: "heartbeat" | "complete" | "after-acc
       if (args[0] === "exec") events.push(args.slice(2).join(" "));
       return { exitCode: 0, stdout, stderr: "" };
     },
-    portalRequest: async (route: string, body: { status?: string }) => {
+    portalRequest: async (route: string, body: { status?: string; lease_ttl_s?: number }) => {
       const action = route.split("/").at(-1)!;
+      if (action === "heartbeat") assert.equal(body.lease_ttl_s, 1800);
       if (action !== "logs") events.push(body.status ?? action);
       if (rejectAt === "lost-reply" && action === "complete") throw new Error("Connection reset");
       if (action === rejectAt) {

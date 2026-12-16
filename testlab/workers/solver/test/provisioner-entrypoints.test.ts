@@ -169,7 +169,7 @@ test("a delayed Git status cannot block renewal of a provisioner job", () => {
     import { syncBuiltinESMExports } from "node:module";
     import { writeSync } from "node:fs";
     const sha = "1".repeat(40);
-    let releaseStatus, renewals = 0;
+    let releaseStatus, renewals = 0, leaseTtl;
     const syncGit = [];
     function inventory(cmd, args) {
       if (cmd === "git" && args.includes("worktree")) {
@@ -196,7 +196,8 @@ test("a delayed Git status cannot block renewal of a provisioner job", () => {
         repoDir: process.cwd(), nodeId: "eos", jobHeartbeatMs: 20,
         portalRequest: async (route, body) => {
           if (route === "/api/provisioner/jobs/prov_inventory/heartbeat" &&
-              body.claimed_by === "prov-eos" && body.lease_ttl_s === 120 && releaseStatus) {
+              body.claimed_by === "prov-eos" && releaseStatus) {
+            leaseTtl = body.lease_ttl_s;
             renewals++;
             releaseStatus();
             releaseStatus = null;
@@ -209,12 +210,12 @@ test("a delayed Git status cannot block renewal of a provisioner job", () => {
     } finally {
       clearTimeout(safety);
     }
-    writeSync(1, JSON.stringify({ renewals, syncGit }));
+    writeSync(1, JSON.stringify({ renewals, syncGit, leaseTtl }));
   `;
   const result = execFileSync(process.execPath, ["--input-type=module", "--eval", script], {
     env: { PATH: "" }, encoding: "utf8", timeout: 5000,
   });
-  assert.deepEqual(JSON.parse(result), { renewals: 1, syncGit: [] });
+  assert.deepEqual(JSON.parse(result), { renewals: 1, syncGit: [], leaseTtl: 1800 });
 });
 
 test("snapshot refresh never holds up claims and coalesces overlapping scans", () => {
@@ -354,6 +355,7 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
       import { mock } from "node:test";
       let claimed = false;
       let stagedInput = null;
+      const leases = {};
       let spawnedArgs = null;
       childProcess.execFileSync = (cmd, args, opts) => {
         if (cmd === "docker" && Array.isArray(args) && args[0] === "exec" && args[1] === "-i") {
@@ -389,7 +391,10 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
       syncBuiltinESMExports();
       globalThis.fetch = async (url, init) => {
         if (url.endsWith("/api/provisioner/claim")) {
-          if (!claimed) {
+          const request = JSON.parse(init.body);
+          const lane = request.lanes[0];
+          leases[lane] = request.lease_ttl_s;
+          if (!claimed && lane === "build_up") {
             claimed = true;
             return new Response(
               JSON.stringify({
@@ -423,7 +428,7 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
         }
         if (url.endsWith("/api/provisioner/jobs/prov_exec_1/complete")) {
           const body = JSON.parse(init.body);
-          writeSync(1, JSON.stringify({ stagedCount: stagedInput?.files?.length ?? 0, spawnedArgs, completed: body }) + "\\n");
+          writeSync(1, JSON.stringify({ leases, stagedCount: stagedInput?.files?.length ?? 0, spawnedArgs, completed: body }) + "\\n");
           process.exit(0);
         }
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
@@ -442,6 +447,7 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
       timeout: 5000,
     });
     const parsed = JSON.parse(stdout.trim().split("\n").at(-1) || "null");
+    assert.deepEqual(parsed.leases, { fast_rpc: 30, cleanup: 60, build_up: 1800 });
     assert.equal(parsed.stagedCount, 2);
     assert.equal(parsed.spawnedArgs.cmd, "docker");
     assert.ok(parsed.spawnedArgs.timeoutsMs.includes(43_200_000), `Expected 12h execution timer, got ${parsed.spawnedArgs.timeoutsMs} ms`);
