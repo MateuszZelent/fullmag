@@ -12,7 +12,11 @@
 
 #include "context.hpp"
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
+#include "cpu/mfem/runtime/eigen_dense.hpp"
 #include "cpu/mfem/runtime/mfem_context.hpp"
+#if FULLMAG_HAS_MFEM_STACK
+#include "cpu/mfem/interactions/oersted/vector_potential.hpp"
+#endif
 #include "core/fem_mesh.hpp"
 #include "fem_memory_trace.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats.hpp"
@@ -62,6 +66,19 @@ void destroy_backend_runtime(Context &ctx)
     gpu_state_destroy(ctx.gpu_state.device);
     gpu_performance_reset(ctx.gpu_state.performance_counters);
     fem_memory_trace_phase("destroy:exit");
+}
+
+void finalize_backend_process_runtime() noexcept
+{
+    // Drop cached operators and solver handles while their device is still
+    // valid. Windows DLL exit callbacks can run after CUDA has shut down.
+#if FULLMAG_HAS_MFEM_STACK
+    oersted::VectorPotentialCache::Invalidate();
+#endif
+    finalize_dense_eigen_runtime();
+#if FULLMAG_HAS_MFEM_STACK
+    release_owned_mfem_device();
+#endif
 }
 
 } // namespace fullmag::fem

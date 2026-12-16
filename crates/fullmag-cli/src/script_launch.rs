@@ -619,6 +619,34 @@ fn script_json(script: &Path, facts: &ScriptFacts) -> Value {
 
 // ── the entry point called from `main` ──────────────────────────────────────
 
+// Shut down process-owned resources on the script thread before publishing
+// the terminal receipt or manifest. Each script has its own worker process.
+fn run_script_to_completion(raw_args: Vec<OsString>) -> Result<()> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::orchestrator::run_script_mode(raw_args)
+    }))
+    .unwrap_or_else(|_| Err(anyhow!("script-mode worker panicked")));
+
+    #[cfg(feature = "fem-gpu")]
+    {
+        if let Err(status) = fullmag_runner::finalize_native_fem_gpu_modal_runtime() {
+            let error = anyhow!("failed to finalize the FEM GPU modal runtime (status {status})");
+            if result.is_ok() {
+                return Err(error);
+            }
+            eprintln!("Error: {error:#}");
+            return result;
+        }
+        #[cfg(windows)]
+        // SAFETY: run_script_mode has dropped the final backend and returned.
+        // No subsequent solve runs in this worker, including on script errors.
+        unsafe {
+            fullmag_runner::finalize_native_fem_process_runtime();
+        }
+    }
+    result
+}
+
 /// Run script mode. Returns the result and, for managed runs only, the exit
 /// code to use when the result is an error.
 pub(crate) fn run_script_entry(raw_args: Vec<OsString>) -> (Result<()>, Option<i32>) {
@@ -629,7 +657,7 @@ pub(crate) fn run_script_entry(raw_args: Vec<OsString>) -> (Result<()>, Option<i
         // Usage history is best effort and never changes the run.
         let usage = crate::workspace_usage::begin_script_run(&raw_args);
         let tracked = begin_plain_manifest(&raw_args);
-        let result = crate::orchestrator::run_script_mode(raw_args);
+        let result = run_script_to_completion(raw_args);
         if tracked {
             finish_plain_manifest(&result);
         }
@@ -729,10 +757,7 @@ fn run_managed(cli: &ScriptCli, raw_args: Vec<OsString>) -> (Result<()>, i32) {
             } else {
                 crate::workspace_usage::begin_script_run(&raw_args)
             };
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::orchestrator::run_script_mode(raw_args)
-            }));
-            let result = run.unwrap_or_else(|_| Err(anyhow!("script-mode worker panicked")));
+            let result = run_script_to_completion(raw_args);
             if !desktop {
                 crate::workspace_usage::finish_script_run(usage, &result);
             }

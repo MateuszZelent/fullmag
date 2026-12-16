@@ -213,6 +213,9 @@ class NativeDesktopReleaseTests(unittest.TestCase):
                 prefix = "     18   11 00009F10 " if windows else "0000000000009f10 T "
                 exports = "\n".join(prefix + name for name in names)
                 with mock.patch("subprocess.check_output", return_value=exports) as listing:
+                    with self.assertRaisesRegex(ValueError, "process_runtime_finalize_v1"):
+                        verify(binary, windows)
+                    listing.return_value = exports + "\n" + prefix + "fullmag_fem_process_runtime_finalize_v1"
                     verify(binary, windows)
                     self.assertIn(binary, listing.call_args.args[0])
                     # The serial Windows build linked its DLL but failed at the Rust link.
@@ -342,6 +345,25 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         for final in (0, -1, math.inf, math.nan):
             with self.subTest(final=final), self.assertRaises(ValueError):
                 check(dict(run, final_e_demag=final), rows)
+
+    def test_solver_process_verifies_shutdown_even_after_a_successful_receipt(self):
+        check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_worker_exit"]
+        outcome = {"status": "completed", "exit_code": 0}
+        summary = '{"status": "completed"}'
+        receipt = self.work / "receipt.json"
+        receipt.write_text(json.dumps({"outcome": outcome}), encoding="utf-8")
+        check(subprocess.CompletedProcess([], 0, summary, "completed"), receipt)
+        # Windows can tear down CUDA after printing the result and writing the receipt.
+        with self.assertRaises(subprocess.CalledProcessError):
+            check(subprocess.CompletedProcess([], 3221226505, summary, ""), receipt)
+        for stdout, stderr in ((summary, "CUDA error: (cudaFreeHost(ptr)) failed"),
+                               (summary + "\nCUDA ERROR (code = 4, driver shutting down)", "")):
+            with self.subTest(stderr=stderr), self.assertRaisesRegex(RuntimeError, "CUDA"):
+                check(subprocess.CompletedProcess([], 0, stdout, stderr), receipt)
+        for failed in (dict(outcome, status="failed"), dict(outcome, exit_code=1)):
+            receipt.write_text(json.dumps({"outcome": failed}), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "receipt"):
+                check(subprocess.CompletedProcess([], 0, summary, ""), receipt)
 
     def test_strict_execution_refuses_missing_or_changed_requested_device_and_fallback(self):
         check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_execution"]

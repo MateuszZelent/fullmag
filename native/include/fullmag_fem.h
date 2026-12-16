@@ -4347,6 +4347,10 @@ FULLMAG_FEM_API void fullmag_fem_frequency_domain_result_v20_destroy(
  * initialized SLEPc, call on the runtime owner thread. An externally managed
  * SLEPc runtime remains owned by the caller. */
 FULLMAG_FEM_API int fullmag_fem_modal_eigen_gpu_runtime_finalize(void);
+/* Terminal shutdown of Fullmag-owned device resources. Call on the owner
+ * thread after all jobs, backend handles and the modal runtime have retired,
+ * before unloading the DLL. Idempotent. No further solves are permitted. */
+FULLMAG_FEM_API void fullmag_fem_process_runtime_finalize_v1(void);
 FULLMAG_FEM_API FullmagFemFrequencyDomainResult fullmag_fem_driven_response_solve(
     const FullmagFemDrivenResponseRequest *request
 );

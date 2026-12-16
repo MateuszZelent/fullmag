@@ -5822,6 +5822,11 @@ void fullmag_fem_frequency_domain_result_v20_destroy(
     result->struct_size = struct_size;
 }
 
+void fullmag_fem_process_runtime_finalize_v1(void)
+{
+    fullmag::fem::finalize_backend_process_runtime();
+}
+
 int fullmag_fem_modal_eigen_gpu_runtime_finalize(void)
 {
 #if FULLMAG_FEM_WITH_SLEPC && FULLMAG_HAS_CUDA_RUNTIME

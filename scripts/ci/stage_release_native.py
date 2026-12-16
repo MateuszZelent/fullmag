@@ -59,12 +59,12 @@ def verify_fem_exports(library, windows):
         command = ["nm", "-D", "--defined-only", library]
     output = subprocess.check_output(command, text=True, errors="replace")
     names = set(re.findall(r"\bfullmag_fem_\w+\b", output))
-    required = {"fullmag_fem_compute_p2_tet4_edge_dofs"}
+    required = {"fullmag_fem_compute_p2_tet4_edge_dofs", "fullmag_fem_process_runtime_finalize_v1"}
     required.update(f"fullmag_fem_p2_volume_average_gradient_workspace_{op}_v1"
                     for op in ("create", "evaluate", "periodic_dof_map", "destroy"))
     if missing := sorted(required - names):
         raise ValueError(f"{library.name} lacks FEM exports: {', '.join(missing)}")
-    print(f"Verified {len(required)} P2 exports in {library.name}")
+    print(f"Verified {len(required)} FEM exports in {library.name}")
 
 
 def copy_library(source, directory):

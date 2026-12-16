@@ -24,7 +24,7 @@ struct Context;
  * Runtime state for actual MFEM context selection handles.
  *
  * The state owns the selected CUDA device index observed during MFEM
- * initialization, the mfem::Device handle, the base MFEM mesh/FES/GridFunction
+ * initialization, a non-owning view of the process Device, the base mesh/FES/GridFunction
  * lifecycle handles, and reusable host component buffers used to initialize or
  * refresh the magnetization GridFunctions. Exchange operators, Poisson demag
  * resources, and CUDA streams stay in their dedicated runtime owners.
@@ -73,6 +73,7 @@ struct MfemContextRuntimeState {
 bool context_initialize_mfem(Context &ctx, std::string &error);
 bool context_upload_mfem_exchange_to_gpu_state(Context &ctx, std::string &error);
 void context_destroy_mfem(Context &ctx);
+void release_owned_mfem_device() noexcept;
 #endif
 
 } // namespace fullmag::fem

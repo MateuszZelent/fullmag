@@ -150,6 +150,20 @@ def check_demag_samples(run, rows):
         raise ValueError("Invalid initial state or demagnetization energy in the FEM relaxation sample")
 
 
+def check_worker_exit(process, receipt: Path):
+    process.check_returncode()
+    report = json.loads(receipt.read_text(encoding="utf-8"))
+    outcome = report["outcome"]
+    if outcome["status"] != "completed" or outcome["exit_code"] != 0:
+        raise RuntimeError(f"Incorrect worker receipt: {outcome}")
+    # Some hypre teardown failures only print a diagnostic, even with exit code zero.
+    for stream in (process.stdout, process.stderr):
+        for line in stream.splitlines():
+            if line.lower().startswith("cuda error") or "driver shutting down" in line.lower():
+                raise RuntimeError(f"CUDA failure from the solver process: {line}")
+    return report
+
+
 def run_case(root, examples, work, env, backend, device, *, demag=False):
     family, engine, provenance = ENGINES[backend, device]
     name = "fdm_cpu_relax_smoke.py" if backend == "fdm" else "fem_zhang_li_skew_tetra_runtime.py"
@@ -176,15 +190,17 @@ def run_case(root, examples, work, env, backend, device, *, demag=False):
     cli = root / "bin" / ("fullmag.exe" if windows else "fullmag")
     receipt = work / "receipt.json"
     # The desktop launcher puts its options before the filename.
-    result = subprocess.check_output([
+    process = subprocess.run([
         cli, "--headless", "--backend", backend, "--device", device, "--json",
         "--workspace-root", work / "history", "--receipt", receipt,
         "--expect-script-sha256", hashlib.sha256(script.read_bytes()).hexdigest(),
         "--existing-output", "error", script,
-    ], cwd=work, env=env, text=True, timeout=180)
-    (work / "summary.json").write_text(result, encoding="utf-8")
-    run = json.loads(result)
-    report = json.loads(receipt.read_text(encoding="utf-8"))
+    ], cwd=work, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+    (work / "summary.json").write_text(process.stdout, encoding="utf-8")
+    (work / "stderr.log").write_text(process.stderr, encoding="utf-8")
+    print(process.stderr, file=sys.stderr, end="", flush=True)
+    report = check_worker_exit(process, receipt)
+    run = json.loads(process.stdout)
     selected = Path(report["interpreter"]["path"])
     python = root / ("python/python.exe" if windows else ".fullmag/local/python/bin/python")
     if not selected.samefile(python):
@@ -259,16 +275,23 @@ def check_native_fem(root: Path, gpu: bool) -> bool:
     check_fem_build(info, mpi=mpi, gpu=gpu)
     if mpi:
         print("Verified CUDA-enabled MFEM and GPU hypre in the MPI build", flush=True)
-        return True
-    # Serial MFEM must reject an MPI-only solve before touching a GPU.
-    probe = native.fullmag_fem_gpu_mechanics_probe_v1
-    probe.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_char), ctypes.c_uint64]
-    probe.restype = ctypes.c_int
-    message = ctypes.create_string_buffer(1024)
-    code = probe(b"ceed_pa_and_hypre_dual_path", message, len(message))
-    if code == 0 or b"requires MPI-enabled MFEM" not in message.value:
-        raise ValueError(f"Unexpected serial FEM capability response: {code} {message.value!r}")
-    return False
+    else:
+        # Serial MFEM must reject an MPI-only solve before touching a GPU.
+        probe = native.fullmag_fem_gpu_mechanics_probe_v1
+        probe.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_char), ctypes.c_uint64]
+        probe.restype = ctypes.c_int
+        message = ctypes.create_string_buffer(1024)
+        code = probe(b"ceed_pa_and_hypre_dual_path", message, len(message))
+        if code == 0 or b"requires MPI-enabled MFEM" not in message.value:
+            raise ValueError(f"Unexpected serial FEM capability response: {code} {message.value!r}")
+    # This process has only probed availability. The solvers run in children.
+    # Finalization without an owned device, including a second call, is safe.
+    finalize = native.fullmag_fem_process_runtime_finalize_v1
+    finalize.argtypes = []
+    finalize.restype = None
+    finalize()
+    finalize()
+    return mpi
 
 
 def smoke(root: Path, examples: Path, work: Path, native: bool, gpu: bool) -> None:
