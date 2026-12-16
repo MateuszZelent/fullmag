@@ -1,3 +1,4 @@
+import { isMicroLabDeviceRead, NO_MICROLAB_ACCOUNT } from "./lib/microlab-device-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -181,6 +182,9 @@ try {
         }),
       });
       return;
+    }
+    if (isMicroLabDeviceRead(url.pathname, method)) {
+      return route.fulfill({ status: 200, headers: responseHeaders, json: NO_MICROLAB_ACCOUNT });
     }
     if (url.pathname === "/v2/platform/public-context") {
       await route.fulfill({

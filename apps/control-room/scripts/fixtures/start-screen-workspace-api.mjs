@@ -1,3 +1,4 @@
+import { isMicroLabDeviceRead, NO_MICROLAB_ACCOUNT } from "../lib/microlab-device-fixture.mjs";
 import { deflateSync } from "node:zlib";
 
 // Fixture answers of the workspace database routes (GET /v2/workspace/items,
@@ -262,6 +263,9 @@ export async function installWorkspaceApi(page, options = {}) {
     if (path === "/v2/sessions") {
       await route.fulfill(json({ schema_version: "fullmag.session-list.v1", sessions: [] }));
       return;
+    }
+    if (isMicroLabDeviceRead(path, request.method())) {
+      return route.fulfill(json(NO_MICROLAB_ACCOUNT));
     }
     if (path === "/v2/platform/public-context" && request.method() === "GET") {
       await route.fulfill(json({
