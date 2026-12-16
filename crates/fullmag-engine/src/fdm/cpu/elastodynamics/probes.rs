@@ -4021,17 +4021,40 @@ mod quasistatic_load_potential_tests {
     fn prescribed_stress_potential_uses_engineering_shear_and_all_six_components() {
         let grid = loaded_grid(FdmMechanicalLayoutIR::VirieuxSplitAnis, [1, 1, 1]);
         let state = StaggeredMechanicalState::zeros(&grid, false);
-        let potential = grid.static_load_potential_j(
-            &state,
-            &[ENGINEERING_STRAIN],
-            MechanicalMagneticSource::None,
-            None,
-            None,
-            0.0,
-            false,
-        );
-        // T:E = 2*0.1 - 3*0.2 + 4*0.3 + 5*(2 eps_yz) + 6*(2 eps_xz) + 7*(2 eps_xy) = 19.2.
-        assert!((potential + 19.2).abs() < 1.0e-13, "potential={potential}");
+        let evaluate = |strain: [f64; 6]| {
+            grid.static_load_potential_j(
+                &state,
+                &[strain],
+                MechanicalMagneticSource::None,
+                None,
+                None,
+                0.0,
+                false,
+            )
+        };
+        // Contract physical tensors independently of the Voigt implementation.
+        // Each off-diagonal tensor entry is half its engineering shear.
+        let stress = [[2.0, 7.0, 6.0], [7.0, -3.0, 5.0], [6.0, 5.0, 4.0]];
+        let strain = [[0.1, 0.3, 0.25], [0.3, 0.2, 0.2], [0.25, 0.2, 0.3]];
+        let work: f64 = stress
+            .iter()
+            .flatten()
+            .zip(strain.iter().flatten())
+            .map(|(s, e)| s * e)
+            .sum();
+        let potential = evaluate(ENGINEERING_STRAIN);
+        assert!((potential + grid.vc * work).abs() < 1.0e-13, "potential={potential}");
+
+        let components = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)];
+        for (c, (i, j)) in components.into_iter().enumerate() {
+            let mut isolated = [0.0; 6];
+            isolated[c] = ENGINEERING_STRAIN[c];
+            let mut term = stress[i][j] * strain[i][j];
+            if i != j {
+                term += stress[j][i] * strain[j][i];
+            }
+            assert!((evaluate(isolated) + grid.vc * term).abs() < 1.0e-13, "component {c}");
+        }
     }
 
     #[test]
