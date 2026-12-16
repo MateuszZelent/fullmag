@@ -1015,6 +1015,30 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     require_single_coupled_step(out, {"status": "completed", "final_step": final}, 1e-22)
 
+    def test_tilted_cube_requires_work_in_the_reduced_energy(self) -> None:
+        from examples.validation.magnetoelastic_uniform_loads import _cube_response, build_cube
+
+        phi = math.atan2(0.6, 0.8)
+        delta = 2e-5
+        for sign, target in ((-1, -51.452928), (1, 87.910272)):
+            stress = sign * 1.613e6
+
+            def energy(t):
+                spin = np.array([math.cos(t), math.sin(t), 0.0])
+                return np.array(_cube_response(spin, stress)[:2])
+
+            derivative = (energy(phi + delta) - energy(phi - delta)) / (2 * delta)
+            np.testing.assert_allclose(derivative, [18.228672, target], atol=2e-7, rtol=0.0)
+            _, _, tau = _cube_response(np.array([0.8, 0.6, 0.0]), stress)
+            self.assertAlmostEqual(-4e-7 * math.pi * 140e3 * tau, target, places=8)
+            for algorithm in ("nonlinear_cg", "projected_gradient_bb"):
+                ir, _, _ = build_cube("fdm", "cpu", sign * 1e-5, loaded_step=algorithm)
+                self.assertEqual(ir["study"]["algorithm"], algorithm)
+                self.assertEqual(ir["study"]["stop"], dict(torque_tolerance_apm=1e-12, max_steps=1))
+                self.assertEqual(ir["magnets"][0]["initial_magnetization"]["preset_params"]["direction"],
+                                 [0.96, 0.28, 0.0])
+                self.assertAlmostEqual(ir["mechanical_loads"][0]["stress"][0], stress)
+
     def test_g1_binds_requested_lane_to_completed_device_execution(self) -> None:
         from examples.validation.magnetoelastic_g1_variational_fd import extract_lane_and_receipt
 

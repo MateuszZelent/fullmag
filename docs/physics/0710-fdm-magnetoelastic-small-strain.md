@@ -297,6 +297,69 @@ to the vector load. Count each load once in quasistatic, Verlet and HHT assembly
 
 ---
 
+**Quasistatic relaxation under a fixed load.** The equilibrium displacement
+$u^*(m)$ solves the mechanical problem with the same prescribed stress, body
+forces and tractions for every magnetic trial. For conservative static loads,
+compare the following reduced potential in joules during backtracking and
+in the accepted-energy stopping window.
+
+```{math}
+:label: eq-fdm-loaded-relaxation
+\begin{aligned}
+ \Phi(m)&=E_{\mathrm{int}}(m,u^*)-W_{\mathrm{stat}}(u^*),\\
+ W_{\mathrm{stat}}(u)&=\sum_{c} V_c\,\mathbf{T}_c^{\mathsf T}\mathbf{e}_c(u)
+             +\sum_{f}F_f\,u_f+\sum_{g}Q_g\,q_g.
+\end{aligned}
+```
+
+Here $E_{\mathrm{int}}$ includes the magnetic, elastic and magnetoelastic
+energies. `E_total` keeps its energy-balance convention. It excludes the
+work of the static mechanical loading. The stress vector contains tensor
+shears in Pa, and the work-conjugate strain vector contains doubled shears
+in the order `xx, yy, zz, yz, xz, xy`. A prescribed stress enters the residual
+with a minus sign. Contract that signed stress directly with the strain when
+adding the load potential. Use the full recovered strain for plane stress. For Green–Lagrange
+kinematics use the reference volume, second Piola–Kirchhoff stress and
+Green–Lagrange strain. A
+static force in N acts on a free displacement degree of freedom in m. Count
+body and normal loads at the faces and tangential tractions through the
+same edge areas and neighboring degrees of freedom as in the force
+operator. The face force on a split coordinate and the force on its
+partner are conjugate to the two displacements separately. If a force
+is distributed equally, it acts on their arithmetic mean.
+
+The last sum keeps the work on eliminated boundary coordinates. The
+dimensionless shear coordinate $q_g$ has a work coefficient $Q_g$ in J.
+In the linear closure the coordinate is the tensor shear. A single
+loaded side contributes twice the edge volume times the signed
+tangential traction to its work coefficient. At a corner with two free
+sides, multiply the sum of the signed tractions by the edge volume.
+In the formulation with an explicit boundary displacement gradient,
+the coefficient is the edge volume times the signed traction on each
+loaded side. For the shared corner coordinate add both contributions.
+These factors follow from differentiating with respect to the same
+coordinate as in the boundary residual. Time-dependent drive power
+and dissipative stresses are outside this static term.
+
+The [minimum potential energy formulation](https://docs.fenicsproject.org/dolfinx/main/cpp/demos/demo_hyperelasticity.html)
+uses stored energy less the applied work. The derivative of the loaded
+functional with respect to displacement vanishes at equilibrium. Thus the
+magnetic derivative uses the field at the equilibrated strain, without a
+second explicit magnetic field from the same load. A change of internal
+energy alone can have the opposite sign to the change of potential.
+
+For the 40 nm cubic specimen of the signed-load test, set the initial
+magnetization to $(0.8,0.6,0)$ and rotate it in the xy plane. Set the
+applied stress to $\mathrm{diag}(a,-a/2,-a/2)$. At $a=-1.613$ MPa the
+azimuthal derivatives per volume are $+18.228672$ for internal energy
+and $-51.452928$ for the loaded potential, in J/m³ per radian. Reversing
+the load gives $+87.910272$ for the latter. Verify both derivatives, the
+initial torque and an actual accepted step in the direction of decreasing
+potential. The axial equilibrium probe alone cannot exercise a line search.
+Also use $(0.96,0.28,0)$ with negative stress. The larger initial step
+selected by the CPU method then raises the internal energy and lowers
+the potential. This distinguishes the two acceptance tests on the CPU.
+
 ### 2.4 Quasistatic rotational curvature on rigid motions
 
 Let $Q_s$ contain the orthonormal, boundary-compatible translations and rotations of
@@ -406,6 +469,13 @@ e_{\text{el},c} = \frac{1}{2}\boldsymbol{\varepsilon}_{V,c}^{\mathsf{T}}\mathbf{
 | $\alpha_{\text{KV},z,c}$ | IMEX-$z$ adaptive vertical viscous stabilization factor | $1$ |
 | $\mathbf{T}_z$ | column scalar tridiagonal Thomas operator | $\mathrm{kg}$ |
 | $\Delta t_{\text{IMEX-}z}^{\text{hyp}}$ | horizontal hyperbolic CFL limit for IMEX-$z$ | $\mathrm{s}$ |
+| $\Phi$ | Reduced potential for a trial at fixed external loads | $\mathrm{J}$ |
+| $W_{\mathrm{stat}}$ | Work of prescribed stress and static forces | $\mathrm{J}$ |
+| $\mathbf{T}_c$ | Prescribed tensor stress in Voigt order | $\mathrm{Pa}$ |
+| $\mathbf{e}_c$ | Work-conjugate strain with engineering shears | $1$ |
+| $q_g$ | Eliminated boundary shear or displacement gradient | $1$ |
+| $Q_g$ | Static load conjugate to the boundary coordinate | $\mathrm{J}$ |
+| $F_f$ | Static force conjugate to a free displacement degree of freedom | $\mathrm{N}$ |
 | $V_c$ | FDM cell volume $\Delta x \Delta y \Delta z$ | $\mathrm{m^3}$ |
 | $c_{\text{safety}}$ | CFL safety factor | $1$ |
 | $\boldsymbol{\Omega}_c$ | cell-averaged lattice angular velocity $\mathcal{I}_{c\leftarrow e}(\frac{1}{2}\nabla_h\times\mathbf{v})$ | $\mathrm{rad\,s^{-1}}$ |
@@ -1097,6 +1167,10 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `AdeCfsPmlEngine` | Displacement-form `ADE-CFS-PML`, per-object `SpongeAbl`, IDT/Thomsen/Harmonic acoustic drives, and FDT Langevin thermal bath (FDM CPU). | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/mod.rs` | `FdmCpuElastodynamicsEngine` | Reference Rust FDM CPU elastodynamics engine facade supporting single-grid and `VolumeWeightedTransfer` multilayer execution. | `implemented` |
 | `backends/fdm/gpu/cuda/elastodynamics/workspace.cu` | `elasto_bind_workspace` | Setup-only CUDA `ElastodynamicsDeviceWorkspace` allocation with 128-byte guard bands, exact partial-fill multilayer Push/Pull maps, `H_mel`/energy kernels, non-mutating observable readback, and checkpoint serialization (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/workspace.cu` | `elasto_get_scalars` | Signed static virtual work on CUDA with the same strains and face loads as the residual. |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `evaluate_resident_bb` | Loaded trial and accepted energies for PG-BB and nonlinear CG, preserving internal energy in the output. |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/multilayer_bb_resident.rs` | `evaluate` | One global load potential for multilayer PG-BB. |
+| `examples/validation/magnetoelastic_uniform_loads.py` | `check_loaded_step` | Independent signed potential, initial torque and accepted step with a tilted magnetization. |
 | `backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp64.cu` | `elasto_verlet_substep_fp64` | Race-free 2-kernel 3.5D ping-pong FP64 Velocity-Verlet, localized $\theta_c$, `PlaneStress2D`, Melcher $\mathcal{O}(\omega^2)$, L-stable viscoelastic `BDF2` ghost closure, and Cubic Hermite multirate corrector (FDM GPU). | `implemented` |
 | `backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp32.cu` | `elasto_verlet_substep_fp32` | Incremental-perturbation (`u_ref_fp64 + du_fp32`) 3.5D ping-pong FP32 Velocity-Verlet kernel (FDM GPU). | `implemented` |
 | `backends/fdm/gpu/cuda/elastodynamics/imex_z_thomas.cu` | `elasto_imex_z_substep_fp64` | 3-scalar batched Thomas and cyclic Sherman–Morrison Thomas along $z$ with adaptive $\alpha_{\text{KV},z,c}$ and 2-stage trapezoidal `PC2` + decoupled `BDF2` closure (FDM GPU). | `implemented` |

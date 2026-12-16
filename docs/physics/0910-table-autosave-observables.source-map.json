@@ -118,6 +118,8 @@
       "sources": [
         "table-store",
         "table-final-step",
+        "fdm-cpu-relax-fields",
+        "fdm-hpc-relax-fields",
         "cuda-minimizer-accepted-fields",
         "cuda-step-fields",
         "cuda-step-field-test"
@@ -644,6 +646,18 @@
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "table_store_appends_initial_periodic_and_final_accepted_steps",
       "responsibility": "Verify accepted-step rows at the initial, periodic, and terminal states."
+    },
+    {
+      "id": "fdm-cpu-relax-fields",
+      "path": "crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs",
+      "symbol": "execute_coupled_single_grid_fdm_cpu",
+      "responsibility": "Sample the coupled CPU equilibrium at step zero and the accepted iterates."
+    },
+    {
+      "id": "fdm-hpc-relax-fields",
+      "path": "crates/fullmag-runner/src/fdm/cpu/native_hpc.rs",
+      "symbol": "execute_single_grid",
+      "responsibility": "Sample mechanical and magnetic observables at the same accepted HPC step."
     },
     {
       "id": "cuda-minimizer-accepted-fields",

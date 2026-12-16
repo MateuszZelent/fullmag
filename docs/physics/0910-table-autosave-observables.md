@@ -614,6 +614,11 @@ kwalifikacji pełnego biegu na urządzeniu.
 - Bounded artifact-pipeline and solver-callback timing regression tests.
 - Direct-minimizer scalar-row regression with nonuniform magnetization,
   including the per-object scalar map.
+- Coupled FDM reference CPU and native HPC under a fixed load. Exercise
+  PG-BB and nonlinear CG with a tilted spin. Record the equilibrated
+  mechanical state at step zero, each due accepted state and the terminal
+  state exactly once, including initial equilibrium. Verify that sampling
+  does not replace the field or mechanical state of the accepted trial.
 - CUDA BB and nonlinear CG with an overlapping regular output and unequal
   field periods. Check the stage index for every accepted step and exactly
   one final sample per field. For a coupled cube with period one, also
@@ -699,6 +704,8 @@ kwalifikacji pełnego biegu na urządzeniu.
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_persists_averaged_components_from_accepted_direct_step` | Verify scalar magnetization values are taken from the accepted state. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_appends_on_simulation_time_cadence` | Verify initial sampling and coalesced physical-time cadence. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_appends_initial_periodic_and_final_accepted_steps` | Verify accepted-step initial, periodic, and terminal rows. |
+| `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_coupled_single_grid_fdm_cpu` | Sample the coupled CPU equilibrium at step zero and the accepted iterates. |
+| `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs` | `execute_single_grid` | Sample mechanical and magnetic observables at the same accepted HPC step. |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `record_accepted_state` | Publish scalar data and due fields only after accepting the CUDA trial. |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_fields` | Share per-field cadence and snapshot deduplication with final publication. |
 | `crates/fullmag-runner/src/artifact_pipeline.rs` | `cuda_direct_minimizers_save_each_due_field_at_the_accepted_step` | Check BB and nonlinear CG stage indices at two field cadences and a shared terminal state. |

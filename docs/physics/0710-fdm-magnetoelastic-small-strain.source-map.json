@@ -29,6 +29,7 @@
     }
   ],
   "equations": [
+    {"id": "eq-fdm-loaded-relaxation", "symbols": ["loaded_potential", "static_work", "stress_vector", "strain_vector", "static_force", "boundary_coordinate", "boundary_work_coefficient", "V_c", "u_f", "m_c"], "sources": ["source-fdm-coupled", "source-fdm-hpc-single", "source-fdm-virieux-grid", "source-fdm-static-load-work", "source-fdm-loaded-bb", "source-fdm-loaded-multilayer", "source-fdm-loaded-check"]},
     {"id": "eq-fdm-normal-slip", "symbols": ["normal_interface_k", "normal_interface_d", "normal_face_area", "normal_face_mass", "normal_velocity_jump", "normal_relaxation_rate", "interface_half_step"], "sources": ["source-fdm-split-verlet-rust", "source-fdm-split-verlet-native", "source-fdm-split-verlet-cuda", "source-fdm-g13-interface"]},
     {"id": "eq-fdm-tangential-slip", "symbols": ["interface_jump_s", "interface_normal_h", "interface_gamma_b", "interface_mu_e", "interface_eta_e", "interface_k_t", "interface_d_t"], "sources": ["source-fdm-split-verlet-native", "source-fdm-slip-rust", "source-fdm-slip-gpu", "source-fdm-normal-load"]},
     {
@@ -142,6 +143,13 @@
     }
   ],
   "symbols": [
+    {"id": "loaded_potential", "latex": "$\\Phi$", "meaning": "Reduced potential for a trial at fixed external loads", "si_unit": "$\\mathrm{J}$"},
+    {"id": "static_work", "latex": "$W_{\\mathrm{stat}}$", "meaning": "Work of prescribed stress and static forces", "si_unit": "$\\mathrm{J}$"},
+    {"id": "stress_vector", "latex": "$\\mathbf{T}_c$", "meaning": "Prescribed tensor stress in Voigt order", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "strain_vector", "latex": "$\\mathbf{e}_c$", "meaning": "Work-conjugate strain with engineering shears", "si_unit": "$1$"},
+    {"id": "boundary_coordinate", "latex": "$q_g$", "meaning": "Eliminated boundary shear or displacement gradient", "si_unit": "$1$"},
+    {"id": "boundary_work_coefficient", "latex": "$Q_g$", "meaning": "Static load conjugate to the boundary coordinate", "si_unit": "$\\mathrm{J}$"},
+    {"id": "static_force", "latex": "$F_f$", "meaning": "Static force conjugate to a free displacement degree of freedom", "si_unit": "$\\mathrm{N}$"},
     {"id": "normal_interface_k", "latex": "$K_N$", "meaning": "normal interface stiffness per unit area", "si_unit": "$\\mathrm{Pa\\,m^{-1}}$"},
     {"id": "normal_interface_d", "latex": "$D_N$", "meaning": "passive normal interface viscosity per unit area", "si_unit": "$\\mathrm{Pa\\,s\\,m^{-1}}$"},
     {"id": "normal_face_area", "latex": "$A_f$", "meaning": "area of a split mechanical face", "si_unit": "$\\mathrm{m^2}$"},
@@ -187,6 +195,10 @@
     {"id": "C_pp_fdm", "latex": "$\\mathbf{C}_{pp}$", "meaning": "diagonal pressure compliance matrix $V_c / \\lambda_{\\text{split},c}$", "si_unit": "$\\mathrm{m^3\\,Pa^{-1}}$"}
   ],
   "sources": [
+    {"id": "source-fdm-static-load-work", "path": "backends/fdm/gpu/cuda/elastodynamics/workspace.cu", "symbol": "elasto_get_scalars", "responsibility": "Signed static virtual work on CUDA with the same strains and face loads as the residual."},
+    {"id": "source-fdm-loaded-bb", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs", "symbol": "evaluate_resident_bb", "responsibility": "Loaded trial and accepted energies for PG-BB and nonlinear CG, preserving internal energy in the output."},
+    {"id": "source-fdm-loaded-multilayer", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/multilayer_bb_resident.rs", "symbol": "evaluate", "responsibility": "One global load potential for multilayer PG-BB."},
+    {"id": "source-fdm-loaded-check", "path": "examples/validation/magnetoelastic_uniform_loads.py", "symbol": "check_loaded_step", "responsibility": "Independent signed potential, initial torque and accepted step with a tilted magnetization."},
     {"id": "source-fdm-split-verlet-rust", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs", "symbol": "step_v22_verlet_substep", "responsibility": "Compose the split-face viscous steps around reference FDM Verlet."},
     {"id": "source-fdm-split-verlet-native", "path": "backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp", "symbol": "cpu_hpc_v22_verlet_substep", "responsibility": "Advance split faces and tangential jumps in the native CPU integrator."},
     {"id": "source-fdm-split-verlet-cuda", "path": "backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu", "symbol": "elasto_v22_verlet_substep_gpu", "responsibility": "Apply the two normal damping steps on the CUDA stream."},
