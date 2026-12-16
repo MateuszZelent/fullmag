@@ -1,0 +1,250 @@
+//! Freeze the committed authoring scene. The browser never supplies code for
+//! local execution. Each segment goes through the normal canonical exporter.
+use super::*;
+use fullmag_authoring::{SceneDocument, StudyPipelineNode};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CurrentStudy {
+    pub session_id: String,
+    pub scene_revision: u64,
+    pub request_id: Uuid,
+}
+
+fn invalid(message: impl Into<String>) -> ApiError {
+    bad_request("remote_engine_study_invalid", message.into())
+}
+
+#[derive(Clone, Debug)]
+struct Step {
+    id: String,
+    kind: String,
+    label: String,
+    target: EngineTarget,
+}
+
+fn steps(scene: &SceneDocument, policy: &RemoteEnginePolicy) -> Result<Vec<Step>, ApiError> {
+    let mut steps = Vec::new();
+    let mut ids = HashSet::new();
+    let mut append = |id: &str, label: &str, kind: &str| -> Result<(), ApiError> {
+        let kind = normalize_stage_kind(kind);
+        if find_catalog_stage(&kind).is_none() {
+            if canonical_stage_catalog()
+                .pipeline_input_nodes
+                .iter()
+                .any(|e| e.stage_kind == kind)
+            {
+                return Ok(());
+            }
+            return Err(invalid(format!("Unsupported study operation '{kind}'.")));
+        }
+        if id.trim().is_empty() || !ids.insert(id.to_string()) {
+            return Err(invalid("Study stages require distinct identifiers."));
+        }
+        steps.push(Step {
+            id: id.into(),
+            label: if label.trim().is_empty() {
+                kind.clone()
+            } else {
+                label.into()
+            },
+            target: policy.resolve_stage_target(id, &kind, None).0,
+            kind,
+        });
+        Ok(())
+    };
+    if let Some(pipeline) = &scene.study.study_pipeline {
+        let mut pending = pipeline.nodes.iter().rev().collect::<Vec<_>>();
+        while let Some(node) = pending.pop() {
+            match node {
+                StudyPipelineNode::Primitive(p) if p.enabled => {
+                    let kind = serde_json::to_value(p.stage_kind)
+                        .map_err(|_| invalid("Invalid stage kind."))?;
+                    append(&p.id, &p.label, kind.as_str().unwrap_or(""))?;
+                }
+                StudyPipelineNode::Macro(m) if m.enabled => {
+                    let kind = serde_json::to_value(m.macro_kind)
+                        .map_err(|_| invalid("Invalid macro kind."))?;
+                    append(&m.id, &m.label, kind.as_str().unwrap_or(""))?;
+                }
+                StudyPipelineNode::Group(g) if g.enabled => pending.extend(g.children.iter().rev()),
+                _ => {}
+            }
+        }
+    } else {
+        for (i, stage) in scene.study.stages.iter().enumerate() {
+            if stage.extra.get("enabled").is_some_and(|v| v == false) {
+                continue;
+            }
+            let fallback = format!("scene-stage-{i}");
+            let id = stage
+                .extra
+                .get("stage_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&fallback);
+            let label = stage
+                .extra
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&stage.kind);
+            append(id, label, &stage.kind)?;
+        }
+    }
+    if steps.is_empty() || steps.len() > 128 {
+        return Err(invalid(
+            "Choose an enabled study with 1–128 compute stages.",
+        ));
+    }
+    Ok(steps)
+}
+
+fn segments(
+    scene: &SceneDocument,
+    policy: &RemoteEnginePolicy,
+) -> Result<Vec<(Step, SceneDocument)>, ApiError> {
+    let steps = steps(scene, policy)?;
+    if steps.iter().all(|s| s.target == EngineTarget::Local) {
+        return Err(invalid(
+            "This study uses the local engine. Refresh Compute Engine settings.",
+        ));
+    }
+    let mut frozen = scene.clone();
+    frozen.study.wait_for_solve = Some(false);
+    frozen.study.interactive_session_requested = Some(false);
+    // Only the assigned worker may choose scratch/output paths.
+    frozen.study.output_storage = None;
+    if steps.iter().all(|s| s.target == steps[0].target) {
+        let mut first = steps[0].clone();
+        if steps.len() > 1 {
+            first.label = format!("Full study ({} stages)", steps.len());
+        }
+        return Ok(vec![(first, frozen)]);
+    }
+
+    // Only split a straight line whose entire evolving state can cross a lane
+    // boundary as m_final.json. Never replay a previous stage as a substitute.
+    let unsupported = || {
+        invalid("This pipeline needs shared state. Run the entire study on one engine, or split a linear Relax → Run study.")
+    };
+    if !steps
+        .iter()
+        .all(|step| matches!(step.kind.as_str(), "relax" | "run"))
+    {
+        return Err(unsupported());
+    }
+    if let Some(pipeline) = &frozen.study.study_pipeline {
+        if pipeline
+            .nodes
+            .iter()
+            .any(|n| !matches!(n, StudyPipelineNode::Primitive(p) if p.enabled))
+            || pipeline.nodes.len() != steps.len()
+        {
+            return Err(unsupported());
+        }
+    }
+    if !frozen.study.stages.is_empty()
+        && (frozen.study.stages.len() != steps.len()
+            || frozen
+                .study
+                .stages
+                .iter()
+                .zip(&steps)
+                .any(|(s, step)| normalize_stage_kind(&s.kind) != step.kind))
+    {
+        return Err(unsupported());
+    }
+    let mut result = Vec::new();
+    let mut start = 0;
+    while start < steps.len() {
+        let mut end = start + 1;
+        while end < steps.len() && steps[end].target == steps[start].target {
+            end += 1;
+        }
+        let mut segment = frozen.clone();
+        if let Some(pipeline) = &mut segment.study.study_pipeline {
+            pipeline.nodes = pipeline.nodes[start..end].to_vec();
+        }
+        if !segment.study.stages.is_empty() {
+            segment.study.stages = segment.study.stages[start..end].to_vec();
+        }
+        let mut first = steps[start].clone();
+        first.label = steps[start..end]
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" → ");
+        result.push((first, segment));
+        start = end;
+    }
+    Ok(result)
+}
+
+pub(super) async fn capture(
+    app: &crate::AppState,
+    study: &CurrentStudy,
+    policy: RemoteEnginePolicy,
+) -> Result<Vec<HybridStageRunInput>, ApiError> {
+    let stale = || {
+        ApiError::conflict_with_code(
+            "remote_engine_stale_study",
+            "The study changed. Refresh before computing.",
+        )
+    };
+    let session = app.get_live_session(&study.session_id).ok_or_else(stale)?;
+    let bound = app.with_live_session(Arc::clone(&session));
+    let context = crate::capture_current_live_read_context(&bound).await?;
+    if context.session_id != study.session_id {
+        return Err(stale());
+    }
+    let scene =
+        crate::get_or_load_current_live_scene_document_for_context(&bound, &context).await?;
+    if scene.revision != study.scene_revision {
+        return Err(stale());
+    }
+    let repo = app.repo_root.clone();
+    let workspace = app.current_workspace_root.clone();
+    let stages = tokio::task::spawn_blocking(move || export(&repo, &workspace, &scene, &policy))
+        .await
+        .map_err(|_| ApiError::internal("Study export was interrupted"))??;
+    if !app
+        .get_live_session(&study.session_id)
+        .is_some_and(|live| Arc::ptr_eq(&live, &session))
+        || crate::get_or_load_current_live_scene_document_for_context(&bound, &context)
+            .await?
+            .revision
+            != study.scene_revision
+    {
+        return Err(stale());
+    }
+    Ok(stages)
+}
+
+pub(super) fn export(
+    repo: &Path,
+    workspace: &Path,
+    scene: &SceneDocument,
+    policy: &RemoteEnginePolicy,
+) -> Result<Vec<HybridStageRunInput>, ApiError> {
+    segments(scene, policy)?
+        .into_iter()
+        .map(|(step, scene)| {
+            let generated =
+                crate::script::render_accepted_scene_source_bounded(repo, workspace, &scene)?;
+            let script_source = fs::read_to_string(&generated.path)
+                .map_err(|_| invalid("Cannot read the canonical study script."))?;
+            if sha256_hex(script_source.as_bytes()) != generated.source_sha256 {
+                return Err(invalid("The canonical study script changed during export."));
+            }
+            Ok(HybridStageRunInput {
+                stage_id: step.id,
+                label: step.label,
+                stage_kind: step.kind,
+                target_override: Some(step.target),
+                script_source,
+                max_workers: None,
+                input_assets: vec![],
+                shards: vec![],
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()
+}

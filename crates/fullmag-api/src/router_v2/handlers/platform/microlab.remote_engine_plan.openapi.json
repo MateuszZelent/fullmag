@@ -129,7 +129,7 @@
                           "local_to_local",
                           "local_to_remote",
                           "remote_to_remote_same_worker",
-                          "remote_to_remote_lustre_cas",
+                          "remote_to_remote_via_local",
                           "remote_to_local"
                         ]
                       },

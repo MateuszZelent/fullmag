@@ -1377,7 +1377,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Attach, detach, pre-sync assets, or release a persistent PCSS Reserved Engine lease */
+        /** Attach, detach or release a temporary PCSS worker */
         post: operations["platform_post_platform_microlab_remote_engine_reservations_reservation_id_control"];
         delete?: never;
         options?: never;
@@ -1394,7 +1394,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Launch a multi-stage hybrid compute run across local, PCSS Reserved, and PCSS Per-Compute / Pool stages */
+        /** Compute a committed study locally and on PCSS, or submit remote-only scripts */
         post: operations["platform_post_platform_microlab_remote_engine_runs"];
         delete?: never;
         options?: never;
@@ -33536,7 +33536,7 @@ export interface operations {
                         handoffs: {
                             artifacts: string[];
                             /** @enum {string} */
-                            direction: "local_to_local" | "local_to_remote" | "remote_to_remote_same_worker" | "remote_to_remote_lustre_cas" | "remote_to_local";
+                            direction: "local_to_local" | "local_to_remote" | "remote_to_remote_same_worker" | "remote_to_remote_via_local" | "remote_to_local";
                             /** Format: int64 */
                             estimated_transfer_bytes: number;
                             from_stage_id: string;
@@ -33625,11 +33625,12 @@ export interface operations {
                     stage_kind_routes: {
                         [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
                     };
+                    stage_override_session_id?: string;
                     stage_overrides: {
                         [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
                     };
                     /** @enum {string} */
-                    transfer_mode: "smart_sync" | "full_mirror" | "metadata_only";
+                    transfer_mode: "smart_sync" | "full_mirror";
                 };
             };
         };
@@ -33695,6 +33696,8 @@ export interface operations {
                     /** @enum {string} */
                     partition: "proxima" | "proxima-cpu" | "standard";
                     project_id: number;
+                    /** Format: uuid */
+                    request_id?: string;
                     /** @enum {string} */
                     requested_device: "auto" | "gpu" | "cpu";
                     workspace_project_id?: string;
@@ -33757,14 +33760,7 @@ export interface operations {
             content: {
                 "application/json": {
                     /** @enum {string} */
-                    action: "attach" | "detach" | "release" | "sync_assets";
-                    assets?: {
-                        content_base64?: string;
-                        content_utf8?: string;
-                        expected_sha256?: string;
-                        local_path?: string;
-                        remote_name: string;
-                    }[];
+                    action: "attach" | "detach" | "release";
                     workspace_project_id?: string;
                 };
             };
@@ -33813,6 +33809,17 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    /** @description Freeze and export a committed local session. The client must omit inline stages and shared assets. */
+                    current_study?: {
+                        /** Format: uuid */
+                        request_id: string;
+                        scene_revision: number;
+                        session_id: string;
+                    };
+                    /** @description Exact policy returned by remote-engine/state. A concurrent change rejects this request. */
+                    expected_policy?: {
+                        [key: string]: unknown;
+                    };
                     name: string;
                     output_directory?: string;
                     project_id?: number;
@@ -33825,7 +33832,7 @@ export interface operations {
                         local_path?: string;
                         remote_name: string;
                     }[];
-                    stages: {
+                    stages?: {
                         input_assets?: {
                             content_base64?: string;
                             content_utf8?: string;
@@ -33851,12 +33858,12 @@ export interface operations {
                         stage_id: string;
                         stage_kind: string;
                         /** @enum {string} */
-                        target_override?: "local" | "pcss_reserved" | "pcss_per_compute";
+                        target_override?: "pcss_reserved" | "pcss_per_compute";
                     }[];
                     /** @enum {string} */
-                    transfer_mode?: "smart_sync" | "full_mirror" | "metadata_only";
+                    transfer_mode?: "smart_sync" | "full_mirror";
                     workspace_project_id?: string;
-                };
+                } & (unknown | unknown);
             };
         };
         responses: {
@@ -33953,7 +33960,7 @@ export interface operations {
                             worker_task_ids?: number[];
                         }[];
                         /** @enum {string} */
-                        status: "planned" | "running" | "completed" | "failed" | "cancelled";
+                        status: "planned" | "running" | "cancelling" | "completed" | "failed" | "cancelled";
                         /** @enum {string} */
                         transfer_mode: "smart_sync" | "full_mirror" | "metadata_only";
                         /** Format: int64 */
@@ -34097,6 +34104,7 @@ export interface operations {
                             stage_kind_routes: {
                                 [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
                             };
+                            stage_override_session_id?: string;
                             stage_overrides: {
                                 [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
                             };
@@ -34152,7 +34160,7 @@ export interface operations {
                             /** Format: uuid */
                             run_id: string;
                             /** @enum {string} */
-                            status: "planned" | "running" | "completed" | "failed" | "cancelled";
+                            status: "planned" | "running" | "cancelling" | "completed" | "failed" | "cancelled";
                             total_stages: number;
                             /** @enum {string} */
                             transfer_mode: "smart_sync" | "full_mirror" | "metadata_only";

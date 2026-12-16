@@ -29,13 +29,14 @@
               "duration_minutes"
             ],
             "properties": {
+              "request_id": { "type": "string", "format": "uuid" },
               "name": { "type": "string", "minLength": 1, "maxLength": 128 },
               "project_id": { "type": "integer", "minimum": 1 },
               "workspace_project_id": { "type": "string" },
               "partition": { "type": "string", "enum": ["proxima", "proxima-cpu", "standard"] },
               "requested_device": { "type": "string", "enum": ["auto", "gpu", "cpu"] },
-              "num_cpus": { "type": "integer", "minimum": 1, "maximum": 256 },
-              "memory_gb": { "type": "integer", "minimum": 1, "maximum": 2048 },
+              "num_cpus": { "type": "integer", "minimum": 4, "maximum": 128 },
+              "memory_gb": { "type": "integer", "minimum": 1, "maximum": 1024 },
               "duration_minutes": { "type": "integer", "minimum": 30, "maximum": 10080 },
               "idle_auto_release_minutes": { "type": "integer", "minimum": 0, "maximum": 10080 }
             }

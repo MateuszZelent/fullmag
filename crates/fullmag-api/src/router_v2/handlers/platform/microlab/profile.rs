@@ -162,6 +162,21 @@ pub(super) async fn login(sessions: &MicroLabSessions, path: &Path, headers: &He
     Ok(created)
 }
 
+/// Existing work may only renew its own remembered login on the original port.
+pub(super) async fn renewal_token(
+    sessions: &MicroLabSessions, handle: &str, revision: &str,
+) -> Result<Option<String>, ApiError> {
+    let Some(grant) = sessions.vault.read_shm_grant().filter(|grant| grant.handle == handle) else {
+        return Ok(None);
+    };
+    let path = sessions.vault.profile_path().ok_or_else(unavailable)?;
+    let loaded = request(path, json!({"op":"load", "port":grant.port, "explicit":false})).await?;
+    if loaded.auth_revision != revision || !loaded.enabled || loaded.signed_out {
+        return Err(invalid_session_error());
+    }
+    Ok(loaded.token.filter(|_| loaded.saved && loaded.auto_sign_in))
+}
+
 pub(super) async fn resume(sessions: &MicroLabSessions, path: &Path, headers: &HeaderMap,
     port: u16, explicit: bool) -> Result<Response, ApiError> {
     let loaded = request(path, json!({"op":"load", "port":port, "explicit":explicit})).await?;

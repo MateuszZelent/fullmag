@@ -2,7 +2,7 @@
   "post": {
     "tags": ["platform"],
     "operationId": "platform_control_microlab_remote_engine_reservation",
-    "summary": "Attach, detach, pre-sync assets, or release a persistent PCSS Reserved Engine lease",
+    "summary": "Attach, detach or release a temporary PCSS worker",
     "parameters": [
       {
         "name": "x-fullmag-microlab-session",
@@ -28,24 +28,9 @@
             "properties": {
               "action": {
                 "type": "string",
-                "enum": ["attach", "detach", "release", "sync_assets"]
+                "enum": ["attach", "detach", "release"]
               },
-              "workspace_project_id": { "type": "string" },
-              "assets": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": ["remote_name"],
-                  "properties": {
-                    "remote_name": { "type": "string" },
-                    "local_path": { "type": "string" },
-                    "content_utf8": { "type": "string" },
-                    "content_base64": { "type": "string" },
-                    "expected_sha256": { "type": "string" }
-                  }
-                }
-              }
+              "workspace_project_id": { "type": "string" }
             }
           }
         }

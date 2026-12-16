@@ -1,15 +1,24 @@
-//! Hybrid Local-UI + Remote PCSS Compute ("Remote Engine") coordinator.
-//!
-//! Keeps local Control Room authoring, 3D viewport, geometry, materials, and `.fms`
-//! projects responsive while dispatching chosen compute stages to PCSS/MicroLab:
-//! - **PCSS Reserved Engine (`30 min – 7 days`, `00:30:00` – `168:00:00`)**: warm
-//!   `mode: "remote-controlled"` daemon, attachable across `.fms` projects, with
-//!   SHA-256 delta-sync cache, idle auto-release guard, and silent multi-day JWT
-//!   refresh from the encrypted local host vault.
-//! - **PCSS Per-Compute / Pool**: immutable snapshot per compute, parallel `N`-worker
-//!   pools for `supports_pool` stages, zero idle grant billing, immediate Slurm release.
-//! - **Full 19-Stage Canonical Catalog**: schema-driven directly from Fullmag's
-//!   canonical compute stages + `StudyPrimitiveStageKind::ALL`.
+//! Compute locally from a committed scene or on a temporary MicroLab allocation.
+//! A completed stage requires a real solver receipt and locally verified files.
+
+mod execution;
+mod reservation;
+mod study;
+
+pub(crate) trait EngineHost: Clone + Send + Sync + 'static {
+    fn engine_app(&self) -> Option<&crate::AppState>;
+}
+impl EngineHost for std::sync::Arc<crate::AppState> {
+    fn engine_app(&self) -> Option<&crate::AppState> {
+        Some(self)
+    }
+}
+#[cfg(test)]
+impl EngineHost for () {
+    fn engine_app(&self) -> Option<&crate::AppState> {
+        None
+    }
+}
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -32,12 +41,10 @@ use uuid::Uuid;
 use super::{
     no_store,
     pools::{
-        bind_worker_script, collect_worker_outputs, ensure_worker_success, infer_script_backend,
-        is_valid_slurm_time_limit, parse_worker_json, resolve_staged_files, sanitize_worker_label,
-        send_worker_request, sha256_hex, upload_verified_file, write_confined_output_atomic,
+        resolve_staged_files, sanitize_worker_label, sha256_hex, write_confined_output_atomic,
         FailurePolicy, PoolControlDriver, PoolFsPolicy, PoolInputFile, PoolOutputFile,
         PoolTimingConfig, RequestedDevice, ReqwestPoolControlDriver, ResolvedStagedFile,
-        ShardExecError, WorkerGrant, MAX_SCRIPT_BYTES, SESSION_SCOPE_HEADER,
+        ShardExecError, WorkerGrant, MAX_SCRIPT_BYTES,
     },
     queue::Partition,
     session_handle, unix_time_ms, workspace, MicroLabSessions,
@@ -54,15 +61,15 @@ const MAX_RUNS_IN_MEMORY: usize = 64;
 const STATE_FILE_NAME: &str = "remote-engine-v1.json";
 
 const RESERVED_DURATION_PRESETS: &[u32] = &[
-    30,     // 30m
-    60,     // 1h
-    120,    // 2h
-    240,    // 4h
-    480,    // 8h
-    720,    // 12h
-    1440,   // 24h (1d)
-    4320,   // 72h (3d)
-    10080,  // 168h (7d)
+    30,    // 30m
+    60,    // 1h
+    120,   // 2h
+    240,   // 4h
+    480,   // 8h
+    720,   // 12h
+    1440,  // 24h (1d)
+    4320,  // 72h (3d)
+    10080, // 168h (7d)
 ];
 
 // ---------------------------------------------------------------------------
@@ -569,6 +576,8 @@ pub(super) struct RemoteEnginePolicy {
     pub(super) transfer_mode: TransferMode,
     pub(super) stage_kind_routes: BTreeMap<String, EngineTarget>,
     pub(super) stage_overrides: BTreeMap<String, EngineTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stage_override_session_id: Option<String>,
     pub(super) pcss_defaults: PcssEngineDefaults,
 }
 
@@ -585,6 +594,7 @@ impl Default for RemoteEnginePolicy {
             transfer_mode: TransferMode::SmartSync,
             stage_kind_routes,
             stage_overrides: BTreeMap::new(),
+            stage_override_session_id: None,
             pcss_defaults: PcssEngineDefaults::default(),
         }
     }
@@ -605,6 +615,16 @@ impl RemoteEnginePolicy {
                 ));
             }
         }
+        if self
+            .stage_override_session_id
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty() || id.len() > 128)
+        {
+            return Err(bad_request(
+                "remote_engine_invalid_session",
+                "Invalid routing session.".into(),
+            ));
+        }
         for stage_id in self.stage_overrides.keys() {
             let trimmed = stage_id.trim();
             if trimmed.is_empty() || trimmed.len() > 128 {
@@ -616,16 +636,16 @@ impl RemoteEnginePolicy {
         }
 
         let p = &self.pcss_defaults;
-        if p.num_cpus == 0 || p.num_cpus > 256 {
+        if !(4..=128).contains(&p.num_cpus) {
             return Err(bad_request(
                 "remote_engine_invalid_cpus",
-                "num_cpus must be between 1 and 256.".to_string(),
+                "num_cpus must be between 4 and 128.".to_string(),
             ));
         }
-        if p.memory_gb == 0 || p.memory_gb > 2048 {
+        if p.memory_gb == 0 || p.memory_gb > 1024 {
             return Err(bad_request(
                 "remote_engine_invalid_memory",
-                "memory_gb must be between 1 and 2048.".to_string(),
+                "memory_gb must be between 1 and 1024.".to_string(),
             ));
         }
         if !(MIN_RESERVED_MINUTES..=MAX_RESERVED_MINUTES).contains(&p.reserved_duration_minutes) {
@@ -648,14 +668,31 @@ impl RemoteEnginePolicy {
                 "pool_max_workers must be between 1 and 32.".to_string(),
             ));
         }
-        if !is_valid_slurm_time_limit(&p.per_compute_time_limit) {
+        if !valid_engine_time_limit(&p.per_compute_time_limit) {
             return Err(bad_request(
                 "remote_engine_invalid_time_limit",
-                "per_compute_time_limit must be formatted as HH:MM:SS or D-HH:MM:SS.".to_string(),
+                "per_compute_time_limit must be HH:MM:SS between 00:00:01 and 168:00:00."
+                    .to_string(),
+            ));
+        }
+        if self.transfer_mode == TransferMode::MetadataOnly {
+            return Err(bad_request(
+                "remote_engine_incomplete_transfer",
+                "Temporary engines need a complete local result copy.".into(),
             ));
         }
         validate_gpu_partition(p.requested_device, p.partition)?;
         Ok(())
+    }
+
+    fn for_workspace(&self, workspace: Option<&str>) -> Self {
+        let mut policy = self.clone();
+        if policy.stage_override_session_id.is_some()
+            && policy.stage_override_session_id.as_deref() != workspace
+        {
+            policy.stage_overrides.clear();
+        }
+        policy
     }
 
     fn resolve_stage_target(
@@ -686,11 +723,7 @@ impl RemoteEnginePolicy {
         }
         let mut override_lines = Vec::new();
         for (stage_id, target) in &self.stage_overrides {
-            override_lines.push(format!(
-                "        {:?}: \"{}\",",
-                stage_id,
-                target.as_str()
-            ));
+            override_lines.push(format!("        {:?}: \"{}\",", stage_id, target.as_str()));
         }
 
         let partition_str = match self.pcss_defaults.partition {
@@ -841,6 +874,7 @@ pub(super) struct AuthPreflight {
 pub(super) enum HybridRunStatus {
     Planned,
     Running,
+    Cancelling,
     Completed,
     Failed,
     Cancelled,
@@ -915,7 +949,7 @@ pub(super) enum HandoffDirection {
     LocalToLocal,
     LocalToRemote,
     RemoteToRemoteSameWorker,
-    RemoteToRemoteLustreCas,
+    RemoteToRemoteViaLocal,
     RemoteToLocal,
 }
 
@@ -969,6 +1003,8 @@ pub(super) struct RemoteEngineStateResponse {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateReservationRequest {
+    #[serde(default)]
+    request_id: Option<Uuid>,
     name: String,
     project_id: u64,
     #[serde(default)]
@@ -1095,7 +1131,12 @@ pub(super) struct CreateHybridRunRequest {
     transfer_mode: Option<TransferMode>,
     #[serde(default)]
     shared_assets: Vec<PoolInputFile>,
+    #[serde(default)]
     stages: Vec<HybridStageRunInput>,
+    #[serde(default)]
+    current_study: Option<study::CurrentStudy>,
+    #[serde(default)]
+    expected_policy: Option<RemoteEnginePolicy>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -1120,6 +1161,8 @@ struct PersistedCoordinatorState {
     schema_version: String,
     policy: RemoteEnginePolicy,
     reservations: Vec<ReservedEngineLease>,
+    #[serde(default)]
+    reservation_owners: BTreeMap<String, i64>,
     cache_stats: CacheStats,
 }
 
@@ -1133,7 +1176,6 @@ struct ResolvedHybridStage {
     planned_workers: usize,
     script_source: String,
     script_sha256: String,
-    backend_hint: &'static str,
     input_files: Vec<ResolvedStagedFile>,
     shards: Vec<ResolvedStageShard>,
 }
@@ -1144,15 +1186,18 @@ struct ResolvedStageShard {
     label: String,
     script_source: String,
     script_sha256: String,
-    backend_hint: &'static str,
     input_files: Vec<ResolvedStagedFile>,
 }
 
 struct HybridRunEntry {
+    policy: RemoteEnginePolicy,
+    canonical_study: bool,
+    attempts: Mutex<HashMap<(usize, usize), execution::Attempt>>,
+    submissions: Mutex<HashMap<(usize, usize), Uuid>>,
+    completed_shards: Mutex<HashMap<(usize, usize), StageExecOutcome>>,
     owner_id: i64,
     username: String,
-    session_handle: String,
-    access_token: String,
+    credentials: Mutex<(String, String)>,
     project_id: Option<u64>,
     reservation_id: Option<String>,
     output_directory: PathBuf,
@@ -1208,8 +1253,6 @@ impl HybridRunInner {
 struct CoordinatorInner {
     policy: RemoteEnginePolicy,
     reservations: HashMap<String, ReservedEngineLease>,
-    /// Live worker connection grants kept strictly in RAM (never serialized to disk/JSON).
-    live_grants: HashMap<String, WorkerGrant>,
     cache_stats: CacheStats,
     runs: HashMap<String, Arc<HybridRunEntry>>,
 }
@@ -1229,9 +1272,12 @@ impl HybridEngineCoordinator {
         let state_file_path = resolve_durable_state_file();
         Self::build(
             sessions,
-            Arc::new(ReqwestPoolControlDriver::new()),
+            Arc::new(ReqwestPoolControlDriver::temporary_engine()),
             PoolFsPolicy::from_env(),
-            PoolTimingConfig::default(),
+            PoolTimingConfig {
+                max_command_polls: 7 * 24 * 3600 / 2 + 60,
+                ..PoolTimingConfig::default()
+            },
             state_file_path,
             None,
         )
@@ -1271,6 +1317,7 @@ impl HybridEngineCoordinator {
                 schema_version: REMOTE_ENGINE_SCHEMA_VERSION.to_string(),
                 policy: RemoteEnginePolicy::default(),
                 reservations: Vec::new(),
+                reservation_owners: BTreeMap::new(),
                 cache_stats: CacheStats::default(),
             });
 
@@ -1285,10 +1332,23 @@ impl HybridEngineCoordinator {
 
         let mut reservations = HashMap::new();
         for mut lease in persisted.reservations {
-            // Re-attachable live leases survive backend restart as Detached until refreshed.
-            if lease.status == ReservationStatus::Busy {
-                lease.status = ReservationStatus::Detached;
+            // Legacy files omitted ownership. Never turn a missing owner into an
+            // account wildcard or reuse a stale tunnel after a host restart.
+            let Some(&owner) = persisted.reservation_owners.get(&lease.reservation_id) else {
+                continue;
+            };
+            if owner <= 0 {
+                continue;
             }
+            lease.owner_id = owner;
+            if lease.status.is_live() {
+                lease.status = ReservationStatus::Detached;
+                // Reattach must refresh the grant and verify this worker's protocol.
+                lease.ready_at_ms = None;
+                lease.resolved_execution = None;
+            }
+            lease.cached_assets_count = 0;
+            lease.cached_bytes = 0;
             reservations.insert(lease.reservation_id.clone(), lease);
         }
 
@@ -1302,8 +1362,7 @@ impl HybridEngineCoordinator {
             inner: Mutex::new(CoordinatorInner {
                 policy,
                 reservations,
-                live_grants: HashMap::new(),
-                cache_stats: persisted.cache_stats,
+                cache_stats: CacheStats::default(),
                 runs: HashMap::new(),
             }),
         }
@@ -1325,24 +1384,40 @@ impl HybridEngineCoordinator {
     }
 
     fn persist_locked(&self, guard: &CoordinatorInner) {
+        if let Err(error) = self.try_persist_locked(guard) {
+            tracing::warn!(%error, "Cannot persist Remote Engine state");
+        }
+    }
+
+    fn try_persist_locked(&self, guard: &CoordinatorInner) -> std::io::Result<()> {
         let Some(ref path) = self.state_file_path else {
-            return;
+            if self.local_mode_override.is_some() {
+                return Ok(());
+            }
+            return Err(std::io::Error::other(
+                "Missing Remote Engine settings directory",
+            ));
         };
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            return;
-        };
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("Missing settings directory"))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| std::io::Error::other("Invalid settings filename"))?;
         let snapshot = PersistedCoordinatorState {
             schema_version: REMOTE_ENGINE_SCHEMA_VERSION.to_string(),
             policy: guard.policy.clone(),
             reservations: guard.reservations.values().cloned().collect(),
+            reservation_owners: guard
+                .reservations
+                .iter()
+                .map(|(id, r)| (id.clone(), r.owner_id))
+                .collect(),
             cache_stats: guard.cache_stats.clone(),
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
-            let _ = write_confined_output_atomic(parent, file_name, &bytes);
-        }
+        let bytes = serde_json::to_vec_pretty(&snapshot)?;
+        write_confined_output_atomic(parent, file_name, &bytes)
     }
 
     async fn resolve_optional_auth(
@@ -1355,6 +1430,7 @@ impl HybridEngineCoordinator {
             .and_then(super::parse_session_handle);
         if let Some(handle) = handle {
             if let Ok((session, user)) = self.sessions.revalidate_session(&handle).await {
+                let host_token_saved = self.sessions.can_refresh_session(&session);
                 let preflight = AuthPreflight {
                     signed_in: true,
                     username: Some(user.username.clone()),
@@ -1380,7 +1456,7 @@ impl HybridEngineCoordinator {
                 username: None,
                 host_token_saved,
                 jwt_expires_at_ms: None,
-                multi_day_safe: host_token_saved,
+                multi_day_safe: false,
             },
         )
     }
@@ -1395,7 +1471,7 @@ impl HybridEngineCoordinator {
             .reservations
             .values()
             .filter(|r| match owner_id {
-                Some(uid) => r.owner_id == 0 || r.owner_id == uid,
+                Some(uid) => r.owner_id == uid,
                 None => false,
             })
             .cloned()
@@ -1443,8 +1519,13 @@ impl HybridEngineCoordinator {
 
         {
             let mut guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-            guard.policy = policy;
-            self.persist_locked(&guard);
+            let previous = std::mem::replace(&mut guard.policy, policy);
+            if let Err(error) = self.try_persist_locked(&guard) {
+                guard.policy = previous;
+                return Err(ApiError::internal(format!(
+                    "Cannot save Compute Engine settings: {error}"
+                )));
+            }
         }
         self.get_state(headers).await
     }
@@ -1497,13 +1578,41 @@ impl HybridEngineCoordinator {
         }
 
         let time_limit = minutes_to_slurm_hms(req.duration_minutes);
-        let request_id = Uuid::new_v4();
+        let request_id = req.request_id.unwrap_or_else(Uuid::new_v4);
+        {
+            let mut guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
+            if let Some(existing) = guard.reservations.get(&request_id.to_string()) {
+                if existing.owner_id == user.id
+                    && existing.project_id == req.project_id
+                    && existing.partition == req.partition
+                    && existing.requested_device == req.requested_device
+                    && existing.num_cpus == req.num_cpus
+                    && existing.memory_gb == req.memory_gb
+                    && existing.duration_minutes == req.duration_minutes
+                    && existing.name == name
+                    && existing.idle_auto_release_minutes == idle_auto_release_minutes
+                    && existing.attached_workspace_project_id == req.workspace_project_id
+                {
+                    return Ok(existing.clone());
+                }
+                return Err(ApiError::conflict_with_code(
+                    "remote_engine_reservation_conflict",
+                    "This request already has a reservation.",
+                ));
+            }
+            if guard.reservations.len() >= MAX_RESERVATIONS_IN_MEMORY {
+                prune_released_reservations(&mut guard.reservations);
+            }
+            if guard.reservations.len() >= MAX_RESERVATIONS_IN_MEMORY {
+                return Err(ApiError::conflict_with_code(
+                    "remote_engine_reservation_limit",
+                    "Release an existing reservation before requesting another one.",
+                ));
+            }
+        }
         let reservation_id = request_id.to_string();
-        let worker_name = format!(
-            "{}-engine",
-            sanitize_worker_label(name)
-        );
-        let host_token_saved = self.sessions.vault.has_saved_token();
+        let worker_name = format!("{}-engine", sanitize_worker_label(name));
+        let host_token_saved = self.sessions.can_refresh_session(&session);
 
         let mut warnings = Vec::new();
         if req.duration_minutes > MULTI_DAY_JWT_WARNING_MINUTES && !host_token_saved {
@@ -1536,7 +1645,6 @@ impl HybridEngineCoordinator {
             })?;
 
         let now = unix_time_ms();
-        let expires_at_ms = now.saturating_add(u64::from(req.duration_minutes) * 60_000);
         let lease = ReservedEngineLease {
             reservation_id: reservation_id.clone(),
             task_id: Some(task_id),
@@ -1565,7 +1673,7 @@ impl HybridEngineCoordinator {
             last_error: None,
             created_at_ms: now,
             ready_at_ms: None,
-            expires_at_ms: Some(expires_at_ms),
+            expires_at_ms: None,
             last_activity_ms: Some(now),
             updated_at_ms: now,
             cached_sha256_by_path: BTreeMap::new(),
@@ -1576,7 +1684,18 @@ impl HybridEngineCoordinator {
             if guard.reservations.len() >= MAX_RESERVATIONS_IN_MEMORY {
                 prune_released_reservations(&mut guard.reservations);
             }
-            guard.reservations.insert(reservation_id.clone(), lease.clone());
+            if let Some(existing) = guard.reservations.get(&reservation_id) {
+                if existing.owner_id == user.id && existing.task_id == Some(task_id) {
+                    return Ok(existing.clone());
+                }
+                return Err(ApiError::conflict_with_code(
+                    "remote_engine_reservation_conflict",
+                    "Unexpected reservation identity.",
+                ));
+            }
+            guard
+                .reservations
+                .insert(reservation_id.clone(), lease.clone());
             self.persist_locked(&guard);
         }
         self.sessions.invalidate_history_cache(user.id);
@@ -1604,449 +1723,6 @@ impl HybridEngineCoordinator {
         Ok(lease)
     }
 
-    async fn monitor_reservation_startup(
-        self: Arc<Self>,
-        reservation_id: String,
-        task_id: u64,
-        owner_id: i64,
-        username: String,
-        handle: String,
-        initial_access_token: String,
-    ) {
-        let mut access_token = initial_access_token;
-        for _ in 0..self.timings.max_connect_polls {
-            // Stop polling if user released/cancelled the reservation while pending in Slurm.
-            let still_provisioning = self
-                .inner
-                .lock()
-                .ok()
-                .and_then(|g| g.reservations.get(&reservation_id).map(|r| r.status))
-                .is_some_and(|st| st == ReservationStatus::Provisioning);
-            if !still_provisioning {
-                return;
-            }
-
-            // Refresh JWT silently from host vault if approaching expiry.
-            if let Ok(fresh) = self
-                .sessions
-                .ensure_fresh_access_token(&handle, &access_token)
-                .await
-            {
-                access_token = fresh;
-            }
-
-            match self
-                .driver
-                .connect_worker(&access_token, &username, task_id)
-                .await
-            {
-                Ok(grant) if grant.ready => {
-                    let now = unix_time_ms();
-                    let requested_device = self
-                        .inner
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.reservations.get(&reservation_id).map(|r| r.requested_device))
-                        .unwrap_or(RequestedDevice::Auto);
-
-                    // Probe remote worker `/v2/platform/capabilities` for schema/GPU compatibility.
-                    let (resolved_exec, probe_warning, fatal_gpu_err) =
-                        self.probe_worker_capabilities(&grant, requested_device).await;
-
-                    if let Some(fatal_err) = fatal_gpu_err {
-                        let _ = self
-                            .driver
-                            .cancel_worker(&access_token, owner_id, task_id)
-                            .await;
-                        if let Ok(mut guard) = self.inner.lock() {
-                            if let Some(lease) = guard.reservations.get_mut(&reservation_id) {
-                                lease.status = ReservationStatus::Failed;
-                                lease.last_error = Some(fatal_err);
-                                lease.updated_at_ms = unix_time_ms();
-                            }
-                            self.persist_locked(&guard);
-                        }
-                        return;
-                    }
-
-                    if let Ok(mut guard) = self.inner.lock() {
-                        if let Some(lease) = guard.reservations.get_mut(&reservation_id) {
-                            if lease.status == ReservationStatus::Provisioning {
-                                lease.status = if lease.attached_workspace_project_id.is_some() {
-                                    ReservationStatus::Ready
-                                } else {
-                                    ReservationStatus::Detached
-                                };
-                                lease.ready_at_ms = Some(now);
-                                lease.last_activity_ms = Some(now);
-                                lease.expires_at_ms = Some(
-                                    now.saturating_add(u64::from(lease.duration_minutes) * 60_000),
-                                );
-                                lease.worker_host_summary =
-                                    Some(format!("PCSS task #{task_id} (warm & ready)"));
-                                lease.resolved_execution = resolved_exec;
-                                if let Some(warn) = probe_warning {
-                                    lease.warnings.push(warn);
-                                }
-                                lease.updated_at_ms = now;
-                            }
-                        }
-                        guard.live_grants.insert(reservation_id.clone(), grant);
-                        self.persist_locked(&guard);
-                    }
-                    return;
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    if let Ok(mut guard) = self.inner.lock() {
-                        if let Some(lease) = guard.reservations.get_mut(&reservation_id) {
-                            lease.last_error = workspace::redact_and_truncate(Some(err), 256);
-                            lease.updated_at_ms = unix_time_ms();
-                        }
-                    }
-                }
-            }
-
-            tokio::time::sleep(self.timings.connect_poll_interval).await;
-        }
-
-        // Timed out waiting in Slurm queue -> fail closed & clean up.
-        let _ = self
-            .driver
-            .cancel_worker(&access_token, owner_id, task_id)
-            .await;
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(lease) = guard.reservations.get_mut(&reservation_id) {
-                if lease.status == ReservationStatus::Provisioning {
-                    lease.status = ReservationStatus::Failed;
-                    lease.last_error = Some(
-                        "Timed out waiting for PCSS Reserved Engine Slurm allocation.".to_string(),
-                    );
-                    lease.updated_at_ms = unix_time_ms();
-                }
-            }
-            self.persist_locked(&guard);
-        }
-    }
-
-    async fn probe_worker_capabilities(
-        &self,
-        grant: &WorkerGrant,
-        requested_device: RequestedDevice,
-    ) -> (Option<serde_json::Value>, Option<String>, Option<String>) {
-        let Ok(client) = self.driver.worker_http_client() else {
-            return (None, None, None);
-        };
-        let base_url = grant.base_url.trim_end_matches('/');
-        let Ok(resp) = client
-            .get(format!("{base_url}/v2/platform/capabilities"))
-            .bearer_auth(&grant.token)
-            .header(header::ACCEPT, "application/json")
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        else {
-            return (
-                None,
-                Some("Worker capabilities probe unreachable; schema compatibility will be checked on first run.".to_string()),
-                None,
-            );
-        };
-        if !resp.status().is_success() {
-            return (None, None, None);
-        }
-        let Ok(doc) = resp.json::<serde_json::Value>().await else {
-            return (None, None, None);
-        };
-
-        // Fail-closed GPU guard if worker explicitly advertises gpu_available: false.
-        if requested_device == RequestedDevice::Gpu
-            && doc.get("gpu_available").and_then(serde_json::Value::as_bool) == Some(false)
-        {
-            return (
-                Some(doc),
-                None,
-                Some(
-                    "Reserved PCSS worker reported no usable GPU while requested_device='gpu' (fail-closed; allocation released)."
-                        .to_string(),
-                ),
-            );
-        }
-        (Some(doc), None, None)
-    }
-
-    async fn control_reservation(
-        self: &Arc<Self>,
-        headers: &HeaderMap,
-        reservation_id: &str,
-        req: ReservationControlRequest,
-    ) -> Result<ReservedEngineLease, ApiError> {
-        self.require_local_deployment()?;
-        let handle = session_handle(headers)?;
-        let (session, user) = self.sessions.revalidate_session(&handle).await?;
-
-        let (task_id, current_lease) = {
-            let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-            let lease = guard
-                .reservations
-                .get(reservation_id)
-                .filter(|r| r.owner_id == 0 || r.owner_id == user.id)
-                .cloned()
-                .ok_or_else(|| {
-                    ApiError::with_status_and_code(
-                        StatusCode::NOT_FOUND,
-                        "remote_engine_reservation_not_found",
-                        "Reserved Engine lease not found.",
-                    )
-                })?;
-            (lease.task_id, lease)
-        };
-
-        match req.action {
-            ReservationControlAction::Attach => {
-                if !current_lease.status.is_live() {
-                    return Err(bad_request(
-                        "remote_engine_reservation_not_live",
-                        "Cannot attach a released or failed reservation.".to_string(),
-                    ));
-                }
-                let mut refreshed_grant: Option<WorkerGrant> = None;
-                if let Some(tid) = task_id {
-                    if let Ok(grant) = self
-                        .driver
-                        .connect_worker(&session.access_token, &user.username, tid)
-                        .await
-                    {
-                        if grant.ready {
-                            refreshed_grant = Some(grant);
-                        }
-                    }
-                }
-                let mut guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-                if let Some(grant) = refreshed_grant {
-                    guard.live_grants.insert(reservation_id.to_string(), grant);
-                }
-                let lease = guard.reservations.get_mut(reservation_id).ok_or_else(|| {
-                    ApiError::with_status_and_code(
-                        StatusCode::NOT_FOUND,
-                        "remote_engine_reservation_not_found",
-                        "Reserved Engine lease not found.",
-                    )
-                })?;
-                lease.attached_workspace_project_id = req
-                    .workspace_project_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| lease.attached_workspace_project_id.clone());
-                if lease.status == ReservationStatus::Detached {
-                    lease.status = ReservationStatus::Ready;
-                }
-                let now = unix_time_ms();
-                lease.last_activity_ms = Some(now);
-                lease.updated_at_ms = now;
-                let updated = lease.clone();
-                self.persist_locked(&guard);
-                Ok(updated)
-            }
-            ReservationControlAction::Detach => {
-                let mut guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-                let lease = guard.reservations.get_mut(reservation_id).ok_or_else(|| {
-                    ApiError::with_status_and_code(
-                        StatusCode::NOT_FOUND,
-                        "remote_engine_reservation_not_found",
-                        "Reserved Engine lease not found.",
-                    )
-                })?;
-                if lease.status == ReservationStatus::Ready {
-                    lease.status = ReservationStatus::Detached;
-                }
-                lease.attached_workspace_project_id = None;
-                lease.updated_at_ms = unix_time_ms();
-                let updated = lease.clone();
-                self.persist_locked(&guard);
-                Ok(updated)
-            }
-            ReservationControlAction::Release => {
-                if let Some(tid) = task_id {
-                    let _ = self
-                        .driver
-                        .cancel_worker(&session.access_token, user.id, tid)
-                        .await;
-                    self.sessions.invalidate_history_cache(user.id);
-                }
-                let mut guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-                guard.live_grants.remove(reservation_id);
-                let lease = guard.reservations.get_mut(reservation_id).ok_or_else(|| {
-                    ApiError::with_status_and_code(
-                        StatusCode::NOT_FOUND,
-                        "remote_engine_reservation_not_found",
-                        "Reserved Engine lease not found.",
-                    )
-                })?;
-                lease.status = ReservationStatus::Released;
-                lease.attached_workspace_project_id = None;
-                lease.worker_host_summary = Some("Released (Slurm job cancelled)".to_string());
-                lease.updated_at_ms = unix_time_ms();
-                let updated = lease.clone();
-                self.persist_locked(&guard);
-                Ok(updated)
-            }
-            ReservationControlAction::SyncAssets => {
-                let staged = resolve_staged_files(&req.assets, &self.fs_policy)?;
-                let grant = self
-                    .ensure_live_reservation_grant(
-                        reservation_id,
-                        &session.access_token,
-                        &user.username,
-                    )
-                    .await?;
-                let client = self.driver.worker_http_client().map_err(|e| {
-                    ApiError::with_status_and_code(StatusCode::BAD_GATEWAY, "worker_client_err", e)
-                })?;
-
-                let mut session_scope: Option<String> = None;
-                let mut uploaded_entries: Vec<(String, String, u64)> = Vec::new();
-                let mut hits: u64 = 0;
-                let mut saved_bytes: u64 = 0;
-
-                let existing_cache: BTreeMap<String, (String, u64)> = self
-                    .inner
-                    .lock()
-                    .ok()
-                    .and_then(|g| {
-                        g.reservations
-                            .get(reservation_id)
-                            .map(|r| r.cached_sha256_by_path.clone())
-                    })
-                    .unwrap_or_default();
-
-                for file in &staged {
-                    if let Some((cached_sha, cached_sz)) = existing_cache.get(&file.remote_rel_path)
-                    {
-                        if cached_sha.eq_ignore_ascii_case(&file.sha256) {
-                            hits += 1;
-                            saved_bytes = saved_bytes.saturating_add(*cached_sz);
-                            continue;
-                        }
-                    }
-                    upload_verified_file(
-                        client,
-                        grant.base_url.trim_end_matches('/'),
-                        &grant.token,
-                        &mut session_scope,
-                        &file.target_dir,
-                        &file.file_name,
-                        file.bytes.as_slice(),
-                        &file.sha256,
-                    )
-                    .await
-                    .map_err(|err| {
-                        ApiError::with_status_and_code(
-                            StatusCode::BAD_GATEWAY,
-                            "remote_engine_asset_sync_failed",
-                            format!("Asset sync failed: {err:?}"),
-                        )
-                    })?;
-                    uploaded_entries.push((
-                        file.remote_rel_path.clone(),
-                        file.sha256.clone(),
-                        file.bytes.len() as u64,
-                    ));
-                }
-
-                let mut guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-                guard.cache_stats.hit_count = guard.cache_stats.hit_count.saturating_add(hits);
-                guard.cache_stats.saved_bytes =
-                    guard.cache_stats.saved_bytes.saturating_add(saved_bytes);
-
-                let lease = guard.reservations.get_mut(reservation_id).ok_or_else(|| {
-                    ApiError::with_status_and_code(
-                        StatusCode::NOT_FOUND,
-                        "remote_engine_reservation_not_found",
-                        "Reserved Engine lease not found.",
-                    )
-                })?;
-                for (path, sha, sz) in uploaded_entries {
-                    lease.cached_sha256_by_path.insert(path, (sha, sz));
-                }
-                lease.cached_assets_count = lease.cached_sha256_by_path.len();
-                lease.cached_bytes = lease
-                    .cached_sha256_by_path
-                    .values()
-                    .map(|(_, sz)| *sz)
-                    .sum();
-                let now = unix_time_ms();
-                lease.last_activity_ms = Some(now);
-                lease.updated_at_ms = now;
-                let updated = lease.clone();
-                recompute_global_cache_totals(&mut guard);
-                self.persist_locked(&guard);
-                Ok(updated)
-            }
-        }
-    }
-
-    async fn ensure_live_reservation_grant(
-        &self,
-        reservation_id: &str,
-        access_token: &str,
-        username: &str,
-    ) -> Result<WorkerGrant, ApiError> {
-        let (existing_grant, task_id) = {
-            let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-            let lease = guard.reservations.get(reservation_id).ok_or_else(|| {
-                ApiError::with_status_and_code(
-                    StatusCode::NOT_FOUND,
-                    "remote_engine_reservation_not_found",
-                    "Reserved Engine lease not found.",
-                )
-            })?;
-            if !lease.status.is_live() {
-                return Err(bad_request(
-                    "remote_engine_reservation_not_live",
-                    "Selected PCSS Reserved Engine is no longer active.".to_string(),
-                ));
-            }
-            (guard.live_grants.get(reservation_id).cloned(), lease.task_id)
-        };
-
-        if let Some(grant) = existing_grant {
-            if grant.ready {
-                return Ok(grant);
-            }
-        }
-        let Some(tid) = task_id else {
-            return Err(bad_request(
-                "remote_engine_reservation_not_ready",
-                "Reserved Engine does not have a Slurm task ID yet.".to_string(),
-            ));
-        };
-        let grant = self
-            .driver
-            .connect_worker(access_token, username, tid)
-            .await
-            .map_err(|err| {
-                ApiError::with_status_and_code(
-                    StatusCode::BAD_GATEWAY,
-                    "remote_engine_connect_failed",
-                    err,
-                )
-            })?;
-        if !grant.ready {
-            return Err(ApiError::with_status_and_code(
-                StatusCode::CONFLICT,
-                "remote_engine_reservation_provisioning",
-                "Reserved Engine is still waiting in the PCSS Slurm queue.",
-            ));
-        }
-        if let Ok(mut guard) = self.inner.lock() {
-            guard
-                .live_grants
-                .insert(reservation_id.to_string(), grant.clone());
-        }
-        Ok(grant)
-    }
-
     async fn plan_dag(
         &self,
         headers: &HeaderMap,
@@ -2063,31 +1739,20 @@ impl HybridEngineCoordinator {
         let owner_id = auth.as_ref().map(|(id, _, _, _)| *id);
 
         let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-        let policy = &guard.policy;
+        let policy = &guard
+            .policy
+            .for_workspace(req.workspace_project_id.as_deref());
 
-        let active_reservation = req
-            .reservation_id
-            .as_deref()
-            .and_then(|id| guard.reservations.get(id))
-            .filter(|r| r.status.is_live() && owner_id.is_some_and(|uid| r.owner_id == uid || r.owner_id == 0))
-            .or_else(|| {
-                guard.reservations.values().find(|r| {
-                    r.status.is_live()
-                        && owner_id.is_some_and(|uid| r.owner_id == uid || r.owner_id == 0)
-                        && (req.workspace_project_id.is_none()
-                            || r.attached_workspace_project_id == req.workspace_project_id
-                            || policy.pcss_defaults.share_reservation_across_projects)
-                })
-            });
-
-        let cached_shas: HashSet<String> = active_reservation
-            .map(|r| {
-                r.cached_sha256_by_path
-                    .values()
-                    .map(|(sha, _)| sha.to_ascii_lowercase())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let active_reservation = owner_id.and_then(|owner| {
+            matching_reservation(
+                &guard,
+                owner,
+                policy.pcss_defaults.project_id,
+                req.workspace_project_id.as_deref(),
+                req.reservation_id.as_deref(),
+                policy,
+            )
+        });
 
         let mut blockers = Vec::new();
         let mut warnings = Vec::new();
@@ -2106,11 +1771,8 @@ impl HybridEngineCoordinator {
             let norm_kind = normalize_stage_kind(&stage.stage_kind);
             let catalog_entry = find_catalog_stage(&norm_kind);
             let supports_pool = catalog_entry.as_ref().is_some_and(|c| c.supports_pool);
-            let (resolved_target, source) = policy.resolve_stage_target(
-                &stage.stage_id,
-                &norm_kind,
-                stage.target_override,
-            );
+            let (resolved_target, source) =
+                policy.resolve_stage_target(&stage.stage_id, &norm_kind, stage.target_override);
             if resolved_target.is_remote() {
                 any_remote = true;
             }
@@ -2136,7 +1798,11 @@ impl HybridEngineCoordinator {
                     format!(
                         "PCSS Reserved ({:?} · {})",
                         policy.pcss_defaults.partition,
-                        policy.pcss_defaults.requested_device.as_str().to_uppercase()
+                        policy
+                            .pcss_defaults
+                            .requested_device
+                            .as_str()
+                            .to_uppercase()
                     ),
                 ),
                 EngineTarget::PcssPerCompute => (
@@ -2145,13 +1811,21 @@ impl HybridEngineCoordinator {
                         format!(
                             "PCSS Pool ({planned_workers}× {:?} · {})",
                             policy.pcss_defaults.partition,
-                            policy.pcss_defaults.requested_device.as_str().to_uppercase()
+                            policy
+                                .pcss_defaults
+                                .requested_device
+                                .as_str()
+                                .to_uppercase()
                         )
                     } else {
                         format!(
                             "PCSS Per-Compute ({:?} · {})",
                             policy.pcss_defaults.partition,
-                            policy.pcss_defaults.requested_device.as_str().to_uppercase()
+                            policy
+                                .pcss_defaults
+                                .requested_device
+                                .as_str()
+                                .to_uppercase()
                         )
                     },
                 ),
@@ -2176,11 +1850,11 @@ impl HybridEngineCoordinator {
                     .to_string(),
             );
         }
+        if any_remote && policy.pcss_defaults.project_id.is_none_or(|id| id == 0) {
+            blockers.push("Choose a MicroLab project before computing.".into());
+        }
         if any_reserved && active_reservation.is_none() {
-            warnings.push(
-                "At least one stage targets PCSS Reserved, and no warm reservation is currently active. Reserve an engine (30m–7d) in Tab 2 before running."
-                    .to_string(),
-            );
+            blockers.push("Choose a ready reservation for this project and device.".into());
         }
         if any_reserved
             && policy.pcss_defaults.reserved_duration_minutes > MULTI_DAY_JWT_WARNING_MINUTES
@@ -2192,117 +1866,32 @@ impl HybridEngineCoordinator {
             );
         }
 
-        let mut handoffs = Vec::new();
         let mut total_upload: u64 = 0;
         let mut total_download: u64 = 0;
-        let mut cache_saved: u64 = 0;
-
-        for pair in planned_stages.windows(2).enumerate() {
-            let (idx, pair_slice) = pair;
-            let from = &pair_slice[0];
-            let to = &pair_slice[1];
-            let artifacts: Vec<String> = find_catalog_stage(&from.stage_kind)
-                .map(|c| c.handoff_artifacts.iter().map(|s| (*s).to_string()).collect())
-                .unwrap_or_else(|| vec!["stage_state.zarr".to_string()]);
-            let est_bytes = req.stages[idx]
-                .estimated_output_bytes
-                .unwrap_or(default_stage_output_bytes(&from.stage_kind));
-
-            let (direction, channel, transfer_bytes, zero_home_bounce) =
-                match (from.resolved_target, to.resolved_target) {
-                    (EngineTarget::Local, EngineTarget::Local) => (
-                        HandoffDirection::LocalToLocal,
-                        "Local RAM / project storage".to_string(),
-                        0,
-                        true,
-                    ),
-                    (EngineTarget::Local, EngineTarget::PcssReserved)
-                    | (EngineTarget::Local, EngineTarget::PcssPerCompute) => {
-                        let all_cached = !req.stages[idx + 1].input_asset_sha256s.is_empty()
-                            && req.stages[idx + 1]
-                                .input_asset_sha256s
-                                .iter()
-                                .all(|sha| cached_shas.contains(&sha.to_ascii_lowercase()));
-                        let tx = if all_cached {
-                            cache_saved = cache_saved.saturating_add(est_bytes);
-                            0
-                        } else {
-                            total_upload = total_upload.saturating_add(est_bytes);
-                            est_bytes
-                        };
-                        let label = if from.stage_kind == "mesh" {
-                            "SHA-256 delta-sync (exact .msh + node_indexing_sha256, no remote remesh)"
-                                .to_string()
-                        } else if from.stage_kind == "relax" {
-                            "SHA-256 delta-sync (FMMRHL01 equilibrium + operator signature)"
-                                .to_string()
-                        } else {
-                            "SHA-256 delta-sync upload".to_string()
-                        };
-                        (HandoffDirection::LocalToRemote, label, tx, false)
-                    }
-                    (EngineTarget::PcssReserved, EngineTarget::PcssReserved) => (
-                        HandoffDirection::RemoteToRemoteSameWorker,
-                        "0 B home bounce (in-place on warm PCSS Reserved worker)".to_string(),
-                        0,
-                        true,
-                    ),
-                    (EngineTarget::PcssReserved, EngineTarget::PcssPerCompute)
-                    | (EngineTarget::PcssPerCompute, EngineTarget::PcssReserved)
-                    | (EngineTarget::PcssPerCompute, EngineTarget::PcssPerCompute) => (
-                        HandoffDirection::RemoteToRemoteLustreCas,
-                        "0 B home bounce (PCSS Lustre Scratch CAS .fullmag_cas/<sha256>)"
-                            .to_string(),
-                        0,
-                        true,
-                    ),
-                    (EngineTarget::PcssReserved, EngineTarget::Local)
-                    | (EngineTarget::PcssPerCompute, EngineTarget::Local) => {
-                        let dl = match policy.transfer_mode {
-                            TransferMode::MetadataOnly => est_bytes / 20,
-                            TransferMode::SmartSync => est_bytes / 4,
-                            TransferMode::FullMirror => est_bytes,
-                        };
-                        total_download = total_download.saturating_add(dl);
-                        (
-                            HandoffDirection::RemoteToLocal,
-                            format!(
-                                "PCSS → Local ({} to <project>/runs/)",
-                                policy.transfer_mode.as_str()
-                            ),
-                            dl,
-                            false,
-                        )
-                    }
-                };
-
-            handoffs.push(StageHandoffPlan {
-                from_stage_id: from.stage_id.clone(),
-                to_stage_id: to.stage_id.clone(),
-                direction,
-                transport_channel: channel,
-                artifacts,
-                estimated_transfer_bytes: transfer_bytes,
-                zero_home_bounce,
-            });
-        }
-
-        // Include final stage download estimate if last stage runs remotely.
-        if let Some(last) = planned_stages.last() {
-            if last.resolved_target.is_remote() {
-                let last_est = req
-                    .stages
-                    .last()
-                    .and_then(|s| s.estimated_output_bytes)
-                    .unwrap_or(default_stage_output_bytes(&last.stage_kind));
-                let dl = match policy.transfer_mode {
-                    TransferMode::MetadataOnly => last_est / 20,
-                    TransferMode::SmartSync => last_est / 3,
-                    TransferMode::FullMirror => last_est,
-                };
-                total_download = total_download.saturating_add(dl);
+        for (i, stage) in planned_stages.iter().enumerate() {
+            if stage.resolved_target.is_remote() {
+                total_download = total_download
+                    .saturating_add(req.stages[i].estimated_output_bytes.unwrap_or_default());
+                if i > 0 {
+                    total_upload = total_upload.saturating_add(
+                        req.stages[i - 1].estimated_output_bytes.unwrap_or_default(),
+                    );
+                }
             }
         }
+        let handoffs = planned_stages
+            .windows(2)
+            .enumerate()
+            .map(|(i, pair)| {
+                handoff_plan(
+                    &pair[0].stage_id,
+                    pair[0].resolved_target,
+                    &pair[1].stage_id,
+                    pair[1].resolved_target,
+                    req.stages[i].estimated_output_bytes.unwrap_or_default(),
+                )
+            })
+            .collect();
 
         Ok(HybridExecutionPlan {
             ready: blockers.is_empty(),
@@ -2312,14 +1901,15 @@ impl HybridEngineCoordinator {
             handoffs,
             total_estimated_upload_bytes: total_upload,
             total_estimated_download_bytes: total_download,
-            cache_saved_bytes: cache_saved,
+            cache_saved_bytes: 0,
         })
     }
 
     async fn create_run(
         self: &Arc<Self>,
         headers: &HeaderMap,
-        req: CreateHybridRunRequest,
+        mut req: CreateHybridRunRequest,
+        host: Option<&crate::AppState>,
     ) -> Result<HybridRunDetail, ApiError> {
         self.require_local_deployment()?;
         let handle = session_handle(headers)?;
@@ -2329,56 +1919,82 @@ impl HybridEngineCoordinator {
         if run_name.is_empty() || run_name.len() > 128 {
             return Err(bad_request(
                 "remote_engine_invalid_run_name",
-                "Run name must be 1..=128 characters.".to_string(),
+                "Provide a run name (1–128 characters).".into(),
             ));
         }
+        let policy = self
+            .inner
+            .lock()
+            .map_err(|_| coordinator_unavailable())?
+            .policy
+            .clone();
+        policy.validate()?;
+        if req
+            .expected_policy
+            .as_ref()
+            .is_some_and(|expected| expected != &policy)
+        {
+            return Err(ApiError::conflict_with_code(
+                "remote_engine_policy_changed",
+                "Compute Engine settings changed. Refresh and retry.",
+            ));
+        }
+        if let Some(study) = req.current_study.as_ref() {
+            if !req.stages.is_empty()
+                || !req.shared_assets.is_empty()
+                || req.expected_policy.is_none()
+                || req.workspace_project_id.as_deref() != Some(&study.session_id)
+            {
+                return Err(bad_request(
+                    "remote_engine_ambiguous_study",
+                    "Use one committed study, its session and its routing policy.".into(),
+                ));
+            }
+            let app = host.ok_or_else(coordinator_unavailable)?;
+            req.stages =
+                study::capture(app, study, policy.for_workspace(Some(&study.session_id))).await?;
+        }
+        self.start_frozen_run(req, policy, handle, user, session.access_token.clone())
+    }
+
+    fn start_frozen_run(
+        self: &Arc<Self>,
+        req: CreateHybridRunRequest,
+        policy: RemoteEnginePolicy,
+        handle: String,
+        user: super::MicroLabUser,
+        token: String,
+    ) -> Result<HybridRunDetail, ApiError> {
+        let run_name = req.name.trim();
+        let canonical_study = req.current_study.is_some();
+        let run_id = req
+            .current_study
+            .as_ref()
+            .map(|s| s.request_id)
+            .unwrap_or_else(Uuid::new_v4)
+            .to_string();
         if req.stages.is_empty() || req.stages.len() > 128 {
             return Err(bad_request(
                 "remote_engine_invalid_stage_list",
-                "Hybrid run must include 1..=128 stages.".to_string(),
+                "Choose between 1 and 128 stages.".into(),
             ));
         }
-
-        let (policy, selected_reservation_id) = {
-            let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
-            let res_id = req.reservation_id.clone().or_else(|| {
-                guard
-                    .reservations
-                    .values()
-                    .find(|r| {
-                        r.status.is_live()
-                            && (r.owner_id == user.id || r.owner_id == 0)
-                            && (req.workspace_project_id.is_none()
-                                || r.attached_workspace_project_id == req.workspace_project_id
-                                || guard.policy.pcss_defaults.share_reservation_across_projects)
-                    })
-                    .map(|r| r.reservation_id.clone())
-            });
-            (guard.policy.clone(), res_id)
-        };
-
-        validate_gpu_partition(
-            policy.pcss_defaults.requested_device,
-            policy.pcss_defaults.partition,
-        )?;
-
-        let shared_files = resolve_staged_files(&req.shared_assets, &self.fs_policy)?;
-        let run_id = Uuid::new_v4().to_string();
-        let output_dir = self.fs_policy.resolve_confined_output_dir(
-            req.output_directory
-                .as_deref()
-                .or(policy.pcss_defaults.output_directory.as_deref()),
-            &format!("hybrid-{run_id}"),
-        )?;
-
-        let transfer_mode = req.transfer_mode.unwrap_or(policy.transfer_mode);
         let project_id = req.project_id.or(policy.pcss_defaults.project_id);
-
+        let transfer_mode = req.transfer_mode.unwrap_or(policy.transfer_mode);
+        if transfer_mode == TransferMode::MetadataOnly {
+            return Err(bad_request(
+                "remote_engine_incomplete_transfer",
+                "Temporary workers require a complete local result copy.".into(),
+            ));
+        }
+        let shared_files = resolve_staged_files(&req.shared_assets, &self.fs_policy)?;
+        let mut ids = HashSet::new();
         let mut resolved_stages = Vec::with_capacity(req.stages.len());
         let mut stage_execs = Vec::with_capacity(req.stages.len());
         let mut any_remote = false;
         let mut any_reserved = false;
 
+        let scoped = policy.for_workspace(req.workspace_project_id.as_deref());
         for (idx, st) in req.stages.iter().enumerate() {
             if st.script_source.trim().is_empty() || st.script_source.len() > MAX_SCRIPT_BYTES {
                 return Err(bad_request(
@@ -2386,11 +2002,37 @@ impl HybridEngineCoordinator {
                     format!("Stage '{}' script_source must be 1 B..=1 MiB.", st.stage_id),
                 ));
             }
+            if st.stage_id.trim().is_empty()
+                || st.stage_id.len() > 128
+                || !ids.insert(&st.stage_id)
+                || find_catalog_stage(&st.stage_kind).is_none()
+            {
+                return Err(bad_request(
+                    "remote_engine_invalid_stage",
+                    "Choose distinct stage IDs and supported stage kinds.".into(),
+                ));
+            }
             let norm_kind = normalize_stage_kind(&st.stage_kind);
             let supports_pool = find_catalog_stage(&norm_kind).is_some_and(|c| c.supports_pool);
             let (resolved_target, _) =
-                policy.resolve_stage_target(&st.stage_id, &norm_kind, st.target_override);
+                scoped.resolve_stage_target(&st.stage_id, &norm_kind, st.target_override);
 
+            if resolved_target == EngineTarget::Local && !canonical_study {
+                return Err(bad_request(
+                    "remote_engine_local_study_required",
+                    "Local execution requires a committed Fullmag study.".into(),
+                ));
+            }
+            if !st.shards.is_empty()
+                && (!supports_pool
+                    || resolved_target != EngineTarget::PcssPerCompute
+                    || st.shards.len() > 1000)
+            {
+                return Err(bad_request(
+                    "remote_engine_invalid_shards",
+                    "Only a supported on-demand sweep may have shards.".into(),
+                ));
+            }
             if resolved_target.is_remote() {
                 any_remote = true;
             }
@@ -2400,7 +2042,14 @@ impl HybridEngineCoordinator {
 
             let input_files = resolve_staged_files(&st.input_assets, &self.fs_policy)?;
             let mut shards = Vec::with_capacity(st.shards.len());
+            let mut shard_ids = HashSet::new();
             for sh in &st.shards {
+                if sh.shard_id.trim().is_empty() || !shard_ids.insert(&sh.shard_id) {
+                    return Err(bad_request(
+                        "remote_engine_invalid_shard",
+                        "Use distinct non-empty shard IDs.".into(),
+                    ));
+                }
                 if sh.script_source.trim().is_empty() || sh.script_source.len() > MAX_SCRIPT_BYTES {
                     return Err(bad_request(
                         "remote_engine_invalid_shard_script",
@@ -2412,12 +2061,12 @@ impl HybridEngineCoordinator {
                     shard_id: sh.shard_id.clone(),
                     label: sh.label.clone(),
                     script_sha256: sha256_hex(sh.script_source.as_bytes()),
-                    backend_hint: infer_script_backend(&sh.script_source),
                     script_source: sh.script_source.clone(),
                     input_files: shard_inputs,
                 });
             }
 
+            validate_asset_names(&shared_files, &input_files, &shards)?;
             let planned_workers = match resolved_target {
                 EngineTarget::PcssPerCompute if supports_pool && !shards.is_empty() => st
                     .max_workers
@@ -2435,7 +2084,6 @@ impl HybridEngineCoordinator {
                 resolved_target,
                 planned_workers,
                 script_sha256: sha256_hex(st.script_source.as_bytes()),
-                backend_hint: infer_script_backend(&st.script_source),
                 script_source: st.script_source.clone(),
                 input_files,
                 shards,
@@ -2461,77 +2109,67 @@ impl HybridEngineCoordinator {
             });
         }
 
-        if any_remote && project_id.is_none() && selected_reservation_id.is_none() {
+        if any_remote && project_id.is_none_or(|id| id == 0) {
             return Err(bad_request(
                 "remote_engine_project_required",
-                "Remote PCSS stages require a configured MicroLab project_id or an active Reserved Engine."
-                    .to_string(),
+                "Choose a MicroLab project before computing.".into(),
             ));
         }
-        if any_reserved && selected_reservation_id.is_none() {
-            return Err(bad_request(
-                "remote_engine_reservation_required",
-                "A stage targets pcss_reserved, but no active PCSS Reserved Engine lease is attached."
-                    .to_string(),
-            ));
+        let selected_reservation_id = if any_reserved {
+            let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
+            let lease = matching_reservation(
+                &guard,
+                user.id,
+                project_id,
+                req.workspace_project_id.as_deref(),
+                req.reservation_id.as_deref(),
+                &policy,
+            )
+            .ok_or_else(|| {
+                bad_request(
+                    "remote_engine_reservation_required",
+                    "Choose a ready reservation matching this account, project, device, partition, CPU count and memory."
+                        .into(),
+                )
+            })?;
+            Some(lease.reservation_id.clone())
+        } else {
+            None
+        };
+        let requested_output = req
+            .output_directory
+            .as_deref()
+            .or(policy.pcss_defaults.output_directory.as_deref())
+            .filter(|s| !s.trim().is_empty());
+        let dirname = format!("hybrid-{run_id}");
+        let mut output_dir = self
+            .fs_policy
+            .resolve_confined_output_dir(requested_output, &dirname)?;
+        if requested_output.is_some() {
+            output_dir.push(&dirname);
         }
-
-        // Build handoff metadata for the run detail.
-        let mut handoffs = Vec::new();
-        for pair in resolved_stages.windows(2) {
-            let from = &pair[0];
-            let to = &pair[1];
-            let (direction, channel, zero_home_bounce) =
-                match (from.resolved_target, to.resolved_target) {
-                    (EngineTarget::Local, EngineTarget::Local) => (
-                        HandoffDirection::LocalToLocal,
-                        "Local RAM / project storage".to_string(),
-                        true,
-                    ),
-                    (EngineTarget::Local, EngineTarget::PcssReserved)
-                    | (EngineTarget::Local, EngineTarget::PcssPerCompute) => (
-                        HandoffDirection::LocalToRemote,
-                        "SHA-256 delta-sync upload".to_string(),
-                        false,
-                    ),
-                    (EngineTarget::PcssReserved, EngineTarget::PcssReserved) => (
-                        HandoffDirection::RemoteToRemoteSameWorker,
-                        "0 B home bounce (warm Reserved worker)".to_string(),
-                        true,
-                    ),
-                    (EngineTarget::PcssReserved, EngineTarget::PcssPerCompute)
-                    | (EngineTarget::PcssPerCompute, EngineTarget::PcssReserved)
-                    | (EngineTarget::PcssPerCompute, EngineTarget::PcssPerCompute) => (
-                        HandoffDirection::RemoteToRemoteLustreCas,
-                        "0 B home bounce (PCSS Lustre Scratch CAS)".to_string(),
-                        true,
-                    ),
-                    (EngineTarget::PcssReserved, EngineTarget::Local)
-                    | (EngineTarget::PcssPerCompute, EngineTarget::Local) => (
-                        HandoffDirection::RemoteToLocal,
-                        format!("PCSS → Local ({})", transfer_mode.as_str()),
-                        false,
-                    ),
-                };
-            handoffs.push(StageHandoffPlan {
-                from_stage_id: from.stage_id.clone(),
-                to_stage_id: to.stage_id.clone(),
-                direction,
-                transport_channel: channel,
-                artifacts: find_catalog_stage(&from.stage_kind)
-                    .map(|c| c.handoff_artifacts.iter().map(|s| (*s).to_string()).collect())
-                    .unwrap_or_default(),
-                estimated_transfer_bytes: 0,
-                zero_home_bounce,
-            });
-        }
-
+        let handoffs = resolved_stages
+            .windows(2)
+            .map(|pair| {
+                handoff_plan(
+                    &pair[0].stage_id,
+                    pair[0].resolved_target,
+                    &pair[1].stage_id,
+                    pair[1].resolved_target,
+                    0,
+                )
+            })
+            .collect();
         let now = unix_time_ms();
         let entry = Arc::new(HybridRunEntry {
+            canonical_study,
+            policy,
+            attempts: Mutex::new(HashMap::new()),
+            submissions: Mutex::new(HashMap::new()),
+            completed_shards: Mutex::new(HashMap::new()),
             owner_id: user.id,
             username: user.username,
-            session_handle: handle,
-            access_token: session.access_token.clone(),
+            credentials: Mutex::new((handle, token)),
             project_id,
             reservation_id: selected_reservation_id,
             output_directory: output_dir,
@@ -2558,6 +2196,63 @@ impl HybridEngineCoordinator {
             let mut guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
             if guard.runs.len() >= MAX_RUNS_IN_MEMORY {
                 prune_terminal_runs(&mut guard.runs);
+            }
+            if let Some(existing) = guard.runs.get(&run_id) {
+                if existing.owner_id == entry.owner_id
+                    && existing.project_id == entry.project_id
+                    && existing.policy == entry.policy
+                    && existing.output_directory == entry.output_directory
+                    && existing
+                        .resolved_stages
+                        .iter()
+                        .map(|s| &s.script_sha256)
+                        .eq(entry.resolved_stages.iter().map(|s| &s.script_sha256))
+                {
+                    return build_run_detail(existing);
+                }
+                return Err(ApiError::conflict_with_code(
+                    "remote_engine_request_conflict",
+                    "This run identifier is already in use.",
+                ));
+            }
+            if canonical_study {
+                let workspace = entry
+                    .inner
+                    .lock()
+                    .map_err(|_| coordinator_unavailable())?
+                    .workspace_project_id
+                    .clone();
+                if guard.runs.values().any(|other| {
+                    other.owner_id == entry.owner_id
+                        && other.canonical_study
+                        && other
+                            .inner
+                            .lock()
+                            .map(|s| s.workspace_project_id == workspace && !s.status.is_terminal())
+                            .unwrap_or(true)
+                }) {
+                    return Err(ApiError::conflict_with_code("remote_engine_study_running","A run for this session is already active. Open Compute Engine to follow it."));
+                }
+                if guard.policy != entry.policy {
+                    return Err(ApiError::conflict_with_code(
+                        "remote_engine_policy_changed",
+                        "Compute Engine settings changed during export.",
+                    ));
+                }
+            }
+            if guard.runs.len() >= MAX_RUNS_IN_MEMORY {
+                return Err(ApiError::conflict_with_code(
+                    "remote_engine_busy",
+                    "Too many active engine runs.",
+                ));
+            }
+            if let Some(id) = entry.reservation_id.as_ref() {
+                if reservation::active_run(&guard, id) {
+                    return Err(ApiError::conflict_with_code(
+                        "remote_engine_reservation_busy",
+                        "This reservation is busy.",
+                    ));
+                }
             }
             guard.runs.insert(run_id, Arc::clone(&entry));
         }
@@ -2590,38 +2285,48 @@ impl HybridEngineCoordinator {
     ) -> Result<HybridRunDetail, ApiError> {
         self.require_local_deployment()?;
         let handle = session_handle(headers)?;
-        let (_session, user) = self.sessions.revalidate_session(&handle).await?;
+        let (session, user) = self.sessions.revalidate_session(&handle).await?;
         let entry = self.find_owned_run(run_id, user.id)?;
+        *entry
+            .credentials
+            .lock()
+            .map_err(|_| coordinator_unavailable())? = (handle, session.access_token.clone());
 
         match req.action {
             HybridRunControlAction::Cancel => {
-                if let Ok(mut guard) = entry.inner.lock() {
-                    guard.cancel_requested = true;
-                    if !guard.status.is_terminal() {
-                        guard.status = HybridRunStatus::Cancelled;
-                        let now = unix_time_ms();
-                        guard.updated_at_ms = now;
-                        guard.ended_at_ms = Some(now);
-                        for st in &mut guard.stages {
-                            if matches!(
-                                st.status,
-                                HybridStageStatus::Pending
-                                    | HybridStageStatus::Provisioning
-                                    | HybridStageStatus::Syncing
-                                    | HybridStageStatus::Running
-                            ) {
-                                st.status = HybridStageStatus::Cancelled;
-                                st.ended_at_ms = Some(now);
-                            }
-                        }
+                let reconcile = {
+                    let mut guard = entry.inner.lock().map_err(|_| coordinator_unavailable())?;
+                    if matches!(
+                        guard.status,
+                        HybridRunStatus::Completed | HybridRunStatus::Cancelled
+                    ) {
+                        drop(guard);
+                        return build_run_detail(&entry);
                     }
-                }
+                    let failed = guard.status == HybridRunStatus::Failed;
+                    guard.cancel_requested = true;
+                    guard.status = HybridRunStatus::Cancelling;
+                    guard.ended_at_ms = None;
+                    guard.updated_at_ms = unix_time_ms();
+                    failed
+                };
                 entry.notify.notify_waiters();
+                if reconcile {
+                    let coordinator = Arc::clone(self);
+                    let run = Arc::clone(&entry);
+                    tokio::spawn(async move {
+                        coordinator.finish_cancellation(&run).await;
+                    });
+                }
                 build_run_detail(&entry)
             }
             HybridRunControlAction::ResumeFromFailedStage => {
                 let resume_idx = {
                     let mut guard = entry.inner.lock().map_err(|_| coordinator_unavailable())?;
+                    if guard.cancel_requested {
+                        return Err(bad_request("remote_engine_cancel_pending",
+                            "Retry cancellation to confirm the previous release before starting another run.".into()));
+                    }
                     if guard.status != HybridRunStatus::Failed {
                         return Err(bad_request(
                             "remote_engine_run_not_resumable",
@@ -2678,82 +2383,39 @@ impl HybridEngineCoordinator {
     }
 
     async fn execute_hybrid_run(self: Arc<Self>, entry: Arc<HybridRunEntry>, start_index: usize) {
-        let policy = self
-            .inner
-            .lock()
-            .map(|g| g.policy.clone())
-            .unwrap_or_default();
-        let mut access_token = entry.access_token.clone();
+        let (handle, mut access_token) = match entry.credentials.lock() {
+            Ok(auth) => auth.clone(),
+            Err(_) => return,
+        };
 
         for stage in entry.resolved_stages.iter().skip(start_index) {
             if is_run_cancelled(&entry) {
+                self.finish_cancellation(&entry).await;
                 return;
             }
-            if let Ok(fresh) = self
-                .sessions
-                .ensure_fresh_access_token(&entry.session_handle, &access_token)
-                .await
-            {
-                access_token = fresh;
-            }
-
-            let stage_dir = entry
-                .output_directory
-                .join(format!("stage_{:02}_{}", stage.stage_index, sanitize_worker_label(&stage.stage_id)));
+            let stage_dir = execution::stage_directory(&entry, stage);
             let started = unix_time_ms();
-            set_stage_status(&entry, stage.stage_index, HybridStageStatus::Running, Some(started), None);
-
+            set_stage_status(
+                &entry,
+                stage.stage_index,
+                HybridStageStatus::Running,
+                Some(started),
+                None,
+            );
             let stage_result = match stage.resolved_target {
-                EngineTarget::Local => {
-                    // Local stages record a verified local execution checkpoint so downstream remote stages
-                    // can hand off via SHA-256 delta-sync without blocking the UI thread.
-                    let checkpoint_payload = serde_json::json!({
-                        "stage_id": stage.stage_id,
-                        "stage_kind": stage.stage_kind,
-                        "resolved_target": "local",
-                        "local_lane": policy.local_lane.as_str(),
-                        "script_sha256": stage.script_sha256,
-                        "completed_at_ms": unix_time_ms(),
-                    });
-                    let checkpoint_bytes = serde_json::to_vec_pretty(&checkpoint_payload).unwrap_or_default();
-                    let _ = write_confined_output_atomic(&stage_dir, "checkpoint.json", &checkpoint_bytes);
-                    Ok(StageExecOutcome {
-                        worker_task_ids: Vec::new(),
-                        cache_hits: 0,
-                        uploaded_bytes: 0,
-                        downloaded_bytes: 0,
-                        resolved_execution: serde_json::json!({
-                            "requested_target": "local",
-                            "local_lane": policy.local_lane.as_str(),
-                        }),
-                        output_files: vec![PoolOutputFile {
-                            path: "checkpoint.json".to_string(),
-                            size: checkpoint_bytes.len() as u64,
-                            sha256: Some(sha256_hex(&checkpoint_bytes)),
-                        }],
-                        checkpoint_path: Some(stage_dir.join("checkpoint.json").to_string_lossy().into_owned()),
-                    })
-                }
-                EngineTarget::PcssReserved => {
-                    self.execute_stage_on_reserved(
-                        &entry,
-                        &policy,
-                        &access_token,
-                        stage,
-                        &stage_dir,
-                    )
+                EngineTarget::Local => execution::local(&entry, stage, &stage_dir).await,
+                _ => match self
+                    .sessions
+                    .ensure_fresh_access_token(&handle, &access_token)
                     .await
-                }
-                EngineTarget::PcssPerCompute => {
-                    self.execute_stage_per_compute(
-                        &entry,
-                        &policy,
-                        &access_token,
-                        stage,
-                        &stage_dir,
-                    )
-                    .await
-                }
+                {
+                    Ok(fresh) => {
+                        access_token = fresh;
+                        self.execute_pc_stage(&entry, stage, &stage_dir, &access_token)
+                            .await
+                    }
+                    Err(_) => Err("Sign in to MicroLab and resume this run.".into()),
+                },
             };
 
             let ended = unix_time_ms();
@@ -2775,25 +2437,24 @@ impl HybridEngineCoordinator {
                     }
                 }
                 Err(err_msg) => {
-                    let cancelled = is_run_cancelled(&entry);
-                    if let Ok(mut guard) = entry.inner.lock() {
-                        if let Some(st) = guard.stages.get_mut(stage.stage_index) {
-                            st.status = if cancelled {
-                                HybridStageStatus::Cancelled
-                            } else {
-                                HybridStageStatus::Failed
-                            };
-                            st.error_summary =
-                                workspace::redact_and_truncate(Some(err_msg), 512);
-                            st.ended_at_ms = Some(ended);
+                    let cancelled = if let Ok(mut guard) = entry.inner.lock() {
+                        if !guard.cancel_requested {
+                            guard.status = HybridRunStatus::Failed;
+                            guard.ended_at_ms = Some(ended);
+                            if let Some(st) = guard.stages.get_mut(stage.stage_index) {
+                                st.status = HybridStageStatus::Failed;
+                                st.error_summary =
+                                    workspace::redact_and_truncate(Some(err_msg), 512);
+                                st.ended_at_ms = Some(ended);
+                            }
                         }
-                        guard.status = if cancelled {
-                            HybridRunStatus::Cancelled
-                        } else {
-                            HybridRunStatus::Failed
-                        };
                         guard.updated_at_ms = ended;
-                        guard.ended_at_ms = Some(ended);
+                        guard.cancel_requested
+                    } else {
+                        false
+                    };
+                    if cancelled {
+                        self.finish_cancellation(&entry).await;
                     }
                     return;
                 }
@@ -2801,574 +2462,52 @@ impl HybridEngineCoordinator {
         }
 
         let finished = unix_time_ms();
-        if let Ok(mut guard) = entry.inner.lock() {
-            if !guard.status.is_terminal() {
+        let cancelled = if let Ok(mut guard) = entry.inner.lock() {
+            if !guard.cancel_requested {
                 guard.status = HybridRunStatus::Completed;
                 guard.updated_at_ms = finished;
                 guard.ended_at_ms = Some(finished);
             }
-        }
-    }
-
-    async fn execute_stage_on_reserved(
-        &self,
-        entry: &HybridRunEntry,
-        policy: &RemoteEnginePolicy,
-        access_token: &str,
-        stage: &ResolvedHybridStage,
-        stage_dir: &Path,
-    ) -> Result<StageExecOutcome, String> {
-        let reservation_id = entry
-            .reservation_id
-            .as_deref()
-            .ok_or_else(|| "No active PCSS Reserved Engine lease attached.".to_string())?;
-        let grant = self
-            .ensure_live_reservation_grant(reservation_id, access_token, &entry.username)
-            .await
-            .map_err(|e| e.message)?;
-        let task_id = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|g| g.reservations.get(reservation_id).and_then(|r| r.task_id));
-
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(lease) = guard.reservations.get_mut(reservation_id) {
-                lease.status = ReservationStatus::Busy;
-                lease.last_activity_ms = Some(unix_time_ms());
-                lease.updated_at_ms = unix_time_ms();
-            }
-        }
-
-        let existing_cache: BTreeMap<String, (String, u64)> = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.reservations
-                    .get(reservation_id)
-                    .map(|r| r.cached_sha256_by_path.clone())
-            })
-            .unwrap_or_default();
-
-        let res = self
-            .run_single_script_on_worker(
-                entry,
-                &grant,
-                policy.pcss_defaults.requested_device,
-                stage.backend_hint,
-                &format!("{} :: {}", entry.inner.lock().map(|g| g.name.clone()).unwrap_or_default(), stage.label),
-                &stage.script_source,
-                &stage.script_sha256,
-                &entry.shared_files,
-                &stage.input_files,
-                Some(&existing_cache),
-                stage_dir,
-            )
-            .await;
-
-        // Restore warm lease state to Ready and persist newly cached SHA-256 entries.
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Ok(ref ok_out) = res {
-                guard.cache_stats.hit_count = guard.cache_stats.hit_count.saturating_add(ok_out.cache_hits);
-                guard.cache_stats.saved_bytes = guard.cache_stats.saved_bytes.saturating_add(ok_out.cache_saved_bytes);
-            }
-            if let Some(lease) = guard.reservations.get_mut(reservation_id) {
-                if lease.status == ReservationStatus::Busy {
-                    lease.status = ReservationStatus::Ready;
-                }
-                if let Ok(ref ok_out) = res {
-                    for (path, sha, sz) in &ok_out.newly_cached {
-                        lease.cached_sha256_by_path.insert(path.clone(), (sha.clone(), *sz));
-                    }
-                    lease.cached_assets_count = lease.cached_sha256_by_path.len();
-                    lease.cached_bytes = lease.cached_sha256_by_path.values().map(|(_, s)| *s).sum();
-                }
-                let now = unix_time_ms();
-                lease.last_activity_ms = Some(now);
-                lease.updated_at_ms = now;
-            }
-            recompute_global_cache_totals(&mut guard);
-            self.persist_locked(&guard);
-        }
-
-        let worker_out = res?;
-        let checkpoint_path = write_stage_checkpoint(
-            stage_dir,
-            stage,
-            &worker_out.resolved_execution,
-            &worker_out.output_files,
-        );
-        Ok(StageExecOutcome {
-            worker_task_ids: task_id.into_iter().collect(),
-            cache_hits: worker_out.cache_hits,
-            uploaded_bytes: worker_out.uploaded_bytes,
-            downloaded_bytes: worker_out.downloaded_bytes,
-            resolved_execution: worker_out.resolved_execution,
-            output_files: worker_out.output_files,
-            checkpoint_path,
-        })
-    }
-
-    async fn execute_stage_per_compute(
-        &self,
-        entry: &HybridRunEntry,
-        policy: &RemoteEnginePolicy,
-        access_token: &str,
-        stage: &ResolvedHybridStage,
-        stage_dir: &Path,
-    ) -> Result<StageExecOutcome, String> {
-        let project_id = entry
-            .project_id
-            .or(policy.pcss_defaults.project_id)
-            .ok_or_else(|| "Per-Compute stage requires a MicroLab project_id.".to_string())?;
-        set_stage_status(
-            entry,
-            stage.stage_index,
-            HybridStageStatus::Provisioning,
-            None,
-            None,
-        );
-
-        let request_id = Uuid::new_v4();
-        let worker_name = format!(
-            "pc-{}-{}",
-            sanitize_worker_label(&stage.stage_kind),
-            sanitize_worker_label(&stage.stage_id)
-        );
-        let task_id = self
-            .driver
-            .enqueue_worker(
-                access_token,
-                project_id,
-                &worker_name,
-                policy.pcss_defaults.partition,
-                policy.pcss_defaults.num_cpus.clamp(4, 128),
-                policy.pcss_defaults.memory_gb.clamp(1, 1024),
-                &policy.pcss_defaults.per_compute_time_limit,
-                request_id,
-            )
-            .await?;
-
-        // Poll until ephemeral worker becomes ready.
-        let mut ready_grant: Option<WorkerGrant> = None;
-        for _ in 0..self.timings.max_connect_polls {
-            if is_run_cancelled(entry) {
-                let _ = self
-                    .driver
-                    .cancel_worker(access_token, entry.owner_id, task_id)
-                    .await;
-                return Err("Hybrid run cancelled.".to_string());
-            }
-            match self
-                .driver
-                .connect_worker(access_token, &entry.username, task_id)
-                .await
-            {
-                Ok(grant) if grant.ready => {
-                    ready_grant = Some(grant);
-                    break;
-                }
-                Ok(_) => {}
-                Err(_) => {}
-            }
-            tokio::time::sleep(self.timings.connect_poll_interval).await;
-        }
-
-        let Some(grant) = ready_grant else {
-            let _ = self
-                .driver
-                .cancel_worker(access_token, entry.owner_id, task_id)
-                .await;
-            return Err("Timed out waiting for Per-Compute PCSS worker allocation.".to_string());
-        };
-
-        set_stage_status(entry, stage.stage_index, HybridStageStatus::Running, None, None);
-
-        // Execute either explicit shards (if provided) or the stage script on the ephemeral worker,
-        // then IMMEDIATELY release the Slurm allocation regardless of success/failure.
-        let exec_res = if stage.shards.is_empty() {
-            self.run_single_script_on_worker(
-                entry,
-                &grant,
-                policy.pcss_defaults.requested_device,
-                stage.backend_hint,
-                &stage.label,
-                &stage.script_source,
-                &stage.script_sha256,
-                &entry.shared_files,
-                &stage.input_files,
-                None,
-                stage_dir,
-            )
-            .await
+            guard.cancel_requested
         } else {
-            let mut all_outputs = Vec::new();
-            let mut total_up = 0u64;
-            let mut total_down = 0u64;
-            let mut last_resolved = serde_json::Value::Null;
-            let mut failed: Option<String> = None;
-            for sh in &stage.shards {
-                let shard_dir = stage_dir.join(sanitize_worker_label(&sh.shard_id));
-                match self
-                    .run_single_script_on_worker(
-                        entry,
-                        &grant,
-                        policy.pcss_defaults.requested_device,
-                        sh.backend_hint,
-                        &sh.label,
-                        &sh.script_source,
-                        &sh.script_sha256,
-                        &entry.shared_files,
-                        &sh.input_files,
-                        None,
-                        &shard_dir,
-                    )
-                    .await
-                {
-                    Ok(out) => {
-                        total_up = total_up.saturating_add(out.uploaded_bytes);
-                        total_down = total_down.saturating_add(out.downloaded_bytes);
-                        last_resolved = out.resolved_execution;
-                        all_outputs.extend(out.output_files);
-                    }
-                    Err(e) => {
-                        failed = Some(e);
-                        if policy.pcss_defaults.failure_policy == FailurePolicy::StopOnFirstError {
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Some(err) = failed {
-                Err(err)
-            } else {
-                Ok(WorkerRunOutput {
-                    resolved_execution: last_resolved,
-                    output_files: all_outputs,
-                    cache_hits: 0,
-                    cache_saved_bytes: 0,
-                    uploaded_bytes: total_up,
-                    downloaded_bytes: total_down,
-                    newly_cached: Vec::new(),
-                })
-            }
+            false
         };
-
-        // Always release ephemeral Slurm allocation immediately (0 idle grant minutes).
-        let _ = self
-            .driver
-            .cancel_worker(access_token, entry.owner_id, task_id)
-            .await;
-        self.sessions.invalidate_history_cache(entry.owner_id);
-
-        let worker_out = exec_res?;
-        let checkpoint_path = write_stage_checkpoint(
-            stage_dir,
-            stage,
-            &worker_out.resolved_execution,
-            &worker_out.output_files,
-        );
-        Ok(StageExecOutcome {
-            worker_task_ids: vec![task_id],
-            cache_hits: worker_out.cache_hits,
-            uploaded_bytes: worker_out.uploaded_bytes,
-            downloaded_bytes: worker_out.downloaded_bytes,
-            resolved_execution: worker_out.resolved_execution,
-            output_files: worker_out.output_files,
-            checkpoint_path,
-        })
+        if cancelled {
+            self.finish_cancellation(&entry).await;
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_single_script_on_worker(
-        &self,
-        entry: &HybridRunEntry,
-        grant: &WorkerGrant,
-        requested_device: RequestedDevice,
-        backend_hint: &'static str,
-        session_label: &str,
-        script_source: &str,
-        script_sha256: &str,
-        shared_files: &[ResolvedStagedFile],
-        stage_files: &[ResolvedStagedFile],
-        remote_cache: Option<&BTreeMap<String, (String, u64)>>,
-        output_dir: &Path,
-    ) -> Result<WorkerRunOutput, String> {
-        let client = self.driver.worker_http_client()?;
-        let base_url = grant.base_url.trim_end_matches('/');
-        let token = &grant.token;
-        let mut session_scope: Option<String> = None;
-
-        // 1. Create / replace scratch session on remote worker.
-        let create_resp = send_worker_request(
-            client
-                .post(format!("{base_url}/v2/sessions"))
-                .bearer_auth(token)
-                .header(header::ACCEPT, "application/json")
-                .json(&serde_json::json!({
-                    "name": session_label,
-                    "backend": backend_hint,
-                    "device": requested_device.as_str(),
-                    "precision": "double",
-                    "replace_current": true,
-                })),
-            &mut session_scope,
-        )
-        .await
-        .map_err(format_shard_err)?;
-        ensure_worker_success(create_resp, "session create")
-            .await
-            .map_err(format_shard_err)?;
-
-        // 2. Verify active session status & hard GPU lane provenance.
-        let mut effective_execution = serde_json::Value::Null;
-        for _ in 0..20 {
-            let mut req = client
-                .get(format!("{base_url}/v2/sessions/current/status"))
-                .bearer_auth(token)
-                .header(header::ACCEPT, "application/json");
-            if let Some(ref scope) = session_scope {
-                req = req.header(SESSION_SCOPE_HEADER, scope);
-            }
-            let resp = send_worker_request(req, &mut session_scope)
-                .await
-                .map_err(format_shard_err)?;
-            if resp.status() == StatusCode::NOT_FOUND {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                continue;
-            }
-            let status_doc: serde_json::Value = parse_worker_json(resp, "session status")
-                .await
-                .map_err(format_shard_err)?;
-            effective_execution = status_doc["effective_execution"].clone();
-            break;
-        }
-        if effective_execution.is_null() {
-            return Err("Worker did not publish /v2/sessions/current/status.".to_string());
-        }
-        if requested_device == RequestedDevice::Gpu {
-            let eff_dev = effective_execution["device"].as_str().unwrap_or("");
-            if !eff_dev.eq_ignore_ascii_case("gpu") {
-                return Err(
-                    "Worker resolved CPU execution when GPU was requested (fail-closed)."
-                        .to_string(),
-                );
-            }
-        }
-
-        // 3. Delta-sync input assets by SHA-256 (skip files already present on warm Reserved worker).
-        let mut staged_paths = HashSet::new();
-        let mut cache_hits = 0u64;
-        let mut cache_saved_bytes = 0u64;
-        let mut uploaded_bytes = 0u64;
-        let mut newly_cached = Vec::new();
-
-        for staged in shared_files.iter().chain(stage_files.iter()) {
-            if is_run_cancelled(entry) {
-                return Err("Hybrid run cancelled.".to_string());
-            }
-            staged_paths.insert(staged.remote_rel_path.clone());
-            if let Some(cache) = remote_cache {
-                if let Some((cached_sha, cached_sz)) = cache.get(&staged.remote_rel_path) {
-                    if cached_sha.eq_ignore_ascii_case(&staged.sha256) {
-                        cache_hits += 1;
-                        cache_saved_bytes = cache_saved_bytes.saturating_add(*cached_sz);
-                        continue;
-                    }
+    async fn finish_cancellation(&self, entry: &HybridRunEntry) {
+        // Only the executor (or the sole failed -> cancelling transition) calls this
+        // after waiting for all local children and shard drivers to return.
+        let error = self.reconcile_stops(entry).await.err();
+        if let Ok(mut guard) = entry.inner.lock() {
+            let ended = unix_time_ms();
+            guard.status = if error.is_some() {
+                HybridRunStatus::Failed
+            } else {
+                HybridRunStatus::Cancelled
+            };
+            guard.updated_at_ms = ended;
+            guard.ended_at_ms = Some(ended);
+            let mut issue = error;
+            for stage in &mut guard.stages {
+                if stage.status == HybridStageStatus::Completed {
+                    continue;
                 }
+                stage.ended_at_ms = Some(ended);
+                stage.status = if let Some(reason) = issue.take() {
+                    stage.error_summary = workspace::redact_and_truncate(Some(reason), 512);
+                    HybridStageStatus::Failed
+                } else {
+                    HybridStageStatus::Cancelled
+                };
             }
-            upload_verified_file(
-                client,
-                base_url,
-                token,
-                &mut session_scope,
-                &staged.target_dir,
-                &staged.file_name,
-                staged.bytes.as_slice(),
-                &staged.sha256,
-            )
-            .await
-            .map_err(format_shard_err)?;
-            let sz = staged.bytes.len() as u64;
-            uploaded_bytes = uploaded_bytes.saturating_add(sz);
-            newly_cached.push((staged.remote_rel_path.clone(), staged.sha256.clone(), sz));
         }
-
-        let uploaded_script = upload_verified_file(
-            client,
-            base_url,
-            token,
-            &mut session_scope,
-            "",
-            "stage.py",
-            script_source.as_bytes(),
-            script_sha256,
-        )
-        .await
-        .map_err(format_shard_err)?;
-        staged_paths.insert("stage.py".to_string());
-        uploaded_bytes = uploaded_bytes.saturating_add(script_source.len() as u64);
-
-        // 4. Bind & apply script with explicit R3 SHA-256 execution consent.
-        let (binding_id, binding_rev) = bind_worker_script(
-            client,
-            base_url,
-            token,
-            &mut session_scope,
-            &uploaded_script.absolute_path,
-        )
-        .await
-        .map_err(format_shard_err)?;
-
-        let mut apply_req = client
-            .post(format!("{base_url}/v2/sessions/current/model/script/apply"))
-            .bearer_auth(token)
-            .header(header::ACCEPT, "application/json")
-            .json(&serde_json::json!({
-                "source": script_source,
-                "consent": {
-                    "executed_by_user": true,
-                    "script_sha256": script_sha256,
-                    "script_binding_id": binding_id,
-                    "binding_revision": binding_rev,
-                }
-            }));
-        if let Some(ref scope) = session_scope {
-            apply_req = apply_req.header(SESSION_SCOPE_HEADER, scope);
-        }
-        let apply_resp = send_worker_request(apply_req, &mut session_scope)
-            .await
-            .map_err(format_shard_err)?;
-        ensure_worker_success(apply_resp, "script apply")
-            .await
-            .map_err(format_shard_err)?;
-
-        // 5. Submit solve & poll command status.
-        let mut resolved_execution = serde_json::json!({
-            "requested_device": requested_device.as_str(),
-            "effective_execution": effective_execution,
-        });
-
-        let mut solve_req = client
-            .post(format!("{base_url}/v2/sessions/current/simulation/commands"))
-            .bearer_auth(token)
-            .header(header::ACCEPT, "application/json")
-            .json(&serde_json::json!({ "kind": "solve" }));
-        if let Some(ref scope) = session_scope {
-            solve_req = solve_req.header(SESSION_SCOPE_HEADER, scope);
-        }
-        let solve_resp = send_worker_request(solve_req, &mut session_scope)
-            .await
-            .map_err(format_shard_err)?;
-        let cmd_doc: serde_json::Value = parse_worker_json(solve_resp, "submit solve")
-            .await
-            .map_err(format_shard_err)?;
-        if let Some(err_msg) = cmd_doc["error"].as_str().filter(|s| !s.is_empty()) {
-            return Err(err_msg.to_string());
-        }
-        let command_id = cmd_doc["command_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "Worker solve submission returned no command_id.".to_string())?
-            .to_owned();
-
-        let mut delay = self.timings.command_initial_poll;
-        let mut finished = false;
-        for _ in 0..self.timings.max_command_polls {
-            if is_run_cancelled(entry) {
-                return Err("Hybrid run cancelled.".to_string());
-            }
-            let mut poll_req = client
-                .get(format!(
-                    "{base_url}/v2/sessions/current/simulation/commands/{command_id}"
-                ))
-                .bearer_auth(token)
-                .header(header::ACCEPT, "application/json");
-            if let Some(ref scope) = session_scope {
-                poll_req = poll_req.header(SESSION_SCOPE_HEADER, scope);
-            }
-            let poll_resp = send_worker_request(poll_req, &mut session_scope)
-                .await
-                .map_err(format_shard_err)?;
-            let detail: serde_json::Value = parse_worker_json(poll_resp, "poll command")
-                .await
-                .map_err(format_shard_err)?;
-            match detail["status"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
-                "completed" | "succeeded" | "done" => {
-                    if !detail["resolved_execution"].is_null() {
-                        resolved_execution["command_resolved_execution"] =
-                            detail["resolved_execution"].clone();
-                        if requested_device == RequestedDevice::Gpu {
-                            let dev = detail["resolved_execution"]["device"]
-                                .as_str()
-                                .or_else(|| detail["resolved_execution"]["effective_device"].as_str())
-                                .unwrap_or("gpu");
-                            if dev.eq_ignore_ascii_case("cpu") {
-                                return Err(
-                                    "Worker command resolved CPU when GPU was requested (fail-closed)."
-                                        .to_string(),
-                                );
-                            }
-                        }
-                    }
-                    finished = true;
-                    break;
-                }
-                "failed" | "error" | "rejected" | "aborted" | "cancelled" => {
-                    let msg = detail["error"]
-                        .as_str()
-                        .unwrap_or("Remote stage execution failed.")
-                        .to_string();
-                    return Err(msg);
-                }
-                _ => {}
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = entry.notify.notified() => {}
-            }
-            delay = (delay * 2).min(self.timings.command_max_poll);
-        }
-        if !finished {
-            return Err("Timed out polling remote worker solve command.".to_string());
-        }
-
-        // 6. Collect generated outputs into confined local host directory.
-        let output_files = collect_worker_outputs(
-            client,
-            base_url,
-            token,
-            &mut session_scope,
-            &staged_paths,
-            output_dir,
-        )
-        .await
-        .map_err(format_shard_err)?;
-        let downloaded_bytes = output_files.iter().map(|f| f.size).sum();
-
-        Ok(WorkerRunOutput {
-            resolved_execution,
-            output_files,
-            cache_hits,
-            cache_saved_bytes,
-            uploaded_bytes,
-            downloaded_bytes,
-            newly_cached,
-        })
     }
 }
 
-struct WorkerRunOutput {
-    resolved_execution: serde_json::Value,
-    output_files: Vec<PoolOutputFile>,
-    cache_hits: u64,
-    cache_saved_bytes: u64,
-    uploaded_bytes: u64,
-    downloaded_bytes: u64,
-    newly_cached: Vec<(String, String, u64)>,
-}
-
+#[derive(Clone, Debug)]
 struct StageExecOutcome {
     worker_task_ids: Vec<u64>,
     cache_hits: u64,
@@ -3395,7 +2534,7 @@ pub(super) struct RemoteEngineRoutes<S> {
     pub(super) run_control: MethodRouter<S>,
 }
 
-pub(super) fn routes<S: Clone + Send + Sync + 'static>(
+pub(super) fn routes<S: EngineHost>(
     coordinator: Arc<HybridEngineCoordinator>,
 ) -> RemoteEngineRoutes<S> {
     let layer = |router: MethodRouter<S>, body_limit: usize| {
@@ -3412,7 +2551,7 @@ pub(super) fn routes<S: Clone + Send + Sync + 'static>(
         reservations: layer(post(post_reservation), 64 * 1024),
         reservation_control: layer(post(post_reservation_control), 32 * 1024 * 1024),
         plan: layer(post(post_plan), 512 * 1024),
-        runs: layer(post(post_run), 32 * 1024 * 1024),
+        runs: layer(post(post_run::<S>), 32 * 1024 * 1024),
         run_detail: layer(get(get_run), 64 * 1024),
         run_control: layer(post(post_run_control), 64 * 1024),
     }
@@ -3435,7 +2574,12 @@ async fn put_policy(
     payload: Result<Json<RemoteEnginePolicy>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<RemoteEngineStateResponse>, ApiError> {
     let policy = payload
-        .map_err(|_| bad_request("remote_engine_invalid_json", "Invalid RemoteEnginePolicy JSON.".to_string()))?
+        .map_err(|_| {
+            bad_request(
+                "remote_engine_invalid_json",
+                "Invalid RemoteEnginePolicy JSON.".to_string(),
+            )
+        })?
         .0;
     coord.update_policy(&headers, policy).await.map(Json)
 }
@@ -3446,7 +2590,12 @@ async fn post_reservation(
     payload: Result<Json<CreateReservationRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<(StatusCode, Json<ReservedEngineLease>), ApiError> {
     let req = payload
-        .map_err(|_| bad_request("remote_engine_invalid_json", "Invalid CreateReservationRequest JSON.".to_string()))?
+        .map_err(|_| {
+            bad_request(
+                "remote_engine_invalid_json",
+                "Invalid CreateReservationRequest JSON.".to_string(),
+            )
+        })?
         .0;
     coord
         .create_reservation(&headers, req)
@@ -3461,7 +2610,12 @@ async fn post_reservation_control(
     payload: Result<Json<ReservationControlRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<ReservedEngineLease>, ApiError> {
     let req = payload
-        .map_err(|_| bad_request("remote_engine_invalid_json", "Invalid ReservationControlRequest JSON.".to_string()))?
+        .map_err(|_| {
+            bad_request(
+                "remote_engine_invalid_json",
+                "Invalid ReservationControlRequest JSON.".to_string(),
+            )
+        })?
         .0;
     coord
         .control_reservation(&headers, &reservation_id, req)
@@ -3475,21 +2629,32 @@ async fn post_plan(
     payload: Result<Json<PlanDagRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<HybridExecutionPlan>, ApiError> {
     let req = payload
-        .map_err(|_| bad_request("remote_engine_invalid_json", "Invalid PlanDagRequest JSON.".to_string()))?
+        .map_err(|_| {
+            bad_request(
+                "remote_engine_invalid_json",
+                "Invalid PlanDagRequest JSON.".to_string(),
+            )
+        })?
         .0;
     coord.plan_dag(&headers, req).await.map(Json)
 }
 
-async fn post_run(
+async fn post_run<S: EngineHost>(
+    axum::extract::State(app): axum::extract::State<S>,
     Extension(coord): Extension<Arc<HybridEngineCoordinator>>,
     headers: HeaderMap,
     payload: Result<Json<CreateHybridRunRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<(StatusCode, Json<HybridRunDetail>), ApiError> {
     let req = payload
-        .map_err(|_| bad_request("remote_engine_invalid_json", "Invalid CreateHybridRunRequest JSON.".to_string()))?
+        .map_err(|_| {
+            bad_request(
+                "remote_engine_invalid_json",
+                "Invalid CreateHybridRunRequest JSON.".to_string(),
+            )
+        })?
         .0;
     coord
-        .create_run(&headers, req)
+        .create_run(&headers, req, app.engine_app())
         .await
         .map(|detail| (StatusCode::CREATED, Json(detail)))
 }
@@ -3509,7 +2674,12 @@ async fn post_run_control(
     payload: Result<Json<HybridRunControlRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<HybridRunDetail>, ApiError> {
     let req = payload
-        .map_err(|_| bad_request("remote_engine_invalid_json", "Invalid HybridRunControlRequest JSON.".to_string()))?
+        .map_err(|_| {
+            bad_request(
+                "remote_engine_invalid_json",
+                "Invalid HybridRunControlRequest JSON.".to_string(),
+            )
+        })?
         .0;
     coord.control_run(&headers, &run_id, req).await.map(Json)
 }
@@ -3518,7 +2688,99 @@ async fn post_run_control(
 // Helpers
 // ---------------------------------------------------------------------------
 
+fn valid_engine_time_limit(value: &str) -> bool {
+    let parts: Vec<_> = value.split(':').collect();
+    if parts.len() != 3
+        || !(2..=3).contains(&parts[0].len())
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || parts
+            .iter()
+            .any(|part| !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let [h, m, s] = [0, 1, 2].map(|i| parts[i].parse::<u32>().unwrap_or(u32::MAX));
+    m < 60 && s < 60 && (1..=604800).contains(&(3600 * h + 60 * m + s))
+}
+
+fn matching_reservation<'a>(
+    guard: &'a CoordinatorInner,
+    owner: i64,
+    project: Option<u64>,
+    workspace: Option<&str>,
+    requested_id: Option<&str>,
+    policy: &RemoteEnginePolicy,
+) -> Option<&'a ReservedEngineLease> {
+    let p = &policy.pcss_defaults;
+    let mut matching = guard.reservations.values().filter(|lease| {
+        requested_id.is_none_or(|id| id == lease.reservation_id)
+            && lease.owner_id == owner
+            && Some(lease.project_id) == project
+            && lease.partition == p.partition
+            && lease.requested_device == p.requested_device
+            && lease.num_cpus == p.num_cpus
+            && lease.memory_gb == p.memory_gb
+            && lease.task_id.is_some()
+            && lease.ready_at_ms.is_some()
+            && matches!(
+                lease.status,
+                ReservationStatus::Ready | ReservationStatus::Detached
+            )
+            && lease
+                .expires_at_ms
+                .is_none_or(|expiry| expiry > unix_time_ms())
+            && (p.share_reservation_across_projects
+                || lease.attached_workspace_project_id.as_deref() == workspace)
+    });
+    let candidate = matching.next()?;
+    matching.next().is_none().then_some(candidate)
+}
+
+fn validate_asset_names(
+    shared: &[ResolvedStagedFile],
+    inputs: &[ResolvedStagedFile],
+    shards: &[ResolvedStageShard],
+) -> Result<(), ApiError> {
+    for index in 0..shards.len().max(1) {
+        let mut paths = vec![
+            "stage.py",
+            "previous.json",
+            "results.zarr",
+            ".fullmag-tmp",
+            "checkpoint.json",
+        ];
+        let shard = shards
+            .get(index)
+            .map(|s| s.input_files.as_slice())
+            .unwrap_or_default();
+        for file in shared.iter().chain(inputs).chain(shard) {
+            let path = file.remote_rel_path.as_str();
+            if path.len() > 200
+                || paths.iter().any(|p| {
+                    *p == path
+                        || p.strip_prefix(path).is_some_and(|s| s.starts_with('/'))
+                        || path.strip_prefix(*p).is_some_and(|s| s.starts_with('/'))
+                })
+            {
+                return Err(bad_request(
+                    "remote_engine_asset_collision",
+                    format!("Duplicate, reserved, or too long engine input path '{path}'."),
+                ));
+            }
+            paths.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn validate_gpu_partition(device: RequestedDevice, partition: Partition) -> Result<(), ApiError> {
+    if device == RequestedDevice::Cpu && matches!(partition, Partition::Proxima) {
+        return Err(bad_request(
+            "microlab_cpu_partition_required",
+            "Choose standard or proxima-cpu to reserve CPU only.".into(),
+        ));
+    }
     if device == RequestedDevice::Gpu && !matches!(partition, Partition::Proxima) {
         return Err(bad_request(
             "microlab_gpu_partition_required",
@@ -3535,14 +2797,37 @@ pub(super) fn minutes_to_slurm_hms(minutes: u32) -> String {
     format!("{hours:02}:{mins:02}:00")
 }
 
-fn default_stage_output_bytes(stage_kind: &str) -> u64 {
-    match stage_kind {
-        "mesh" => 18 * 1024 * 1024,
-        "relax" => 24 * 1024 * 1024,
-        "run" => 96 * 1024 * 1024,
-        "eigenmodes" | "nonlinear_dispersion" | "floquet_stability" => 42 * 1024 * 1024,
-        "hysteresis" | "parameter_sweep" => 64 * 1024 * 1024,
-        _ => 12 * 1024 * 1024,
+fn handoff_plan(
+    from: &str,
+    source: EngineTarget,
+    to: &str,
+    target: EngineTarget,
+    estimate: u64,
+) -> StageHandoffPlan {
+    let (direction, channel) = match (source.is_remote(), target.is_remote()) {
+        (false, false) => (HandoffDirection::LocalToLocal, "Local project files"),
+        (false, true) => (HandoffDirection::LocalToRemote, "SHA-256 verified upload"),
+        (true, false) => (
+            HandoffDirection::RemoteToLocal,
+            "Complete verified local copy",
+        ),
+        (true, true) if source == EngineTarget::PcssReserved && source == target => (
+            HandoffDirection::RemoteToRemoteSameWorker,
+            "Verified local copy between executions",
+        ),
+        (true, true) => (
+            HandoffDirection::RemoteToRemoteViaLocal,
+            "Verified local copy and upload to the next allocation",
+        ),
+    };
+    StageHandoffPlan {
+        from_stage_id: from.to_string(),
+        to_stage_id: to.to_string(),
+        direction,
+        transport_channel: channel.into(),
+        artifacts: vec!["results.zarr".into()],
+        estimated_transfer_bytes: estimate,
+        zero_home_bounce: !source.is_remote() && !target.is_remote(),
     }
 }
 
@@ -3600,7 +2885,7 @@ fn write_stage_checkpoint(
     stage: &ResolvedHybridStage,
     resolved_execution: &serde_json::Value,
     output_files: &[PoolOutputFile],
-) -> Option<String> {
+) -> Result<String, String> {
     let payload = serde_json::json!({
         "schema": "fullmag.hybrid_stage_checkpoint.v1",
         "stage_index": stage.stage_index,
@@ -3612,9 +2897,13 @@ fn write_stage_checkpoint(
         "output_files": output_files,
         "completed_at_ms": unix_time_ms(),
     });
-    let bytes = serde_json::to_vec_pretty(&payload).ok()?;
-    write_confined_output_atomic(stage_dir, "checkpoint.json", &bytes).ok()?;
-    Some(stage_dir.join("checkpoint.json").to_string_lossy().into_owned())
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    write_confined_output_atomic(stage_dir, "checkpoint.json", &bytes)
+        .map_err(|e| format!("Failed to save verified stage checkpoint: {e}"))?;
+    Ok(stage_dir
+        .join("checkpoint.json")
+        .to_string_lossy()
+        .into_owned())
 }
 
 fn format_shard_err(err: ShardExecError) -> String {
@@ -3625,23 +2914,15 @@ fn format_shard_err(err: ShardExecError) -> String {
     }
 }
 
-fn recompute_global_cache_totals(guard: &mut CoordinatorInner) {
-    let mut unique: HashMap<String, u64> = HashMap::new();
-    for lease in guard.reservations.values() {
-        if lease.status.is_live() {
-            for (sha, sz) in lease.cached_sha256_by_path.values() {
-                unique.insert(sha.clone(), *sz);
-            }
-        }
-    }
-    guard.cache_stats.entries = unique.len();
-    guard.cache_stats.total_bytes = unique.values().copied().sum();
-}
-
 fn prune_released_reservations(map: &mut HashMap<String, ReservedEngineLease>) {
     let mut stale: Vec<(u64, String)> = map
         .iter()
-        .filter(|(_, r)| !r.status.is_live())
+        .filter(|(_, r)| {
+            matches!(
+                r.status,
+                ReservationStatus::Released | ReservationStatus::Failed
+            )
+        })
         .map(|(id, r)| (r.updated_at_ms, id.clone()))
         .collect();
     stale.sort_by_key(|(ts, _)| *ts);
@@ -3654,6 +2935,9 @@ fn prune_terminal_runs(map: &mut HashMap<String, Arc<HybridRunEntry>>) {
     let mut stale: Vec<(u64, String)> = map
         .iter()
         .filter_map(|(id, entry)| {
+            if !entry.attempts.lock().ok()?.is_empty() {
+                return None;
+            }
             let guard = entry.inner.lock().ok()?;
             guard
                 .status
@@ -3675,7 +2959,11 @@ fn resolve_durable_state_file() -> Option<PathBuf> {
         return Some(dir.join("microlab").join(STATE_FILE_NAME));
     }
     if Path::new("/user-data").is_dir() {
-        return Some(PathBuf::from("/user-data").join("microlab").join(STATE_FILE_NAME));
+        return Some(
+            PathBuf::from("/user-data")
+                .join("microlab")
+                .join(STATE_FILE_NAME),
+        );
     }
     fullmag_workspace::state_dir()
         .ok()
@@ -3706,12 +2994,19 @@ fn coordinator_unavailable() -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+        Router,
+    };
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use axum::{body::{to_bytes, Body}, http::Request, Router};
     use tower::ServiceExt;
+
+    include!("remote_engine/live_test.rs");
 
     struct FakeDriver {
         next_task_id: AtomicU64,
+        lose_release: std::sync::atomic::AtomicBool,
         cancelled_tasks: Mutex<Vec<u64>>,
         worker_url: String,
         worker_token: String,
@@ -3722,6 +3017,7 @@ mod tests {
         fn new(worker_url: String) -> Self {
             Self {
                 next_task_id: AtomicU64::new(700),
+                lose_release: std::sync::atomic::AtomicBool::new(false),
                 cancelled_tasks: Mutex::new(Vec::new()),
                 worker_url,
                 worker_token: "test_worker_token_0123456789abcdef0123456789".to_string(),
@@ -3766,6 +3062,9 @@ mod tests {
             _user_id: i64,
             task_id: u64,
         ) -> super::super::BoxFuture<'a, Result<(), String>> {
+            if self.lose_release.swap(false, Ordering::SeqCst) {
+                return Box::pin(async { Err("lost release".into()) });
+            }
             self.cancelled_tasks.lock().unwrap().push(task_id);
             Box::pin(async { Ok(()) })
         }
@@ -3787,8 +3086,10 @@ mod tests {
         fn cli_login<'a>(
             &'a self,
             _cli_token: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<super::super::UpstreamToken, super::super::UpstreamError>>
-        {
+        ) -> super::super::BoxFuture<
+            'a,
+            Result<super::super::UpstreamToken, super::super::UpstreamError>,
+        > {
             let exp = self.expires_at_ms;
             Box::pin(async move {
                 Ok(super::super::UpstreamToken {
@@ -3801,8 +3102,10 @@ mod tests {
         fn current_user<'a>(
             &'a self,
             _access_token: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<super::super::MicroLabUser, super::super::UpstreamError>>
-        {
+        ) -> super::super::BoxFuture<
+            'a,
+            Result<super::super::MicroLabUser, super::super::UpstreamError>,
+        > {
             Box::pin(async {
                 Ok(super::super::MicroLabUser {
                     id: 42,
@@ -3818,8 +3121,10 @@ mod tests {
             _access_token: &'a str,
             _skip: usize,
             _limit: usize,
-        ) -> super::super::BoxFuture<'a, Result<workspace::ActiveJobsPage, super::super::UpstreamError>>
-        {
+        ) -> super::super::BoxFuture<
+            'a,
+            Result<workspace::ActiveJobsPage, super::super::UpstreamError>,
+        > {
             Box::pin(async { Err(super::super::UpstreamError::InvalidResponse) })
         }
 
@@ -3828,8 +3133,10 @@ mod tests {
             _access_token: &'a str,
             _page: usize,
             _page_size: usize,
-        ) -> super::super::BoxFuture<'a, Result<workspace::ActiveTasksPage, super::super::UpstreamError>>
-        {
+        ) -> super::super::BoxFuture<
+            'a,
+            Result<workspace::ActiveTasksPage, super::super::UpstreamError>,
+        > {
             Box::pin(async { Err(super::super::UpstreamError::InvalidResponse) })
         }
     }
@@ -3898,99 +3205,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reserved_engine_lifecycle_dag_plan_and_delta_sync_cache() {
+    async fn temporary_engine_reconciles_lost_ack_without_resubmitting_or_reusing_stale_inputs() {
         let tmp = tempfile::tempdir().unwrap();
         let state_file = tmp.path().join("remote-engine-v1.json");
         let upload_count = Arc::new(AtomicUsize::new(0));
         let upload_count_srv = Arc::clone(&upload_count);
 
-        // Start a minimal mock remote-controlled Fullmag worker over loopback HTTP.
-        let worker_router = Router::new()
-            .route(
-                "/v2/platform/capabilities",
-                get(|| async { Json(serde_json::json!({"gpu_available": true, "schema": "v2"})) }),
-            )
-            .route(
-                "/v2/sessions",
-                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({"id": "s1"}))) }),
-            )
-            .route(
-                "/v2/sessions/current/status",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "effective_execution": { "backend": "fem", "device": "gpu", "precision": "double" }
-                    }))
-                }),
-            )
-            .route(
-                "/v2/sessions/current/files/upload",
-                post(move |body: axum::body::Bytes| {
-                    let counter = Arc::clone(&upload_count_srv);
-                    async move {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                        // Extract file payload bytes between multipart headers and closing boundary.
-                        let raw = body.as_ref();
-                        let marker = b"application/octet-stream\r\n\r\n";
-                        let start = raw
-                            .windows(marker.len())
-                            .position(|w| w == marker)
-                            .map(|p| p + marker.len())
-                            .unwrap_or(0);
-                        let end = raw[start..]
-                            .windows(4)
-                            .position(|w| w == b"\r\n--")
-                            .map(|p| start + p)
-                            .unwrap_or(raw.len());
-                        let digest = sha256_hex(&raw[start..end]);
-                        Json(serde_json::json!({
-                            "uploaded": [{
-                                "sha256": digest,
-                                "absolute_path": "/work/stage.py"
-                            }]
-                        }))
+        let acks = Arc::new(AtomicUsize::new(0));
+        let ack_count = Arc::clone(&acks);
+        let solves = Arc::new(Mutex::new(HashMap::new()));
+        let worker_runs = Arc::clone(&solves);
+        let worker_router = Router::new().fallback(move |request: Request<Body>| {
+            let uploads = Arc::clone(&upload_count_srv);
+            let runs = Arc::clone(&worker_runs);
+            let acks = Arc::clone(&ack_count);
+            async move {
+                use axum::response::IntoResponse;
+                use serde_json::json;
+                assert_eq!(request.headers()[header::AUTHORIZATION], "Bearer test_worker_token_0123456789abcdef0123456789");
+                let path = request.uri().path().to_owned();
+                if path == "/healthz" {
+                    return Json(json!({"ok":true,"engine_protocol":1,"device":"gpu"})).into_response();
+                }
+                let parts: Vec<_> = path.strip_prefix("/v2/engine/").unwrap().split('/').collect();
+                let id = parts[0].to_owned();
+                match parts[1] {
+                    "input" => {
+                        let bytes = to_bytes(request.into_body(),65536).await.unwrap();
+                        assert_eq!(sha256_hex(&bytes),parts[2]);
+                        uploads.fetch_add(1,Ordering::SeqCst);
+                        Json(json!({"sha256":parts[2],"size":bytes.len()})).into_response()
                     }
-                }),
-            )
-            .route(
-                "/v2/sessions/current/model/script/bind",
-                post(|| async {
-                    Json(serde_json::json!({
-                        "script_binding_id": "bind-1",
-                        "binding_revision": 1
-                    }))
-                }),
-            )
-            .route(
-                "/v2/sessions/current/model/script/apply",
-                post(|| async { Json(serde_json::json!({"ok": true})) }),
-            )
-            .route(
-                "/v2/sessions/current/simulation/commands",
-                post(|| async { Json(serde_json::json!({"command_id": "cmd-1"})) }),
-            )
-            .route(
-                "/v2/sessions/current/simulation/commands/cmd-1",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "status": "completed",
-                        "resolved_execution": {"device": "gpu", "backend": "fem"}
-                    }))
-                }),
-            )
-            .route(
-                "/v2/sessions/current/files",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "entries": [
-                            {"relative_path": "eigenmodes.csv", "kind": "file", "size_bytes": 12}
-                        ]
-                    }))
-                }),
-            )
-            .route(
-                "/v2/sessions/current/files/download",
-                get(|| async { (StatusCode::OK, "f_ghz\n12.34\n") }),
-            );
+                    "solve" => {
+                        assert_eq!(parts[3],"gpu");
+                        let report = json!({"schema":"fullmag.run_manifest.v1","source":{"sha256":parts[2]},
+                            "status":"completed","resolved":{"device":"gpu","backend":"fem"},"run_id":id}).to_string();
+                        assert!(runs.lock().unwrap().insert(id.clone(),report).is_none());
+                        Json(json!({"id":id})).into_response()
+                    }
+                    "manifest" | "file" | "ack" => {
+                        let report = runs.lock().unwrap()[&id].clone();
+                        let files = vec![PoolOutputFile {path:"results.zarr/fullmag-run.json".into(),
+                            size:report.len() as u64,sha256:Some(sha256_hex(report.as_bytes()))}];
+                        let digest = sha256_hex(&serde_json::to_vec(&files).unwrap());
+                        if parts[1] == "manifest" {
+                            Json(json!({"id":id,"count":1,"digest":digest,"files":files,"state":"completed"})).into_response()
+                        } else if parts[1] == "file" {
+                            report.into_response()
+                        } else {
+                            assert_eq!(parts[2],digest);
+                            if acks.fetch_add(1,Ordering::SeqCst) == 0 {return StatusCode::BAD_GATEWAY.into_response();}
+                            Json(json!({"removed":true,"digest":digest})).into_response()
+                        }
+                    }
+                    _ => panic!("unexpected operation"),
+                }
+            }
+        });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4020,16 +3291,20 @@ mod tests {
             Some(state_file.clone()),
             true,
         ));
-        let r = routes::<()>(coord);
+        let r = routes::<()>(Arc::clone(&coord));
         let app = Router::new()
             .route("/catalog", r.catalog)
             .route("/state", r.state)
             .route("/policy", r.policy)
             .route("/reservations", r.reservations)
-            .route("/reservations/:reservation_id/control", r.reservation_control)
+            .route(
+                "/reservations/:reservation_id/control",
+                r.reservation_control,
+            )
             .route("/plan", r.plan)
             .route("/runs", r.runs)
-            .route("/runs/:run_id", r.run_detail);
+            .route("/runs/:run_id", r.run_detail)
+            .route("/runs/:run_id/control", r.run_control);
 
         // 1. Update policy to hybrid (mesh/relax local, run reserved, eigenmodes per_compute).
         let mut policy = RemoteEnginePolicy::default();
@@ -4052,7 +3327,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(put_resp.status(), StatusCode::OK);
-        assert!(state_file.exists(), "Policy must persist atomically to host state file");
+        assert!(
+            state_file.exists(),
+            "Policy must persist atomically to host state file"
+        );
 
         // 1b. Reject PCSS remote-controlled reservation with < 4 CPUs locally before hitting MicroLab.
         let low_cpu_resp = app
@@ -4144,16 +3422,19 @@ mod tests {
         assert_eq!(plan_json["ready"], true);
         assert_eq!(plan_json["stages"][0]["resolved_target"], "local");
         assert_eq!(plan_json["stages"][1]["resolved_target"], "pcss_reserved");
-        assert_eq!(plan_json["stages"][2]["resolved_target"], "pcss_per_compute");
+        assert_eq!(
+            plan_json["stages"][2]["resolved_target"],
+            "pcss_per_compute"
+        );
         assert_eq!(plan_json["stages"][2]["planned_workers"], 4);
         assert_eq!(plan_json["handoffs"][0]["direction"], "local_to_remote");
         assert_eq!(
             plan_json["handoffs"][1]["direction"],
-            "remote_to_remote_lustre_cas"
+            "remote_to_remote_via_local"
         );
-        assert_eq!(plan_json["handoffs"][1]["zero_home_bounce"], true);
+        assert_eq!(plan_json["handoffs"][1]["zero_home_bounce"], false);
 
-        // 4. Sync a shared mesh asset twice -> second sync must be a SHA-256 cache hit (0 extra uploads).
+        // Unscoped preloading must not claim assets survive a new worker or scratch leaf.
         let before_uploads = upload_count.load(Ordering::SeqCst);
         for _ in 0..2 {
             let sync_resp = app
@@ -4176,15 +3457,27 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(sync_resp.status(), StatusCode::OK);
+            assert_eq!(sync_resp.status(), StatusCode::BAD_REQUEST);
         }
+        assert_eq!(upload_count.load(Ordering::SeqCst), before_uploads,);
+        let run = |project, kind: &str| {
+            Request::post("/runs")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(super::super::SESSION_HEADER, &login.session_handle)
+            .body(Body::from(serde_json::json!({
+                "name":"Test", "project_id":project, "reservation_id":res_id,
+                "stages":[{"stage_id":"a","label":"A","stage_kind":kind,"script_source":"pass"}]
+            }).to_string())).unwrap()
+        };
         assert_eq!(
-            upload_count.load(Ordering::SeqCst),
-            before_uploads + 1,
-            "Identical SHA-256 asset must not be uploaded twice to the warm Reserved worker"
+            app.clone().oneshot(run(10, "run")).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
         );
-
-        // 5. Launch a 3-stage hybrid run and verify completion + ephemeral Per-Compute worker release!
+        assert_eq!(
+            app.clone().oneshot(run(9, "mesh")).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        // Verify two independent headless scripts, reserved and per-compute.
         let run_resp = app
             .clone()
             .oneshot(
@@ -4202,7 +3495,6 @@ mod tests {
                                 "content_utf8": "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n"
                             }],
                             "stages": [
-                                {"stage_id": "s_mesh", "label": "FEM Mesh", "stage_kind": "mesh", "script_source": "import fullmag as fm\n# mesh"},
                                 {"stage_id": "s_run", "label": "Pulse LLG", "stage_kind": "run", "script_source": "import fullmag as fm\n# run"},
                                 {"stage_id": "s_eig", "label": "Eigenmodes", "stage_kind": "eigenmodes", "script_source": "import fullmag as fm\n# eigen"}
                             ]
@@ -4218,9 +3510,11 @@ mod tests {
             serde_json::from_slice(&to_bytes(run_resp.into_body(), 32_768).await.unwrap()).unwrap();
         let run_id = run_json["run_id"].as_str().unwrap().to_string();
 
-        // Poll until terminal completion.
+        // The worker has already removed the first copy but the HTTP ack was lost.
+        driver.lose_release.store(true, Ordering::SeqCst);
+        let mut resumed = 0;
         let mut final_run = serde_json::Value::Null;
-        for _ in 0..40 {
+        for _ in 0..200 {
             let poll = app
                 .clone()
                 .oneshot(
@@ -4231,8 +3525,33 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            final_run = serde_json::from_slice(&to_bytes(poll.into_body(), 32_768).await.unwrap())
-                .unwrap();
+            final_run =
+                serde_json::from_slice(&to_bytes(poll.into_body(), 32_768).await.unwrap()).unwrap();
+            if final_run["status"] == "failed" && resumed < 2 {
+                assert_eq!(solves.lock().unwrap().len(), 1 + resumed, "{final_run}");
+                assert_eq!(acks.load(Ordering::SeqCst), 1 + 2 * resumed, "{final_run}");
+                if resumed == 1 {
+                    assert!(final_run["stages"][1]["error_summary"]
+                        .as_str()
+                        .unwrap()
+                        .contains("release unconfirmed"));
+                }
+                assert!(driver.cancelled_tasks.lock().unwrap().is_empty());
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::post(format!("/runs/{run_id}/control"))
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(super::super::SESSION_HEADER, &login.session_handle)
+                            .body(Body::from(r#"{"action":"resume_from_failed_stage"}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(response.status().is_success());
+                resumed += 1;
+                continue;
+            }
             if final_run["status"] == "completed" || final_run["status"] == "failed" {
                 break;
             }
@@ -4241,18 +3560,26 @@ mod tests {
         assert_eq!(final_run["status"], "completed", "Run output: {final_run}");
         assert_eq!(final_run["stages"][0]["status"], "completed");
         assert_eq!(final_run["stages"][1]["status"], "completed");
-        assert_eq!(
-            final_run["stages"][1]["cache_hits"].as_u64().unwrap(),
-            1,
-            "Warm reserved worker should hit SHA-256 cache for shared mesh"
-        );
-        assert_eq!(final_run["stages"][2]["status"], "completed");
+        assert_eq!(resumed, 2);
+        assert_eq!(solves.lock().unwrap().len(), 2);
+        assert_eq!(acks.load(Ordering::SeqCst), 3);
+        assert_eq!(upload_count.load(Ordering::SeqCst), 4);
+        assert_eq!(final_run["stages"][1]["cache_hits"], 0);
+        for stage in final_run["stages"].as_array().unwrap() {
+            assert!(Path::new(stage["checkpoint_path"].as_str().unwrap()).is_file());
+        }
 
         // Ephemeral per-compute worker (task 701) must be released automatically, while reserved (700) stays live!
         {
             let cancelled = driver.cancelled_tasks.lock().unwrap();
-            assert!(cancelled.contains(&701), "Per-compute worker must be released automatically");
-            assert!(!cancelled.contains(&700), "Reserved worker must stay warm after run");
+            assert!(
+                cancelled.contains(&701),
+                "Per-compute worker must be released automatically"
+            );
+            assert!(
+                !cancelled.contains(&700),
+                "Reserved worker must stay warm after run"
+            );
         }
 
         // 6. Explicitly release Reserved Engine -> Slurm task 700 cancelled.

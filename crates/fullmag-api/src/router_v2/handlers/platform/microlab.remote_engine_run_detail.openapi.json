@@ -43,7 +43,7 @@
                 "reservation_id": { "type": "string" },
                 "status": {
                   "type": "string",
-                  "enum": ["planned", "running", "completed", "failed", "cancelled"]
+                  "enum": ["planned", "running", "cancelling", "completed", "failed", "cancelled"]
                 },
                 "transfer_mode": {
                   "type": "string",

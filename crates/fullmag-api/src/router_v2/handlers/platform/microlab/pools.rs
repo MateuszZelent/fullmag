@@ -35,7 +35,6 @@ use super::{
 use crate::{error::ApiError, server_mode::ServerDeploymentMode};
 
 const QUEUE_URL: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks/fullmag";
-const TASKS_API_PREFIX: &str = "https://amucontainers.orion.zfns.eu.org/api/v1/tasks";
 const WORKLOAD_ORIGIN: &str = "https://workloads.amucontainers.orion.zfns.eu.org";
 pub(super) const SESSION_SCOPE_HEADER: &str = "x-fullmag-session-scope";
 
@@ -526,11 +525,16 @@ pub(super) trait PoolControlDriver: Send + Sync + 'static {
 }
 
 pub(super) struct ReqwestPoolControlDriver {
+    temporary_engine: bool,
     microlab_client: Result<reqwest::Client, ()>,
     worker_client: Result<reqwest::Client, ()>,
 }
 
 impl ReqwestPoolControlDriver {
+    pub(super) fn temporary_engine() -> Self {
+        Self { temporary_engine: true, ..Self::new() }
+    }
+
     pub(super) fn new() -> Self {
         let build = |https_only: bool| {
             reqwest::Client::builder()
@@ -544,6 +548,7 @@ impl ReqwestPoolControlDriver {
                 .map_err(|_| ())
         };
         Self {
+            temporary_engine: false,
             microlab_client: build(true),
             worker_client: build(true),
         }
@@ -557,6 +562,7 @@ impl ReqwestPoolControlDriver {
 }
 
 fn worker_enqueue_body(
+    temporary_engine: bool,
     project_id: u64,
     name: &str,
     partition: Partition,
@@ -570,6 +576,7 @@ fn worker_enqueue_body(
         "project_id": project_id,
         "name": name,
         "mode": "remote-controlled",
+        "workspace": if temporary_engine { "temporary" } else { "project" },
         "scripts": [],
         "partition": partition,
         "num_cpus": num_cpus,
@@ -605,6 +612,12 @@ fn extract_upstream_error_detail(payload: &serde_json::Value) -> Option<String> 
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
+            }
+        }
+        if let Some(message) = detail.get("message").and_then(|value| value.as_str()) {
+            let message = message.trim();
+            if !message.is_empty() {
+                return Some(message.to_owned());
             }
         }
         if let Some(items) = detail.as_array() {
@@ -658,14 +671,28 @@ fn extract_upstream_error_detail(payload: &serde_json::Value) -> Option<String> 
     None
 }
 
-async fn read_bounded_error_body(resp: reqwest::Response) -> Vec<u8> {
+async fn read_bounded_error_body(mut resp: reqwest::Response) -> Vec<u8> {
     const MAX_ERR_BYTES: usize = 4096;
-    match resp.bytes().await {
-        Ok(bytes) => {
-            let len = bytes.len().min(MAX_ERR_BYTES);
-            bytes[..len].to_vec()
+    let mut body = Vec::new();
+    while body.len() < MAX_ERR_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let len = chunk.len().min(MAX_ERR_BYTES - body.len());
+                body.extend_from_slice(&chunk[..len]);
+            }
+            Ok(None) => break,
+            Err(_) => return Vec::new(),
         }
-        Err(_) => Vec::new(),
+    }
+    body
+}
+
+fn cancellation_confirmed(reply: &serde_json::Value) -> Option<bool> {
+    if reply["operation"] != "cancel" { return None; }
+    match (reply["status"].as_str()?, reply["cancelled"].as_bool()?) {
+        ("CANCELLED", true) | ("FAILED" | "COMPLETED" | "TIMEOUT", false) => Some(true),
+        ("cancellation_requested", false) => Some(false),
+        _ => None,
     }
 }
 
@@ -684,7 +711,7 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
         Box::pin(async move {
             let client = self.microlab_client()?;
             let body = worker_enqueue_body(
-                project_id, name, partition, num_cpus, memory_gb, time_limit, request_id,
+                self.temporary_engine, project_id, name, partition, num_cpus, memory_gb, time_limit, request_id,
             );
             let resp = client
                 .post(QUEUE_URL)
@@ -743,6 +770,9 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
             let ready = payload["ready"]
                 .as_bool()
                 .ok_or_else(|| "MicroLab connect response missing boolean 'ready'.".to_string())?;
+            if !ready {
+                return Ok(WorkerGrant { ready, base_url: String::new(), token: String::new() });
+            }
             let base_url = payload["base_url"]
                 .as_str()
                 .ok_or_else(|| "MicroLab connect response missing 'base_url'.".to_string())?
@@ -774,71 +804,33 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
     fn cancel_worker<'a>(
         &'a self,
         access_token: &'a str,
-        user_id: i64,
+        _user_id: i64,
         task_id: u64,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let client = self.microlab_client()?;
-            let bridge = client
-                .post(QUEUE_URL)
-                .bearer_auth(access_token)
-                .header(header::ACCEPT, "application/json")
-                .json(&serde_json::json!({
-                    "operation": "cancel",
-                    "task_id": task_id,
-                }))
-                .send()
-                .await;
-            if let Ok(resp) = bridge {
-                if resp.status().is_success() {
-                    return Ok(());
-                }
-            }
-            let detail = client
-                .get(format!("{TASKS_API_PREFIX}/{task_id}"))
-                .bearer_auth(access_token)
-                .header(header::ACCEPT, "application/json")
-                .send()
-                .await
-                .map_err(|_| "Failed to verify MicroLab worker task ownership.".to_string())?;
-            if !detail.status().is_success() {
-                return Err(format!("Task lookup returned HTTP {}.", detail.status()));
-            }
-            let doc: serde_json::Value = detail
-                .json()
-                .await
-                .map_err(|_| "Invalid task lookup JSON.".to_string())?;
-            if doc["owner_id"].as_i64() != Some(user_id)
-                || doc["application"].as_str() != Some("fullmag")
-            {
-                return Err("Refusing to cancel unowned or non-Fullmag task.".to_string());
-            }
-            let cancel_resp = client
-                .post(format!("{TASKS_API_PREFIX}/{task_id}/cancel"))
-                .bearer_auth(access_token)
-                .header(header::ACCEPT, "application/json")
-                .json(&serde_json::json!({}))
-                .send()
-                .await
-                .map_err(|_| "Failed to cancel MicroLab worker task.".to_string())?;
-            if cancel_resp.status().is_success() {
-                return Ok(());
-            }
-            if matches!(
-                cancel_resp.status(),
-                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-            ) {
-                let del = client
-                    .delete(format!("{TASKS_API_PREFIX}/{task_id}"))
+            // Only the signed owner/attempt-aware bridge may cancel an engine.
+            // A successful HTTP exchange does not imply a terminal Slurm state.
+            for attempt in 0..10 {
+                let response = client.post(QUEUE_URL)
                     .bearer_auth(access_token)
-                    .send()
-                    .await
-                    .map_err(|_| "Failed to delete MicroLab worker task.".to_string())?;
-                if del.status().is_success() {
-                    return Ok(());
+                    .header(header::ACCEPT, "application/json")
+                    .json(&serde_json::json!({"operation":"cancel", "task_id":task_id}))
+                    .send().await.map_err(|_| format!("Could not confirm cancellation of task #{task_id}."))?;
+                if !response.status().is_success() {
+                    let status = response.status();
+                    let body = read_bounded_error_body(response).await;
+                    return Err(format_upstream_http_error("cancel", status, &body));
+                }
+                let reply: serde_json::Value = response.json().await
+                    .map_err(|_| "Invalid worker cancellation reply.".to_string())?;
+                match cancellation_confirmed(&reply) {
+                    Some(true) => return Ok(()),
+                    Some(false) if attempt < 9 => tokio::time::sleep(Duration::from_secs(2)).await,
+                    _ => break,
                 }
             }
-            Err("MicroLab worker cancellation did not succeed.".to_string())
+            Err(format!("MicroLab did not confirm that task #{task_id} stopped. Check the queue before retrying."))
         })
     }
 
@@ -1126,7 +1118,14 @@ impl PoolManager {
                     }
                 }
                 PoolControlAction::Cancel => {
-                    if !guard.status.is_terminal() {
+                    if guard.status.is_terminal() {
+                        for worker in guard.workers.iter_mut().filter(|w|w.status=="release_unconfirmed") {
+                            if let Some(tid) = worker.task_id {
+                                tasks_to_cancel.push(tid);
+                                worker.status = "cancelling".into();
+                            }
+                        }
+                    } else {
                         guard.cancel_requested = true;
                         guard.pause_requested = false;
                         guard.stop_claiming = true;
@@ -1157,17 +1156,22 @@ impl PoolManager {
             let entry_clone = entry.clone();
             tokio::spawn(async move {
                 for tid in tasks_to_cancel {
-                    let _ = driver.cancel_worker(&access_token, user_id, tid).await;
-                }
-                sessions.invalidate_history_cache(user_id);
-                if let Ok(mut guard) = entry_clone.inner.lock() {
-                    for worker in &mut guard.workers {
-                        if worker.status == "cancelling" {
-                            worker.status = "cancelled".to_string();
+                    let result = driver.cancel_worker(&access_token, user_id, tid).await;
+                    if let Ok(mut guard) = entry_clone.inner.lock() {
+                        if let Some(worker) = guard.workers.iter_mut().find(|w| w.task_id == Some(tid)
+                            && matches!(w.status.as_str(), "cancelling" | "release_unconfirmed")) {
+                            match result {
+                                Ok(()) => worker.status = "cancelled".into(),
+                                Err(error) => {
+                                    worker.status = "release_unconfirmed".into();
+                                    worker.last_error = workspace::redact_and_truncate(Some(error),256);
+                                }
+                            }
+                            guard.touch();
                         }
                     }
-                    guard.touch();
                 }
+                sessions.invalidate_history_cache(user_id);
             });
         }
 
@@ -1514,23 +1518,17 @@ impl PoolManager {
         };
 
         if should_cancel_immediately {
-            let _ = self
-                .driver
-                .cancel_worker(&access_token, owner_id, task_id)
-                .await;
-            self.mark_worker_finished(&entry, slot, "released", None);
+            self.finish_allocation(&entry, slot, &access_token, owner_id, task_id, "released", None).await;
             return;
         }
 
         // Wait for Slurm allocation + workload tunnel readiness (`connect -> ready: true`).
         let mut active_grant: Option<WorkerGrant> = None;
+        let mut failures = 0;
+        let mut failure = "Timed out waiting for Slurm worker tunnel readiness.".to_string();
         for _ in 0..self.timings.max_connect_polls {
             if self.should_abort_provisioning(&entry) {
-                let _ = self
-                    .driver
-                    .cancel_worker(&access_token, owner_id, task_id)
-                    .await;
-                self.mark_worker_finished(&entry, slot, "released", None);
+                self.finish_allocation(&entry, slot, &access_token, owner_id, task_id, "released", None).await;
                 return;
             }
             match self
@@ -1542,8 +1540,13 @@ impl PoolManager {
                     active_grant = Some(grant);
                     break;
                 }
-                Ok(_) => {}
+                Ok(_) => failures = 0,
                 Err(err) => {
+                    failures += 1;
+                    if failures >= 3 {
+                        failure = format!("Slurm worker tunnel unavailable: {err}");
+                        break;
+                    }
                     if let Ok(mut guard) = entry.inner.lock() {
                         if let Some(w) = guard.workers.get_mut(slot) {
                             w.last_error = workspace::redact_and_truncate(Some(err), 256);
@@ -1558,16 +1561,7 @@ impl PoolManager {
         }
 
         let Some(mut grant) = active_grant else {
-            let _ = self
-                .driver
-                .cancel_worker(&access_token, owner_id, task_id)
-                .await;
-            self.mark_worker_finished(
-                &entry,
-                slot,
-                "failed",
-                Some("Timed out waiting for Slurm worker tunnel readiness.".to_string()),
-            );
+            self.finish_allocation(&entry,slot,&access_token,owner_id,task_id,"failed",Some(failure)).await;
             return;
         };
 
@@ -1750,12 +1744,6 @@ impl PoolManager {
             }
         }
 
-        // Release/cancel this Slurm worker allocation immediately upon draining or error.
-        let _ = self
-            .driver
-            .cancel_worker(&access_token, owner_id, task_id)
-            .await;
-        self.sessions.invalidate_history_cache(owner_id);
         let final_worker_state = if entry
             .inner
             .lock()
@@ -1766,7 +1754,21 @@ impl PoolManager {
         } else {
             "released"
         };
-        self.mark_worker_finished(&entry, slot, final_worker_state, None);
+        self.finish_allocation(&entry, slot, &access_token, owner_id, task_id, final_worker_state, None).await;
+    }
+
+    async fn finish_allocation(
+        &self, entry:&PoolEntry, slot:usize, token:&str, owner:i64, task:u64, status:&str, error:Option<String>,
+    ) {
+        let released = self.driver.cancel_worker(token,owner,task).await;
+        self.sessions.invalidate_history_cache(owner);
+        match released {
+            Ok(()) => self.mark_worker_finished(entry,slot,status,error),
+            Err(reason) => {
+                let message = format!("Task #{task} release unconfirmed: {reason}. {}",error.unwrap_or_default());
+                self.mark_worker_finished(entry,slot,"release_unconfirmed",Some(message));
+            }
+        }
     }
 
     fn should_abort_provisioning(&self, entry: &PoolEntry) -> bool {
@@ -1785,6 +1787,9 @@ impl PoolManager {
     ) {
         if let Ok(mut guard) = entry.inner.lock() {
             if let Some(w) = guard.workers.get_mut(slot) {
+                if status == "release_unconfirmed" && matches!(w.status.as_str(), "released" | "cancelled") {
+                    return;
+                }
                 w.status = status.to_string();
                 w.current_shard_id = None;
                 if let Some(err) = error {
@@ -2253,7 +2258,7 @@ pub(super) fn output_path_parts(path: &str) -> Result<(&str, &str), ShardExecErr
     Ok(path.rsplit_once('/').unwrap_or(("", path)))
 }
 
-async fn persist_worker_download(
+pub(super) async fn persist_worker_download(
     mut response: reqwest::Response,
     directory: &Path,
     name: &str,
@@ -2919,6 +2924,16 @@ mod tests {
     }
 
     #[test]
+    fn release_requires_a_terminal_result_from_the_signed_bridge() {
+        let reply = |status, cancelled| serde_json::json!({"operation":"cancel","status":status,"cancelled":cancelled});
+        assert_eq!(cancellation_confirmed(&reply("CANCELLED", true)), Some(true));
+        assert_eq!(cancellation_confirmed(&reply("CANCELLED", false)), None);
+        assert_eq!(cancellation_confirmed(&reply("cancellation_requested", false)), Some(false));
+        assert_eq!(cancellation_confirmed(&reply("RUNNING", true)), None);
+        assert_eq!(cancellation_confirmed(&serde_json::json!({})), None);
+    }
+
+    #[test]
     fn interactive_worker_enqueue_preserves_uuid_and_has_no_headless_scripts() {
         let id = Uuid::new_v4();
         for (partition, wire_name) in [
@@ -2926,7 +2941,9 @@ mod tests {
             (Partition::ProximaCpu, "proxima-cpu"),
             (Partition::Standard, "standard"),
         ] {
-            let body = worker_enqueue_body(1, "test-engine", partition, 8, 32, "01:00:00", id);
+            let body = worker_enqueue_body(true, 1, "test-engine", partition, 8, 32, "01:00:00", id);
+            assert_eq!(body["workspace"], "temporary");
+            assert_eq!(worker_enqueue_body(false, 1, "pool", partition, 8, 32, "01:00:00", id)["workspace"], "project");
             assert_eq!(body["operation"], "enqueue");
             assert_eq!(body["mode"], "remote-controlled");
             assert_eq!(body["partition"], wire_name);
@@ -3787,6 +3804,14 @@ mod tests {
         assert!(driver.cancelled_tasks.lock().unwrap().contains(&1001));
 
         h.abort();
+    }
+
+    #[test]
+    fn shows_micro_lab_project_root_message_without_dumping_the_response() {
+        let body = br#"{"detail":{"code":"FULLMAG_PROJECT_ROOT_UNAVAILABLE","message":"Project workspace unavailable.","path":"/private/path"}}"#;
+        let msg = format_upstream_http_error("enqueue", StatusCode::CONFLICT, body);
+        assert!(msg.contains("Project workspace unavailable."));
+        assert!(!msg.contains("/private/path"));
     }
 
     #[test]
