@@ -120,21 +120,26 @@ pub enum IntegratorChoice {
 pub enum FdmProjectionPolicyIR {
     #[default]
     UnitSphere,
+    Unprojected,
 }
 
 impl FdmProjectionPolicyIR {
     pub const UNIT_SPHERE_REALIZATION_VERSION: &'static str =
         "fullmag.fdm.rk_projection.unit_sphere.v1";
+    pub const UNPROJECTED_REALIZATION_VERSION: &'static str =
+        "fullmag.fdm.rk_projection.unprojected.v1";
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::UnitSphere => "unit_sphere",
+            Self::Unprojected => "unprojected",
         }
     }
 
     pub const fn realization_version(self) -> &'static str {
         match self {
             Self::UnitSphere => Self::UNIT_SPHERE_REALIZATION_VERSION,
+            Self::Unprojected => Self::UNPROJECTED_REALIZATION_VERSION,
         }
     }
 }

@@ -95,7 +95,9 @@ from .dynamics import (
     AdaptiveTimestep,
     Elastodynamics,
     FieldRefreshPolicy,
+    LLBDynamics,
     LLG,
+    MagneticDynamics,
     PrescribedStrain,
     QuasistaticElasticity,
 )
@@ -105,6 +107,7 @@ from .energy import (
     Constant,
     CubicAnisotropy,
     Demag,
+    DipolarTipField,
     Exchange,
     InterfacialDMI,
     RotatedInterfacialDMI,
@@ -189,6 +192,7 @@ from .geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
 )
 from .outputs import FourierProjection, SaveDispersion, SaveEigenDiagnostics, SaveField, SaveMode, SaveQuantity, SaveResponse, SaveScalar, SaveSpectrum, Snapshot
@@ -265,6 +269,8 @@ from .structure import (
     Region,
     RegionMaterialOverride,
     RegionTextureOverride,
+    StrainThermodynamicLaw,
+    Thermodynamics,
     VoronoiParameterField,
 )
 from .study import AntennaFieldSolve, BiasCurrentSweep, FieldOnly, Eigenmodes, FemEigenSolverPolicy, FieldAutosave, FloquetBC, FrequencyResponse, FrequencyResponseSolverPolicy, GammaResponseAnalysis, IvSweep, MechanicalLayoutLiteral, NonlinearAutoOscillator, NonlinearDispersion, NonlinearFrequencyResponse, PalcContinuationPolicy, WaveguideOrbit, PeriodicBC, RelaxStop, Relaxation, RfFrequencySweep, SpatialRfProfile, StageAutosave, SUPPORTED_MECHANICAL_LAYOUTS, TableAutosave, TimeEvolution, FieldOrientation, MeasurementAxis, HysteresisAngularVariant, HysteresisAngularFamily, SaturationProbe, HysteresisStorage, MinorLoop, FieldSegment, PiecewiseFieldSchedule, FieldWindow, AdaptiveRefinement, SettleStep, RelaxStep, MinimizeStep, DynamicsSettleStep, SettleBranch, SettlePipeline, SettleTree, Hysteresis, lebedev
@@ -431,7 +437,10 @@ __all__ = [
     "InterfacialDMI",
     "SweepDistribution",
     "SweptMeshControls",
+    "DipolarTipField",
+    "LLBDynamics",
     "LLG",
+    "MagneticDynamics",
     "Magnetoelastic",
     "OerstedField",
     "MagnetostrictionLaw",
@@ -479,6 +488,9 @@ __all__ = [
     "SaveSpectrum",
     "SaveEigenDiagnostics",
     "SinWaveguide",
+    "StrainThermodynamicLaw",
+    "Thermodynamics",
+    "WrinkleShell",
     "Sinusoidal",
     "StaticFieldMap",
     "Snapshot",

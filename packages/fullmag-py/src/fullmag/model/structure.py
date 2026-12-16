@@ -59,9 +59,13 @@ class Material:
     anisC2: tuple[float, float, float] | None = None
     Dind: float | None = None
     Dbulk: float | None = None
+    A_perp: float | MaterialParameterField | None = None
+    Tc: float | None = None
+    Tc_field: float | MaterialParameterField | list[float] | None = None
     # Per-node spatially varying fields (override scalar when provided)
     Ms_field: list[float] | None = None
     A_field: list[float] | None = None
+    A_perp_field: list[float] | None = None
     alpha_field: list[float] | None = None
     Ku_field: list[float] | None = None
     Ku2_field: list[float] | None = None
@@ -97,6 +101,21 @@ class Material:
             require_finite(self.Dind, "Dind")
         if self.Dbulk is not None:
             require_finite(self.Dbulk, "Dbulk")
+        if self.A_perp is not None and not isinstance(self.A_perp, MaterialParameterField):
+            require_non_negative(self.A_perp, "A_perp")
+        if self.Tc is not None:
+            require_positive(self.Tc, "Tc")
+        if self.Tc_field is not None:
+            if isinstance(self.Tc_field, MaterialParameterField):
+                _validate_material_parameter_field("Tc", self.Tc_field)
+            elif isinstance(self.Tc_field, list):
+                for val in self.Tc_field:
+                    require_positive(val, "Tc_field")
+            else:
+                require_positive(self.Tc_field, "Tc_field")
+        if self.A_perp_field is not None:
+            for val in self.A_perp_field:
+                require_non_negative(val, "A_perp_field")
         _warn_if_suspicious_si("Ms", self.Ms, lower=1.0e3, upper=1.0e8, unit="A/m")
         _warn_if_suspicious_si("A", self.A, lower=1.0e-14, upper=1.0e-8, unit="J/m")
         _warn_if_suspicious_si("alpha", self.alpha, lower=0.0, upper=10.0, unit="dimensionless")
@@ -120,16 +139,34 @@ class Material:
         return "ferromagnet"
 
     def to_catalog_properties(self) -> dict[str, Any]:
-        return {
+        props: dict[str, Any] = {
             "Ms": float(self.Ms),
             "Aex": float(self.A),
             "alpha": float(self.alpha),
             "Dind": float(self.Dind) if self.Dind is not None else None,
             "Dbulk": float(self.Dbulk) if self.Dbulk is not None else None,
         }
+        if self.A_perp is not None and not isinstance(self.A_perp, MaterialParameterField):
+            props["A_perp"] = float(self.A_perp)
+        if self.Tc is not None:
+            props["Tc"] = float(self.Tc)
+        return props
 
     def to_ir(self) -> dict[str, object]:
-        return {
+        scalar_a_perp = (
+            float(self.A_perp)
+            if self.A_perp is not None and not isinstance(self.A_perp, MaterialParameterField)
+            else None
+        )
+        scalar_tc = self.Tc
+        if (
+            scalar_tc is None
+            and self.Tc_field is not None
+            and not isinstance(self.Tc_field, (MaterialParameterField, list))
+        ):
+            scalar_tc = float(self.Tc_field)
+        list_tc_field = self.Tc_field if isinstance(self.Tc_field, list) else None
+        payload: dict[str, object] = {
             "name": self.name,
             "saturation_magnetisation": self.Ms,
             "exchange_stiffness": self.A,
@@ -160,6 +197,15 @@ class Material:
             "dind_field": self.Dind_field,
             "dbulk_field": self.Dbulk_field,
         }
+        if scalar_a_perp is not None:
+            payload["exchange_stiffness_perp"] = scalar_a_perp
+        if self.A_perp_field is not None:
+            payload["a_perp_field"] = self.A_perp_field
+        if scalar_tc is not None:
+            payload["curie_temperature"] = scalar_tc
+        if list_tc_field is not None:
+            payload["curie_temperature_field"] = list_tc_field
+        return payload
 
 
 def _warn_if_suspicious_si(
@@ -193,6 +239,7 @@ class Region:
 _MATERIAL_PARAMETER_NAMES = {
     "Ms",
     "Aex",
+    "AexPerp",
     "Alpha",
     "Ku1",
     "Ku2",
@@ -203,11 +250,13 @@ _MATERIAL_PARAMETER_NAMES = {
     "Dind",
     "Dbulk",
     "DmiInterfaceNormal",
+    "Tc",
 }
 _VECTOR_MATERIAL_PARAMETER_NAMES = {"AnisotropyAxis", "DmiInterfaceNormal"}
 _MATERIAL_PARAMETER_UNITS = {
     "Ms": "A/m",
     "Aex": "J/m",
+    "AexPerp": "J/m",
     "Alpha": "1",
     "AnisotropyAxis": "1",
     "DmiInterfaceNormal": "1",
@@ -218,6 +267,7 @@ _MATERIAL_PARAMETER_UNITS = {
     "Kc3": "J/m^3",
     "Dind": "J/m^2",
     "Dbulk": "J/m^2",
+    "Tc": "K",
 }
 
 _REGION_FRAMES = {"object", "world"}
@@ -839,6 +889,11 @@ def _normalize_parameter_name(value: str) -> str:
     aliases = {
         "a": "Aex",
         "aex": "Aex",
+        "a_perp": "AexPerp",
+        "aperp": "AexPerp",
+        "aex_perp": "AexPerp",
+        "aexperp": "AexPerp",
+        "exchange_stiffness_perp": "AexPerp",
         "alpha": "Alpha",
         "anisotropy_axis": "AnisotropyAxis",
         "anisu": "AnisotropyAxis",
@@ -852,6 +907,9 @@ def _normalize_parameter_name(value: str) -> str:
         "ku1": "Ku1",
         "ku2": "Ku2",
         "ms": "Ms",
+        "tc": "Tc",
+        "tc_field": "Tc",
+        "curie_temperature": "Tc",
     }
     stripped = require_non_empty(value, "parameter")
     parameter = aliases.get(stripped.lower(), stripped)
@@ -872,6 +930,7 @@ def _parameter_name_to_ir(value: str) -> str:
     return {
         "Ms": "ms",
         "Aex": "aex",
+        "AexPerp": "aex_perp",
         "Alpha": "alpha",
         "Ku1": "ku1",
         "Ku2": "ku2",
@@ -882,6 +941,7 @@ def _parameter_name_to_ir(value: str) -> str:
         "Dind": "dind",
         "Dbulk": "dbulk",
         "DmiInterfaceNormal": "dmi_interface_normal",
+        "Tc": "tc",
     }[_normalize_parameter_name(value)]
 
 
@@ -923,8 +983,10 @@ def _validate_material_parameter_field(parameter: str, field_value: MaterialPara
     if field_kind == "sampled" and field_value.values is not None:
         if parameter == "Ms" and any(v <= 0.0 for v in field_value.values):
             raise ValueError("Ms sampled values must be > 0")
-        if parameter in {"Aex", "Alpha"} and any(v < 0.0 for v in field_value.values):
+        if parameter in {"Aex", "AexPerp", "Alpha"} and any(v < 0.0 for v in field_value.values):
             raise ValueError(f"{parameter} sampled values must be >= 0")
+        if parameter == "Tc" and any(v <= 0.0 for v in field_value.values):
+            raise ValueError("Tc sampled values must be > 0")
         if is_vector:
             vals = field_value.values
             for i in range(0, len(vals), 3):
@@ -946,8 +1008,91 @@ def _validate_material_parameter_field(parameter: str, field_value: MaterialPara
     scalar = float(value)
     if parameter == "Ms" and scalar <= 0.0:
         raise ValueError("Ms must be > 0")
-    if parameter in {"Aex", "Alpha"} and scalar < 0.0:
+    if parameter in {"Aex", "AexPerp", "Alpha"} and scalar < 0.0:
         raise ValueError(f"{parameter} must be >= 0")
+    if parameter == "Tc" and scalar <= 0.0:
+        raise ValueError("Tc must be > 0")
+
+
+@dataclass(frozen=True, slots=True)
+class StrainThermodynamicLaw:
+    """Level-4A Callen-Callen / Kuz'min thermodynamic scaling law for strained vdW magnets.
+
+    Maps local Curie temperature ``Tc(r)`` and study temperature ``T`` to reduced
+    equilibrium magnetization ``m_e(T / Tc(r))`` and scaled macroscopic parameters
+    ``Ms = Ms0 * m_e``, ``A = A0 * m_e**nu_a``, ``Ku1 = Ku10 * m_e**nu_k``,
+    ``Dind = D0 * m_e**nu_d`` with paramagnetic subdomain masking (``Ms >= 0``).
+    """
+
+    tc0_k: float
+    nu_a: float = 1.8
+    nu_k: float = 3.0
+    nu_d: float = 1.8
+    kuzmin_s: float = 1.6
+    kuzmin_beta: float = 0.36
+    temperature_k: float | None = None
+    allow_zero_ms: bool = True
+    chi_pm_curie_constant_k: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tc0_k", require_positive(self.tc0_k, "tc0_k"))
+        for attr in ("nu_a", "nu_k", "nu_d"):
+            val = require_finite(getattr(self, attr), attr)
+            if val <= 1.0:
+                raise ValueError(
+                    f"StrainThermodynamicLaw.{attr} must be > 1.0 so H_eff stays regular as m_e -> 0"
+                )
+            object.__setattr__(self, attr, float(val))
+        object.__setattr__(self, "kuzmin_s", require_positive(self.kuzmin_s, "kuzmin_s"))
+        object.__setattr__(self, "kuzmin_beta", require_positive(self.kuzmin_beta, "kuzmin_beta"))
+        if self.temperature_k is not None:
+            object.__setattr__(
+                self, "temperature_k", require_non_negative(self.temperature_k, "temperature_k")
+            )
+        object.__setattr__(
+            self,
+            "chi_pm_curie_constant_k",
+            require_non_negative(self.chi_pm_curie_constant_k, "chi_pm_curie_constant_k"),
+        )
+        object.__setattr__(self, "allow_zero_ms", bool(self.allow_zero_ms))
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "tc0_k": self.tc0_k,
+            "nu_a": self.nu_a,
+            "nu_k": self.nu_k,
+            "nu_d": self.nu_d,
+            "kuzmin_s": self.kuzmin_s,
+            "kuzmin_beta": self.kuzmin_beta,
+            "allow_zero_ms": self.allow_zero_ms,
+            "chi_pm_curie_constant_k": self.chi_pm_curie_constant_k,
+        }
+        if self.temperature_k is not None:
+            payload["temperature_k"] = self.temperature_k
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class Thermodynamics:
+    """Problem-level thermodynamic scaling and paramagnetic subdomain policy."""
+
+    scaling: StrainThermodynamicLaw | None = None
+    allow_zero_ms: bool = False
+
+    def __post_init__(self) -> None:
+        if self.scaling is not None and not isinstance(self.scaling, StrainThermodynamicLaw):
+            raise TypeError("Thermodynamics.scaling must be a StrainThermodynamicLaw or None")
+        object.__setattr__(self, "allow_zero_ms", bool(self.allow_zero_ms))
+
+    def to_ir(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "allow_zero_ms": bool(
+                self.allow_zero_ms or (self.scaling is not None and self.scaling.allow_zero_ms)
+            ),
+        }
+        if self.scaling is not None:
+            payload["scaling"] = self.scaling.to_ir()
+        return payload
 
 
 def _region_shape_to_ir(shape: object) -> dict[str, object]:

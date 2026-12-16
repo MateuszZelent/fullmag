@@ -1573,6 +1573,10 @@ fn build_session_analysis_frequency_routes() -> Router<Arc<AppState>> {
             get(handlers::analysis::get_object_topological_charge),
         )
         .route(
+            "/v2/sessions/current/analysis/extensions/mfm-lift-scan",
+            post(handlers::analysis::post_mfm_lift_scan),
+        )
+        .route(
             "/v2/sessions/current/analysis/frequency-domain/manifest.v1",
             get(handlers::analysis::get_frequency_domain_manifest_v1),
         )

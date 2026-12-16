@@ -87,11 +87,14 @@ pub(crate) fn validate_region_owned_planning(
                 assignment.parameter,
                 fullmag_ir::MaterialParameterNameIR::Ms
                     | fullmag_ir::MaterialParameterNameIR::Aex
+                    | fullmag_ir::MaterialParameterNameIR::AexPerp
                     | fullmag_ir::MaterialParameterNameIR::Alpha
                     | fullmag_ir::MaterialParameterNameIR::Ku1
                     | fullmag_ir::MaterialParameterNameIR::Ku2
                     | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
+                    | fullmag_ir::MaterialParameterNameIR::Dind
                     | fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
+                    | fullmag_ir::MaterialParameterNameIR::Tc
             )
     });
     if has_unsupported_fields {
@@ -489,6 +492,18 @@ pub(crate) fn planned_study_controls(
                     None
                 }
             },
+            fullmag_ir::DynamicsIR::Llb { integrator, .. } => match integrator.as_str() {
+                "heun" => Some(fullmag_ir::RequestedIntegratorIR::Heun),
+                "rk23" => Some(fullmag_ir::RequestedIntegratorIR::Rk23),
+                "auto" => Some(fullmag_ir::RequestedIntegratorIR::Auto),
+                other => {
+                    errors.push(format!(
+                        "LLB integrator '{}' is not supported; use heun/rk23/auto",
+                        other
+                    ));
+                    None
+                }
+            },
         }
     } else {
         None
@@ -513,10 +528,16 @@ pub(crate) fn planned_study_controls(
     // Relaxation    → algorithm.default_integrator() (e.g. LlgOverdamped→RK23).
     let uses_coupled_imex_ark2 = dynamics.is_some_and(|dynamics| match dynamics {
         fullmag_ir::DynamicsIR::Llg { integrator, .. } => integrator == "coupled_imex_ark2",
+        fullmag_ir::DynamicsIR::Llb { .. } => false,
     });
+    let is_llb = dynamics.is_some_and(fullmag_ir::DynamicsIR::is_llb);
     let integrator = if uses_time_integrator && !uses_coupled_imex_ark2 {
         user_integrator.or_else(|| match &problem.study {
-            fullmag_ir::StudyIR::TimeEvolution { .. } => Some(IntegratorChoice::Rk45),
+            fullmag_ir::StudyIR::TimeEvolution { .. } => Some(if is_llb {
+                IntegratorChoice::Heun
+            } else {
+                IntegratorChoice::Rk45
+            }),
             fullmag_ir::StudyIR::Relaxation { algorithm, .. } => algorithm.default_integrator(),
             fullmag_ir::StudyIR::Eigenmodes { .. } => Some(IntegratorChoice::Heun),
             fullmag_ir::StudyIR::FrequencyResponse { .. } => unreachable!(
@@ -537,18 +558,10 @@ pub(crate) fn planned_study_controls(
     };
 
     let fixed_timestep = uses_time_integrator
-        .then(|| {
-            dynamics.and_then(|dynamics| match dynamics {
-                fullmag_ir::DynamicsIR::Llg { fixed_timestep, .. } => *fixed_timestep,
-            })
-        })
+        .then(|| dynamics.and_then(fullmag_ir::DynamicsIR::fixed_timestep))
         .flatten();
 
-    let gyromagnetic_ratio = dynamics.map_or(2.211e5, |dynamics| match dynamics {
-        fullmag_ir::DynamicsIR::Llg {
-            gyromagnetic_ratio, ..
-        } => *gyromagnetic_ratio,
-    });
+    let gyromagnetic_ratio = dynamics.map_or(2.211e5, fullmag_ir::DynamicsIR::gyromagnetic_ratio);
 
     let relaxation = problem.study.relaxation().map(|control| {
         match resolved_backend {
@@ -591,17 +604,11 @@ pub(crate) fn planned_study_controls(
 
     let adaptive_timestep = uses_time_integrator
         .then(|| {
-            dynamics.and_then(|dynamics| match dynamics {
-                fullmag_ir::DynamicsIR::Llg {
-                    adaptive_timestep, ..
-                } => adaptive_timestep.clone(),
-            })
+            dynamics.and_then(|dynamics| dynamics.adaptive_timestep().cloned())
         })
         .flatten();
 
-    let field_refresh = dynamics.and_then(|dynamics| match dynamics {
-        fullmag_ir::DynamicsIR::Llg { field_refresh, .. } => field_refresh.clone(),
-    });
+    let field_refresh = dynamics.and_then(|dynamics| dynamics.field_refresh().cloned());
 
     // Validate adaptive/fixed exclusivity and integrator compatibility.
     if uses_time_integrator && adaptive_timestep.is_some() && fixed_timestep.is_some() {

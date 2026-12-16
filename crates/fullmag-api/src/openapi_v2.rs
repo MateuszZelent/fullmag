@@ -1064,6 +1064,9 @@ struct ApiDocPart7;
         crate::schemas::relaxation::StageMetricUnit,
         crate::schemas::authoring::SceneResource,
         crate::schemas::authoring::ThermalNoiseResource,
+        crate::schemas::authoring::StudyDynamicsResource,
+        crate::schemas::authoring::StrainThermodynamicLawResource,
+        crate::schemas::authoring::StudyThermodynamicsResource,
         crate::schemas::authoring::SceneMetadataResource,
         crate::schemas::authoring::SceneObjectResource,
         crate::schemas::authoring::SceneMaterialResource,
@@ -1438,6 +1441,7 @@ struct ApiDocPart10;
         crate::router_v2::handlers::analysis::spin_wave_response::get_spin_wave_gamma,
         crate::router_v2::handlers::analysis::spin_wave_response::get_dynamic_structure_factor,
         crate::router_v2::handlers::analysis::extensions::get_object_topological_charge,
+        crate::router_v2::handlers::analysis::extensions::post_mfm_lift_scan,
         crate::router_v2::handlers::analysis::mtj::get_mtj_iv_sweep,
         crate::router_v2::handlers::analysis::mtj::get_mtj_bias_current_sweep,
         crate::router_v2::handlers::analysis::mtj::get_mtj_rf_frequency_sweep,
@@ -1677,6 +1681,11 @@ struct ApiDocPart11;
         crate::schemas::analysis_extensions::TopologicalChargeMethodDescriptor,
         crate::schemas::analysis_extensions::TopologicalChargeWarning,
         crate::schemas::analysis_extensions::TopologicalChargeResourceV2,
+        crate::schemas::analysis_extensions::MfmTipSpecResource,
+        crate::schemas::analysis_extensions::MfmAirboxCrossCheckResource,
+        crate::schemas::analysis_extensions::MfmLiftScanStatus,
+        crate::schemas::analysis_extensions::MfmLiftScanRequest,
+        crate::schemas::analysis_extensions::MfmLiftScanResource,
     ))
 )]
 struct ApiDocPart12;
@@ -1712,11 +1721,25 @@ fn openapi_json_on_large_stack() -> Value {
         ["exclusiveMinimum"] = json!(0.0);
     doc["components"]["schemas"]["ThermalNoiseResource"]["properties"]["seed"]
         ["pattern"] = json!("^[1-9][0-9]{0,19}$");
-    // Keep extensible study metadata while exposing the lossless thermal contract.
+    // Keep extensible study metadata while exposing the lossless thermal, LLB dynamics, and thermodynamics contracts.
     doc["components"]["schemas"]["SceneResource"]["properties"]["study"]
         ["properties"]["thermal_noise"] = json!({
             "anyOf": [
                 {"$ref": "#/components/schemas/ThermalNoiseResource"},
+                {"type": "null"}
+            ]
+        });
+    doc["components"]["schemas"]["SceneResource"]["properties"]["study"]
+        ["properties"]["dynamics"] = json!({
+            "anyOf": [
+                {"$ref": "#/components/schemas/StudyDynamicsResource"},
+                {"type": "null"}
+            ]
+        });
+    doc["components"]["schemas"]["SceneResource"]["properties"]["study"]
+        ["properties"]["thermodynamics"] = json!({
+            "anyOf": [
+                {"$ref": "#/components/schemas/StudyThermodynamicsResource"},
                 {"type": "null"}
             ]
         });
@@ -2488,6 +2511,48 @@ mod tests {
         let seed = &schemas["ThermalNoiseResource"]["properties"]["seed"];
         assert!(seed.to_string().contains("string"));
         assert!(!seed.to_string().contains("integer"));
+    }
+
+    #[test]
+    fn openapi_exposes_vdw_llb_thermodynamics_and_mfm_lift_scan() {
+        let document = openapi_json();
+        let schemas = &document["components"]["schemas"];
+        let study = &schemas["SceneResource"]["properties"]["study"];
+        assert_eq!(
+            study["properties"]["dynamics"]["anyOf"][0]["$ref"],
+            "#/components/schemas/StudyDynamicsResource"
+        );
+        assert_eq!(
+            study["properties"]["thermodynamics"]["anyOf"][0]["$ref"],
+            "#/components/schemas/StudyThermodynamicsResource"
+        );
+        let mat_props = &schemas["MaterialPropertiesResource"]["properties"];
+        assert!(mat_props.get("A_perp").is_some(), "MaterialPropertiesResource must expose A_perp");
+        assert!(mat_props.get("Tc").is_some(), "MaterialPropertiesResource must expose Tc");
+        let mat_patch_props = &schemas["MaterialPropertiesPatchRequest"]["properties"];
+        assert!(mat_patch_props.get("A_perp").is_some());
+        assert!(mat_patch_props.get("Tc").is_some());
+        let mfm_path = &document["paths"]["/v2/sessions/current/analysis/extensions/mfm-lift-scan"]["post"];
+        assert!(mfm_path.is_object(), "MFM lift-scan POST endpoint must be exposed in OpenAPI v2");
+        let mfm_schema = &schemas["MfmLiftScanResource"]["properties"];
+        for key in [
+            "scan_points_m",
+            "Hz_Apm",
+            "dHz_dz",
+            "d2Hz_dz2",
+            "dFz_dz",
+            "phase_rad",
+            "phase_deg",
+            "lift_m",
+            "top_surface_z_m",
+            "phase_peak_to_peak_deg",
+            "min_clearance_m",
+        ] {
+            assert!(
+                mfm_schema.get(key).is_some(),
+                "MfmLiftScanResource must expose '{key}'"
+            );
+        }
     }
 
     #[test]

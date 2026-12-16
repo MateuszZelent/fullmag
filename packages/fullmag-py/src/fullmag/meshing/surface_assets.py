@@ -32,6 +32,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
     rotation_matrix_from_quaternion,
 )
@@ -534,6 +535,17 @@ def _geometry_to_trimesh(
         )
     if isinstance(geometry, SinWaveguide):
         return _sin_waveguide_to_trimesh(
+            geometry,
+            trimesh,
+            sections=cylinder_sections,
+            surface_maximum_element_size=surface_maximum_element_size,
+            through_thickness_elements=through_thickness_elements,
+            through_thickness_distribution=through_thickness_distribution,
+            through_thickness_element_ratio=through_thickness_element_ratio,
+            through_thickness_symmetric=through_thickness_symmetric,
+        )
+    if isinstance(geometry, WrinkleShell):
+        return _wrinkle_shell_to_trimesh(
             geometry,
             trimesh,
             sections=cylinder_sections,
@@ -1282,6 +1294,103 @@ def _arch_waveguide_to_trimesh(
     )
     mesh.vertices *= scale
     return mesh
+
+
+def _wrinkle_shell_to_trimesh(
+    geometry: WrinkleShell,
+    trimesh: Any,
+    *,
+    sections: int,
+    surface_maximum_element_size: float | None = None,
+    through_thickness_elements: int | None = None,
+    through_thickness_distribution: str | None = None,
+    through_thickness_element_ratio: float | None = None,
+    through_thickness_symmetric: bool = False,
+) -> Any:
+    """Build a watertight normal-offset surface mesh for WrinkleShell preview/bounds."""
+    n_sections = max(17, int(sections))
+    n_width = 8 if geometry.uses_y_coordinate else 1
+    if (
+        surface_maximum_element_size is not None
+        and math.isfinite(float(surface_maximum_element_size))
+        and float(surface_maximum_element_size) > 0.0
+    ):
+        h_surface = float(surface_maximum_element_size)
+        n_sections = max(n_sections, int(math.ceil(float(geometry.width) / h_surface)) + 1)
+        n_width = max(n_width, int(math.ceil(float(geometry.period_y) / h_surface)))
+    n_layers = max(1, int(through_thickness_elements or 1))
+    layer_fractions = _through_thickness_layer_fractions(
+        n_layers,
+        distribution=through_thickness_distribution,
+        element_ratio=through_thickness_element_ratio,
+        symmetric=through_thickness_symmetric,
+    )
+    y_count = n_width + 1
+
+    def vid(section_index: int, layer_index: int, y_index: int) -> int:
+        return section_index * (n_layers + 1) * y_count + layer_index * y_count + y_index
+
+    xs = np.linspace(-0.5 * geometry.width, 0.5 * geometry.width, n_sections, dtype=np.float64)
+    ys = np.linspace(-0.5 * geometry.period_y, 0.5 * geometry.period_y, y_count, dtype=np.float64)
+    gx, gy = np.meshgrid(xs, ys, indexing="ij")
+    z0 = np.asarray(geometry.mid_surface_z(gx, gy), dtype=np.float64)
+    normals = np.asarray(geometry.surface_normal(gx, gy), dtype=np.float64)
+
+    vertices: list[tuple[float, float, float]] = []
+    for ix in range(n_sections):
+        for fraction in layer_fractions:
+            xi = (-0.5 + float(fraction)) * geometry.thickness
+            for iy in range(y_count):
+                px = float(gx[ix, iy] + xi * normals[ix, iy, 0])
+                py = float(gy[ix, iy] + xi * normals[ix, iy, 1])
+                pz = float(z0[ix, iy] + xi * normals[ix, iy, 2])
+                vertices.append((px, py, pz))
+
+    faces: list[tuple[int, int, int]] = []
+    for index in range(n_sections - 1):
+        for y_index in range(n_width):
+            a0 = vid(index, 0, y_index)
+            a1 = vid(index, 0, y_index + 1)
+            b0 = vid(index + 1, 0, y_index)
+            b1 = vid(index + 1, 0, y_index + 1)
+            faces.extend([(a0, a1, b1), (a0, b1, b0)])
+            top = n_layers
+            a_top0 = vid(index, top, y_index)
+            a_top1 = vid(index, top, y_index + 1)
+            b_top0 = vid(index + 1, top, y_index)
+            b_top1 = vid(index + 1, top, y_index + 1)
+            faces.extend([(a_top1, a_top0, b_top0), (a_top1, b_top0, b_top1)])
+        for layer_index in range(n_layers):
+            a_low_yp = vid(index, layer_index, n_width)
+            a_high_yp = vid(index, layer_index + 1, n_width)
+            b_low_yp = vid(index + 1, layer_index, n_width)
+            b_high_yp = vid(index + 1, layer_index + 1, n_width)
+            faces.extend([(a_low_yp, a_high_yp, b_high_yp), (a_low_yp, b_high_yp, b_low_yp)])
+            a_low_ym = vid(index, layer_index, 0)
+            a_high_ym = vid(index, layer_index + 1, 0)
+            b_low_ym = vid(index + 1, layer_index, 0)
+            b_high_ym = vid(index + 1, layer_index + 1, 0)
+            faces.extend([(a_high_ym, a_low_ym, b_low_ym), (a_high_ym, b_low_ym, b_high_ym)])
+
+    last_section = n_sections - 1
+    for layer_index in range(n_layers):
+        for y_index in range(n_width):
+            first_low0 = vid(0, layer_index, y_index)
+            first_low1 = vid(0, layer_index, y_index + 1)
+            first_high0 = vid(0, layer_index + 1, y_index)
+            first_high1 = vid(0, layer_index + 1, y_index + 1)
+            faces.extend([(first_low0, first_high1, first_low1), (first_low0, first_high0, first_high1)])
+            last_low0 = vid(last_section, layer_index, y_index)
+            last_low1 = vid(last_section, layer_index, y_index + 1)
+            last_high0 = vid(last_section, layer_index + 1, y_index)
+            last_high1 = vid(last_section, layer_index + 1, y_index + 1)
+            faces.extend([(last_low0, last_low1, last_high1), (last_low0, last_high1, last_high0)])
+
+    return trimesh.Trimesh(
+        vertices=np.asarray(vertices, dtype=np.float64),
+        faces=np.asarray(faces, dtype=np.int64),
+        process=True,
+    )
 
 
 def _through_thickness_layer_fractions(

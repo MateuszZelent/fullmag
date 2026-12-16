@@ -1538,24 +1538,13 @@ fn torque_display_mode(problem: &ProblemIR) -> Option<TorqueDisplayMode> {
     }
 
     let (gyromagnetic_ratio, pure_damping_rhs) = match &problem.study {
-        StudyIR::TimeEvolution { dynamics, .. } => (
-            match dynamics {
-                DynamicsIR::Llg {
-                    gyromagnetic_ratio, ..
-                } => *gyromagnetic_ratio,
-            },
-            false,
-        ),
+        StudyIR::TimeEvolution { dynamics, .. } => (dynamics.gyromagnetic_ratio(), false),
         StudyIR::Relaxation {
             dynamics,
             algorithm,
             ..
         } => (
-            match dynamics.as_ref()? {
-                DynamicsIR::Llg {
-                    gyromagnetic_ratio, ..
-                } => *gyromagnetic_ratio,
-            },
+            dynamics.as_ref()?.gyromagnetic_ratio(),
             *algorithm == RelaxationAlgorithmIR::LlgOverdamped,
         ),
         StudyIR::Eigenmodes { .. }
@@ -20381,6 +20370,10 @@ mod tests {
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             anisotropy_axis_field: None,
             ms_element_field: None,
@@ -20447,6 +20440,9 @@ mod tests {
             use_consistent_mass: None,
             mtj_interfaces: None,
             voronoi_realizations: Vec::new(),
+            exchange_normal_field: None,
+            allow_zero_ms: false,
+            llb: None,
         })
     }
 
@@ -20530,6 +20526,10 @@ mod tests {
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             anisotropy_axis_field: None,
             ms_element_field: None,
@@ -20596,6 +20596,9 @@ mod tests {
             use_consistent_mass: None,
             mtj_interfaces: None,
             voronoi_realizations: Vec::new(),
+            exchange_normal_field: None,
+            allow_zero_ms: false,
+            llb: None,
         })
     }
 
@@ -20731,6 +20734,7 @@ mod tests {
             acoustic_drives: Vec::new(),
             equilibrium_mechanical_state: None,
             physics_objects: Vec::new(),
+            thermodynamics: None,
         }
     }
 
@@ -22430,6 +22434,10 @@ mod tests {
             bulk_dmi: None,
             dind_field: None,
             dbulk_field: None,
+            exchange_stiffness_perp: None,
+            a_perp_field: None,
+            curie_temperature: None,
+            curie_temperature_field: None,
         }
     }
 

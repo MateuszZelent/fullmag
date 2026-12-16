@@ -1540,10 +1540,12 @@ MaterialPatchRequest = TypedDict(
 MaterialPropertiesPatchRequest = TypedDict(
     'MaterialPropertiesPatchRequest',
     {
+        'A_perp': 'Optional[NullableF64PatchValue]',
         'Aex': 'Optional[NullableF64PatchValue]',
         'Dbulk': 'Optional[NullableF64PatchValue]',
         'Dind': 'Optional[NullableF64PatchValue]',
         'Ms': 'Optional[NullableF64PatchValue]',
+        'Tc': 'Optional[NullableF64PatchValue]',
         'alpha': 'Optional[NullableF64PatchValue]',
         'anisotropy_reference': 'Optional[MaterialAnisotropyReference]',
         'b1_j_m3': 'Optional[NullableF64PatchValue]',
@@ -1580,10 +1582,12 @@ MaterialPropertiesPatchRequest = TypedDict(
 MaterialPropertiesResource = TypedDict(
     'MaterialPropertiesResource',
     {
+        'A_perp': 'Optional[float]',
         'Aex': 'Optional[float]',
         'Dbulk': 'Optional[float]',
         'Dind': 'Optional[float]',
         'Ms': 'Optional[float]',
+        'Tc': 'Optional[float]',
         'alpha': 'Optional[float]',
         'anisotropy_reference': 'Optional[MaterialAnisotropyReference]',
         'b1_j_m3': 'Optional[float]',
@@ -2472,7 +2476,7 @@ SceneMaterialParameterFieldVectorFunction = TypedDict(
     total=False,
 )
 
-SceneMaterialParameterName = Literal['ms', 'aex', 'alpha', 'ku1', 'ku2', 'anisotropy_axis', 'kc1', 'kc2', 'kc3', 'dind', 'dbulk', 'dmi_interface_normal']
+SceneMaterialParameterName = Literal['ms', 'aex', 'aex_perp', 'alpha', 'ku1', 'ku2', 'anisotropy_axis', 'kc1', 'kc2', 'kc3', 'dind', 'dbulk', 'dmi_interface_normal', 'tc']
 
 SceneMaterialParameterValue = Union[float, 'List[float]']
 
@@ -2506,10 +2510,12 @@ SceneMaterialSourceKind = Literal['builtin', 'custom', 'modified']
 SceneMaterialSourceProperties = TypedDict(
     'SceneMaterialSourceProperties',
     {
+        'A_perp': 'Optional[float]',
         'Aex': 'Optional[float]',
         'Dbulk': 'Optional[float]',
         'Dind': 'Optional[float]',
         'Ms': 'Optional[float]',
+        'Tc': 'Optional[float]',
         'alpha': 'Optional[float]',
         'anisotropy_reference': 'Optional[MaterialAnisotropyReference]',
         'b1_j_m3': 'Optional[float]',

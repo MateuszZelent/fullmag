@@ -317,8 +317,7 @@ fn public_fdm_gpu_m1_rejects_every_unqualified_extension_without_fallback() {
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut transient.study else {
         panic!("racetrack time evolution")
     };
-    let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-    *integrator = "coupled_imex_ark2".into();
+    *dynamics.integrator_mut() = "coupled_imex_ark2".into();
     cases.push((
         "M3 transient",
         transient,

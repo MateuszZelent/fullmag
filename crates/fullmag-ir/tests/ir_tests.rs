@@ -938,8 +938,7 @@ fn steady_spin_transport_round_trips_as_top_level_typed_ir() {
     let StudyIR::TimeEvolution { dynamics, .. } = &mut transient.study else {
         panic!("typed transport fixture must be time evolution")
     };
-    let DynamicsIR::Llg { integrator, .. } = dynamics;
-    *integrator = "coupled_imex_ark2".to_string();
+    *dynamics.integrator_mut() = "coupled_imex_ark2".to_string();
     transient
         .validate()
         .expect("transient M3 IR with the coupled integrator should validate semantically");
@@ -986,8 +985,7 @@ fn steady_spin_transport_round_trips_as_top_level_typed_ir() {
     let StudyIR::TimeEvolution { dynamics, .. } = &mut explicit_transient.study else {
         unreachable!()
     };
-    let DynamicsIR::Llg { integrator, .. } = dynamics;
-    *integrator = "rk45".to_string();
+    *dynamics.integrator_mut() = "rk45".to_string();
     assert!(explicit_transient
         .validate()
         .unwrap_err()
@@ -4684,8 +4682,7 @@ fn adaptive_validation_rejects_fixed_step_abm3() {
     let StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
         unreachable!()
     };
-    let DynamicsIR::Llg { integrator, .. } = dynamics;
-    *integrator = "abm3".to_string();
+    *dynamics.integrator_mut() = "abm3".to_string();
 
     let errors = ir
         .validate()
@@ -4752,10 +4749,7 @@ fn adaptive_validation_rejects_every_nonfinite_scalar() {
         let StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
             unreachable!()
         };
-        let DynamicsIR::Llg {
-            adaptive_timestep, ..
-        } = dynamics;
-        let adaptive = adaptive_timestep.as_mut().unwrap();
+        let adaptive = dynamics.adaptive_timestep_mut().as_mut().unwrap();
         match field {
             "atol" => adaptive.atol = f64::NAN,
             "rtol" => adaptive.rtol = f64::INFINITY,
@@ -4935,8 +4929,7 @@ fn coupled_imex_ark2_round_trips_as_canonical_llg_integrator() {
     let StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
         panic!("bootstrap example must use time evolution")
     };
-    let DynamicsIR::Llg { integrator, .. } = dynamics;
-    *integrator = "coupled_imex_ark2".to_string();
+    *dynamics.integrator_mut() = "coupled_imex_ark2".to_string();
 
     let encoded = serde_json::to_value(&ir).expect("ProblemIR serialization");
     assert_eq!(
@@ -4947,8 +4940,7 @@ fn coupled_imex_ark2_round_trips_as_canonical_llg_integrator() {
     let StudyIR::TimeEvolution { dynamics, .. } = decoded.study else {
         panic!("round-trip must preserve time evolution")
     };
-    let DynamicsIR::Llg { integrator, .. } = dynamics;
-    assert_eq!(integrator, "coupled_imex_ark2");
+    assert_eq!(dynamics.integrator(), "coupled_imex_ark2");
 }
 
 #[test]
@@ -5660,8 +5652,7 @@ fn frequency_response_round_trips_as_first_class_study() {
 fn frequency_response_does_not_validate_time_integrator_alias() {
     let mut ir = ProblemIR::bootstrap_example();
     let mut dynamics = ir.study.dynamics().clone();
-    let DynamicsIR::Llg { integrator, .. } = &mut dynamics;
-    *integrator = "not-used-by-direct-frequency-response".to_string();
+    *dynamics.integrator_mut() = "not-used-by-direct-frequency-response".to_string();
     ir.study = StudyIR::FrequencyResponse {
         dynamics,
         operator: EigenOperatorConfigIR {

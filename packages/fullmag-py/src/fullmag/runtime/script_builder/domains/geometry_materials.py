@@ -155,6 +155,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
     quaternion_from_euler_xyz_deg,
 )
@@ -2777,6 +2778,43 @@ def render_geometry_spec(
         else:
             expr = f"fm.PolygonPrism({base_args})"
 
+    elif norm_kind in {"wrinkleshell", "wrinkle_shell"}:
+        width = _finite_number(params.get("width"))
+        period_y = _finite_number(params.get("period_y"))
+        thickness = _finite_number(params.get("thickness"))
+        profile_expr = params.get("profile_expr") or params.get("profile")
+        if (
+            width is None
+            or period_y is None
+            or thickness is None
+            or not isinstance(profile_expr, str)
+            or not profile_expr.strip()
+        ):
+            raise _err(
+                "WrinkleShell geometry requires finite width, period_y, thickness, and profile_expr.",
+                f"WrinkleShell geometry for object {effective_name!r} requires valid dimensions and profile_expr",
+            )
+        membrane_strain = _finite_number(params.get("membrane_strain", 0.0))
+        c13_over_c33 = _finite_number(params.get("c13_over_c33", 0.25))
+        z0_val = _finite_number(params.get("z0", 0.0))
+        if membrane_strain is None or c13_over_c33 is None or z0_val is None:
+            raise _err(
+                "WrinkleShell geometry requires finite membrane_strain, c13_over_c33, and z0.",
+                f"WrinkleShell geometry for object {effective_name!r} has non-finite scalar parameter",
+            )
+        base_args = (
+            f"width={_py_float_roundtrip(width)}, period_y={_py_float_roundtrip(period_y)}, "
+            f"thickness={_py_float_roundtrip(thickness)}, profile={_py_repr(profile_expr)}, "
+            f"membrane_strain={_py_float_roundtrip(membrane_strain)}, "
+            f"c13_over_c33={_py_float_roundtrip(c13_over_c33)}, z0={_py_float_roundtrip(z0_val)}"
+        )
+        if mode == "override":
+            expr = f"fm.WrinkleShell({base_args}, name={_py_repr(effective_name)})"
+        elif mode == "shape":
+            expr = f"fm.WrinkleShell({base_args})"
+        else:
+            expr = f"fm.WrinkleShell({base_args}{name_kw})"
+
     elif norm_kind in {"archwaveguide", "arch_waveguide"}:
         length = _finite_number(params.get("length"))
         width = _finite_number(params.get("width"))
@@ -3292,6 +3330,17 @@ def _geometry_object_to_spec(
             "phase": geometry.phase,
             "z0": geometry.z0,
             **_opt_name(geometry.name, "sin_waveguide"),
+        }
+    if isinstance(geometry, WrinkleShell):
+        return "WrinkleShell", {
+            "width": geometry.width,
+            "period_y": geometry.period_y,
+            "thickness": geometry.thickness,
+            "profile_expr": geometry.profile_expr,
+            "membrane_strain": geometry.membrane_strain,
+            "c13_over_c33": geometry.c13_over_c33,
+            "z0": geometry.z0,
+            **_opt_name(geometry.name, "wrinkle_shell"),
         }
     if isinstance(geometry, Ellipsoid):
         return "Ellipsoid", {

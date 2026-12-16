@@ -12,6 +12,7 @@ from fullmag.model.geometry import (
     CPWAntennaLayout,
     MicrostripAntennaLayout,
     SinWaveguide,
+    WrinkleShell,
 )
 
 
@@ -126,6 +127,104 @@ def add_sin_waveguide_to_occ(
         wires.append(gmsh.model.occ.addWire(lines))
 
     return list(gmsh.model.occ.addThruSections(wires, makeSolid=True, makeRuled=True))
+
+
+def add_wrinkle_shell_to_occ(
+    gmsh: Any,
+    geometry: WrinkleShell,
+    *,
+    scale: float = 1.0,
+    sections_x: int = 65,
+    sections_y: int = 17,
+) -> list[tuple[int, int]]:
+    """Create a constant normal-thickness WrinkleShell OCC solid.
+
+    For 1D ridges ``z = z0 + f(x)`` (invariant along ``y``), builds a smooth
+    B-spline normal-offset planar cross-section at ``y = -period_y/2`` and
+    extrudes strictly along ``+y`` by ``period_y``. This guarantees identical
+    planar end caps on ``y = +/- period_y/2`` for conformal periodic meshing.
+    """
+    width = geometry.width * scale
+    period_y = geometry.period_y * scale
+    thickness = geometry.thickness * scale
+    z0_scaled = geometry.z0 * scale
+    half_w = 0.5 * width
+    half_py = 0.5 * period_y
+    half_h = 0.5 * thickness
+
+    n_x = max(9, int(sections_x))
+    xs = np.linspace(-0.5 * geometry.width, 0.5 * geometry.width, n_x, dtype=np.float64)
+
+    if not geometry.uses_y_coordinate:
+        zs = np.asarray(geometry.mid_surface_z(xs, 0.0), dtype=np.float64)
+        if float(np.max(np.abs(zs - geometry.z0))) <= max(geometry.thickness, geometry.width, 1.0) * 1.0e-15:
+            tag = gmsh.model.occ.addBox(
+                -half_w,
+                -half_py,
+                z0_scaled - half_h,
+                width,
+                period_y,
+                thickness,
+            )
+            return [(3, tag)]
+
+        normals = np.asarray(geometry.surface_normal(xs, 0.0), dtype=np.float64)
+        nx_arr = normals[:, 0]
+        nz_arr = normals[:, 2]
+        h_half_phys = 0.5 * geometry.thickness
+        x_top = (xs + h_half_phys * nx_arr) * scale
+        z_top = (zs + h_half_phys * nz_arr) * scale
+        x_bot = (xs - h_half_phys * nx_arr) * scale
+        z_bot = (zs - h_half_phys * nz_arr) * scale
+
+        y_start = -half_py
+        top_pts = [
+            gmsh.model.occ.addPoint(float(x_top[i]), y_start, float(z_top[i]))
+            for i in range(n_x)
+        ]
+        bot_pts = [
+            gmsh.model.occ.addPoint(float(x_bot[i]), y_start, float(z_bot[i]))
+            for i in range(n_x)
+        ]
+        c_top = gmsh.model.occ.addBSpline(top_pts)
+        c_right = gmsh.model.occ.addLine(top_pts[-1], bot_pts[-1])
+        c_bot = gmsh.model.occ.addBSpline(list(reversed(bot_pts)))
+        c_left = gmsh.model.occ.addLine(bot_pts[0], top_pts[0])
+        wire = gmsh.model.occ.addWire([c_top, c_right, c_bot, c_left])
+        face = gmsh.model.occ.addPlaneSurface([wire])
+        extruded = gmsh.model.occ.extrude([(2, face)], 0.0, period_y, 0.0)
+        return [(int(dim), int(tag)) for dim, tag in extruded if int(dim) == 3]
+
+    # General 2D profile z(x, y): loft smooth normal-offset cross-sections along y
+    n_y = max(5, int(sections_y))
+    ys = np.linspace(-0.5 * geometry.period_y, 0.5 * geometry.period_y, n_y, dtype=np.float64)
+    h_half_phys = 0.5 * geometry.thickness
+    wires: list[int] = []
+    for y_val in ys:
+        y_arr = np.full_like(xs, float(y_val))
+        zs = np.asarray(geometry.mid_surface_z(xs, y_arr), dtype=np.float64)
+        normals = np.asarray(geometry.surface_normal(xs, y_arr), dtype=np.float64)
+        x_top = (xs + h_half_phys * normals[:, 0]) * scale
+        y_top = (y_arr + h_half_phys * normals[:, 1]) * scale
+        z_top = (zs + h_half_phys * normals[:, 2]) * scale
+        x_bot = (xs - h_half_phys * normals[:, 0]) * scale
+        y_bot = (y_arr - h_half_phys * normals[:, 1]) * scale
+        z_bot = (zs - h_half_phys * normals[:, 2]) * scale
+
+        top_pts = [
+            gmsh.model.occ.addPoint(float(x_top[i]), float(y_top[i]), float(z_top[i]))
+            for i in range(n_x)
+        ]
+        bot_pts = [
+            gmsh.model.occ.addPoint(float(x_bot[i]), float(y_bot[i]), float(z_bot[i]))
+            for i in range(n_x)
+        ]
+        c_top = gmsh.model.occ.addBSpline(top_pts)
+        c_right = gmsh.model.occ.addLine(top_pts[-1], bot_pts[-1])
+        c_bot = gmsh.model.occ.addBSpline(list(reversed(bot_pts)))
+        c_left = gmsh.model.occ.addLine(bot_pts[0], top_pts[0])
+        wires.append(gmsh.model.occ.addWire([c_top, c_right, c_bot, c_left]))
+    return list(gmsh.model.occ.addThruSections(wires, makeSolid=True, makeRuled=False))
 
 
 def add_antenna_layout_to_occ(

@@ -569,6 +569,22 @@ pub struct ScriptBuilderMaterialState {
     pub ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "Aex")]
     pub aex: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "A_perp",
+        alias = "exchange_stiffness_perp",
+        alias = "aex_perp"
+    )]
+    pub a_perp: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "Tc",
+        alias = "curie_temperature",
+        alias = "tc"
+    )]
+    pub tc: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "Dind")]
@@ -647,6 +663,8 @@ impl ScriptBuilderMaterialState {
     pub fn has_magnetic_fields(&self) -> bool {
         self.ms.is_some()
             || self.aex.is_some()
+            || self.a_perp.is_some()
+            || self.tc.is_some()
             || self.alpha.is_some()
             || self.dind.is_some()
             || self.dbulk.is_some()
@@ -695,6 +713,8 @@ impl ScriptBuilderMaterialState {
         crate::SceneMaterialSourceProperties {
             ms: self.ms,
             aex: self.aex,
+            a_perp: self.a_perp,
+            tc: self.tc,
             alpha: self.alpha,
             dind: self.dind,
             dbulk: self.dbulk,
@@ -733,6 +753,8 @@ impl ScriptBuilderMaterialState {
         Self {
             ms: props.ms,
             aex: props.aex,
+            a_perp: props.a_perp,
+            tc: props.tc,
             alpha: props.alpha,
             dind: props.dind,
             dbulk: props.dbulk,
@@ -1455,6 +1477,10 @@ pub struct ScriptBuilderState {
     pub external_field: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_noise: Option<ScriptBuilderThermalNoiseState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamics: Option<crate::SceneStudyDynamicsState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermodynamics: Option<crate::SceneStudyThermodynamicsState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated_interfacial_dmi: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1164,6 +1164,41 @@ pub struct FdmPlanIR {
     /// Voronoi granular realization provenance for this plan.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voronoi_realizations: Vec<crate::VoronoiRealizationProvenanceIR>,
+    /// True when paramagnetic subdomain masking (Ms_i == 0.0) is permitted.
+    #[serde(default, skip_serializing_if = "plan_flag_is_false")]
+    pub allow_zero_ms: bool,
+    /// Resolved singularity-free Brillouin-Landau LLB dynamics plan (R^3 unprojected state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llb: Option<ResolvedLlbPlanIR>,
+    /// Monotonicity diagnostic for 18-neighbor curvilinear vdW anisotropic exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vdw_exchange_monotonicity: Option<FdmVdwExchangeMonotonicityIR>,
+}
+
+/// Resolved singularity-free Brillouin-Landau LLB execution parameters.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedLlbPlanIR {
+    pub temperature_k: f64,
+    pub spin_s: f64,
+    pub lambda_damp: f64,
+    pub mu_at: f64,
+    pub stochastic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_seed: Option<u64>,
+    pub m_reg: f64,
+    /// Scalar fallback Curie temperature Tc [K].
+    pub curie_temperature_k: f64,
+    /// Optional per-node (FEM) or per-cell (FDM) spatial Curie temperature Tc(r) [K].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curie_temperature_field: Option<Vec<f64>>,
+}
+
+/// Monotonicity diagnostic for 18-neighbor curvilinear vdW anisotropic exchange in FDM.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FdmVdwExchangeMonotonicityIR {
+    pub min_axial_margin: f64,
+    pub monotonic_all_nonnegative: bool,
+    pub violating_cell_count: usize,
 }
 
 fn default_true_plan() -> bool {
@@ -1561,6 +1596,12 @@ impl FdmPlanIR {
             || self.material.ku2_field.is_some()
             || self.material.anisotropy_axis_field.is_some()
             || self.material.dmi_vector_field.is_some()
+            || self.material.exchange_stiffness_perp.is_some()
+            || self.material.a_perp_field.is_some()
+            || self.material.exchange_normal_field.is_some()
+            || self.material.curie_temperature_field.is_some()
+            || self.llb.is_some()
+            || self.allow_zero_ms
             || non_z_dmi_normal
             || self.material.exchange_face_x_plus.is_some()
             || self.material.exchange_face_y_plus.is_some()
@@ -1568,7 +1609,8 @@ impl FdmPlanIR {
         let owner = if spatial_anisotropy_or_faces && self.precision != ExecutionPrecision::Double {
             Some("spatial_material_requires_fp64")
         } else if !cellwise_ms_or_alpha {
-            (has_dmi && variable_exchange).then_some("dmi_variable_exchange")
+            (has_dmi && variable_exchange && self.precision != ExecutionPrecision::Double)
+                .then_some("dmi_variable_exchange")
         } else if self
             .boundary_correction
             .as_deref()
@@ -1581,7 +1623,7 @@ impl FdmPlanIR {
             || !self.fdm_gpu_charge_transports.is_empty()
         {
             Some("spin_torque")
-        } else if has_dmi && variable_exchange {
+        } else if has_dmi && variable_exchange && self.precision != ExecutionPrecision::Double {
             Some("dmi_variable_exchange")
         } else if self.rotated_interfacial_dmi.is_some()
             && variable_ms
@@ -1634,11 +1676,15 @@ pub struct FdmMaterialIR {
     pub name: String,
     pub saturation_magnetisation: f64,
     pub exchange_stiffness: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_stiffness_perp: Option<f64>,
     pub damping: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ms_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a_field: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a_perp_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1647,10 +1693,17 @@ pub struct FdmMaterialIR {
     pub ku2_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anisotropy_axis_field: Option<Vec<[f64; 3]>>,
+    /// Per-cell vdW layer-normal unit vector field for curvilinear anisotropic exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_normal_field: Option<Vec<[f64; 3]>>,
     /// Per-cell interfacial DMI vector field `d_i = D_i * n_hat_i` [J/m²] for
     /// curvilinear or non-uniform interfacial DMI in the Bond-Moriya operator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dmi_vector_field: Option<Vec<[f64; 3]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curie_temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curie_temperature_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange_face_x_plus: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1983,6 +2036,9 @@ pub struct FemPlanIR {
     /// `material.anisotropy_axis` as a uniform axis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anisotropy_axis_field: Option<Vec<[f64; 3]>>,
+    /// Per-node vdW layer-normal unit vector field for curvilinear anisotropic exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_normal_field: Option<Vec<[f64; 3]>>,
     /// FEM-only discontinuous per-element saturation magnetization coefficients [A/m].
     /// Used for conformal authored regions that share one magnetization field but need
     /// sharp material jumps across domain markers.
@@ -2157,6 +2213,12 @@ pub struct FemPlanIR {
     /// Voronoi granular realization provenance for this plan.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voronoi_realizations: Vec<crate::VoronoiRealizationProvenanceIR>,
+    /// True when paramagnetic subdomain masking (Ms_i == 0.0) is permitted.
+    #[serde(default, skip_serializing_if = "plan_flag_is_false")]
+    pub allow_zero_ms: bool,
+    /// Resolved singularity-free Brillouin-Landau LLB dynamics plan (R^3 unprojected state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llb: Option<ResolvedLlbPlanIR>,
 }
 
 /// Empty, non-executable FEM plan scaffold for programmatic builders.
@@ -2180,6 +2242,7 @@ impl Default for FemPlanIR {
             frozen_spins: None,
             material: MaterialIR::default(),
             anisotropy_axis_field: None,
+            exchange_normal_field: None,
             ms_element_field: None,
             a_element_field: None,
             region_materials: Vec::new(),
@@ -2244,6 +2307,8 @@ impl Default for FemPlanIR {
             use_consistent_mass: None,
             mtj_interfaces: None,
             voronoi_realizations: Vec::new(),
+            allow_zero_ms: false,
+            llb: None,
         }
     }
 }
@@ -3618,6 +3683,9 @@ mod tests {
         let mut plan = FdmPlanIR::default();
         plan.material.a_field = Some(vec![13e-12; 4]);
         plan.interfacial_dmi = Some(1e-3);
+        plan.precision = ExecutionPrecision::Double;
+        assert_eq!(plan.cuda_heterogeneous_material_error(), None);
+        plan.precision = ExecutionPrecision::Single;
         assert!(owner(&plan).starts_with("fdm_cuda_heterogeneous_material_unsupported:dmi_variable_exchange"));
     }
 
