@@ -332,6 +332,15 @@ import {
   PLATFORM_MICROLAB_POOLS_PATH,
   PLATFORM_MICROLAB_POOL_DETAIL_PATH,
   PLATFORM_MICROLAB_POOL_CONTROL_PATH,
+  PLATFORM_MICROLAB_REMOTE_ENGINE_CATALOG_PATH,
+  PLATFORM_MICROLAB_REMOTE_ENGINE_STATE_PATH,
+  PLATFORM_MICROLAB_REMOTE_ENGINE_POLICY_PATH,
+  PLATFORM_MICROLAB_REMOTE_ENGINE_RESERVATIONS_PATH,
+  PLATFORM_MICROLAB_REMOTE_ENGINE_RESERVATION_CONTROL_PATH,
+  PLATFORM_MICROLAB_REMOTE_ENGINE_PLAN_PATH,
+  PLATFORM_MICROLAB_REMOTE_ENGINE_RUNS_PATH,
+  PLATFORM_MICROLAB_REMOTE_ENGINE_RUN_DETAIL_PATH,
+  PLATFORM_MICROLAB_REMOTE_ENGINE_RUN_CONTROL_PATH,
   PLATFORM_COMPUTE_NODE_POLICY_PATH,
   PLATFORM_HEALTH_PATH,
   PLATFORM_INSTANCES_PATH,
@@ -403,6 +412,9 @@ import type {
   MicroLabLoginResource, MicroLabIdentityResource, MicroLabWorkspaceResource,
   MicroLabCommand, MicroLabQueueReply, MicroLabChunkRequest,
   MicroLabCreatePoolRequest, MicroLabListPoolsResource, MicroLabPoolControlAction, MicroLabPoolDetail,
+  ComputeStageRoutingCatalog, CreateHybridRunRequest, CreateReservationRequest,
+  HybridExecutionPlan, HybridRunControlAction, HybridRunDetail, PlanDagRequest,
+  RemoteEnginePolicy, RemoteEngineStateResource, ReservationControlRequest, ReservedEngineLease,
   ComputeNodePolicyResource,
   ComputeNodePolicyUpdateRequest,
   PublishExecutionProfileRequest, PublishExecutionProfileResource,
@@ -2323,6 +2335,193 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<MicroLabPoolDetail>(result);
+    },
+    remoteEngine: {
+      catalog: async (signal?: AbortSignal): Promise<ComputeStageRoutingCatalog> => {
+        const result = await this.transport.GET(PLATFORM_MICROLAB_REMOTE_ENGINE_CATALOG_PATH, {
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never);
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<ComputeStageRoutingCatalog>(result);
+      },
+      state: async (
+        handle?: string,
+        signal?: AbortSignal,
+      ): Promise<RemoteEngineStateResource> => {
+        const useHandle =
+          microLabModule.getSnapshot() && typeof handle === "string" && handle.length > 0;
+        const result = await this.transport.GET(PLATFORM_MICROLAB_REMOTE_ENGINE_STATE_PATH, {
+          ...(useHandle
+            ? { params: { header: { "x-fullmag-microlab-session": handle } } }
+            : {}),
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never);
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<RemoteEngineStateResource>(result);
+      },
+      updatePolicy: async (
+        policy: RemoteEnginePolicy,
+        handle?: string,
+        signal?: AbortSignal,
+      ): Promise<RemoteEngineStateResource> => {
+        if (
+          policy.pcss_defaults.requested_device === "gpu" &&
+          policy.pcss_defaults.partition !== "proxima"
+        ) {
+          throw new ControlRoomApiError(
+            "Forced GPU execution requires the 'proxima' GPU partition. CPU-only partitions cannot satisfy GPU requests.",
+            400,
+            null,
+            "microlab_gpu_partition_required",
+          );
+        }
+        const useHandle =
+          microLabModule.getSnapshot() && typeof handle === "string" && handle.length > 0;
+        const result = await this.transport.PUT(PLATFORM_MICROLAB_REMOTE_ENGINE_POLICY_PATH, {
+          body: policy as never,
+          ...(useHandle
+            ? { params: { header: { "x-fullmag-microlab-session": handle } } }
+            : {}),
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never);
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<RemoteEngineStateResource>(result);
+      },
+      createReservation: async (
+        handle: string,
+        body: CreateReservationRequest,
+        signal?: AbortSignal,
+      ): Promise<ReservedEngineLease> => {
+        this.requireMicroLabTarget();
+        if (body.requested_device === "gpu" && body.partition !== "proxima") {
+          throw new ControlRoomApiError(
+            "Forced GPU execution requires the 'proxima' GPU partition.",
+            400,
+            null,
+            "microlab_gpu_partition_required",
+          );
+        }
+        const result = await this.transport.POST(
+          PLATFORM_MICROLAB_REMOTE_ENGINE_RESERVATIONS_PATH,
+          {
+            body: body as never,
+            params: { header: { "x-fullmag-microlab-session": handle } },
+            cache: "no-store",
+            redirect: "error",
+            signal,
+          } as never,
+        );
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<ReservedEngineLease>(result);
+      },
+      controlReservation: async (
+        handle: string,
+        reservationId: string,
+        body: ReservationControlRequest,
+        signal?: AbortSignal,
+      ): Promise<ReservedEngineLease> => {
+        this.requireMicroLabTarget();
+        const result = await this.transport.POST(
+          PLATFORM_MICROLAB_REMOTE_ENGINE_RESERVATION_CONTROL_PATH,
+          {
+            body: body as never,
+            params: {
+              path: { reservation_id: reservationId },
+              header: { "x-fullmag-microlab-session": handle },
+            },
+            cache: "no-store",
+            redirect: "error",
+            signal,
+          } as never,
+        );
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<ReservedEngineLease>(result);
+      },
+      planDag: async (
+        body: PlanDagRequest,
+        handle?: string,
+        signal?: AbortSignal,
+      ): Promise<HybridExecutionPlan> => {
+        const useHandle =
+          microLabModule.getSnapshot() && typeof handle === "string" && handle.length > 0;
+        const result = await this.transport.POST(PLATFORM_MICROLAB_REMOTE_ENGINE_PLAN_PATH, {
+          body: body as never,
+          ...(useHandle
+            ? { params: { header: { "x-fullmag-microlab-session": handle } } }
+            : {}),
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never);
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<HybridExecutionPlan>(result);
+      },
+      createRun: async (
+        handle: string,
+        body: CreateHybridRunRequest,
+        signal?: AbortSignal,
+      ): Promise<HybridRunDetail> => {
+        this.requireMicroLabTarget();
+        const result = await this.transport.POST(PLATFORM_MICROLAB_REMOTE_ENGINE_RUNS_PATH, {
+          body: body as never,
+          params: { header: { "x-fullmag-microlab-session": handle } },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        } as never);
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<HybridRunDetail>(result);
+      },
+      getRun: async (
+        handle: string,
+        runId: string,
+        signal?: AbortSignal,
+      ): Promise<HybridRunDetail> => {
+        this.requireMicroLabTarget();
+        const result = await this.transport.GET(
+          PLATFORM_MICROLAB_REMOTE_ENGINE_RUN_DETAIL_PATH,
+          {
+            params: {
+              path: { run_id: runId },
+              header: { "x-fullmag-microlab-session": handle },
+            },
+            cache: "no-store",
+            redirect: "error",
+            signal,
+          } as never,
+        );
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<HybridRunDetail>(result);
+      },
+      controlRun: async (
+        handle: string,
+        runId: string,
+        action: HybridRunControlAction,
+        signal?: AbortSignal,
+      ): Promise<HybridRunDetail> => {
+        this.requireMicroLabTarget();
+        const result = await this.transport.POST(
+          PLATFORM_MICROLAB_REMOTE_ENGINE_RUN_CONTROL_PATH,
+          {
+            body: { action } as never,
+            params: {
+              path: { run_id: runId },
+              header: { "x-fullmag-microlab-session": handle },
+            },
+            cache: "no-store",
+            redirect: "error",
+            signal,
+          } as never,
+        );
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<HybridRunDetail>(result);
+      },
     },
   };
 

@@ -1,0 +1,53 @@
+{
+  "post": {
+    "tags": ["platform"],
+    "operationId": "platform_control_microlab_remote_engine_run",
+    "summary": "Cancel a running hybrid multi-stage run or resume from the first failed stage using saved checkpoints",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      {
+        "name": "run_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action"],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["cancel", "resume_from_failed_stage"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "200": {
+        "description": "Updated hybrid run detail",
+        "content": { "application/json": { "schema": { "type": "object" } } }
+      },
+      "401": {
+        "description": "Missing or expired MicroLab session",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "404": {
+        "description": "Hybrid run not found",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

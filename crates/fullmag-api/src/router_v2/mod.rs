@@ -24,6 +24,7 @@ use crate::types::{AppState, EigenModeQuery};
 
 pub fn build_v2_router() -> Router<Arc<AppState>> {
     let mut router = Router::new();
+    router = router.merge(build_microlab_routes());
     router = router.merge(build_platform_and_fs_routes());
     router = router.merge(build_session_and_model_core_routes());
     router = router.merge(build_analysis_postprocessing_routes());
@@ -54,9 +55,9 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
         ))
 }
 
-fn build_platform_and_fs_routes() -> Router<Arc<AppState>> {
+#[inline(never)]
+fn build_microlab_routes() -> Router<Arc<AppState>> {
     let microlab = handlers::platform::microlab::routes::<Arc<AppState>>();
-
     Router::new()
         .route("/v2/platform/microlab/session", microlab.session)
         .route("/v2/platform/microlab/device", microlab.device)
@@ -69,6 +70,47 @@ fn build_platform_and_fs_routes() -> Router<Arc<AppState>> {
             "/v2/platform/microlab/pools/:pool_id/control",
             microlab.pool_control,
         )
+        .route(
+            "/v2/platform/microlab/remote-engine/catalog",
+            microlab.remote_engine_catalog,
+        )
+        .route(
+            "/v2/platform/microlab/remote-engine/state",
+            microlab.remote_engine_state,
+        )
+        .route(
+            "/v2/platform/microlab/remote-engine/policy",
+            microlab.remote_engine_policy,
+        )
+        .route(
+            "/v2/platform/microlab/remote-engine/reservations",
+            microlab.remote_engine_reservations,
+        )
+        .route(
+            "/v2/platform/microlab/remote-engine/reservations/:reservation_id/control",
+            microlab.remote_engine_reservation_control,
+        )
+        .route(
+            "/v2/platform/microlab/remote-engine/plan",
+            microlab.remote_engine_plan,
+        )
+        .route(
+            "/v2/platform/microlab/remote-engine/runs",
+            microlab.remote_engine_runs,
+        )
+        .route(
+            "/v2/platform/microlab/remote-engine/runs/:run_id",
+            microlab.remote_engine_run_detail,
+        )
+        .route(
+            "/v2/platform/microlab/remote-engine/runs/:run_id/control",
+            microlab.remote_engine_run_control,
+        )
+}
+
+#[inline(never)]
+fn build_platform_and_fs_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route("/v2/platform/health", get(handlers::platform::get_health))
         .route(
             "/v2/platform/public-context",

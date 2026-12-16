@@ -70845,6 +70845,2012 @@
         ]
       }
     },
+    "/v2/platform/microlab/remote-engine/catalog": {
+      "get": {
+        "operationId": "platform_get_platform_microlab_remote_engine_catalog",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "compute_stages": {
+                      "items": {
+                        "properties": {
+                          "description": {
+                            "type": "string"
+                          },
+                          "display_name": {
+                            "type": "string"
+                          },
+                          "group_id": {
+                            "enum": [
+                              "domain_mesh_aux",
+                              "equilibrium_time",
+                              "spectral_modal_nonlinear",
+                              "sweeps_macro"
+                            ],
+                            "type": "string"
+                          },
+                          "handoff_artifacts": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "recommended_hybrid_target": {
+                            "enum": [
+                              "local",
+                              "pcss_reserved",
+                              "pcss_per_compute"
+                            ],
+                            "type": "string"
+                          },
+                          "sequential_only": {
+                            "type": "boolean"
+                          },
+                          "stage_kind": {
+                            "type": "string"
+                          },
+                          "supports_pool": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "stage_kind",
+                          "display_name",
+                          "group_id",
+                          "supports_pool",
+                          "sequential_only",
+                          "recommended_hybrid_target",
+                          "description",
+                          "handoff_artifacts"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "groups": {
+                      "items": {
+                        "properties": {
+                          "description": {
+                            "type": "string"
+                          },
+                          "group_id": {
+                            "enum": [
+                              "domain_mesh_aux",
+                              "equilibrium_time",
+                              "spectral_modal_nonlinear",
+                              "sweeps_macro"
+                            ],
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "group_id",
+                          "label",
+                          "description"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "max_reserved_minutes": {
+                      "type": "integer"
+                    },
+                    "min_reserved_minutes": {
+                      "type": "integer"
+                    },
+                    "pipeline_input_nodes": {
+                      "items": {
+                        "properties": {
+                          "display_name": {
+                            "type": "string"
+                          },
+                          "role": {
+                            "type": "string"
+                          },
+                          "stage_kind": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "stage_kind",
+                          "display_name",
+                          "role"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "reserved_duration_presets_minutes": {
+                      "items": {
+                        "maximum": 10080,
+                        "minimum": 30,
+                        "type": "integer"
+                      },
+                      "type": "array"
+                    },
+                    "schema_version": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "schema_version",
+                    "groups",
+                    "compute_stages",
+                    "pipeline_input_nodes",
+                    "reserved_duration_presets_minutes",
+                    "min_reserved_minutes",
+                    "max_reserved_minutes"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Canonical compute stage routing catalog"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Return the canonical 19-stage compute routing catalog and 14 pipeline input configuration node kinds",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/remote-engine/plan": {
+      "post": {
+        "operationId": "platform_post_platform_microlab_remote_engine_plan",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "reservation_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "stages": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "estimated_output_bytes": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "input_asset_sha256s": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "label": {
+                          "type": "string"
+                        },
+                        "stage_id": {
+                          "type": "string"
+                        },
+                        "stage_kind": {
+                          "type": "string"
+                        },
+                        "sweep_points": {
+                          "maximum": 10000,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "target_override": {
+                          "enum": [
+                            "local",
+                            "pcss_reserved",
+                            "pcss_per_compute"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "stage_id",
+                        "label",
+                        "stage_kind"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 128,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "workspace_project_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "stages"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "blockers": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "cache_saved_bytes": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "handoffs": {
+                      "items": {
+                        "properties": {
+                          "artifacts": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "direction": {
+                            "enum": [
+                              "local_to_local",
+                              "local_to_remote",
+                              "remote_to_remote_same_worker",
+                              "remote_to_remote_lustre_cas",
+                              "remote_to_local"
+                            ],
+                            "type": "string"
+                          },
+                          "estimated_transfer_bytes": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "from_stage_id": {
+                            "type": "string"
+                          },
+                          "to_stage_id": {
+                            "type": "string"
+                          },
+                          "transport_channel": {
+                            "type": "string"
+                          },
+                          "zero_home_bounce": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "from_stage_id",
+                          "to_stage_id",
+                          "direction",
+                          "transport_channel",
+                          "artifacts",
+                          "estimated_transfer_bytes",
+                          "zero_home_bounce"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "ready": {
+                      "type": "boolean"
+                    },
+                    "stages": {
+                      "items": {
+                        "properties": {
+                          "label": {
+                            "type": "string"
+                          },
+                          "planned_workers": {
+                            "type": "integer"
+                          },
+                          "requested_device": {
+                            "type": "string"
+                          },
+                          "resolved_lane_label": {
+                            "type": "string"
+                          },
+                          "resolved_target": {
+                            "enum": [
+                              "local",
+                              "pcss_reserved",
+                              "pcss_per_compute"
+                            ],
+                            "type": "string"
+                          },
+                          "source": {
+                            "enum": [
+                              "stage_override",
+                              "stage_kind_policy",
+                              "default_policy"
+                            ],
+                            "type": "string"
+                          },
+                          "stage_id": {
+                            "type": "string"
+                          },
+                          "stage_kind": {
+                            "type": "string"
+                          },
+                          "supports_pool": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "stage_id",
+                          "label",
+                          "stage_kind",
+                          "resolved_target",
+                          "source",
+                          "supports_pool",
+                          "planned_workers",
+                          "requested_device",
+                          "resolved_lane_label"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "total_estimated_download_bytes": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "total_estimated_upload_bytes": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "warnings": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "ready",
+                    "blockers",
+                    "warnings",
+                    "stages",
+                    "handoffs",
+                    "total_estimated_upload_bytes",
+                    "total_estimated_download_bytes",
+                    "cache_saved_bytes"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Computed multi-stage hybrid execution plan"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid stage plan input"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Compute the deterministic multi-stage hybrid execution plan, cross-boundary handoffs, transfer estimates, and preflight checks",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/remote-engine/policy": {
+      "put": {
+        "operationId": "platform_put_platform_microlab_remote_engine_policy",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "default_target": {
+                    "enum": [
+                      "local",
+                      "pcss_reserved",
+                      "pcss_per_compute"
+                    ],
+                    "type": "string"
+                  },
+                  "local_lane": {
+                    "enum": [
+                      "auto",
+                      "fdm_cpu",
+                      "fdm_gpu",
+                      "fem_cpu",
+                      "fem_gpu"
+                    ],
+                    "type": "string"
+                  },
+                  "pcss_defaults": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "failure_policy": {
+                        "enum": [
+                          "continue_independent",
+                          "stop_on_first_error"
+                        ],
+                        "type": "string"
+                      },
+                      "idle_auto_release_minutes": {
+                        "maximum": 10080,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "memory_gb": {
+                        "maximum": 2048,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "non_blocking_per_compute": {
+                        "type": "boolean"
+                      },
+                      "num_cpus": {
+                        "maximum": 256,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "output_directory": {
+                        "type": "string"
+                      },
+                      "partition": {
+                        "enum": [
+                          "proxima",
+                          "proxima-cpu",
+                          "standard"
+                        ],
+                        "type": "string"
+                      },
+                      "per_compute_time_limit": {
+                        "type": "string"
+                      },
+                      "pool_max_workers": {
+                        "maximum": 32,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "project_id": {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "requested_device": {
+                        "enum": [
+                          "auto",
+                          "gpu",
+                          "cpu"
+                        ],
+                        "type": "string"
+                      },
+                      "reserved_duration_minutes": {
+                        "maximum": 10080,
+                        "minimum": 30,
+                        "type": "integer"
+                      },
+                      "share_reservation_across_projects": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "partition",
+                      "requested_device",
+                      "num_cpus",
+                      "memory_gb",
+                      "reserved_duration_minutes",
+                      "idle_auto_release_minutes",
+                      "pool_max_workers",
+                      "per_compute_time_limit",
+                      "failure_policy",
+                      "share_reservation_across_projects",
+                      "non_blocking_per_compute"
+                    ],
+                    "type": "object"
+                  },
+                  "stage_kind_routes": {
+                    "additionalProperties": {
+                      "enum": [
+                        "local",
+                        "pcss_reserved",
+                        "pcss_per_compute"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "stage_overrides": {
+                    "additionalProperties": {
+                      "enum": [
+                        "local",
+                        "pcss_reserved",
+                        "pcss_per_compute"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "transfer_mode": {
+                    "enum": [
+                      "smart_sync",
+                      "full_mirror",
+                      "metadata_only"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "default_target",
+                  "local_lane",
+                  "transfer_mode",
+                  "stage_kind_routes",
+                  "stage_overrides",
+                  "pcss_defaults"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Updated Remote Engine state"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid stage routing policy or forced GPU partition mismatch"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Local deployment required"
+          }
+        },
+        "summary": "Validate and persist the active Remote Engine stage routing policy and PCSS defaults",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/remote-engine/reservations": {
+      "post": {
+        "operationId": "platform_post_platform_microlab_remote_engine_reservations",
+        "parameters": [
+          {
+            "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "duration_minutes": {
+                    "maximum": 10080,
+                    "minimum": 30,
+                    "type": "integer"
+                  },
+                  "idle_auto_release_minutes": {
+                    "maximum": 10080,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "memory_gb": {
+                    "maximum": 2048,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "name": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "num_cpus": {
+                    "maximum": 256,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "partition": {
+                    "enum": [
+                      "proxima",
+                      "proxima-cpu",
+                      "standard"
+                    ],
+                    "type": "string"
+                  },
+                  "project_id": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "requested_device": {
+                    "enum": [
+                      "auto",
+                      "gpu",
+                      "cpu"
+                    ],
+                    "type": "string"
+                  },
+                  "workspace_project_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "project_id",
+                  "partition",
+                  "requested_device",
+                  "num_cpus",
+                  "memory_gb",
+                  "duration_minutes"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Created Reserved Engine lease"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid reservation parameters or forced GPU partition violation"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or expired MicroLab session",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Local deployment required"
+          }
+        },
+        "summary": "Allocate a persistent warm PCSS Reserved Engine worker (30 minutes to 7 days)",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control": {
+      "post": {
+        "operationId": "platform_post_platform_microlab_remote_engine_reservations_reservation_id_control",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "reservation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "attach",
+                      "detach",
+                      "release",
+                      "sync_assets"
+                    ],
+                    "type": "string"
+                  },
+                  "assets": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "content_base64": {
+                          "type": "string"
+                        },
+                        "content_utf8": {
+                          "type": "string"
+                        },
+                        "expected_sha256": {
+                          "type": "string"
+                        },
+                        "local_path": {
+                          "type": "string"
+                        },
+                        "remote_name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "remote_name"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "workspace_project_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "action"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Updated Reserved Engine lease"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or expired MicroLab session",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Reservation not found"
+          }
+        },
+        "summary": "Attach, detach, pre-sync assets, or release a persistent PCSS Reserved Engine lease",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/remote-engine/runs": {
+      "post": {
+        "operationId": "platform_post_platform_microlab_remote_engine_runs",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "output_directory": {
+                    "type": "string"
+                  },
+                  "project_id": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "reservation_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "shared_assets": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "content_base64": {
+                          "type": "string"
+                        },
+                        "content_utf8": {
+                          "type": "string"
+                        },
+                        "expected_sha256": {
+                          "type": "string"
+                        },
+                        "local_path": {
+                          "type": "string"
+                        },
+                        "remote_name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "remote_name"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "stages": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "input_assets": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "content_base64": {
+                                "type": "string"
+                              },
+                              "content_utf8": {
+                                "type": "string"
+                              },
+                              "expected_sha256": {
+                                "type": "string"
+                              },
+                              "local_path": {
+                                "type": "string"
+                              },
+                              "remote_name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "remote_name"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "label": {
+                          "type": "string"
+                        },
+                        "max_workers": {
+                          "maximum": 32,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "script_source": {
+                          "type": "string"
+                        },
+                        "shards": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "input_assets": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "content_base64": {
+                                      "type": "string"
+                                    },
+                                    "content_utf8": {
+                                      "type": "string"
+                                    },
+                                    "expected_sha256": {
+                                      "type": "string"
+                                    },
+                                    "local_path": {
+                                      "type": "string"
+                                    },
+                                    "remote_name": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "remote_name"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "label": {
+                                "type": "string"
+                              },
+                              "script_source": {
+                                "type": "string"
+                              },
+                              "shard_id": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "shard_id",
+                              "label",
+                              "script_source"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "stage_id": {
+                          "type": "string"
+                        },
+                        "stage_kind": {
+                          "type": "string"
+                        },
+                        "target_override": {
+                          "enum": [
+                            "local",
+                            "pcss_reserved",
+                            "pcss_per_compute"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "stage_id",
+                        "label",
+                        "stage_kind",
+                        "script_source"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 128,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "transfer_mode": {
+                    "enum": [
+                      "smart_sync",
+                      "full_mirror",
+                      "metadata_only"
+                    ],
+                    "type": "string"
+                  },
+                  "workspace_project_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "stages"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Created and launched hybrid multi-stage run"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid hybrid run specification or GPU lane violation"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or expired MicroLab session",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Launch a multi-stage hybrid compute run across local, PCSS Reserved, and PCSS Per-Compute / Pool stages",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/remote-engine/runs/{run_id}": {
+      "get": {
+        "operationId": "platform_get_platform_microlab_remote_engine_runs_run_id",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "created_at_ms": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "ended_at_ms": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "handoffs": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "output_directory": {
+                      "type": "string"
+                    },
+                    "project_id": {
+                      "type": "integer"
+                    },
+                    "reservation_id": {
+                      "type": "string"
+                    },
+                    "run_id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "stages": {
+                      "items": {
+                        "properties": {
+                          "cache_hits": {
+                            "type": "integer"
+                          },
+                          "checkpoint_path": {
+                            "type": "string"
+                          },
+                          "downloaded_bytes": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "ended_at_ms": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "error_summary": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          },
+                          "output_files": {
+                            "items": {
+                              "properties": {
+                                "path": {
+                                  "type": "string"
+                                },
+                                "sha256": {
+                                  "type": "string"
+                                },
+                                "size": {
+                                  "format": "int64",
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "path",
+                                "size"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "planned_workers": {
+                            "type": "integer"
+                          },
+                          "resolved_execution": {},
+                          "resolved_target": {
+                            "enum": [
+                              "local",
+                              "pcss_reserved",
+                              "pcss_per_compute"
+                            ],
+                            "type": "string"
+                          },
+                          "stage_id": {
+                            "type": "string"
+                          },
+                          "stage_index": {
+                            "type": "integer"
+                          },
+                          "stage_kind": {
+                            "type": "string"
+                          },
+                          "started_at_ms": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "status": {
+                            "enum": [
+                              "pending",
+                              "provisioning",
+                              "syncing",
+                              "running",
+                              "completed",
+                              "failed",
+                              "cancelled"
+                            ],
+                            "type": "string"
+                          },
+                          "uploaded_bytes": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "worker_task_ids": {
+                            "items": {
+                              "type": "integer"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "stage_index",
+                          "stage_id",
+                          "label",
+                          "stage_kind",
+                          "resolved_target",
+                          "status",
+                          "planned_workers",
+                          "cache_hits",
+                          "uploaded_bytes",
+                          "downloaded_bytes",
+                          "output_files"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "status": {
+                      "enum": [
+                        "planned",
+                        "running",
+                        "completed",
+                        "failed",
+                        "cancelled"
+                      ],
+                      "type": "string"
+                    },
+                    "transfer_mode": {
+                      "enum": [
+                        "smart_sync",
+                        "full_mirror",
+                        "metadata_only"
+                      ],
+                      "type": "string"
+                    },
+                    "updated_at_ms": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "workspace_project_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "run_id",
+                    "name",
+                    "status",
+                    "transfer_mode",
+                    "output_directory",
+                    "stages",
+                    "handoffs",
+                    "created_at_ms",
+                    "updated_at_ms"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Detailed hybrid run status"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or expired MicroLab session",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Hybrid run not found"
+          }
+        },
+        "summary": "Inspect live stage-by-stage progress, handoffs, checkpoints, provenance, and artifacts of a hybrid run",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/remote-engine/runs/{run_id}/control": {
+      "post": {
+        "operationId": "platform_post_platform_microlab_remote_engine_runs_run_id_control",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "cancel",
+                      "resume_from_failed_stage"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "action"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Updated hybrid run detail"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or expired MicroLab session",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Hybrid run not found"
+          }
+        },
+        "summary": "Cancel a running hybrid multi-stage run or resume from the first failed stage using saved checkpoints",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/remote-engine/state": {
+      "get": {
+        "operationId": "platform_get_platform_microlab_remote_engine_state",
+        "parameters": [
+          {
+            "description": "Optional Fullmag MicroLab session handle. When present, enriches auth preflight and scopes reservations/runs to the signed-in user.",
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "auth_preflight": {
+                      "properties": {
+                        "host_token_saved": {
+                          "type": "boolean"
+                        },
+                        "jwt_expires_at_ms": {
+                          "format": "int64",
+                          "type": "integer"
+                        },
+                        "multi_day_safe": {
+                          "type": "boolean"
+                        },
+                        "signed_in": {
+                          "type": "boolean"
+                        },
+                        "username": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "signed_in",
+                        "host_token_saved",
+                        "multi_day_safe"
+                      ],
+                      "type": "object"
+                    },
+                    "cache_stats": {
+                      "properties": {
+                        "entries": {
+                          "type": "integer"
+                        },
+                        "hit_count": {
+                          "type": "integer"
+                        },
+                        "saved_bytes": {
+                          "format": "int64",
+                          "type": "integer"
+                        },
+                        "total_bytes": {
+                          "format": "int64",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "entries",
+                        "total_bytes",
+                        "hit_count",
+                        "saved_bytes"
+                      ],
+                      "type": "object"
+                    },
+                    "canonical_python_snippet": {
+                      "type": "string"
+                    },
+                    "policy": {
+                      "properties": {
+                        "default_target": {
+                          "enum": [
+                            "local",
+                            "pcss_reserved",
+                            "pcss_per_compute"
+                          ],
+                          "type": "string"
+                        },
+                        "local_lane": {
+                          "enum": [
+                            "auto",
+                            "fdm_cpu",
+                            "fdm_gpu",
+                            "fem_cpu",
+                            "fem_gpu"
+                          ],
+                          "type": "string"
+                        },
+                        "pcss_defaults": {
+                          "properties": {
+                            "failure_policy": {
+                              "enum": [
+                                "continue_independent",
+                                "stop_on_first_error"
+                              ],
+                              "type": "string"
+                            },
+                            "idle_auto_release_minutes": {
+                              "maximum": 10080,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "memory_gb": {
+                              "maximum": 2048,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "non_blocking_per_compute": {
+                              "type": "boolean"
+                            },
+                            "num_cpus": {
+                              "maximum": 256,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "output_directory": {
+                              "type": "string"
+                            },
+                            "partition": {
+                              "enum": [
+                                "proxima",
+                                "proxima-cpu",
+                                "standard"
+                              ],
+                              "type": "string"
+                            },
+                            "per_compute_time_limit": {
+                              "type": "string"
+                            },
+                            "pool_max_workers": {
+                              "maximum": 32,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "project_id": {
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "requested_device": {
+                              "enum": [
+                                "auto",
+                                "gpu",
+                                "cpu"
+                              ],
+                              "type": "string"
+                            },
+                            "reserved_duration_minutes": {
+                              "maximum": 10080,
+                              "minimum": 30,
+                              "type": "integer"
+                            },
+                            "share_reservation_across_projects": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "partition",
+                            "requested_device",
+                            "num_cpus",
+                            "memory_gb",
+                            "reserved_duration_minutes",
+                            "idle_auto_release_minutes",
+                            "pool_max_workers",
+                            "per_compute_time_limit",
+                            "failure_policy",
+                            "share_reservation_across_projects",
+                            "non_blocking_per_compute"
+                          ],
+                          "type": "object"
+                        },
+                        "stage_kind_routes": {
+                          "additionalProperties": {
+                            "enum": [
+                              "local",
+                              "pcss_reserved",
+                              "pcss_per_compute"
+                            ],
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "stage_overrides": {
+                          "additionalProperties": {
+                            "enum": [
+                              "local",
+                              "pcss_reserved",
+                              "pcss_per_compute"
+                            ],
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "transfer_mode": {
+                          "enum": [
+                            "smart_sync",
+                            "full_mirror",
+                            "metadata_only"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "default_target",
+                        "local_lane",
+                        "transfer_mode",
+                        "stage_kind_routes",
+                        "stage_overrides",
+                        "pcss_defaults"
+                      ],
+                      "type": "object"
+                    },
+                    "reservations": {
+                      "items": {
+                        "properties": {
+                          "attached_workspace_project_id": {
+                            "type": "string"
+                          },
+                          "cached_assets_count": {
+                            "type": "integer"
+                          },
+                          "cached_bytes": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "created_at_ms": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "duration_minutes": {
+                            "type": "integer"
+                          },
+                          "expires_at_ms": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "idle_auto_release_minutes": {
+                            "type": "integer"
+                          },
+                          "jwt_auto_refresh_ready": {
+                            "type": "boolean"
+                          },
+                          "last_activity_ms": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "last_error": {
+                            "type": "string"
+                          },
+                          "memory_gb": {
+                            "type": "integer"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "num_cpus": {
+                            "type": "integer"
+                          },
+                          "partition": {
+                            "enum": [
+                              "proxima",
+                              "proxima-cpu",
+                              "standard"
+                            ],
+                            "type": "string"
+                          },
+                          "project_id": {
+                            "type": "integer"
+                          },
+                          "ready_at_ms": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "requested_device": {
+                            "enum": [
+                              "auto",
+                              "gpu",
+                              "cpu"
+                            ],
+                            "type": "string"
+                          },
+                          "reservation_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "resolved_execution": {},
+                          "status": {
+                            "enum": [
+                              "provisioning",
+                              "ready",
+                              "busy",
+                              "detached",
+                              "releasing",
+                              "released",
+                              "failed"
+                            ],
+                            "type": "string"
+                          },
+                          "task_id": {
+                            "type": "integer"
+                          },
+                          "time_limit": {
+                            "type": "string"
+                          },
+                          "updated_at_ms": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "warnings": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "worker_host_summary": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "reservation_id",
+                          "name",
+                          "project_id",
+                          "partition",
+                          "requested_device",
+                          "num_cpus",
+                          "memory_gb",
+                          "duration_minutes",
+                          "time_limit",
+                          "idle_auto_release_minutes",
+                          "status",
+                          "cached_assets_count",
+                          "cached_bytes",
+                          "jwt_auto_refresh_ready",
+                          "warnings",
+                          "created_at_ms",
+                          "updated_at_ms"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "runs": {
+                      "items": {
+                        "properties": {
+                          "completed_stages": {
+                            "type": "integer"
+                          },
+                          "created_at_ms": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "ended_at_ms": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "failed_stages": {
+                            "type": "integer"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "output_directory": {
+                            "type": "string"
+                          },
+                          "run_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "planned",
+                              "running",
+                              "completed",
+                              "failed",
+                              "cancelled"
+                            ],
+                            "type": "string"
+                          },
+                          "total_stages": {
+                            "type": "integer"
+                          },
+                          "transfer_mode": {
+                            "enum": [
+                              "smart_sync",
+                              "full_mirror",
+                              "metadata_only"
+                            ],
+                            "type": "string"
+                          },
+                          "updated_at_ms": {
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          "workspace_project_id": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "run_id",
+                          "name",
+                          "status",
+                          "transfer_mode",
+                          "total_stages",
+                          "completed_stages",
+                          "failed_stages",
+                          "output_directory",
+                          "created_at_ms",
+                          "updated_at_ms"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "schema_version": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "schema_version",
+                    "policy",
+                    "reservations",
+                    "runs",
+                    "cache_stats",
+                    "auth_preflight",
+                    "canonical_python_snippet"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Current Hybrid Remote Engine state"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Local deployment required"
+          }
+        },
+        "summary": "Get current Remote Engine stage routing policy, active PCSS reservations, hybrid run ledger, SHA-256 cache stats, and canonical Python snippet",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
     "/v2/platform/microlab/session": {
       "delete": {
         "operationId": "platform_delete_platform_microlab_session",

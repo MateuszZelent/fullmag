@@ -35,6 +35,7 @@ export type MicroLabClient = Omit<
   | "createPool"
   | "getPool"
   | "controlPool"
+  | "remoteEngine"
 > & {
   device?: (signal?: AbortSignal) => Promise<MicroLabDeviceStatusResource>;
   deviceLogin: (options?: {
@@ -236,6 +237,8 @@ class AccountSession {
   };
 
   snapshot = () => this.#state;
+
+  sessionHandle = () => this.#handle;
 
   #publish(state: AccountState) {
     this.#state = state;
@@ -1216,12 +1219,24 @@ function forClient(client: MicroLabClient) {
   return session;
 }
 
-export function useMicroLabSession(client: MicroLabClient) {
-  const session = forClient(client);
+export function getMicroLabSessionHandle(client: MicroLabClient | undefined): string | null {
+  if (!client) return null;
+  return sessions.get(client)?.sessionHandle() ?? null;
+}
+
+const noopSubscribe = () => () => {};
+const signedOutSnapshot = () => signedOut;
+
+export function useMicroLabSession(client: MicroLabClient | undefined) {
+  const session = client ? forClient(client) : null;
   const enabled = useMicroLabEnabled();
-  const state = useSyncExternalStore(session.subscribe, session.snapshot, () => signedOut);
+  const state = useSyncExternalStore(
+    session ? session.subscribe : noopSubscribe,
+    session ? session.snapshot : signedOutSnapshot,
+    signedOutSnapshot,
+  );
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !session) return;
     const controller = new AbortController();
     void session.probeDevice(controller.signal);
     void session.check();
@@ -1229,14 +1244,14 @@ export function useMicroLabSession(client: MicroLabClient) {
   }, [enabled, session]);
   return {
     ...state,
-    signIn: session.signIn,
-    resumeWithHostToken: session.resumeWithHostToken,
-    forgetHostToken: session.forgetHostToken,
-    check: session.check,
-    signOut: session.signOut,
-    setPaused: session.setPaused,
-    togglePaused: session.togglePaused,
-    reconnectNow: session.reconnectNow,
+    signIn: session ? session.signIn : async () => { throw new Error("MicroLab unavailable"); },
+    resumeWithHostToken: session ? session.resumeWithHostToken : async () => false,
+    forgetHostToken: session ? session.forgetHostToken : async () => {},
+    check: session ? session.check : async () => {},
+    signOut: session ? session.signOut : async () => {},
+    setPaused: session ? session.setPaused : () => {},
+    togglePaused: session ? session.togglePaused : () => {},
+    reconnectNow: session ? session.reconnectNow : () => {},
   };
 }
 
