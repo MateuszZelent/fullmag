@@ -243,9 +243,8 @@ fn control_room_bootstrap_disabled() -> bool {
         .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
 }
 
-fn attached_wait_for_solve_enabled() -> bool {
-    // `--wait-for-solve` is the flag form of the same gate.
-    crate::script_launch::wait_for_solve_flag()
+fn attached_wait_for_solve_enabled(args: &ScriptCli) -> bool {
+    args.wait_for_solve
         || std::env::var("FULLMAG_ATTACHED_WAIT_FOR_SOLVE")
             .ok()
             .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
@@ -10838,7 +10837,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     );
     // Publish the gate with the prepared domain. A transient running state can
     // leave the desktop tracking an active solver before the first Compute.
-    let wait_for_solve_requested = attached_wait_for_solve_enabled()
+    let wait_for_solve_requested = attached_wait_for_solve_enabled(&args)
         || stages[0]
             .ir
             .problem_meta
@@ -12009,6 +12008,12 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             ),
                         );
                     }
+                    // Claim Running under the same lock as the stop watcher before
+                    // advertising the solve or leaving the cancellation loop.
+                    if !crate::script_launch::note_stage(crate::script_launch::Stage::Running) {
+                        stop_before_compute();
+                        return Ok(());
+                    }
                     eprintln!("[fullmag] compute requested — starting solver");
                     // The attached scratch runtime admits the command here, while the
                     // canonical SceneDocument stage remains the source of solver defaults.
@@ -12094,7 +12099,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         );
     }
 
-    crate::script_launch::note_stage(crate::script_launch::Stage::Running);
+    if !hold_for_compute {
+        crate::script_launch::note_stage(crate::script_launch::Stage::Running);
+    }
     let forced_relax_acceptance = forced_relax_acceptance_requests(
         &stages
             .iter()
@@ -21561,6 +21568,27 @@ mod tests {
     fn wait_for_solve_is_supported_for_fdm_and_fem() {
         assert!(wait_for_solve_supported(&tiny_fdm_plan()));
         assert!(wait_for_solve_supported(&tiny_fem_plan()));
+    }
+
+    #[test]
+    fn script_mode_wait_for_solve_applies_to_plain_desktop_launch() {
+        use clap::Parser;
+
+        let args = super::ScriptCli::try_parse_from([
+            "fullmag",
+            "model.py",
+            "--ui",
+            "desktop",
+            "--wait-for-solve",
+        ])
+        .unwrap();
+        assert!(!args.is_managed());
+        assert!(super::attached_wait_for_solve_enabled(&args));
+        assert!(wait_for_solve_should_block(
+            super::attached_wait_for_solve_enabled(&args),
+            wait_for_solve_supported(&tiny_fdm_plan()),
+            args.headless,
+        ));
     }
 
     #[test]

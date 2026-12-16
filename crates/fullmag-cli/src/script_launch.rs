@@ -172,6 +172,16 @@ enum StopAction {
 }
 
 impl Report {
+    fn advance_stage(&mut self, stage: Stage) -> bool {
+        if self.failure == Some(ExitKind::Stopped)
+            || self.stage.is_some_and(|current| stage <= current)
+        {
+            return false;
+        }
+        self.stage = Some(stage);
+        true
+    }
+
     fn request_stop(&mut self) -> StopAction {
         if self.stage == Some(Stage::WaitingForSolve) {
             self.failure.get_or_insert(ExitKind::Stopped);
@@ -194,17 +204,11 @@ impl Report {
 }
 
 static REPORT: Mutex<Option<Report>> = Mutex::new(None);
-static WAIT_FOR_SOLVE: AtomicBool = AtomicBool::new(false);
 static FINALIZED: AtomicBool = AtomicBool::new(false);
 
 fn with_report<T>(body: impl FnOnce(&mut Report) -> T) -> Option<T> {
     let mut guard = REPORT.lock().unwrap_or_else(|poison| poison.into_inner());
     guard.as_mut().map(body)
-}
-
-/// `--wait-for-solve` as a flag instead of `FULLMAG_ATTACHED_WAIT_FOR_SOLVE`.
-pub(crate) fn wait_for_solve_flag() -> bool {
-    WAIT_FOR_SOLVE.load(Ordering::Relaxed)
 }
 
 /// True when this process is a managed run (a report exists).
@@ -214,18 +218,13 @@ pub(crate) fn is_managed_run() -> bool {
 
 // ── hooks called by the orchestrator; all are no-ops outside managed runs ───
 
-pub(crate) fn note_stage(stage: Stage) {
-    let changed = with_report(|report| {
-        if report.stage.map_or(true, |current| stage > current) {
-            report.stage = Some(stage);
-            true
-        } else {
-            false
-        }
-    });
+/// A managed run can advance only if the stop watcher has not cancelled it.
+pub(crate) fn note_stage(stage: Stage) -> bool {
+    let changed = with_report(|report| report.advance_stage(stage));
     if changed == Some(true) {
         write_progress();
     }
+    changed.unwrap_or(true)
 }
 
 /// Protect the last successful solver result while its artifacts and live
@@ -708,7 +707,6 @@ fn run_managed(cli: &ScriptCli, raw_args: Vec<OsString>) -> (Result<()>, i32) {
         });
     }
     FINALIZED.store(false, Ordering::SeqCst);
-    WAIT_FOR_SOLVE.store(cli.wait_for_solve, Ordering::Relaxed);
     write_progress();
 
     let early = prelude(cli);
@@ -978,6 +976,27 @@ mod tests {
         assert_eq!(waiting.request_stop(), StopAction::CancelWaiting);
         assert_eq!(waiting.failure, Some(ExitKind::Stopped));
         assert!(!waiting.finish_requested);
+    }
+
+    #[test]
+    fn script_mode_stop_during_compute_admission_prevents_solver_start() {
+        let waiting = || Report {
+            stage: Some(Stage::WaitingForSolve),
+            ..Report::default()
+        };
+
+        // The Solve command has been dequeued, but its plan is still being prepared.
+        let mut closed = waiting();
+        assert_eq!(closed.request_stop(), StopAction::CancelWaiting);
+        assert!(!closed.advance_stage(Stage::Running));
+        assert_eq!(closed.stage, Some(Stage::WaitingForSolve));
+        assert_eq!(closed.failure, Some(ExitKind::Stopped));
+
+        let mut admitted = waiting();
+        assert!(admitted.advance_stage(Stage::Running));
+        assert_eq!(admitted.request_stop(), StopAction::Terminate);
+        assert!(!admitted.advance_stage(Stage::WaitingForSolve));
+        assert_eq!(admitted.stage, Some(Stage::Running));
     }
 
     #[test]
