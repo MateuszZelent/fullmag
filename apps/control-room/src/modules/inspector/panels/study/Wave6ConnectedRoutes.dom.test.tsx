@@ -574,6 +574,12 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
       },
     };
     resourceMocks.sessionStatus = {
+      session: {
+        session_id: "sess-1",
+        session_epoch: "epoch-1",
+        request_scope_epoch: "api-instance:sess-1",
+      },
+      resources: { scene_revision: 7 },
       capabilities: {
         cuda_available: true,
         algorithms_available: [
