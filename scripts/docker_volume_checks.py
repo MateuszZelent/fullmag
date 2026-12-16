@@ -272,6 +272,30 @@ FRONTEND_COMMANDS = (
     ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint', *IMPORT_FILES, '--max-warnings=0')),
 )
 
+BDMM_FILES = (
+    'src/modules/analysis-eigensolve/bdmmDispersion.ts',
+    'src/modules/analysis-eigensolve/bdmmDispersion.test.ts',
+    'src/modules/analysis-eigensolve/eigensolveModel.ts',
+    'src/modules/analysis-eigensolve/components/EigenmodeSpectrumCard.tsx',
+    'src/modules/inspector/inspectors/study/stages/EigenmodesStageSpec.tsx',
+    'src/modules/inspector/inspectors/study/stages/spectralStageModels.ts',
+    'src/modules/inspector/inspectors/study/stages/spectralStageShared.tsx',
+    'src/modules/inspector/panels/StudyStageAuthoringModel.ts',
+    'src/modules/inspector/panels/StudyStageAuthoringModel.test.ts',
+    'src/shared/domain/analysis/frequencyDomainChartModels.ts',
+    'src/shared/domain/analysis/frequencyDomainChartModels.test.ts',
+    'src/modules/inspector/panels/frequency-domain/EigenModeInspectorPanel.tsx',
+)
+BDMM_COMMANDS = (
+    *FRONTEND_COMMANDS[:2],
+    ('lint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint', '--max-warnings=0', *BDMM_FILES)),
+    ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
+                'src/modules/analysis-eigensolve/bdmmDispersion.test.ts',
+                'src/modules/inspector/panels/StudyStageAuthoringModel.test.ts',
+                'src/shared/domain/analysis/frequencyDomainChartModels.test.ts',
+                '--pool=threads', '--maxWorkers=1')),
+)
+
 
 STL_FILES = (*IMPORT_FILES,
     'src/kernel/api/transportLimits.ts',
@@ -755,9 +779,10 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     import hashlib
     import time
     import docker_dev_codegen as codegen
-    if scope not in ('frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
+    if scope not in ('frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
         raise BuildControlError('Unknown frontend verification scope')
     source_files, commands = {
+        'frontend-bdmm': (BDMM_FILES, BDMM_COMMANDS),
         'frontend-materials': (MATERIAL_FILES, MATERIAL_COMMANDS),
         'frontend-materials-full': (MATERIAL_FILES, MATERIAL_FULL_COMMANDS),
         'frontend-microlab-profile': (MICROLAB_PROFILE_FILES, MICROLAB_PROFILE_COMMANDS),
@@ -786,7 +811,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         receipt.update(runtime_qualification='NOT VERIFIED',
                        qualification='source-only; no API or runtime commands or proof')
     root = f'verification/{scope}-checks'
-    if scope in ('frontend-stl', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile'):
+    if scope in ('frontend-stl', 'frontend-bdmm', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile'):
         # Keep every failed/passed attempt and its logs; retries must not
         # overwrite the evidence they are intended to explain.
         import uuid
@@ -925,7 +950,7 @@ def main():
     parser.add_argument('--offline', action='store_true', help='Run interpreted checks in a private group helper when backend is stopped')
     parser.add_argument('--initial-attempt', help='Pinned pre-service development attempt for offline checks')
     parser.add_argument('--modules', nargs='+', help='Explicit unittest modules (offline mode only)')
-    parser.add_argument('--scope', choices=('fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'), default='all')
+    parser.add_argument('--scope', choices=('fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'), default='all')
     args = parser.parse_args()
     if args.initial_attempt is not None and not args.offline:
         raise BuildControlError('--initial-attempt requires --offline')
@@ -947,10 +972,10 @@ def main():
     helper = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper)
     control.prepare()
-    if args.scope in ('fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
+    if args.scope in ('fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
         from docker_authoring_contract_checks import run
         return run(control, selected, identity, scope=args.scope)
-    if args.scope in ('frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
+    if args.scope in ('frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
         return frontend_import_checks(control, selected, identity, scope=args.scope)
     if args.initial_attempt is not None:
         return _offline_checks(control, selected, None, args.modules, initial_attempt=args.initial_attempt)

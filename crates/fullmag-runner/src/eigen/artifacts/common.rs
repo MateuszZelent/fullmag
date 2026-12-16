@@ -108,7 +108,8 @@ pub(super) fn resolved_mode_mass_norm(mode: &SingleKModeResult) -> f64 {
 
 pub(super) fn modal_phasor_convention(solver_model: EigenSolverModel) -> &'static str {
     match solver_model {
-        EigenSolverModel::ProductionCpuShiftInvert
+        EigenSolverModel::FdmBdmm
+        | EigenSolverModel::ProductionCpuShiftInvert
         | EigenSolverModel::ProductionGpuDenseK0Macrospin
         | EigenSolverModel::ProductionGpuModalDeviceKrylov => "exp_i_omega_t",
         _ => "not_applicable_real_reference",
@@ -117,7 +118,8 @@ pub(super) fn modal_phasor_convention(solver_model: EigenSolverModel) -> &'stati
 
 pub(super) fn modal_eigenvalue_mapping(solver_model: EigenSolverModel) -> &'static str {
     match solver_model {
-        EigenSolverModel::ProductionCpuShiftInvert
+        EigenSolverModel::FdmBdmm
+        | EigenSolverModel::ProductionCpuShiftInvert
         | EigenSolverModel::ProductionGpuDenseK0Macrospin
         | EigenSolverModel::ProductionGpuModalDeviceKrylov => "lambda_eq_i_omega",
         _ => "omega_rad_s_eq_gamma0_rad_s_per_A_m_times_effective_field_lambda_A_per_m",

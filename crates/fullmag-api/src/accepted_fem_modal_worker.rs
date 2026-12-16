@@ -1,4 +1,8 @@
-//! Accepted FEM CPU/GPU modal adapter. The accepted worker owns scheduling and leases.
+//! Accepted modal execution and publication. The accepted worker owns scheduling and leases.
+
+#[path = "accepted_bdmm_worker.rs"]
+mod bdmm;
+pub(crate) use bdmm::{bdmm_generation_budget, prepare_bdmm};
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -251,6 +255,7 @@ pub(crate) struct FemEquilibriumCertificateV1 {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ModalManifestPublishContext {
+    pub(crate) bdmm_basis: Option<fullmag_ir::BlochBasisIR>,
     pub(crate) identity: FrequencyDomainArtifactIdentity,
     pub(crate) task_id: String,
     pub(crate) attempt_id: String,
@@ -260,12 +265,19 @@ pub(crate) struct ModalManifestPublishContext {
     pub(crate) resolved_device: Option<String>,
 }
 
+enum ModalInput {
+    Fem {
+        mesh: StageFemMeshAsset,
+        relax_handoff: fullmag_runner::AcceptedFemRelaxStageHandoff,
+    },
+    Bdmm(fullmag_ir::BlochBasisIR),
+}
+
 pub(crate) struct PreparedModalExecution {
     pub(crate) problem: fullmag_ir::ProblemIR,
     plan: fullmag_ir::ExecutionPlanIR,
-    mesh: StageFemMeshAsset,
+    input: ModalInput,
     pub(crate) identity: FrequencyDomainArtifactIdentity,
-    relax_handoff: fullmag_runner::AcceptedFemRelaxStageHandoff,
     hydration_provenance: Option<HydratedEquilibriumProvenance>,
     task_id: String,
     attempt_id: String,
@@ -307,6 +319,10 @@ impl PreparedModalExecution {
 
     pub(crate) fn publish_context(&self) -> ModalManifestPublishContext {
         ModalManifestPublishContext {
+            bdmm_basis: match &self.input {
+                ModalInput::Bdmm(basis) => Some(*basis),
+                ModalInput::Fem { .. } => None,
+            },
             identity: self.identity.clone(),
             task_id: self.task_id.clone(),
             attempt_id: self.attempt_id.clone(),
@@ -458,24 +474,7 @@ pub(crate) fn prepare(
             *equilibrium = EquilibriumSourceIR::RelaxedInitialState;
         }
     }
-    for (key, value) in [
-        ("producer_run_id", identity.run_id.as_str()),
-        ("producer_stage_id", identity.stage_id.as_str()),
-        ("producer_stage_kind", "eigenmodes"),
-    ] {
-        if problem
-            .problem_meta
-            .runtime_metadata
-            .get(key)
-            .is_some_and(|old| old.as_str() != Some(value))
-        {
-            bail!("accepted modal producer metadata conflicts with the exact task owner");
-        }
-        problem
-            .problem_meta
-            .runtime_metadata
-            .insert(key.into(), serde_json::json!(value));
-    }
+    bind_modal_producer(&mut problem, &identity)?;
     if let Some(ref provenance) = hydration_provenance {
         problem.problem_meta.runtime_metadata.insert(
             "hydrated_equilibrium_provenance".into(),
@@ -507,9 +506,8 @@ pub(crate) fn prepare(
     Ok(PreparedModalExecution {
         problem,
         plan,
-        mesh,
+        input: ModalInput::Fem { mesh, relax_handoff },
         identity,
-        relax_handoff,
         hydration_provenance,
         task_id: step.claim.task_id.as_str().into(),
         attempt_id: step.claim.attempt_id.as_str().into(),
@@ -2898,6 +2896,31 @@ pub(crate) enum ModalExecutionProgressEvent {
     Publishing,
 }
 
+fn bind_modal_producer(
+    problem: &mut fullmag_ir::ProblemIR,
+    identity: &FrequencyDomainArtifactIdentity,
+) -> Result<()> {
+    for (key, value) in [
+        ("producer_run_id", identity.run_id.as_str()),
+        ("producer_stage_id", identity.stage_id.as_str()),
+        ("producer_stage_kind", "eigenmodes"),
+    ] {
+        if problem
+            .problem_meta
+            .runtime_metadata
+            .get(key)
+            .is_some_and(|old| old.as_str() != Some(value))
+        {
+            bail!("accepted modal producer metadata conflicts with the exact task owner");
+        }
+        problem
+            .problem_meta
+            .runtime_metadata
+            .insert(key.into(), serde_json::json!(value));
+    }
+    Ok(())
+}
+
 pub(crate) fn execute(
     store: &SessionStore,
     prepared: &PreparedModalExecution,
@@ -2905,14 +2928,18 @@ pub(crate) fn execute(
     interrupted: Option<&AtomicBool>,
     mut on_progress: impl FnMut(ModalExecutionProgressEvent) -> StepAction + Send,
 ) -> Result<Option<StudyOutputPayload>> {
+    let (mesh, handoff) = match &prepared.input {
+        ModalInput::Fem { mesh, relax_handoff } => (Some(&mesh.identity), Some(relax_handoff)),
+        ModalInput::Bdmm(_) => (None, None),
+    };
     let result = fullmag_runner::run_planned_problem_with_callback_and_artifact_identity(
         &prepared.problem,
         &prepared.plan,
-        Some(&prepared.mesh.identity),
+        mesh,
         0.0,
         root,
         1,
-        Some(&prepared.relax_handoff),
+        handoff,
         |update| {
             if interrupted.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 StepAction::Stop
@@ -2923,7 +2950,7 @@ pub(crate) fn execute(
         &prepared.identity,
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))
-    .context("execute exact accepted FEM modal path")?;
+    .context("execute exact accepted modal path")?;
     if result.status == RunStatus::Cancelled
         || interrupted.is_some_and(|flag| flag.load(Ordering::Acquire))
     {
@@ -2958,10 +2985,33 @@ pub(crate) fn validate_modal_control_json_members(
     expected_samples: &[[f64; 3]],
     expected_resolved_device: Option<&str>,
     has_member: impl Fn(&str) -> bool,
+    read_member: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<()> {
+    validate_modal_members_for_plan(identity, expected_samples, expected_resolved_device, None, has_member, read_member)
+}
+
+fn validate_modal_members_for_plan(
+    identity: &FrequencyDomainArtifactIdentity,
+    expected_samples: &[[f64; 3]],
+    expected_resolved_device: Option<&str>,
+    bdmm_basis: Option<fullmag_ir::BlochBasisIR>,
+    has_member: impl Fn(&str) -> bool,
     mut read_member: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<()> {
     let manifest_bytes = read_member("frequency_domain/manifest.v1.json")?;
     let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
+    let requested = &manifest["requested_execution"];
+    let method_matches = match bdmm_basis {
+        Some(basis) => requested["backend"] == "fdm"
+            && requested["operator"] == serde_json::to_value(fullmag_ir::EigenOperatorIR::Bdmm(basis))?
+            && requested["device"] == "cpu" && expected_resolved_device == Some("cpu")
+            && manifest["resolved_execution"]["device"] == "cpu"
+            && manifest["resolved_execution"]["used_gpu"] == false
+            && manifest["solver_model"] == "fdm_bdmm"
+            && has_member("eigen/bdmm/envelopes.c128") && has_member("eigen/spectrum.v2.json")
+            && has_member("eigen/path.json") && has_member("eigen/dispersion.csv"),
+        None => requested["backend"] == "fem" && requested["operator"] == "full_2x2",
+    };
     if manifest["session_id"].as_str() != Some(identity.session_id.as_str())
         || manifest["run_id"].as_str() != Some(identity.run_id.as_str())
         || manifest["stage_id"].as_str() != Some(identity.stage_id.as_str())
@@ -2969,16 +3019,15 @@ pub(crate) fn validate_modal_control_json_members(
         || manifest["study_product"].as_str() != Some("modal_eigen")
         || manifest["scope_id"].as_str() != Some("scope:modal-eigen")
         || manifest["runtime_id"].as_str() != Some(identity.runtime_id.as_str())
-        || manifest["requested_execution"]["backend"].as_str() != Some("fem")
+        || !method_matches
         || !matches!(
             manifest["requested_execution"]["device"].as_str(),
             Some("cpu" | "gpu" | "auto")
         )
         || manifest["requested_execution"]["precision"].as_str() != Some("double")
-        || manifest["requested_execution"]["operator"].as_str() != Some("full_2x2")
         || manifest["requested_execution"]["execution_mode"].as_str() != Some("strict")
     {
-        bail!("modal result manifest is not bound to the exact passive FEM eigen execution contract");
+        bail!("modal result manifest is not bound to the exact passive eigen execution contract");
     }
     if let Some(resolved_dev) = manifest
         .get("resolved_execution")
@@ -3275,10 +3324,11 @@ pub(crate) fn publish_streaming_manifest_v2_in_scope(
 
     // Read and validate only the bounded control JSON members before touching CAS.
     let max_meta = u64::try_from(MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES)?;
-    validate_modal_control_json_members(
+    validate_modal_members_for_plan(
         &context.identity,
         &context.samples,
         context.resolved_device.as_deref(),
+        context.bdmm_basis,
         |relative| capture.commit.content.members.contains_key(relative),
         |relative| {
             capture
@@ -3404,10 +3454,11 @@ pub(crate) fn validate_manifest_v2_output(
     }
 
     let max_meta = u64::try_from(MODAL_EIGEN_MANIFEST_MAX_METADATA_BYTES)?;
-    validate_modal_control_json_members(
+    validate_modal_members_for_plan(
         &context.identity,
         &context.samples,
         context.resolved_device.as_deref(),
+        context.bdmm_basis,
         |relative| manifest.members.contains_key(relative),
         |relative| {
             let member = manifest
@@ -3641,6 +3692,7 @@ mod tests {
         let session_id = "sim-kpath";
         let runtime_id = "runtime:modal:attempt-1:epoch-1";
         let context = ModalManifestPublishContext {
+            bdmm_basis: None,
             identity: FrequencyDomainArtifactIdentity::try_new(
                 session_id,
                 run_id,

@@ -1710,6 +1710,31 @@ pub enum EigenOperatorIR {
     /// Doubles the DOF from N to 2N.
     #[serde(rename = "full_2x2", alias = "full2x2")]
     Full2x2,
+    /// Bloch dynamic matrix in a periodic stripe cell.
+    Bdmm(BlochBasisIR),
+}
+
+/// Optional truncation of the Bloch dynamic-matrix trial space.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BlochBasisIR {
+    /// Largest retained Fourier order in x. None retains every grid harmonic.
+    #[serde(default)]
+    pub harmonics: Option<u32>,
+    /// Number of retained thickness profiles. None retains every z cell.
+    #[serde(default)]
+    pub thickness_modes: Option<u32>,
+}
+
+/// Check the signed in-plane Brillouin zone of an Nx by 1 grid. The small
+/// relative tolerance admits a rounded representation of the zone edge.
+pub fn bdmm_wavevector_in_first_bz(k: &[f64; 3], nx: u32, cell_size: [f64; 3]) -> bool {
+    let lx = f64::from(nx) * cell_size[0];
+    let dy = cell_size[1];
+    let limit = std::f64::consts::PI * (1.0 + 8.0 * f64::EPSILON);
+    nx > 0 && lx.is_finite() && lx > 0.0 && dy.is_finite() && dy > 0.0
+        && k.iter().all(|v| v.is_finite()) && k[2] == 0.0
+        && (k[0] * lx).abs() <= limit && (k[1] * dy).abs() <= limit
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

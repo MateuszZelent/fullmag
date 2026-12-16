@@ -7437,6 +7437,7 @@ pub(crate) fn plan_fdm_bloch_slab_eigen(
             damping_policy: *damping_policy,
             mechanical_damping_policy: None,
             spin_wave_bc: spin_wave_bc.clone(),
+            bdmm_interfaces: Vec::new(),
         }),
         output_plan: OutputPlanIR {
             outputs: crate::sampling::runtime_outputs(problem),
@@ -7529,6 +7530,7 @@ pub(crate) fn plan_fdm_eigen(
             damping_policy: *damping_policy,
             mechanical_damping_policy: *mechanical_damping_policy,
             spin_wave_bc: spin_wave_bc.clone(),
+            bdmm_interfaces: Vec::new(),
         }),
         output_plan: OutputPlanIR {
             outputs: crate::sampling::runtime_outputs(problem),

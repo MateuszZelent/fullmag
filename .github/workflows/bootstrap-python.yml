@@ -106,6 +106,14 @@ jobs:
           packages/fullmag-py/tests/test_dispersive_self_energies.py
           packages/fullmag-py/tests/test_fdm_bloch_slab_checker.py
 
+      - name: Verify BDMM authoring, harmonic weights and parameter fitting
+        env:
+          MPLBACKEND: Agg
+        run: >-
+          python -B -m pytest -q
+          packages/fullmag-py/tests/test_bdmm_authoring.py
+          packages/fullmag-py/tests/test_bdmm_analysis.py
+
       - name: Run MuMax3 Zarr field-state input regressions
         run: python -B -m pytest -q packages/fullmag-py/tests/test_zarr_state_layouts.py
 
