@@ -716,6 +716,10 @@ mod tests {
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             anisotropy_axis_field: None,
             ms_element_field: None,
@@ -780,6 +784,9 @@ mod tests {
             use_consistent_mass: None,
             mtj_interfaces: None,
             voronoi_realizations: Vec::new(),
+            exchange_normal_field: None,
+            allow_zero_ms: false,
+            llb: None,
         }
     }
 

@@ -208,4 +208,18 @@ describe("app menu command model", () => {
       }),
     );
   });
+
+  it("exposes Compute Engine configuration from the Simulation menu", () => {
+    const simulationMenu = MAIN_MENUS.find((menu) => menu.id === "simulation");
+    expect(simulationMenu?.children).toContainEqual(
+      expect.objectContaining({
+        id: "simulation.compute-engine",
+        label: "Compute Engine…",
+        shortcut: "Ctrl+Shift+E",
+      }),
+    );
+    expect(
+      SHELL_COMMANDS.some((command) => command.id === "simulation.compute-engine"),
+    ).toBe(true);
+  });
 });

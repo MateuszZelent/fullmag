@@ -531,6 +531,10 @@ export function resolveMaterialPropertiesFromDraft(
     Partial<
       Pick<
         UnifiedObjectMaterialDraft,
+        | "aPerpSet"
+        | "aPerp"
+        | "tcSet"
+        | "tc"
         | "isElasticSolidBody"
         | "isMagneticBody"
         | "materialClass"
@@ -577,12 +581,15 @@ export function resolveMaterialPropertiesFromDraft(
   prev?: Pick<
     UnifiedObjectMaterialDraft,
     "msSet" | "ms" | "aexSet" | "aex" | "alpha" | "dindSet" | "dind" | "dbulkSet" | "dbulk"
-  >,
+  > &
+    Partial<Pick<UnifiedObjectMaterialDraft, "aPerpSet" | "aPerp" | "tcSet" | "tc">>,
 ): MaterialPropertiesResource {
   if (draft.isElasticSolidBody || draft.materialClass === "elastic_solid") {
     return {
       Ms: null,
       Aex: null,
+      ...(prev?.aPerpSet ? { A_perp: null } : {}),
+      ...(prev?.tcSet ? { Tc: null } : {}),
       Dind: null,
       Dbulk: null,
       ...buildElasticPropertiesFromDraft({
@@ -626,6 +633,24 @@ export function resolveMaterialPropertiesFromDraft(
     draft.aexSet,
     prev?.aexSet ?? draft.aexSet,
   );
+  const rawAPerp =
+    draft.aPerpSet !== undefined
+      ? resolveOptionalParam(
+          draft.aPerp ?? 0,
+          prev?.aPerp ?? draft.aPerp ?? 0,
+          draft.aPerpSet,
+          prev?.aPerpSet ?? draft.aPerpSet,
+        )
+      : undefined;
+  const rawTc =
+    draft.tcSet !== undefined
+      ? resolveOptionalParam(
+          draft.tc ?? 0,
+          prev?.tc ?? draft.tc ?? 0,
+          draft.tcSet,
+          prev?.tcSet ?? draft.tcSet,
+        )
+      : undefined;
   const rawDind = resolveOptionalParam(
     draft.dind,
     prev?.dind ?? draft.dind,
@@ -641,6 +666,10 @@ export function resolveMaterialPropertiesFromDraft(
   const magnetic: MaterialPropertiesResource = {
     Ms: rawMs !== null && rawMs > 0 ? rawMs : null,
     Aex: rawAex !== null && rawAex >= 0 ? rawAex : null,
+    ...(rawAPerp !== undefined
+      ? { A_perp: rawAPerp !== null && rawAPerp >= 0 ? rawAPerp : null }
+      : {}),
+    ...(rawTc !== undefined ? { Tc: rawTc !== null && rawTc > 0 ? rawTc : null } : {}),
     alpha: draft.alpha,
     Dind: rawDind,
     Dbulk: rawDbulk,

@@ -68,6 +68,12 @@ __global__ void accumulate_heff_fused_xyz_kernel(
     if (i >= N) {
         return;
     }
+    if (terms.mask_zero_ms && terms.ms != nullptr && !(terms.ms[i] > 0.0)) {
+        h_eff_x[i] = 0.0;
+        h_eff_y[i] = 0.0;
+        h_eff_z[i] = 0.0;
+        return;
+    }
     const uint32_t mask = terms.active_mask;
     double sx = terms.h_ex_x[i] + terms.h_demag_x[i];
     double sy = terms.h_ex_y[i] + terms.h_demag_y[i];

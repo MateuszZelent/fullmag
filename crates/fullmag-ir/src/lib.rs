@@ -544,6 +544,9 @@ pub struct ProblemIR {
     /// Temperature in Kelvin for Brown thermal field (sLLG). None or 0 = no thermal noise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    /// Thermodynamic Callen-Callen/Kuz'min scaling law and paramagnetic masking policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermodynamics: Option<ThermodynamicsIR>,
 
     // ── Magnetoelastic extensions ──────────────────────────
     /// Elastic material definitions.
@@ -707,6 +710,8 @@ impl<'de> Deserialize<'de> for ProblemIR {
             #[serde(default)]
             temperature: Option<f64>,
             #[serde(default)]
+            thermodynamics: Option<ThermodynamicsIR>,
+            #[serde(default)]
             elastic_materials: Vec<ElasticMaterialIR>,
             #[serde(default)]
             elastic_bodies: Vec<ElasticBodyIR>,
@@ -795,6 +800,7 @@ impl<'de> Deserialize<'de> for ProblemIR {
             stt_thickness: wire.stt_thickness,
             stt_fixed_layer_position: wire.stt_fixed_layer_position,
             temperature: wire.temperature,
+            thermodynamics: wire.thermodynamics,
             elastic_materials: wire.elastic_materials,
             elastic_bodies: wire.elastic_bodies,
             magnetostriction_laws: wire.magnetostriction_laws,
@@ -857,6 +863,7 @@ impl ProblemIR {
                 name: "Py".to_string(),
                 saturation_magnetisation: 800e3,
                 exchange_stiffness: 13e-12,
+                exchange_stiffness_perp: None,
                 damping: 0.02,
                 uniaxial_anisotropy: None,
                 anisotropy_axis: None,
@@ -868,6 +875,7 @@ impl ProblemIR {
                 cubic_anisotropy_axis2: None,
                 ms_field: None,
                 a_field: None,
+                a_perp_field: None,
                 alpha_field: None,
                 ku_field: None,
                 ku2_field: None,
@@ -878,6 +886,8 @@ impl ProblemIR {
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             }],
             material_parameter_fields: Vec::new(),
             magnets: vec![MagnetIR {
@@ -970,6 +980,7 @@ impl ProblemIR {
             stt_thickness: None,
             stt_fixed_layer_position: None,
             temperature: None,
+            thermodynamics: None,
             elastic_materials: vec![],
             elastic_bodies: vec![],
             magnetostriction_laws: vec![],
@@ -1005,6 +1016,18 @@ impl ProblemIR {
             StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. }
         ) && self.magnets.is_empty()
             && !self.elasticity_modules.is_empty()
+    }
+
+    /// Returns `true` when zero saturation magnetization (`Ms == 0.0`) is allowed
+    /// on paramagnetic cells/nodes (Callen-Callen paramagnetic mask or LLB).
+    pub fn allows_zero_ms(&self) -> bool {
+        self.thermodynamics.as_ref().is_some_and(|thermo| {
+            thermo.allow_zero_ms
+                || thermo
+                    .scaling
+                    .as_ref()
+                    .is_some_and(|scaling| scaling.allow_zero_ms)
+        }) || self.study.optional_dynamics().is_some_and(DynamicsIR::is_llb)
     }
 
     pub fn validate(&self) -> Result<(), Vec<String>> {
@@ -1102,6 +1125,8 @@ impl ProblemIR {
         validate_oersted_energy_terms(self, &mut errors);
         validate_dmi_energy_terms(self, &mut errors);
         validate_static_field_map_energy_terms(self, &mut errors);
+        validate_dipolar_tip_field_energy_terms(self, &mut errors);
+        validate_thermodynamics(self, &mut errors);
         validate_material_scalar_values(self, &mut errors);
         validate_material_dmi_values(self, &mut errors);
         validate_legacy_spin_torque_fields(self, &mut errors);
@@ -2504,6 +2529,62 @@ fn validate_geometry_entry(geometry: &GeometryEntryIR, depth: usize, errors: &mu
                 ));
             }
         }
+        GeometryEntryIR::WrinkleShell {
+            name,
+            width,
+            period_y,
+            thickness,
+            profile_expr,
+            membrane_strain,
+            c13_over_c33,
+            z0,
+        } => {
+            if name.trim().is_empty() {
+                errors.push("wrinkle_shell geometry name must not be empty".to_string());
+            }
+            if !width.is_finite() || *width <= 0.0 {
+                errors.push(format!(
+                    "wrinkle_shell geometry '{}' width must be finite and positive",
+                    name
+                ));
+            }
+            if !period_y.is_finite() || *period_y <= 0.0 {
+                errors.push(format!(
+                    "wrinkle_shell geometry '{}' period_y must be finite and positive",
+                    name
+                ));
+            }
+            if !thickness.is_finite() || *thickness <= 0.0 {
+                errors.push(format!(
+                    "wrinkle_shell geometry '{}' thickness must be finite and positive",
+                    name
+                ));
+            }
+            if profile_expr.trim().is_empty() {
+                errors.push(format!(
+                    "wrinkle_shell geometry '{}' profile_expr must not be empty",
+                    name
+                ));
+            }
+            if !membrane_strain.is_finite() {
+                errors.push(format!(
+                    "wrinkle_shell geometry '{}' membrane_strain must be finite",
+                    name
+                ));
+            }
+            if !c13_over_c33.is_finite() {
+                errors.push(format!(
+                    "wrinkle_shell geometry '{}' c13_over_c33 must be finite",
+                    name
+                ));
+            }
+            if !z0.is_finite() {
+                errors.push(format!(
+                    "wrinkle_shell geometry '{}' z0 must be finite",
+                    name
+                ));
+            }
+        }
         GeometryEntryIR::MicrostripAntenna {
             r#loop,
             name,
@@ -3219,27 +3300,53 @@ fn validate_material_parameter_number(
         MaterialParameterNameIR::Ms if value <= 0.0 => {
             errors.push(format!("{path} Ms must be > 0 in active magnetic objects"));
         }
-        MaterialParameterNameIR::Aex | MaterialParameterNameIR::Alpha if value < 0.0 => {
+        MaterialParameterNameIR::Aex
+        | MaterialParameterNameIR::AexPerp
+        | MaterialParameterNameIR::Alpha
+            if value < 0.0 =>
+        {
             errors.push(format!("{path} {parameter:?} must be >= 0"));
+        }
+        MaterialParameterNameIR::Tc if value <= 0.0 => {
+            errors.push(format!("{path} Tc must be > 0 K"));
         }
         _ => {}
     }
 }
 
 fn validate_material_scalar_values(problem: &ProblemIR, errors: &mut Vec<String>) {
+    let allow_zero_ms = problem.allows_zero_ms();
     for (index, material) in problem.materials.iter().enumerate() {
-        validate_material_parameter_number(
-            &format!("materials[{index}].saturation_magnetisation"),
-            MaterialParameterNameIR::Ms,
-            material.saturation_magnetisation,
-            errors,
-        );
+        if allow_zero_ms {
+            if !material.saturation_magnetisation.is_finite()
+                || material.saturation_magnetisation < 0.0
+            {
+                errors.push(format!(
+                    "materials[{index}].saturation_magnetisation Ms must be finite and >= 0 when allow_zero_ms is enabled"
+                ));
+            }
+        } else {
+            validate_material_parameter_number(
+                &format!("materials[{index}].saturation_magnetisation"),
+                MaterialParameterNameIR::Ms,
+                material.saturation_magnetisation,
+                errors,
+            );
+        }
         validate_material_parameter_number(
             &format!("materials[{index}].exchange_stiffness"),
             MaterialParameterNameIR::Aex,
             material.exchange_stiffness,
             errors,
         );
+        if let Some(value) = material.exchange_stiffness_perp {
+            validate_material_parameter_number(
+                &format!("materials[{index}].exchange_stiffness_perp"),
+                MaterialParameterNameIR::AexPerp,
+                value,
+                errors,
+            );
+        }
         validate_material_parameter_number(
             &format!("materials[{index}].damping"),
             MaterialParameterNameIR::Alpha,
@@ -3261,6 +3368,28 @@ fn validate_material_scalar_values(problem: &ProblemIR, errors: &mut Vec<String>
                 value,
                 errors,
             );
+        }
+        if let Some(value) = material.curie_temperature {
+            validate_material_parameter_number(
+                &format!("materials[{index}].curie_temperature"),
+                MaterialParameterNameIR::Tc,
+                value,
+                errors,
+            );
+        }
+        if let Some(values) = material.a_perp_field.as_ref() {
+            if values.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                errors.push(format!(
+                    "materials[{index}].a_perp_field must contain finite values >= 0"
+                ));
+            }
+        }
+        if let Some(values) = material.curie_temperature_field.as_ref() {
+            if values.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                errors.push(format!(
+                    "materials[{index}].curie_temperature_field must contain finite values > 0 K"
+                ));
+            }
         }
     }
 }
@@ -4582,9 +4711,14 @@ match &study {
         equilibrium,
         k_sampling,
         bias_field_sweep,
+        normalization,
         damping_policy,
         spin_wave_bc,
         magnetostatic_bc,
+        mode_tracking,
+        include_mechanics,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
         ..
     } => {
         validate_frequency_response_dynamics(dynamics, &mut errors);
@@ -4594,11 +4728,38 @@ match &study {
         match operator.kind {
             EigenOperatorIR::LinearizedLlg => {}
             EigenOperatorIR::Full2x2 => {}
+            EigenOperatorIR::Bdmm(basis) => {
+                if *normalization != EigenNormalizationIR::UnitL2 {
+                    errors.push("eigenmodes.bdmm requires unit_l2 normalization".to_string());
+                }
+                if basis.thickness_modes == Some(0) {
+                    errors.push("eigenmodes.bdmm.thickness_modes must be positive".to_string());
+                }
+                if *damping_policy != EigenDampingPolicyIR::Ignore
+                    || spin_wave_bc.kind() != SpinWaveBoundaryKindIR::Floquet
+                    || !magnetostatic_bc.is_open()
+                    || !spin_wave_bc.boundary_pair_ids().is_empty()
+                {
+                    errors.push("eigenmodes.bdmm requires conservative damping, grid Floquet seams and open magnetostatics".to_string());
+                }
+                if matches!(equilibrium, EquilibriumSourceIR::Artifact { .. })
+                    || bias_field_sweep.is_some()
+                    || mode_tracking.is_some()
+                    || *include_mechanics
+                    || equilibrium_mechanics.is_some()
+                    || mechanical_damping_policy.is_some()
+                {
+                    errors.push("eigenmodes.bdmm does not support artifact equilibrium, field sweeps, explicit mode tracking or mechanics".to_string());
+                }
+            }
         }
         match target {
             EigenTargetIR::Lowest => {}
             EigenTargetIR::Nearest { frequency_hz } => {
-                if *frequency_hz <= 0.0 {
+                if !frequency_hz.is_finite()
+                    || *frequency_hz < 0.0
+                    || (*frequency_hz == 0.0 && !matches!(operator.kind, EigenOperatorIR::Bdmm(_)))
+                {
                     errors.push(
                         "eigenmodes.target.frequency_hz must be positive".to_string(),
                     );
@@ -4834,6 +4995,9 @@ match &study {
         match operator.kind {
             EigenOperatorIR::LinearizedLlg => {}
             EigenOperatorIR::Full2x2 => {}
+            EigenOperatorIR::Bdmm(_) => {
+                errors.push("frequency_response does not support the BDMM operator".to_string());
+            }
         }
         if let EquilibriumSourceIR::Artifact { path } = equilibrium {
             if path.trim().is_empty() {
@@ -5828,17 +5992,32 @@ fn validate_mtj_problem_extensions(problem: &ProblemIR, errors: &mut Vec<String>
             ));
         } else {
             match asset.parameter {
-                MaterialParameterNameIR::Ms if asset.values.iter().any(|v| *v <= 0.0) => {
-                    errors.push(format!(
-                        "material_field_assets[{idx}].values for Ms must all be > 0"
-                    ));
+                MaterialParameterNameIR::Ms => {
+                    let invalid = if problem.allows_zero_ms() {
+                        asset.values.iter().any(|v| *v < 0.0)
+                    } else {
+                        asset.values.iter().any(|v| *v <= 0.0)
+                    };
+                    if invalid {
+                        errors.push(format!(
+                            "material_field_assets[{idx}].values for Ms must all be {}",
+                            if problem.allows_zero_ms() { ">= 0" } else { "> 0" }
+                        ));
+                    }
                 }
-                MaterialParameterNameIR::Aex | MaterialParameterNameIR::Alpha
+                MaterialParameterNameIR::Aex
+                | MaterialParameterNameIR::AexPerp
+                | MaterialParameterNameIR::Alpha
                     if asset.values.iter().any(|v| *v < 0.0) =>
                 {
                     errors.push(format!(
                         "material_field_assets[{idx}].values for {:?} must all be >= 0",
                         asset.parameter
+                    ));
+                }
+                MaterialParameterNameIR::Tc if asset.values.iter().any(|v| *v <= 0.0) => {
+                    errors.push(format!(
+                        "material_field_assets[{idx}].values for Tc must all be > 0 K"
                     ));
                 }
                 MaterialParameterNameIR::AnisotropyAxis

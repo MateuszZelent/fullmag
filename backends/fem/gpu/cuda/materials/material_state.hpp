@@ -26,6 +26,8 @@ struct FemGpuMaterialDeviceState {
     double *kc1 = nullptr;
     double *kc2 = nullptr;
     double *kc3 = nullptr;
+    double *tc = nullptr;
+    bool tc_uploaded = false;
 };
 
 } // namespace fullmag::fem

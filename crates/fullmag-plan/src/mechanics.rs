@@ -1876,11 +1876,7 @@ fn build_resolved_materials(
     let study_gamma0 = problem
         .study
         .optional_dynamics()
-        .map(|d| match d {
-            fullmag_ir::DynamicsIR::Llg {
-                gyromagnetic_ratio, ..
-            } => *gyromagnetic_ratio,
-        })
+        .map(fullmag_ir::DynamicsIR::gyromagnetic_ratio)
         .filter(|g| g.is_finite() && *g > 0.0)
         .unwrap_or(DEFAULT_GAMMA0_M_A_S);
 

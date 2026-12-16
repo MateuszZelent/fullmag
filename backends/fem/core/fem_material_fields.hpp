@@ -3,6 +3,7 @@
 #include "fullmag_fem.h"
 #include "core/fem_material_runtime.hpp"
 
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
@@ -39,6 +40,16 @@ struct FemMaterialFieldsRuntimeState {
     std::vector<double> Kc3_field;
     std::vector<double> Ms_element_field;
     std::vector<double> A_element_field;
+    /* Task 3 / Task 4 extensions (docs/physics/1070). */
+    bool allow_zero_ms = false;
+    bool has_exchange_stiffness_perp = false;
+    double exchange_stiffness_perp = 0.0;
+    std::vector<double> A_perp_field;
+    bool has_exchange_normal = false;
+    std::array<double, 3> exchange_normal{0.0, 0.0, 1.0};
+    std::vector<double> exchange_normal_x_field;
+    std::vector<double> exchange_normal_y_field;
+    std::vector<double> exchange_normal_z_field;
     std::optional<FemMaterialRuntimeAdapter> runtime;
 };
 
@@ -54,6 +65,12 @@ struct FemMaterialFieldsRuntimeState {
  * sizing, runtime device selection, or interaction field computation.
  */
 void initialize_material_plan_fields(Context &ctx, const fullmag_fem_plan_desc &plan);
+
+/* Import and ABI-validate optional v6 vdW-exchange / zero-Ms / LLB extension. */
+bool initialize_vdw_thermo_llb_ext(
+    Context &ctx,
+    const fullmag_fem_vdw_thermo_llb_ext_v1 *ext,
+    std::string &error);
 
 void copy_plan_material_fields(Context &ctx, const fullmag_fem_plan_desc &plan);
 

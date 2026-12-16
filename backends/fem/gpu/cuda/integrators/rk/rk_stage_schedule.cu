@@ -154,7 +154,10 @@ bool gpu_rk_run_stage_attempt(
         gpu.rk.attempt_control.device,
         n,
         stream,
-        &ctx.gpu_state.performance_counters);
+        &ctx.gpu_state.performance_counters,
+        !ctx.llb.enabled,
+        gpu.materials.ms,
+        ctx.material_fields.allow_zero_ms);
     if (!cuda_launch_ok("launch GPU RK accept/normalize", reason)) {
         gpu.rk.fsal_valid = false;
         return false;

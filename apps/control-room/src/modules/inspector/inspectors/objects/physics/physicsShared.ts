@@ -29,12 +29,7 @@ import type {
   PermittivityUpper6,
   PiezoEVoigt3x6,
 } from "@/shared/domain/physics/piezoelectricPresets";
-import {
-  findInteractionSpec,
-  type InteractionDiscretization,
-  type InteractionSpec,
-  type PhysicsInteractionId,
-} from "@/shared/domain/physics/interactions";
+import type { InteractionDiscretization } from "@/shared/domain/physics/interactions";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 
 import type {
@@ -43,9 +38,20 @@ import type {
   SurfaceNormalSource,
   VectorFunctionFrame,
 } from "../curvilinearNormalField";
-import { mechanicsModuleHelp, type ModuleHelpContent } from "./physicsModuleHelp";
+import type { ScalarFieldMode } from "../curvilinearScalarField";
 import { commitObjectInteractionMutation } from "../../../panels/PhysicsInteractionPanel.model";
 import type { SceneObjectItem as SceneObject } from "../../../panels/model-roots/SpecInspectorHost";
+
+export {
+  buildModuleHelpContent,
+  decodeEndpointKey,
+  encodeEndpointKey,
+  endpointSignature,
+  formatEndpointResolutionStatus,
+  formatToleranceMeters,
+  uniqueCouplingId,
+  type CouplingSpecDraft,
+} from "./physicsCouplingAndHelp";
 
 export type SceneCoupling = Extract<
   AuthoringTransactionRequest,
@@ -104,6 +110,12 @@ export interface ObjectPhysicsMatrixDraft {
   transportAndSpinLinks: readonly ScopedPhysicsModuleLink[];
   demagGlobalEnabled: boolean;
   discretization: InteractionDiscretization;
+  vdwAPerpSummary: string;
+  tcFieldSummary: string;
+  strainLawEnabled: boolean;
+  strainLawSummary: string;
+  dynamicsKind: "llg" | "llb";
+  dynamicsSummary: string;
 }
 
 export const ROTATED_DMI_EXCHANGE_ERROR =
@@ -326,6 +338,7 @@ export function resolveTargetStudyExchangeEnabled(input: {
 export async function commitObjectExchangeMutation(input: {
   objectId: string;
   enabled: boolean;
+  params?: JsonObject;
   baseRevision: number | null;
   studyRec: Record<string, unknown> | null;
   sceneObjects: SceneResource["objects"] | undefined;
@@ -337,6 +350,7 @@ export async function commitObjectExchangeMutation(input: {
   const {
     objectId,
     enabled,
+    params,
     baseRevision,
     studyRec,
     sceneObjects,
@@ -350,6 +364,7 @@ export async function commitObjectExchangeMutation(input: {
     base_revision: baseRevision,
     present: true,
     enabled,
+    ...(params ? { params } : {}),
   };
   const committedRev = await commitObjectInteractionMutation({
     interactionKind: "exchange",
@@ -449,94 +464,6 @@ export function activeLaneOperationIdForModule(
 
 export type { ModuleHelpContent } from "./physicsModuleHelp";
 
-export function buildModuleHelpContent(
-  kind: string,
-  objectId: string | null,
-): ModuleHelpContent {
-  const mechanics = mechanicsModuleHelp(kind);
-  if (mechanics) return mechanics;
-
-  const knownSpec: InteractionSpec | undefined = findInteractionSpec(
-    kind as PhysicsInteractionId,
-    objectId,
-  );
-  if (knownSpec) {
-    return {
-      title: knownSpec.label,
-      description: knownSpec.description,
-      scope:
-        knownSpec.scope === "global"
-          ? "Global"
-          : knownSpec.scope === "global_or_object_or_region"
-            ? "Global, object, or region"
-            : "Object or region",
-      storage:
-        knownSpec.storage === "object_interaction"
-          ? "Object interaction resource"
-          : knownSpec.storage === "study"
-            ? "Study transaction"
-            : "Planner / backend deferred",
-      docsPage: knownSpec.docsPage,
-      fields: knownSpec.fields,
-    };
-  }
-  if (kind === "thermal_noise") {
-    return {
-      title: "Thermal Stochastic Field",
-      description:
-        "Brownian stochastic thermal fluctuation field governed by the fluctuation-dissipation theorem.",
-      scope: "Global",
-      storage: "Study transaction (study.thermal_noise)",
-      fields: [
-        {
-          id: "temperature",
-          label: "Bath temperature T",
-          unit: "K",
-          description: "Strictly positive bath temperature in kelvin.",
-        },
-        {
-          id: "seed",
-          label: "Deterministic PRNG seed",
-          unit: null,
-          description:
-            "Optional positive decimal u64 seed (without leading zeroes); leave empty for entropy.",
-        },
-      ],
-    };
-  }
-  if (kind === "periodic_bc") {
-    return {
-      title: "Periodic Boundary Conditions",
-      description:
-        "Translational periodic boundary conditions across lattice axes with truncated periodic-image magnetostatics.",
-      scope: "Global",
-      storage: "Study transaction (study.pbc)",
-      fields: [
-        {
-          id: "axes",
-          label: "Periodic axes [x, y, z]",
-          unit: null,
-          description: "Per-axis boundary condition ('periodic' or 'open').",
-        },
-        {
-          id: "demag",
-          label: "Demag periodicity",
-          unit: null,
-          description:
-            "Truncated periodic images ('truncated_images') or open kernel when demag is disabled.",
-        },
-      ],
-    };
-  }
-  return {
-    title: kind,
-    description: "Graph-reported physics module.",
-    scope: objectId ? "Object" : "Global",
-    storage: "Scene graph projection",
-    fields: [],
-  };
-}
-
 export type CanonicalPhysicsModuleKind =
   | "exchange"
   | "demag"
@@ -550,7 +477,9 @@ export type CanonicalPhysicsModuleKind =
   | "magnetoelastic"
   | "piezoelectricity"
   | "thermal_noise"
-  | "periodic_bc";
+  | "periodic_bc"
+  | "thermodynamics"
+  | "llb_dynamics";
 
 export interface GraphModuleProvenanceSummary {
   id: string;
@@ -572,6 +501,13 @@ export interface PhysicsModuleDraft {
   present: boolean;
   enabled: boolean;
   aex: number;
+  vdwAnisotropicExchange: boolean;
+  aPerpMode: ScalarFieldMode;
+  aPerp: number;
+  aPerpExpr: string;
+  aPerpFrame: VectorFunctionFrame;
+  aPerpFunctionMeta: JsonObject | null;
+  aPerpSampledField: JsonObject | null;
   hasAssignedMaterial: boolean;
   demagRealization: string;
   zeemanVectorT: readonly [number, number, number];
@@ -673,6 +609,34 @@ export interface PhysicsModuleDraft {
   pbcImagesX: number;
   pbcImagesY: number;
   pbcImagesZ: number;
+  // Spatial Tc(r) & StrainThermodynamicLaw
+  tcMode: ScalarFieldMode;
+  tcScalar: number;
+  tcExpr: string;
+  tcFrame: VectorFunctionFrame;
+  tcFunctionMeta: JsonObject | null;
+  tcSampledField: JsonObject | null;
+  strainLawEnabled: boolean;
+  strainTc0K: number;
+  strainTemperatureSet: boolean;
+  strainTemperatureK: number;
+  strainNuA: number;
+  strainNuK: number;
+  strainNuD: number;
+  strainKuzminS: number;
+  strainKuzminBeta: number;
+  strainAllowZeroMs: boolean;
+  strainChiPmCurieConstantK: number;
+  // Spin dynamics regime (LLG vs LLB cleanly separated)
+  dynamicsKind: "llg" | "llb";
+  llbTemperatureK: number;
+  llbSpinS: number;
+  llbLambdaDamp: number;
+  llbMuAtSet: boolean;
+  llbMuAt: number;
+  llbStochastic: boolean;
+  llbThermalSeed: string;
+  llbMReg: number;
   provenance: GraphModuleProvenanceSummary | null;
   missingFromGraph: boolean;
 }
@@ -695,7 +659,9 @@ export function resolveCanonicalPhysicsModuleKind(
     k === "magnetoelastic" ||
     k === "piezoelectricity" ||
     k === "thermal_noise" ||
-    k === "periodic_bc"
+    k === "periodic_bc" ||
+    k === "thermodynamics" ||
+    k === "llb_dynamics"
   ) {
     return k;
   }
@@ -704,6 +670,16 @@ export function resolveCanonicalPhysicsModuleKind(
   if (k === "external_field" || k === "zeeman_field") return "zeeman";
   if (k === "thermal" || k === "brown_noise") return "thermal_noise";
   if (k === "pbc" || k === "physics.pbc") return "periodic_bc";
+  if (
+    k === "strain_thermodynamics" ||
+    k === "strain_thermodynamic_law" ||
+    k === "tc_field"
+  ) {
+    return "thermodynamics";
+  }
+  if (k === "llb" || k === "dynamics" || k === "llg_llb") {
+    return "llb_dynamics";
+  }
   return null;
 }
 
@@ -738,6 +714,10 @@ export function moduleTitleForKind(
       return "Thermal Stochastic Field";
     case "periodic_bc":
       return "Periodic Boundary Conditions";
+    case "thermodynamics":
+      return "Strain Thermodynamics & Tc(r)";
+    case "llb_dynamics":
+      return "Spin Dynamics (LLG / LLB)";
     case null:
       return rawKind ? `Physics Module (${rawKind})` : "Physics Module";
   }
@@ -801,109 +781,4 @@ export function isRequiredModuleKind(
 ): boolean {
   if (scopeKind === "global") return true;
   return kind === "exchange" || kind === "demag";
-}
-
-export interface CouplingSpecDraft {
-  couplingId: string;
-  exists: boolean;
-  enabled: boolean;
-  kind: "rkky" | "interlayer_exchange" | "exchange";
-  capabilityPolicy: "" | SceneCouplingCapabilityPolicy;
-  endpointAKey: string;
-  endpointASurfaceSelector: string;
-  endpointBKey: string;
-  endpointBSurfaceSelector: string;
-  jRkky: number;
-  j1: number;
-  j2: number;
-  exchangeMode: "harmonic_mean" | "explicit" | "disabled";
-  explicitAex: number;
-  hasExchangeScale: boolean;
-  exchangeScale: number;
-}
-
-export function encodeEndpointKey(
-  ep: Record<string, unknown> | null | undefined,
-  fallbackObj: string,
-): { key: string; surfaceSelector: string } {
-  if (!ep) return { key: `object::${fallbackObj}`, surfaceSelector: "+z" };
-  const objId =
-    typeof ep.object === "string" && ep.object.trim()
-      ? ep.object.trim()
-      : typeof ep.object_id === "string" && ep.object_id.trim()
-        ? ep.object_id.trim()
-        : fallbackObj;
-  const kind = typeof ep.kind === "string" ? ep.kind.trim() : "";
-  const selector = typeof ep.selector === "string" ? ep.selector.trim() : "";
-  const regId = typeof ep.region_id === "string" ? ep.region_id.trim() : "";
-  if (kind === "surface" || selector) {
-    return {
-      key: `surface::${objId}`,
-      surfaceSelector: selector || "+z",
-    };
-  }
-  if (kind === "region" || regId) {
-    return {
-      key: `region::${objId}::${regId}`,
-      surfaceSelector: "+z",
-    };
-  }
-  return {
-    key: `object::${objId}`,
-    surfaceSelector: "+z",
-  };
-}
-
-export function decodeEndpointKey(
-  key: string,
-  surfaceSelector: string,
-): SceneCouplingEndpoint {
-  const parts = key.split("::");
-  const mode = parts[0] ?? "object";
-  const object = parts[1] ?? "";
-  if (mode === "surface") {
-    return {
-      kind: "surface",
-      object,
-      selector: surfaceSelector.trim() || "+z",
-    };
-  }
-  if (mode === "region" && parts[2]) {
-    return {
-      kind: "region",
-      object,
-      region_id: parts[2],
-    };
-  }
-  return { kind: "object", object };
-}
-
-export function endpointSignature(key: string, surfaceSelector: string): string {
-  return key.startsWith("surface::")
-    ? `${key}::${surfaceSelector.trim() || "+z"}`
-    : key;
-}
-
-export function formatEndpointResolutionStatus(
-  status: string | null | undefined,
-): string {
-  if (!status || status === "resolution_unavailable") {
-    return "Pending mesh resolution";
-  }
-  return status.replace(/_/g, " ");
-}
-
-export function formatToleranceMeters(tolerance: number | null | undefined): string {
-  if (typeof tolerance !== "number" || !Number.isFinite(tolerance)) {
-    return "Default solver tolerance";
-  }
-  return `${tolerance.toExponential(3)} m`;
-}
-
-export function uniqueCouplingId(existingIds: ReadonlySet<string>): string {
-  let idx = 1;
-  while (existingIds.has(`coupling-${idx}`)) {
-    idx += 1;
-  }
-  return `coupling-${idx}`;
 }

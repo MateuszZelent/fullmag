@@ -22,6 +22,7 @@ from docker_volume_activation_reconcile import _validate_helper, _validate_helpe
 from docker_volume_reconcile import digest, fingerprint, require
 
 SCHEMA = journal.PUBLICATION_TIMEOUT_SCHEMA
+NEVER_STARTED = "0001-01-01T00:00:00Z"
 ERROR = "Backend publication observation timed out; services and volumes retained"
 
 
@@ -45,12 +46,14 @@ def validate_receipt(receipt, document, control, identity, attempt):
             "Development source, services or image changed")
     env = document["services"]["backend"]["environment"]
     require(env.get("FULLMAG_SESSION_STORAGE_PROFILE") == "linux-native-v1"
-            and env.get("FULLMAG_STARTUP_ENABLED") != "1" and receipt.get("ui_mode") == "gui",
+            and env.get("FULLMAG_STARTUP_ENABLED") != "1" and receipt.get("ui_mode") in ("gui", "headless"),
             "A plain initial Linux DEV startup is required")
     for role in ("backend", "frontend"):
         journal._require_sha(receipt.get(role + "_container"), role + " ID")
         require(bool(receipt.get(role + "_started_at")), "Missing service incarnation")
     require(receipt["backend_container"] != receipt["frontend_container"], "Repeated container ID")
+    require((receipt["frontend_started_at"] == NEVER_STARTED) == (receipt["ui_mode"] == "headless"),
+            "Frontend start pin differs from the original UI mode")
 
 
 def validate_exit(state, started_at):
@@ -60,6 +63,23 @@ def validate_exit(state, started_at):
             and state.get("Paused") is False and state.get("Restarting") is False
             and state.get("OOMKilled") is False and not state.get("Error"),
             "The original backend is not stopped after an admission failure")
+
+
+def validate_frontend(record, ui_mode):
+    state = record["State"]
+    if ui_mode == "headless":
+        # Compose creates both services but only starts the backend.
+        require(state.get("Status") == "created" and state.get("Running") is False
+                and state.get("StartedAt") == state.get("FinishedAt") == NEVER_STARTED
+                and state.get("Pid") == state.get("ExitCode") == record.get("RestartCount") == 0
+                and state.get("Paused") is False and state.get("Restarting") is False
+                and state.get("OOMKilled") is False and state.get("Dead") is False
+                and state.get("Error") == "",
+                "Headless recovery requires the original never-started frontend")
+    else:
+        require(ui_mode == "gui" and state.get("Running") is True
+                and state.get("Health", {}).get("Status") == "healthy",
+                "The retained frontend must still be healthy")
 
 
 def service_evidence(control, identity, receipt, document, helper_id):
@@ -83,9 +103,7 @@ def service_evidence(control, identity, receipt, document, helper_id):
         dev._validate_retained_service(document, record, role, image["Config"],
                                        expected_started_at=receipt[role + "_started_at"])
     validate_exit(actual["backend"]["State"], receipt["backend_started_at"])
-    frontend = actual["frontend"]["State"]
-    require(frontend["Running"] and frontend.get("Health", {}).get("Status") == "healthy",
-            "The retained frontend must still be healthy")
+    validate_frontend(actual["frontend"], receipt["ui_mode"])
     dev._assert_private_restart_network(actual, ids, control.project)
     return {role: fingerprint(doc) for role, doc in actual.items()}, actual["backend"]["State"]["FinishedAt"]
 

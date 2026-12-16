@@ -222,8 +222,10 @@ Jeżeli początkowa próba `development` zakończyła się błędem
 Trwająca kompilacja i działające API wykluczają tę procedurę. Poniższe
 polecenie obsługuje przypadek, w którym Make zakończył się pomyślnie, ale
 backend sam zakończył pracę z kodem 2 po upływie czasu oczekiwania na
-`linux-native-v1`. Pierwotny kontroler musi nadal posiadać blokadę, frontend
-musi być zdrowy, a magazyn uruchomień pusty.
+`linux-native-v1`. Pierwotny kontroler musi nadal posiadać blokadę, a magazyn
+uruchomień musi być pusty. W trybie GUI frontend musi działać i przechodzić
+kontrolę zdrowia. W trybie `--headless` wymagany jest pierwotny kontener
+frontendu w stanie `created`, bez śladów uruchomienia lub restartu.
 
 ```bash
 python3 -B scripts/docker_volume_publication_timeout.py --source-root "$PWD" \

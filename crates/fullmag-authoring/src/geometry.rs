@@ -314,6 +314,16 @@ pub fn geometry_capabilities(revision: u64) -> GeometryCapabilitiesResource {
                 false,
                 GeometrySupportStatus::Production,
             ),
+            primitive(
+                "wrinkle_shell",
+                "Wrinkle Shell",
+                "core",
+                true,
+                true,
+                true,
+                false,
+                GeometrySupportStatus::Production,
+            ),
             // Closed local STL volumes are executable FEM authoring inputs.
             // Workload/runtime qualification remains distinct from this flag.
             primitive(
@@ -1073,6 +1083,41 @@ fn validate_geometry_node_depth(
                 path,
                 diagnostics,
             );
+        }
+        "WrinkleShell" | "wrinkle_shell" => {
+            for key in ["width", "period_y", "thickness"] {
+                validate_positive_number_param(
+                    &geometry.geometry_params,
+                    key,
+                    object_id,
+                    path,
+                    diagnostics,
+                );
+            }
+            let profile_ok = geometry
+                .geometry_params
+                .get("profile_expr")
+                .or_else(|| geometry.geometry_params.get("profile"))
+                .and_then(Value::as_str)
+                .is_some_and(|expr| !expr.trim().is_empty());
+            if !profile_ok {
+                diagnostics.push(error(
+                    "GEOMETRY_PARAM_INVALID",
+                    "WrinkleShell requires a non-empty profile_expr string",
+                    Some(object_id.to_string()),
+                    Some(format!("{path}.geometry_params.profile_expr")),
+                    &["mesh", "solve"],
+                ));
+            }
+            for key in ["membrane_strain", "c13_over_c33", "z0"] {
+                validate_optional_finite_number_param(
+                    &geometry.geometry_params,
+                    key,
+                    object_id,
+                    path,
+                    diagnostics,
+                );
+            }
         }
         "MicrostripAntennaLayout" => {
             if *backend_target != GeometryBackendTarget::Fem {
@@ -2910,6 +2955,29 @@ fn derive_geometry_bounds(geometry: &SceneGeometry) -> Option<([f64; 3], [f64; 3
             }
             let zm = amplitude.abs() + 0.5 * height;
             Some(([-0.5 * length, -0.5 * width, z0 - zm], [0.5 * length, 0.5 * width, z0 + zm]))
+        }
+        "WrinkleShell" | "wrinkle_shell" => {
+            let width = number_param(&geometry.geometry_params, "width")?;
+            let period_y = number_param(&geometry.geometry_params, "period_y")?;
+            let thickness = number_param(&geometry.geometry_params, "thickness")?;
+            let z0 = number_param(&geometry.geometry_params, "z0").unwrap_or(0.0);
+            if !(width.is_finite()
+                && width > 0.0
+                && period_y.is_finite()
+                && period_y > 0.0
+                && thickness.is_finite()
+                && thickness > 0.0
+                && z0.is_finite())
+            {
+                return None;
+            }
+            let half_w = 0.5 * width;
+            let half_p = 0.5 * period_y;
+            let half_t = 0.5 * thickness;
+            Some((
+                [-half_w, -half_p, z0 - half_t],
+                [half_w, half_p, z0 + half_t],
+            ))
         }
         "Translate" => {
             let offset = vec3_param(&geometry.geometry_params, "offset")

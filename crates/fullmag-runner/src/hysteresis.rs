@@ -8892,6 +8892,10 @@ mod tests {
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             anisotropy_axis_field: None,
             ms_element_field: Some(vec![1.0, 3.0]),
@@ -8958,6 +8962,9 @@ mod tests {
             use_consistent_mass: None,
             mtj_interfaces: None,
             voronoi_realizations: Vec::new(),
+            exchange_normal_field: None,
+            allow_zero_ms: false,
+            llb: None,
         };
 
         crate::types::reset_fem_mesh_fingerprint_count();

@@ -38,6 +38,11 @@ import {
   validateCurvilinearVectorField,
 } from "../curvilinearNormalField";
 import {
+  findObjectMaterialParameterField,
+  parseCurvilinearScalarField,
+  validateCurvilinearScalarField,
+} from "../curvilinearScalarField";
+import {
   activeLaneOperationIdForModule,
   activeObjectScopedDmiKind,
   asJsonRecord,
@@ -210,6 +215,9 @@ export function hydratePhysicsModuleBaseline(input: {
       : null;
   const rotDmiVal = studyRotatedDmiNumber(studyRec);
   const thermalNoiseRec = asJsonRecord(studyRec.thermal_noise);
+  const dynamicsRec = asJsonRecord(studyRec.dynamics);
+  const thermodynamicsRec = asJsonRecord(studyRec.thermodynamics);
+  const scalingRec = asJsonRecord(thermodynamicsRec?.scaling);
   const pbcRec = asJsonRecord(studyRec.pbc);
   const pbcAxesRaw = Array.isArray(pbcRec?.axes) ? pbcRec.axes : null;
   const pbcAxes = pbcAxesRaw
@@ -251,6 +259,14 @@ export function hydratePhysicsModuleBaseline(input: {
       case "periodic_bc":
         present = true;
         enabled = pbcAxes.length > 0;
+        break;
+      case "thermodynamics":
+        present = true;
+        enabled = scalingRec !== null;
+        break;
+      case "llb_dynamics":
+        present = true;
+        enabled = String(dynamicsRec?.kind ?? "llg").toLowerCase() === "llb";
         break;
       default:
         present = true;
@@ -391,6 +407,58 @@ export function hydratePhysicsModuleBaseline(input: {
     [0, 0, 1],
   );
 
+  const wholeObjectAPerpField = findObjectMaterialParameterField(sceneObj, "aex_perp");
+  const rawAPerpField = params.a_perp_field ?? wholeObjectAPerpField;
+  const rawAPerpScalar =
+    typeof params.a_perp === "number"
+      ? params.a_perp
+      : typeof props.A_perp === "number"
+        ? props.A_perp
+        : typeof props.exchange_stiffness_perp === "number"
+          ? props.exchange_stiffness_perp
+          : null;
+  const vdwAnisotropicExchange =
+    rawAPerpField !== null && rawAPerpField !== undefined
+      ? true
+      : rawAPerpScalar !== null && Number.isFinite(rawAPerpScalar);
+  const parsedAPerp = parseCurvilinearScalarField(
+    rawAPerpField,
+    rawAPerpScalar,
+    typeof props.Aex === "number" && props.Aex > 0 ? props.Aex * 0.1 : 0.1e-12,
+    "0.1e-12",
+    "J/m",
+  );
+
+  const wholeObjectTcField = findObjectMaterialParameterField(sceneObj, "tc");
+  const rawTcScalar =
+    typeof props.Tc === "number"
+      ? props.Tc
+      : typeof props.curie_temperature === "number"
+        ? props.curie_temperature
+        : null;
+  const parsedTc = parseCurvilinearScalarField(
+    wholeObjectTcField,
+    rawTcScalar,
+    61.0,
+    "61.0 + 45.0 * exp(-(x / 120e-9)**2)",
+    "K",
+  );
+
+  const strainLawEnabled = scalingRec !== null;
+  const strainTemperatureRaw =
+    typeof scalingRec?.temperature_k === "number" && Number.isFinite(scalingRec.temperature_k)
+      ? scalingRec.temperature_k
+      : null;
+
+  const dynamicsKind: "llg" | "llb" =
+    String(dynamicsRec?.kind ?? "llg").trim().toLowerCase() === "llb"
+      ? "llb"
+      : "llg";
+  const llbMuAtRaw =
+    typeof dynamicsRec?.mu_at === "number" && Number.isFinite(dynamicsRec.mu_at)
+      ? dynamicsRec.mu_at
+      : null;
+
   return {
     moduleId: physicsModuleId ?? rawKind,
     rawKind,
@@ -398,9 +466,22 @@ export function hydratePhysicsModuleBaseline(input: {
     scopeKind,
     objectId,
     objectName: sceneObj?.name?.trim() || objectId || "Global Physics",
-    present,
-    enabled,
+    present:
+      moduleKind === "thermodynamics" || moduleKind === "llb_dynamics" ? true : present,
+    enabled:
+      moduleKind === "thermodynamics"
+        ? strainLawEnabled
+        : moduleKind === "llb_dynamics"
+          ? dynamicsKind === "llb"
+          : enabled,
     aex: typeof props.Aex === "number" ? props.Aex : 13e-12,
+    vdwAnisotropicExchange,
+    aPerpMode: parsedAPerp.mode,
+    aPerp: parsedAPerp.uniform,
+    aPerpExpr: parsedAPerp.expr,
+    aPerpFrame: parsedAPerp.frame,
+    aPerpFunctionMeta: parsedAPerp.preservedFunctionMeta,
+    aPerpSampledField: parsedAPerp.preservedSampledField,
     hasAssignedMaterial: Boolean(matId),
     demagRealization,
     zeemanVectorT: extField ?? readV3(params.field_t, [0, 0, 0.02]),
@@ -553,6 +634,42 @@ export function hydratePhysicsModuleBaseline(input: {
     pbcImagesX: pbcImageCounts[0] || 10,
     pbcImagesY: pbcImageCounts[1] || 10,
     pbcImagesZ: pbcImageCounts[2] || 10,
+    tcMode: parsedTc.mode,
+    tcScalar: parsedTc.uniform,
+    tcExpr: parsedTc.expr,
+    tcFrame: parsedTc.frame,
+    tcFunctionMeta: parsedTc.preservedFunctionMeta,
+    tcSampledField: parsedTc.preservedSampledField,
+    strainLawEnabled,
+    strainTc0K: readFinite(scalingRec?.tc0_k, rawTcScalar ?? 61.0),
+    strainTemperatureSet: strainTemperatureRaw !== null,
+    strainTemperatureK: strainTemperatureRaw ?? 70.0,
+    strainNuA: readFinite(scalingRec?.nu_a, 1.8),
+    strainNuK: readFinite(scalingRec?.nu_k, 3.0),
+    strainNuD: readFinite(scalingRec?.nu_d, 1.8),
+    strainKuzminS: readFinite(scalingRec?.kuzmin_s, 1.6),
+    strainKuzminBeta: readFinite(scalingRec?.kuzmin_beta, 0.36),
+    strainAllowZeroMs:
+      typeof scalingRec?.allow_zero_ms === "boolean"
+        ? scalingRec.allow_zero_ms
+        : typeof thermodynamicsRec?.allow_zero_ms === "boolean"
+          ? thermodynamicsRec.allow_zero_ms
+          : true,
+    strainChiPmCurieConstantK: readFinite(scalingRec?.chi_pm_curie_constant_k, 0.0),
+    dynamicsKind,
+    llbTemperatureK: readFinite(dynamicsRec?.temperature_k, 70.0),
+    llbSpinS: readFinite(dynamicsRec?.spin_s, 1.5),
+    llbLambdaDamp: readFinite(dynamicsRec?.lambda_damp, 0.02),
+    llbMuAtSet: llbMuAtRaw !== null,
+    llbMuAt: llbMuAtRaw ?? 2.78e-23,
+    llbStochastic: dynamicsRec?.stochastic === true,
+    llbThermalSeed:
+      typeof dynamicsRec?.thermal_seed === "string"
+        ? dynamicsRec.thermal_seed
+        : typeof dynamicsRec?.thermal_seed === "number"
+          ? String(dynamicsRec.thermal_seed)
+          : "",
+    llbMReg: readFinite(dynamicsRec?.m_reg, 1e-12),
     provenance,
     missingFromGraph,
   };
@@ -682,6 +799,72 @@ export function evaluatePhysicsModuleConflictOrLaneError(
       "Uniaxial axis",
     );
     if (axisError) return axisError;
+  }
+  if (d.moduleKind === "exchange" && d.scopeKind === "object" && d.vdwAnisotropicExchange) {
+    const aPerpError = validateCurvilinearScalarField(
+      {
+        mode: d.aPerpMode,
+        uniform: d.aPerp,
+        expr: d.aPerpExpr,
+        frame: d.aPerpFrame,
+        unit: "J/m",
+        preservedFunctionMeta: d.aPerpFunctionMeta,
+        preservedSampledField: d.aPerpSampledField,
+      },
+      "Interlayer exchange A_perp",
+      { nonNegative: true },
+    );
+    if (aPerpError) return aPerpError;
+  }
+  if (d.moduleKind === "thermodynamics") {
+    if (d.scopeKind === "object") {
+      const tcError = validateCurvilinearScalarField(
+        {
+          mode: d.tcMode,
+          uniform: d.tcScalar,
+          expr: d.tcExpr,
+          frame: d.tcFrame,
+          unit: "K",
+          preservedFunctionMeta: d.tcFunctionMeta,
+          preservedSampledField: d.tcSampledField,
+        },
+        "Curie temperature Tc",
+        { strictlyPositive: true },
+      );
+      if (tcError) return tcError;
+    }
+    if (d.strainLawEnabled) {
+      if (!(d.strainTc0K > 0)) return "StrainThermodynamicLaw tc0_k must be strictly positive.";
+      if (d.strainTemperatureSet && !(d.strainTemperatureK > 0)) {
+        return "StrainThermodynamicLaw temperature_k must be strictly positive.";
+      }
+      if (!(d.strainNuA > 0) || !(d.strainNuK > 0) || !(d.strainNuD > 0)) {
+        return "StrainThermodynamicLaw exponents (nu_a, nu_k, nu_d) must be strictly positive.";
+      }
+      if (!(d.strainKuzminS > 0)) {
+        return "StrainThermodynamicLaw kuzmin_s must be strictly positive.";
+      }
+      if (!(d.strainKuzminBeta > 0 && d.strainKuzminBeta < 1)) {
+        return "StrainThermodynamicLaw kuzmin_beta must lie strictly in (0, 1).";
+      }
+      if (!(d.strainChiPmCurieConstantK >= 0)) {
+        return "StrainThermodynamicLaw chi_pm_curie_constant_k must be non-negative.";
+      }
+    }
+  }
+  if (d.moduleKind === "llb_dynamics" && d.dynamicsKind === "llb") {
+    if (!(d.llbTemperatureK > 0)) return "LLB temperature_k must be strictly positive (> 0 K).";
+    if (!(d.llbSpinS > 0)) return "LLB spin_s must be strictly positive.";
+    if (!(d.llbLambdaDamp > 0)) return "LLB lambda_damp must be strictly positive.";
+    if (d.llbMuAtSet && !(d.llbMuAt > 0)) return "LLB mu_at must be strictly positive.";
+    if (!(d.llbMReg > 0)) return "LLB m_reg must be strictly positive.";
+    if (
+      d.llbStochastic &&
+      d.llbThermalSeed.trim() !== "" &&
+      !/^[1-9][0-9]*$/.test(d.llbThermalSeed.trim())
+    ) {
+      return "LLB thermal_seed must be a positive decimal integer without leading zeroes.";
+    }
   }
   const opId = activeLaneOperationIdForModule(d.moduleKind);
   if (opId && activeLane) {

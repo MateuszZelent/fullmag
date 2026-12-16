@@ -36,6 +36,7 @@ using namespace fullmag::fdm;
 // Forward declarations from .cu files — must be in correct namespace
 namespace fullmag { namespace fdm {
 extern void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
+extern void launch_llb_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
 extern void launch_heun_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
 extern void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
 extern void launch_dp45_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
@@ -723,7 +724,19 @@ int execute_single_grid_step_transaction(
                     "fdm_gpu_integrator_elastodynamics_unsupported: bound elastodynamics is not supported for ABM3 or RK4+SINGLE on fdm_gpu_cuda";
                 return FULLMAG_FDM_ERR_UNSUPPORTED;
             }
-            if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+            if (ctx.has_llb) {
+                if (ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+                    ctx.last_error =
+                        "vdw_thermo_llb_requires_fp64: LLB dynamics requires FP64 double precision";
+                    return FULLMAG_FDM_ERR_UNSUPPORTED;
+                }
+                if (ctx.integrator != FULLMAG_FDM_INTEGRATOR_HEUN) {
+                    ctx.last_error =
+                        "llb_dynamics_requires_heun_integrator: LLB dynamics currently requires Heun integrator";
+                    return FULLMAG_FDM_ERR_UNSUPPORTED;
+                }
+                launch_llb_heun_step_fp64(ctx, dt_seconds, &trial_stats);
+            } else if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
                 switch (ctx.integrator) {
                     case FULLMAG_FDM_INTEGRATOR_DP45:
                         launch_dp45_step_fp64(ctx, dt_seconds, &trial_stats); break;
@@ -1395,7 +1408,8 @@ uint64_t fullmag_fdm_capability_bits_v1(void) {
     bits |= FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 |
             FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1 |
             FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1 |
-            FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1;
+            FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1 |
+            FULLMAG_FDM_CAPABILITY_VDW_THERMO_LLB_V1;
 #if defined(FULLMAG_FDM_CUDSS_ENABLED) && FULLMAG_FDM_CUDSS_ENABLED
     bits |= FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1;
 #endif
@@ -1455,7 +1469,9 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     bool reserve_rotated_dmi,
     const ExchangeOperatorInput &exchange_operator,
     bool enable_async_preview_pool,
-    bool static_field_probe = false)
+    bool static_field_probe = false,
+    bool allow_zero_ms = false,
+    bool has_vdw_exchange = false)
 {
 #if FULLMAG_HAS_CUDA
     if (!plan) return nullptr;
@@ -1854,13 +1870,14 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
             "fdm_cuda_heterogeneous_material_unsupported:cellwise_dmi: cellwise DMI fields are not supported on native FDM CUDA";
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
+    ctx->allow_zero_ms = allow_zero_ms;
     const struct {
         const char *name;
         const double *values;
         uint64_t len;
         bool require_positive;
     } cellwise_material_fields[] = {
-        {"ms_field", plan->ms_field, plan->ms_field_len, true},
+        {"ms_field", plan->ms_field, plan->ms_field_len, !allow_zero_ms},
         {"a_field", plan->a_field, plan->a_field_len, false},
         {"alpha_field", plan->alpha_field, plan->alpha_field_len, false},
     };
@@ -1922,7 +1939,10 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
                     } else {
                         continue;
                     }
-                    if (active(neighbor) && coefficients[axis][index] == 0.0) {
+                    const bool paramagnetic_pair =
+                        allow_zero_ms && plan->ms_field != nullptr &&
+                        (plan->ms_field[index] <= 0.0 || plan->ms_field[neighbor] <= 0.0);
+                    if (active(neighbor) && !paramagnetic_pair && coefficients[axis][index] == 0.0) {
                         ctx->last_error =
                             "fdm_dmi_decoupled_exchange_connection: DMI is not supported with a zero exchange connection between two active cells (note 0104)";
                         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
@@ -1931,12 +1951,14 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
             }
         }
     }
-    if (plan->enable_exchange != 0 && !exchange_operator.faces && plan->a_field != nullptr &&
+    if (plan->enable_exchange != 0 && !exchange_operator.faces && !has_vdw_exchange &&
+        plan->a_field != nullptr &&
         !cellwise_values_equal_scalar(
             plan->a_field, plan->a_field_len, plan->active_mask,
             plan->material.exchange_stiffness)) {
-        // CUDA exchange reads A only from the face tail. A variable a_field
-        // without faces would silently run with the scalar A.
+        // CUDA exchange reads A only from the face tail (unless 18-neighbor vdW
+        // exchange is active). A variable a_field without faces would silently
+        // run with the scalar A.
         ctx->last_error =
             "a_field_requires_exchange_faces: a cellwise A that differs from the scalar "
             "exchange stiffness must be passed as FACES exchange coefficients";
@@ -1950,7 +1972,8 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
         const char *owner = nullptr;
         if (!cellwise_ms_or_alpha) {
             // Only a variable A: exchange itself is fully supported.
-        } else if (plan->boundary_correction != FULLMAG_FDM_BOUNDARY_NONE) {
+        } else if (plan->boundary_correction != FULLMAG_FDM_BOUNDARY_NONE &&
+                   plan->precision != FULLMAG_FDM_PRECISION_DOUBLE) {
             owner = "boundary_correction";
         } else if (ctx->has_zhang_li_stt || ctx->has_slonczewski_stt || ctx->has_sot) {
             owner = "spin_torque";
@@ -1959,6 +1982,7 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
             owner = "rotated_dmi_variable_ms";
         }
         if (owner == nullptr && plan->a_field != nullptr &&
+            plan->precision != FULLMAG_FDM_PRECISION_DOUBLE &&
             (plan->has_interfacial_dmi != 0 || plan->has_bulk_dmi != 0 || reserve_rotated_dmi)) {
             owner = "dmi_variable_exchange";
         }
@@ -2186,6 +2210,9 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     {
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
+    if (plan->a_field != nullptr) {
+        ctx->a_field_host.assign(plan->a_field, plan->a_field + ctx->cell_count);
+    }
     if ((plan->ms_field != nullptr || plan->alpha_field != nullptr) &&
         !context_upload_material_fields(
             *ctx, plan->ms_field, plan->alpha_field, ctx->cell_count))
@@ -2347,10 +2374,18 @@ static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
     const fullmag_fdm_plan_desc_v2 *plan,
     fullmag_fdm_backend **out_handle,
     bool enable_async_preview_pool,
-    bool static_field_probe = false)
+    bool static_field_probe = false,
+    const fullmag_fdm_vdw_thermo_llb_desc_v1 *vdw_ext = nullptr)
 {
     if (!out_handle) return FULLMAG_FDM_ERR_INVALID;
     *out_handle = nullptr;
+    if (vdw_ext != nullptr) {
+        if (vdw_ext->abi_version != FULLMAG_FDM_VDW_THERMO_LLB_ABI_V1 ||
+            vdw_ext->struct_size != sizeof(*vdw_ext) ||
+            vdw_ext->reserved0 != 0) {
+            return FULLMAG_FDM_ERR_ABI;
+        }
+    }
     fullmag_fdm_plan_ingestion_v2 *raw_ingestion = nullptr;
     const int abi_status =
         fullmag_fdm_plan_ingestion_v2_create_checked(plan, &raw_ingestion);
@@ -2358,6 +2393,24 @@ static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
     std::unique_ptr<fullmag_fdm_plan_ingestion_v2> ingestion(raw_ingestion);
 #if FULLMAG_HAS_CUDA
     plan = &plan_ingestion_descriptor(*ingestion);
+    const bool vdw_ext_has_features = vdw_ext != nullptr && (
+        vdw_ext->has_exchange_stiffness_perp != 0 ||
+        vdw_ext->a_perp_field != nullptr ||
+        vdw_ext->has_exchange_normal != 0 ||
+        vdw_ext->exchange_normal_xyz_field != nullptr ||
+        vdw_ext->allow_zero_ms != 0 ||
+        vdw_ext->enable_llb != 0 ||
+        vdw_ext->tc_field != nullptr ||
+        vdw_ext->ms_field_override != nullptr);
+    if (vdw_ext_has_features && plan->base.precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    const bool ext_allow_zero_ms = vdw_ext != nullptr && vdw_ext->allow_zero_ms != 0;
+    const bool ext_has_vdw_exchange = vdw_ext != nullptr && (
+        vdw_ext->has_exchange_stiffness_perp != 0 ||
+        vdw_ext->a_perp_field != nullptr ||
+        vdw_ext->has_exchange_normal != 0 ||
+        vdw_ext->exchange_normal_xyz_field != nullptr);
     if (static_field_probe && plan->base.stats_mode != FULLMAG_FDM_STATS_FULL) {
         return FULLMAG_FDM_ERR_INVALID;
     }
@@ -2376,11 +2429,24 @@ static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
         plan->has_rotated_interfacial_dmi != 0,
         exchange_operator,
         enable_async_preview_pool,
-        static_field_probe);
+        static_field_probe,
+        ext_allow_zero_ms,
+        ext_has_vdw_exchange);
     if (!handle) return FULLMAG_FDM_ERR_CUDA;
     *out_handle = handle;
     auto *ctx = reinterpret_cast<Context *>(handle);
     if (!ctx->last_error.empty()) return FULLMAG_FDM_OK;
+
+    if (vdw_ext != nullptr && vdw_ext_has_features) {
+        if (!context_upload_single_grid_vdw_thermo_llb_v1(*ctx, *vdw_ext)) {
+            return FULLMAG_FDM_OK;
+        }
+        context_invalidate_observables(*ctx);
+        if (!static_field_probe && !context_refresh_observables(*ctx)) {
+            return FULLMAG_FDM_OK;
+        }
+        fullmag_fdm_commit_operator_residency(*ctx);
+    }
 
     ctx->has_rotated_interfacial_dmi = plan->has_rotated_interfacial_dmi != 0;
     ctx->D_rotated_interfacial = plan->dmi_D_rotated_interfacial;
@@ -2489,6 +2555,24 @@ int fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked(
     fullmag_fdm_backend **out_handle)
 {
     return fullmag_fdm_backend_create_time_policy_v2_checked_impl(plan, out_handle, false);
+}
+
+int fullmag_fdm_backend_create_v3_checked(
+    const fullmag_fdm_plan_desc_v2 *plan,
+    const fullmag_fdm_vdw_thermo_llb_desc_v1 *vdw_ext,
+    fullmag_fdm_backend **out_handle)
+{
+    return fullmag_fdm_backend_create_time_policy_v2_checked_impl(
+        plan, out_handle, true, false, vdw_ext);
+}
+
+int fullmag_fdm_backend_create_v3_without_async_preview_checked(
+    const fullmag_fdm_plan_desc_v2 *plan,
+    const fullmag_fdm_vdw_thermo_llb_desc_v1 *vdw_ext,
+    fullmag_fdm_backend **out_handle)
+{
+    return fullmag_fdm_backend_create_time_policy_v2_checked_impl(
+        plan, out_handle, false, false, vdw_ext);
 }
 
 int fullmag_fdm_backend_create_static_probe_v1_checked(
@@ -3564,6 +3648,58 @@ int fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
 
     context_invalidate_observables(*ctx);
     if (!refresh_multilayer_transaction_observables(*ctx, false)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    fullmag_fdm_commit_operator_residency(*ctx);
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_vdw_thermo_llb_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_vdw_thermo_llb_desc_v1 *descriptor)
+{
+    if (!handle || !descriptor) return FULLMAG_FDM_ERR_INVALID;
+    if (descriptor->abi_version != FULLMAG_FDM_VDW_THERMO_LLB_ABI_V1 ||
+        descriptor->struct_size != sizeof(*descriptor) ||
+        descriptor->reserved0 != 0) {
+#if FULLMAG_HAS_CUDA
+        reinterpret_cast<Context *>(handle)->last_error =
+            "vdw_thermo_llb_v1_abi_mismatch";
+#endif
+        return FULLMAG_FDM_ERR_ABI;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+        ctx->last_error =
+            "vdw_thermo_llb_v1_requires_prepared_single_grid_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending || ctx->gpu_workspace_step_active ||
+        ctx->step_count != 0 || ctx->current_time != 0.0 ||
+        ctx->gpu_workspace_observed_step_count != 0) {
+        ctx->last_error =
+            "vdw_thermo_llb_v1_must_be_set_before_first_step";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx->last_error =
+            "vdw_thermo_llb_requires_fp64: vdW exchange, zero-Ms masking, and LLB require FP64 double precision";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (!context_upload_single_grid_vdw_thermo_llb_v1(*ctx, *descriptor)) {
+        const bool cuda_fail =
+            ctx->last_error.rfind("cudaMalloc", 0) == 0 ||
+            ctx->last_error.rfind("cudaMemcpy", 0) == 0 ||
+            ctx->last_error.rfind("fdm_gpu_workspace", 0) == 0;
+        return cuda_fail ? FULLMAG_FDM_ERR_CUDA : FULLMAG_FDM_ERR_INVALID;
+    }
+    context_invalidate_observables(*ctx);
+    if (!ctx->static_field_probe && !context_refresh_observables(*ctx)) {
         return FULLMAG_FDM_ERR_CUDA;
     }
     fullmag_fdm_commit_operator_residency(*ctx);

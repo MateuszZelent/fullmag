@@ -56,6 +56,10 @@ const ALLOWED_BACKEND_CONTAINER_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)-
 const ALLOWED_COMPOSE_NETWORK_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)_default$/i;
 const EXEC_SOLVER_SAFE_ENV_RE =
   /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
+// Standalone agent, no compiled @testlab/contracts dependency on the host.
+const MAX_SCENARIO_TIMEOUT_S = 86_400;
+// Match runner-solver's outage tolerance through claim, renewal and handoff.
+const BUILD_JOB_LEASE_S = 30 * 60;
 const EXEC_SOLVER_MAX_STDOUT_CHARS = 512 * 1024;
 const REPO_SUITE_TIMEOUT_MS = 180_000;
 const REPO_SUITE_MAX_OUTPUT_CHARS = 512 * 1024;
@@ -1534,12 +1538,12 @@ export async function executeBuildUpOrExecJob(job, ctx) {
   }, 250);
   flushTimer.unref?.();
 
-  // Renew SQLite job lease (`lease_ttl_s = 120`) every 25s during long builds so active builds never expire.
+  // Keep renewing every 25s, even when the Hub is slow to answer.
   const leaseHeartbeatTimer = setInterval(() => {
     ctx
       .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/heartbeat`, {
         claimed_by: claimedBy,
-        lease_ttl_s: 120,
+        lease_ttl_s: BUILD_JOB_LEASE_S,
       })
       .catch(() => {});
   }, ctx.jobHeartbeatMs);
@@ -1605,7 +1609,10 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         `${ephemeralDir}/_rusage.json`,
       );
 
-      const timeoutMs = Math.min(7200, Math.max(10, Number(execPayload?.timeout_s || 600))) * 1000;
+      const rawTimeout = Number(execPayload?.timeout_s ?? 600);
+      const timeoutMs = (Number.isFinite(rawTimeout)
+        ? Math.min(MAX_SCENARIO_TIMEOUT_S, Math.max(1, Math.round(rawTimeout)))
+        : 600) * 1000;
       const startedAt = Date.now();
       let stdoutAll = "";
       let stderrAll = "";
@@ -1890,7 +1897,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
 
       try {
         // The build may have outlived its job. Check ownership before attaching a runner.
-        await confirmCheckout(ctx, job.job_id, "heartbeat", { claimed_by: claimedBy, lease_ttl_s: 120 });
+        await confirmCheckout(ctx, job.job_id, "heartbeat", { claimed_by: claimedBy, lease_ttl_s: BUILD_JOB_LEASE_S });
         const containers = await listDockerContainersAsync(ctx.execCmd);
         const frontendName = `${lease.composeProject}-frontend-1`;
         const matchedBackend = containers.find(c => c.project === lease.composeProject && c.name === backendContainer);
@@ -2337,7 +2344,10 @@ export async function runConcurrentProvisionerLoops(config = {}) {
         signal?.removeEventListener("abort", onAbort);
         resolve();
       }, ms);
-      timer.unref?.();
+      // Keep the sleep timer ref'd while the claim loop is active: unref() allows
+      // Node.js to exit with status 13 ("unsettled top-level await") when all claim
+      // loops back off simultaneously (e.g. during a brief Hub HTTP 502 restart).
+      // Abort cleanup still calls clearTimeout(timer) immediately on shutdown.
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   };
@@ -2425,7 +2435,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
       runLaneClaimLoop({
         poolLane: "build_up",
         lanes: ["build_up"],
-        leaseTtlS: 120,
+        leaseTtlS: BUILD_JOB_LEASE_S,
         loopWaitMs: waitMs,
       }),
     ]);
@@ -2506,15 +2516,27 @@ async function publishLocalRemoteSnapshot(portalRequest, repoDir = mainRepo) {
   }
 }
 
+export function resolveDefaultMaxSlots({ envMaxSlots, gpuCount = 0, hasUiRunner = false } = {}) {
+  const parsedEnv =
+    envMaxSlots !== undefined && envMaxSlots !== null && String(envMaxSlots).trim() !== ""
+      ? Number(envMaxSlots)
+      : NaN;
+  if (Number.isFinite(parsedEnv) && parsedEnv > 0) {
+    return Math.min(6, Math.max(2, Math.trunc(parsedEnv)));
+  }
+  const normalizedGpus = Number.isFinite(Number(gpuCount)) ? Math.max(0, Math.trunc(Number(gpuCount))) : 0;
+  return Math.min(6, Math.max(2, normalizedGpus + (hasUiRunner ? 1 : 0)));
+}
+
 export async function runProvisioner() {
   mainRepo = resolveMainRepo(process.env.FULLMAG_MAIN_REPO || MODULE_REPO_ROOT);
   const portalRequest = createPortalClient({ portalUrl: PORTAL_URL, token: TOKEN });
   let gpuInfo = detectHostGpus();
-  const rawMaxSlots = Number(process.env.FULLMAG_PROVISIONER_MAX_SLOTS);
-  const maxSlots =
-    Number.isFinite(rawMaxSlots) && rawMaxSlots > 0
-      ? Math.min(6, Math.max(2, Math.trunc(rawMaxSlots)))
-      : Math.min(6, Math.max(2, gpuInfo.gpu_devices.length));
+  const maxSlots = resolveDefaultMaxSlots({
+    envMaxSlots: process.env.FULLMAG_PROVISIONER_MAX_SLOTS,
+    gpuCount: gpuInfo.gpu_devices.length,
+    hasUiRunner: Boolean(RUNNER_UI_CONTAINER && String(RUNNER_UI_CONTAINER).trim()),
+  });
 
   let startupCheckouts = await discoverRegisteredCheckouts(mainRepo, NODE_ID);
   console.log(

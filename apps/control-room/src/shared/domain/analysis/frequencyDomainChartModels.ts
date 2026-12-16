@@ -419,6 +419,25 @@ export interface EigenSpectrumPayloadModel {
   modes: readonly EigenSpectrumPayloadMode[];
 }
 
+/** Read the selected BDMM mode using the raw solver identity used by Inspector selections. */
+export function readBdmmSpectrumModeMetadata(payload: unknown, sampleIndex: number | null, rawModeIndex: number | null) {
+  const root = record(payload);
+  if (root?.solver_model !== "fdm_bdmm" || sampleIndex == null || rawModeIndex == null) return null;
+  const sample = array(root.samples).map(record).find((s) => s?.sample_index === sampleIndex);
+  const mode = array(sample?.modes).map(record).find((m) => m?.raw_mode_index === rawModeIndex);
+  if (!mode) return null;
+  const modeIndex = typeof mode.mode_index === "number" && Number.isSafeInteger(mode.mode_index) && mode.mode_index >= 0
+    ? mode.mode_index : null;
+  const bandIndex = typeof mode.band_index === "number" && Number.isSafeInteger(mode.band_index) && mode.band_index >= 0
+    ? mode.band_index : null;
+  return {
+    modeIndex,
+    bandIndex,
+    projectedResidual: nonnegativeFiniteNumber(mode.projected_residual_relative_l2),
+    phaseConvention: stringValue(root.phase_convention),
+  };
+}
+
 export interface EigenDispersionPoint {
   analyticFrequencyHz: number | null;
   branchId: string | null;
@@ -1029,9 +1048,12 @@ export function readEigenSpectrumPayload(
         item.chi_ph,
     );
     return [{
-      branchId: stringValue(item.branch_id ?? item.branchId),
+      branchId: stringValue(item.branch_id ?? item.branchId) ??
+        (typeof item.branch_id === "number" && Number.isSafeInteger(item.branch_id) ? String(item.branch_id) : null),
       dampingRateHz: finiteModalScalar(item.damping_rate_hz ?? item.dampingRateHz),
-      displayModeIndex: modeId == null ? rawModeIndex : displayModeIndex,
+      displayModeIndex: root.solver_model === "fdm_bdmm"
+        ? finiteInteger(item.mode_index, displayModeIndex)
+        : modeId == null ? rawModeIndex : displayModeIndex,
       frequencyHz: finiteModalScalar(
         item.frequency_hz ??
           item.frequency_real_hz ??
@@ -2248,6 +2270,9 @@ function minMax(values: readonly number[]): { max: number | null; min: number | 
 
 function spectrumRows(payload: unknown): unknown[] {
   const root = record(payload);
+  if (root?.solver_model === "fdm_bdmm" && Array.isArray(root.samples)) {
+    return sampleModeRows(root.samples);
+  }
   const directRows = array(
     root?.modes ??
       root?.spectrum ??

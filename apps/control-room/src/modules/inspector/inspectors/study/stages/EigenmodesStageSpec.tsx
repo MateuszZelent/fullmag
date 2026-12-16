@@ -592,7 +592,22 @@ function EigenmodesStageInspectorPanelView({
               options: [
                 { value: "linearized_llg", label: "Standard tangent-space LLG" },
                 { value: "full_2x2", label: "Full 2×2 transverse complex" },
+                { value: "bdmm", label: "Bloch dynamic matrix (BDMM)" },
               ],
+            },
+            {
+              key: "bdmmHarmonics",
+              label: "Maximum Fourier order M",
+              type: "text",
+              placeholder: "Full grid basis",
+              showWhen: (d) => d.operator === "bdmm",
+            },
+            {
+              key: "bdmmThicknessModes",
+              label: "Thickness profiles",
+              type: "text",
+              placeholder: "Full thickness basis",
+              showWhen: (d) => d.operator === "bdmm",
             },
             {
               key: "includeDemag",
@@ -619,6 +634,7 @@ function EigenmodesStageInspectorPanelView({
                 { value: "pinned", label: "Pinned boundary (∂Ω = 0)" },
                 { value: "periodic_1d", label: "1D Periodic (waveguide)" },
                 { value: "periodic_2d", label: "2D Bloch-Periodic film" },
+                { value: "floquet", label: "Floquet (FDM grid)" },
                 { value: "custom", label: "Custom / JSON BC" },
               ],
             },
@@ -653,6 +669,7 @@ function EigenmodesStageInspectorPanelView({
               type: "readonly",
               mono: true,
               showWhen: (d) =>
+                d.lateralBc === "floquet" ||
                 isPeriodicSpinWaveBc(
                   d.lateralBc === "custom" ? d.customBcText : d.lateralBc,
                 ) || d.magnetostaticBc === "floquet_airbox",
@@ -820,7 +837,9 @@ function EigenmodesStageInspectorPanelView({
               wide: true,
               render: ({ draft }) => (
                 <StageLiveTelemetryPanel
-                  emptyDescription="Run this stage to compute modal frequencies, damping linewidths, and 3D mode shapes."
+                  emptyDescription={draft.operator === "bdmm"
+                    ? "Run this stage to compute unfolded BDMM dispersion and Fourier weights."
+                    : "Run this stage to compute modal frequencies, damping linewidths, and 3D mode shapes."}
                   stageConfig={{
                     calculation_mode: draft.calculationMode,
                     k_sampling: { kind: draft.kSamplingMode },

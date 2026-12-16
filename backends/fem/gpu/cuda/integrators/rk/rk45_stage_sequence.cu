@@ -73,7 +73,10 @@ bool gpu_rk_run_rk45_stage_sequence(
         gpu.rk.attempt_control.device,
         n,
         stream,
-        &ctx.gpu_state.performance_counters);
+        &ctx.gpu_state.performance_counters,
+        !ctx.llb.enabled,
+        gpu.materials.ms,
+        ctx.material_fields.allow_zero_ms);
     if (!cuda_launch_ok("launch GPU RK45 stage-2/normalize", reason)) {
         return false;
     }
@@ -115,7 +118,10 @@ bool gpu_rk_run_rk45_stage_sequence(
         gpu.rk.attempt_control.device,
         n,
         stream,
-        &ctx.gpu_state.performance_counters);
+        &ctx.gpu_state.performance_counters,
+        !ctx.llb.enabled,
+        gpu.materials.ms,
+        ctx.material_fields.allow_zero_ms);
     if (!cuda_launch_ok("launch GPU RK45 stage-3/normalize", reason)) {
         return false;
     }
@@ -158,7 +164,10 @@ bool gpu_rk_run_rk45_stage_sequence(
         gpu.rk.attempt_control.device,
         n,
         stream,
-        &ctx.gpu_state.performance_counters);
+        &ctx.gpu_state.performance_counters,
+        !ctx.llb.enabled,
+        gpu.materials.ms,
+        ctx.material_fields.allow_zero_ms);
     if (!cuda_launch_ok("launch GPU RK45 stage-4/normalize", reason)) {
         return false;
     }
@@ -201,7 +210,10 @@ bool gpu_rk_run_rk45_stage_sequence(
         gpu.rk.attempt_control.device,
         n,
         stream,
-        &ctx.gpu_state.performance_counters);
+        &ctx.gpu_state.performance_counters,
+        !ctx.llb.enabled,
+        gpu.materials.ms,
+        ctx.material_fields.allow_zero_ms);
     if (!cuda_launch_ok("launch GPU RK45 stage-5/normalize", reason)) {
         return false;
     }
@@ -244,7 +256,10 @@ bool gpu_rk_run_rk45_stage_sequence(
         gpu.rk.attempt_control.device,
         n,
         stream,
-        &ctx.gpu_state.performance_counters);
+        &ctx.gpu_state.performance_counters,
+        !ctx.llb.enabled,
+        gpu.materials.ms,
+        ctx.material_fields.allow_zero_ms);
     if (!cuda_launch_ok("launch GPU RK45 stage-6/normalize", reason)) {
         return false;
     }

@@ -1,3 +1,4 @@
+import { isMicroLabDeviceRead, NO_MICROLAB_ACCOUNT } from "./lib/microlab-device-fixture.mjs";
 import { createSessionErrorHistoryFixture } from "./lib/session-error-history-fixture.mjs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { PerspectiveCamera, Vector3 } from "three";
@@ -5378,6 +5379,9 @@ async function installInspectorFixtureApi(page, fixture) {
         status: "ok",
         uptime_seconds: 1,
       });
+    }
+    if (isMicroLabDeviceRead(path, request.method())) {
+      return fulfillJson(route, NO_MICROLAB_ACCOUNT);
     }
     if (path === "/v2/platform/public-context" && request.method() === "GET") {
       return fulfillJson(route, {

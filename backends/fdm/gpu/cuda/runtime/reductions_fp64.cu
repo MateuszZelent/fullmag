@@ -541,12 +541,16 @@ __global__ void exchange_energy_t0_blocks_kernel(
     double phi_floor,
     double inv_dx2,
     double inv_dy2,
-    double inv_dz2)
+    double inv_dz2,
+    int periodic_x,
+    int periodic_y,
+    int periodic_z)
 {
     __shared__ double shared[REDUCTION_BLOCK_SIZE];
     uint64_t total = static_cast<uint64_t>(nx) * ny * nz;
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint64_t plane_stride = static_cast<uint64_t>(ny) * nx;
 
     double energy = 0.0;
     for (; idx < total; idx += stride) {
@@ -559,8 +563,8 @@ __global__ void exchange_energy_t0_blocks_kernel(
         // so phi_eff_i cancels and each face link carries weight A_ij * f * cell_volume.
         (void)phi_floor;
 
-        int z = static_cast<int>(idx / (static_cast<uint64_t>(ny) * nx));
-        int rem = static_cast<int>(idx - static_cast<uint64_t>(z) * ny * nx);
+        int z = static_cast<int>(idx / plane_stride);
+        int rem = static_cast<int>(idx - static_cast<uint64_t>(z) * plane_stride);
         int y = rem / nx;
         int x = rem - y * nx;
 
@@ -568,11 +572,12 @@ __global__ void exchange_energy_t0_blocks_kernel(
         double cy = to_f64(my[idx]);
         double cz = to_f64(mz[idx]);
 
-        // +x neighbor
-        if (x + 1 < nx) {
+        // +x neighbor (wrapping periodic seam when periodic_x != 0)
+        if (x + 1 < nx || (periodic_x && nx > 1)) {
             const double f = face_xp[idx];
             if (f > 0.0) {
-                uint64_t ni = idx + 1;
+                const int nb_x = (x + 1 < nx) ? (x + 1) : 0;
+                uint64_t ni = static_cast<uint64_t>(z) * plane_stride + static_cast<uint64_t>(y) * nx + nb_x;
                 if ((!has_active_mask || active_mask[ni] != 0) && volume_fraction[ni] > 0.0) {
                     double A_ij = exch_xp ? exch_xp[idx] : A_uniform;
                     double dmx = to_f64(mx[ni]) - cx;
@@ -582,11 +587,12 @@ __global__ void exchange_energy_t0_blocks_kernel(
                 }
             }
         }
-        // +y neighbor
-        if (y + 1 < ny) {
+        // +y neighbor (wrapping periodic seam when periodic_y != 0)
+        if (y + 1 < ny || (periodic_y && ny > 1)) {
             const double f = face_yp[idx];
             if (f > 0.0) {
-                uint64_t ni = idx + nx;
+                const int nb_y = (y + 1 < ny) ? (y + 1) : 0;
+                uint64_t ni = static_cast<uint64_t>(z) * plane_stride + static_cast<uint64_t>(nb_y) * nx + x;
                 if ((!has_active_mask || active_mask[ni] != 0) && volume_fraction[ni] > 0.0) {
                     double A_ij = exch_yp ? exch_yp[idx] : A_uniform;
                     double dmx = to_f64(mx[ni]) - cx;
@@ -596,11 +602,12 @@ __global__ void exchange_energy_t0_blocks_kernel(
                 }
             }
         }
-        // +z neighbor
-        if (z + 1 < nz) {
+        // +z neighbor (wrapping periodic seam when periodic_z != 0)
+        if (z + 1 < nz || (periodic_z && nz > 1)) {
             const double f = face_zp[idx];
             if (f > 0.0) {
-                uint64_t ni = idx + static_cast<uint64_t>(nx) * ny;
+                const int nb_z = (z + 1 < nz) ? (z + 1) : 0;
+                uint64_t ni = static_cast<uint64_t>(nb_z) * plane_stride + static_cast<uint64_t>(y) * nx + x;
                 if ((!has_active_mask || active_mask[ni] != 0) && volume_fraction[ni] > 0.0) {
                     double A_ij = exch_zp ? exch_zp[idx] : A_uniform;
                     double dmx = to_f64(mx[ni]) - cx;
@@ -609,6 +616,196 @@ __global__ void exchange_energy_t0_blocks_kernel(
                     energy += A_ij * f * cell_volume * (dmx*dmx + dmy*dmy + dmz*dmz) * inv_dz2;
                 }
             }
+        }
+    }
+
+    shared[threadIdx.x] = energy;
+    __syncthreads();
+    for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset) shared[threadIdx.x] += shared[threadIdx.x + offset];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) block_out[blockIdx.x] = shared[0];
+}
+
+__device__ __forceinline__ int vdw_energy_step_neighbor(
+    int x, int y, int z,
+    int sx, int sy, int sz,
+    int nx, int ny, int nz,
+    int periodic_x, int periodic_y, int periodic_z,
+    const uint8_t *active_mask,
+    int has_active_mask)
+{
+    int tx = x + sx;
+    if (periodic_x) {
+        tx = ((tx % nx) + nx) % nx;
+    } else if (tx < 0 || tx >= nx) {
+        return -1;
+    }
+    int ty = y + sy;
+    if (periodic_y) {
+        ty = ((ty % ny) + ny) % ny;
+    } else if (ty < 0 || ty >= ny) {
+        return -1;
+    }
+    int tz = z + sz;
+    if (periodic_z) {
+        tz = ((tz % nz) + nz) % nz;
+    } else if (tz < 0 || tz >= nz) {
+        return -1;
+    }
+    const int nb = (tz * ny + ty) * nx + tx;
+    if (has_active_mask && active_mask[nb] == 0) return -1;
+    return nb;
+}
+
+__device__ __forceinline__ void vdw_energy_tensor_at(
+    int idx,
+    const double *a_par_field,
+    double a_par_scalar,
+    const double *a_perp_field,
+    int has_a_perp_scalar,
+    double a_perp_scalar,
+    const double *norm_x,
+    const double *norm_y,
+    const double *norm_z,
+    double unx, double uny, double unz,
+    double A_out[3][3])
+{
+    const double a_par = a_par_field ? a_par_field[idx] : a_par_scalar;
+    const double a_perp = a_perp_field
+        ? a_perp_field[idx]
+        : (has_a_perp_scalar ? a_perp_scalar : a_par);
+    const double n0 = norm_x ? norm_x[idx] : unx;
+    const double n1 = norm_y ? norm_y[idx] : uny;
+    const double n2 = norm_z ? norm_z[idx] : unz;
+    const double diff = a_perp - a_par;
+    A_out[0][0] = a_par + diff * n0 * n0;
+    A_out[0][1] = diff * n0 * n1;
+    A_out[0][2] = diff * n0 * n2;
+    A_out[1][0] = A_out[0][1];
+    A_out[1][1] = a_par + diff * n1 * n1;
+    A_out[1][2] = diff * n1 * n2;
+    A_out[2][0] = A_out[0][2];
+    A_out[2][1] = A_out[1][2];
+    A_out[2][2] = a_par + diff * n2 * n2;
+}
+
+__device__ __forceinline__ double vdw_energy_axial_weight(
+    const double A_ten[3][3],
+    const double deltas[3],
+    int axis)
+{
+    double coeff = A_ten[axis][axis];
+    for (int other = 0; other < 3; ++other) {
+        if (other != axis) {
+            coeff -= fabs(A_ten[axis][other]) * (deltas[axis] / deltas[other]);
+        }
+    }
+    return coeff / (deltas[axis] * deltas[axis]);
+}
+
+template <typename Scalar>
+__global__ void vdw_exchange_energy_blocks_kernel(
+    const Scalar *mx,
+    const Scalar *my,
+    const Scalar *mz,
+    const uint8_t *active_mask,
+    const double *a_par_field,
+    const double *a_perp_field,
+    const double *norm_x,
+    const double *norm_y,
+    const double *norm_z,
+    double *block_out,
+    int nx, int ny, int nz,
+    int has_active_mask,
+    double a_par_scalar,
+    int has_a_perp_scalar,
+    double a_perp_scalar,
+    double unx, double uny, double unz,
+    double dx, double dy, double dz,
+    double cell_volume,
+    int periodic_x, int periodic_y, int periodic_z)
+{
+    __shared__ double shared[REDUCTION_BLOCK_SIZE];
+    const uint64_t total = static_cast<uint64_t>(nx) * ny * nz;
+    uint64_t gidx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const double deltas[3] = {dx, dy, dz};
+
+    double energy = 0.0;
+    for (; gidx < total; gidx += stride) {
+        const int idx = static_cast<int>(gidx);
+        if (has_active_mask && active_mask[idx] == 0) continue;
+
+        const int z = idx / (ny * nx);
+        const int rem = idx - z * ny * nx;
+        const int y = rem / nx;
+        const int x = rem - y * nx;
+        const double cx = to_f64(mx[idx]);
+        const double cy = to_f64(my[idx]);
+        const double cz = to_f64(mz[idx]);
+
+        double A_i[3][3];
+        vdw_energy_tensor_at(
+            idx, a_par_field, a_par_scalar, a_perp_field, has_a_perp_scalar, a_perp_scalar,
+            norm_x, norm_y, norm_z, unx, uny, unz, A_i);
+
+        // Positive half-star: 3 axial bonds
+        const int ax_dx[3] = {1, 0, 0};
+        const int ax_dy[3] = {0, 1, 0};
+        const int ax_dz[3] = {0, 0, 1};
+        for (int axis = 0; axis < 3; ++axis) {
+            const int nb = vdw_energy_step_neighbor(
+                x, y, z, ax_dx[axis], ax_dy[axis], ax_dz[axis],
+                nx, ny, nz, periodic_x, periodic_y, periodic_z,
+                active_mask, has_active_mask);
+            if (nb < 0 || nb == idx) continue;
+            double A_j[3][3];
+            vdw_energy_tensor_at(
+                nb, a_par_field, a_par_scalar, a_perp_field, has_a_perp_scalar, a_perp_scalar,
+                norm_x, norm_y, norm_z, unx, uny, unz, A_j);
+            const double g_bond = 0.5 * (
+                vdw_energy_axial_weight(A_i, deltas, axis) +
+                vdw_energy_axial_weight(A_j, deltas, axis));
+            if (g_bond == 0.0) continue;
+            const double dmx = cx - to_f64(mx[nb]);
+            const double dmy = cy - to_f64(my[nb]);
+            const double dmz = cz - to_f64(mz[nb]);
+            energy += g_bond * cell_volume * (dmx * dmx + dmy * dmy + dmz * dmz);
+        }
+
+        // Positive half-star: 6 face-diagonal bonds
+        const int dg_a[6] = {0, 0, 0, 0, 1, 1};
+        const int dg_b[6] = {1, 1, 2, 2, 2, 2};
+        const int dg_dx[6] = {1, 1, 1, 1, 0, 0};
+        const int dg_dy[6] = {1, -1, 0, 0, 1, 1};
+        const int dg_dz[6] = {0, 0, 1, -1, 1, -1};
+        const double dg_s[6] = {1.0, -1.0, 1.0, -1.0, 1.0, -1.0};
+        for (int k = 0; k < 6; ++k) {
+            const int nb = vdw_energy_step_neighbor(
+                x, y, z, dg_dx[k], dg_dy[k], dg_dz[k],
+                nx, ny, nz, periodic_x, periodic_y, periodic_z,
+                active_mask, has_active_mask);
+            if (nb < 0 || nb == idx) continue;
+            const int a = dg_a[k];
+            const int b = dg_b[k];
+            const double sign_want = dg_s[k];
+            const double a_ab_i = A_i[a][b];
+            double A_j[3][3];
+            vdw_energy_tensor_at(
+                nb, a_par_field, a_par_scalar, a_perp_field, has_a_perp_scalar, a_perp_scalar,
+                norm_x, norm_y, norm_z, unx, uny, unz, A_j);
+            const double a_ab_j = A_j[a][b];
+            const double inv_area = 1.0 / (deltas[a] * deltas[b]);
+            const double wi = (a_ab_i * sign_want > 0.0) ? (fabs(a_ab_i) * inv_area) : 0.0;
+            const double wj = (a_ab_j * sign_want > 0.0) ? (fabs(a_ab_j) * inv_area) : 0.0;
+            const double g_diag = 0.5 * (wi + wj);
+            if (g_diag == 0.0) continue;
+            const double dmx = cx - to_f64(mx[nb]);
+            const double dmy = cy - to_f64(my[nb]);
+            const double dmz = cz - to_f64(mz[nb]);
+            energy += g_diag * cell_volume * (dmx * dmx + dmy * dmy + dmz * dmz);
         }
     }
 
@@ -893,7 +1090,8 @@ __global__ void uniaxial_anisotropy_energy_blocks_kernel(
     const double *ku2_field,
     const double *anis_ux,
     const double *anis_uy,
-    const double *anis_uz)
+    const double *anis_uz,
+    const double *ms_field)
 {
     __shared__ double shared[REDUCTION_BLOCK_SIZE];
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -901,6 +1099,7 @@ __global__ void uniaxial_anisotropy_energy_blocks_kernel(
 
     double energy = 0.0;
     for (; idx < n; idx += stride) {
+        if (ms_field != nullptr && ms_field[idx] <= 0.0) continue;
         const double phi_i = has_volume_fraction ? volume_fraction[idx] : 1.0;
         double ku1_val = ku1_field ? ku1_field[idx] : Ku1;
         double ku2_val = ku2_field ? ku2_field[idx] : Ku2;
@@ -1446,8 +1645,58 @@ static double reduce_exchange_energy_dispatch(Context &ctx) {
             ctx.dx, ctx.dy, ctx.dz,
             ctx.delta_min,
             ctx.phi_floor);
+    } else if (ctx.has_vdw_exchange) {
+        const double *nx_ptr = ctx.vdw_normal_x;
+        const double *ny_ptr = ctx.vdw_normal_y;
+        const double *nz_ptr = ctx.vdw_normal_z;
+        double unx = ctx.vdw_uniform_normal[0];
+        double uny = ctx.vdw_uniform_normal[1];
+        double unz = ctx.vdw_uniform_normal[2];
+        if (nx_ptr == nullptr && !ctx.vdw_has_uniform_normal) {
+            if (ctx.anisotropy_axis_x != nullptr) {
+                nx_ptr = ctx.anisotropy_axis_x;
+                ny_ptr = ctx.anisotropy_axis_y;
+                nz_ptr = ctx.anisotropy_axis_z;
+            } else if (ctx.has_curvilinear_dmi) {
+                unx = ctx.dmi_interface_normal[0];
+                uny = ctx.dmi_interface_normal[1];
+                unz = ctx.dmi_interface_normal[2];
+            } else if (ctx.has_uniaxial_anisotropy) {
+                const double nrm = std::sqrt(
+                    ctx.anisU[0] * ctx.anisU[0] +
+                    ctx.anisU[1] * ctx.anisU[1] +
+                    ctx.anisU[2] * ctx.anisU[2]);
+                if (nrm > 1e-12) {
+                    unx = ctx.anisU[0] / nrm;
+                    uny = ctx.anisU[1] / nrm;
+                    unz = ctx.anisU[2] / nrm;
+                }
+            }
+        }
+        vdw_exchange_energy_blocks_kernel<<<static_cast<unsigned int>(blocks), REDUCTION_BLOCK_SIZE>>>(
+            static_cast<const Scalar *>(ctx.m.x),
+            static_cast<const Scalar *>(ctx.m.y),
+            static_cast<const Scalar *>(ctx.m.z),
+            ctx.active_mask,
+            ctx.vdw_a_par_field,
+            ctx.vdw_a_perp_field,
+            nx_ptr, ny_ptr, nz_ptr,
+            ctx.reduction_scratch,
+            static_cast<int>(ctx.nx),
+            static_cast<int>(ctx.ny),
+            static_cast<int>(ctx.nz),
+            ctx.has_active_mask ? 1 : 0,
+            ctx.A,
+            ctx.vdw_has_a_perp_scalar ? 1 : 0,
+            ctx.vdw_a_perp_scalar,
+            unx, uny, unz,
+            ctx.dx, ctx.dy, ctx.dz,
+            cell_volume,
+            ctx.periodic_x ? 1 : 0,
+            ctx.periodic_y ? 1 : 0,
+            ctx.periodic_z ? 1 : 0);
     } else if (ctx.boundary_tier >= 1 && ctx.face_link_xp != nullptr) {
-        // T0 (volume boundary correction) — face-link weighted energy
+        // T0 (volume boundary correction) — face-link weighted energy (PBC-aware)
         exchange_energy_t0_blocks_kernel<<<static_cast<unsigned int>(blocks), REDUCTION_BLOCK_SIZE>>>(
             static_cast<const Scalar *>(ctx.m.x),
             static_cast<const Scalar *>(ctx.m.y),
@@ -1468,7 +1717,10 @@ static double reduce_exchange_energy_dispatch(Context &ctx) {
             ctx.phi_floor,
             1.0 / (ctx.dx * ctx.dx),
             1.0 / (ctx.dy * ctx.dy),
-            1.0 / (ctx.dz * ctx.dz));
+            1.0 / (ctx.dz * ctx.dz),
+            ctx.periodic_x ? 1 : 0,
+            ctx.periodic_y ? 1 : 0,
+            ctx.periodic_z ? 1 : 0);
     } else {
         // Legacy (no boundary correction)
         int has_vf = (ctx.boundary_tier > 0 && ctx.volume_fraction != nullptr) ? 1 : 0;
@@ -1664,7 +1916,8 @@ double reduce_uniaxial_anisotropy_energy_fp64(Context &ctx) {
         ctx.ku2_field,
         ctx.anisotropy_axis_x,
         ctx.anisotropy_axis_y,
-        ctx.anisotropy_axis_z);
+        ctx.anisotropy_axis_z,
+        ctx.ms_field);
     return finalize_sum_reduction(ctx, ctx.reduction_scratch, blocks);
 }
 
@@ -1694,7 +1947,8 @@ double reduce_uniaxial_anisotropy_energy_fp32(Context &ctx) {
         ctx.ku2_field,
         nullptr,
         nullptr,
-        nullptr);
+        nullptr,
+        ctx.ms_field);
     return finalize_sum_reduction(ctx, ctx.reduction_scratch, blocks);
 }
 
@@ -1898,7 +2152,8 @@ __global__ void cubic_anisotropy_energy_blocks_kernel(
     double Kc1, double Kc2, double Kc3,
     double c1x, double c1y, double c1z,
     double c2x, double c2y, double c2z,
-    const double *kc1_field, const double *kc2_field, const double *kc3_field)
+    const double *kc1_field, const double *kc2_field, const double *kc3_field,
+    const double *ms_field)
 {
     __shared__ double shared[REDUCTION_BLOCK_SIZE];
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1911,6 +2166,7 @@ __global__ void cubic_anisotropy_energy_blocks_kernel(
 
     double energy = 0.0;
     for (; idx < n; idx += stride) {
+        if (ms_field != nullptr && ms_field[idx] <= 0.0) continue;
         const double phi_i = has_volume_fraction ? volume_fraction[idx] : 1.0;
         double kc1_val = kc1_field ? kc1_field[idx] : Kc1;
         double kc2_val = kc2_field ? kc2_field[idx] : Kc2;
@@ -2078,7 +2334,7 @@ double reduce_cubic_anisotropy_energy_fp64(Context &ctx) {
         ctx.Kc1, ctx.Kc2, ctx.Kc3,
         ctx.cubic_axis1[0], ctx.cubic_axis1[1], ctx.cubic_axis1[2],
         ctx.cubic_axis2[0], ctx.cubic_axis2[1], ctx.cubic_axis2[2],
-        ctx.kc1_field, ctx.kc2_field, ctx.kc3_field);
+        ctx.kc1_field, ctx.kc2_field, ctx.kc3_field, ctx.ms_field);
     return finalize_sum_reduction(ctx, ctx.reduction_scratch, blocks);
 }
 
@@ -2096,7 +2352,7 @@ double reduce_cubic_anisotropy_energy_fp32(Context &ctx) {
         ctx.Kc1, ctx.Kc2, ctx.Kc3,
         ctx.cubic_axis1[0], ctx.cubic_axis1[1], ctx.cubic_axis1[2],
         ctx.cubic_axis2[0], ctx.cubic_axis2[1], ctx.cubic_axis2[2],
-        ctx.kc1_field, ctx.kc2_field, ctx.kc3_field);
+        ctx.kc1_field, ctx.kc2_field, ctx.kc3_field, ctx.ms_field);
     return finalize_sum_reduction(ctx, ctx.reduction_scratch, blocks);
 }
 
@@ -2532,6 +2788,56 @@ static void reduce_step_stats_impl(
                 ctx.dx, ctx.dy, ctx.dz,
                 ctx.delta_min,
                 ctx.phi_floor);
+        } else if (ctx.has_vdw_exchange) {
+            const double *nx_ptr = ctx.vdw_normal_x;
+            const double *ny_ptr = ctx.vdw_normal_y;
+            const double *nz_ptr = ctx.vdw_normal_z;
+            double unx = ctx.vdw_uniform_normal[0];
+            double uny = ctx.vdw_uniform_normal[1];
+            double unz = ctx.vdw_uniform_normal[2];
+            if (nx_ptr == nullptr && !ctx.vdw_has_uniform_normal) {
+                if (ctx.anisotropy_axis_x != nullptr) {
+                    nx_ptr = ctx.anisotropy_axis_x;
+                    ny_ptr = ctx.anisotropy_axis_y;
+                    nz_ptr = ctx.anisotropy_axis_z;
+                } else if (ctx.has_curvilinear_dmi) {
+                    unx = ctx.dmi_interface_normal[0];
+                    uny = ctx.dmi_interface_normal[1];
+                    unz = ctx.dmi_interface_normal[2];
+                } else if (ctx.has_uniaxial_anisotropy) {
+                    const double nrm = std::sqrt(
+                        ctx.anisU[0] * ctx.anisU[0] +
+                        ctx.anisU[1] * ctx.anisU[1] +
+                        ctx.anisU[2] * ctx.anisU[2]);
+                    if (nrm > 1e-12) {
+                        unx = ctx.anisU[0] / nrm;
+                        uny = ctx.anisU[1] / nrm;
+                        unz = ctx.anisU[2] / nrm;
+                    }
+                }
+            }
+            vdw_exchange_energy_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+                static_cast<const Scalar *>(ctx.m.x),
+                static_cast<const Scalar *>(ctx.m.y),
+                static_cast<const Scalar *>(ctx.m.z),
+                ctx.active_mask,
+                ctx.vdw_a_par_field,
+                ctx.vdw_a_perp_field,
+                nx_ptr, ny_ptr, nz_ptr,
+                out,
+                static_cast<int>(ctx.nx),
+                static_cast<int>(ctx.ny),
+                static_cast<int>(ctx.nz),
+                ctx.has_active_mask ? 1 : 0,
+                ctx.A,
+                ctx.vdw_has_a_perp_scalar ? 1 : 0,
+                ctx.vdw_a_perp_scalar,
+                unx, uny, unz,
+                ctx.dx, ctx.dy, ctx.dz,
+                cell_volume,
+                ctx.periodic_x ? 1 : 0,
+                ctx.periodic_y ? 1 : 0,
+                ctx.periodic_z ? 1 : 0);
         } else if (ctx.boundary_tier >= 1 && ctx.face_link_xp != nullptr) {
             exchange_energy_t0_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
                 static_cast<const Scalar *>(ctx.m.x),
@@ -2553,7 +2859,10 @@ static void reduce_step_stats_impl(
                 ctx.phi_floor,
                 1.0 / (ctx.dx * ctx.dx),
                 1.0 / (ctx.dy * ctx.dy),
-                1.0 / (ctx.dz * ctx.dz));
+                1.0 / (ctx.dz * ctx.dz),
+                ctx.periodic_x ? 1 : 0,
+                ctx.periodic_y ? 1 : 0,
+                ctx.periodic_z ? 1 : 0);
         } else {
             exchange_energy_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
                 static_cast<const Scalar *>(ctx.m.x),
@@ -2663,7 +2972,8 @@ static void reduce_step_stats_impl(
             ctx.ku2_field,
             sizeof(Scalar) == sizeof(double) ? ctx.anisotropy_axis_x : nullptr,
             sizeof(Scalar) == sizeof(double) ? ctx.anisotropy_axis_y : nullptr,
-            sizeof(Scalar) == sizeof(double) ? ctx.anisotropy_axis_z : nullptr);
+            sizeof(Scalar) == sizeof(double) ? ctx.anisotropy_axis_z : nullptr,
+            ctx.ms_field);
         finalize_sum_into_slot(scratch, slots, 3, blocks, stream);
     }
 
@@ -2682,7 +2992,8 @@ static void reduce_step_stats_impl(
             ctx.Kc1, ctx.Kc2, ctx.Kc3,
             ctx.cubic_axis1[0], ctx.cubic_axis1[1], ctx.cubic_axis1[2],
             ctx.cubic_axis2[0], ctx.cubic_axis2[1], ctx.cubic_axis2[2],
-            ctx.kc1_field, ctx.kc2_field, ctx.kc3_field);
+            ctx.kc1_field, ctx.kc2_field, ctx.kc3_field,
+            ctx.ms_field);
         finalize_sum_into_slot(scratch, slots, 4, blocks, stream);
     }
 

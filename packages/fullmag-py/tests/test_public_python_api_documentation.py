@@ -73,7 +73,11 @@ API_PARAMETER_OWNERS: dict[str, Path] = {
     "MaterialParameterField.sampled": Path(
         "python-api/materials/spatial-parameter-fields.md"
     ),
+    "MaterialParameterField.surface_normal": Path(
+        "python-api/materials/spatial-parameter-fields.md"
+    ),
     "fm.fields.function": Path("python-api/materials/spatial-parameter-fields.md"),
+    "fm.fields.vector_function": Path("python-api/materials/spatial-parameter-fields.md"),
     "ExchangeBiasInterface": Path("python-api/interactions/mtj-interfaces.md"),
     "InterfacialAnisotropy": Path("python-api/interactions/mtj-interfaces.md"),
     "TunnelBarrierInterface": Path("python-api/interactions/mtj-interfaces.md"),
@@ -114,7 +118,9 @@ API_CONSTRUCTORS = (
         "MaterialParameterField.linear": fm.MaterialParameterField.linear,
         "MaterialParameterField.radial": fm.MaterialParameterField.radial,
         "MaterialParameterField.sampled": fm.MaterialParameterField.sampled,
+        "MaterialParameterField.surface_normal": fm.MaterialParameterField.surface_normal,
         "fm.fields.function": fm.fields.function,
+        "fm.fields.vector_function": fm.fields.vector_function,
         "ExchangeBiasInterface": fm.ExchangeBiasInterface,
         "InterfacialAnisotropy": fm.InterfacialAnisotropy,
         "TunnelBarrierInterface": fm.TunnelBarrierInterface,

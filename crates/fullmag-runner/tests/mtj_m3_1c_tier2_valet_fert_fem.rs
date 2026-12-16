@@ -757,6 +757,10 @@ fn build_bilayer_column_problem(
             bulk_dmi: None,
             dind_field: None,
             dbulk_field: None,
+            exchange_stiffness_perp: None,
+            a_perp_field: None,
+            curie_temperature: None,
+            curie_temperature_field: None,
         }],
         material_parameter_fields: Vec::new(),
         magnets: vec![MagnetIR {
@@ -1032,6 +1036,7 @@ fn build_bilayer_column_problem(
         external_circuits: Vec::new(),
         voronoi_fields: Vec::new(),
         material_field_assets: Vec::new(),
+        thermodynamics: None,
     }
 }
 
@@ -1685,6 +1690,10 @@ fn build_d40nm_pmtj_cylinder_problem(
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             MaterialIR {
                 name: "fl_mat".to_string(),
@@ -1711,6 +1720,10 @@ fn build_d40nm_pmtj_cylinder_problem(
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
         ],
         material_parameter_fields: Vec::new(),
@@ -1947,6 +1960,7 @@ fn build_d40nm_pmtj_cylinder_problem(
         external_circuits: Vec::new(),
         voronoi_fields: Vec::new(),
         material_field_assets: Vec::new(),
+        thermodynamics: None,
     }
 }
 

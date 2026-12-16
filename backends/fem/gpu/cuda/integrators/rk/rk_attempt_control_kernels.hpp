@@ -24,7 +24,10 @@ void fullmag_cuda_normalize_vectors_deferred(
     GpuRkAttemptControlPacket *packet,
     int N,
     cudaStream_t stream = nullptr,
-    GpuPerformanceCounterState *performance_counters = nullptr);
+    GpuPerformanceCounterState *performance_counters = nullptr,
+    bool normalize_unit_sphere = true,
+    const double *ms_field = nullptr,
+    bool allow_zero_ms = false);
 
 void fullmag_cuda_publish_adaptive_metrics(
     GpuRkAttemptControlPacket *packet,

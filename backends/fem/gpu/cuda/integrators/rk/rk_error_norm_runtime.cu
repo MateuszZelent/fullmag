@@ -56,6 +56,9 @@ bool gpu_rk_reduce_adaptive_error_norm_device(
             ? gpu.mesh_regions.free_node_mask
             : gpu.mesh_regions.magnetic_node_mask;
 
+    const bool check_norm_tolerance = !ctx.llb.enabled && ctx.adaptive_dt.has_norm_tolerance;
+    const bool check_spin_rotation = !ctx.llb.enabled && ctx.adaptive_dt.has_max_spin_rotation;
+
     fullmag_cuda_adaptive_error_norm_blocks(
         gpu.rk.m_backup.x, gpu.rk.m_backup.y, gpu.rk.m_backup.z,
         gpu.rk.m_stage.x, gpu.rk.m_stage.y, gpu.rk.m_stage.z,
@@ -74,16 +77,19 @@ bool gpu_rk_reduce_adaptive_error_norm_device(
         dt_seconds,
         ctx.adaptive_dt.atol,
         ctx.adaptive_dt.rtol,
-        ctx.adaptive_dt.has_norm_tolerance,
+        check_norm_tolerance,
         ctx.adaptive_dt.norm_tolerance,
-        ctx.adaptive_dt.has_max_spin_rotation,
+        check_spin_rotation,
         ctx.adaptive_dt.max_spin_rotation,
         gpu.reductions.scalar_workspace,
         gpu.reductions.scalar_workspace + blocks,
         gpu.reductions.scalar_workspace + 2 * blocks,
         tableau.stages,
         n,
-        stream);
+        stream,
+        ctx.llb.enabled,
+        gpu.materials.ms,
+        ctx.material_fields.allow_zero_ms);
     if (!cuda_launch_ok("launch GPU RK adaptive error norm blocks", reason)) {
         return false;
     }
@@ -101,8 +107,8 @@ bool gpu_rk_reduce_adaptive_error_norm_device(
     }
 
     const auto mode = resolve_adaptive_error_evaluation_mode(
-        ctx.adaptive_dt.has_norm_tolerance,
-        ctx.adaptive_dt.has_max_spin_rotation);
+        check_norm_tolerance,
+        check_spin_rotation);
     const bool evaluate_norm =
         mode == AdaptiveErrorEvaluationMode::ErrorAndNorm ||
         mode == AdaptiveErrorEvaluationMode::ErrorNormAndRotation;
@@ -123,7 +129,7 @@ bool gpu_rk_reduce_adaptive_error_norm_device(
                    reason)) {
         return false;
     }
-    if (ctx.adaptive_dt.has_max_spin_rotation) {
+    if (check_spin_rotation) {
         fullmag_cuda_device_min(
             gpu.reductions.scalar_workspace + 2 * blocks,
             std::max(1, blocks),

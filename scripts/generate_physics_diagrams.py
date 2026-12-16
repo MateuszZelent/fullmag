@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate all 28 dual-theme (Light + Dark) physics SVG diagrams for FullMag docs.
+"""Generate all 32 dual-theme (Light + Dark) physics SVG diagrams for FullMag docs.
 
 Usage:
     python3 scripts/generate_physics_diagrams.py
@@ -27,6 +27,7 @@ DIAGRAM_GROUPS: tuple[str, ...] = (
     "dmi_local",
     "spintronics",
     "sp4_validation",
+    "curvilinear",
 )
 
 

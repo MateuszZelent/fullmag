@@ -104,6 +104,7 @@ bool gpu_rk_has_discontinuous_or_host_drive(const Context &ctx)
 bool gpu_rk_rhs_allows_fsal_k0_reuse(const Context &ctx)
 {
     if (ctx.thermal_brown.temperature > 0.0 ||
+        (ctx.llb.enabled && ctx.llb.enable_thermal_noise) ||
         ctx.oersted.has_stage_callback ||
         ctx.stage_transport.has_stage_callback ||
         ctx.tunnel_transport.enabled ||
@@ -240,6 +241,19 @@ uint64_t gpu_rk_fsal_operator_signature(const Context &ctx) noexcept
         static_cast<uint64_t>(ctx.gpu_state.device.mesh_regions.has_periodic_reduced_nodes));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.gpu_state.device.legacy_exchange.nnz));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.gpu_state.device.legacy_exchange.periodic_reduced_nnz));
+    signature = mix_signature(signature, static_cast<uint64_t>(ctx.material_fields.allow_zero_ms));
+    signature = mix_signature(signature, static_cast<uint64_t>(ctx.llb.enabled));
+    if (ctx.llb.enabled) {
+        signature = mix_double(signature, ctx.llb.temperature_k);
+        signature = mix_double(signature, ctx.llb.spin_s);
+        signature = mix_double(signature, ctx.llb.lambda_damp);
+        signature = mix_double(signature, ctx.llb.mu_at_j_per_t);
+        signature = mix_double(signature, ctx.llb.curie_temperature_k);
+        signature = mix_double(signature, ctx.llb.m_reg);
+        signature = mix_signature(signature, static_cast<uint64_t>(ctx.llb.enable_thermal_noise));
+        signature = mix_signature(signature, ctx.llb.thermal_seed);
+        signature = mix_signature(signature, static_cast<uint64_t>(ctx.llb.tc_field.size()));
+    }
     return signature;
 }
 

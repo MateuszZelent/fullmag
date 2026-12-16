@@ -12,6 +12,8 @@ struct MaterialIRV04Def {
     name: String,
     saturation_magnetisation: f64,
     exchange_stiffness: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exchange_stiffness_perp: Option<f64>,
     damping: f64,
     uniaxial_anisotropy: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,6 +35,8 @@ struct MaterialIRV04Def {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     a_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    a_perp_field: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     alpha_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ku_field: Option<Vec<f64>>,
@@ -52,6 +56,10 @@ struct MaterialIRV04Def {
     dind_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dbulk_field: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    curie_temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    curie_temperature_field: Option<Vec<f64>>,
 }
 
 /// Decode the V04 material array through the strict remote mirror while

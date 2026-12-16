@@ -33,6 +33,15 @@ def validate_mesh_ir(mesh_ir: dict[str, Any]) -> bool | None:
     return bool(_native_core.validate_mesh_ir_json(json.dumps(mesh_ir)))
 
 
+def solve_bdmm_json(
+    ir: dict[str, Any], k_min: float | None, k_max: float | None,
+) -> dict[str, Any]:
+    """Call the installed runner without creating per-candidate output trees."""
+    if _native_core is None or not hasattr(_native_core, "solve_bdmm_json"):
+        raise RuntimeError("BDMM fitting requires a native Fullmag core with solve_bdmm_json")
+    return json.loads(_native_core.solve_bdmm_json(json.dumps(ir, allow_nan=False), k_min, k_max))
+
+
 def run_problem_json(
     ir: dict[str, Any],
     until_seconds: float,

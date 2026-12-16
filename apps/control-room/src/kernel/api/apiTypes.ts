@@ -8,6 +8,31 @@ export interface MicroLabDeviceStatusResource {
   readonly available: boolean;
   readonly host_token_saved: boolean;
   readonly can_resume: boolean;
+  readonly preferences?: MicroLabProfilePreferences;
+}
+
+export interface MicroLabProfilePreferences {
+  readonly module_enabled: boolean;
+  readonly remember_on_host: boolean;
+  readonly auto_sign_in: boolean;
+  readonly profile_revision: string;
+}
+
+export type MicroLabProfileSettings = MicroLabProfilePreferences;
+
+export function isMicroLabDeviceStatusResource(value: unknown): value is MicroLabDeviceStatusResource {
+  if (!value || typeof value !== "object") return false;
+  const status = value as Record<string, unknown>;
+  if (typeof status.available !== "boolean" || typeof status.host_token_saved !== "boolean" ||
+      typeof status.can_resume !== "boolean") return false;
+  if (status.preferences === undefined) return true;
+  if (!status.preferences || typeof status.preferences !== "object") return false;
+  const preferences = status.preferences as Record<string, unknown>;
+  return typeof preferences.module_enabled === "boolean" &&
+    typeof preferences.remember_on_host === "boolean" &&
+    typeof preferences.auto_sign_in === "boolean" &&
+    typeof preferences.profile_revision === "string" &&
+    /^[0-9a-f]{32}$/i.test(preferences.profile_revision);
 }
 
 type MicroLabSessionPath = paths["/v2/platform/microlab/session"];
@@ -443,6 +468,23 @@ export interface TopologicalChargeQuery {
   snapshot_id?: string | null;
   stage_id?: string | null;
 }
+
+export type MfmTipSpecResource =
+  components["schemas"]["MfmTipSpecResource"];
+export type MfmAirboxCrossCheckResource =
+  components["schemas"]["MfmAirboxCrossCheckResource"];
+export type MfmLiftScanStatus =
+  components["schemas"]["MfmLiftScanStatus"];
+export type MfmLiftScanRequest =
+  components["schemas"]["MfmLiftScanRequest"];
+export type MfmLiftScanResource =
+  components["schemas"]["MfmLiftScanResource"];
+export type StudyDynamicsResource =
+  components["schemas"]["StudyDynamicsResource"];
+export type StrainThermodynamicLawResource =
+  components["schemas"]["StrainThermodynamicLawResource"];
+export type StudyThermodynamicsResource =
+  components["schemas"]["StudyThermodynamicsResource"];
 export type FrequencyDomainManifestResource =
   components["schemas"]["FrequencyDomainManifestResource"];
 export type FrequencyDomainJsonArtifactResource =
@@ -2097,3 +2139,291 @@ export interface MicroLabPoolDetail extends MicroLabPoolSummary {
   readonly workers: readonly MicroLabPoolWorkerStatus[];
   readonly shards: readonly MicroLabPoolShardStatus[];
 }
+
+export type EngineTarget = "local" | "pcss_reserved" | "pcss_per_compute";
+export type LocalExecutionLane = "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
+export type TransferMode = "smart_sync" | "full_mirror" | "metadata_only";
+export type StageFamilyId =
+  | "domain_mesh_aux"
+  | "equilibrium_time"
+  | "spectral_modal_nonlinear"
+  | "sweeps_macro";
+
+export interface StageFamilyDescriptor {
+  readonly group_id: StageFamilyId;
+  readonly label: string;
+  readonly description: string;
+}
+
+export interface ComputeStageCatalogEntry {
+  readonly stage_kind: string;
+  readonly display_name: string;
+  readonly group_id: StageFamilyId;
+  readonly supports_pool: boolean;
+  readonly sequential_only: boolean;
+  readonly recommended_hybrid_target: EngineTarget;
+  readonly description: string;
+  readonly handoff_artifacts: readonly string[];
+}
+
+export interface PipelineInputNodeEntry {
+  readonly stage_kind: string;
+  readonly display_name: string;
+  readonly role: string;
+}
+
+export interface ComputeStageRoutingCatalog {
+  readonly schema_version: string;
+  readonly groups: readonly StageFamilyDescriptor[];
+  readonly compute_stages: readonly ComputeStageCatalogEntry[];
+  readonly pipeline_input_nodes: readonly PipelineInputNodeEntry[];
+  readonly reserved_duration_presets_minutes: readonly number[];
+  readonly min_reserved_minutes: number;
+  readonly max_reserved_minutes: number;
+}
+
+export interface PcssEngineDefaults {
+  readonly project_id?: number;
+  readonly partition: MicroLabPoolPartition;
+  readonly requested_device: MicroLabRequestedDevice;
+  readonly num_cpus: number;
+  readonly memory_gb: number;
+  readonly reserved_duration_minutes: number;
+  readonly idle_auto_release_minutes: number;
+  readonly pool_max_workers: number;
+  readonly per_compute_time_limit: string;
+  readonly failure_policy: MicroLabPoolFailurePolicy;
+  readonly share_reservation_across_projects: boolean;
+  readonly non_blocking_per_compute: boolean;
+  readonly output_directory?: string;
+}
+
+export interface RemoteEnginePolicy {
+  readonly default_target: EngineTarget;
+  readonly local_lane: LocalExecutionLane;
+  readonly transfer_mode: TransferMode;
+  readonly stage_kind_routes: Record<string, EngineTarget>;
+  readonly stage_overrides: Record<string, EngineTarget>;
+  readonly pcss_defaults: PcssEngineDefaults;
+}
+
+export type ReservationStatus =
+  | "provisioning"
+  | "ready"
+  | "busy"
+  | "detached"
+  | "releasing"
+  | "released"
+  | "failed";
+
+export interface ReservedEngineLease {
+  readonly reservation_id: string;
+  readonly task_id?: number;
+  readonly name: string;
+  readonly project_id: number;
+  readonly attached_workspace_project_id?: string;
+  readonly partition: MicroLabPoolPartition;
+  readonly requested_device: MicroLabRequestedDevice;
+  readonly resolved_execution?: unknown;
+  readonly num_cpus: number;
+  readonly memory_gb: number;
+  readonly duration_minutes: number;
+  readonly time_limit: string;
+  readonly idle_auto_release_minutes: number;
+  readonly status: ReservationStatus;
+  readonly worker_host_summary?: string;
+  readonly cached_assets_count: number;
+  readonly cached_bytes: number;
+  readonly jwt_auto_refresh_ready: boolean;
+  readonly warnings: readonly string[];
+  readonly last_error?: string;
+  readonly created_at_ms: number;
+  readonly ready_at_ms?: number;
+  readonly expires_at_ms?: number;
+  readonly last_activity_ms?: number;
+  readonly updated_at_ms: number;
+}
+
+export interface RemoteEngineCacheStats {
+  readonly entries: number;
+  readonly total_bytes: number;
+  readonly hit_count: number;
+  readonly saved_bytes: number;
+}
+
+export interface RemoteEngineAuthPreflight {
+  readonly signed_in: boolean;
+  readonly username?: string;
+  readonly host_token_saved: boolean;
+  readonly jwt_expires_at_ms?: number;
+  readonly multi_day_safe: boolean;
+}
+
+export type HybridRunStatus = "planned" | "running" | "completed" | "failed" | "cancelled";
+export type HybridStageStatus =
+  | "pending"
+  | "provisioning"
+  | "syncing"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+export type HandoffDirection =
+  | "local_to_local"
+  | "local_to_remote"
+  | "remote_to_remote_same_worker"
+  | "remote_to_remote_lustre_cas"
+  | "remote_to_local";
+
+export interface StageHandoffPlan {
+  readonly from_stage_id: string;
+  readonly to_stage_id: string;
+  readonly direction: HandoffDirection;
+  readonly transport_channel: string;
+  readonly artifacts: readonly string[];
+  readonly estimated_transfer_bytes: number;
+  readonly zero_home_bounce: boolean;
+}
+
+export interface HybridRunSummary {
+  readonly run_id: string;
+  readonly name: string;
+  readonly workspace_project_id?: string;
+  readonly status: HybridRunStatus;
+  readonly transfer_mode: TransferMode;
+  readonly total_stages: number;
+  readonly completed_stages: number;
+  readonly failed_stages: number;
+  readonly output_directory: string;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+  readonly ended_at_ms?: number;
+}
+
+export interface HybridStageExecution {
+  readonly stage_index: number;
+  readonly stage_id: string;
+  readonly label: string;
+  readonly stage_kind: string;
+  readonly resolved_target: EngineTarget;
+  readonly status: HybridStageStatus;
+  readonly planned_workers: number;
+  readonly worker_task_ids?: readonly number[];
+  readonly checkpoint_path?: string;
+  readonly cache_hits: number;
+  readonly uploaded_bytes: number;
+  readonly downloaded_bytes: number;
+  readonly resolved_execution?: unknown;
+  readonly output_files: readonly MicroLabPoolOutputFile[];
+  readonly error_summary?: string;
+  readonly started_at_ms?: number;
+  readonly ended_at_ms?: number;
+}
+
+export interface HybridRunDetail {
+  readonly run_id: string;
+  readonly name: string;
+  readonly workspace_project_id?: string;
+  readonly project_id?: number;
+  readonly reservation_id?: string;
+  readonly status: HybridRunStatus;
+  readonly transfer_mode: TransferMode;
+  readonly output_directory: string;
+  readonly stages: readonly HybridStageExecution[];
+  readonly handoffs: readonly StageHandoffPlan[];
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+  readonly ended_at_ms?: number;
+}
+
+export interface RemoteEngineStateResource {
+  readonly schema_version: string;
+  readonly policy: RemoteEnginePolicy;
+  readonly reservations: readonly ReservedEngineLease[];
+  readonly runs: readonly HybridRunSummary[];
+  readonly cache_stats: RemoteEngineCacheStats;
+  readonly auth_preflight: RemoteEngineAuthPreflight;
+  readonly canonical_python_snippet: string;
+}
+
+export interface CreateReservationRequest {
+  readonly name: string;
+  readonly project_id: number;
+  readonly workspace_project_id?: string;
+  readonly partition: MicroLabPoolPartition;
+  readonly requested_device: MicroLabRequestedDevice;
+  readonly num_cpus: number;
+  readonly memory_gb: number;
+  readonly duration_minutes: number;
+  readonly idle_auto_release_minutes?: number;
+}
+
+export type ReservationControlAction = "attach" | "detach" | "release" | "sync_assets";
+
+export interface ReservationControlRequest {
+  readonly action: ReservationControlAction;
+  readonly workspace_project_id?: string;
+  readonly assets?: readonly MicroLabPoolInputFile[];
+}
+
+export interface PlanStageInput {
+  readonly stage_id: string;
+  readonly label: string;
+  readonly stage_kind: string;
+  readonly target_override?: EngineTarget;
+  readonly sweep_points?: number;
+  readonly estimated_output_bytes?: number;
+  readonly input_asset_sha256s?: readonly string[];
+}
+
+export interface PlanDagRequest {
+  readonly workspace_project_id?: string;
+  readonly reservation_id?: string;
+  readonly stages: readonly PlanStageInput[];
+}
+
+export interface PlannedStageNode {
+  readonly stage_id: string;
+  readonly label: string;
+  readonly stage_kind: string;
+  readonly resolved_target: EngineTarget;
+  readonly source: "stage_override" | "stage_kind_policy" | "default_policy";
+  readonly supports_pool: boolean;
+  readonly planned_workers: number;
+  readonly requested_device: string;
+  readonly resolved_lane_label: string;
+}
+
+export interface HybridExecutionPlan {
+  readonly ready: boolean;
+  readonly blockers: readonly string[];
+  readonly warnings: readonly string[];
+  readonly stages: readonly PlannedStageNode[];
+  readonly handoffs: readonly StageHandoffPlan[];
+  readonly total_estimated_upload_bytes: number;
+  readonly total_estimated_download_bytes: number;
+  readonly cache_saved_bytes: number;
+}
+
+export interface CreateHybridRunStageInput {
+  readonly stage_id: string;
+  readonly label: string;
+  readonly stage_kind: string;
+  readonly target_override?: EngineTarget;
+  readonly script_source: string;
+  readonly max_workers?: number;
+  readonly input_assets?: readonly MicroLabPoolInputFile[];
+}
+
+export interface CreateHybridRunRequest {
+  readonly name: string;
+  readonly workspace_project_id?: string;
+  readonly project_id?: number;
+  readonly reservation_id?: string;
+  readonly output_directory?: string;
+  readonly transfer_mode?: TransferMode;
+  readonly shared_assets?: readonly MicroLabPoolInputFile[];
+  readonly stages: readonly CreateHybridRunStageInput[];
+}
+
+export type HybridRunControlAction = "cancel" | "resume_from_failed_stage";

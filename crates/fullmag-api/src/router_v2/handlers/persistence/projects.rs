@@ -3120,14 +3120,14 @@ fn known_omitted_scene_default(path: &[&str], value: &Value) -> bool {
             "dataset" | "preset_kind" | "preset_params" | "preset_version"
             | "sample_index" | "seed" | "source_format" | "source_path" | "ui_label"),
         ["materials", "*", "properties"] => value.is_null()
-            && matches!(*field, "Dbulk" | "Dind" | "Ku1" | "Ku2" | "Kc1" | "Kc2" | "Kc3"),
+            && matches!(*field, "A_perp" | "Tc" | "Dbulk" | "Dind" | "Ku1" | "Ku2" | "Kc1" | "Kc2" | "Kc3"),
         ["objects", "*", "physics_stack", "*"] => value.is_null() && *field == "params",
         ["study", "stages", "*"] => value.as_str() == Some("")
             && matches!(*field, "energy_tolerance" | "until_seconds"),
         ["study"] => (value.is_null() && matches!(*field,
             "backend" | "requested_cpu_threads" | "fem_demag_solver_policy" | "fem_bb_preconditioner"
             | "fem_demag_accuracy_contract" | "demag_realization"
-            | "fdm" | "external_field" | "thermal_noise" | "rotated_interfacial_dmi"
+            | "fdm" | "external_field" | "thermal_noise" | "dynamics" | "thermodynamics" | "rotated_interfacial_dmi"
             | "rotated_interfacial_dmi_object_ids" | "universe_mesh"
             | "study_pipeline" | "table_autosave" | "output_storage" | "execution_profile"
             | "initial_state")) || (empty_array && matches!(*field,

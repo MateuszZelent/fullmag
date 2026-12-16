@@ -56,7 +56,7 @@ impl ExchangeLlgProblem {
             for y in 0..self.grid.ny {
                 for x in 0..self.grid.nx {
                     let dst_index = self.grid.index(x, y, z);
-                    field[dst_index] = if !mask_inactive_output || self.is_active(dst_index) {
+                    field[dst_index] = if !mask_inactive_output || self.is_magnetic_cell(dst_index) {
                         ws.convolved_field_at(x, y, z)
                     } else {
                         [0.0, 0.0, 0.0]
@@ -86,7 +86,7 @@ impl ExchangeLlgProblem {
             for y in 0..self.grid.ny {
                 for x in 0..self.grid.nx {
                     let dst_index = self.grid.index(x, y, z);
-                    if self.is_active(dst_index) {
+                    if self.is_magnetic_cell(dst_index) {
                         let field = ws.convolved_field_at(x, y, z);
                         h_eff[dst_index][0] += field[0];
                         h_eff[dst_index][1] += field[1];

@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 376" width="100%" role="img" aria-labelledby="title desc">
+  <title id="title">FullMag four-tier curvilinear surface-normal pipeline from Python and Control Room to four execution lanes</title>
+  <desc id="desc">End-to-end architecture schematic tracing curvilinear surface-normal authoring in Python DSL and Control Room Inspectors through canonical ProblemIR requested intent and the deterministic four-tier normal-resolution pipeline (analytic_sdf, cad_brep, mesh_harmonic, vector_function/sampled) with fail-closed validation gates into the four separate execution lanes (FDM CPU, FDM GPU FP64, FEM CPU, FEM GPU FP64) and resolved provenance receipts.</desc>
+  <defs>
+    <style>
+      .fm-panel-letter { font: 700 15px 'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif; fill: #1c2030; }
+      .fm-panel-title { font: 600 12.5px 'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif; fill: #1c2030; }
+      .fm-label { font: 500 11.8px 'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif; fill: #1c2030; }
+      .fm-label-bold { font: 600 11.8px 'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif; fill: #1c2030; }
+      .fm-sub { font: 400 11px 'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif; fill: #3b4058; }
+      .fm-note { font: 400 10.4px 'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif; fill: #575e78; }
+      .fm-tick { font: 400 10.4px 'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif; fill: #575e78; }
+      .fm-math { font: italic 12.5px 'STIX Two Math', 'Cambria Math', 'Times New Roman', Georgia, serif; fill: #1c2030; }
+      .fm-math-sm { font: italic 11.2px 'STIX Two Math', 'Cambria Math', 'Times New Roman', Georgia, serif; fill: #3b4058; }
+      .fm-math-bold { font: italic 700 13px 'STIX Two Math', 'Cambria Math', 'Times New Roman', Georgia, serif; fill: #1c2030; }
+      .fm-code { font: 500 10.6px 'JetBrains Mono', 'Fira Code', 'Liberation Mono', 'DejaVu Sans Mono', monospace; fill: #3b4058; }
+    </style>
+    <marker id="arr-ink" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#1c2030"/></marker>
+    <marker id="arr-ink-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#1c2030"/></marker>
+    <marker id="arr-ink-secondary" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#3b4058"/></marker>
+    <marker id="arr-ink-secondary-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#3b4058"/></marker>
+    <marker id="arr-ink-muted" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#575e78"/></marker>
+    <marker id="arr-ink-muted-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#575e78"/></marker>
+    <marker id="arr-axis" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#4a5168"/></marker>
+    <marker id="arr-axis-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#4a5168"/></marker>
+    <marker id="arr-m" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#b82e24"/></marker>
+    <marker id="arr-m-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#b82e24"/></marker>
+    <marker id="arr-H" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#1857a8"/></marker>
+    <marker id="arr-H-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#1857a8"/></marker>
+    <marker id="arr-flux" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#0e746c"/></marker>
+    <marker id="arr-flux-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#0e746c"/></marker>
+    <marker id="arr-accent-warm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#9c5409"/></marker>
+    <marker id="arr-accent-warm-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#9c5409"/></marker>
+    <marker id="arr-accent-violet" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#6b38b5"/></marker>
+    <marker id="arr-accent-violet-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#6b38b5"/></marker>
+    <marker id="arr-fm-stroke" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#945630"/></marker>
+    <marker id="arr-fm-stroke-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#945630"/></marker>
+    <marker id="arr-hm-stroke" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#316580"/></marker>
+    <marker id="arr-hm-stroke-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#316580"/></marker>
+    <marker id="arr-spacer-stroke" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#636c82"/></marker>
+    <marker id="arr-spacer-stroke-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#636c82"/></marker>
+    <marker id="arr-air-stroke" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#636d85"/></marker>
+    <marker id="arr-air-stroke-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#636d85"/></marker>
+    <marker id="arr-ok" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#1d6f30"/></marker>
+    <marker id="arr-ok-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#1d6f30"/></marker>
+    <marker id="arr-warn" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#965608"/></marker>
+    <marker id="arr-warn-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#965608"/></marker>
+    <marker id="arr-err" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.6" markerHeight="6.6" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#b51b32"/></marker>
+    <marker id="arr-err-sm" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0.5 1.6 L 9.2 5 L 0.5 8.4 L 2.2 5 z" fill="#b51b32"/></marker>
+    <pattern id="hatch-warm" width="7" height="7" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse"><line x1="0" y1="0" x2="0" y2="7" stroke="#9c5409" stroke-width="1.1" stroke-opacity="0.24"/></pattern>
+    <pattern id="hatch-cool" width="7" height="7" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse"><line x1="0" y1="0" x2="0" y2="7" stroke="#1857a8" stroke-width="1.1" stroke-opacity="0.22"/></pattern>
+    <pattern id="hatch-muted" width="7" height="7" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse"><line x1="0" y1="0" x2="0" y2="7" stroke="#636d85" stroke-width="1.1" stroke-opacity="0.24"/></pattern>
+    <pattern id="hatch-fm" width="7" height="7" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse"><line x1="0" y1="0" x2="0" y2="7" stroke="#945630" stroke-width="1.1" stroke-opacity="0.22"/></pattern>
+    <pattern id="hatch-flux" width="7" height="7" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse"><line x1="0" y1="0" x2="0" y2="7" stroke="#0e746c" stroke-width="1.1" stroke-opacity="0.22"/></pattern>
+    <radialGradient id="sphere-grad" cx="36%" cy="30%" r="70%"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.82"/><stop offset="62%" stop-color="#f0f3fa" stop-opacity="0.58"/><stop offset="100%" stop-color="#dde3f0" stop-opacity="0.45"/></radialGradient>
+  </defs>
+  <text x="16" y="24" class="fm-panel-letter">a</text>
+  <text x="33" y="24" class="fm-panel-title">Authoring</text>
+  <text x="242" y="24" class="fm-panel-letter">b</text>
+  <text x="259" y="24" class="fm-panel-title">ProblemIR</text>
+  <text x="434" y="24" class="fm-panel-letter">c</text>
+  <text x="451" y="24" class="fm-panel-title">4-Tier Normal Pipeline</text>
+  <text x="694" y="24" class="fm-panel-letter">d</text>
+  <text x="711" y="24" class="fm-panel-title">Execution Lanes</text>
+  <rect x="16" y="54" width="198" height="118" rx="3" fill="#ffffff" stroke="#1857a8" stroke-width="1.05"/>
+  <line x1="17.4" y1="57" x2="17.4" y2="169" stroke="#1857a8" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="27" y="88.19" class="fm-label-bold" fill="#1c2030" font-size="11.1" style="fill:#1c2030;font-size:11.1px">Python DSL (fullmag-py)</text>
+  <text x="27" y="102.69" class="fm-note" fill="#3b4058" font-size="9.6" style="fill:#3b4058;font-size:9.6px">fm.fields.surface_normal(...)</text>
+  <text x="27" y="116.09" class="fm-note" fill="#3b4058" font-size="9.6" style="fill:#3b4058;font-size:9.6px">fm.fields.vector_function(...)</text>
+  <text x="27" y="129.49" class="fm-note" fill="#3b4058" font-size="9.6" style="fill:#3b4058;font-size:9.6px">fm.fields.sampled(..., 3D)</text>
+  <text x="27" y="142.88" class="fm-note" fill="#3b4058" font-size="9.6" style="fill:#3b4058;font-size:9.6px">Material(anisU=...) · InterfacialDMI</text>
+  <rect x="16" y="190" width="198" height="106" rx="3" fill="#ffffff" stroke="#6b38b5" stroke-width="1.05"/>
+  <line x1="17.4" y1="193" x2="17.4" y2="293" stroke="#6b38b5" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="27" y="218.19" class="fm-label-bold" fill="#1c2030" font-size="11.1" style="fill:#1c2030;font-size:11.1px">Control Room Inspectors</text>
+  <text x="27" y="232.69" class="fm-note" fill="#3b4058" font-size="9.6" style="fill:#3b4058;font-size:9.6px">Material · Physics · Region panels</text>
+  <text x="27" y="246.09" class="fm-note" fill="#3b4058" font-size="9.6" style="fill:#3b4058;font-size:9.6px">Uniform | Surface normal</text>
+  <text x="27" y="259.49" class="fm-note" fill="#3b4058" font-size="9.6" style="fill:#3b4058;font-size:9.6px">Vector fn | Sampled</text>
+  <text x="27" y="272.88" class="fm-note" fill="#3b4058" font-size="9.6" style="fill:#3b4058;font-size:9.6px">Canonical Python script export</text>
+  <rect x="242" y="82" width="166" height="186" rx="3" fill="#ffffff" stroke="#0e746c" stroke-width="1.05"/>
+  <line x1="243.4" y1="85" x2="243.4" y2="265" stroke="#0e746c" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="253" y="130.13" class="fm-label-bold" fill="#1c2030" font-size="11.1" style="fill:#1c2030;font-size:11.1px">Canonical ProblemIR</text>
+  <text x="253" y="144.63" class="fm-note" fill="#3b4058" font-size="9.5" style="fill:#3b4058;font-size:9.5px">Requested intent preserved:</text>
+  <text x="253" y="157.94" class="fm-note" fill="#3b4058" font-size="9.5" style="fill:#3b4058;font-size:9.5px">• VectorFieldSpecIR</text>
+  <text x="253" y="171.23" class="fm-note" fill="#3b4058" font-size="9.5" style="fill:#3b4058;font-size:9.5px">• anisotropy_axis field</text>
+  <text x="253" y="184.53" class="fm-note" fill="#3b4058" font-size="9.5" style="fill:#3b4058;font-size:9.5px">• interface_normal_field</text>
+  <text x="253" y="197.83" class="fm-note" fill="#3b4058" font-size="9.5" style="fill:#3b4058;font-size:9.5px">• requested_normal_mode</text>
+  <text x="253" y="211.13" class="fm-note" fill="#3b4058" font-size="9.5" style="fill:#3b4058;font-size:9.5px">• strict SI units &amp; sign</text>
+  <text x="253" y="224.44" class="fm-note" fill="#3b4058" font-size="9.5" style="fill:#3b4058;font-size:9.5px">Round-trip lossless JSON</text>
+  <line x1="214" y1="114" x2="240" y2="140" stroke="#1857a8" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arr-H-sm)"/>
+  <line x1="214" y1="242" x2="240" y2="210" stroke="#6b38b5" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arr-accent-violet-sm)"/>
+  <rect x="428" y="42" width="242" height="252" rx="3" fill="#eceff6" fill-opacity="0.55" stroke="#7c859e" stroke-width="1.1" stroke-dasharray="4,3"/>
+  <text x="437" y="58.5" class="fm-note" fill="#3b4058" style="fill:#3b4058">fullmag-plan :: surface_normal.rs</text>
+  <rect x="438" y="66" width="222" height="49" rx="3" fill="#ffffff" stroke="#0e746c" stroke-width="1.05"/>
+  <line x1="439.4" y1="69" x2="439.4" y2="112" stroke="#0e746c" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="449" y="86.02" class="fm-label-bold" fill="#1c2030" font-size="10.5" style="fill:#1c2030;font-size:10.5px">Tier 1 · analytic_sdf</text>
+  <text x="449" y="100.52" class="fm-note" fill="#3b4058" font-size="9.3" style="fill:#3b4058;font-size:9.3px">CSG shells, waveguides: ±∇Φ / ‖∇Φ‖</text>
+  <rect x="438" y="122" width="222" height="49" rx="3" fill="#ffffff" stroke="#1857a8" stroke-width="1.05"/>
+  <line x1="439.4" y1="125" x2="439.4" y2="168" stroke="#1857a8" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="449" y="142.03" class="fm-label-bold" fill="#1c2030" font-size="10.5" style="fill:#1c2030;font-size:10.5px">Tier 2 · cad_brep</text>
+  <text x="449" y="156.53" class="fm-note" fill="#3b4058" font-size="9.3" style="fill:#3b4058;font-size:9.3px">OpenCASCADE / Gmsh exact (u, v) normal</text>
+  <rect x="438" y="178" width="222" height="49" rx="3" fill="#ffffff" stroke="#6b38b5" stroke-width="1.05"/>
+  <line x1="439.4" y1="181" x2="439.4" y2="224" stroke="#6b38b5" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="449" y="198.03" class="fm-label-bold" fill="#1c2030" font-size="10.5" style="fill:#1c2030;font-size:10.5px">Tier 3 · mesh_harmonic</text>
+  <text x="449" y="212.53" class="fm-note" fill="#3b4058" font-size="9.3" style="fill:#3b4058;font-size:9.3px">STL/MSH faces + (M + <tspan font-family="'STIX Two Math', 'Cambria Math', 'Times New Roman', Georgia, serif" font-style="italic" font-weight="400">ℓ<tspan baseline-shift="sub" font-size="74%" font-style="normal" font-weight="400">n</tspan><tspan baseline-shift="super" font-size="74%" font-style="normal" font-weight="400">2</tspan> K</tspan>)N = 0</text>
+  <rect x="438" y="234" width="222" height="49" rx="3" fill="#ffffff" stroke="#9c5409" stroke-width="1.05"/>
+  <line x1="439.4" y1="237" x2="439.4" y2="280" stroke="#9c5409" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="449" y="254.03" class="fm-label-bold" fill="#1c2030" font-size="10.5" style="fill:#1c2030;font-size:10.5px">Tier 4 · vector_function / sampled</text>
+  <text x="449" y="268.52" class="fm-note" fill="#3b4058" font-size="9.3" style="fill:#3b4058;font-size:9.3px">field_expr.v1 <tspan font-family="'STIX Two Math', 'Cambria Math', 'Times New Roman', Georgia, serif" font-style="italic" font-weight="400">(f<tspan baseline-shift="sub" font-size="74%" font-style="normal" font-weight="400">x</tspan>, f<tspan baseline-shift="sub" font-size="74%" font-style="normal" font-weight="400">y</tspan>, f<tspan baseline-shift="sub" font-size="74%" font-style="normal" font-weight="400">z</tspan>)</tspan> or 3D asset</text>
+  <rect x="428" y="304" width="242" height="54" rx="3" fill="#fce5e8" stroke="#b51b32" stroke-width="1.05"/>
+  <line x1="429.4" y1="307" x2="429.4" y2="355" stroke="#b51b32" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="439" y="320.47" class="fm-label-bold" fill="#1c2030" font-size="10.2" style="fill:#1c2030;font-size:10.2px">Fail-closed validation gates</text>
+  <text x="439" y="334.97" class="fm-note" fill="#3b4058" font-size="8.6" style="fill:#3b4058;font-size:8.6px">‖n‖ ≤ 10⁻⁸ → degenerate_normal_field</text>
+  <text x="439" y="347.37" class="fm-note" fill="#3b4058" font-size="8.6" style="fill:#3b4058;font-size:8.6px">FDM GPU FP32 → spatial_material_requires_fp64</text>
+  <line x1="549" y1="294" x2="549" y2="303" stroke="#b51b32" stroke-width="1.4" stroke-linecap="round" marker-end="url(#arr-err-sm)"/>
+  <line x1="408" y1="172" x2="426" y2="172" stroke="#0e746c" stroke-width="1.8" stroke-linecap="round" marker-end="url(#arr-flux)"/>
+  <rect x="694" y="52" width="212" height="54" rx="3" fill="#ffffff" stroke="#1857a8" stroke-width="1.05"/>
+  <line x1="695.4" y1="55" x2="695.4" y2="103" stroke="#1857a8" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="705" y="67.97" class="fm-label-bold" fill="#1c2030" font-size="10.5" style="fill:#1c2030;font-size:10.5px">FDM CPU (FP64)</text>
+  <text x="705" y="82.47" class="fm-note" fill="#3b4058" font-size="9.2" style="fill:#3b4058;font-size:9.2px">Bond-Moriya dᵢ + T0+ cut-cell</text>
+  <text x="705" y="95.47" class="fm-note" fill="#3b4058" font-size="9.2" style="fill:#3b4058;font-size:9.2px">anisotropy_axis_field per cell</text>
+  <line x1="670" y1="172" x2="692" y2="79" stroke="#1857a8" stroke-width="1.4" stroke-linecap="round" marker-end="url(#arr-H-sm)"/>
+  <rect x="694" y="116" width="212" height="54" rx="3" fill="#ffffff" stroke="#9c5409" stroke-width="1.05"/>
+  <line x1="695.4" y1="119" x2="695.4" y2="167" stroke="#9c5409" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="705" y="131.97" class="fm-label-bold" fill="#1c2030" font-size="10.5" style="fill:#1c2030;font-size:10.5px">FDM GPU (CUDA FP64)</text>
+  <text x="705" y="146.47" class="fm-note" fill="#3b4058" font-size="9.2" style="fill:#3b4058;font-size:9.2px">dmi_bond_moriya.cuh SoA dmi_d{x,y,z}</text>
+  <text x="705" y="159.47" class="fm-note" fill="#3b4058" font-size="9.2" style="fill:#3b4058;font-size:9.2px">RTX verified · 0 memcheck errors</text>
+  <line x1="670" y1="172" x2="692" y2="143" stroke="#9c5409" stroke-width="1.4" stroke-linecap="round" marker-end="url(#arr-accent-warm-sm)"/>
+  <rect x="694" y="180" width="212" height="54" rx="3" fill="#ffffff" stroke="#0e746c" stroke-width="1.05"/>
+  <line x1="695.4" y1="183" x2="695.4" y2="231" stroke="#0e746c" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="705" y="195.98" class="fm-label-bold" fill="#1c2030" font-size="10.5" style="fill:#1c2030;font-size:10.5px">FEM CPU (MFEM P1)</text>
+  <text x="705" y="210.48" class="fm-note" fill="#3b4058" font-size="9.2" style="fill:#3b4058;font-size:9.2px">Quadrature CSR dᵢⱼ (order 2 / 3)</text>
+  <text x="705" y="223.48" class="fm-note" fill="#3b4058" font-size="9.2" style="fill:#3b4058;font-size:9.2px">Conformal tet4 / prism6 / mixed</text>
+  <line x1="670" y1="172" x2="692" y2="207" stroke="#0e746c" stroke-width="1.4" stroke-linecap="round" marker-end="url(#arr-flux-sm)"/>
+  <rect x="694" y="244" width="212" height="54" rx="3" fill="#ffffff" stroke="#6b38b5" stroke-width="1.05"/>
+  <line x1="695.4" y1="247" x2="695.4" y2="295" stroke="#6b38b5" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="705" y="259.98" class="fm-label-bold" fill="#1c2030" font-size="10.5" style="fill:#1c2030;font-size:10.5px">FEM GPU (CUDA FP64)</text>
+  <text x="705" y="274.48" class="fm-note" fill="#3b4058" font-size="9.2" style="fill:#3b4058;font-size:9.2px">Preassembled CSR · 0 SpMV edits</text>
+  <text x="705" y="287.48" class="fm-note" fill="#3b4058" font-size="9.2" style="fill:#3b4058;font-size:9.2px">CPU↔GPU parity &lt;10⁻¹² · 0 errors</text>
+  <line x1="670" y1="172" x2="692" y2="271" stroke="#6b38b5" stroke-width="1.4" stroke-linecap="round" marker-end="url(#arr-accent-violet-sm)"/>
+  <rect x="694" y="308" width="212" height="50" rx="3" fill="#e3f4e7" stroke="#1d6f30" stroke-width="1.05"/>
+  <line x1="695.4" y1="311" x2="695.4" y2="355" stroke="#1d6f30" stroke-width="2.6" stroke-linecap="round"/>
+  <text x="705" y="321.97" class="fm-label-bold" fill="#1c2030" font-size="10.2" style="fill:#1c2030;font-size:10.2px">Resolved Provenance &amp; Receipt</text>
+  <text x="705" y="336.47" class="fm-note" fill="#3b4058" font-size="9.1" style="fill:#3b4058;font-size:9.1px">resolved_normal_source · SHA-256</text>
+  <text x="705" y="349.37" class="fm-note" fill="#3b4058" font-size="9.1" style="fill:#3b4058;font-size:9.1px">fallback_count = 0 (no silent CPU)</text>
+  <text x="16" y="326" class="fm-label-bold" fill="#1c2030" font-size="10.4" style="fill:#1c2030;font-size:10.4px">Intent vs Execution Contract:</text>
+  <text x="16" y="342" class="fm-note" font-size="9.8" style="font-size:9.8px">Forced GPU never falls back silently to CPU;</text>
+  <text x="16" y="356" class="fm-note" font-size="9.8" style="font-size:9.8px">&quot;auto&quot; source stays recorded in provenance.</text>
+</svg>

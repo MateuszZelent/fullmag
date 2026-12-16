@@ -573,6 +573,16 @@ Capability changes for those features must update both the capability row and
 the relevant physics note with units, field/torque interpretation, validation
 coverage, and known limits.
 
+## Bloch dynamic-matrix eigenmodes
+
+| Study | FDM CPU | FDM GPU | FEM CPU | FEM GPU |
+|---|---|---|---|---|
+| [BDMM](../physics/0854-bloch-dynamic-matrix.md) | FP64 reference, periodic x, invariant y, open layered z, conservative modes, full or reduced Fourier and thickness basis | Unsupported | Unsupported | Unsupported |
+
+The study requests CPU double explicitly. The returned spatial weights do
+not include excitation, linewidth or detector response. Timings and
+convergence depend on the basis, grid, equilibrium and sampled path.
+
 ## Drive / STNO alignment slice
 
 The following status statements are intentionally explicit because older docs and examples drifted:

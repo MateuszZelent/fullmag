@@ -4,8 +4,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-12-04
-reviewed_revision: fc0e4e97cd4a7d09a47068096b7ec81972d8bffd
+last_updated: 2026-12-16
+reviewed_revision: 19446343fca8be8ed3a5144fbb5f24b2c0e4df53
 ---
 
 # Magnetic material
@@ -22,7 +22,8 @@ constants, optional uniaxial/cubic anisotropy and DMI coefficients, and mesh-ali
 compatibility arrays in Python, while `to_ir()` emits the canonical `ProblemIR` material record
 with lowercase field keys (`saturation_magnetisation`, `exchange_stiffness`, `damping`, `ms_field`,
 `a_field`, `alpha_field`, `ku_field`, `ku2_field`, `kc1_field`, `kc2_field`, `kc3_field`,
-`dind_field`, `dbulk_field`) and `to_catalog_properties()` exports the magnetic properties record
+`dind_field`, `dbulk_field`, plus optional `exchange_stiffness_perp`, `a_perp_field`,
+`curie_temperature`, `curie_temperature_field`) and `to_catalog_properties()` exports the magnetic properties record
 compatible with the shared Material Library (`material_class="ferromagnet"`). For coupled
 magnetoelastic materials see {doc}`magnetostriction-laws`; for non-magnetic elastic solids see
 {doc}`elastic-materials`; for the verified 10-material built-in SI catalog (`fm.materials`) see
@@ -32,10 +33,11 @@ magnetoelastic materials see {doc}`magnetostriction-laws`; for non-magnetic elas
 ## Governing equations
 
 `Material` supplies the constitutive coefficients entering the continuum micromagnetic free energy
-and Landau–Lifshitz–Gilbert equation: saturation magnetization $M_s$, isotropic exchange stiffness
-$A$, Gilbert damping $\alpha$, uniaxial anisotropy ($K_{u1}, K_{u2}, \mathbf{u}$), cubic anisotropy
-($K_{c1}, K_{c2}, K_{c3}, \mathbf{c}_1, \mathbf{c}_2$), and interfacial/bulk Dzyaloshinskii–Moriya
-constants ($D_{\mathrm{ind}}, D_{\mathrm{bulk}}$), either as uniform scalars or spatial fields.
+and Landau–Lifshitz–Gilbert equation: saturation magnetization $M_s$, isotropic or layered van der Waals exchange stiffness
+($A, A_\perp$), Gilbert damping $\alpha$, uniaxial anisotropy ($K_{u1}, K_{u2}, \mathbf{u}$), cubic anisotropy
+($K_{c1}, K_{c2}, K_{c3}, \mathbf{c}_1, \mathbf{c}_2$), interfacial/bulk Dzyaloshinskii–Moriya
+constants ($D_{\mathrm{ind}}, D_{\mathrm{bulk}}$), and optional Curie temperature $T_c$ for thermodynamic
+scaling and Landau–Lifshitz–Bloch dynamics, either as uniform scalars or spatial fields.
 Continuum conventions and unit rules are documented in {doc}`../../physics/geometry-and-materials`,
 {doc}`../../physics/foundations/conventions-and-units`, and {doc}`spatial-parameter-fields`.
 
@@ -43,9 +45,10 @@ Continuum conventions and unit rules are documented in {doc}`../../physics/geome
 ## Symbols and SI units
 
 Scalar parameters and corresponding spatial field overrides use SI units: saturation magnetization
-(`Ms`, `Ms_field`) in $\mathrm{A\,m^{-1}}$, exchange stiffness (`A`, `A_field`) in
+(`Ms`, `Ms_field`) in $\mathrm{A\,m^{-1}}$, exchange stiffness (`A`, `A_field`, `A_perp`, `A_perp_field`) in
 $\mathrm{J\,m^{-1}}$, anisotropy constants (`Ku1`, `Ku2`, `Kc1`, `Kc2`, `Kc3`, and `*_field`) in
-$\mathrm{J\,m^{-3}}$, and DMI constants (`Dind`, `Dbulk`, `*_field`) in $\mathrm{J\,m^{-2}}$.
+$\mathrm{J\,m^{-3}}$, DMI constants (`Dind`, `Dbulk`, `*_field`) in $\mathrm{J\,m^{-2}}$, and Curie
+temperature (`Tc`, `Tc_field`) in $\mathrm{K}$.
 Material identifiers (`name`), Gilbert damping (`alpha`, `alpha_field`), and normalized crystal
 axes (`anisU`, `anisC1`, `anisC2`) are dimensionless ($1$).
 
@@ -72,7 +75,8 @@ vector axes, or invalid field overrides fail closed at construction.
   `film.Ms`, `film.Aex`, `film.alpha` (accepts scalar, `fm.fields.*` spatial fields such as
   `alpha_field`, or `film.alpha.absorbing_boundary(...)`), `film.Ku1`, `film.Ku2`, `film.anisU`,
   `film.Kc1`, `film.Kc2`, `film.Kc3`, `film.anisC1`, `film.anisC2`, `film.Dind` / `film.dind`,
-  `film.Dbulk` / `film.dbulk`, `film.dmi_interface_normal`, plus `film.set_material_field(...)` for
+  `film.Dbulk` / `film.dbulk`, `film.dmi_interface_normal`, `film.A_perp`, `film.Tc`,
+  `film.Tc_field`, plus `film.set_material_field(...)` for
   typed object- or region-scoped `MaterialParameterField` overrides.
 
 ### Stage-first example
@@ -128,7 +132,7 @@ assert "ms_field" in canonical_ir and "dind_field" in canonical_ir
 | `Material.alpha` | `float or field` | `required` | $1$ | finite and non-negative | Gilbert damping | FEM/FDM CPU/GPU: IR; resolver-specific | `damping` |
 | `Material.Ku1` | `float or field or None` | `None` | $\mathrm{J\,m^{-3}}$ | finite when supplied | first uniaxial constant | FEM/FDM CPU/GPU: IR; resolver-specific | `uniaxial_anisotropy` |
 | `Material.Ku2` | `float or field or None` | `None` | $\mathrm{J\,m^{-3}}$ | finite when supplied | second uniaxial constant | FEM/FDM CPU/GPU: IR; resolver-specific | `uniaxial_anisotropy_k2` |
-| `Material.anisU` | `tuple or None` | `None` | $1$ | typed when supplied | uniaxial axes | FEM/FDM CPU/GPU: IR; resolver-specific | `anisotropy_axis` |
+| `Material.anisU` | `tuple or MaterialParameterField or None` | `None` | $1$ | finite 3-tuple or 3-component vector field (`surface_normal`, `vector_function`, `sampled`) | uniaxial easy axis (uniform or curvilinear) | FEM/FDM CPU/GPU (FP64); FDM GPU FP32 scalar/uniform only | `anisotropy_axis` |
 | `Material.Kc1` | `float or field or None` | `None` | $\mathrm{J\,m^{-3}}$ | finite when supplied | first cubic constant | FEM/FDM CPU/GPU: IR; resolver-specific | `cubic_anisotropy_kc1` |
 | `Material.Kc2` | `float or field or None` | `None` | $\mathrm{J\,m^{-3}}$ | finite when supplied | second cubic constant | FEM/FDM CPU/GPU: IR; resolver-specific | `cubic_anisotropy_kc2` |
 | `Material.Kc3` | `float or field or None` | `None` | $\mathrm{J\,m^{-3}}$ | finite when supplied | third cubic constant | FEM/FDM CPU/GPU: IR; resolver-specific | `cubic_anisotropy_kc3` |
@@ -136,8 +140,12 @@ assert "ms_field" in canonical_ir and "dind_field" in canonical_ir
 | `Material.anisC2` | `tuple or None` | `None` | $1$ | typed when supplied | second cubic axis | FEM/FDM CPU/GPU: IR; resolver-specific | `cubic_anisotropy_axis2` |
 | `Material.Dind` | `float or field or None` | `None` | $\mathrm{J\,m^{-2}}$ | finite when supplied | interfacial DMI constant | FEM/FDM CPU/GPU: IR; resolver-specific | `interfacial_dmi` |
 | `Material.Dbulk` | `float or field or None` | `None` | $\mathrm{J\,m^{-2}}$ | finite when supplied | bulk DMI constant | FEM/FDM CPU/GPU: IR; resolver-specific | `bulk_dmi` |
+| `Material.A_perp` | `float or MaterialParameterField or None` | `None` | $\mathrm{J\,m^{-1}}$ | finite and non-negative scalar or typed scalar field when supplied | out-of-plane vdW exchange stiffness (`None` selects isotropic $A_\perp = A$) | FEM/FDM CPU/GPU (FP64); FDM GPU FP32 isotropic only | `exchange_stiffness_perp` |
+| `Material.Tc` | `float or None` | `None` | $\mathrm{K}$ | strictly positive when supplied | uniform Curie temperature for thermodynamic scaling and LLB dynamics | FEM/FDM CPU/GPU (FP64) | `curie_temperature` |
+| `Material.Tc_field` | `float or MaterialParameterField or list[float] or None` | `None` | $\mathrm{K}$ | strictly positive scalar, typed scalar field, or positive numeric sequence when supplied | spatially varying Curie temperature field | FEM/FDM CPU/GPU (FP64) | `curie_temperature_field` |
 | `Material.Ms_field` | `list[float] \| None` | `None` | $\mathrm{A\,m^{-1}}$ | finite numeric sequence when supplied | spatial saturation magnetization field | FEM/FDM CPU/GPU: IR; resolver-specific | `ms_field` |
 | `Material.A_field` | `list[float] \| None` | `None` | $\mathrm{J\,m^{-1}}$ | finite numeric sequence when supplied | spatial exchange field | FEM/FDM CPU/GPU: IR; resolver-specific | `a_field` |
+| `Material.A_perp_field` | `list[float] \| None` | `None` | $\mathrm{J\,m^{-1}}$ | finite non-negative numeric sequence when supplied | spatial out-of-plane vdW exchange stiffness field | FEM/FDM CPU/GPU (FP64) | `a_perp_field` |
 | `Material.alpha_field` | `list[float] \| None` | `None` | $1$ | finite non-negative sequence when supplied | spatial damping field | FEM/FDM CPU/GPU: IR; resolver-specific | `alpha_field` |
 | `Material.Ku_field` | `list[float] \| None` | `None` | $\mathrm{J\,m^{-3}}$ | finite numeric sequence when supplied | spatial Ku1 field | FEM/FDM CPU/GPU: IR; resolver-specific | `ku_field` |
 | `Material.Ku2_field` | `list[float] \| None` | `None` | $\mathrm{J\,m^{-3}}$ | finite numeric sequence when supplied | spatial Ku2 field | FEM/FDM CPU/GPU: IR; resolver-specific | `ku2_field` |
@@ -156,7 +164,9 @@ assert "ms_field" in canonical_ir and "dind_field" in canonical_ir
 `"cubic_anisotropy_kc2"`, `"cubic_anisotropy_kc3"`, `"cubic_anisotropy_axis1"`,
 `"cubic_anisotropy_axis2"`, `"interfacial_dmi"`, `"bulk_dmi"`, and lowercase array keys
 `"ms_field"`, `"a_field"`, `"alpha_field"`, `"ku_field"`, `"ku2_field"`, `"kc1_field"`,
-`"kc2_field"`, `"kc3_field"`, `"dind_field"`, and `"dbulk_field"`.
+`"kc2_field"`, `"kc3_field"`, `"dind_field"`, and `"dbulk_field"`, plus optional
+`"exchange_stiffness_perp"`, `"a_perp_field"`, `"curie_temperature"`, and
+`"curie_temperature_field"` when supplied.
 
 (python-api-materials-material-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics

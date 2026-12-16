@@ -330,28 +330,112 @@ pub enum TimeIntegrator {
 pub enum ProjectionPolicy {
     #[default]
     UnitSphere,
+    /// Unprojected R^3 state evolution (required by Landau-Lifshitz-Bloch dynamics).
+    Unprojected,
 }
 
 /// Stable identity of the current FDM RK projection realization.
 pub const FDM_RK_PROJECTION_REALIZATION_VERSION: &str = "fullmag.fdm.rk_projection.unit_sphere.v1";
 
+/// Stable identity of the unprojected R^3 FDM realization (LLB).
+pub const FDM_RK_PROJECTION_UNPROJECTED_REALIZATION_VERSION: &str =
+    "fullmag.fdm.rk_projection.unprojected.v1";
+
 impl ProjectionPolicy {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::UnitSphere => "unit_sphere",
+            Self::Unprojected => "unprojected",
         }
     }
 
     pub const fn realization_version(self) -> &'static str {
         match self {
             Self::UnitSphere => FDM_RK_PROJECTION_REALIZATION_VERSION,
+            Self::Unprojected => FDM_RK_PROJECTION_UNPROJECTED_REALIZATION_VERSION,
         }
     }
 
     pub fn project(self, vector: Vector3) -> Result<Vector3> {
         match self {
             Self::UnitSphere => crate::vector::normalized(vector),
+            Self::Unprojected => {
+                if vector.iter().any(|c| c.is_nan()) {
+                    return Err(EngineError::with_code(
+                        EngineErrorCode::NaNValue,
+                        "unprojected state vector contains NaN",
+                    ));
+                }
+                if vector.iter().any(|c| c.is_infinite()) {
+                    return Err(EngineError::with_code(
+                        EngineErrorCode::InfiniteValue,
+                        "unprojected state vector contains infinite value",
+                    ));
+                }
+                Ok(vector)
+            }
         }
+    }
+}
+
+/// Curvilinear layered van der Waals anisotropic exchange tensor configuration
+/// (`eq-vdw-fdm-18neighbor-stencil`, physics note 1070).
+///
+/// The local symmetric exchange stiffness tensor is
+/// `A_ab(r) = A_par(r) (delta_ab - n_a n_b) + A_perp(r) n_a n_b`,
+/// where `A_par(r)` comes from `ExchangeLlgProblem::a_at(i)` (`a_field` or scalar `A`),
+/// `A_perp(r)` comes from `a_perp_field` -> `a_perp_scalar` -> `A_par(r)`, and
+/// `n_hat(r)` comes from `normal_field` -> `normal_uniform` -> `anisotropy_axis_field`
+/// -> `dmi_interface_normal` -> uniaxial anisotropy axis -> `+z`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VdwExchangeConfig {
+    pub a_perp_scalar: Option<f64>,
+    pub a_perp_field: Option<Vec<f64>>,
+    pub normal_uniform: Option<Vector3>,
+    pub normal_field: Option<Vec<Vector3>>,
+}
+
+/// Monotonicity diagnostic for the 18-neighbor conservative vdW exchange stencil.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VdwExchangeMonotonicity {
+    /// `min_{active i, a in {x,y,z}} (A_{aa,i} - sum_{b != a} |A_{ab,i}| * dx_a / dx_b)` [J/m].
+    pub min_axial_margin: f64,
+    /// True iff `min_axial_margin >= -1e-18` (all axial bond conductances non-negative).
+    pub monotonic_all_nonnegative: bool,
+}
+
+/// Bohr magneton `mu_B` [J/T] (CODATA 2018 exact/recommended).
+pub const BOHR_MAGNETON_J_PER_T: f64 = 9.274_010_078_3e-24;
+
+/// Singularity-free Brillouin-Landau Landau-Lifshitz-Bloch (LLB) dynamics configuration
+/// (`eq-vdw-llb-pde-decomposition`, physics note 1070).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlbConfig {
+    /// Bath temperature `T` [K] (>= 0).
+    pub temperature_k: f64,
+    /// Atomic spin quantum number `S` (> 0; e.g. 1.5 for Cr^{3+} in CGT).
+    pub spin_s: f64,
+    /// Microscopic bath coupling parameter `lambda` (> 0).
+    pub lambda_damp: f64,
+    /// Atomic magnetic moment `mu_at` [J/T] (> 0; default `2 * S * mu_B`).
+    pub mu_at: f64,
+    /// Uniform Curie temperature fallback `T_c` [K] (> 0).
+    pub curie_temperature_k: f64,
+    /// Optional spatially varying Curie temperature field `T_c(r)` [K] (> 0 on active cells).
+    pub curie_temperature_field: Option<Vec<f64>>,
+    /// Enable FDT transverse + longitudinal stochastic thermal noise.
+    pub stochastic: bool,
+    /// Counter-based RNG seed for stochastic LLB noise.
+    pub thermal_seed: u64,
+    /// Longitudinal regularization `m_reg` (> 0; default `1e-12`, applied only for `T < T_c`).
+    pub m_reg: f64,
+}
+
+impl LlbConfig {
+    /// Default spin-only atomic magnetic moment `g * S * mu_B` with `g = 2`.
+    #[inline]
+    pub const fn default_mu_at(spin_s: f64) -> f64 {
+        2.0 * spin_s * BOHR_MAGNETON_J_PER_T
     }
 }
 

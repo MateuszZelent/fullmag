@@ -9936,14 +9936,14 @@ pub(crate) async fn validate_current_live_request_context(
 pub(crate) async fn get_or_load_current_live_scene_document(
     state: &Arc<AppState>,
 ) -> Result<SceneDocument, ApiError> {
-    get_or_load_current_live_scene_document_with_context(state, None).await
+    Box::pin(get_or_load_current_live_scene_document_with_context(state, None)).await
 }
 
 pub(crate) async fn get_or_load_current_live_scene_document_for_context(
     state: &Arc<AppState>,
     context: &CurrentLiveRequestContext,
 ) -> Result<SceneDocument, ApiError> {
-    get_or_load_current_live_scene_document_with_context(state, Some(context)).await
+    Box::pin(get_or_load_current_live_scene_document_with_context(state, Some(context))).await
 }
 
 async fn get_or_load_current_live_scene_document_with_context(
@@ -10050,9 +10050,16 @@ pub(crate) async fn commit_current_live_scene_document(
     state: &Arc<AppState>,
     scene_document: SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(state, None, scene_document, None, false, None)
-        .await
-        .map(|(scene, _)| scene)
+    Box::pin(commit_current_live_scene_document_with_context(
+        state,
+        None,
+        scene_document,
+        None,
+        false,
+        None,
+    ))
+    .await
+    .map(|(scene, _)| scene)
 }
 
 pub(crate) async fn commit_current_live_scene_document_for_context(
@@ -10060,14 +10067,14 @@ pub(crate) async fn commit_current_live_scene_document_for_context(
     context: &CurrentLiveRequestContext,
     scene_document: SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(
+    Box::pin(commit_current_live_scene_document_with_context(
         state,
         Some(context),
         scene_document,
         None,
         false,
         None,
-    )
+    ))
     .await
     .map(|(scene, _)| scene)
 }
@@ -10077,14 +10084,14 @@ pub(crate) async fn commit_current_live_replaced_scene_document_for_context(
     context: &CurrentLiveRequestContext,
     scene_document: SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(
+    Box::pin(commit_current_live_scene_document_with_context(
         state,
         Some(context),
         scene_document,
         None,
         true,
         None,
-    )
+    ))
     .await
     .map(|(scene, _)| scene)
 }
@@ -10095,14 +10102,14 @@ pub(crate) async fn commit_current_live_scene_document_for_context_under_transit
     scene_document: SceneDocument,
     held_transition: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(
+    Box::pin(commit_current_live_scene_document_with_context(
         state,
         Some(context),
         scene_document,
         None,
         false,
         Some(held_transition),
-    )
+    ))
     .await
     .map(|(scene, _)| scene)
 }
@@ -10113,14 +10120,14 @@ pub(crate) async fn commit_current_live_magnetization_apply(
     scene_document: SceneDocument,
     apply: &crate::live_authored_initial_state::MagnetizationApply,
 ) -> Result<(SceneDocument, crate::schemas::authoring::MagnetizationApplyReceiptResource), ApiError> {
-    let (scene, receipt) = commit_current_live_scene_document_with_context(
+    let (scene, receipt) = Box::pin(commit_current_live_scene_document_with_context(
         state,
         Some(context),
         scene_document,
         Some(apply),
         false,
         None,
-    )
+    ))
     .await?;
     let receipt = receipt.ok_or_else(|| ApiError::internal("magnetization apply has no receipt"))?;
     Ok((scene, receipt))
@@ -10142,7 +10149,7 @@ where
     Pre: FnOnce(&mut SessionStateResponse, &mut SceneDocument) -> Result<(), ApiError>,
     Commit: FnOnce(&mut SessionStateResponse, &SceneDocument) -> T,
 {
-    commit_current_live_scene_document_with_sync_publish(
+    Box::pin(commit_current_live_scene_document_with_sync_publish(
         state,
         context,
         scene_document,
@@ -10151,7 +10158,7 @@ where
         pre_validate,
         |_, _| Ok(()),
         commit_script_state,
-    )
+    ))
     .await
 }
 
@@ -10443,9 +10450,16 @@ async fn commit_current_live_scene_document_with_context(
             apply.validate_scopes(&scene_document)?;
             snapshot.clone()
         };
-        Some(crate::live_authored_initial_state::apply_preparation::prepare(
-            state, context.clone(), snapshot, scene_document.clone(), apply.clone(),
-        ).await?)
+        Some(
+            Box::pin(crate::live_authored_initial_state::apply_preparation::prepare(
+                state,
+                context.clone(),
+                snapshot,
+                scene_document.clone(),
+                apply.clone(),
+            ))
+            .await?,
+        )
     } else {
         None
     };
@@ -10485,7 +10499,8 @@ async fn commit_current_live_scene_document_with_context(
     if let Some(scene_path) = scene_path_to_load {
         // Exporting the current scene invokes Python. Resolve it before taking
         // the state write lock so a slow helper cannot block session reads.
-        let mut current_scene = load_scene_document_state_async(state, &scene_path).await?;
+        let mut current_scene =
+            Box::pin(load_scene_document_state_async(state, &scene_path)).await?;
         normalize_scene_document_magnetization_assets(&mut current_scene);
         let builder_adapter = scene_document_builder_projection(&current_scene).ok();
         let hydrated_synced_script = std::fs::read(&scene_path)
@@ -10529,7 +10544,8 @@ async fn commit_current_live_scene_document_with_context(
             }
         }
     }
-    let prepared_damping = crate::live_authored_damping::prepare(state, context, &scene_document).await?;
+    let prepared_damping =
+        Box::pin(crate::live_authored_damping::prepare(state, context, &scene_document)).await?;
     let (
         scene_document,
         realtime_snapshot,

@@ -359,6 +359,7 @@ fn tet4_volume(nodes: [[f64; 3]; 4]) -> f64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EigenSolverModel {
+    FdmBdmm,
     ReferenceScalarTangent,
     ReferenceFull2x2Tangent,
     ReferenceK0KittelSyntheticDemagFactor,
@@ -371,6 +372,7 @@ pub enum EigenSolverModel {
 impl EigenSolverModel {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::FdmBdmm => "fdm_bdmm",
             Self::ReferenceScalarTangent => "reference_scalar_tangent",
             Self::ReferenceFull2x2Tangent => "reference_full_2x2_tangent",
             Self::ReferenceK0KittelSyntheticDemagFactor => {

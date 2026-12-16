@@ -78,8 +78,20 @@ bool magnetic_node(
     const Context &ctx,
     size_t node)
 {
-    return ctx.mesh.magnetic_node_mask.empty() ||
-        ctx.mesh.magnetic_node_mask[node] != 0u;
+    if (!ctx.mesh.magnetic_node_mask.empty() &&
+        ctx.mesh.magnetic_node_mask[node] == 0u) {
+        return false;
+    }
+    if (ctx.material_fields.allow_zero_ms) {
+        const double ms = scalar_field_value(
+            ctx.material_fields.Ms_field,
+            node,
+            ctx.material_fields.material.saturation_magnetisation);
+        if (!(ms > 0.0)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::array<double, 3> cross(

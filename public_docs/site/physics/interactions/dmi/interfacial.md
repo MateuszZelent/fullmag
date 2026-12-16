@@ -40,8 +40,14 @@ w_{\mathrm i}=D\left[m_z(\partial_xm_x+\partial_ym_y)
 -m_x\partial_xm_z-m_y\partial_ym_z\right].
 ```
 
-The $z$-derivative terms cancel for this fixed axis. FEM retains the complete general-normal
-contraction and therefore supports a tilted, non-zero normalized normal.
+The $z$-derivative terms cancel for a uniform $+\hat{\mathbf z}$ axis. For spatially varying
+curvilinear normals $\hat{\mathbf n}(\mathbf r)$ on curved 3D shells ($\nabla\hat{\mathbf n}\neq\mathbf 0$),
+FullMag evaluates canonical Lifshitz Form A
+$w_{\mathrm i} = \mathbf d(\mathbf r)\cdot[\mathbf m(\nabla\cdot\mathbf m) - (\mathbf m\cdot\nabla)\mathbf m]$
+with $\mathbf d(\mathbf r) = D(\mathbf r)\hat{\mathbf n}(\mathbf r)$ across all four execution
+lanes (`FDM CPU`, `FDM GPU` FP64 Bond-Moriya, `FEM CPU`, and `FEM GPU` FP64 quadrature CSR),
+preventing the spurious Weingarten anisotropy that arises from differentiating $\hat{\mathbf n}(\mathbf r)$
+inside $\mathbf m\cdot\hat{\mathbf n}$; see {doc}`/physics/curvilinear-geometries`.
 
 (interfacial-dmi-governing-equations)=
 ## Governing equations
@@ -145,9 +151,13 @@ Chiral edge canting profile solved from $2A\partial_{\boldsymbol\nu}\mathbf m + 
 - `D` is a surface-energy coefficient in $\mathrm{J\,m^{-2}}$, not exchange stiffness or
   volume anisotropy.
 - `M_s` is finite and positive; the field scales as $1/M_s$ and the energy has no hidden $\mu_0$.
-- The public normal is length three and finite. FEM rejects zero and normalizes any other non-zero
-  vector. FDM rejects every orientation except one equivalent to $+\hat{\mathbf z}$.
-- A missing normal resolves to $(0,0,1)$ in FEM and is the only executable FDM orientation.
+- The public normal is either a finite non-zero 3-vector or a 3-component vector
+  `MaterialParameterField` (`fm.fields.surface_normal`, `fm.fields.vector_function`,
+  `fm.fields.sampled`). Both FEM and FP64 FDM normalize non-zero normals and reject degenerate
+  vectors ($\|\mathbf n\| \le 10^{-8}$) fail-closed with `degenerate_normal_field`. On `FDM GPU`,
+  `precision="single"` (`FP32`) accepts only the canonical $+\hat{\mathbf z}$ fast path and rejects
+  tilted or curvilinear normals fail-closed with `spatial_material_requires_fp64`.
+- A missing normal resolves to $(0,0,1)$ across both FDM and FEM.
 - FDM uses centered differences and substitutes the center value for inactive/non-periodic missing
   neighbors. This is an implemented stencil closure, not a general continuum boundary proof.
 - FEM evaluates the weak residual at quadrature points and projects the field with lumped mass.
@@ -226,7 +236,7 @@ The public interaction matrix is:
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `InterfacialDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite | scalar interfacial DMI coefficient and chirality sign | FDM/FEM CPU/GPU | `energy_terms[].D` for `kind=interfacial_dmi` |
-| `InterfacialDMI.interface_normal` | `Sequence[float] \| None` | `None` | $1$ | length 3; finite; FEM non-zero; FDM normalized +z only | interface symmetry axis | FDM +z; FEM any non-zero normalized axis | `energy_terms[].interface_normal` when supplied |
+| `InterfacialDMI.interface_normal` | `Sequence[float] \| MaterialParameterField \| None` | `None` | $1$ | length 3 finite non-zero or 3-component vector field (`surface_normal`, `vector_function`, `sampled`); FDM GPU FP32 $+\hat{\mathbf z}$ only | interface symmetry axis or curvilinear normal field | FDM CPU/GPU (FP64) & FEM CPU/GPU (FP64) arbitrary/curvilinear; FDM GPU FP32 $+\hat{\mathbf z}$ | `energy_terms[].interface_normal` or `interface_normal_field` |
 | `Material.Dind` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | finite when supplied; FEM planner resolves active value | material-owned scalar iDMI coefficient | FEM CPU/GPU; not a native FDM scalar route | `materials[].interfacial_dmi` |
 | `Material.Dind_field` | `list[float] \| None` | `None` | $\mathrm{J\,m^{-2}}$ | FEM node cardinality and finite values validated downstream | spatial nodal iDMI coefficient | FEM CPU/GPU | `materials[].dind_field` |
 
@@ -253,11 +263,14 @@ output decisions belong in resolved provenance.
 (interfacial-dmi-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-Canonical script export preserves whether the user authored an explicit `InterfacialDMI` term or
+Canonical script export preserves whether the user authored an explicit `InterfacialDMI` term,
+a curvilinear `interface_normal_field` (`surface_normal`, `vector_function`, `sampled`), or
 material-owned `Dind`/`Dind_field`. Resolved execution records the backend-selected coefficient
-route and normalized FEM normal; it must not invent a rotated FDM stencil.
+route, normalized normal or normal-buffer SHA-256, and operator variant (`+z` stencil vs.
+Bond-Moriya on FDM; quadrature CSR on FEM).
 
-Validation errors include non-finite coefficients, malformed/zero normals, non-`+z` FDM normals,
+Validation errors include non-finite coefficients, malformed or degenerate normals
+(`degenerate_normal_field`), `FDM GPU` FP32 curvilinear requests (`spatial_material_requires_fp64`),
 duplicate iDMI terms, invalid `Dind_field` cardinality or values, missing FEM mesh/context, and
 missing GPU-resident buffers. Unsupported combinations are planner/runtime errors, not silent
 fallbacks.
@@ -280,15 +293,22 @@ E_{\mathrm i}^{\mathrm{FDM}}=\sum_{i\in\mathcal A}D
 
 $\delta_x$ and $\delta_y$ use $1/(2\Delta x)$ and $1/(2\Delta y)$. Periodic axes wrap;
 inactive or non-periodic missing neighbors are replaced by the center cell. Inactive cells have
-zero field and energy.
+zero field and energy. For general tilted or spatially varying curvilinear normals
+$\mathbf d_i = D_i\hat{\mathbf n}_i$, `interfacial_dmi_field` executes the conservative arithmetic-averaged
+**Bond-Moriya** operator (with optional T0+ cut-cell apertures $f_{i\to j}$ and vacuum isolation),
+which agrees with Eq. {eq}`eq-interfacial-dmi-fdm-field` to $<10^{-14}$ when
+$\mathbf d_i = (0, 0, D)^{\mathsf T}$; see {doc}`/physics/curvilinear-geometries`.
 
 ### FDM GPU
 
-FP64 and FP32 CUDA `combine_effective_field` kernels compute the same local stencil, periodic
-neighbor indices, inactive-neighbor clamping, and $2/(\mu_0M_s)$ scaling in the fused effective
-field. `dmi_energy_blocks_kernel` separately computes the density and multiplies by cell volume
-before reduction. FP32 changes arithmetic precision only. Kernel presence is not executed-device
-qualification.
+FP64 and FP32 CUDA `combine_effective_field` kernels compute the canonical $+\hat{\mathbf z}$
+stencil, periodic neighbor indices, inactive-neighbor clamping, and $2/(\mu_0M_s)$ scaling in the
+fused effective field, while `dmi_energy_blocks_kernel` computes the density and volume reduction.
+For arbitrary tilted or curvilinear normal fields $\mathbf d_i = D_i\hat{\mathbf n}_i$, FP64 CUDA
+executes the conservative Bond-Moriya device kernel (`dmi_bond_moriya.cuh`, SoA `dmi_d{x,y,z}`)
+across single-grid, multilayer, `EDEN_DMI`, and PGBB relaxation paths (verified on RTX 4080 SUPER
+with `compute-sanitizer`: `0 errors`); requesting FP32 for non-$+\hat{\mathbf z}$ or curvilinear
+DMI fails closed with `spatial_material_requires_fp64`.
 
 ### FEM CPU
 
@@ -336,10 +356,10 @@ unit tests. Missing resources are fail-closed errors; no CPU fallback is implied
 
 | Solver | Device | Status | Realization |
 |---|---|---|---|
-| FDM | CPU | reference | Centered differences, `+z`, active-neighbor clamping, cell-volume energy. |
-| FDM | GPU | implemented | FP64/FP32 fused field and DMI energy reductions; runtime parity is separate. |
-| FEM | CPU | implemented | MFEM weak residual, material field, lumped projection, quadrature energy across `tet4`/`prism6`/`mixed`. |
-| FEM | GPU | implemented | Unified CSR GPU DMI (`dmi_csr_*`) across `tet4`/`prism6`/`mixed`/2D periodic + `cub::BlockReduce` / `energy_out=nullptr` RK gating; RTX 4080 SUPER parity `h_rel <= 6.59e-16`, `E_rel <= 4.76e-14`. |
+| FDM | CPU | reference | Centered differences (`+z` fast path) and conservative Bond-Moriya + T0+ cut-cell for arbitrary/curvilinear $\mathbf d_i$. |
+| FDM | GPU | implemented | FP64/FP32 $+\hat{\mathbf z}$ fused kernels + FP64 CUDA Bond-Moriya (`dmi_bond_moriya.cuh`, RTX 4080 SUPER verified, 0 memcheck errors; FP32 curvilinear fail-closed). |
+| FEM | CPU | implemented | MFEM weak residual and quadrature CSR (`order=2` `tet4`, `order=3` `prism6`/`pyramid5`/`hex8`) supporting arbitrary and curvilinear `dmi_normal_field`. |
+| FEM | GPU | implemented | Unified CSR GPU DMI (`dmi_csr_*`) across `tet4`/`prism6`/`mixed`/2D periodic + curvilinear $\mathbf d_e(q)$ quadrature assembly; RTX 4080 SUPER parity `h_rel <= 6.59e-16` (uniform) and `< 1e-12` (curvilinear `prism6` shell). |
 
 ### Observables
 
@@ -375,12 +395,13 @@ faster than legacy `tet4` GPU).
 (interfacial-dmi-limitations)=
 ## Limitations
 
-- FDM supports only the canonical `+z` interface normal.
-- Spatial normal fields, tensor DMI, curved-surface corrections, and region-interface DMI are not
-  public semantics.
-- `Dind_field` is currently a FEM material realization, not a native FDM scalar-field route.
-- FEM uses element-averaged nodal `Dind_field`; higher-order coefficient quadrature and consistent
-  mass projection remain deferred.
+- On `FDM GPU`, `precision="single"` (`FP32`) supports only the canonical $+\hat{\mathbf z}$
+  interface normal; arbitrary or curvilinear normal fields require `precision="double"` (`FP64`)
+  and fail closed otherwise (`spatial_material_requires_fp64`).
+- General 9-component Lifshitz tensors and curvilinear $D_{2d}$ symmetries remain deferred (see
+  {doc}`/physics/curvilinear-geometries` for full curvilinear $C_{nv}$ support and limits).
+- `Dind_field` is currently a FEM material realization, whereas FDM curvilinear DMI consumes
+  resolved per-cell `dmi_vector_field` ($\mathbf d_i = D_i\hat{\mathbf n}_i$).
 - Explicit user-selectable non-natural DMI boundary operators are not implemented here.
 
 (interfacial-dmi-scientific-bibliography)=

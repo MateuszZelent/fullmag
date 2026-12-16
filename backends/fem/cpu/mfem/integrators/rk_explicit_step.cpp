@@ -61,6 +61,9 @@ bool rk_rhs_allows_fsal_reuse(const fullmag::fem::Context &ctx)
     if (ctx.thermal_brown.temperature > 0.0) {
         return false;
     }
+    if (ctx.llb.enabled && ctx.llb.enable_thermal_noise) {
+        return false;
+    }
     // Stage callbacks publish a nonzero source_state_revision when their
     // realization is a deterministic function of (m, t).  A zero revision
     // is the conservative sentinel for uninitialized, mutable, or
@@ -529,7 +532,11 @@ bool context_step_explicit_rk_mfem(
                     frozen_node_mask,
                     acceptance_metric,
                     guard_metrics,
-                    error)) {
+                    error,
+                    ctx.llb.enabled,
+                    &ctx.material_fields.Ms_field,
+                    ctx.material_fields.material.saturation_magnetisation,
+                    ctx.material_fields.allow_zero_ms)) {
                 ws.fsal_valid = false;
                 error = "adaptive RK candidate guard failed: " + error;
                 return false;
@@ -612,7 +619,11 @@ bool context_step_explicit_rk_mfem(
                     frozen_node_mask,
                     acceptance_metric,
                     guard_metrics,
-                    error)) {
+                    error,
+                    ctx.llb.enabled,
+                    &ctx.material_fields.Ms_field,
+                    ctx.material_fields.material.saturation_magnetisation,
+                    ctx.material_fields.allow_zero_ms)) {
                 ws.fsal_valid = false;
                 error = "fixed RK candidate guard failed: " + error;
                 return false;
@@ -887,7 +898,11 @@ bool context_step_explicit_rk_mfem(
                             frozen_node_mask,
                             dc_acceptance,
                             dc_guard,
-                            error)) {
+                            error,
+                            ctx.llb.enabled,
+                            &ctx.material_fields.Ms_field,
+                            ctx.material_fields.material.saturation_magnetisation,
+                            ctx.material_fields.allow_zero_ms)) {
                         ctx.adaptive_dt.prev_error_norm = pre_attempt_prev_error_norm;
                         ctx.adaptive_dt.has_prev_error_norm = pre_attempt_has_prev_error_norm;
                         update_dc_attempt_record(
@@ -973,7 +988,11 @@ bool context_step_explicit_rk_mfem(
                             frozen_node_mask,
                             dc_acceptance,
                             dc_guard,
-                            error)) {
+                            error,
+                            ctx.llb.enabled,
+                            &ctx.material_fields.Ms_field,
+                            ctx.material_fields.material.saturation_magnetisation,
+                            ctx.material_fields.allow_zero_ms)) {
                         update_dc_attempt_record(
                             dc_acceptance, dc_guard, RkAttemptDecision::Failed, 0u, dt, nullptr);
                         ws.fsal_valid = false;

@@ -255,6 +255,14 @@ fn validate_scene_document_with_mode(
     if let Some(Some(thermal)) = &scene.study.thermal_noise {
         thermal.validate().map_err(SceneDocumentValidationError::new)?;
     }
+    if let Some(Some(dynamics)) = &scene.study.dynamics {
+        dynamics.validate().map_err(SceneDocumentValidationError::new)?;
+    }
+    if let Some(Some(thermodynamics)) = &scene.study.thermodynamics {
+        thermodynamics
+            .validate()
+            .map_err(SceneDocumentValidationError::new)?;
+    }
     if let Some(reference) = &scene.study.fem_domain_mesh {
         if scene.study.requested_backend.eq_ignore_ascii_case("fdm") {
             return Err(SceneDocumentValidationError::new(
@@ -7303,9 +7311,19 @@ fn validate_material_parameter_number(
         MaterialParameterNameIR::Ms if value <= 0.0 => Err(SceneDocumentValidationError::new(
             format!("{path} Ms must be > 0"),
         )),
-        MaterialParameterNameIR::Aex | MaterialParameterNameIR::Alpha if value < 0.0 => Err(
-            SceneDocumentValidationError::new(format!("{path} {:?} must be >= 0", parameter)),
-        ),
+        MaterialParameterNameIR::Aex
+        | MaterialParameterNameIR::AexPerp
+        | MaterialParameterNameIR::Alpha
+            if value < 0.0 =>
+        {
+            Err(SceneDocumentValidationError::new(format!(
+                "{path} {:?} must be >= 0",
+                parameter
+            )))
+        }
+        MaterialParameterNameIR::Tc if value <= 0.0 => Err(SceneDocumentValidationError::new(
+            format!("{path} Tc must be > 0 K"),
+        )),
         _ => Ok(()),
     }
 }

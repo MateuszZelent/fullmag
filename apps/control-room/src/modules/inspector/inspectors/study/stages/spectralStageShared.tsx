@@ -109,10 +109,12 @@ export interface EigenmodesStageSpecDraft {
   biasFieldSamplesApmText: string;
   biasEquilibriumPolicy: "relax_each" | "continuation";
   biasContinuationSeed: "initial_state" | "previous_accepted_equilibrium";
-  operator: "linearized_llg" | "full_2x2";
+  operator: "linearized_llg" | "full_2x2" | "bdmm";
+  bdmmHarmonics: string;
+  bdmmThicknessModes: string;
   includeDemag: boolean;
   dampingPolicy: "ignore" | "include";
-  lateralBc: "free" | "pinned" | "periodic_1d" | "periodic_2d" | "custom";
+  lateralBc: "free" | "pinned" | "periodic_1d" | "periodic_2d" | "floquet" | "custom";
   customBcText: string;
   magnetostaticBc: "open" | "periodic_airbox_k0" | "floquet_airbox";
   kSamplingMode: "none" | "single_k" | "k_path" | "k_grid";
@@ -389,6 +391,8 @@ export function toEigenmodesStudyStageDraft(
     biasFieldEquilibriumPolicy: draft.biasEquilibriumPolicy,
     biasFieldContinuationSeed: draft.biasContinuationSeed,
     includeDemag: draft.includeDemag,
+    bdmmHarmonics: draft.bdmmHarmonics,
+    bdmmThicknessModes: draft.bdmmThicknessModes,
     dampingPolicy: draft.dampingPolicy,
     bc: draft.lateralBc === "custom" ? draft.customBcText : draft.lateralBc,
     magnetostaticBc: draft.magnetostaticBc,

@@ -127,6 +127,20 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
         rotatedDmiVal.trim() !== "" &&
         Number.isFinite(Number(rotatedDmiVal))) ||
       isModActive("rotated_interfacial_dmi", false);
+    const thermoRec =
+      studyRec?.thermodynamics && typeof studyRec.thermodynamics === "object"
+        ? (studyRec.thermodynamics as Record<string, unknown>)
+        : null;
+    const strainLawEnabled =
+      Boolean(thermoRec?.scaling && typeof thermoRec.scaling === "object") ||
+      isModActive("thermodynamics", false);
+    const dynamicsRec =
+      studyRec?.dynamics && typeof studyRec.dynamics === "object"
+        ? (studyRec.dynamics as Record<string, unknown>)
+        : null;
+    const llbEnabled =
+      String(dynamicsRec?.kind ?? "llg").trim().toLowerCase() === "llb" ||
+      isModActive("llb_dynamics", false);
 
     return [
       {
@@ -165,6 +179,24 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
         label: "Rotated interfacial DMI",
         subtitle: "Global symmetry-broken chiral exchange frame",
         enabled: rotatedDmiEnabled,
+      },
+      {
+        id: findMod("thermodynamics")?.id
+          ? String(findMod("thermodynamics")!.id)
+          : "thermodynamics",
+        moduleKind: "thermodynamics",
+        label: "StrainThermodynamicLaw",
+        subtitle: "Kuz'min & power-law Ms(r,T), A(r,T), K(r,T), D(r,T) scaling",
+        enabled: strainLawEnabled,
+      },
+      {
+        id: findMod("llb_dynamics")?.id
+          ? String(findMod("llb_dynamics")!.id)
+          : "llb_dynamics",
+        moduleKind: "llb_dynamics",
+        label: "LLB finite-temperature dynamics",
+        subtitle: "Unnormalized m in R^3 near Tc(r) (off = standard LLG |m|=1)",
+        enabled: llbEnabled,
       },
     ];
   }, [graphModules, studyRec]);
@@ -245,6 +277,36 @@ export function GlobalPhysicsScopeInspectorPanel({ selection }: InspectorPanelPr
             ? existingDmi
             : 0.003;
         patch.rotated_interfacial_dmi = nextEnabled ? defaultDmi : null;
+      } else if (moduleKind === "thermodynamics") {
+        patch.thermodynamics = nextEnabled
+          ? {
+              allow_zero_ms: true,
+              scaling: {
+                tc0_k: 61.0,
+                nu_a: 1.8,
+                nu_k: 3.0,
+                nu_d: 1.8,
+                kuzmin_s: 1.6,
+                kuzmin_beta: 0.36,
+                temperature_k: 70.0,
+                allow_zero_ms: true,
+                chi_pm_curie_constant_k: 0.0,
+              },
+            }
+          : null;
+      } else if (moduleKind === "llb_dynamics") {
+        patch.dynamics = nextEnabled
+          ? {
+              kind: "llb",
+              temperature_k: 70.0,
+              spin_s: 1.5,
+              lambda_damp: 0.02,
+              stochastic: false,
+              m_reg: 1e-12,
+            }
+          : {
+              kind: "llg",
+            };
       }
       const { context } = buildModelScopeMutationContext(
         kernel,

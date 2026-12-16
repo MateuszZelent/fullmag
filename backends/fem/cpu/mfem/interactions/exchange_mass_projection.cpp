@@ -280,6 +280,15 @@ bool apply_exchange_component_mass_projection(
             ++ctx->exchange.mfem.consistent_mass_solver_applies;
         }
         h_component *= -(2.0 / kMu0);
+        if (ctx != nullptr && ctx->material_fields.allow_zero_ms) {
+            const double *ms_host = audited_host_read(ms_field);
+            double *h_host = audited_host_write(h_component);
+            for (int i = 0; i < ndofs; ++i) {
+                if (!(ms_host[i] > 0.0)) {
+                    h_host[i] = 0.0;
+                }
+            }
+        }
     } else if (dg0_lumped) {
         const double *tmp_host = audited_host_read(tmp);
         double *h_host = audited_host_write(h_component);

@@ -71,6 +71,7 @@ import {
   type BulkModeLoadRequest,
   type ModeVectorCacheScope,
 } from "./bulkModeLoader";
+import { parseBdmmHarmonics, type BdmmHarmonic } from "./bdmmDispersion";
 
 export type EigenModeSortKey = "frequency" | "wavevector" | "eta" | "veff" | "alpha_eff";
 export type StiffnessDisplayUnit = "GHz" | "mT";
@@ -184,6 +185,10 @@ export interface EigenModeEntry {
   readonly dominantPolarization?: string | null;
   /** Optional volume-weighted dynamic L2 component participation fractions (x, y, z). */
   readonly componentParticipation?: EigenModeComponentParticipation | null;
+  readonly bdmmHarmonics?: readonly BdmmHarmonic[];
+  readonly bdmmBandIndex?: number;
+  readonly bdmmModeIndex?: number;
+  readonly bdmmEnvelopeOffsetBytes?: number;
   /** Optional solver relative residual ||A x - lambda B x|| / ||x||. */
   readonly residualRelativeL2?: number | null;
   /** API route identity for the mode vector, usually the analysis field id. */
@@ -1269,11 +1274,19 @@ function parseSingleNativeModeRecord(
       : (ctx.discretization ?? "fem");
 
   const reportedEta = typeof raw.eta === "number" && Number.isFinite(raw.eta);
+  const bdmmHarmonics = parseBdmmHarmonics(raw.harmonics);
+  const bdmmModeIndex = bdmmHarmonics && typeof raw.mode_index === "number" && Number.isSafeInteger(raw.mode_index) && raw.mode_index >= 0
+    ? raw.mode_index : undefined;
+  const bdmmEnvelopeOffsetBytes = bdmmHarmonics && typeof raw.envelope_offset_bytes === "number" &&
+    Number.isSafeInteger(raw.envelope_offset_bytes) && raw.envelope_offset_bytes >= 0 && raw.envelope_offset_bytes % 16 === 0
+    ? raw.envelope_offset_bytes : undefined;
+  const bdmmBandIndex = typeof raw.band_index === "number" && Number.isSafeInteger(raw.band_index) && raw.band_index >= 0
+    ? raw.band_index : undefined;
 
   return {
     id,
     modeIndex,
-    label,
+    label: bdmmModeIndex === undefined ? label : `Mode ${bdmmModeIndex + 1}`,
     frequencyGHz: freqGHz,
     eta: reportedEta ? (raw.eta as number) : Number.NaN,
     etaProvenance: reportedEta ? "reported" : "unavailable",
@@ -1312,6 +1325,10 @@ function parseSingleNativeModeRecord(
     ...(externalFieldMT !== null ? { externalFieldMT } : {}),
     ...(dominantPolarization !== null ? { dominantPolarization } : {}),
     ...(componentParticipation !== null ? { componentParticipation } : {}),
+    ...(bdmmHarmonics ? { bdmmHarmonics } : {}),
+    ...(bdmmBandIndex !== undefined ? { bdmmBandIndex } : {}),
+    ...(bdmmModeIndex !== undefined ? { bdmmModeIndex } : {}),
+    ...(bdmmEnvelopeOffsetBytes !== undefined ? { bdmmEnvelopeOffsetBytes } : {}),
     ...(residualRelativeL2 !== null ? { residualRelativeL2 } : {}),
     ...(fieldId ? { fieldId } : {}),
     ...(fieldQuantityId ? { fieldQuantityId } : {}),
@@ -1339,7 +1356,7 @@ export function parseNativeEigenModesPayload(
   const rec = payload as Record<string, unknown>;
   const rawList: Record<string, unknown>[] = [];
 
-  if (Array.isArray(rec.modes)) {
+  if (Array.isArray(rec.modes) && !(rec.solver_model === "fdm_bdmm" && Array.isArray(rec.samples))) {
     for (const item of rec.modes) {
       if (item && typeof item === "object") rawList.push(item as Record<string, unknown>);
     }
@@ -1363,7 +1380,8 @@ export function parseNativeEigenModesPayload(
       const sampleEnvelope: Record<string, unknown> = {
         sample_index: resolvedSampleIndex,
         ...(typeof sampleRec.sample_id === "string" ? { sample_id: sampleRec.sample_id } : {}),
-        ...(typeof sampleRec.label === "string" ? { sample_label: sampleRec.label } : {}),
+        ...(typeof (sampleRec.sample_label ?? sampleRec.label) === "string"
+          ? { sample_label: sampleRec.sample_label ?? sampleRec.label } : {}),
         ...(typeof sampleRec.branch_id === "string" ? { branch_id: sampleRec.branch_id } : {}),
         ...(typeof sampleRec.path_s === "number" ? { path_s: sampleRec.path_s } : {}),
         ...(sampleRec.external_field_a_per_m !== undefined
@@ -1390,8 +1408,10 @@ export function parseNativeEigenModesPayload(
   }
 
   const out: EigenModeEntry[] = [];
+  const resolvedContext: NativeEigenModeParseContext = rec.solver_model === "fdm_bdmm"
+    ? { ...ctx, discretization: "fdm" } : ctx;
   for (let i = 0; i < rawList.length; i++) {
-    const parsed = parseSingleNativeModeRecord(rawList[i]!, i, ctx);
+    const parsed = parseSingleNativeModeRecord(rawList[i]!, i, resolvedContext);
     if (parsed) out.push(parsed);
   }
   return out;
@@ -1505,6 +1525,8 @@ function enrichModesWithManifestAndSpectrum(
     const specMatch = specById.get(mode.id) ??
       (mode.sampleId ? specBySample.get(`${mode.sampleId}:${mode.modeIndex}`) : undefined) ??
       (sourceSample != null ? specBySample.get(`${sourceSample}:${mode.modeIndex}`) : uniqueByIndex.get(mode.modeIndex));
+    const bdmmHarmonics = mode.bdmmHarmonics ?? specMatch?.bdmmHarmonics;
+    const bdmmBandIndex = mode.bdmmBandIndex ?? specMatch?.bdmmBandIndex;
     const kVectorRadPerM =
       mode.kVectorRadPerM ?? specMatch?.kVectorRadPerM ?? axisMatch?.kVector ?? undefined;
     const sampleLabel = mode.sampleLabel ?? specMatch?.sampleLabel ?? axisMatch?.label ?? null;
@@ -1522,6 +1544,8 @@ function enrichModesWithManifestAndSpectrum(
 
     return {
       ...mode,
+      ...(bdmmHarmonics ? { bdmmHarmonics } : {}),
+      ...(bdmmBandIndex !== undefined ? { bdmmBandIndex } : {}),
       ...(sampleIndex !== undefined ? { sampleIndex } : {}),
       ...(sampleLabel !== null ? { sampleLabel } : {}),
       ...(kVectorRadPerM ? { kVectorRadPerM } : {}),
@@ -1563,6 +1587,9 @@ export async function loadNativeEigenModesForSource(
   interface LiveEigenResultsApiLike {
     readonly analysis?: {
       readonly eigen?: {
+        readonly eigenSpectrumV2?: (
+          options?: { sessionScopeKey?: string; signal?: AbortSignal },
+        ) => Promise<FrequencyDomainJsonArtifactResource>;
         readonly eigenSpectrumV3?: (
           options?: { sessionScopeKey?: string; signal?: AbortSignal },
         ) => Promise<FrequencyDomainJsonArtifactResource>;
@@ -1593,6 +1620,7 @@ export async function loadNativeEigenModesForSource(
   const maybeLiveApi = deps.clientOptions?.api as LiveEigenResultsApiLike | undefined;
   const liveDatasetsFn = maybeLiveApi?.analysis?.results?.datasets;
   const liveItemsFn = maybeLiveApi?.analysis?.results?.items;
+  const liveSpectrumV2Fn = maybeLiveApi?.analysis?.eigen?.eigenSpectrumV2;
   const liveSpectrumV3Fn = maybeLiveApi?.analysis?.eigen?.eigenSpectrumV3;
   const liveFourierSpectrumV2Fn = maybeLiveApi?.analysis?.frequencyDomain?.eigenFourierSpectrumV2;
   const liveFourierSpectrumV1Fn = maybeLiveApi?.analysis?.frequencyDomain?.eigenFourierSpectrumV1;
@@ -1699,13 +1727,25 @@ export async function loadNativeEigenModesForSource(
       fetchRunScopedFourierSpectrumV1(rid, q, sourceQueryClient, { signal: sig }));
 
   async function loadSpectrum(): Promise<ModalSpectrumResource | null> {
+    let partialLiveSpectrum: ModalSpectrumResource | null = null;
     if (liveSpectrum) {
       const current = inScope(await liveSpectrum(signal).catch(() => null), pinnedRunId);
+      const currentModes = current ? parseNativeEigenModesPayload(current.payload) : [];
+      const payload = current?.payload && typeof current.payload === "object"
+        ? current.payload as Record<string, unknown> : null;
+      if (current && currentModes.length > 0 &&
+          (payload?.solver_model !== "fdm_bdmm" || currentModes.some((mode) => mode.bdmmHarmonics?.length))) return current;
+      if (current && currentModes.length > 0 && !liveSpectrumV2Fn) return current;
+      if (current && currentModes.length > 0) partialLiveSpectrum = current;
+    }
+    if (source?.kind === "active-study" && liveSpectrumV2Fn && !signal?.aborted) {
+      const current = inScope(await liveSpectrumV2Fn({ sessionScopeKey, signal }).catch(() => null), pinnedRunId);
       if (current && parseNativeEigenModesPayload(current.payload).length > 0) return current;
     }
-    return pinnedRunId && runSpectrum && !signal?.aborted
+    const stored = pinnedRunId && runSpectrum && !signal?.aborted
       ? inScope(await runSpectrum(pinnedRunId, query, signal).catch(() => null), pinnedRunId)
       : null;
+    return stored ?? partialLiveSpectrum;
   }
   async function loadFourier(): Promise<ModalSpectrumResource | null> {
     if (deps.fetchFourierSpectrumV2) {
@@ -1851,7 +1891,11 @@ export async function loadNativeEigenModesForSource(
       datasetId: eigenDataset.dataset_id,
       ...(datasetRevision ? { datasetRevision } : {}),
     })) : modes;
-  if (eigenDataset && itemModes.length) {
+  // Legacy catalog rows have no Bloch sample index. Their raw mode index
+  // repeats at each q, so only the scoped spectrum can bind the harmonics.
+  const isBdmm = spectrum?.payload && typeof spectrum.payload === "object"
+    && "solver_model" in spectrum.payload && spectrum.payload.solver_model === "fdm_bdmm";
+  if (eigenDataset && itemModes.length && !isBdmm) {
     return {
       datasetId: eigenDataset.dataset_id,
       modes: bindDataset(enrichModesWithManifestAndSpectrum(itemModes, manifest, spectrum, fourierPeaks, fourierSampleIndex)),

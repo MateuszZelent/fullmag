@@ -1805,6 +1805,88 @@ describe("ControlRoomApi", () => {
     );
   });
 
+  it("posts dual-pass MFM lift-scan requests through the analysis extensions facade", async () => {
+    let observedUrl = "";
+    let observedInit: RequestInit | undefined;
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      observedUrl = String(url);
+      observedInit = init;
+      return jsonResponse({
+        schema_version: "mfm_lift_scan.v1",
+        status: "ready",
+        object_id: "cgt_wrinkle",
+        nx: 4,
+        ny: 1,
+        scan_points_m: [[0, 0, 50e-9]],
+        Hz_Apm: [120],
+        dHz_dz: [-3e9],
+        d2Hz_dz2: [5e16],
+        dFz_dz: [6.2e-6],
+        phase_rad: [-0.0062],
+        phase_deg: [-0.355],
+        lift_m: 40e-9,
+        top_surface_z_m: [10e-9],
+        tip_spec: {
+          tip_moment_Am2: [0, 0, 1e-16],
+          tip_moment_vector_Am2: [0, 0, 1e-16],
+          tip_monopole_Am: 0,
+          cantilever_q_over_k: 1e3,
+        },
+        pbc_periods_m: [null, 200e-9],
+        pbc_images: [0, 2],
+        source_kind: "fem_element",
+        source_count: 100,
+        active_source_count: 80,
+        phase_peak_to_peak_rad: 0.01,
+        phase_peak_to_peak_deg: 0.573,
+        min_clearance_m: 40e-9,
+        airbox_cross_check: null,
+        field_revision: 3,
+        scene_revision: 5,
+        computed_at_unix_ms: 1700000000000,
+        warnings: [],
+      });
+    });
+
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl,
+      requestIdFactory: () => "req-mfm-lift-scan",
+    });
+
+    const res = await api.analysis.extensions.mfmLiftScan({
+      object_id: "cgt_wrinkle",
+      lift_m: 40e-9,
+      tip_moment_Am2: [0, 0, 1e-16],
+      tip_monopole_Am: 0,
+      cantilever_q_over_k: 1e3,
+      nx: 4,
+      ny: 1,
+      pbc_images: [0, 2],
+    });
+
+    expect(res.status).toBe("ready");
+    expect(res.phase_peak_to_peak_deg).toBeCloseTo(0.573);
+    expect(observedUrl).toBe(
+      "http://127.0.0.1:8765/v2/sessions/current/analysis/extensions/mfm-lift-scan",
+    );
+    expect(observedInit?.method).toBe("POST");
+    const decodedBody =
+      observedInit?.body instanceof ArrayBuffer
+        ? new TextDecoder().decode(new Uint8Array(observedInit.body))
+        : ArrayBuffer.isView(observedInit?.body)
+          ? new TextDecoder().decode(observedInit.body)
+          : String(observedInit?.body ?? "");
+    expect(JSON.parse(decodedBody)).toMatchObject({
+      object_id: "cgt_wrinkle",
+      lift_m: 40e-9,
+      tip_moment_Am2: [0, 0, 1e-16],
+    });
+    expect(new Headers(observedInit?.headers).get("x-request-id")).toBe(
+      "req-mfm-lift-scan",
+    );
+  });
+
   it("loads frequency-domain artifact resources through the analysis facade", async () => {
     const observedUrls: string[] = [];
     const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {

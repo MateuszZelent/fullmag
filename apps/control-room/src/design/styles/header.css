@@ -954,3 +954,213 @@
     color: ButtonText;
   }
 }
+
+/* ── Remote connection trigger beside Help & dedicated modal ── */
+.fm-header__remote-trigger {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: var(--fm-space-1-5);
+  min-inline-size: var(--fm-control-height-compact);
+  min-block-size: var(--fm-control-height-compact);
+  margin-inline-start: var(--fm-space-1);
+  padding-inline: var(--fm-space-2);
+  border: 1px solid color-mix(in oklab, var(--fm-live) 34%, var(--fm-border-subtle));
+  border-radius: var(--fm-radius-pill);
+  background: color-mix(in oklab, var(--fm-live) 10%, var(--fm-field-bg));
+  color: var(--fm-teal-text);
+  cursor: pointer;
+  font-family: var(--fm-font-ui);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .fm-header__remote-trigger {
+    transition:
+      background-color var(--fm-duration-micro) var(--fm-ease-out-soft),
+      border-color var(--fm-duration-micro) var(--fm-ease-out-soft),
+      box-shadow var(--fm-duration-micro) var(--fm-ease-out-soft),
+      color var(--fm-duration-micro) var(--fm-ease-out-soft),
+      transform var(--fm-duration-fast) ease-out;
+  }
+}
+
+@media (hover: hover) {
+  .fm-header__remote-trigger:hover {
+    border-color: color-mix(in oklab, var(--fm-live) 56%, var(--fm-border-default));
+    background: var(--fm-raised-bg);
+    box-shadow: var(--fm-elevation-sm);
+    color: var(--fm-text-primary);
+  }
+}
+
+.fm-header__remote-trigger:active {
+  transform: scale(0.97);
+}
+
+.fm-header__remote-trigger:focus-visible {
+  outline: 2px solid var(--fm-accent);
+  outline-offset: 2px;
+}
+
+.fm-header__remote-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-live);
+}
+
+.fm-header__remote-icon {
+  flex: none;
+  color: var(--fm-teal-text);
+}
+
+.fm-header__remote-label {
+  color: inherit;
+}
+
+@media (width <= 768px) {
+  .fm-header__remote-trigger {
+    padding-inline: var(--fm-space-1-5);
+  }
+
+  .fm-header__remote-label {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .fm-header__remote-trigger {
+    min-inline-size: 36px;
+    min-block-size: 36px;
+  }
+}
+
+@media (forced-colors: active) {
+  .fm-header__remote-trigger {
+    border-color: ButtonText;
+    color: ButtonText;
+  }
+
+  .fm-header__remote-dot {
+    background: Highlight;
+  }
+}
+
+.fm-remote-connection-dialog {
+  width: min(540px, calc(100vw - var(--fm-space-8)));
+}
+
+.fm-remote-connection-dialog__header {
+  padding: var(--fm-space-4) var(--fm-space-5);
+}
+
+.fm-remote-connection-dialog__header-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--fm-space-3);
+}
+
+.fm-remote-connection-dialog__title-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--fm-space-3);
+  min-width: 0;
+}
+
+.fm-remote-connection-dialog__badge-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid color-mix(in oklab, var(--fm-live) 38%, var(--fm-border-subtle));
+  border-radius: var(--fm-radius-field);
+  background: color-mix(in oklab, var(--fm-live) 14%, var(--fm-field-bg));
+  color: var(--fm-teal-text);
+}
+
+.fm-remote-connection-dialog__heading {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fm-remote-connection-dialog__body {
+  gap: var(--fm-space-3);
+}
+
+.fm-remote-connection-dialog__link-card {
+  display: grid;
+  gap: var(--fm-space-2);
+  padding: var(--fm-space-3) var(--fm-space-4);
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-section);
+  background: var(--fm-field-bg);
+}
+
+.fm-remote-connection-dialog__link-label {
+  color: var(--fm-text-muted);
+  font-size: var(--fm-font-size-2xs);
+  font-weight: var(--fm-font-weight-semibold);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.fm-remote-connection-dialog__link-url {
+  color: var(--fm-text-primary);
+  font-family: var(--fm-font-mono);
+  font-size: var(--fm-font-size-xs);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.fm-remote-connection-dialog__link-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fm-space-2);
+}
+
+.fm-remote-connection-dialog__copy-status {
+  color: var(--fm-teal-text);
+  font-size: var(--fm-font-size-xs);
+}
+
+.fm-remote-connection-dialog__session-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fm-space-1-5);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.fm-remote-connection-dialog__inline-copy {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: var(--fm-radius-pill);
+}
+
+.fm-remote-connection-dialog__footer {
+  justify-content: space-between;
+}
+
+.fm-remote-connection-dialog__footer-start,
+.fm-remote-connection-dialog__footer-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fm-space-2);
+}

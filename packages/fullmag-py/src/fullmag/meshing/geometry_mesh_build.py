@@ -445,7 +445,7 @@ def _geometry_shapes(entries, owner_ids):
     """Compare geometry by stable owner and physical parameters."""
     def shape(entry):
         kind = entry["kind"]
-        if kind not in {"box", "cylinder", "ellipsoid", "sphere", "sin_waveguide", "arch_waveguide", "translate"}:
+        if kind not in {"box", "cylinder", "ellipsoid", "sphere", "sin_waveguide", "arch_waveguide", "wrinkle_shell", "translate"}:
             raise ValueError("geometry requires its native materialization")
         result = {key: value for key, value in entry.items() if key != "name"}
         if kind == "translate":

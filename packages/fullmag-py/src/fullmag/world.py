@@ -112,6 +112,7 @@ from fullmag.model.energy import (
     BulkDMI,
     Constant,
     Demag,
+    DipolarTipField,
     Exchange,
     InterfacialDMI,
     RotatedInterfacialDMI,
@@ -143,7 +144,9 @@ from fullmag.model.dynamics import (
     AdaptiveTimestep,
     DEFAULT_GAMMA,
     FieldRefreshPolicy,
+    LLBDynamics,
     LLG,
+    MagneticDynamics,
 )
 from fullmag.model.mechanics import (
     AcousticDrive,
@@ -230,6 +233,8 @@ from fullmag.model.structure import (
     MaterialParameterField,
     ObjectRegion,
     Region,
+    StrainThermodynamicLaw,
+    Thermodynamics,
     VoronoiParameterField,
 )
 from fullmag.model.problem import (
@@ -260,7 +265,7 @@ from fullmag.model.discretization import (
     _MESH_SIZE_PRESET_ALIASES,
 )
 from fullmag.model.geometry import Box, Translate
-from fullmag.model.eigen import BiasFieldSweep, serialize_dispersion_validation, serialize_k0_kittel_validation
+from fullmag.model.eigen import BiasFieldSweep, BlochBasis, serialize_dispersion_validation, serialize_k0_kittel_validation
 
 VISUALIZATION_MODE = ("surface", "vectors", "wireframe", "surface+edges", "points")
 SURFACE_COLOR_SOURCE = (
@@ -1424,7 +1429,7 @@ class MagnetHandle:
     # Public state consumed by export, plus the dedicated control handles.
     # Unknown attributes must not appear to configure physics and then vanish.
     _PUBLIC_ATTRIBUTES = frozenset({
-        "region_name", "Ms", "Aex", "Ku1", "Ku2", "anisU",
+        "region_name", "Ms", "Aex", "A_perp", "Tc", "Tc_field", "Ku1", "Ku2", "anisU",
         "Kc1", "Kc2", "Kc3", "anisC1", "anisC2",
         "dmi_interface_normal",
         "mesh", "regions", "mechanical_bc", "electric_bc",
@@ -1454,8 +1459,11 @@ class MagnetHandle:
         self._material_version: PublishedMaterialVersion | None = None
         self._material_object: Material | MagnetoelasticMaterial | None = None
         self._material_class: str = "ferromagnet"
-        self._dind_value: float | None = None
+        self._dind_value: float | MaterialParameterField | None = None
         self._dbulk_value: float | None = None
+        self._a_perp_value: float | MaterialParameterField | None = None
+        self._tc_value: float | None = None
+        self._tc_field_value: float | MaterialParameterField | None = None
         self._active_material_dmi: set[str] = set()
         self.Ku1: float | None = None
         self.Ku2: float | None = None
@@ -1668,9 +1676,13 @@ class MagnetHandle:
             self.Ms = properties["Ms"]
             self.Aex = properties["Aex"]
             self.alpha = properties["alpha"]
-            # Copy DMI coefficients without changing the explicitly authored activation.
+            # Copy DMI / vdW / Curie coefficients without changing explicitly authored activation.
             self._dind_value = properties.get("Dind")
             self._dbulk_value = properties.get("Dbulk")
+            if properties.get("A_perp") is not None:
+                self.A_perp = properties.get("A_perp")
+            if properties.get("Tc") is not None:
+                self.Tc = properties.get("Tc")
             self._material_version = value
             self._material_object = None
             self._material_class = value.material_class
@@ -1717,6 +1729,12 @@ class MagnetHandle:
                 self.Dind = value.Dind
             if value.Dbulk is not None:
                 self.Dbulk = value.Dbulk
+            if value.A_perp is not None:
+                self.A_perp = value.A_perp
+            if value.Tc is not None:
+                self.Tc = value.Tc
+            if value.Tc_field is not None:
+                self.Tc_field = value.Tc_field
             self._material_version = None
             self._material_object = value
             self._material_class = "ferromagnet"
@@ -1727,11 +1745,114 @@ class MagnetHandle:
         )
 
     @property
-    def Dind(self) -> float | None:
+    def A_perp(self) -> float | MaterialParameterField | None:
+        self._assert_active_context()
+        return self._a_perp_value
+
+    @A_perp.setter
+    def A_perp(self, value: float | MaterialParameterField | None) -> None:
+        self._assert_active_context()
+        assignment_id = f"{self._name}:object:aex_perp"
+        if isinstance(value, MaterialParameterField):
+            replacement = MaterialParameterAssignment(
+                assignment_id=assignment_id,
+                owner_object=self._object_id or self._name,
+                parameter="AexPerp",
+                value=value,
+            )
+            self._material_parameter_assignments = [
+                assignment
+                for assignment in self._material_parameter_assignments
+                if assignment.assignment_id != assignment_id
+            ] + [replacement]
+            self._a_perp_value = value
+            return
+        self._material_parameter_assignments = [
+            assignment
+            for assignment in self._material_parameter_assignments
+            if assignment.assignment_id != assignment_id
+        ]
+        if value is None:
+            self._a_perp_value = None
+        else:
+            self._a_perp_value = require_non_negative(float(value), "A_perp")
+
+    @property
+    def Tc(self) -> float | None:
+        self._assert_active_context()
+        return self._tc_value
+
+    @Tc.setter
+    def Tc(self, value: float | None) -> None:
+        self._assert_active_context()
+        if value is None:
+            self._tc_value = None
+        else:
+            self._tc_value = require_positive(float(value), "Tc")
+
+    @property
+    def Tc_field(self) -> float | MaterialParameterField | None:
+        self._assert_active_context()
+        return self._tc_field_value
+
+    @Tc_field.setter
+    def Tc_field(self, value: float | MaterialParameterField | None) -> None:
+        self._assert_active_context()
+        assignment_id = f"{self._name}:object:tc"
+        if isinstance(value, MaterialParameterField):
+            replacement = MaterialParameterAssignment(
+                assignment_id=assignment_id,
+                owner_object=self._object_id or self._name,
+                parameter="Tc",
+                value=value,
+            )
+            self._material_parameter_assignments = [
+                assignment
+                for assignment in self._material_parameter_assignments
+                if assignment.assignment_id != assignment_id
+            ] + [replacement]
+            self._tc_field_value = value
+            return
+        self._material_parameter_assignments = [
+            assignment
+            for assignment in self._material_parameter_assignments
+            if assignment.assignment_id != assignment_id
+        ]
+        if value is None:
+            self._tc_field_value = None
+        else:
+            numeric = require_positive(float(value), "Tc_field")
+            self._tc_field_value = numeric
+            self._tc_value = numeric
+
+    @property
+    def Dind(self) -> float | MaterialParameterField | None:
         return self._dind_value
 
     @Dind.setter
-    def Dind(self, value: float | None) -> None:
+    def Dind(self, value: float | MaterialParameterField | None) -> None:
+        assignment_id = f"{self._name}:object:dind"
+        if isinstance(value, MaterialParameterField):
+            self._assert_active_context()
+            replacement = MaterialParameterAssignment(
+                assignment_id=assignment_id,
+                owner_object=self._object_id or self._name,
+                parameter="Dind",
+                value=value,
+            )
+            self._material_parameter_assignments = [
+                assignment
+                for assignment in self._material_parameter_assignments
+                if assignment.assignment_id != assignment_id
+            ] + [replacement]
+            self._dind_value = value
+            self._active_material_dmi.add("Dind")
+            return
+        self._material_parameter_assignments = [
+            assignment
+            for assignment in self._material_parameter_assignments
+            if assignment.assignment_id != assignment_id
+        ]
         self._dind_value = value
         if value is None:
             self._active_material_dmi.discard("Dind")
@@ -1754,6 +1875,8 @@ class MagnetHandle:
         if parameter not in self._active_material_dmi:
             return None
         value = getattr(self, parameter)
+        if isinstance(value, MaterialParameterField):
+            return 0.0
         return value if value is not None else 0.0
 
     @property
@@ -1813,6 +1936,12 @@ class MagnetHandle:
             anisC2=as_vector3(self.anisC2, "anisC2") if self.anisC2 is not None else None,
             Dind=self._dmi_coefficient("Dind"),
             Dbulk=self._dmi_coefficient("Dbulk"),
+            A_perp=(
+                self._a_perp_value
+                if not isinstance(self._a_perp_value, MaterialParameterField)
+                else None
+            ),
+            Tc=self._tc_value,
         )
 
         if self._m_value is None:
@@ -3796,6 +3925,9 @@ class _WorldState:
     _demag_realization: str | None = None
     _air_box_policy: AirBoxPolicy | None = None
     _thermal_noise: ThermalNoise | None = None
+    _llb_dynamics: LLBDynamics | None = None
+    _thermodynamics_scaling: StrainThermodynamicLaw | None = None
+    _allow_zero_ms: bool = False
     _parameters: ParameterLibrary = field(default_factory=ParameterLibrary)
 
     # Magnets (ordered)
@@ -3860,7 +3992,7 @@ class _WorldState:
     _spin_torque_activation: dict[str, bool] = field(default_factory=dict)
     _spin_transports: list[SpinDriftDiffusion] = field(default_factory=list)
     _oersted_terms: list[OerstedCylinder | OerstedField] = field(default_factory=list)
-    _explicit_energy_terms: list[RotatedInterfacialDMI] = field(default_factory=list)
+    _explicit_energy_terms: list[RotatedInterfacialDMI | DipolarTipField] = field(default_factory=list)
     _excitation_analysis: SpinWaveExcitationAnalysis | None = None
     _last_result: Any | None = None
     _last_static_probe: tuple[Problem, tuple[float, float, float]] | None = None
@@ -4232,6 +4364,8 @@ class RunStageSpec:
 
 @dataclass(frozen=True, slots=True)
 class EigenmodesStageSpec:
+    method: str | None = None
+    basis: BlochBasis | None = None
     count: int = 10
     target: str = "lowest"
     target_frequency: float | None = None
@@ -4809,6 +4943,8 @@ def run_stage(
 @_not_in_live_mode('declared stages belong to `fullmag script.py`; in live mode call fm.relax()/fm.run() directly')
 def eigenmodes_stage(
     *,
+    method: str | None = None,
+    basis: BlochBasis | None = None,
     count: int = 10,
     target: str = "lowest",
     target_frequency: float | None = None,
@@ -4839,6 +4975,8 @@ def eigenmodes_stage(
         solver_max_linear_iterations=solver_max_linear_iterations,
     )
     return EigenmodesStageSpec(
+        method=method,
+        basis=basis,
         count=count,
         target=target,
         target_frequency=target_frequency,
@@ -5122,6 +5260,8 @@ def _capture_stage(
         return CapturedStage(
             problem=_build_problem(
                 study_kind="eigenmodes",
+                eigen_method=stage_spec.method,
+                eigen_basis=stage_spec.basis,
                 eigen_count=stage_spec.count,
                 eigen_target=stage_spec.target,
                 eigen_target_frequency=stage_spec.target_frequency,
@@ -6661,6 +6801,8 @@ class StudyStagesBuilder:
         self,
         *,
         stage_id: str | None = None,
+        method: str | None = None,
+        basis: BlochBasis | None = None,
         count: int = 10,
         target: str = "lowest",
         target_frequency: float | None = None,
@@ -6687,6 +6829,8 @@ class StudyStagesBuilder:
     ) -> "StudyStagesBuilder":
         return self.add_stage(
             eigenmodes_stage(
+                method=method,
+                basis=basis,
                 count=count,
                 target=target,
                 target_frequency=target_frequency,
@@ -8615,6 +8759,30 @@ def _check_execution_profile_declaration_order() -> None:
         )
 
 
+class StudyThermodynamicsHandle:
+    """Study-level thermodynamic scaling and paramagnetic subdomain mask controls."""
+
+    @property
+    def scaling(self) -> StrainThermodynamicLaw | None:
+        return _state._thermodynamics_scaling
+
+    @scaling.setter
+    def scaling(self, value: StrainThermodynamicLaw | None) -> None:
+        if value is not None and not isinstance(value, StrainThermodynamicLaw):
+            raise TypeError("study.thermodynamics.scaling must be a StrainThermodynamicLaw or None")
+        _state._thermodynamics_scaling = value
+        if value is not None:
+            _state._allow_zero_ms = bool(value.allow_zero_ms)
+
+    @property
+    def allow_zero_ms(self) -> bool:
+        return _state._allow_zero_ms
+
+    @allow_zero_ms.setter
+    def allow_zero_ms(self, value: bool) -> None:
+        _state._allow_zero_ms = bool(value)
+
+
 class StudyBuilder:
     """Study-root facade over the current script-local world state."""
 
@@ -8633,6 +8801,7 @@ class StudyBuilder:
         self.mesh = StudyMeshHandle(self)
         self.couplings = StudyCouplingsHandle(self)
         self.regions = StudyRegionRegistry()
+        self.thermodynamics = StudyThermodynamicsHandle()
         if problem_name is not None:
             name(problem_name)
 
@@ -8677,6 +8846,9 @@ class StudyBuilder:
             return self.mechanical_interfaces.add(component)
         if isinstance(component, MechanicalLoad):
             _state._mechanical_loads.append(component)
+            return component
+        if isinstance(component, DipolarTipField):
+            _state._explicit_energy_terms.append(component)
             return component
         raise TypeError(
             "study.add(...) expects ExchangeBiasInterface, InterfacialAnisotropy, "
@@ -9323,6 +9495,58 @@ class StudyBuilder:
         thermal_noise(temperature, seed=seed)
         return self
 
+    def llb(
+        self,
+        temperature: float,
+        *,
+        spin_s: float = 1.5,
+        lambda_damp: float = 0.02,
+        mu_at: float | None = None,
+        gamma: float | None = None,
+        gyromagnetic_ratio: float | None = None,
+        integrator: str = "heun",
+        dt: float | None = None,
+        fixed_timestep: float | None = None,
+        adaptive_timestep: AdaptiveTimestep | None = None,
+        field_refresh: FieldRefreshPolicy | None = None,
+        stochastic: bool = False,
+        seed: int | None = None,
+        m_reg: float = 1.0e-12,
+    ) -> "StudyBuilder":
+        llb(
+            temperature,
+            spin_s=spin_s,
+            lambda_damp=lambda_damp,
+            mu_at=mu_at,
+            gamma=gamma,
+            gyromagnetic_ratio=gyromagnetic_ratio,
+            integrator=integrator,
+            dt=dt,
+            fixed_timestep=fixed_timestep,
+            adaptive_timestep=adaptive_timestep,
+            field_refresh=field_refresh,
+            stochastic=stochastic,
+            seed=seed,
+            m_reg=m_reg,
+        )
+        return self
+
+    def dipolar_tip_field(
+        self,
+        position_m: Sequence[float],
+        moment_Am2: Sequence[float] = (0.0, 0.0, 0.0),
+        monopole_Am: float = 0.0,
+        *,
+        id: str | None = None,
+    ) -> "StudyBuilder":
+        dipolar_tip_field(
+            position_m=position_m,
+            moment_Am2=moment_Am2,
+            monopole_Am=monopole_Am,
+            id=id,
+        )
+        return self
+
     def domain_mesh(
         self,
         source: str | Path,
@@ -9796,6 +10020,8 @@ class StudyBuilder:
     def eigenmodes(
         self,
         *,
+        method: str | None = None,
+        basis: BlochBasis | None = None,
         count: int = 10,
         target: str = "lowest",
         target_frequency: float | None = None,
@@ -9815,6 +10041,8 @@ class StudyBuilder:
         include_mechanics: bool | None = None,
     ) -> Any:
         return eigenmodes(
+            method=method,
+            basis=basis,
             count=count,
             target=target,
             target_frequency=target_frequency,
@@ -10061,6 +10289,62 @@ def thermal_noise(temperature: float, *, seed: int | None = None) -> ThermalNois
     return term
 
 
+def llb(
+    temperature: float,
+    *,
+    spin_s: float = 1.5,
+    lambda_damp: float = 0.02,
+    mu_at: float | None = None,
+    gamma: float | None = None,
+    gyromagnetic_ratio: float | None = None,
+    integrator: str = "heun",
+    dt: float | None = None,
+    fixed_timestep: float | None = None,
+    adaptive_timestep: AdaptiveTimestep | None = None,
+    field_refresh: FieldRefreshPolicy | None = None,
+    stochastic: bool = False,
+    seed: int | None = None,
+    m_reg: float = 1.0e-12,
+) -> LLBDynamics:
+    """Configure singularity-free Brillouin-Landau LLB dynamics for the current study."""
+    dyn = LLBDynamics(
+        temperature=temperature,
+        spin_s=spin_s,
+        lambda_damp=lambda_damp,
+        mu_at=mu_at,
+        gamma=gamma,
+        gyromagnetic_ratio=gyromagnetic_ratio,
+        integrator=integrator,
+        dt=dt,
+        fixed_timestep=fixed_timestep,
+        adaptive_timestep=adaptive_timestep,
+        field_refresh=field_refresh,
+        stochastic=stochastic,
+        seed=seed,
+        m_reg=m_reg,
+    )
+    _state._llb_dynamics = dyn
+    return dyn
+
+
+def dipolar_tip_field(
+    position_m: Sequence[float],
+    moment_Am2: Sequence[float] = (0.0, 0.0, 0.0),
+    monopole_Am: float = 0.0,
+    *,
+    id: str | None = None,
+) -> DipolarTipField:
+    """Add a static dipolar/monopolar MFM tip stray-field term to the current study."""
+    term = DipolarTipField(
+        position_m=position_m,
+        moment_Am2=moment_Am2,
+        monopole_Am=monopole_Am,
+        id=id,
+    )
+    _state._explicit_energy_terms.append(term)
+    return term
+
+
 # ---------------------------------------------------------------------------
 # Engine / backend
 # ---------------------------------------------------------------------------
@@ -10286,10 +10570,12 @@ def boundary_correction(mode: str) -> None:
         ``"volume"`` — T0: volume-fraction weighted exchange + demag (φ-weighted).
         ``"full"``   — T1: ECB boundary stencil + sparse demag correction (García-Cervera).
     """
+    aliases = {"t0": "volume", "t1": "full"}
+    normalized = aliases.get(str(mode).strip().lower(), str(mode).strip().lower())
     allowed = ("none", "volume", "full")
-    if mode not in allowed:
-        raise ValueError(f"boundary_correction must be one of {allowed!r}, got {mode!r}")
-    _state._boundary_correction = mode
+    if normalized not in allowed:
+        raise ValueError(f"boundary_correction must be one of {allowed!r} (or 'T0'/'T1'), got {mode!r}")
+    _state._boundary_correction = normalized
 
 
 _PBC_AXIS_PAIR_IDS = ("x_faces", "y_faces", "z_faces")
@@ -12955,6 +13241,8 @@ def _build_problem(
     eigen_frequency_min: float | None = None,
     eigen_frequency_max: float | None = None,
     eigen_operator: str = "linearized_llg",
+    eigen_method: str | None = None,
+    eigen_basis: BlochBasis | None = None,
     eigen_include_demag: bool | None = None,
     eigen_equilibrium_source: str = "relax",
     eigen_equilibrium_artifact: str | None = None,
@@ -13081,20 +13369,48 @@ def _build_problem(
     )
 
     # Dynamics
-    llg_kwargs: dict[str, Any] = {}
-    if s._adaptive_timestep_policy is not None:
-        llg_kwargs["adaptive_timestep"] = s._adaptive_timestep_policy
-    elif s._fixed_timestep is not None:
-        llg_kwargs["fixed_timestep"] = s._fixed_timestep
-    if s._integrator is not None:
-        llg_kwargs["integrator"] = s._integrator
-    if s._gamma is not None and not math.isclose(s._gamma, DEFAULT_GAMMA):
-        llg_kwargs["gamma"] = s._gamma
-    if s._demag_interval_s is not None:
-        llg_kwargs["field_refresh"] = FieldRefreshPolicy(
-            demag_interval_s=s._demag_interval_s
+    if field_only or study_kind == "antenna_field_solve":
+        dynamics: MagneticDynamics | None = None
+    elif s._llb_dynamics is not None:
+        llb_dyn = s._llb_dynamics
+        llb_dt = llb_dyn.fixed_timestep if llb_dyn.fixed_timestep is not None else s._fixed_timestep
+        llb_adapt = llb_dyn.adaptive_timestep if llb_dyn.adaptive_timestep is not None else s._adaptive_timestep_policy
+        if llb_adapt is not None and llb_dt is not None:
+            llb_dt = None
+        dynamics = LLBDynamics(
+            temperature=llb_dyn.temperature,
+            spin_s=llb_dyn.spin_s,
+            lambda_damp=llb_dyn.lambda_damp,
+            mu_at=llb_dyn.mu_at,
+            gamma=llb_dyn.gamma,
+            integrator=llb_dyn.integrator,
+            fixed_timestep=llb_dt,
+            adaptive_timestep=llb_adapt,
+            field_refresh=llb_dyn.field_refresh
+            or (
+                FieldRefreshPolicy(demag_interval_s=s._demag_interval_s)
+                if s._demag_interval_s is not None
+                else None
+            ),
+            stochastic=llb_dyn.stochastic,
+            seed=llb_dyn.seed,
+            m_reg=llb_dyn.m_reg,
         )
-    dynamics = None if field_only or study_kind == "antenna_field_solve" else LLG(**llg_kwargs)
+    else:
+        llg_kwargs: dict[str, Any] = {}
+        if s._adaptive_timestep_policy is not None:
+            llg_kwargs["adaptive_timestep"] = s._adaptive_timestep_policy
+        elif s._fixed_timestep is not None:
+            llg_kwargs["fixed_timestep"] = s._fixed_timestep
+        if s._integrator is not None:
+            llg_kwargs["integrator"] = s._integrator
+        if s._gamma is not None and not math.isclose(s._gamma, DEFAULT_GAMMA):
+            llg_kwargs["gamma"] = s._gamma
+        if s._demag_interval_s is not None:
+            llg_kwargs["field_refresh"] = FieldRefreshPolicy(
+                demag_interval_s=s._demag_interval_s
+            )
+        dynamics = LLG(**llg_kwargs)
 
     # Discretization
     disc_kwargs: dict[str, Any] = {}
@@ -13289,6 +13605,8 @@ def _build_problem(
             else eigen_include_mechanics
         )
         study = Eigenmodes(
+            method=eigen_method,
+            basis=eigen_basis,
             outputs=eigen_outputs,
             count=eigen_count,
             target=eigen_target,
@@ -13581,6 +13899,14 @@ def _build_problem(
         tunnel_barriers=tuple(s._tunnel_barriers),
         external_circuits=tuple(s._external_circuits),
         temperature=s._thermal_noise.temperature if s._thermal_noise is not None else None,
+        thermodynamics=(
+            Thermodynamics(
+                scaling=s._thermodynamics_scaling,
+                allow_zero_ms=s._allow_zero_ms,
+            )
+            if (s._thermodynamics_scaling is not None or s._allow_zero_ms)
+            else None
+        ),
         excitation_analysis=s._excitation_analysis,
         geometry_asset_cache=s._geometry_asset_cache,
         mechanical_bcs=tuple(s._mechanical_bcs),
@@ -14309,6 +14635,8 @@ def Minimize(
 @_not_in_live_mode('eigenmode studies run through `fullmag script.py`')
 def eigenmodes(
     *,
+    method: str | None = None,
+    basis: BlochBasis | None = None,
     count: int = 10,
     target: str = "lowest",
     target_frequency: float | None = None,
@@ -14363,6 +14691,8 @@ def eigenmodes(
         eigen_frequency_min=frequency_min,
         eigen_frequency_max=frequency_max,
         eigen_operator=operator,
+        eigen_method=method,
+        eigen_basis=basis,
         eigen_include_demag=include_demag,
         eigen_equilibrium_source=equilibrium_source,
         eigen_equilibrium_artifact=equilibrium_artifact,

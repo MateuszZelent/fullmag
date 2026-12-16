@@ -1,3 +1,4 @@
+import { isMicroLabDeviceRead, NO_MICROLAB_ACCOUNT } from "./lib/microlab-device-fixture.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { accessSync, constants, mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
@@ -427,6 +428,10 @@ export async function startMtjFixtureServer(options = {}) {
         status: "ok",
         uptime_seconds: 1,
       });
+      return;
+    }
+    if (isMicroLabDeviceRead(path, request.method)) {
+      writeJson(response, NO_MICROLAB_ACCOUNT);
       return;
     }
     if (path === "/v2/platform/public-context" && request.method === "GET") {

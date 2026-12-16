@@ -495,10 +495,22 @@ impl ExchangeLlgProblem {
         if self.exchange_faces.is_some() {
             return Some("exchange_faces");
         }
+        if self.allow_zero_ms {
+            return Some("paramagnetic_zero_ms");
+        }
+        if self.vdw_exchange.is_some() {
+            return Some("vdw_anisotropic_exchange");
+        }
+        if self.llb.is_some() {
+            return Some("llb_dynamics");
+        }
         None
     }
 
     pub(crate) fn thermal_field_add_into_soa(&self, h_eff: &mut VectorFieldSoA) {
+        if self.llb.is_some() {
+            return;
+        }
         let thermal_dt = self.thermal_dt_for_evaluation();
         let base_factor = match thermal_base_factor(
             self.temperature,
@@ -601,7 +613,7 @@ impl ExchangeLlgProblem {
             for iy in 0..ny {
                 for ix in 0..nx {
                     let idx = ix + nx * (iy + ny * iz);
-                    if !self.is_active(idx) {
+                    if !self.is_magnetic_cell(idx) {
                         continue;
                     }
 
@@ -839,6 +851,9 @@ impl ExchangeLlgProblem {
 
     /// Counter-based thermal field with an explicit step index for reproducibility.
     pub fn thermal_field_add_into_step(&self, h_eff: &mut [Vector3], step: u64) {
+        if self.llb.is_some() {
+            return;
+        }
         let thermal_dt = self.thermal_dt_for_evaluation();
         let base_factor = match thermal_base_factor(
             self.temperature,
@@ -968,9 +983,13 @@ impl ExchangeLlgProblem {
         let thermal_dt = self.thermal_dt_for_evaluation();
         let thermal_dt_scale =
             (thermal_dt > 0.0 && thermal_dt.is_finite()).then(|| 1.0 / thermal_dt.sqrt());
-        let (has_thermal, thermal_base, thermal_dt_scale) = match (thermal_base, thermal_dt_scale) {
-            (Some(base), Some(dt_scale)) => (true, base, dt_scale),
-            _ => (false, 0.0, 0.0),
+        let (has_thermal, thermal_base, thermal_dt_scale) = if self.llb.is_some() {
+            (false, 0.0, 0.0)
+        } else {
+            match (thermal_base, thermal_dt_scale) {
+                (Some(base), Some(dt_scale)) => (true, base, dt_scale),
+                _ => (false, 0.0, 0.0),
+            }
         };
         let thermal_seed = self.thermal_seed;
         let thermal_step = self.thermal_step();
@@ -986,11 +1005,11 @@ impl ExchangeLlgProblem {
             if !self.is_active(i) {
                 return;
             }
-            let ms_safe = if has_anisotropy {
-                self.ms_at(i).max(1e-30)
-            } else {
-                1.0
-            };
+            let ms = self.ms_at(i);
+            if ms <= 0.0 {
+                return;
+            }
+            let ms_safe = if has_anisotropy { ms } else { 1.0 };
             let m = &magnetization[i];
 
             // External field
@@ -1125,7 +1144,7 @@ impl ExchangeLlgProblem {
             .clone()
             .unwrap_or_else(|| zero_vectors(self.grid.cell_count()));
         for (index, value) in field.iter_mut().enumerate() {
-            if !self.is_active(index) {
+            if !self.is_magnetic_cell(index) {
                 *value = [0.0, 0.0, 0.0];
             }
         }
@@ -1174,7 +1193,7 @@ impl ExchangeLlgProblem {
             for iy in 0..ny {
                 for ix in 0..nx {
                     let idx = ix + nx * (iy + ny * iz);
-                    if !self.is_active(idx) {
+                    if !self.is_magnetic_cell(idx) {
                         continue;
                     }
 
@@ -1395,7 +1414,11 @@ impl ExchangeLlgProblem {
                 *h = [0.0, 0.0, 0.0];
             }
             self.exchange_field_add_into(magnetization, &mut h_scratch[..n]);
-            let e = self.exchange_energy_from_field(magnetization, &h_scratch[..n]);
+            let e = if self.vdw_exchange.is_some() {
+                self.vdw_exchange_energy_from_vectors(magnetization)
+            } else {
+                self.exchange_energy_from_field(magnetization, &h_scratch[..n])
+            };
             for i in 0..n {
                 h_eff[i] = add(h_eff[i], h_scratch[i]);
             }
@@ -1953,6 +1976,12 @@ impl ExchangeLlgProblem {
         magnetization: Vector3,
         field: Vector3,
     ) -> Vector3 {
+        if !self.is_magnetic_cell(i) {
+            return [0.0, 0.0, 0.0];
+        }
+        if self.llb.is_some() {
+            return self.llb_deterministic_rhs_from_field_at(i, magnetization, field);
+        }
         let alpha = self.alpha_at(i);
         let gamma_bar = self.dynamics.gyromagnetic_ratio / (1.0 + alpha * alpha);
         let precession = cross(magnetization, field);

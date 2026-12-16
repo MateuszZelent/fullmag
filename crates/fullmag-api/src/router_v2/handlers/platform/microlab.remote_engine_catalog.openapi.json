@@ -1,0 +1,109 @@
+{
+  "get": {
+    "tags": ["platform"],
+    "operationId": "platform_get_microlab_remote_engine_catalog",
+    "summary": "Return the canonical 19-stage compute routing catalog and 14 pipeline input configuration node kinds",
+    "responses": {
+      "200": {
+        "description": "Canonical compute stage routing catalog",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "schema_version",
+                "groups",
+                "compute_stages",
+                "pipeline_input_nodes",
+                "reserved_duration_presets_minutes",
+                "min_reserved_minutes",
+                "max_reserved_minutes"
+              ],
+              "properties": {
+                "schema_version": { "type": "string" },
+                "groups": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["group_id", "label", "description"],
+                    "properties": {
+                      "group_id": {
+                        "type": "string",
+                        "enum": [
+                          "domain_mesh_aux",
+                          "equilibrium_time",
+                          "spectral_modal_nonlinear",
+                          "sweeps_macro"
+                        ]
+                      },
+                      "label": { "type": "string" },
+                      "description": { "type": "string" }
+                    }
+                  }
+                },
+                "compute_stages": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "stage_kind",
+                      "display_name",
+                      "group_id",
+                      "supports_pool",
+                      "sequential_only",
+                      "recommended_hybrid_target",
+                      "description",
+                      "handoff_artifacts"
+                    ],
+                    "properties": {
+                      "stage_kind": { "type": "string" },
+                      "display_name": { "type": "string" },
+                      "group_id": {
+                        "type": "string",
+                        "enum": [
+                          "domain_mesh_aux",
+                          "equilibrium_time",
+                          "spectral_modal_nonlinear",
+                          "sweeps_macro"
+                        ]
+                      },
+                      "supports_pool": { "type": "boolean" },
+                      "sequential_only": { "type": "boolean" },
+                      "recommended_hybrid_target": {
+                        "type": "string",
+                        "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+                      },
+                      "description": { "type": "string" },
+                      "handoff_artifacts": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                      }
+                    }
+                  }
+                },
+                "pipeline_input_nodes": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["stage_kind", "display_name", "role"],
+                    "properties": {
+                      "stage_kind": { "type": "string" },
+                      "display_name": { "type": "string" },
+                      "role": { "type": "string" }
+                    }
+                  }
+                },
+                "reserved_duration_presets_minutes": {
+                  "type": "array",
+                  "items": { "type": "integer", "minimum": 30, "maximum": 10080 }
+                },
+                "min_reserved_minutes": { "type": "integer" },
+                "max_reserved_minutes": { "type": "integer" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

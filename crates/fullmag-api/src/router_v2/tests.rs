@@ -81,6 +81,8 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
         fdm: None,
         external_field: None,
         thermal_noise: None,
+        dynamics: None,
+        thermodynamics: None,
         rotated_interfacial_dmi: None,
             rotated_interfacial_dmi_object_ids: None,
         solver: fullmag_authoring::ScriptBuilderSolverState {

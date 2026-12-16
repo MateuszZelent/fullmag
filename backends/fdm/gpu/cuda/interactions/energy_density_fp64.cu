@@ -150,6 +150,10 @@ __global__ void energy_density_kernel(
     // phi_eff like the scalar exchange energy (note 0400 §3.1.2).
     const double phi_exchange = has_volume_fraction ? fmax(phi_i, exchange_phi_floor) : 1.0;
     const double ms = ms_field ? ms_field[index] : ms_scalar;
+    if (ms <= 0.0) {
+        out[index] = static_cast<Scalar>(0);
+        return;
+    }
     double density = 0.0;
     double exchange_density = 0.0;
     double dmi_density = 0.0;

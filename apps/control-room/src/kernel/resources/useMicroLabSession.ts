@@ -8,6 +8,7 @@ import { ControlRoomApiError, type ControlRoomApi } from "../api/ControlRoomApi"
 import type {
   MicroLabCreatePoolRequest,
   MicroLabDeviceStatusResource,
+  MicroLabProfileSettings,
   MicroLabIdentityResource,
   MicroLabListPoolsResource,
   MicroLabLoginResource,
@@ -27,6 +28,7 @@ export type MicroLabClient = Omit<
   ControlRoomApi["microLab"],
   | "device"
   | "deviceLogin"
+  | "configureDevice"
   | "signIn"
   | "signOut"
   | "check"
@@ -35,8 +37,13 @@ export type MicroLabClient = Omit<
   | "createPool"
   | "getPool"
   | "controlPool"
+  | "remoteEngine"
 > & {
   device?: (signal?: AbortSignal) => Promise<MicroLabDeviceStatusResource>;
+  configureDevice?: (
+    settings: MicroLabProfileSettings,
+    signal?: AbortSignal,
+  ) => Promise<MicroLabDeviceStatusResource>;
   deviceLogin: (options?: {
     readonly explicit?: boolean;
     readonly signal?: AbortSignal;
@@ -211,7 +218,10 @@ class AccountSession {
   #revision = 0;
   #resume: MicroLabResume;
   #attempted = false;
-  #deviceProbed = false;
+  #pausedForModule = false;
+  #deviceProbePromise: Promise<MicroLabDeviceStatusResource | null> | null = null;
+  #deviceProbeSignal?: AbortSignal;
+  #profileMutationRevision = 0;
   #unsubscribe?: () => void;
   #state = signedOut;
   #listeners = new Set<() => void>();
@@ -237,6 +247,8 @@ class AccountSession {
 
   snapshot = () => this.#state;
 
+  sessionHandle = () => this.#handle;
+
   #publish(state: AccountState) {
     this.#state = state;
     if (state.pending || state.account || state.error || state.hostTokenSaved) {
@@ -250,12 +262,24 @@ class AccountSession {
 
   // Settings may be closed when another tab disables the module.
   #onModuleChange = () => {
-    if (microLabModule.getSnapshot()) return;
-    const handle = this.#handle;
+    if (!microLabModule.getSnapshot()) {
+      this.#revision++;
+      this.#attempted = false;
+      this.#workspaceAbort?.abort();
+      this.#workspaceAbort = undefined;
+      if (this.#state.pending) this.#publish({ ...this.#state, pending: null });
+      if (!this.#state.paused) {
+        this.#pausedForModule = true;
+        this.setPaused(true);
+      }
+      return;
+    }
     this.#attempted = false;
-    this.#deviceProbed = false;
-    this.#clear(null, null, true, false);
-    if (handle) void this.client.signOut(handle).catch(() => undefined);
+    if (this.#pausedForModule) {
+      this.#pausedForModule = false;
+      this.setPaused(false);
+    }
+    this.activate();
   };
 
   #clear(
@@ -491,6 +515,11 @@ class AccountSession {
         }),
         (error) => {
           if (this.#handle !== handle || !(error instanceof ControlRoomApiError)) return;
+          // Shared profile disable pauses this client without signing it out.
+          if (error.code === "microlab_module_disabled") {
+            void this.probeDevice();
+            return;
+          }
           // A denied project operation does not invalidate the user's other jobs.
           if ((error.status === 401 && error.code !== "unauthorized") ||
               error.code === "API_INSTANCE_MISMATCH" ||
@@ -531,40 +560,89 @@ class AccountSession {
     this.queue?.restore(tabs);
   }
 
-  probeDevice = async (signal?: AbortSignal) => {
-    if (
-      this.#deviceProbed ||
-      !microLabModule.getSnapshot() ||
-      !this.client.resumeTarget?.() ||
-      typeof this.client.device !== "function"
-    ) {
-      return;
+  probeDevice = (signal?: AbortSignal): Promise<MicroLabDeviceStatusResource | null> => {
+    const requestDeviceStatus = this.client.device;
+    if (!this.client.resumeTarget?.() || typeof requestDeviceStatus !== "function") {
+      return Promise.resolve(null);
     }
-    this.#deviceProbed = true;
-    const revision = this.#revision;
-    try {
-      const device = await this.client.device(signal);
-      if (signal?.aborted || !microLabModule.getSnapshot()) return;
-      if (revision !== this.#revision && this.#handle === null) return;
-      this.#publish({
-        ...this.#state,
-        device,
-        hostTokenSaved: Boolean(device.host_token_saved || this.#state.account?.host_token_saved),
-      });
-    } catch (error) {
-      if (isAbortError(error) || signal?.aborted) {
-        this.#deviceProbed = false;
+    if (this.#deviceProbePromise && !this.#deviceProbeSignal?.aborted) return this.#deviceProbePromise;
+    const requestRevision = this.#profileMutationRevision;
+    const moduleRevision = microLabModule.profileMutationRevision();
+    const promise = (async () => {
+      try {
+        const device = await requestDeviceStatus.call(this.client, signal);
+        if (
+          signal?.aborted ||
+          requestRevision !== this.#profileMutationRevision ||
+          moduleRevision !== microLabModule.profileMutationRevision()
+        ) return null;
+        microLabModule.applyDeviceStatus(device);
+        this.#publish({
+          ...this.#state,
+          device,
+          hostTokenSaved: Boolean(device.host_token_saved || this.#state.account?.host_token_saved),
+        });
+        return device;
+      } catch (error) {
+        if (!isAbortError(error) && !signal?.aborted) return null;
+        return null;
       }
+    })().finally(() => {
+      if (this.#deviceProbePromise === promise) {
+        this.#deviceProbePromise = null;
+        this.#deviceProbeSignal = undefined;
+      }
+    });
+    this.#deviceProbeSignal = signal;
+    this.#deviceProbePromise = promise;
+    return promise;
+  };
+
+  updateProfilePreferences = async (
+    patch: Partial<Pick<MicroLabProfileSettings, "module_enabled" | "remember_on_host" | "auto_sign_in">>,
+  ) => {
+    const requestRevision = ++this.#profileMutationRevision;
+    try {
+      const device = await microLabModule.updateProfile(patch, this.client);
+      if (device && requestRevision === this.#profileMutationRevision) {
+        this.#publish({
+          ...this.#state,
+          device,
+          hostTokenSaved: Boolean(device.host_token_saved || this.#state.account?.host_token_saved),
+        });
+      }
+      return device;
+    } catch (error) {
+      if (requestRevision === this.#profileMutationRevision) await this.probeDevice();
+      throw error;
     }
   };
 
-  restore = async (signal?: AbortSignal) => {
-    if (this.#attempted || this.#handle || this.#state.pending || !microLabModule.getSnapshot()) return;
+  refreshProfile = async (signal?: AbortSignal) => {
+    const device = await this.probeDevice(signal);
+    if (!signal?.aborted && device && microLabModule.getSnapshot()) {
+      await this.restore(signal, device);
+    }
+  };
+
+  restore = async (signal?: AbortSignal, profileStatus?: MicroLabDeviceStatusResource | null) => {
+    if (!this.client.resumeTarget?.()) return;
+    const device = profileStatus ?? this.#state.device ?? await this.probeDevice(signal);
+    if (signal?.aborted || !microLabModule.getSnapshot()) return;
+    if (this.#attempted || this.#handle || this.#state.pending) return;
+    const autoSignIn = device?.preferences?.auto_sign_in ?? true;
     this.#attempted = true;
     const revision = ++this.#revision;
     const resume = this.#resume;
     this.#publish({ ...this.#state, account: null, pending: "check", error: null });
-    void this.probeDevice(signal);
+    if (!autoSignIn) {
+      await resume.forget(true);
+      if (this.#resume === resume) this.#resume = new MicroLabResume(this.client.resumeTarget?.());
+      if (revision === this.#revision && !signal?.aborted) {
+        this.#publish({ ...this.#state, account: null, pending: null, error: null });
+      }
+      return;
+    }
     const saved = await resume.read();
     if (signal?.aborted) {
       this.#attempted = false;
@@ -597,6 +675,10 @@ class AccountSession {
           if (!(error instanceof ControlRoomApiError) || error.status !== 401 ||
               error.code !== "microlab_session_invalid") throw error;
         }
+      }
+      if (!saved && !autoSignIn) {
+        this.#publish({ ...this.#state, account: null, pending: null, error: null });
+        return;
       }
       const account = signal
         ? await this.client.deviceLogin({ signal })
@@ -642,21 +724,16 @@ class AccountSession {
         options?.rememberOnHost !== undefined && canPersistOnHost
           ? await this.client.signIn(token, { rememberOnHost: options.rememberOnHost })
           : await this.client.signIn(token);
-      if (revision !== this.#revision) {
-        void this.client.signOut(result.session_handle).catch(() => undefined);
-        return;
-      }
+      if (revision !== this.#revision) return;
       // An explicit switch of account supersedes the last window's login.
       await this.#resume.forget(true);
-      if (revision !== this.#revision) {
-        void this.client.signOut(result.session_handle).catch(() => undefined);
-        return;
-      }
+      if (revision !== this.#revision) return;
       this.#resume = new MicroLabResume(this.client.resumeTarget?.());
       const savedFlag =
         result.host_token_saved ??
         (canPersistOnHost && options?.rememberOnHost ? true : this.#state.hostTokenSaved);
       this.#accept(result.session_handle, { ...result, host_token_saved: savedFlag });
+      await this.probeDevice();
     } catch (error) {
       if (isAbortError(error)) {
         if (revision === this.#revision) {
@@ -674,12 +751,7 @@ class AccountSession {
     this.#publish({ ...this.#state, account: null, pending: "login", error: null });
     try {
       const result = await this.client.deviceLogin({ explicit: true });
-      if (revision !== this.#revision || !microLabModule.getSnapshot()) {
-        if (result?.session_handle) {
-          void this.client.signOut(result.session_handle).catch(() => undefined);
-        }
-        return;
-      }
+      if (revision !== this.#revision || !microLabModule.getSnapshot()) return;
       if (!result) {
         this.#publish({
           ...this.#state,
@@ -698,6 +770,7 @@ class AccountSession {
         ...result,
         host_token_saved: result.host_token_saved ?? true,
       });
+      await this.probeDevice();
     } catch (error) {
       if (isAbortError(error)) {
         if (revision === this.#revision) this.#publish({ ...this.#state, pending: null });
@@ -716,7 +789,10 @@ class AccountSession {
       const revision = this.#revision;
       try {
         await this.client.signOut(handle, { forgetHost: true });
-        if (revision === this.#revision) this.#clear(null, null, false, false);
+        if (revision === this.#revision) {
+          this.#clear(null, null, false, false);
+          await this.probeDevice();
+        }
       } catch {
         if (revision === this.#revision) {
           this.#clear(
@@ -742,6 +818,7 @@ class AccountSession {
           ? { ...this.#state.device, host_token_saved: false, can_resume: false }
           : null,
       });
+      await this.probeDevice();
     } catch {
       if (revision === this.#revision) {
         this.#publish({
@@ -1004,6 +1081,11 @@ class AccountSession {
   };
 
   check = () => this.#read("check");
+
+  activate = () => {
+    if (this.#handle) void this.check();
+    else void this.restore();
+  };
   refreshWorkspace = () => this.#read("workspace");
   refreshActivity = async () => {
     clearTimeout(this.#retryTimer);
@@ -1138,6 +1220,12 @@ class AccountSession {
       }
       if (revision !== this.#revision) return;
       const message = failureMessage(error, operation);
+      if (error instanceof ControlRoomApiError && error.code === "microlab_module_disabled") {
+        await this.probeDevice();
+        if (revision !== this.#revision) return;
+        this.#publish({ ...this.#state, account, pending: null, error: null, paused: true, connectionHealth: "paused" });
+        return;
+      }
       // A Fullmag bearer rejection happens before the MicroLab route runs.
       if (error instanceof ControlRoomApiError && error.code !== "unauthorized" &&
           [401, 403, 409].includes(error.status)) {
@@ -1191,7 +1279,10 @@ class AccountSession {
       } else {
         await this.client.signOut(handle);
       }
-      if (revision === this.#revision) this.#clear(null, null, false, !forgetHost);
+      if (revision === this.#revision) {
+        this.#clear(null, null, false, !forgetHost);
+        await this.probeDevice();
+      }
     } catch {
       if (revision === this.#revision) {
         this.#clear(
@@ -1216,27 +1307,41 @@ function forClient(client: MicroLabClient) {
   return session;
 }
 
-export function useMicroLabSession(client: MicroLabClient) {
-  const session = forClient(client);
+export function getMicroLabSessionHandle(client: MicroLabClient | undefined): string | null {
+  if (!client) return null;
+  return sessions.get(client)?.sessionHandle() ?? null;
+}
+
+const noopSubscribe = () => () => {};
+const signedOutSnapshot = () => signedOut;
+
+export function useMicroLabSession(client: MicroLabClient | undefined) {
+  const session = client ? forClient(client) : null;
   const enabled = useMicroLabEnabled();
-  const state = useSyncExternalStore(session.subscribe, session.snapshot, () => signedOut);
+  const state = useSyncExternalStore(
+    session ? session.subscribe : noopSubscribe,
+    session ? session.snapshot : signedOutSnapshot,
+    signedOutSnapshot,
+  );
   useEffect(() => {
-    if (!enabled) return;
+    if (!session) return;
     const controller = new AbortController();
     void session.probeDevice(controller.signal);
-    void session.check();
+    if (enabled) session.activate();
     return () => controller.abort();
   }, [enabled, session]);
   return {
     ...state,
-    signIn: session.signIn,
-    resumeWithHostToken: session.resumeWithHostToken,
-    forgetHostToken: session.forgetHostToken,
-    check: session.check,
-    signOut: session.signOut,
-    setPaused: session.setPaused,
-    togglePaused: session.togglePaused,
-    reconnectNow: session.reconnectNow,
+    signIn: session ? session.signIn : async () => { throw new Error("MicroLab unavailable"); },
+    resumeWithHostToken: session ? session.resumeWithHostToken : async () => false,
+    forgetHostToken: session ? session.forgetHostToken : async () => {},
+    updateProfilePreferences: session ? session.updateProfilePreferences : async () => {},
+    refreshDevice: session ? session.probeDevice : async () => {},
+    check: session ? session.check : async () => {},
+    signOut: session ? session.signOut : async () => {},
+    setPaused: session ? session.setPaused : () => {},
+    togglePaused: session ? session.togglePaused : () => {},
+    reconnectNow: session ? session.reconnectNow : () => {},
   };
 }
 
@@ -1274,19 +1379,25 @@ export function useMicroLabWorkspace(client: MicroLabClient) {
 // The outer shell survives Home, local sessions and remote tab switches.
 // Revalidate the handle on this local API before restoring any workers.
 export function useRestoreMicroLab(client: MicroLabClient | undefined) {
-  const enabled = useMicroLabEnabled();
   useEffect(() => {
-    if (!enabled || !client?.resumeTarget?.()) return;
+    if (!client?.resumeTarget?.()) return;
     const session = forClient(client);
     const controller = new AbortController();
-    void session.restore(controller.signal);
-    const onOnline = () => {
-      void session.restore();
+    const refresh = () => {
+      if (document.visibilityState === "hidden") return;
+      void session.refreshProfile(controller.signal);
     };
-    window.addEventListener("online", onOnline);
+    refresh();
+    const timer = window.setInterval(refresh, 15_000);
+    window.addEventListener("online", refresh);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
     return () => {
       controller.abort();
-      window.removeEventListener("online", onOnline);
+      window.clearInterval(timer);
+      window.removeEventListener("online", refresh);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
     };
-  }, [enabled, client]);
+  }, [client]);
 }

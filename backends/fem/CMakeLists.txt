@@ -181,6 +181,7 @@ set(FEM_SOURCES
     cpu/mfem/interactions/zeeman_uniform_field.cpp
     cpu/mfem/integrators/adaptive_dt.cpp
     cpu/mfem/integrators/heun.cpp
+    cpu/mfem/integrators/llb_integrator.cpp
     cpu/mfem/integrators/llg_rhs.cpp
     cpu/mfem/integrators/rk_explicit.cpp
     cpu/mfem/integrators/rk_explicit_step.cpp
@@ -386,6 +387,7 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/integrators/rk/rk45_stage_sequence.cu
             gpu/cuda/integrators/rk/rk_final_refresh.cu
             gpu/cuda/integrators/rk/rk_local_fields.cu
+            gpu/cuda/integrators/rk/rk_llb_fp64.cu
             gpu/cuda/integrators/rk/rk_llg_rhs_dispatch.cu
             gpu/cuda/integrators/rk/rk_magnetization_reductions.cu
             gpu/cuda/integrators/rk/rk_magnetoelastic_field.cu
@@ -2231,6 +2233,42 @@ target_include_directories(fem_curvilinear_dmi_contract PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 add_test(NAME fem_curvilinear_dmi_contract COMMAND fem_curvilinear_dmi_contract)
+
+add_executable(fem_exchange_vdw_contract tests/exchange_vdw_contract.cpp)
+target_link_libraries(fem_exchange_vdw_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_exchange_vdw_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_exchange_vdw_contract PRIVATE mfem)
+    endif()
+endif()
+if(FULLMAG_ENABLE_CUDA)
+    target_link_libraries(fem_exchange_vdw_contract PRIVATE CUDA::cudart)
+endif()
+target_include_directories(fem_exchange_vdw_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+add_test(NAME fem_exchange_vdw_contract COMMAND fem_exchange_vdw_contract)
+
+add_executable(fem_llb_cuda_contract tests/llb_cuda_contract.cpp)
+target_link_libraries(fem_llb_cuda_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_llb_cuda_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_llb_cuda_contract PRIVATE mfem)
+    endif()
+endif()
+if(FULLMAG_ENABLE_CUDA)
+    target_link_libraries(fem_llb_cuda_contract PRIVATE CUDA::cudart)
+endif()
+target_include_directories(fem_llb_cuda_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+add_test(NAME fem_llb_cuda_contract COMMAND fem_llb_cuda_contract)
 
 if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA)
     add_executable(fem_cuda_csr_dmi_prism_contract tests/cuda_csr_dmi_prism_contract.cpp)

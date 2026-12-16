@@ -37,6 +37,7 @@ interactions/index
 
 conventions
 geometry-and-materials
+curvilinear-geometries
 ```
 
 ## Explore the physics library
@@ -55,6 +56,7 @@ Shared definitions used by every interaction and numerical backend:
 - {doc}`foundations/llg-equation` — Landau–Lifshitz–Gilbert dynamics and overdamped relaxation.
 - {doc}`foundations/boundary-conditions` — exchange, DMI, periodic, airbox, and mechanical boundaries.
 - {doc}`foundations/observables` — fields, scalars, table output, and materialisation rules.
+- {doc}`curvilinear-geometries` — moving Darboux frame, surface-normal PMA, curvilinear Form A interfacial DMI, FDM Bond-Moriya + T0+ cut-cell, conformal FEM quadrature CSR, and four-tier normal pipeline.
 :::
 
 :::{dropdown} Interactions

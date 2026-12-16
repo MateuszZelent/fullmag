@@ -50,6 +50,7 @@ import {
 import { buildElasticAndMagnetoelasticSection } from "./materialElasticSection";
 import { MaterialLibraryPickerDialog } from "./MaterialLibraryPickerDialog";
 import { computePendingPhysicsActivations } from "./materialPhysicsAutoActivation";
+import { buildMaterialVdwExchangeAndCurieRows } from "./materialVdwExchangeRows";
 import {
   classifyUniaxialAnisotropyRegime,
   computeExchangeLengthMeters,
@@ -464,6 +465,7 @@ export function buildMaterialSpecSections({
           validate: (v, d) =>
             d.aexSet && v < 0 ? "Aex must be non-negative." : null,
         },
+        ...buildMaterialVdwExchangeAndCurieRows(),
         {
           type: "readonly",
           label: "Magnetostatic exchange length",

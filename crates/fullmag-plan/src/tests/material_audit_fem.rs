@@ -168,8 +168,7 @@ fn set_stable_fem_test_timestep(problem: &mut ProblemIR) {
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut problem.study else {
         panic!("absorber regression uses a time-evolution study");
     };
-    let fullmag_ir::DynamicsIR::Llg { fixed_timestep, .. } = dynamics;
-    *fixed_timestep = Some(1e-15);
+    *dynamics.fixed_timestep_mut() = Some(1e-15);
 }
 
 fn conformal_absorber_problem(
