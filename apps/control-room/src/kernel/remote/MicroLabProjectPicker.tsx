@@ -7,7 +7,11 @@ import { Button } from "@/shared/ui/Button";
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from "@/shared/ui/Command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/shared/ui/Popover";
 
-import { matches, type Catalog } from "./microLabActivity";
+import type { MicroLabQueueReply } from "@/kernel/api/apiTypes";
+
+import { matches } from "./microLabSearch";
+
+type Catalog = Extract<MicroLabQueueReply, { operation: "catalog" }>;
 
 export function MicroLabProjectPicker({ projects, value, select, id }: {
   projects: Catalog["projects"];

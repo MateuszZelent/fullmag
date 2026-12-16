@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 import type {
-  ComputeStageRoutingCatalog,
   CreateHybridRunRequest,
   CreateReservationRequest,
   HybridExecutionPlan,
@@ -27,43 +26,16 @@ import {
 } from "@/kernel/layout/compute-engine/computeEngineModel";
 import { toast } from "@/shared/ui/toastStore";
 
+import {
+  DEFAULT_SNAPSHOT,
+  getStoreEntry,
+  isEngineRunActive,
+  updateStoreEntry,
+} from "./computeEngineStore";
+
 export interface UseRemoteEngineOptions {
   readonly enabled?: boolean;
   readonly pollActive?: boolean;
-}
-
-interface RemoteEngineStoreSnapshot {
-  readonly catalog: ComputeStageRoutingCatalog;
-  readonly state: RemoteEngineStateResource | null;
-}
-
-interface RemoteEngineStoreEntry {
-  snapshot: RemoteEngineStoreSnapshot;
-  listeners: Set<() => void>;
-}
-
-const DEFAULT_SNAPSHOT: RemoteEngineStoreSnapshot = {
-  catalog: FALLBACK_STAGE_CATALOG,
-  state: null,
-};
-
-const remoteEngineStoreByApi = new WeakMap<object, RemoteEngineStoreEntry>();
-
-function getStoreEntry(api: object): RemoteEngineStoreEntry {
-  let entry = remoteEngineStoreByApi.get(api);
-  if (!entry) {
-    entry = { snapshot: DEFAULT_SNAPSHOT, listeners: new Set() };
-    remoteEngineStoreByApi.set(api, entry);
-  }
-  return entry;
-}
-
-function updateStoreEntry(api: object, patch: Partial<RemoteEngineStoreSnapshot>): void {
-  const entry = getStoreEntry(api);
-  entry.snapshot = { ...entry.snapshot, ...patch };
-  for (const listener of entry.listeners) {
-    listener();
-  }
 }
 
 export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
@@ -92,7 +64,8 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     () => DEFAULT_SNAPSHOT,
   );
 
-  const { catalog, state } = storeSnapshot;
+  const { catalog, state, receivedAt, loadError } = microLabEnabled && storeSnapshot.handle === sessionHandle
+    ? storeSnapshot : DEFAULT_SNAPSHOT;
   const [plan, setPlan] = useState<HybridExecutionPlan | null>(null);
   const [activeRunDetail, setActiveRunDetail] = useState<HybridRunDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -102,76 +75,70 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
   const fetchSnapshot = useCallback(
     async (signal?: AbortSignal) => {
       if (!remoteEngineApi || !microLabEnabled) return;
+      const entry = getStoreEntry(remoteEngineApi);
+      const version = entry.version;
       try {
         const [cat, st] = await Promise.all([
-          remoteEngineApi.catalog(signal).catch(() => FALLBACK_STAGE_CATALOG),
+          version > 0 ? entry.snapshot.catalog : remoteEngineApi.catalog(signal).catch(() => FALLBACK_STAGE_CATALOG),
           remoteEngineApi.state(sessionHandle ?? undefined, signal),
         ]);
-        if (signal?.aborted) return;
-        updateStoreEntry(remoteEngineApi, { catalog: cat, state: st });
-        setError(null);
+        if (signal?.aborted || version !== entry.version || getMicroLabSessionHandle(microLabApi) !== sessionHandle) return;
+        updateStoreEntry(remoteEngineApi, { handle: sessionHandle, catalog: cat, state: st });
       } catch (cause) {
-        if (signal?.aborted) return;
-        setError(
-          cause instanceof Error
+        if (signal?.aborted || version !== entry.version || getMicroLabSessionHandle(microLabApi) !== sessionHandle) return;
+        updateStoreEntry(remoteEngineApi, {
+          ...(entry.snapshot.handle === sessionHandle ? {} : DEFAULT_SNAPSHOT),
+          handle: sessionHandle,
+          loadError: cause instanceof Error
             ? cause.message
             : "Unable to load Compute Engine state from local Fullmag host.",
-        );
-      } finally {
-        if (!signal?.aborted) setLoading(false);
+        });
       }
     },
-    [remoteEngineApi, microLabEnabled, sessionHandle],
+    [remoteEngineApi, microLabApi, microLabEnabled, sessionHandle],
   );
 
   const refresh = useCallback(
     async (signal?: AbortSignal) => {
       if (!remoteEngineApi || !microLabEnabled) return;
       setLoading(true);
-      await fetchSnapshot(signal);
+      setError(null);
+      try {
+        await fetchSnapshot(signal);
+      } finally {
+        setLoading(false);
+      }
     },
     [remoteEngineApi, microLabEnabled, fetchSnapshot],
   );
 
   useEffect(() => {
-    // Strict MicroLab opt-in: never contact /v2/platform/microlab/remote-engine/*
-    // while Enable MicroLab is turned off.
     if (!enabled || !microLabEnabled || !remoteEngineApi) return;
     const controller = new AbortController();
-    Promise.all([
-      remoteEngineApi.catalog(controller.signal).catch(() => FALLBACK_STAGE_CATALOG),
-      remoteEngineApi.state(sessionHandle ?? undefined, controller.signal),
-    ])
-      .then(([cat, st]) => {
-        if (controller.signal.aborted) return;
-        updateStoreEntry(remoteEngineApi, { catalog: cat, state: st });
-        setError(null);
-      })
-      .catch((cause) => {
-        if (controller.signal.aborted) return;
-        setError(
-          cause instanceof Error
-            ? cause.message
-            : "Unable to load Compute Engine state from local Fullmag host.",
-        );
-      });
+    void fetchSnapshot(controller.signal);
     return () => controller.abort();
-  }, [enabled, remoteEngineApi, sessionHandle, microLabSession.account?.username, microLabEnabled]);
+  }, [enabled, remoteEngineApi, microLabEnabled, fetchSnapshot]);
 
   // Refresh active reservations or hybrid runs while they are in flight.
   const hasLiveActivity = Boolean(
     microLabEnabled &&
-      (state?.reservations.some((r) => r.status === "provisioning" || r.status === "busy") ||
-        state?.runs.some((r) => r.status === "running")),
+      (state?.reservations.some((r) => ["provisioning", "busy", "releasing", "ready", "detached"].includes(r.status)) ||
+        state?.runs.some((r) => isEngineRunActive(r.status))),
   );
 
   useEffect(() => {
     if (!enabled || !microLabEnabled || !pollActive || !hasLiveActivity) return;
-    const id = window.setInterval(() => {
-      void refresh();
-    }, 3_500);
-    return () => window.clearInterval(id);
-  }, [enabled, microLabEnabled, pollActive, hasLiveActivity, refresh]);
+    const controller = new AbortController();
+    let timer: number;
+    const schedule = () => {
+      timer = window.setTimeout(async () => {
+        await fetchSnapshot(controller.signal);
+        if (!controller.signal.aborted) schedule();
+      }, 3_500);
+    };
+    schedule();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [enabled, microLabEnabled, pollActive, hasLiveActivity, fetchSnapshot]);
 
   const updatePolicy = useCallback(
     async (policy: RemoteEnginePolicy): Promise<RemoteEngineStateResource | null> => {
@@ -180,7 +147,8 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
       setError(null);
       try {
         const next = await remoteEngineApi.updatePolicy(policy, sessionHandle ?? undefined);
-        updateStoreEntry(remoteEngineApi, { state: next });
+        if (getMicroLabSessionHandle(microLabApi) !== sessionHandle) return null;
+        updateStoreEntry(remoteEngineApi, { handle: sessionHandle, state: next });
         return next;
       } catch (cause) {
         const msg = cause instanceof Error ? cause.message : "Failed to save Compute Engine policy.";
@@ -191,7 +159,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
         setBusyAction(null);
       }
     },
-    [remoteEngineApi, sessionHandle],
+    [remoteEngineApi, microLabApi, sessionHandle],
   );
 
   const createReservation = useCallback(
@@ -242,7 +210,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
         if (req.action === "release") {
           toast.info(
             `Released PCSS reservation "${updated.name}"`,
-            "Slurm allocation cancelled — grant billing stopped.",
+            "MicroLab confirmed that the task is no longer active.",
           );
         } else if (req.action === "attach") {
           toast.success(`Attached "${updated.name}" to workspace`);
@@ -340,6 +308,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     hostTokenSaved:
       microLabSession.hostTokenSaved || Boolean(state?.auth_preflight.host_token_saved),
     sessionHandle,
+    receivedAt,
     catalog,
     state,
     policy: effectivePolicy,
@@ -351,7 +320,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     activeRunDetail,
     loading,
     busyAction,
-    error,
+    error: error ?? loadError,
     refresh,
     updatePolicy,
     createReservation,

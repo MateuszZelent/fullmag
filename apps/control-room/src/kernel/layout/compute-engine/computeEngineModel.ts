@@ -8,7 +8,6 @@ import type {
   MicroLabRequestedDevice,
   RemoteEnginePolicy,
   StageFamilyId,
-  TransferMode,
 } from "@/kernel/api/apiTypes";
 
 export interface ReservedDurationPreset {
@@ -206,7 +205,7 @@ export interface StudyDagStageItem {
   readonly label: string;
   readonly stage_kind: string;
   readonly enabled: boolean;
-  readonly isSample?: boolean;
+  readonly grouped: boolean;
 }
 
 const PIPELINE_CONFIG_KIND_SET = new Set(
@@ -241,56 +240,89 @@ function normalizeStageKindForUi(raw: string): string {
   }
 }
 
-export const SAMPLE_STUDY_DAG: readonly StudyDagStageItem[] = [
-  { stage_id: "stage-mesh", label: "Shared-Domain FEM Mesh", stage_kind: "mesh", enabled: true, isSample: true },
-  { stage_id: "stage-relax", label: "Ground-State Relax", stage_kind: "relax", enabled: true, isSample: true },
-  { stage_id: "stage-run", label: "RF Pulse Dynamics", stage_kind: "run", enabled: true, isSample: true },
-  { stage_id: "stage-eigen", label: "Eigenmodes (B_ext sweep)", stage_kind: "eigenmodes", enabled: true, isSample: true },
-  { stage_id: "stage-fft", label: "Response FFT", stage_kind: "fft_response", enabled: true, isSample: true },
-];
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
+}
 
+/** Match the committed SceneDocument, including legacy flat studies. */
 export function extractStudyDagStages(scene: unknown): readonly StudyDagStageItem[] {
-  if (!scene || typeof scene !== "object") return SAMPLE_STUDY_DAG;
-  const record = scene as Record<string, unknown>;
-  const pipeline = record.study_pipeline as Record<string, unknown> | undefined;
-  const nodes = Array.isArray(pipeline?.nodes) ? pipeline.nodes : [];
+  const root = record(scene);
+  const study = record(root.study ?? record(root.scene).study ?? root);
+  const pipeline = record(study.study_pipeline);
   const extracted: StudyDagStageItem[] = [];
-
-  const visit = (list: unknown[]) => {
-    for (const item of list) {
-      if (!item || typeof item !== "object") continue;
-      const node = item as Record<string, unknown>;
-      if (Array.isArray(node.children)) {
-        visit(node.children);
-        continue;
+  const visit = (nodes: unknown[], flat: boolean, grouped: boolean) => {
+    nodes.forEach((value, index) => {
+      const stage = record(value);
+      if (stage.enabled === false) return;
+      if (Array.isArray(stage.children)) {
+        visit(stage.children, false, true);
+        return;
       }
-      const rawKind =
-        typeof node.stage_kind === "string"
-          ? node.stage_kind
-          : typeof node.macro_kind === "string"
-            ? node.macro_kind
-            : null;
-      if (!rawKind) continue;
-      const norm = normalizeStageKindForUi(rawKind);
-      if (PIPELINE_CONFIG_KIND_SET.has(norm)) continue;
-      const id =
-        typeof node.id === "string" && node.id.trim()
-          ? node.id.trim()
-          : `stage-${extracted.length + 1}`;
-      const label =
-        typeof node.label === "string" && node.label.trim()
-          ? node.label.trim()
-          : norm;
+      const rawKind = flat ? stage.kind : stage.stage_kind ?? stage.macro_kind;
+      if (typeof rawKind !== "string") return;
+      const kind = normalizeStageKindForUi(rawKind);
+      if (PIPELINE_CONFIG_KIND_SET.has(kind)) return;
+      const id = flat ? stage.stage_id : stage.id;
       extracted.push({
-        stage_id: id,
-        label,
-        stage_kind: norm,
-        enabled: node.enabled !== false,
+        stage_id: typeof id === "string" && id.trim() ? id : "scene-stage-" + index,
+        label: typeof stage.label === "string" && stage.label.trim()
+          ? stage.label.trim()
+          : kind.replaceAll("_", " "),
+        stage_kind: kind,
+        enabled: true,
+        grouped,
       });
-    }
+    });
   };
-  visit(nodes);
-  return extracted.length > 0 ? extracted : SAMPLE_STUDY_DAG;
+  if (Array.isArray(pipeline.nodes)) visit(pipeline.nodes, false, false);
+  else if (Array.isArray(study.stages)) visit(study.stages, true, false);
+  return extracted;
+}
+
+export type ComputeMode = "local" | "pcss" | "hybrid";
+export type RemoteTarget = Exclude<EngineTarget, "local">;
+
+export function forSession(policy: RemoteEnginePolicy, sessionId?: string): RemoteEnginePolicy {
+  if (!policy.stage_override_session_id || policy.stage_override_session_id === sessionId) return policy;
+  return { ...policy, stage_override_session_id: undefined, stage_overrides: {} };
+}
+
+export function studyTargets(policy: RemoteEnginePolicy, stages: readonly StudyDagStageItem[]): EngineTarget[] {
+  return stages.map((s) => resolveEffectiveTarget(policy, s.stage_id, s.stage_kind).target);
+}
+
+export function studyMode(policy: RemoteEnginePolicy, stages: readonly StudyDagStageItem[]): ComputeMode {
+  const targets = stages.length ? studyTargets(policy, stages) : [policy.default_target];
+  if (targets.every((target) => target === "local")) return "local";
+  if (targets.some((target) => target === "local")) return "hybrid";
+  return "pcss";
+}
+
+export function canSplitStudy(stages: readonly StudyDagStageItem[]): boolean {
+  return stages.length >= 2 && stages.every((s) => !s.grouped && ["relax", "run"].includes(s.stage_kind));
+}
+
+export function setStudyRouting(
+  policy: RemoteEnginePolicy,
+  mode: ComputeMode,
+  remote: RemoteTarget,
+  stages: readonly StudyDagStageItem[],
+  sessionId?: string,
+  localStages?: ReadonlySet<string>,
+): RemoteEnginePolicy {
+  const target = mode === "pcss" ? remote : "local";
+  const hybrid = mode === "hybrid";
+  const local = localStages ?? new Set(stages.slice(0, 1).map((s) => s.stage_id));
+  return {
+    ...policy,
+    default_target: target,
+    stage_kind_routes: Object.fromEntries(Object.keys(policy.stage_kind_routes).map((kind) => [kind, target])),
+    stage_override_session_id: hybrid ? sessionId : undefined,
+    stage_overrides: hybrid ? Object.fromEntries(
+      stages.map((s) => [s.stage_id, local.has(s.stage_id) ? "local" : remote]),
+    ) : {},
+    transfer_mode: "full_mirror",
+  };
 }
 
 export function resolveEffectiveTarget(
@@ -305,57 +337,16 @@ export function resolveEffectiveTarget(
 }
 
 export function describeHandoff(
-  fromTarget: EngineTarget,
-  toTarget: EngineTarget,
-  fromKind: string,
-  transferMode: TransferMode,
-): {
-  readonly direction: HandoffDirection;
-  readonly label: string;
-  readonly zeroBounce: boolean;
-} {
-  if (fromTarget === "local" && toTarget === "local") {
-    return { direction: "local_to_local", label: "Local RAM / storage (0 B net)", zeroBounce: true };
+  from: EngineTarget, to: EngineTarget,
+): { direction: HandoffDirection; label: string; zeroBounce: boolean } {
+  if (from === "local" && to === "local") {
+    return { direction: "local_to_local", label: "Local files", zeroBounce: true };
   }
-  if (fromTarget === "local" && toTarget !== "local") {
-    if (fromKind === "mesh") {
-      return {
-        direction: "local_to_remote",
-        label: "SHA-256 delta-sync: exact .msh + node_indexing_sha256 (no remote Gmsh)",
-        zeroBounce: false,
-      };
-    }
-    if (fromKind === "relax") {
-      return {
-        direction: "local_to_remote",
-        label: "SHA-256 delta-sync: FMMRHL01 equilibrium + operator signature",
-        zeroBounce: false,
-      };
-    }
-    return {
-      direction: "local_to_remote",
-      label: "SHA-256 delta-sync upload to PCSS",
-      zeroBounce: false,
-    };
-  }
-  if (fromTarget === "pcss_reserved" && toTarget === "pcss_reserved") {
-    return {
-      direction: "remote_to_remote_same_worker",
-      label: "0 B home bounce (in-place on warm Reserved worker)",
-      zeroBounce: true,
-    };
-  }
-  if (fromTarget !== "local" && toTarget !== "local") {
-    return {
-      direction: "remote_to_remote_lustre_cas",
-      label: "0 B home bounce (PCSS Lustre Scratch CAS)",
-      zeroBounce: true,
-    };
-  }
+  if (from === "local") return { direction: "local_to_remote", label: "Verified upload", zeroBounce: false };
+  if (to === "local") return { direction: "remote_to_local", label: "Verified local copy", zeroBounce: false };
   return {
-    direction: "remote_to_local",
-    label: `PCSS → Local (${transferMode}) to <project>/runs/`,
-    zeroBounce: false,
+    direction: from === "pcss_reserved" && to === from ? "remote_to_remote_same_worker" : "remote_to_remote_via_local",
+    label: "Verified local copy between executions", zeroBounce: false,
   };
 }
 
@@ -363,6 +354,7 @@ export function validateGpuPartitionChoice(
   device: MicroLabRequestedDevice,
   partition: MicroLabPoolPartition,
 ): string | null {
+  if (device === "cpu" && partition === "proxima") return "Select standard or proxima-cpu to use CPU only.";
   if (device === "gpu" && partition !== "proxima") {
     return "Forced GPU execution requires the 'proxima' GPU partition. CPU-only partitions cannot silently satisfy GPU requests.";
   }
@@ -423,7 +415,7 @@ export function summarizeActiveComputeChip(
       tone: "local",
     };
   }
-  const targets = Object.values(policy.stage_kind_routes);
+  const targets = [...Object.values(policy.stage_kind_routes), ...Object.values(policy.stage_overrides)];
   const remoteCount = targets.filter((t) => t !== "local").length;
   const localCount = targets.filter((t) => t === "local").length;
   if (remoteCount === 0) {

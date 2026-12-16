@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  canSplitStudy,
+  forSession,
+  setStudyRouting,
+  studyMode,
+  studyTargets,
   applyGroupRouting,
   applyRoutingPreset,
   createDefaultRemoteEnginePolicy,
@@ -75,18 +80,31 @@ describe("computeEngineModel", () => {
     expect(formatMinutesAsLabel(10080)).toBe("7d (168:00:00)");
   });
 
-  it("computes zero-home-bounce handoffs between consecutive PCSS stages", () => {
-    const meshToRemote = describeHandoff("local", "pcss_reserved", "mesh", "smart_sync");
-    expect(meshToRemote.direction).toBe("local_to_remote");
-    expect(meshToRemote.label).toContain("node_indexing_sha256");
+  it("describes the real local mirror on each remote boundary", () => {
+    expect(describeHandoff("local", "pcss_reserved").direction).toBe("local_to_remote");
+    expect(describeHandoff("pcss_reserved", "pcss_reserved").zeroBounce).toBe(false);
+    expect(describeHandoff("pcss_reserved", "pcss_per_compute").direction).toBe("remote_to_remote_via_local");
+    expect(describeHandoff("pcss_per_compute", "local").label).toMatch(/local/i);
+  });
 
-    const warmToWarm = describeHandoff("pcss_reserved", "pcss_reserved", "run", "smart_sync");
-    expect(warmToWarm.zeroBounce).toBe(true);
-    expect(warmToWarm.direction).toBe("remote_to_remote_same_worker");
-
-    const remoteToPool = describeHandoff("pcss_reserved", "pcss_per_compute", "run", "smart_sync");
-    expect(remoteToPool.zeroBounce).toBe(true);
-    expect(remoteToPool.direction).toBe("remote_to_remote_lustre_cas");
+  it("routes actual enabled stages only and scopes hybrid overrides to one study", () => {
+    const stages = extractStudyDagStages({ study: { study_pipeline: { nodes: [
+      { id: "one", stage_kind: "relax", label: "Initial" },
+      { id: "off", enabled: false, stage_kind: "eigenmodes" },
+      { id: "two", stage_kind: "run", label: "Dynamics" },
+    ] } } });
+    expect(canSplitStudy(stages)).toBe(true);
+    const policy = setStudyRouting(createDefaultRemoteEnginePolicy(), "hybrid", "pcss_per_compute", stages, "session-A");
+    expect(studyMode(policy, stages)).toBe("hybrid");
+    expect(studyTargets(policy, stages)).toEqual(["local", "pcss_per_compute"]);
+    expect(studyMode(forSession(policy, "session-B"), stages)).toBe("local");
+    expect(extractStudyDagStages(null)).toEqual([]);
+    const grouped = extractStudyDagStages({ study: { study_pipeline: { nodes: [{ children: [
+      { id: "one", stage_kind: "run" }, { id: "two", stage_kind: "relax" },
+    ] }] } } });
+    expect(canSplitStudy(grouped)).toBe(false);
+    const legacy = extractStudyDagStages({ study: { stages: [{ kind: "relax" }, { kind: "run" }] } });
+    expect(legacy.map(s => s.stage_id)).toEqual(["scene-stage-0", "scene-stage-1"]);
   });
 
   it("extracts compute stages from scene study_pipeline and filters out pipeline input config nodes", () => {

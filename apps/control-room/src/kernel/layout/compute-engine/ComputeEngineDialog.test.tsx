@@ -30,11 +30,15 @@ vi.mock("@/kernel/persistence/ProjectDocumentStatus", () => ({
 }));
 
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
-  useSceneResource: () => ({ data: null }),
+  useSceneResource: () => ({ data: { study: { study_pipeline: { nodes: [
+    { id: "one", stage_kind: "relax", label: "Initial state" },
+    { id: "two", stage_kind: "run", label: "Measurement" },
+    { id: "hidden", enabled: false, stage_kind: "eigenmodes", label: "Disabled stage" },
+  ] } } } }),
 }));
 
 vi.mock("@/kernel/resources/useSessionStatus", () => ({
-  useSessionResourceIdentity: () => null,
+  useSessionResourceIdentity: () => ({ sessionId: "session-1" }),
 }));
 
 vi.mock("@/kernel/resources/useRemoteEngine", () => ({
@@ -57,101 +61,122 @@ describe("ComputeEngineDialog", () => {
     document.body.innerHTML = "";
   });
 
+  const close = vi.fn();
   async function mountDialog() {
+    close.mockClear();
+    mockQueue.mockClear();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
-      root?.render(<ComputeEngineDialog open={true} onOpenChange={vi.fn()} />);
+      root?.render(<ComputeEngineDialog open={true} onOpenChange={close} />);
     });
   }
 
-  it("hides all remote PCSS controls when MicroLab opt-in is disabled", async () => {
+  function setup() {
+    const policy = createDefaultRemoteEnginePolicy(FALLBACK_STAGE_CATALOG);
+    const updatePolicy = vi.fn().mockResolvedValue({});
+    const createReservation = vi.fn().mockResolvedValue({ task_id: 1 });
+    mockQueue.mockResolvedValue({ operation: "catalog", enabled: true,
+      partitions: ["proxima", "standard", "proxima-cpu"], projects: [{ id: 8, name: "Ångström" }] });
     mockRemoteEngine.mockReturnValue({
-      microLabEnabled: false,
-      signedIn: false,
-      username: null,
-      hostTokenSaved: false,
-      sessionHandle: null,
-      catalog: FALLBACK_STAGE_CATALOG,
-      state: null,
-      policy: createDefaultRemoteEnginePolicy(),
-      reservations: [],
-      runs: [],
-      cacheStats: { entries: 0, total_bytes: 0, hit_count: 0, saved_bytes: 0 },
-      canonicalPythonSnippet: "",
-      plan: null,
-      activeRunDetail: null,
-      loading: false,
-      busyAction: null,
-      error: null,
-      refresh: vi.fn(),
-      updatePolicy: vi.fn(),
-      createReservation: vi.fn(),
-      controlReservation: vi.fn(),
-      planDag: vi.fn(),
-      launchRun: vi.fn(),
-      controlRun: vi.fn(),
+      microLabEnabled: true, sessionHandle: "session-handle", signedIn: true,
+      reservations: [], runs: [], updatePolicy, policy, createReservation,
+      state: { policy, auth_preflight: { signed_in: true } },
     });
+    return { policy, updatePolicy, createReservation };
+  }
 
+  const radio = (value: string) => document.querySelector<HTMLInputElement>('input[value="' + value + '"]')!;
+  const button = (text: string) => [...document.querySelectorAll("button")].find(b => b.textContent === text)!;
+
+  it("renders no PCSS configuration or requests when MicroLab is disabled", async () => {
+    setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), microLabEnabled: false, signedIn: false });
     await mountDialog();
-    const text = document.body.textContent ?? "";
-    expect(text).toContain("Local Execution Lane");
-    expect(text).toContain("All 19 compute stage types execute locally");
-    expect(text).not.toContain("2. Resources (30m–7d)");
-    expect(text).not.toContain("Reserve Warm Engine");
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(mockQueue).not.toHaveBeenCalled();
   });
 
-  it("renders all 19 canonical compute stage types, 3 tabs, and Resources 30m-7d tab when signed in", async () => {
-    mockRemoteEngine.mockReturnValue({
-      microLabEnabled: true,
-      signedIn: true,
-      username: "mzelent",
-      hostTokenSaved: true,
-      sessionHandle: "11111111-1111-4111-8111-111111111111",
-      catalog: FALLBACK_STAGE_CATALOG,
-      state: null,
-      policy: createDefaultRemoteEnginePolicy(),
-      reservations: [],
-      runs: [],
-      cacheStats: { entries: 0, total_bytes: 0, hit_count: 0, saved_bytes: 0 },
-      canonicalPythonSnippet: "import fullmag as fm",
-      plan: null,
-      activeRunDetail: null,
-      loading: false,
-      busyAction: null,
-      error: null,
-      refresh: vi.fn(),
-      updatePolicy: vi.fn(),
-      createReservation: vi.fn(),
-      controlReservation: vi.fn(),
-      planDag: vi.fn(),
-      launchRun: vi.fn(),
-      controlRun: vi.fn(),
-    });
-
+  it("shows actual study stages on demand and never chooses the first project", async () => {
+    const { updatePolicy, createReservation } = setup();
     await mountDialog();
-    const text = document.body.textContent ?? "";
-    expect(text).toContain("1. All Stages (19)");
-    expect(text).toContain("2. Resources (30m–7d)");
-    expect(text).toContain("3. Files, .zarr");
-    expect(text).toContain("floquet_stability");
-    expect(text).toContain("antenna_field_solve");
-    expect(text).toContain("nonlinear_auto_oscillator");
-    expect(text).toContain("parameter_sweep");
-    expect(text).toContain("pipeline input / I/O nodes");
+    expect(radio("local").checked).toBe(true);
+    expect(mockQueue).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("Allocation");
+    await act(async () => radio("hybrid").click());
+    expect(document.body.textContent).toContain("Initial state");
+    expect(document.body.textContent).toContain("Measurement");
+    expect(document.body.textContent).not.toContain("Disabled stage");
+    expect(document.body.textContent).toContain("Search projects");
+    expect(button("Apply").disabled).toBe(true);
+    expect(mockQueue).toHaveBeenCalledTimes(1);
+    expect(createReservation).not.toHaveBeenCalled();
+    expect(updatePolicy).not.toHaveBeenCalled();
+    await act(async () => button("Cancel").click());
+    expect(document.body.textContent).toContain("Discard unsaved settings?");
+    expect(close).not.toHaveBeenCalled();
+    await act(async () => button("Keep editing").click());
+    expect(radio("hybrid").checked).toBe(true);
+    await act(async () => button("Cancel").click());
+    await act(async () => button("Discard changes").click());
+    expect(close).toHaveBeenCalledWith(false);
+  });
 
-    // Switch to Tab 2 (Resources 30m-7d) and verify Reserved Engine controls render
-    const tab2 = Array.from(document.body.querySelectorAll('[role="tab"]')).find((el) =>
-      el.textContent?.includes("Resources"),
-    ) as HTMLButtonElement | undefined;
-    expect(tab2).toBeDefined();
+  it("blocks an unavailable saved GPU partition even when the project still exists", async () => {
+    const { policy } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: 8, partition: "proxima" },
+    } });
+    mockQueue.mockResolvedValue({ operation: "catalog", enabled: true,
+      partitions: ["standard"], projects: [{ id: 8, name: "Ångström" }] });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    expect(document.querySelector<HTMLOptionElement>('option[value="proxima"]')?.disabled).toBe(true);
+    expect(button("Apply").disabled).toBe(true);
+    expect(document.body.textContent).toContain("Select an available PCSS partition.");
+  });
+
+  it("preserves a valid saved project and applies CPU settings without allocating", async () => {
+    const { policy, updatePolicy, createReservation } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: 8 },
+    } });
+    await mountDialog();
+    await act(async () => radio("hybrid").click());
+    const select = document.querySelector<HTMLSelectElement>("select")!;
     await act(async () => {
-      tab2?.click();
+      select.value = "standard";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
     });
-    const tab2Text = document.body.textContent ?? "";
-    expect(tab2Text).toContain("PCSS Reserved Engine (Warm Daemon");
-    expect(tab2Text).toContain("Reserve Warm Engine");
-    expect(tab2Text).toContain("PCSS Per-Compute Queue");
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).toHaveBeenCalledWith(expect.objectContaining({
+      stage_override_session_id: "session-1",
+      stage_overrides: { one: "local", two: "pcss_per_compute" },
+      pcss_defaults: expect.objectContaining({ project_id: 8, partition: "standard", requested_device: "cpu" }),
+    }));
+    expect(createReservation).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledWith(false);
+  });
+
+  it("requires an explicit reservation action and submits a UUID only once", async () => {
+    const { policy, createReservation } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: 8 },
+    } });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    await act(async () => document.querySelectorAll<HTMLInputElement>('.fm-ce__toggle input')[1].click());
+    expect(createReservation).not.toHaveBeenCalled();
+    await act(async () => {
+      const reserve = button("Apply & reserve");
+      reserve.click();
+      reserve.click();
+    });
+    expect(createReservation).toHaveBeenCalledTimes(1);
+    expect(createReservation).toHaveBeenCalledWith(expect.objectContaining({
+      request_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+      project_id: 8, workspace_project_id: "session-1", requested_device: "gpu",
+    }));
   });
 });
