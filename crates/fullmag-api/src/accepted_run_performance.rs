@@ -254,23 +254,17 @@ pub(crate) fn revalidate_attempt(
         && resource.stage_index.is_none()
         && resource.attempt_id.is_none()
         && resource.ownership_epoch.is_none();
-    let fenced = SessionStore::open_existing(root).and_then(|store| {
-        let transaction = store
-            .read_transaction()
-            .context("revalidate accepted performance fence")?;
-        Ok((store, transaction))
-    });
-    let (store, transaction) = match fenced {
-        Err(error)
-            if unobserved
-                && error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(AttemptRevalidation::UninitializedStore);
-        }
-        result => result?,
-    };
+    if unobserved
+        && std::fs::symlink_metadata(root)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(AttemptRevalidation::UninitializedStore);
+    }
+    // A missing file *inside* an existing store is not an absent store.
+    let store = SessionStore::open_existing(root)?;
+    let transaction = store
+        .read_transaction()
+        .context("revalidate accepted performance fence")?;
     let catalog = store.read_run_catalog(run_id)?;
     if unobserved && catalog.is_none() {
         return Ok(AttemptRevalidation::Current(transaction));
@@ -1012,9 +1006,23 @@ mod tests {
             assert!(revalidate_attempt(&root, "run", &[], false, body).is_err());
         }
 
+        // An existing directory without a valid lock must still fail closed.
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(revalidate_attempt(&root, "run", &[], false, &empty).is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
         // A pre-existing store can belong to a different run. Keep its
         // read lease through the response, even for an empty observation.
         let store = SessionStore::open(&root).unwrap();
+        let mut other = run_catalog(vec![task_entry(
+            "other",
+            "step",
+            FmsTaskLifecycle::Running,
+            Some("other-attempt"),
+            Some(1),
+        )]);
+        other.run_id = "other".into();
+        store.commit_run_catalog(&other).unwrap();
         let checked = revalidate_attempt(&root, "run", &[], false, &empty).unwrap();
         assert!(matches!(&checked, AttemptRevalidation::Current(_)));
         assert!(store.write_transaction().is_err());
