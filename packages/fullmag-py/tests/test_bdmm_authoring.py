@@ -53,6 +53,8 @@ def test_stripe_example_replays_without_external_magnetization(tmp_path):
     restored, reloaded = load_stage(tmp_path / "export.py", exported)
     original_ir = loaded.stages[0].problem.to_ir(include_geometry_assets=False)
     restored_ir = restored.stages[0].problem.to_ir(include_geometry_assets=False)
+    original_grid = original_ir["backend_policy"]["discretization_hints"]["fdm"]
+    assert restored_ir["backend_policy"]["discretization_hints"]["fdm"] == original_grid
     assert reloaded["operator"] == stage["operator"]
     assert reloaded["k_sampling"] == stage["k_sampling"]
     assert restored_ir["magnets"][0]["initial_magnetization"] == original_ir["magnets"][0]["initial_magnetization"]

@@ -36,11 +36,7 @@ from fullmag.runtime.script_builder.extractors.extract_physics import (
     _text_number,
     _text_value,
 )
-from fullmag.runtime.script_builder.statement_ir import format_number
-
-
-def _py_number(value: float) -> str:
-    return format_number(value, exact=False, context="numeric literal")
+from fullmag.runtime.script_builder.statement_ir import format_compact_roundtrip
 
 
 def _builder_base_problem(loaded: LoadedProblem) -> Problem:
@@ -156,7 +152,7 @@ def _text_k_path(value: object | None) -> str:
             return ""
         label = str(point.get("label") or "")
         rendered_points.append(
-            f"{label}:{','.join(_py_number(float(component)) for component in k_vector)}"
+            f"{label}:{','.join(format_compact_roundtrip(float(component)) for component in k_vector)}"
         )
     rendered_samples = ",".join(str(int(sample)) for sample in samples)
     options = [f"samples={rendered_samples}"]

@@ -450,7 +450,7 @@ def format_number(
     exact: bool = True,
     context: str = "numeric literal",
 ) -> str:
-    """Use a compact literal only when it preserves the original value."""
+    """Format a finite numeric literal using either exact repr or compact ``.12g``."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ValueError(
             f"{context} must be a finite number, got {type(value).__name__}"
@@ -460,13 +460,13 @@ def format_number(
     numeric = float(value)
     if not math.isfinite(numeric):
         raise ValueError(f"{context} must be a finite number, got {value!r}")
-    if not exact:
-        # A rounded wavevector or cell pitch can put an exported Floquet
-        # endpoint outside the first Brillouin zone.
-        compact = format(numeric, ".12g")
-        if float(compact) == numeric:
-            return compact
-    return repr(numeric)
+    return repr(numeric) if exact else format(numeric, ".12g")
+
+
+def format_compact_roundtrip(value: float) -> str:
+    """Keep compact literals such as 0 without rounding lattice data."""
+    compact = format_number(value, exact=False)
+    return compact if float(compact) == value else format_float_roundtrip(value)
 
 
 def format_literal(
@@ -553,6 +553,7 @@ __all__ = [
     "StyleHints",
     "SurfaceKind",
     "UNSET",
+    "format_compact_roundtrip",
     "format_float_roundtrip",
     "format_literal",
     "format_number",

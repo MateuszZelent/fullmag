@@ -63,6 +63,7 @@ from fullmag.runtime.script_builder.domains.runtime_solver import (
     _override_number,
     _override_string,
     _positive_int,
+    _py_lattice_tuple,
     _py_tuple3,
     _python_keyword_args,
     _python_literal,
@@ -2653,7 +2654,7 @@ def _render_stage_k_path_expr(value: str | None) -> str | None:
         return None
 
     rendered_points = ", ".join(
-        f"fm.KPoint({_py_repr(label)}, {_py_tuple3(vector)})"
+        f"fm.KPoint({_py_repr(label)}, {_py_lattice_tuple(vector)})"
         for label, vector in points
     )
     return (
@@ -2680,7 +2681,7 @@ def _render_k_sampling_expr(value: object | None) -> str | None:
         k_vector = payload.get("k_vector")
         if not isinstance(k_vector, (list, tuple)) or len(k_vector) != 3:
             return None
-        return _py_tuple3(k_vector)
+        return _py_lattice_tuple(k_vector)
     if payload.get("kind") == "path":
         points = payload.get("points")
         samples = payload.get("samples_per_segment")
@@ -2694,7 +2695,7 @@ def _render_k_sampling_expr(value: object | None) -> str | None:
             if not isinstance(k_vector, (list, tuple)) or len(k_vector) != 3:
                 return None
             rendered_points.append(
-                f"fm.KPoint({_py_literal(point.get('label'))}, {_py_tuple3(k_vector)})"
+                f"fm.KPoint({_py_literal(point.get('label'))}, {_py_lattice_tuple(k_vector)})"
             )
         args = [
             f"points=[{', '.join(rendered_points)}]",
