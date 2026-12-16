@@ -97,7 +97,7 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("build-linux:", content)
         self.assertEqual(yaml.safe_load(content)["jobs"]["build-linux"]["runs-on"], "ubuntu-22.04")
         self.assertIn("build-windows:", content)
-        self.assertIn("runs-on: windows-latest", content)
+        self.assertEqual(yaml.safe_load(content)["jobs"]["build-windows"]["runs-on"], "windows-2022")
         self.assertIn("publish-release:", content)
 
     def test_workflow_builds_the_complete_runtime_and_static_frontend(self) -> None:

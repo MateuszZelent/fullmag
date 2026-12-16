@@ -1,0 +1,150 @@
+"""Connect the hosted native build to Cargo and stage only runtime libraries."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+MODULES = ("fdm", "fem", "postprocess")
+CUDA_LIBS = (
+    "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12", "libcufft.so.11",
+    "libcusparse.so.12", "libcusolver.so.11", "libcurand.so.10", "libnvJitLink.so.12",
+)
+WINDOWS_CUDA = re.compile(
+    r"(?:(?:cudart|cublas|cublasLt|cufft|cusparse|cusolver|curand)64_\d+|nvJitLink_\d+_\d+)\.dll", re.I
+)
+
+
+def check_cuda_name(name):
+    if name not in CUDA_LIBS and not WINDOWS_CUDA.fullmatch(name):
+        raise ValueError(f"Not a permitted CUDA runtime library: {name}")
+
+
+def product(build, name):
+    hits = [p for p in build.rglob(name) if p.is_file() and p.stat().st_size]
+    if len(hits) != 1 or not hits[0].resolve().is_relative_to(build):
+        raise ValueError(f"Expected one build output named {name}, found {hits}")
+    return hits[0]
+
+
+def link_directories(build, windows):
+    return {
+        f"FULLMAG_{module.upper()}_LIB_DIR": product(
+            build, f"fullmag_{module}.lib" if windows else f"libfullmag_{module}.so"
+        ).parent
+        for module in MODULES
+    }
+
+
+def copy_library(source, directory):
+    if not source.is_file() or source.stat().st_size == 0:
+        raise ValueError(f"Missing shared library: {source}")
+    target = directory / source.name
+    if target.exists() or target.is_symlink():
+        raise ValueError(f"Duplicate library: {target}")
+    print(f"Bundling {source.name} ({source.stat().st_size} bytes)")
+    shutil.copyfile(source, target)
+    return target
+
+
+def stage_linux(root, work, notices):
+    lib = root / "lib"
+    lib.mkdir()
+    for module in MODULES:
+        soname = ".so" if module == "postprocess" else ".so.0"
+        path = copy_library(product(work / "build", f"libfullmag_{module}{soname}"), lib)
+        # Keep transitive dependencies in the same directory without modifying
+        # any NVIDIA redistributable or requiring a global LD_LIBRARY_PATH.
+        subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", path], check=True)
+    for name in CUDA_LIBS:
+        check_cuda_name(name)
+        source = work / "cuda/lib" / name
+        if source.resolve().parent != source.parent:
+            raise ValueError(f"Unexpected CUDA library link: {source}")
+        copy_library(source, lib)
+    for name, package in (("libgmp.so.10", "libgmp10"), ("libmpfr.so.6", "libmpfr6"), ("libgomp.so.1", "libgomp1")):
+        copy_library(Path("/usr/lib/x86_64-linux-gnu") / name, lib)
+        shutil.copyfile(Path("/usr/share/doc") / package / "copyright", notices / f"{package}.txt")
+    for binary in ("fullmag", "fullmag-api"):
+        exe = root / "bin" / binary
+        subprocess.run(["patchelf", "--set-rpath", "$ORIGIN/../lib", exe], check=True)
+        output = subprocess.check_output(["ldd", exe], text=True, env=dict(os.environ, LD_LIBRARY_PATH=""))
+        if "not found" in output:
+            raise ValueError(f"Unresolved desktop library for {exe.name}:\n{output}")
+        for line in output.splitlines():
+            if " => " not in line:
+                continue
+            soname, resolved = line.strip().split(" => ", 1)
+            if (lib / soname).is_file() and not Path(resolved.rsplit(" (", 1)[0]).samefile(lib / soname):
+                raise ValueError(f"Runtime dependency resolved outside the archive: {line}")
+
+
+def stage_windows(root, work, repo, notices):
+    sys.path.insert(0, str(repo / "scripts/windows"))
+    from plan_pe_dependencies import plan_dependencies
+    from verify_pe_dependencies import audit_bin
+
+    out = root / "bin"
+    for module in MODULES:
+        copy_library(product(work / "build", f"fullmag_{module}.dll"), out)
+    ports = repo / "_deps/vcpkg/installed/x64-windows"
+    cuda = work / "cuda/bin"
+    redist = Path(os.environ["VCToolsRedistDir"]) / "x64"
+    roots = [ports / "bin", cuda]
+    roots.extend(p for p in redist.iterdir() if re.fullmatch(r"Microsoft\.VC\d+\.(CRT|OpenMP|CXXAMP)", p.name))
+    dumpbin = Path(os.environ["VCToolsInstallDir"]) / "bin/Hostx64/x64/dumpbin.exe"
+    # cuBLAS and cuSPARSE may load these two dynamically on first use.
+    for pattern in ("cublasLt64_*.dll", "nvJitLink_*.dll"):
+        path = product(cuda, pattern)
+        check_cuda_name(path.name)
+        copy_library(path, out)
+    plan = plan_dependencies(out, dumpbin, roots, allow_cuda_driver=True)
+    for item in plan["sources"]:
+        source = Path(item["source"])
+        if source.is_relative_to(cuda):
+            check_cuda_name(source.name)
+        file = copy_library(source, out)
+        with file.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
+                raise ValueError(f"Windows library digest mismatch: {file}")
+    audit_bin(out, dumpbin, allow_cuda_driver=True)
+    for package in ("gmp", "mpfr"):
+        shutil.copyfile(ports / "share" / package / "copyright", notices / f"{package}.txt")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", nargs="?", type=Path)
+    args = parser.parse_args()
+    repo = Path(__file__).resolve().parents[2]
+    if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or repo != Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+            or subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip() != os.environ["GITHUB_SHA"]):
+        sys.exit("A pinned GitHub-hosted desktop release checkout is required")
+    work = Path(os.environ["RUNNER_TEMP"]).resolve() / "fullmag-native"
+    windows = os.name == "nt"
+    links = link_directories(work / "build", windows)
+    if args.archive is None:
+        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
+            for name, path in links.items():
+                print(f"{name}={path}", file=env)
+        return
+    root = args.archive.resolve(strict=True)
+    if root.parent != repo / "dist" or not root.name.startswith("fullmag-"):
+        sys.exit("Expected the desktop package under dist/")
+    notices = root / "licenses"
+    notices.mkdir(exist_ok=True)
+    shutil.copyfile(work / "cuda/LICENSE", notices / "NVIDIA-CUDA.txt")
+    shutil.copyfile(repo / "_deps/mfem/LICENSE", notices / "MFEM.txt")
+    if windows:
+        stage_windows(root, work, repo, notices)
+    else:
+        stage_linux(root, work, notices)
+
+
+if __name__ == "__main__":
+    main()

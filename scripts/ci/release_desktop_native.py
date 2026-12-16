@@ -194,6 +194,8 @@ def build_fullmag(work, repo):
     env = cmake_env(work)
     build = work / "build"
     flags = fullmag_flags(work)
+    if os.environ.get("FULLMAG_SOURCE_SNAPSHOT_SHA256"):
+        flags.append("-DFULLMAG_FEM_SOURCE_SNAPSHOT_SHA256=" + os.environ["FULLMAG_SOURCE_SNAPSHOT_SHA256"])
     if WINDOWS:
         prefix = repo / "_deps/vcpkg/installed/x64-windows"
         pkgconf = next((prefix / "tools").rglob("pkgconf.exe"))

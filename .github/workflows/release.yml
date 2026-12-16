@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       solver_profile:
-        description: 'Reference CPU archives or a build-only check for the CUDA backends'
+        description: 'Desktop archives (reference or native) or a native compiler check'
         required: true
         type: choice
         default: reference
-        options: [reference, native-check, linux-check, windows-check]
+        options: [reference, native, native-check, linux-check, windows-check]
       version_prefix:
         description: 'Iterative version prefix (e.g. 0.1.0)'
         required: true
@@ -88,8 +88,11 @@ jobs:
 
   build-linux:
     needs: prepare-release
-    if: inputs.solver_profile == 'reference'
+    if: inputs.solver_profile == 'reference' || inputs.solver_profile == 'native'
     runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    env:
+      DESKTOP_PROFILE: ${{ inputs.solver_profile }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -152,10 +155,21 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --dir apps/control-room build
 
+      - uses: ./.github/actions/desktop-native
+        if: inputs.solver_profile == 'native'
+        with:
+          platform: ubuntu-22.04
+
+      - name: Build Rust binaries with both native backends
+        if: inputs.solver_profile == 'native'
+        run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop --bin fullmag --bin fullmag-api --bin fullmag-ui --features fullmag-cli/cuda,fullmag-cli/fem-gpu,fullmag-api/cuda,fullmag-api/fem-gpu
+
       - name: Build Rust binaries (CLI, API & UI)
+        if: inputs.solver_profile == 'reference'
         run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop
 
-      - name: Run release binary smoke tests
+      - name: Run reference binary tests before packaging
+        if: inputs.solver_profile == 'reference'
         run: |
           cargo test --locked -p fullmag-build-info -p fullmag-cli --lib
           cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests private_variables_are_removed
@@ -194,7 +208,12 @@ jobs:
           python scripts/stage_control_room_static_runtime.py --source apps/control-room --destination "${WEB_DIR}"
           test -f "${WEB_DIR}/index.html"
           python -B scripts/ci/stage_release_python.py "$DIST_DIR"
-          python -B scripts/ci/stage_release_runtime.py "$DIST_DIR" "$TAG"
+          runtime_args=()
+          if [[ "$DESKTOP_PROFILE" == native ]]; then
+            python -B scripts/ci/stage_release_native.py "$DIST_DIR"
+            runtime_args+=(--native)
+          fi
+          python -B scripts/ci/stage_release_runtime.py "$DIST_DIR" "$TAG" "${runtime_args[@]}"
           cp LICENSE NOTICE CITATION.cff CITATION.bib "${DIST_DIR}/"
           python - "$DIST_DIR" "$TAG" "$GIT_SHA" <<'PY'
           import hashlib, json, os, pathlib, sys
@@ -213,6 +232,7 @@ jobs:
 
           ARCHIVE="${BUNDLE}.tar.gz"
           tar -czf "$ARCHIVE" -C dist "$BUNDLE"
+          test "$(stat --format=%s "$ARCHIVE")" -lt 2147483648
           tar -tzf "$ARCHIVE" | grep -Fx "${BUNDLE}/bin/fullmag-api" >/dev/null
           tar -tzf "$ARCHIVE" | grep -Fx "${BUNDLE}/.fullmag/local/web/index.html" >/dev/null
           tar -tzf "$ARCHIVE" | grep -Fx "${BUNDLE}/.fullmag/local/web/workspace/index.html" >/dev/null
@@ -240,11 +260,16 @@ jobs:
         with:
           name: fullmag-${{ needs.prepare-release.outputs.tag_name }}-linux-x86_64
           path: fullmag-*-linux-x86_64.tar.gz
+          compression-level: 0
+          if-no-files-found: error
 
   build-windows:
     needs: prepare-release
-    if: inputs.solver_profile == 'reference'
-    runs-on: windows-latest
+    if: inputs.solver_profile == 'reference' || inputs.solver_profile == 'native'
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      DESKTOP_PROFILE: ${{ inputs.solver_profile }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -288,11 +313,23 @@ jobs:
           python scripts/build_version.py --repo-root . --source-identity source-identity.json --output "${{ runner.temp }}/fullmag-release-version.json"
           python -m build --wheel packages/fullmag-py
 
+      - uses: ./.github/actions/desktop-native
+        if: inputs.solver_profile == 'native'
+        with:
+          platform: windows-2022
+
+      - name: Build Rust binaries with both native backends
+        if: inputs.solver_profile == 'native'
+        shell: pwsh
+        run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop --bin fullmag --bin fullmag-api --bin fullmag-ui --features fullmag-cli/cuda,fullmag-cli/fem-gpu,fullmag-api/cuda,fullmag-api/fem-gpu
+
       - name: Build Rust binaries (CLI & UI)
+        if: inputs.solver_profile == 'reference'
         shell: pwsh
         run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop
 
-      - name: Run release binary smoke tests
+      - name: Run reference binary tests before packaging
+        if: inputs.solver_profile == 'reference'
         shell: pwsh
         run: |
           cargo test --locked -p fullmag-build-info -p fullmag-cli --lib
@@ -333,7 +370,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows embedded Python staging failed" }
           Copy-Item -LiteralPath LICENSE, NOTICE, CITATION.cff, CITATION.bib -Destination $DIST
           $identity = Get-Content source-identity.json -Raw | ConvertFrom-Json
-          python -B scripts/ci/stage_release_runtime.py $DIST $TAG
+          $runtimeArgs = @()
+          if ($env:DESKTOP_PROFILE -eq 'native') {
+            python -B scripts/ci/stage_release_native.py $DIST
+            if ($LASTEXITCODE) { throw "Native runtime staging failed" }
+            $runtimeArgs += "--native"
+          }
+          python -B scripts/ci/stage_release_runtime.py $DIST $TAG @runtimeArgs
           if ($LASTEXITCODE -ne 0) { throw "Desktop runtime staging failed" }
           $files = @{}
           Get-ChildItem "$DIST" -File -Recurse -Force | Where-Object { $_.Name -ne "release-manifest.json" } | ForEach-Object {
@@ -364,6 +407,7 @@ jobs:
             [System.IO.Compression.CompressionLevel]::Optimal,
             $true
           )
+          if ((Get-Item $archivePath).Length -ge 2GB) { throw "Archive exceeds GitHub Release size limit" }
           $archive = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
           try {
             $archiveEntries = @(
@@ -406,6 +450,8 @@ jobs:
         with:
           name: fullmag-${{ needs.prepare-release.outputs.tag_name }}-windows-x86_64
           path: fullmag-*-windows-x86_64.zip
+          compression-level: 0
+          if-no-files-found: error
 
   publish-release:
     if: inputs.publish

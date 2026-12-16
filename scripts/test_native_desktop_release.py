@@ -70,6 +70,48 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertTrue((lib / "libcudart_static.a").is_file())
         self.assertFalse((lib / "libcublas_static.a").exists())
 
+    def test_native_link_uses_unique_products_without_bundling_sdk_or_driver(self):
+        packager = runpy.run_path(str(ROOT / "scripts/ci/stage_release_native.py"))
+        for windows in (True, False):
+            with self.subTest(windows=windows):
+                build = self.work / ("windows" if windows else "linux")
+                build.mkdir()
+                paths = packager["link_directories"]
+                with self.assertRaisesRegex(ValueError, "one build output"):
+                    paths(build, windows)
+                for module in ("fdm", "fem", "postprocess"):
+                    (build / module).mkdir()
+                    filename = f"fullmag_{module}.lib" if windows else f"libfullmag_{module}.so"
+                    (build / module / filename).write_bytes(b"output")
+                self.assertEqual(paths(build, windows), {
+                    "FULLMAG_FDM_LIB_DIR": build / "fdm",
+                    "FULLMAG_FEM_LIB_DIR": build / "fem",
+                    "FULLMAG_POSTPROCESS_LIB_DIR": build / "postprocess",
+                })
+                (build / filename).write_bytes(b"ambiguous")
+                with self.assertRaisesRegex(ValueError, "one build output"):
+                    paths(build, windows)
+        for driver in ("libcuda.so.1", "libcuda.so", "nvcuda.dll", "nvcc.exe", "cublas.lib"):
+            with self.subTest(driver=driver):
+                with self.assertRaisesRegex(ValueError, "runtime"):
+                    packager["check_cuda_name"](driver)
+        for shared in ("libcublasLt.so.12", "cufft64_11.dll", "nvJitLink_120_0.dll", "libnvJitLink.so.12"):
+            packager["check_cuda_name"](shared)
+
+    def test_native_release_builds_and_stages_both_backends_in_the_archive_job(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+        self.assertIn("native", workflow[True]["workflow_dispatch"]["inputs"]["solver_profile"]["options"])
+        for job in ("build-linux", "build-windows"):
+            steps = workflow["jobs"][job]["steps"]
+            actions = [step.get("uses") for step in steps]
+            self.assertIn("./.github/actions/desktop-native", actions)
+            commands = "\n".join(step.get("run", "") for step in steps)
+            for package in ("fullmag-cli", "fullmag-api"):
+                self.assertIn(f"{package}/cuda", commands)
+                self.assertIn(f"{package}/fem-gpu", commands)
+            self.assertLess(commands.index("stage_release_native.py"), commands.index("stage_release_runtime.py"))
+            self.assertLess(commands.index("stage_release_runtime.py"), commands.index("files_sha256"))
+
     def test_native_manifests_require_real_shared_libraries_and_one_packaged_worker(self):
         stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_runtime.py"))["stage"]
         for windows in (True, False):
