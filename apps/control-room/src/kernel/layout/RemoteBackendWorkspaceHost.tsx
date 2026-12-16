@@ -2,17 +2,14 @@
 
 import { useEffect, useMemo, useState } from "react";
 import {
-  ArrowLeft,
   ArrowRight,
   FileArchive,
   FolderOpen,
-  Globe,
   Layers,
   Loader2,
   Plus,
   RefreshCw,
   Server,
-  Unplug,
   X,
 } from "lucide-react";
 
@@ -20,11 +17,13 @@ import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
 import type { OutputStorageSettings, PlatformCapabilitiesResource } from "@/kernel/api/apiTypes";
 import { KernelProvider, type KernelConnectionConfig } from "@/kernel/KernelProvider";
 import { useKernel } from "@/kernel/KernelContext";
+import { RemoteBackendContext } from "@/kernel/remote/RemoteBackendContext";
 import {
   remoteBackends,
   resolveRemoteBackendViewMode,
   type RemoteBackendConnection,
 } from "@/kernel/remote/remoteBackends";
+import { RemoteConnectionControl } from "./RemoteConnectionDialog";
 import { useRuntimeContext } from "@/kernel/runtime/useRuntimeContext";
 import { usePlatformCapabilitiesResource } from "@/kernel/resources/runtimeExplorerResources";
 import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
@@ -222,73 +221,25 @@ export function RemoteBackendWorkspaceHost({
     ],
   );
 
-  const authSummary = [
-    connection.authToken ? "Bearer" : null,
-    connection.useCredentials ? "OAuth cookies" : null,
-  ]
-    .filter(Boolean)
-    .join(" + ") || "No auth";
-
   const viewMode = resolveRemoteBackendViewMode(connection);
 
   return (
     <div
-      className="flex h-full min-h-0 flex-col bg-fm-app"
+      className="flex h-full min-h-0 flex-col bg-transparent"
       data-remote-view-mode={viewMode}
       data-remote-workspace-host={connection.id}
     >
-      <header
-        aria-label="Remote backend connection"
-        className="flex flex-wrap items-center justify-between gap-2 border-b border-fm-border bg-fm-surface px-3 py-1.5 text-fm-xs text-fm-primary"
-        data-remote-banner="true"
-      >
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <span className="inline-flex items-center gap-1 rounded bg-teal-500/20 px-1.5 py-0.5 font-semibold tracking-wide text-[var(--fm-teal-text)]">
-            <Globe aria-hidden="true" size={12} />
-            REMOTE API
-          </span>
-          <strong className="truncate font-semibold text-fm-primary">
-            {connection.label}
-          </strong>
-          <span className="truncate font-mono text-[11px] text-fm-muted" title={connection.baseUrl}>
-            {connection.baseUrl}
-          </span>
-          <span className="rounded border border-teal-500/30 px-1.5 py-0.5 text-[10px] text-[var(--fm-teal-text)]">
-            {authSummary}
-          </span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          {viewMode !== "lobby" ? (
-            <Button
-              onClick={() => remoteBackends.returnToLobby(connection.id)}
-              size="sm"
-              type="button"
-              variant="ghost"
-            >
-              <ArrowLeft aria-hidden="true" size={13} />
-              {viewMode === "live-session" ? "Remote sessions" : "Back to lobby"}
-            </Button>
-          ) : null}
-          <Button
-            onClick={() => remoteBackends.remove(connection.id)}
-            size="sm"
-            type="button"
-            variant="ghost"
-          >
-            <Unplug aria-hidden="true" size={13} />
-            Disconnect
-          </Button>
-        </div>
-      </header>
       <div className="relative flex min-h-0 flex-1 flex-col">
-        <KernelProvider
-          connection={kernelConnection}
-          key={connection.id}
-          sessionRuntimeEnabled={viewMode === "live-session"}
-        >
-          <RemoteActiveSessionSync connectionId={connection.id} />
-          <RemoteBackendBody connection={connection} />
-        </KernelProvider>
+        <RemoteBackendContext.Provider value={connection}>
+          <KernelProvider
+            connection={kernelConnection}
+            key={connection.id}
+            sessionRuntimeEnabled={viewMode === "live-session"}
+          >
+            <RemoteActiveSessionSync connectionId={connection.id} />
+            <RemoteBackendBody connection={connection} />
+          </KernelProvider>
+        </RemoteBackendContext.Provider>
       </div>
     </div>
   );
@@ -342,49 +293,54 @@ function RemoteBackendBody({
 
   if (sessions.state === "loading" || (sessions.state === "ready" && !sessionStatus.identity && sessionStatus.status !== "error")) {
     return (
-      <div className="grid h-full min-h-0 place-content-center gap-2 p-8 text-center text-fm-primary" role="status">
-        <div className="flex items-center justify-center gap-2 text-teal-300">
-          <Loader2 aria-hidden="true" className="animate-spin" size={18} />
-          <span className="font-semibold">Connecting to remote simulation…</span>
+      <div className="fm-remote-lobby-surface">
+        <div className="grid h-full min-h-0 place-content-center gap-2 p-8 text-center text-fm-primary" role="status">
+          <div className="flex items-center justify-center gap-2 text-[var(--fm-teal-text)]">
+            <Loader2 aria-hidden="true" className="animate-spin" size={18} />
+            <span className="font-semibold">Connecting to remote simulation…</span>
+          </div>
+          <p className="m-0 text-fm-xs text-fm-muted">
+            Session <code>{connection.activeSessionId}</code> on {connection.label}
+          </p>
         </div>
-        <p className="m-0 text-fm-xs text-fm-muted">
-          Session <code>{connection.activeSessionId}</code> on {connection.label}
-        </p>
       </div>
     );
   }
 
   if (sessions.state === "error" || sessionStatus.status === "error" || !sessionStatus.identity) {
     return (
-      <div className="grid h-full min-h-0 place-content-center gap-3 p-8 text-center text-fm-primary" role="alert">
-        <h2 className="m-0 text-fm-md font-semibold">Remote session unavailable</h2>
-        <p className="m-0 text-fm-xs text-fm-muted">
-          Session <code>{connection.activeSessionId}</code> could not be confirmed on {connection.baseUrl}.
-        </p>
-        <div className="flex justify-center gap-2">
-          <Button
-            onClick={() => {
-              sessions.resource.refetch();
-              sessionStatus.refetch();
-            }}
-            size="sm"
-            type="button"
-            variant="secondary"
-          >
-            <RefreshCw aria-hidden="true" size={13} />
-            Retry
-          </Button>
-          <Button
-            onClick={() => {
-              kernel.api.setActiveSessionId(null);
-              remoteBackends.setActiveSessionId(connection.id, null);
-            }}
-            size="sm"
-            type="button"
-            variant="primary"
-          >
-            Back to remote sessions
-          </Button>
+      <div className="fm-remote-lobby-surface">
+        <div className="grid h-full min-h-0 place-content-center gap-3 p-8 text-center text-fm-primary" role="alert">
+          <h2 className="m-0 text-fm-md font-semibold">Remote session unavailable</h2>
+          <p className="m-0 text-fm-xs text-fm-muted">
+            Session <code>{connection.activeSessionId}</code> could not be confirmed on {connection.baseUrl}.
+          </p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button
+              onClick={() => {
+                sessions.resource.refetch();
+                sessionStatus.refetch();
+              }}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              <RefreshCw aria-hidden="true" size={13} />
+              Retry
+            </Button>
+            <Button
+              onClick={() => {
+                kernel.api.setActiveSessionId(null);
+                remoteBackends.setActiveSessionId(connection.id, null);
+              }}
+              size="sm"
+              type="button"
+              variant="primary"
+            >
+              Back to remote sessions
+            </Button>
+            <RemoteConnectionControl connection={connection} variant="lobby" />
+          </div>
         </div>
       </div>
     );
@@ -468,43 +424,48 @@ function RemoteProjectWorkspaceView({
 
   if (loadState.status === "loading") {
     return (
-      <div
-        className="grid h-full min-h-0 place-content-center gap-2 p-8 text-center text-fm-primary"
-        data-remote-project-workspace-loading="true"
-        role="status"
-      >
-        <div className="flex items-center justify-center gap-2 text-teal-300">
-          <Loader2 aria-hidden="true" className="animate-spin" size={18} />
-          <span className="font-semibold">Opening remote project…</span>
+      <div className="fm-remote-lobby-surface">
+        <div
+          className="grid h-full min-h-0 place-content-center gap-2 p-8 text-center text-fm-primary"
+          data-remote-project-workspace-loading="true"
+          role="status"
+        >
+          <div className="flex items-center justify-center gap-2 text-[var(--fm-teal-text)]">
+            <Loader2 aria-hidden="true" className="animate-spin" size={18} />
+            <span className="font-semibold">Opening remote project…</span>
+          </div>
+          {targetPath ? (
+            <p className="m-0 font-mono text-fm-xs text-fm-muted">{targetPath}</p>
+          ) : null}
         </div>
-        {targetPath ? (
-          <p className="m-0 font-mono text-fm-xs text-fm-muted">{targetPath}</p>
-        ) : null}
       </div>
     );
   }
 
   if (loadState.status === "error") {
     return (
-      <div
-        className="grid h-full min-h-0 place-content-center gap-3 p-8 text-center text-fm-primary"
-        role="alert"
-      >
-        <h2 className="m-0 text-fm-md font-semibold">
-          Could not open remote project
-        </h2>
-        <p className="m-0 text-fm-xs text-fm-muted">
-          {loadState.error ?? "The selected .fms project could not be read."}
-        </p>
-        <div className="flex justify-center gap-2">
-          <Button
-            onClick={() => remoteBackends.returnToLobby(connection.id)}
-            size="sm"
-            type="button"
-            variant="primary"
-          >
-            Back to lobby
-          </Button>
+      <div className="fm-remote-lobby-surface">
+        <div
+          className="grid h-full min-h-0 place-content-center gap-3 p-8 text-center text-fm-primary"
+          role="alert"
+        >
+          <h2 className="m-0 text-fm-md font-semibold">
+            Could not open remote project
+          </h2>
+          <p className="m-0 text-fm-xs text-fm-muted">
+            {loadState.error ?? "The selected .fms project could not be read."}
+          </p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button
+              onClick={() => remoteBackends.returnToLobby(connection.id)}
+              size="sm"
+              type="button"
+              variant="primary"
+            >
+              Back to lobby
+            </Button>
+            <RemoteConnectionControl connection={connection} variant="lobby" />
+          </div>
         </div>
       </div>
     );
@@ -692,71 +653,73 @@ function RemoteBackendLobby({
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-6 overflow-y-auto p-6">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="m-0 text-fm-lg font-semibold text-fm-primary">
-            {connection.label}
-          </h1>
-          <p className="m-0 text-fm-xs text-fm-muted">
-            Open a remote project, browse server files, or attach to / create an FDM/FEM simulation.
-          </p>
-          {runtimeContext.status === "ready" ? (
-            <div
-              className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-fm-secondary"
-              data-remote-server-context="ready"
-            >
-              <span className="inline-flex items-center gap-1 rounded border border-teal-500/30 bg-teal-500/10 px-1.5 py-0.5 font-medium text-teal-200">
-                <Server aria-hidden="true" size={11} />
-                {runtimeContext.serverMode}
-              </span>
-              {runtimeContext.dataRoot ? (
-                <span className="font-mono text-fm-muted" title={runtimeContext.dataRoot}>
-                  root: {runtimeContext.dataRoot}
+    <div className="fm-remote-lobby-surface">
+      <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-6 overflow-y-auto p-6">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1 className="m-0 text-fm-lg font-semibold text-fm-primary">
+              {connection.label}
+            </h1>
+            <p className="m-0 text-fm-xs text-fm-muted">
+              Open a remote project, browse server files, or attach to / create an FDM/FEM simulation.
+            </p>
+            {runtimeContext.status === "ready" ? (
+              <div
+                className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-fm-secondary"
+                data-remote-server-context="ready"
+              >
+                <span className="inline-flex items-center gap-1 rounded border border-teal-500/30 bg-teal-500/10 px-1.5 py-0.5 font-medium text-[var(--fm-teal-text)]">
+                  <Server aria-hidden="true" size={11} />
+                  {runtimeContext.serverMode}
                 </span>
-              ) : null}
-            </div>
-          ) : null}
+                {runtimeContext.dataRoot ? (
+                  <span className="font-mono text-fm-muted" title={runtimeContext.dataRoot}>
+                    root: {runtimeContext.dataRoot}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {canBrowseServer ? (
+              <>
+                <Button
+                  data-remote-action="open-project"
+                  onClick={() => void handleOpenProjectBrowser()}
+                  size="sm"
+                  type="button"
+                  variant="primary"
+                >
+                  <FileArchive aria-hidden="true" size={13} />
+                  Open Project (.fms)…
+                </Button>
+                <Button
+                  data-remote-action="browse-server-files"
+                  onClick={() => void handleBrowseServerFiles()}
+                  size="sm"
+                  type="button"
+                  variant="secondary"
+                >
+                  <FolderOpen aria-hidden="true" size={13} />
+                  Browse Server Files…
+                </Button>
+              </>
+            ) : null}
+            <Button
+              onClick={() => {
+                sessions.resource.refetch();
+                workspaceItems.refresh();
+              }}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              <RefreshCw aria-hidden="true" size={13} />
+              Refresh
+            </Button>
+            <RemoteConnectionControl connection={connection} variant="lobby" />
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {canBrowseServer ? (
-            <>
-              <Button
-                data-remote-action="open-project"
-                onClick={() => void handleOpenProjectBrowser()}
-                size="sm"
-                type="button"
-                variant="primary"
-              >
-                <FileArchive aria-hidden="true" size={13} />
-                Open Project (.fms)…
-              </Button>
-              <Button
-                data-remote-action="browse-server-files"
-                onClick={() => void handleBrowseServerFiles()}
-                size="sm"
-                type="button"
-                variant="secondary"
-              >
-                <FolderOpen aria-hidden="true" size={13} />
-                Browse Server Files…
-              </Button>
-            </>
-          ) : null}
-          <Button
-            onClick={() => {
-              sessions.resource.refetch();
-              workspaceItems.refresh();
-            }}
-            size="sm"
-            type="button"
-            variant="secondary"
-          >
-            <RefreshCw aria-hidden="true" size={13} />
-            Refresh
-          </Button>
-        </div>
-      </div>
 
       {error ? (
         <div className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-fm-xs text-red-200" role="alert">
@@ -1015,6 +978,7 @@ function RemoteBackendLobby({
           </div>
         </form>
       </section>
+      </div>
     </div>
   );
 }

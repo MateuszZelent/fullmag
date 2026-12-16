@@ -657,6 +657,10 @@ describe("control-room design styles", () => {
     expect(instanceTabsCss).toContain(".fm-instance-tabs:has(+ .fm-instance-stage)");
     expect(instanceTabsCss).toContain("@media (forced-colors: active)");
     expect(instanceTabsCss).toContain("@media (prefers-reduced-transparency: reduce)");
+    expect(instanceTabsCss).not.toMatch(/#[0-9a-f]{3,8}/i);
+    expect(instanceTabsCss).toContain("--fm-instance-tab-height: 32px;");
+    expect(instanceTabsCss).toContain("clip-path: inset(");
+    expect(instanceTabsCss).toMatch(/\.fm-instance-tabs__close\s*\{[^}]*min-width:\s*24px;[^}]*min-height:\s*24px;/);
   });
 
   it("minimizes header and ribbon in workspace full-screen mode with accessible toggle states", () => {
