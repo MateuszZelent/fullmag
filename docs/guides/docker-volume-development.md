@@ -156,7 +156,7 @@ SHA256 kanonicznego JSON (`docker_build_control.canonical`), nie pliku z newline
 Nie kopiuj tych plików do hostowego `storage/builds`.
 
 Długa seria testów i przeliczeń w jednej grupie może zapisać maksymalnie
-128 prób w katalogu `verification/attempts`. Każda próba ma osobny
+256 prób w katalogu `verification/attempts`. Każda próba ma osobny
 `receipt.json` z polem `attempt_limit`. Limit obejmuje też próby
 zakończone błędem. Po jego osiągnięciu kontroler odmawia kolejnego startu
 i zachowuje wcześniejsze wyniki. Blokada grupy i rezerwa miejsca dla

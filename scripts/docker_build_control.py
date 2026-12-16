@@ -33,7 +33,7 @@ MAX_LOG_BYTES = 32 * 1024 * 1024
 MAX_ATTEMPTS = 64
 MAX_ITERATION_ATTEMPTS = 128
 MAX_TOOLCHAIN_ATTEMPTS = 128
-MAX_VERIFICATION_ATTEMPTS = 128
+MAX_VERIFICATION_ATTEMPTS = 256
 MIN_FREE_BUILD_BYTES = 32 * 1024**3
 # A cache-only operation can retain one bounded log and up to six bounded
 # control documents per attempt. Keep room for a conservative retry window,
