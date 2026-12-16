@@ -41,9 +41,11 @@ using Decimal120 = boost::multiprecision::number<
     boost::multiprecision::mpfr_float_backend<160, boost::multiprecision::allocate_stack>,
     boost::multiprecision::et_off>;
 static_assert(std::numeric_limits<Decimal80>::digits10 >=
-    boost::multiprecision::cpp_dec_float<80>::cpp_dec_float_total_digits10);
+    std::numeric_limits<boost::multiprecision::number<
+        boost::multiprecision::cpp_dec_float<80>>>::max_digits10);
 static_assert(std::numeric_limits<Decimal120>::digits10 >=
-    boost::multiprecision::cpp_dec_float<120>::cpp_dec_float_total_digits10);
+    std::numeric_limits<boost::multiprecision::number<
+        boost::multiprecision::cpp_dec_float<120>>>::max_digits10);
 template<class R> using Vector = std::array<R, 3>;
 using ExactPoint = Vector<Exact>;
 using Clock = std::chrono::steady_clock;

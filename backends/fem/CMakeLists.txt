@@ -848,12 +848,23 @@ if(FULLMAG_USE_MFEM_STACK)
 endif()
 
 option(FULLMAG_FEM_BUILD_TESTS "Build FEM contract tests and benchmarks" ON)
+option(FULLMAG_FEM_CHECK_SNAPSHOT_SLOTS "Test FEM snapshot bookkeeping without CUDA" OFF)
+if(FULLMAG_FEM_BUILD_TESTS OR FULLMAG_FEM_CHECK_SNAPSHOT_SLOTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_executable(fem_snapshot_slot_contract
+        tests/snapshot_slot_contract.cpp
+        gpu/cuda/transfer/snapshot_pool.cpp)
+    target_compile_definitions(fem_snapshot_slot_contract PRIVATE FULLMAG_HAS_CUDA_RUNTIME=0)
+    target_include_directories(fem_snapshot_slot_contract PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fem_snapshot_slot_contract PRIVATE Threads::Threads)
+    add_test(NAME fem_snapshot_slot_contract COMMAND fem_snapshot_slot_contract)
+endif()
 if(NOT FULLMAG_FEM_BUILD_TESTS)
     return()
 endif()
 
 # ── Tests ──
-enable_testing()
 
 add_executable(fem_cuda_activity_trace_contract tests/cuda_activity_trace_contract.cpp)
 target_link_libraries(fem_cuda_activity_trace_contract PRIVATE fullmag_fem)

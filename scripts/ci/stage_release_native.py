@@ -118,7 +118,7 @@ def stage_windows(root, work, repo, notices):
         copy_library(product(work / "build", f"fullmag_{module}.dll"), root / "bin")
     stage_windows_dependencies(root, repo, work=work)
     ports = repo / "_deps/vcpkg/installed/x64-windows"
-    for package in ("gmp", "mpfr", "boost-math", "boost-multiprecision"):
+    for package in ("gmp", "mpfr", "boost-math", "boost-multiprecision", "boost-rational"):
         shutil.copyfile(ports / "share" / package / "copyright", notices / f"{package}.txt")
 
 

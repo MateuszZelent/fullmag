@@ -76,6 +76,7 @@ class NativeDesktopReleaseTests(unittest.TestCase):
     def test_driverless_build_keeps_production_transport_sources(self):
         flags = self.native["fullmag_flags"](self.work)
         self.assertIn("-DFULLMAG_FEM_BUILD_TESTS=OFF", flags)
+        self.assertIn("-DFULLMAG_FEM_CHECK_SNAPSHOT_SLOTS=ON", flags)
         cmake = (ROOT / "backends/fem/CMakeLists.txt").read_text()
         libraries, tests = cmake.split("if(NOT FULLMAG_FEM_BUILD_TESTS)")
         self.assertIn('option(FULLMAG_FEM_BUILD_TESTS "Build FEM contract tests and benchmarks" ON)', libraries)
@@ -247,6 +248,10 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         for flag in self.native["msvc_compiler_flags"]():
             self.assertIn("-D_USE_MATH_DEFINES", flag)
         self.assertEqual(len(self.native["msvc_compiler_flags"]()), 2)
+        cuda = next(f for f in self.native["msvc_compiler_flags"]() if f.startswith("-DCMAKE_CUDA_FLAGS="))
+        self.assertIn("--extended-lambda", cuda)
+        action = (ROOT / ".github/actions/desktop-native/action.yml").read_text()
+        self.assertIn("boost-rational:x64-windows", action)
 
     def test_windows_only_gives_cuda_lambda_hosts_external_linkage(self):
         patch = self.native["external_cuda_functions"]

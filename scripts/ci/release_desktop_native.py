@@ -151,7 +151,7 @@ def msvc_compiler_flags():
     # must see _USE_MATH_DEFINES before any math header is included.
     return [
         "-DCMAKE_CXX_FLAGS=/EHsc /bigobj /Zc:preprocessor /utf-8 -D_USE_MATH_DEFINES",
-        "-DCMAKE_CUDA_FLAGS=-Xcompiler=/bigobj,/utf-8 -D_USE_MATH_DEFINES",
+        "-DCMAKE_CUDA_FLAGS=--extended-lambda -Xcompiler=/bigobj,/utf-8 -D_USE_MATH_DEFINES",
     ]
 
 
@@ -267,6 +267,7 @@ def fullmag_flags(work):
     return [
         "-DFULLMAG_USE_MFEM_STACK=ON", "-DFULLMAG_ENABLE_CUDA=ON", "-DFULLMAG_ENABLE_FEM_GPU=ON",
         "-DFULLMAG_FEM_REQUIRE_GPU=ON", "-DFULLMAG_FEM_WITH_SLEPC=OFF", "-DFULLMAG_FEM_BUILD_TESTS=OFF",
+        "-DFULLMAG_FEM_CHECK_SNAPSHOT_SLOTS=ON",
         "-DFULLMAG_FEM_WITH_MKL=OFF", "-DFULLMAG_FDM_ENABLE_MKL=OFF", "-DFULLMAG_FDM_ENABLE_MPI=OFF",
         "-DFULLMAG_FEM_HYPRE_ROOT=" + (work / "hypre").as_posix(),
         "-DFULLMAG_CUDSS_ROOT=" + (work / "cudss").as_posix(),
@@ -293,12 +294,14 @@ def build_fullmag(work, repo):
     configure(work, repo / "native", build, flags, env)
     subprocess.run([
         "cmake", "--build", build, "--parallel", "3", "--target",
-        "fullmag_fdm", "fullmag_fem", "fullmag_postprocess", "fdm_aligned_buffer_contract", "--", "-k", "35",
+        "fullmag_fdm", "fullmag_fem", "fullmag_postprocess",
+        "fdm_aligned_buffer_contract", "fem_snapshot_slot_contract", "--", "-k", "35",
     ], env=env, check=True)
-    subprocess.run([
-        "ctest", "--test-dir", build / "backends/fdm", "--output-on-failure",
-        "--no-tests=error", "-R", "^fdm_aligned_buffer_contract$",
-    ], env=env, check=True)
+    for backend, test in (("fdm", "fdm_aligned_buffer_contract"), ("fem", "fem_snapshot_slot_contract")):
+        subprocess.run([
+            "ctest", "--test-dir", build / "backends" / backend, "--output-on-failure",
+            "--no-tests=error", "-R", f"^{test}$",
+        ], env=env, check=True)
 
 
 if __name__ == "__main__":
