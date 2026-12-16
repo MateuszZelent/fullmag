@@ -122,6 +122,20 @@ def test_runtime_verification_poisoned_environment(tmp_path, distribution, monke
             runtime.verify_runtime(inventory, destination)
 
 
+def test_only_cpython_catalog_is_staged(tmp_path, distribution):
+    (distribution / "python.cat").write_bytes(b"CPython catalog")
+    destination = tmp_path / "application"
+    destination.mkdir()
+    inventory = runtime.inspect_runtime(distribution)
+    staged = runtime.stage_runtime(inventory, destination)
+    catalog = next(item for item in staged["staged_files"] if item["path"] == "python/python.cat")
+    assert catalog["sha256"] == hashlib.sha256(b"CPython catalog").hexdigest()
+    assert (destination / "python/python.cat").read_bytes() == b"CPython catalog"
+    (distribution / "unknown.cat").write_bytes(b"unrelated")
+    with pytest.raises(ValueError, match="unknown.cat"):
+        runtime.inspect_runtime(distribution)
+
+
 def test_both_license_copies_use_one_frozen_snapshot(tmp_path, distribution, monkeypatch):
     inventory = runtime.inspect_runtime(distribution)
     original_read = runtime.regular_bytes

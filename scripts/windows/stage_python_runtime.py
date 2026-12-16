@@ -41,7 +41,7 @@ def inspect_runtime(root):
     inventory = []
     for path in files:
         content = regular_bytes(path)
-        if path.suffix.lower() not in {".exe", ".dll", ".pyd", ".zip", "._pth", ".txt"}:
+        if path.name != "python.cat" and path.suffix.lower() not in {".exe", ".dll", ".pyd", ".zip", "._pth", ".txt"}:
             raise ValueError(f"Unexpected embeddable runtime input: {path.name}")
         if path.suffix.lower() in {".exe", ".dll", ".pyd"}:
             require_x64_pe(path)
