@@ -300,17 +300,22 @@ class VolumeReceiptTests(IsolatedReceiptTests):
                      'provenance': {'value': {'state': 'succeeded', 'build_receipt_sha256': 'digest'}}}
         # A long sync precedes Make. The same line stays in the Docker tail
         # throughout compilation, and must not extend every subsequent poll.
-        for phase, timeout, log, handoff_at, succeeds in (
-            ('development', None, building, 17500, True),
-            ('development', None, 'backend-dev: phase=sync state=start', 17500, False),
-            ('development', None, 'some output: ' + building, 17500, False),
-            ('development', 14400, building, 17500, False),
-            ('resume', None, building, 17500, False),
-            ('development', None, building, 19500, False),
+        for phase, mode, timeout, log, handoff_at, succeeds in (
+            ('development', 'gui', None, building, 17500, True),
+            ('development', 'gui', None, 'backend-dev: phase=sync state=start', 17500, False),
+            ('development', 'gui', None, 'some output: ' + building, 17500, False),
+            ('development', 'gui', 14400, building, 17500, False),
+            ('resume', 'gui', None, building, 17500, False),
+            ('development', 'gui', None, building, 19500, False),
+            ('development', 'headless', None, building, 28799, True),
+            ('development', 'headless', None, building, 28800, False),
+            ('development', 'headless', None, 'backend-dev: phase=sync state=start', 17500, False),
+            ('development', 'headless', 14400, building, 17500, False),
+            ('resume', 'headless', None, building, 17500, False),
         ):
-            with self.subTest(phase=phase, timeout=timeout, log=log, handoff=handoff_at):
+            with self.subTest(phase=phase, mode=mode, timeout=timeout, log=log, handoff=handoff_at):
                 clock = mock.Mock(now=0)
-                operation = {'receipt': {'phase': phase}, 'root': 'test'}
+                operation = {'receipt': {'phase': phase, 'ui_mode': mode}, 'root': 'test'}
                 observations = iter([started, 'sync', started, log, started, log, started, published])
                 times = iter((5000, 14000, handoff_at))
                 result = subprocess.CompletedProcess([], 0, json.dumps(documents).encode(), b'')
@@ -323,6 +328,8 @@ class VolumeReceiptTests(IsolatedReceiptTests):
                     if succeeds:
                         dev._wait_for_publication(mock.Mock(), operation, 'backend', **options)
                         capture.assert_called_once()
+                        self.assertEqual(operation['receipt']['make_observation_seconds'],
+                                         28800 - 5000 if mode == 'headless' else 14400)
                     else:
                         with self.assertRaisesRegex(dev.DockerObservationBudgetExceeded, 'publication observation timed out'):
                             dev._wait_for_publication(mock.Mock(), operation, 'backend', **options)

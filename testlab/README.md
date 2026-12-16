@@ -15,6 +15,11 @@ do 8 godzin na podjęcie pierwszego zlecenia przygotowania środowiska przez
 provisioner. Po podjęciu zlecenia obowiązuje limit 20 godzin liczony od
 złożenia tego samego zlecenia. Obejmuje on czas w kolejce, budowanie
 zależności CUDA od zera, synchronizację źródeł i kompilację backendu.
+Przy uruchamianiu bez interfejsu na synchronizację źródeł i publikację
+backendu przypada łącznie do 8 godzin. Jeżeli kompilacja rozpocznie się
+w ciągu pierwszych 4 godzin, może wykorzystać całą pozostałą część tych
+8 godzin. Przykładowo po godzinie synchronizacji zostaje do 7 godzin
+na kompilację i publikację.
 Odczyt postępu i kolejne zlecenia nie odnawiają limitu. Czas na obliczenia
 `timeout_s` zaczyna biec po uzyskaniu gotowego backendu. Operator może
 anulować próbę również podczas przygotowania.
