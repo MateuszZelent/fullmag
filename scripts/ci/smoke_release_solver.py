@@ -152,6 +152,21 @@ def run_case(root, examples, work, env, backend, device):
     return run
 
 
+def check_serial_fem(root: Path) -> None:
+    """The serial package must reject an MPI-only solve before touching a GPU."""
+    import ctypes
+
+    path = root / ("bin/fullmag_fem.dll" if os.name == "nt" else "lib/libfullmag_fem.so.0")
+    native = ctypes.CDLL(str(path))
+    probe = native.fullmag_fem_gpu_mechanics_probe_v1
+    probe.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_char), ctypes.c_uint64]
+    probe.restype = ctypes.c_int
+    message = ctypes.create_string_buffer(1024)
+    code = probe(b"ceed_pa_and_hypre_dual_path", message, len(message))
+    if code == 0 or b"requires MPI-enabled MFEM" not in message.value:
+        raise ValueError(f"Unexpected serial FEM capability response: {code} {message.value!r}")
+
+
 def smoke(root: Path, examples: Path, work: Path, native: bool, gpu: bool) -> None:
     root = root.resolve(strict=True)
     work = work.resolve(strict=True)
@@ -191,6 +206,8 @@ finally:
     doctor = subprocess.check_output([cli, "runtime", "doctor"], cwd=work, env=env, text=True, timeout=45)
     print(doctor, flush=True)
     (work / "doctor.txt").write_text(doctor, encoding="utf-8")
+    if native:
+        check_serial_fem(root)
     for backend in ("fdm", "fem") if native else ("fdm",):
         for device in ("cpu", "gpu") if gpu else ("cpu",):
             family = ENGINES[backend, device][0]

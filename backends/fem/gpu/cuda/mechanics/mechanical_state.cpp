@@ -52,6 +52,14 @@ uint64_t f64_bits(double v) noexcept
 }
 
 #if FULLMAG_HAS_CUDA_RUNTIME
+#if FULLMAG_HAS_MFEM_STACK && !defined(MFEM_USE_MPI)
+bool hypre_elasticity_unavailable(std::string &error)
+{
+    error = "GPU hypre elasticity requires MPI-enabled MFEM and GPU-enabled hypre";
+    return false;
+}
+#endif
+
 bool check_cuda(cudaError_t rc, const char *what, std::string &error)
 {
     if (rc == cudaSuccess) return true;
@@ -2366,9 +2374,13 @@ bool reassemble_gpu_krot(
                               : nullptr;
     double *d_sol_full = nullptr;
     if (rt.using_hypre_krylov_amg) {
+#if defined(MFEM_USE_MPI)
         if (rt.hypre_solver && rt.hypre_solver->is_initialized()) {
             d_sol_full = rt.hypre_solver->fine_krot_values();
         }
+#else
+        return hypre_elasticity_unavailable(error);
+#endif
     } else if (rt.cudss_solver && rt.cudss_solver->is_initialized()) {
         d_sol_full = rt.cudss_solver->full_krot_values();
     }
@@ -2420,6 +2432,7 @@ bool save_gpu_solver_krot_to_ref(
 {
     if (!rt.krot_table.enabled) return true;
     if (rt.using_hypre_krylov_amg) {
+#if defined(MFEM_USE_MPI)
         if (rt.hypre_solver && rt.hypre_solver->fine_krot_values() != nullptr &&
             rt.d_pd_solver_full_Krot0 != nullptr && rt.pd_solver_full_nnz > 0) {
             if (!check_cuda(cudaMemcpyAsync(rt.d_pd_solver_full_Krot0, rt.hypre_solver->fine_krot_values(),
@@ -2428,6 +2441,9 @@ bool save_gpu_solver_krot_to_ref(
                 return false;
             }
         }
+#else
+        return hypre_elasticity_unavailable(error);
+#endif
     } else if (rt.cudss_solver) {
         if (rt.cudss_solver->lower_krot_values() != nullptr &&
             rt.d_pd_solver_lower_Krot0 != nullptr && rt.pd_solver_lower_nnz > 0) {
@@ -2457,6 +2473,7 @@ bool restore_gpu_solver_krot_from_ref(
 {
     if (!rt.krot_table.enabled || !rt.pd_ref_valid) return true;
     if (rt.using_hypre_krylov_amg) {
+#if defined(MFEM_USE_MPI)
         if (rt.hypre_solver && rt.hypre_solver->fine_krot_values() != nullptr &&
             rt.d_pd_solver_full_Krot0 != nullptr && rt.pd_solver_full_nnz > 0) {
             if (!check_cuda(cudaMemcpyAsync(rt.hypre_solver->fine_krot_values(), rt.d_pd_solver_full_Krot0,
@@ -2465,6 +2482,9 @@ bool restore_gpu_solver_krot_from_ref(
                 return false;
             }
         }
+#else
+        return hypre_elasticity_unavailable(error);
+#endif
     } else if (rt.cudss_solver) {
         if (rt.cudss_solver->lower_krot_values() != nullptr &&
             rt.d_pd_solver_lower_Krot0 != nullptr && rt.pd_solver_lower_nnz > 0) {
@@ -2523,6 +2543,7 @@ bool runtime_linear_solve(
 
     auto *audit = &ctx.transfer_audit.audit;
     if (rt.using_hypre_krylov_amg) {
+#if defined(MFEM_USE_MPI)
         if (!rt.hypre_solver || !rt.hypre_solver->is_initialized()) {
             error = "FemGpuMechanicsRuntime HypreElasticDeviceSolver not initialized";
             return false;
@@ -2543,6 +2564,9 @@ bool runtime_linear_solve(
                 ctx.gpu_state.execution_receipt,
                 FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION | FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG);
         }
+#else
+        return hypre_elasticity_unavailable(error);
+#endif
     } else {
         if (!rt.cudss_solver || !rt.cudss_solver->is_initialized()) {
             error = "FemGpuMechanicsRuntime GpuElasticCudssSolver not initialized";
@@ -2702,9 +2726,13 @@ bool eval_gpu_green_lagrange_residual_and_tangent(
         double *d_sol_lower = nullptr;
         double *d_sol_full = nullptr;
         if (rt.using_hypre_krylov_amg) {
+#if defined(MFEM_USE_MPI)
             if (rt.hypre_solver && rt.hypre_solver->is_initialized()) {
                 d_sol_full = rt.hypre_solver->fine_k_values();
             }
+#else
+            return hypre_elasticity_unavailable(error);
+#endif
         } else if (rt.cudss_solver && rt.cudss_solver->is_initialized()) {
             d_sol_lower = rt.cudss_solver->lower_k_values();
             d_sol_full = rt.cudss_solver->full_k_values();
@@ -4837,6 +4865,7 @@ bool configure_gpu_mechanics_from_abi(
         }
 
         if (want_hypre) {
+#if defined(MFEM_USE_MPI)
             rt->using_hypre_krylov_amg = true;
             const bool can_use_ceed = !use_mitc6 && !use_bbar && !rt->has_oblique_roller &&
                                       !rt->cpu_ops->has_any_rotation() && !pml_cfg.enabled &&
@@ -4906,6 +4935,9 @@ bool configure_gpu_mechanics_from_abi(
                 return false;
             }
             rt->observed_amg_coarse_relax_type = rt->hypre_solver->coarse_relax_type();
+#else
+            return hypre_elasticity_unavailable(error);
+#endif
         }
     }
 
@@ -7668,6 +7700,7 @@ bool probe_component_basis_storage(std::string &json, std::string &error)
 
 bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error)
 {
+#if defined(MFEM_USE_MPI)
     std::string component_storage;
     if (!probe_component_basis_storage(component_storage, error)) return false;
     cudaStream_t stream = nullptr;
@@ -8110,6 +8143,9 @@ bool probe_ceed_pa_and_hypre_dual_path(std::string &out_json, std::string &error
        << "}";
     out_json = js.str();
     return true;
+#else
+    return hypre_elasticity_unavailable(error);
+#endif
 }
 
 // A single affine tetrahedron with unit nodal magnetizations and a nonuniform P1
