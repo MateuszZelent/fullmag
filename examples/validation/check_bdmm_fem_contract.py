@@ -74,7 +74,7 @@ class FemBdmmContractTests(unittest.TestCase):
 
     def antidot_payload(self):
         q = math.pi / (2 * ANTIDOT_PERIOD_M)
-        return spectrum_fixture(ANTIDOT_PERIOD_M, (-q, 0.0, q), exchange=False)
+        return spectrum_fixture(ANTIDOT_PERIOD_M, [q * i / 8 for i in range(-8, 9)], exchange=False)
 
     def test_exact_exchange_and_degenerate_subspace(self):
         payload = self.exchange_payload()
@@ -149,6 +149,8 @@ class FemBdmmContractTests(unittest.TestCase):
                 self.assertEqual(ir["target"]["kind"], "frequency_window")
                 self.assertEqual(ir["equilibrium"]["kind"], "relaxed_initial_state")
                 self.assertEqual(len(loaded.stages), 2)
+                if name == "antidot":
+                    self.assertEqual(ir["k_sampling"]["samples_per_segment"], [8, 8])
                 if name == "bulk":
                     self.assertEqual(ir["spin_wave_bc"]["pair_ids"], ["x_faces", "y_faces", "z_faces"])
                     points = ir["k_sampling"]["points"]

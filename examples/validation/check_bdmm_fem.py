@@ -196,7 +196,7 @@ def check_dipolar_diagnostics(spectrum: FemBdmmSpectrum, diagnostics: dict[str, 
 
 def check_antidot(spectrum: FemBdmmSpectrum, diagnostics: dict[str, Any]) -> None:
     qmax = math.pi / (2 * ANTIDOT_PERIOD_M)
-    check_path(spectrum, ANTIDOT_PERIOD_M, (-qmax, 0.0, qmax), 2)
+    check_path(spectrum, ANTIDOT_PERIOD_M, tuple(qmax * i / 8 for i in range(-8, 9)), 2)
     check_dipolar_diagnostics(spectrum, diagnostics)
     require(any(sum(h.weights_xyz) > 1e-10 for sample in spectrum.samples
                 for mode in sample.modes for h in mode.harmonics), "all plane-wave projections are zero")

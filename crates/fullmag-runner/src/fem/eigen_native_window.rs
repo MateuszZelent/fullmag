@@ -971,6 +971,22 @@ impl NativeModalTerminalState {
     }
 }
 
+fn record_bdmm_selection(
+    plan: &FemEigenPlanIR,
+    diagnostics: &mut serde_json::Value,
+    result: &serde_json::Value,
+    physical_modes: usize,
+) {
+    if !plan.enable_demag && matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        diagnostics["bdmm_selection"] = serde_json::json!({
+            "physical_mode_cap": plan.count,
+            "candidate_count": result["modes"].as_array().map(Vec::len),
+            "physical_mode_count": physical_modes,
+            "window_certified": false,
+        });
+    }
+}
+
 pub(super) fn apply_native_modal_terminal_diagnostics(
     diagnostics: &mut serde_json::Value,
     terminal_state: NativeModalTerminalState,
@@ -2029,6 +2045,7 @@ pub(super) fn execute_native_modal_window(
             message: "native modal result JSON is missing complete modes[] payload".to_string(),
         });
     };
+    record_bdmm_selection(plan, &mut solver_diagnostics, &result_value, modes.len());
     if modes.is_empty() && !interrupted {
         return Err(RunError {
             message: format!(
@@ -2779,6 +2796,7 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
                 .to_string(),
         });
     };
+    record_bdmm_selection(plan, &mut solver_diagnostics, &result_value, modes.len());
     if modes.is_empty() && !interrupted {
         return Err(RunError {
             message: "native FEM modal_eigen Bloch/Floquet production CPU solve returned no modes"

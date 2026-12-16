@@ -17,6 +17,7 @@ THICKNESS_M = 8e-9
 HOLE_RADIUS_M = 11e-9
 AIR_PADDING_M = 16e-9
 Q_MAX = math.pi / (2 * PERIOD_M)
+STEPS_PER_SEGMENT = 8
 
 study = fm.study("bdmm_fem_antidot")
 study.engine("fem")
@@ -52,7 +53,10 @@ study.build_domain_mesh()
 study.save("spectrum")
 study.save("dispersion", include_branch_table=True)
 study.save("diagnostics")
-study.save("mode", indices=(0, 1), sample_indices=(0, 1, 2), profile="qualification")
+study.save(
+    "mode", indices=(0, 1), sample_indices=(0, STEPS_PER_SEGMENT, 2 * STEPS_PER_SEGMENT),
+    profile="qualification",
+)
 
 # The relaxed texture and the dynamic scalar potential use the same mesh.
 study.stages.add_relax(
@@ -64,7 +68,7 @@ study.stages.add_eigenmodes(
     include_demag=True, equilibrium_source="relax", damping_policy="ignore",
     k_sampling=fm.KPath(
         [fm.KPoint("-q", (-Q_MAX, 0.0, 0.0)), fm.KPoint("Gamma", (0.0, 0.0, 0.0)),
-         fm.KPoint("+q", (Q_MAX, 0.0, 0.0))], [1, 1],
+         fm.KPoint("+q", (Q_MAX, 0.0, 0.0))], [STEPS_PER_SEGMENT, STEPS_PER_SEGMENT],
     ),
     bc=fm.FloquetBC(["x_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
     magnetostatic_bc="floquet_airbox",

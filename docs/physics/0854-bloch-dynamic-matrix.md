@@ -296,6 +296,19 @@ okresową. Rozwiązanie w oknie częstotliwości ogranicza liczbę szukanych
 modów. Koszt zależy od liczby stopni swobody komórki, kształtu magnesu,
 powietrza, kroku siatki i ścieżki.
 
+W oknie częstotliwości `count` określa górny limit liczby modów fizycznych
+w każdej próbce. W węższym oknie solver może znaleźć mniej modów.
+W wariancie bez demagnetyzacji pole `bdmm_selection` w diagnostyce próbki
+podaje liczbę kandydatów przed projekcją i liczbę niezależnych modów po
+projekcji. Odrzucamy pusty wynik oraz wzrost lub zanik amplitudy w modelu
+bez tłumienia. Samo osiągnięcie limitu nie potwierdza kompletności widma.
+
+Jeśli początkowa magnetyzacja już spełnia próg momentu siły, relaksacja
+FEM CPU może potwierdzić równowagę w kroku zerowym. Przekazanie do modów
+wymaga zbieżnego zakończenia minimalizacji, identycznego stanu początkowego
+i końcowego, zgodnej siatki oraz certyfikatu ponownego obliczenia pól.
+Czas fizyczny pozostaje równy czasowi początku etapu.
+
 Bez demagnetyzacji obecna implementacja przechowuje pełne macierze.
 Dla $N$ węzłów przed scaleniem ścian, $p$ jednoczesnych próbek, $s$
 punktów ścieżki i $m$ modów kontrola przydziału RAM szacuje
@@ -509,7 +522,7 @@ cztery próbki, w tym kierunek [111], oraz wagę rzędu zerowego co najmniej
 0,9. Dopuszczalny błąd częstości dla obu przykładowych siatek wynosi 3%.
 Odniesienie opisuje granicę ciągłą, więc błąd obejmuje dyskretyzację P1.
 
-Dla paska z otworem test wymaga dwóch modów w trzech punktach,
+Dla paska z otworem test wymaga dwóch modów w 17 punktach,
 niezerowych projekcji i diagnostyki operatora dipolowego przy każdym
 wektorze Blocha. Test potwierdza wykonanie sprzężonego obliczenia.
 Do oceny dokładności bezwzględnej potrzeba niezależnego porównania

@@ -1802,14 +1802,9 @@ fn independent_bdmm_modes(
         retained.push(mode);
         if retained.len() >= plan.count as usize { break; }
     }
-    // Keep an incomplete window explicit instead of publishing fewer requested
-    // physical modes as a complete result.
-    if retained.len() < plan.count as usize {
-        return Err(RunError { message: format!(
-            "FEM BDMM found {} independent physical modes in the requested window, expected {}",
-            retained.len(), plan.count,
-        ) });
-    }
+    // count caps the selected physical modes. A narrow window may contain
+    // fewer. The caller rejects an empty solve and records the selection
+    // separately from the native candidate count and window certificate.
     assign_modal_frequency_clusters(&mut retained);
     Ok(retained)
 }
@@ -1987,6 +1982,9 @@ fn native_modal_mode_from_json(
     let frequency_hz = required_f64(mode, "frequency_hz")?;
     let omega_rad_s = required_f64(mode, "omega_rad_s")?;
     validate_native_modal_lambda_frequency_mapping(eigenvalue_imag, omega_rad_s, frequency_hz)?;
+    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        validate_conservative_bdmm_lambda(eigenvalue_real, eigenvalue_imag)?;
+    }
     let lambda = Complex64::new(eigenvalue_real, eigenvalue_imag);
     let (residual_absolute_l2, residual_relative_l2, residual_linf) =
         gyrotropic_pencil_residual_norms(stiffness_omega, gyrotropic_row_major, lambda, &vector);
@@ -2647,6 +2645,55 @@ pub(super) fn gyrotropic_pencil_residual_norms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bdmm_gamma_rejects_nonconservative_magnetic_modes() {
+        let mut plan = crate::fem::eigen_tests::minimal_native_modal_plan();
+        plan.operator.kind = fullmag_ir::EigenOperatorIR::Bdmm(Default::default());
+        plan.k_sampling = Some(fullmag_ir::KSamplingIR::Single { k_vector: [0.0; 3] });
+        let mass = DMatrix::identity(2, 2);
+        let omega = std::f64::consts::TAU * 1.0e9;
+        let stiffness = &mass * omega;
+        for real in [-100.0, 100.0] {
+            let mode = serde_json::json!({
+                "mode_vector_real": [1.0, 0.0], "mode_vector_imag": [0.0, 1.0],
+                "eigenvalue_real": real, "eigenvalue_imag": omega,
+                "frequency_hz": 1.0e9, "omega_rad_s": omega,
+            });
+            let error = native_modal_mode_from_json(
+                &plan, &mode, &stiffness, &[0.0, -1.0, 1.0, 0.0], &mass, None,
+            ).expect_err("Gamma must reject decay and growth just like nonzero k");
+            assert!(error.message.contains("purely imaginary"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn bdmm_frequency_window_can_contain_fewer_modes_than_its_cap() {
+        let mut plan = crate::fem::eigen_tests::minimal_native_modal_plan();
+        plan.operator.kind = fullmag_ir::EigenOperatorIR::Bdmm(Default::default());
+        plan.count = 2;
+        plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: 0.1,
+            frequency_max_hz: 0.5,
+        };
+        let one = Complex64::new(1.0, 0.0);
+        let zero = Complex64::new(0.0, 0.0);
+        let mass = vec![vec![one, zero], vec![zero, one]];
+        let gyro = vec![vec![zero, one], vec![-one, zero]];
+        let payload = super::super::eigen_solve::native_bdmm_bloch_floquet_dense_payload(
+            &mass, &mass, &gyro,
+        ).unwrap();
+        let raw = serde_json::json!({
+            "mode_vector_real": [1.0, 0.0, 0.0, -1.0],
+            "mode_vector_imag": [0.0, -1.0, -1.0, 0.0],
+            "eigenvalue_real": 0.0, "eigenvalue_imag": 1.0,
+            "frequency_hz": 1.0 / std::f64::consts::TAU, "omega_rad_s": 1.0,
+        });
+        let candidate = || native_bloch_floquet_mode_from_json(&plan, &raw, &payload, None).unwrap();
+        let selected = independent_bdmm_modes(&plan, &payload, vec![candidate(), candidate()]).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].residual_relative_l2 < 1e-12);
+    }
 
     #[test]
     fn gpu_floquet_result_metadata_requires_the_signed_wavevector_and_exact_execution() {
