@@ -122,6 +122,21 @@ class NativeDesktopReleaseTests(unittest.TestCase):
             self.assertLess(commands.index("stage_release_native.py"), commands.index("stage_release_runtime.py"))
             self.assertLess(commands.index("stage_release_runtime.py"), commands.index("files_sha256"))
 
+    def test_strict_execution_refuses_missing_or_changed_requested_device_and_fallback(self):
+        check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_execution"]
+        expected = {"device": "gpu", "backend": "fem", "precision": "double", "mode": "strict"}
+        actual = dict(expected, engine_id="fem_native_gpu", runtime_family="fem-gpu", fallback=None)
+        request = dict(expected, fallback_policy="forbidden")
+        run = dict(status="completed", total_steps=10, final_e_total=1.5e-18, requested_execution=request)
+        check(run, actual, "fem", "gpu")
+        for field, value in (("engine_id", "fem_cpu_native"), ("device", "cpu"), ("fallback", {}),
+                             ("runtime_family", "cpu-reference"), ("precision", "single")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check(run, {**actual, field: value}, "fem", "gpu")
+        for requested in ({}, dict(request, device="auto"), dict(request, fallback_policy="allowed")):
+            with self.subTest(request=requested), self.assertRaises(ValueError):
+                check(dict(run, requested_execution=requested), actual, "fem", "gpu")
+
     def test_native_manifests_require_real_shared_libraries_and_one_packaged_worker(self):
         stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_runtime.py"))["stage"]
         for windows in (True, False):
@@ -154,6 +169,9 @@ class NativeDesktopReleaseTests(unittest.TestCase):
                         "public": False, "stability": "experimental",
                     }])
                 self.assertIn("CUDA 12.8", (root / "readme.md").read_text(encoding="utf-8"))
+                for file in ("fem_zhang_li_skew_tetra_runtime.py", "assets/zhang_li_skew_tetra_r0.mesh.json",
+                             "fdm_gpu_field_visualization_10_steps.py"):
+                    self.assertEqual((root / "examples" / file).read_bytes(), (ROOT / "examples" / file).read_bytes())
 
     def test_enable_msvc_math_constants_for_host_and_cuda(self):
         for flag in self.native["msvc_compiler_flags"]():

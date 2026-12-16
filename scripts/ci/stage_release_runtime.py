@@ -44,8 +44,17 @@ def stage(root: Path, version: str, *, native=False, windows=os.name == "nt") ->
     guide = (repo / "docs/guides/desktop-release.md").read_text(encoding="utf-8")
     edition = "FDM and FEM with CPU and CUDA 12.8" if native else "FDM CPU reference only"
     (root / "readme.md").write_text(guide.replace("<!-- edition -->", f"**{edition}**"), encoding="utf-8")
-    (root / "examples").mkdir()
-    shutil.copyfile(repo / "examples/fdm_cpu_relax_smoke.py", root / "examples/fdm_cpu_relax_smoke.py")
+    examples = ["fdm_cpu_relax_smoke.py"]
+    if native:
+        examples.extend([
+            "fdm_gpu_field_visualization_10_steps.py",
+            "fem_zhang_li_skew_tetra_runtime.py",
+            "assets/zhang_li_skew_tetra_r0.mesh.json",
+        ])
+    for filename in examples:
+        target = root / "examples" / filename
+        target.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(repo / "examples" / filename, target)
 
 
 if __name__ == "__main__":

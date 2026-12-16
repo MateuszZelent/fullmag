@@ -44,3 +44,15 @@ Linux
 
 The example runs four steps. The result is a directory named
 `fdm_cpu_relax_smoke.zarr` beside your copy of the script.
+
+## Try the CUDA edition
+
+Copy the whole `examples` directory to a writable location. Open
+`fdm_gpu_field_visualization_10_steps.py` in the desktop app and choose
+**Compute** to run a short GPU simulation.
+
+For FEM, keep `assets` beside `fem_zhang_li_skew_tetra_runtime.py`. The
+example uses a small tetrahedral mesh and runs ten steps without a demag
+field. Choose CPU or GPU explicitly. For a command-line run, use
+`--headless --backend fem --device gpu` with the path to the script.
+Use a fresh copy or a separate output directory for each run.

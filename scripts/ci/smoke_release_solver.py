@@ -1,4 +1,5 @@
-"""Exercise the FDM CPU engine from the extracted desktop archive."""
+"""Verify the solvers in an extracted desktop archive."""
+import argparse
 import hashlib
 import json
 import math
@@ -70,63 +71,133 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path) -> 
     print("Verified the desktop script workspace, wait for Compute, Stop and API exit")
 
 
-def smoke(root: Path, example: Path) -> None:
-    root = root.resolve(strict=True)
-    bundled = root / "examples" / example.name
-    if bundled.read_bytes() != example.read_bytes():
-        raise ValueError("The packaged example differs from the release source")
+ENGINES = {
+    ("fdm", "cpu"): ("cpu-reference", "fdm_cpu_reference", "cpu_reference"),
+    ("fdm", "gpu"): ("fdm-cuda", "fdm_cuda", "cuda_fdm"),
+    ("fem", "cpu"): ("fem-cpu-native", "fem_cpu_native", "fem_cpu_native"),
+    ("fem", "gpu"): ("fem-gpu", "fem_native_gpu", "fem_native_gpu"),
+}
+
+
+def check_execution(run, actual, backend, device):
+    family, engine, _ = ENGINES[backend, device]
+    expected = {"backend": backend, "device": device, "precision": "double", "mode": "strict"}
+    requested = run["requested_execution"]
+    if (run["status"] != "completed" or run["total_steps"] != (4 if backend == "fdm" else 10)
+            or not math.isfinite(run["final_e_total"])
+            or any(requested.get(k) != v or actual.get(k) != v for k, v in expected.items())
+            or requested.get("fallback_policy") != "forbidden"
+            or actual["engine_id"] != engine or actual["runtime_family"] != family
+            or actual["fallback"] is not None):
+        raise ValueError(f"Incorrect {backend} {device} execution: requested={requested}, resolved={actual}")
+
+
+def run_case(root, examples, work, env, backend, device):
+    family, engine, provenance = ENGINES[backend, device]
+    name = "fdm_cpu_relax_smoke.py" if backend == "fdm" else "fem_zhang_li_skew_tetra_runtime.py"
+    work.mkdir()
+    script = work / name
+    files = [name]
+    if backend == "fem":
+        files.append("assets/zhang_li_skew_tetra_r0.mesh.json")
+        env = dict(env, FULLMAG_ZHANG_LI_DEVICE=device)
+    for filename in files:
+        bundled = root / "examples" / filename
+        if bundled.read_bytes() != (examples / filename).read_bytes():
+            raise ValueError(f"Packaged example differs from its release source: {filename}")
+        (work / filename).parent.mkdir(exist_ok=True)
+        shutil.copyfile(bundled, work / filename)
     windows = os.name == "nt"
     cli = root / "bin" / ("fullmag.exe" if windows else "fullmag")
-    with tempfile.TemporaryDirectory(prefix="fm-cpu-") as directory:
-        work = Path(directory).resolve()
-        script = work / example.name
-        shutil.copyfile(bundled, script)
-        receipt = work / "receipt.json"
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("FULLMAG_", "PYTHON"))}
-        env.pop("LD_LIBRARY_PATH", None)
-        env.update(FULLMAG_STATE_ROOT=str(work / "state"), FULLMAG_WORKSPACE_STATE_DIR=str(work / "workspace"),
-                   FULLMAG_STATE_DIR=str(work / "data"), PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
-        python = root / ("python/python.exe" if windows else ".fullmag/local/python/bin/python")
-        # A working runner installation must not mask missing libraries in an archive.
-        imports = (
-            "from pathlib import Path; import sys, fullmag, h5py, numpy, zarr; "
-            "base = Path(sys.argv[1]).resolve(); "
-            "assert all(Path(m.__file__).resolve().is_relative_to(base) for m in (fullmag, h5py, numpy, zarr)); "
-            "print(sys.executable, sys.version)"
-        )
-        subprocess.run([python, "-B", "-I", "-c", imports, root], check=True, cwd=work, timeout=60,
-                       env=dict(env, PATH="", PYTHONPATH="invalid-path", PYTHONHOME="invalid-home"))
-        doctor = subprocess.check_output([cli, "runtime", "doctor"], cwd=work, env=env, text=True, timeout=30)
-        if "OK cpu-reference fdm/cpu/double (strict)" not in doctor.splitlines():
-            raise ValueError(f"FDM CPU is missing from the desktop runtime registry:\n{doctor}")
-        # The Tauri launcher passes --existing-output and other options before
-        # the filename. This also exercises the CLI's script-mode detection.
-        result = subprocess.check_output([
-            cli, "--headless", "--backend", "fdm", "--device", "cpu", "--json",
-            "--workspace-root", work / "history", "--receipt", receipt,
-            "--expect-script-sha256", hashlib.sha256(script.read_bytes()).hexdigest(),
-            "--existing-output", "error", script,
-        ], cwd=work, env=env, text=True, timeout=90)
-        run = json.loads(result)
-        report = json.loads(receipt.read_text(encoding="utf-8"))
-        selected = Path(report["interpreter"]["path"])
-        if not selected.samefile(python):
-            raise ValueError(f"Script used an external Python interpreter: {selected}")
-        actual = report["resolved"]
-        pack = root / "runtimes" / "cpu-reference"
-        manifest = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
-        if actual["worker"] != manifest["worker"] or not (pack / actual["worker"]).samefile(cli):
-            raise ValueError(f"Receipt does not identify the packaged worker: {actual['worker']}")
-        if (run["status"] != "completed" or run["total_steps"] != 4 or not math.isfinite(run["final_e_total"])
-                or actual["engine_id"] != "fdm_cpu_reference" or actual["device"] != "cpu"
-                or actual["backend"] != "fdm" or actual["runtime_family"] != "cpu-reference"
-                or actual["mode"] != "strict" or actual["precision"] != "double"
-                or actual["fallback"] is not None
-                or not (script.with_suffix(".zarr") / "fullmag-run.json").is_file()):
-            raise ValueError(f"Packaged FDM CPU simulation failed: {actual}")
-        print(f"Verified {actual['engine_id']} with {run['total_steps']} steps and a Zarr result")
-        check_script_window(cli, script, env, work / "desktop")
+    receipt = work / "receipt.json"
+    # The desktop launcher puts its options before the filename.
+    result = subprocess.check_output([
+        cli, "--headless", "--backend", backend, "--device", device, "--json",
+        "--workspace-root", work / "history", "--receipt", receipt,
+        "--expect-script-sha256", hashlib.sha256(script.read_bytes()).hexdigest(),
+        "--existing-output", "error", script,
+    ], cwd=work, env=env, text=True, timeout=180)
+    (work / "summary.json").write_text(result, encoding="utf-8")
+    run = json.loads(result)
+    report = json.loads(receipt.read_text(encoding="utf-8"))
+    selected = Path(report["interpreter"]["path"])
+    python = root / ("python/python.exe" if windows else ".fullmag/local/python/bin/python")
+    if not selected.samefile(python):
+        raise ValueError(f"Script used an external Python interpreter: {selected}")
+    actual = report["resolved"]
+    pack = root / "runtimes" / family
+    manifest = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
+    if actual["worker"] != manifest["worker"] or not (pack / actual["worker"]).samefile(cli):
+        raise ValueError(f"Receipt does not identify the packaged worker: {actual['worker']}")
+    check_execution(run, actual, backend, device)
+    zarr = script.with_suffix(".zarr")
+    if not (zarr / "fullmag-run.json").is_file() or not (zarr / "artifacts").samefile(run["artifact_dir"]):
+        raise ValueError(f"Missing desktop Zarr artifacts for {engine}")
+    final = json.loads((zarr / "artifacts/m_final.json").read_text(encoding="utf-8"))
+    recorded = final["provenance"]
+    if (recorded["execution_engine"] != provenance or recorded["lossy_fallback_used"] is not False
+            or recorded["precision"] != "double"):
+        raise ValueError(f"Incorrect saved field provenance for {engine}")
+    if backend == "fem":
+        # Reuse the independent checks for the pinned mesh, material and integrator.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        import validate_fem_zhang_li_skew_tetra_runtime as validate
+        validate.check_run(engine, run)
+        validate.check_runtime_provenance(engine, run, engine, work / files[1], device)
+    print(f"Verified {engine} with {run['total_steps']} steps and a Zarr result", flush=True)
+    return run
+
+
+def smoke(root: Path, examples: Path, work: Path, native: bool, gpu: bool) -> None:
+    root = root.resolve(strict=True)
+    work = work.resolve(strict=True)
+    windows = os.name == "nt"
+    cli = root / "bin" / ("fullmag.exe" if windows else "fullmag")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("FULLMAG_", "PYTHON"))}
+    env.pop("LD_LIBRARY_PATH", None)
+    env.update(FULLMAG_STATE_ROOT=str(work / "state"), FULLMAG_WORKSPACE_STATE_DIR=str(work / "workspace"),
+               FULLMAG_STATE_DIR=str(work / "data"), PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+    python = root / ("python/python.exe" if windows else ".fullmag/local/python/bin/python")
+    # A working runner installation must not mask missing libraries in an archive.
+    imports = (
+        "from pathlib import Path; import sys, fullmag, h5py, numpy, zarr; "
+        "base = Path(sys.argv[1]).resolve(); "
+        "assert all(Path(m.__file__).resolve().is_relative_to(base) for m in (fullmag, h5py, numpy, zarr)); "
+        "print(sys.executable, sys.version)"
+    )
+    subprocess.run([python, "-B", "-I", "-c", imports, root], check=True, cwd=work, timeout=60,
+                   env=dict(env, PATH="", PYTHONPATH="invalid-path", PYTHONHOME="invalid-home"))
+    doctor = subprocess.check_output([cli, "runtime", "doctor"], cwd=work, env=env, text=True, timeout=45)
+    print(doctor, flush=True)
+    (work / "doctor.txt").write_text(doctor, encoding="utf-8")
+    for backend in ("fdm", "fem") if native else ("fdm",):
+        for device in ("cpu", "gpu") if gpu else ("cpu",):
+            family = ENGINES[backend, device][0]
+            if f"OK {family} {backend}/{device}/double (strict)" not in doctor.splitlines():
+                raise ValueError(f"Missing engine {family} in runtime doctor")
+            run_case(root, examples, work / f"{backend}-{device}", env, backend, device)
+    if gpu:
+        import validate_fem_zhang_li_skew_tetra_runtime as validate
+        results = [json.loads((work / f"fem-{device}/summary.json").read_text(encoding="utf-8"))
+                   for device in ("cpu", "gpu")]
+        if not validate.close(*(validate.flat_m(result) for result in results)):
+            raise ValueError("Packaged FEM CPU/GPU final magnetizations differ")
+        print("FEM CPU and CUDA final magnetizations agree within the fixture tolerance")
+    check_script_window(cli, work / "fdm-cpu/fdm_cpu_relax_smoke.py", env, work / "desktop")
 
 
 if __name__ == "__main__":
-    smoke(Path(sys.argv[1]), Path(sys.argv[2]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("example", type=Path)
+    parser.add_argument("--gpu", action="store_true", help="Require actual FDM and FEM CUDA execution")
+    parser.add_argument("--native", action="store_true", help="Require native FEM CPU execution")
+    parser.add_argument("--evidence", type=Path, help="Keep results in this new directory")
+    args = parser.parse_args()
+    native = args.native or args.gpu or os.environ.get("DESKTOP_PROFILE") == "native"
+    if args.evidence:
+        args.evidence.mkdir()
+        smoke(args.root, args.example.resolve().parent, args.evidence, native, args.gpu)
+    else:
+        with tempfile.TemporaryDirectory(prefix="fm-solve-") as directory:
+            smoke(args.root, args.example.resolve().parent, Path(directory), native, args.gpu)
