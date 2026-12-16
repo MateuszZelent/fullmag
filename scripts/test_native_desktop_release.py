@@ -148,6 +148,21 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         for key in ("hypre", "mfem"):
             self.assertIn("env.DESKTOP_MPI", steps[stages[key]]["with"]["key"])
 
+    def test_desktop_uses_standalone_mfem_and_checks_shutdown_status(self):
+        self.assertIn("-DFULLMAG_FEM_WITH_SLEPC=OFF", self.native["fullmag_flags"](self.work))
+        check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_fem_shutdown"]
+        for statuses in ((0, 0), (-1,), (0, -1)):
+            with self.subTest(statuses=statuses):
+                native = mock.Mock()
+                finalize = native.fullmag_fem_process_runtime_finalize_v1
+                finalize.side_effect = statuses
+                if statuses == (0, 0):
+                    check(native)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "shutdown"):
+                        check(native)
+                self.assertEqual(finalize.call_count, len(statuses))
+
     def test_driverless_build_keeps_production_transport_sources(self):
         flags = self.native["fullmag_flags"](self.work)
         self.assertIn("-DFULLMAG_FEM_BUILD_TESTS=OFF", flags)

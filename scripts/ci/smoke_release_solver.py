@@ -284,14 +284,20 @@ def check_native_fem(root: Path, gpu: bool) -> bool:
         code = probe(b"ceed_pa_and_hypre_dual_path", message, len(message))
         if code == 0 or b"requires MPI-enabled MFEM" not in message.value:
             raise ValueError(f"Unexpected serial FEM capability response: {code} {message.value!r}")
-    # This process has only probed availability. The solvers run in children.
-    # Finalization without an owned device, including a second call, is safe.
+    check_fem_shutdown(native)
+    return mpi
+
+
+def check_fem_shutdown(native) -> None:
+    # Only availability was probed here. The solvers run in child processes.
+    # An unowned device and a repeated terminal call must both be safe.
     finalize = native.fullmag_fem_process_runtime_finalize_v1
     finalize.argtypes = []
-    finalize.restype = None
-    finalize()
-    finalize()
-    return mpi
+    finalize.restype = ctypes.c_int
+    for _ in range(2):
+        status = finalize()
+        if status != 0:
+            raise RuntimeError(f"Native FEM shutdown failed with status {status}")
 
 
 def smoke(root: Path, examples: Path, work: Path, native: bool, gpu: bool) -> None:

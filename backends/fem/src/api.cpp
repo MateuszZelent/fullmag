@@ -5822,9 +5822,17 @@ void fullmag_fem_frequency_domain_result_v20_destroy(
     result->struct_size = struct_size;
 }
 
-void fullmag_fem_process_runtime_finalize_v1(void)
+int fullmag_fem_process_runtime_finalize_v1(void)
 {
+#if FULLMAG_FEM_WITH_SLEPC
+    // PETSc may own MPI. Do not touch hypre after its owner has finalized.
+    const int status = fullmag_fem_modal_eigen_gpu_runtime_finalize();
+    // A CPU-only build has no GPU modal runtime to release.
+    return status == FULLMAG_FEM_ERR_UNAVAILABLE ? FULLMAG_FEM_OK : status;
+#else
     fullmag::fem::finalize_backend_process_runtime();
+    return FULLMAG_FEM_OK;
+#endif
 }
 
 int fullmag_fem_modal_eigen_gpu_runtime_finalize(void)

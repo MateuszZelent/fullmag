@@ -246,12 +246,16 @@ impl Drop for ModalGpuPathCache {
 /// Release device resources before Windows starts detaching the solver DLLs.
 ///
 /// # Safety
-/// The caller must own the process, have drained all native FEM jobs, handles
-/// and the modal runtime, and never start another native job in this process.
+/// The caller must own the process, have drained all native FEM jobs and
+/// handles, and never start another native job in this process.
 #[cfg(all(windows, feature = "fem-gpu"))]
-pub unsafe fn finalize_native_fem_process_runtime() {
+pub unsafe fn finalize_native_fem_process_runtime() -> Result<(), i32> {
     // SAFETY: the caller guarantees exclusive shutdown on the owner thread.
-    unsafe { ffi::fullmag_fem_process_runtime_finalize_v1() }
+    let status = unsafe { ffi::fullmag_fem_process_runtime_finalize_v1() };
+    match status {
+        ffi::FULLMAG_FEM_OK => Ok(()),
+        error => Err(error),
+    }
 }
 
 /// Release the process-owned GPU modal runtime after the last native job.

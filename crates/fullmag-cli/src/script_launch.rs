@@ -629,19 +629,18 @@ fn run_script_to_completion(raw_args: Vec<OsString>) -> Result<()> {
 
     #[cfg(feature = "fem-gpu")]
     {
-        if let Err(status) = fullmag_runner::finalize_native_fem_gpu_modal_runtime() {
-            let error = anyhow!("failed to finalize the FEM GPU modal runtime (status {status})");
+        #[cfg(windows)]
+        // SAFETY: run_script_mode has dropped the final backend and returned.
+        // No subsequent solve runs in this worker, including on script errors.
+        let shutdown = unsafe { fullmag_runner::finalize_native_fem_process_runtime() };
+        #[cfg(not(windows))]
+        let shutdown = fullmag_runner::finalize_native_fem_gpu_modal_runtime();
+        if let Err(status) = shutdown {
+            let error = anyhow!("failed to finalize the FEM runtime (status {status})");
             if result.is_ok() {
                 return Err(error);
             }
             eprintln!("Error: {error:#}");
-            return result;
-        }
-        #[cfg(windows)]
-        // SAFETY: run_script_mode has dropped the final backend and returned.
-        // No subsequent solve runs in this worker, including on script errors.
-        unsafe {
-            fullmag_runner::finalize_native_fem_process_runtime();
         }
     }
     result
