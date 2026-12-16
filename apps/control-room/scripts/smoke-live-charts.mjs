@@ -1,3 +1,4 @@
+import { installMicroLabDeviceFixture } from "./lib/microlab-device-fixture.mjs";
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -457,6 +458,7 @@ export async function installLiveChartsFixtureRoutes(page, fixture, evidence) {
     "access-control-expose-headers": "x-api-contract-version",
     "x-api-contract-version": "1.0.0",
   };
+  await installMicroLabDeviceFixture(page);
   await page.route("**/v2/sessions**", async (route) => {
     if (route.request().method() !== "GET") {
       await route.fulfill({ body: "", headers: sessionCors, status: 204 });

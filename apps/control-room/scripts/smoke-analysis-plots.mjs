@@ -1,3 +1,4 @@
+import { installMicroLabDeviceFixture } from "./lib/microlab-device-fixture.mjs";
 import { createSessionErrorHistoryFixture } from "./lib/session-error-history-fixture.mjs";
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -2355,6 +2356,7 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
     });
   });
 
+  await installMicroLabDeviceFixture(page);
   await page.route("**/v2/platform/public-context", async (route) => {
     const cors = {
       "access-control-expose-headers": "x-api-contract-version",

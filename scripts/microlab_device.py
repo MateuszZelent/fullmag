@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 from pathlib import Path
 import re
@@ -23,52 +24,14 @@ def _powershell():
     return Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
 
 
-# Windows and WSL use the same per-user file. No user-controlled values in the
-# PowerShell program. Input and output are private pipes, never console arguments.
-_VAULT = r"""
-$ErrorActionPreference = 'Stop'
-$root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Fullmag\MicroLab'
-$file = Join-Path $root 'cli-token-v1.dpapi'
-if ($action -eq 'forget') {
-    if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
-    exit 0
-}
-if ($action -eq 'load' -and ![IO.File]::Exists($file)) { exit 0 }
-Add-Type -AssemblyName System.Security
-$scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
-$entropy = [Text.Encoding]::ASCII.GetBytes('Fullmag.MicroLab.CLI.v1')
-if ($action -eq 'save') {
-    $data = [Text.Encoding]::ASCII.GetBytes([Console]::In.ReadToEnd())
-    $sealed = [Security.Cryptography.ProtectedData]::Protect($data, $entropy, $scope)
-    [void][IO.Directory]::CreateDirectory($root)
-    $tmp = Join-Path $root ([IO.Path]::GetRandomFileName())
-    try {
-        [IO.File]::WriteAllBytes($tmp, $sealed)
-        if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, [System.Management.Automation.Language.NullString]::Value) }
-        else { [IO.File]::Move($tmp, $file) }
-    } finally { [IO.File]::Delete($tmp) }
-} else {
-    $sealed = [IO.File]::ReadAllBytes($file)
-    $data = [Security.Cryptography.ProtectedData]::Unprotect($sealed, $entropy, $scope)
-    [Console]::Out.Write([Text.Encoding]::ASCII.GetString($data))
-}
-"""
-
-
-def _vault(action, value=b""):
-    if action not in {"load", "save", "forget"}:
-        raise DeviceError()
-    shell = _powershell()
-    if isinstance(shell, Path) and not shell.is_file():
-        return b""
-    result = subprocess.run(
-        [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-         "$action = '" + action + "'\n" + _VAULT],
-        input=value, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12,
+def _forget_profile(shell):
+    from microlab_profile_bridge import launch_profile
+    result = launch_profile(
+        subprocess.run, shell, input=b'{"op":"forget"}\n', stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, timeout=12,
     )
-    if result.returncode:
+    if result.returncode or json.loads(result.stdout).get("saved") is not False:
         raise DeviceError()
-    return result.stdout.strip()
 
 
 def _forget_host_vault(args) -> None:
@@ -124,21 +87,14 @@ def _forget_host_vault(args) -> None:
 _INSTALL = r"""
 import http.client
 import json
-import os
 import sys
-import tempfile
 import uuid
 
 port = int(sys.argv[1])
-path = "/dev/shm/fullmag-microlab-v1.json"
-if sys.argv[2:] == ["automatic"] and os.path.exists(path):
-    # A running backend already has a device grant, possibly signed out.
-    # Do not silently renew it on every idempotent DEV invocation.
-    raise SystemExit(0)
 connection = http.client.HTTPConnection("127.0.0.1", 8081, timeout=20)
 connection.request("POST", "/v2/platform/microlab/session",
                    json.dumps({"cli_token": sys.stdin.buffer.read(513).decode("ascii"),
-                               "remember_on_host": sys.argv[2:] != ["automatic"]}),
+                               "remember_on_host": True}),
                    {"Content-Type": "application/json",
                     "Origin": f"http://127.0.0.1:{port}",
                     "Sec-Fetch-Site": "same-origin"})
@@ -148,13 +104,6 @@ if response.status != 200:
 handle = uuid.UUID(json.loads(response.read(4096))["session_handle"])
 if handle.version != 4:
     raise SystemExit(1)
-with tempfile.NamedTemporaryFile(dir="/dev/shm/", delete=False, mode="w") as f:
-    json.dump({"port": port, "handle": str(handle)}, f)
-try:
-    os.replace(f.name, path)
-finally:
-    if os.path.exists(f.name):
-        os.unlink(f.name)
 """
 
 
@@ -171,10 +120,10 @@ def _local_docker():
     }
 
 
-def _grant(args, token, *, automatic=False):
+def _verified_group(args):
     from docker_dev_up import _discover_group, _qualify_running_runtime
 
-    if not _local_docker() or not re.fullmatch(rb"[A-Za-z0-9_-]{16,512}", token):
+    if not _local_docker():
         raise DeviceError()
     group = _discover_group(args)
     if (not group or not group.backend_healthy or not group.frontend_running
@@ -183,9 +132,24 @@ def _grant(args, token, *, automatic=False):
             or not re.fullmatch(r"[a-f0-9]{64}", group.backend_id)):
         raise DeviceError()
     _qualify_running_runtime(group)
+    return group
+
+
+def _connect_profile(args):
+    from microlab_profile_bridge import connect
+
+    group = _verified_group(args)
+    connect(group, _powershell())
+    return group
+
+
+def _grant(args, token):
+    if not re.fullmatch(rb"[A-Za-z0-9_-]{16,512}", token):
+        raise DeviceError()
+    group = _connect_profile(args) if _powershell().is_file() else _verified_group(args)
     result = subprocess.run(
         docker_argv("exec", "-i", group.backend_id, "/usr/local/bin/python3",
-                    "-I", "-B", "-c", _INSTALL, str(group.port), "automatic" if automatic else "explicit"),
+                    "-I", "-B", "-c", _INSTALL, str(group.port)),
         input=token, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=26,
     )
     if result.returncode:
@@ -193,19 +157,16 @@ def _grant(args, token, *, automatic=False):
 
 
 def enroll(args, token):
-    if not re.fullmatch(rb"[A-Za-z0-9_-]{16,512}", token):
-        raise DeviceError()
+    # The validated local API persists the token once, only after authenticating.
     _grant(args, token)
-    _vault("save", token)
 
 
 def activate_if_enrolled(args):
     try:
-        token = _vault("load")
-        if token:
-            _grant(args, token, automatic=True)
+        if _powershell().is_file():
+            _connect_profile(args)
     except Exception:
-        # Optional integration failure must not invalidate a healthy DEV receipt.
+        # A missing optional integration must not invalidate a healthy DEV receipt.
         print("MicroLab automatic sign-in unavailable. Check access in Settings.", file=sys.stderr)
 
 
@@ -217,9 +178,11 @@ def main():
     args.port_explicit = False
     try:
         if args.action == "forget":
-            _vault("forget")
-            _forget_host_vault(args)
-            print("Saved MicroLab token removed. Sign out of any running instances in Settings.")
+            if _powershell().is_file():
+                _forget_profile(_powershell())
+            else:
+                _forget_host_vault(args)
+            print("Saved MicroLab token removed.")
             return 0
         if not sys.stdin.isatty():
             raise DeviceError()
@@ -227,7 +190,7 @@ def main():
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             enroll(args, getpass.getpass("MicroLab CLI token (hidden): ").encode("ascii"))
-        print("Saved for this local host user. Enable MicroLab and reload Fullmag.")
+        print("Saved for this local user.")
         return 0
     except (Exception, KeyboardInterrupt):
         print("MicroLab device login unavailable. Check local Docker DEV and the CLI token.",

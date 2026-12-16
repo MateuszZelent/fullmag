@@ -550,10 +550,13 @@ export class WorkerRunnerLoop {
       }
     };
 
-    // Keep the existing allowance until a pinned solver actually receives a build job.
-    const needsProvisionBudget =
+    // The oracle inherits the campaign SHA but runs locally, without a Fullmag checkout.
+    const directOracle = assignment.execution_adapter === "mumax3_oracle" ||
+      assignment.requested_solver_spec?.engine === "mumax3";
+    const needsProvisionBudget = !directOracle && (
       Boolean(assignment.target_checkout) ||
-      assignment.environment.capabilities.includes("fullmag-checkout-provision");
+      assignment.environment.capabilities.includes("fullmag-checkout-provision")
+    );
     const startTimeout = (ms: number, reason = "ATTEMPT_TIMED_OUT") => {
       const timer = setTimeout(() => {
         if (abortController.signal.aborted) return;

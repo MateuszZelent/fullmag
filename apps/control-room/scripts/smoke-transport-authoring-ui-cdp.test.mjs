@@ -26,6 +26,11 @@ it("transport authoring fixture serves complete resources used by region selecti
       return response.json();
     };
 
+    assert.deepEqual(await getJson("/v2/platform/microlab/device"), {
+      available: false,
+      host_token_saved: false,
+      can_resume: false,
+    });
     const regions = await getJson("/v2/sessions/current/model/regions");
     assert.ok(Array.isArray(regions.regions));
     assert.ok(regions.regions.some((region) =>

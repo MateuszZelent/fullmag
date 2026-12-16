@@ -10,8 +10,14 @@ const handle = "deadbeef-0000-4000-8000-0123456789ab";
 const identity = { user_id: 17, username: "test-user", expires_at_ms: 2_000_000_000_000 };
 
 describe("MicroLab through the Fullmag API", () => {
-  beforeEach(() => microLabModule.setEnabled(true));
-  afterEach(() => microLabModule.setEnabled(false));
+  beforeEach(() => {
+    microLabModule.applyDeviceStatus({ available: false, host_token_saved: false, can_resume: false });
+    microLabModule.setEnabled(true);
+  });
+  afterEach(() => {
+    microLabModule.applyDeviceStatus({ available: false, host_token_saved: false, can_resume: false });
+    microLabModule.setEnabled(false);
+  });
 
   it("blocks MicroLab operations when disabled while allowing local session cleanup", async () => {
     microLabModule.setEnabled(false);
@@ -43,6 +49,37 @@ describe("MicroLab through the Fullmag API", () => {
       const [, init] = fetchImpl.mock.calls[0]!;
       expect(init?.method).toBe("POST");
       expect(await new Response(init?.body).json()).toEqual({ device_login: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+
+  it("reads and updates shared profile preferences while disabled only from its same-origin loopback", async () => {
+    const baseUrl = "http://127.0.0.1:3281";
+    const preferences = {
+      module_enabled: false,
+      remember_on_host: true,
+      auto_sign_in: false,
+      profile_revision: "a".repeat(32),
+    };
+    const status = { available: true, host_token_saved: true, can_resume: true, preferences };
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json(status, { headers: { "x-api-contract-version": "1.0.0" } }));
+    vi.stubGlobal("window", { location: new URL(baseUrl) });
+    try {
+      microLabModule.setEnabled(false);
+      const current = new ControlRoomApi({ baseUrl, fetchImpl });
+      const foreign = new ControlRoomApi({ baseUrl: "http://127.0.0.1:3282", fetchImpl, allowLocalAuthoringPin: true });
+      await expect(current.microLab.device()).resolves.toEqual(status);
+      await expect(foreign.microLab.device()).resolves.toMatchObject({ available: false });
+      await expect(current.microLab.configureDevice({ ...preferences, module_enabled: true })).resolves.toEqual(status);
+      expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "PUT"]);
+      expect(await new Response(fetchImpl.mock.calls[1]?.[1]?.body).json()).toEqual({
+        ...preferences,
+        module_enabled: true,
+      });
+      expect(microLabModule.getSnapshot()).toBe(false);
     } finally {
       vi.unstubAllGlobals();
     }
