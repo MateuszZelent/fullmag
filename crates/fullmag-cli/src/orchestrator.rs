@@ -10967,6 +10967,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     let mut frozen_spins_applied_scene_revision: Option<u64> = None;
     let mut paused_stage: Option<PausedInteractiveStage> = None;
     let mut scripted_cancelled = false;
+    let mut solve_completed = false;
 
     // ── visualization quantity hint ──────────────────────────────────────
     // If the script declared `fm.visualization(active_quantity_id="...")`, push a
@@ -12895,6 +12896,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             ) {
                 continuation_source = restored_saved_state_source;
             }
+            solve_completed = is_final_stage;
             live_workspace.push_log("success", synthetic_outcome.message);
             eprintln!(
                 "[fullmag] stage {}/{} ({}) completed (synthetic/mesh)",
@@ -13789,6 +13791,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             break;
         }
 
+        solve_completed = is_final_stage
+            && !stage_failed
+            && stage_result.status == fullmag_runner::RunStatus::Completed;
         let stage_status = if stage_failed { "failed" } else { "completed" };
         if let StudyIR::NonlinearDispersion { orbit, .. } = &stage.ir.study {
             let output_phase_count = if stage_failed { 0 } else { orbit.output_phase_count };
@@ -14074,6 +14079,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 }
             }
 
+            if crate::script_launch::set_awaiting_command_after_solve(
+                solve_completed && paused_stage.is_none() && active_sequence.is_none(),
+            ) {
+                break;
+            }
             let Some(command) =
                 interactive_runtime_host.wait_next_command_coalesced(Duration::from_millis(250))
             else {
@@ -14087,6 +14097,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 continue;
             };
 
+            if crate::script_launch::set_awaiting_command_after_solve(false) {
+                break;
+            }
             let mut frozen_replan_resume_label = None;
             let command = if command.kind == "apply_frozen_spins" {
                 if let Some(error) = paused_stage
@@ -14878,6 +14891,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     torque_mode,
                 )
             });
+            solve_completed = false;
             let stage_result = match if use_live_callback {
                 let running_control = interactive_runtime_host.control();
                 if supports_dynamic_live_preview(&execution_plan.backend_plan) {
@@ -15187,6 +15201,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 runner_time_offset,
             );
 
+            solve_completed = stage_result.status == fullmag_runner::RunStatus::Completed
+                && !stage_result
+                    .completion
+                    .as_ref()
+                    .is_some_and(|completion| completion.status == "failed");
             // Handle mid-stage pause (first-class RunStatus::Paused from runner)
             if stage_result.status == fullmag_runner::RunStatus::Paused {
                 let offset_steps = offset_step_stats(&stage_result.steps, step_offset, runner_time_offset);

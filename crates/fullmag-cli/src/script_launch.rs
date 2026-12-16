@@ -150,8 +150,25 @@ struct Report {
     next_to_script: bool,
     api_port: Option<u16>,
     ui_ready: bool,
+    awaiting_command_after_solve: bool,
+    finish_requested: bool,
     failure: Option<ExitKind>,
     finalized: bool,
+}
+
+impl Report {
+    /// An idle window can unwind normally. An active solve still needs to stop.
+    fn request_stop(&mut self) -> bool {
+        if self.stage == Some(Stage::WaitingForSolve) {
+            self.failure.get_or_insert(ExitKind::Stopped);
+            return true;
+        }
+        if self.awaiting_command_after_solve && self.failure.is_none() {
+            self.finish_requested = true;
+            return true;
+        }
+        false
+    }
 }
 
 static REPORT: Mutex<Option<Report>> = Mutex::new(None);
@@ -187,6 +204,22 @@ pub(crate) fn note_stage(stage: Stage) {
     if changed == Some(true) {
         write_progress();
     }
+}
+
+/// Record the idle interval under the same lock as the stop watcher. A close
+/// takes priority over dequeuing another solve from that interval.
+pub(crate) fn set_awaiting_command_after_solve(waiting: bool) -> bool {
+    let Some((changed, finish_requested)) = with_report(|report| {
+        let changed = report.awaiting_command_after_solve != waiting;
+        report.awaiting_command_after_solve = waiting;
+        (changed, report.finish_requested)
+    }) else {
+        return false;
+    };
+    if changed && !finish_requested {
+        write_progress();
+    }
+    finish_requested
 }
 
 pub(crate) fn note_api_port(port: u16) {
@@ -424,6 +457,7 @@ fn progress_document(report: &Report) -> Value {
         "state": report.stage.unwrap_or(Stage::Starting).as_str(),
         "api_port": report.api_port,
         "ui_ready": report.ui_ready,
+        "awaiting_command_after_solve": report.awaiting_command_after_solve,
         "session_id": report.session_id,
         "at": now_rfc3339(),
     })
@@ -507,10 +541,9 @@ fn spawn_stop_watcher(stop_file: PathBuf) {
                 continue;
             }
             eprintln!("[fullmag] stop requested by the launching application");
-            if stage_now() == Stage::WaitingForSolve {
+            if with_report(Report::request_stop) == Some(true) {
                 // process::exit skips destructors. In particular, Windows would
                 // keep the API child alive when the CLI is run without a job.
-                mark_failure(ExitKind::Stopped);
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < deadline {
                     if FINALIZED.load(Ordering::SeqCst) {
@@ -518,6 +551,9 @@ fn spawn_stop_watcher(stop_file: PathBuf) {
                     }
                     std::thread::sleep(STOP_WATCH_INTERVAL);
                 }
+            }
+            if FINALIZED.load(Ordering::SeqCst) {
+                return;
             }
             let outcome = classify_outcome(None, Some(ExitKind::Stopped), stage_now(), None, None);
             finalize(&outcome);
@@ -876,6 +912,33 @@ mod tests {
             "p",
             "x.py"
         ])));
+    }
+
+    #[test]
+    fn only_a_completed_idle_solve_can_close_successfully() {
+        let mut report = Report {
+            stage: Some(Stage::Running),
+            ..Report::default()
+        };
+        assert!(!report.request_stop());
+        assert!(!report.finish_requested);
+
+        report.awaiting_command_after_solve = true;
+        assert!(report.request_stop());
+        assert!(report.finish_requested);
+        assert!(report.failure.is_none());
+        assert_eq!(
+            progress_document(&report)["awaiting_command_after_solve"],
+            true
+        );
+
+        let mut waiting = Report {
+            stage: Some(Stage::WaitingForSolve),
+            ..Report::default()
+        };
+        assert!(waiting.request_stop());
+        assert_eq!(waiting.failure, Some(ExitKind::Stopped));
+        assert!(!waiting.finish_requested);
     }
 
     #[test]

@@ -1116,12 +1116,12 @@ impl Supervisor {
                 }
                 let shared = shared.clone();
                 app.dialog()
-                    .message("Closing this window stops the script run. Stop it now?")
-                    .title("Stop script run?")
+                    .message("Closing ends this session and stops any unfinished calculation. Saved results are kept.")
+                    .title("Close script window?")
                     .kind(MessageDialogKind::Warning)
                     .buttons(MessageDialogButtons::OkCancelCustom(
-                        "Stop run".to_string(),
-                        "Keep running".to_string(),
+                        "Close window".to_string(),
+                        "Keep open".to_string(),
                     ))
                     .show(move |stop| {
                         shared.close_prompt_open.store(false, Ordering::SeqCst);

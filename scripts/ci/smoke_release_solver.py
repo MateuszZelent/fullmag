@@ -15,8 +15,8 @@ import urllib.request
 import uuid
 
 
-def check_script_window(cli: Path, script: Path, env: dict, directory: Path) -> None:
-    """Check that the desktop child serves its workspace and waits for Compute."""
+def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, solve=False) -> None:
+    """Close the interactive workspace before Compute or after a completed solve."""
     directory.mkdir()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -27,7 +27,7 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path) -> 
     child_env = dict(env, FULLMAG_API_INSTANCE_ID=instance, FULLMAG_API_BIND_IP="127.0.0.1",
                      FULLMAG_LAUNCHED_BY="desktop", FULLMAG_REPO_ROOT=str(cli.parent.parent))
     process = subprocess.Popen([
-        cli, "--interactive", "--wait-for-solve", "--ui", "desktop", "--launched-by", "desktop",
+        cli, "--interactive", *([] if solve else ["--wait-for-solve"]), "--ui", "desktop", "--launched-by", "desktop",
         "--api-port", str(port), "--expect-script-sha256", hashlib.sha256(script.read_bytes()).hexdigest(),
         "--receipt", receipt, "--output-dir", directory / "results", "--existing-output", "error", script,
     ], cwd=script.parent, env=child_env, stdin=subprocess.DEVNULL)
@@ -38,7 +38,10 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path) -> 
                 raise RuntimeError(f"Desktop script exited early with code {process.returncode}")
             if progress.is_file():
                 state = json.loads(progress.read_text(encoding="utf-8"))
-                if state["ui_ready"] and state["state"] == "waiting_for_solve" and state["api_port"] == port:
+                ready = state["state"] == "waiting_for_solve"
+                if solve:
+                    ready = state.get("awaiting_command_after_solve") is True
+                if state["ui_ready"] and ready and state["api_port"] == port:
                     break
             time.sleep(0.25)
         else:
@@ -62,13 +65,14 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path) -> 
                 process.wait()
                 raise
     outcome = json.loads(receipt.read_text(encoding="utf-8"))["outcome"]
-    if process.returncode != 130 or outcome["status"] != "cancelled":
+    expected = (0, "completed") if solve else (130, "cancelled")
+    if (process.returncode, outcome["status"]) != expected:
         raise RuntimeError(f"Desktop script did not acknowledge Stop: {outcome}")
     with socket.socket() as check:
         check.settimeout(3)
         if check.connect_ex(("127.0.0.1", port)) == 0:
-            raise RuntimeError("The cancelled script left its API running")
-    print("Verified the desktop script workspace, wait for Compute, Stop and API exit")
+            raise RuntimeError("The closed desktop script left its API running")
+    print(f"Verified the desktop script workspace, {expected[1]} receipt and API exit")
 
 
 ENGINES = {
@@ -183,7 +187,9 @@ def smoke(root: Path, examples: Path, work: Path, native: bool, gpu: bool) -> No
         if not validate.close(*(validate.flat_m(result) for result in results)):
             raise ValueError("Packaged FEM CPU/GPU final magnetizations differ")
         print("FEM CPU and CUDA final magnetizations agree within the fixture tolerance")
-    check_script_window(cli, work / "fdm-cpu/fdm_cpu_relax_smoke.py", env, work / "desktop")
+    script = work / "fdm-cpu/fdm_cpu_relax_smoke.py"
+    check_script_window(cli, script, env, work / "desktop")
+    check_script_window(cli, script, env, work / "desktop-solved", solve=True)
 
 
 if __name__ == "__main__":
