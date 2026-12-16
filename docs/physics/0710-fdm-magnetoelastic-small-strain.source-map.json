@@ -195,6 +195,10 @@
     {"id": "C_pp_fdm", "latex": "$\\mathbf{C}_{pp}$", "meaning": "diagonal pressure compliance matrix $V_c / \\lambda_{\\text{split},c}$", "si_unit": "$\\mathrm{m^3\\,Pa^{-1}}$"}
   ],
   "sources": [
+    {"id": "source-fdm-body-split", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs", "symbol": "build_v22_extension", "responsibility": "Split each interface face into two half volumes with corresponding body forces."},
+    {"id": "source-fdm-body-split-native", "path": "backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp", "symbol": "cpu_hpc_set_v22", "responsibility": "Partition the unsplit native face load between the two interface displacements."},
+    {"id": "source-fdm-body-split-cuda", "path": "backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu", "symbol": "k_v22_apply_external_and_mask_faces", "responsibility": "Apply the normal body force to both split face displacements in the CUDA residual."},
+    {"id": "source-fdm-body-split-check", "path": "examples/validation/magnetoelastic_uniform_loads.py", "symbol": "check_free_translation", "responsibility": "Compare all cell displacements of the free bilayer with uniform acceleration."},
     {"id": "source-fdm-static-load-work", "path": "backends/fdm/gpu/cuda/elastodynamics/workspace.cu", "symbol": "elasto_get_scalars", "responsibility": "Signed static virtual work on CUDA with the same strains and face loads as the residual."},
     {"id": "source-fdm-loaded-bb", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs", "symbol": "evaluate_resident_bb", "responsibility": "Loaded trial and accepted energies for PG-BB and nonlinear CG, preserving internal energy in the output."},
     {"id": "source-fdm-loaded-multilayer", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/multilayer_bb_resident.rs", "symbol": "evaluate", "responsibility": "One global load potential for multilayer PG-BB."},

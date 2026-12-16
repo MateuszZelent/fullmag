@@ -328,6 +328,25 @@ operator. The face force on a split coordinate and the force on its
 partner are conjugate to the two displacements separately. If a force
 is distributed equally, it acts on their arithmetic mean.
 
+For an interior face on a Schoenberg interface, let $f$ be the normal
+component of the body force density in N/m³. The two half cells have
+volume $V_c/2$ each. Assemble $f V_c/2$ on **each** displacement and
+use $-f V_c (u^- + u^+)/2$ in the potential. The reference topology
+stores the two half forces separately. Pass their sum across the native
+interface because the native grid splits the original face again. The
+boundary quadrature on an exterior face already uses its half volume
+and has no second displacement.
+
+Check this partition with two equally dense layers under uniform
+acceleration, periodic in the interface plane and free at both ends.
+With zero initial velocity and zero displacement, every cell must
+follow $u(t)=f t^2/(2\rho)$. The jump and hence the spring force
+remain zero for any positive interface stiffness. With
+$\rho=2700$ kg/m³, $|f|=2.7\times 10^{16}$ N/m³ and a step of
+$10^{-13}$ s, both cells next to the interface move 50 fm after one
+step. Check both signs and a load with tangential components using
+`magnetoelastic_uniform_loads.py --split-body` on CPU, native HPC and CUDA.
+
 The last sum keeps the work on eliminated boundary coordinates. The
 dimensionless shear coordinate $q_g$ has a work coefficient $Q_g$ in J.
 In the linear closure the coordinate is the tensor shear. A single
@@ -338,8 +357,11 @@ In the formulation with an explicit boundary displacement gradient,
 the coefficient is the edge volume times the signed traction on each
 loaded side. For the shared corner coordinate add both contributions.
 These factors follow from differentiating with respect to the same
-coordinate as in the boundary residual. Time-dependent drive power
-and dissipative stresses are outside this static term.
+coordinate as in the boundary residual. When an acoustic source is
+present in a quasistatic solve, evaluate it at the fixed study time.
+Use the same signed cell stresses, normal forces and tangential
+tractions as in that solve. Do not integrate drive power over the
+fictitious minimization steps or include dissipative stresses.
 
 The [minimum potential energy formulation](https://docs.fenicsproject.org/dolfinx/main/cpp/demos/demo_hyperelasticity.html)
 uses stored energy less the applied work. The derivative of the loaded

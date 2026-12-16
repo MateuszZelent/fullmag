@@ -1015,6 +1015,38 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     require_single_coupled_step(out, {"status": "completed", "final_step": final}, 1e-22)
 
+    def test_interface_force_check_rejects_a_missing_half_load(self) -> None:
+        from examples.validation.magnetoelastic_uniform_loads import build_split_body, check_free_translation
+
+        force = (0., 0., 2.7e16)
+        for device in ("cpu", "gpu"):
+            ir = build_split_body(device, force)
+            self.assertEqual(ir["mechanical_loads"], [dict(kind="body_force", f=list(force))])
+            self.assertEqual([m["density_kg_m3"] for m in ir["elasticity_modules"]], [2700., 2700.])
+            self.assertEqual(len(ir["mechanical_interfaces"]), 1)
+            self.assertEqual(ir["study"]["mechanics"]["mechanical_dt"], 1e-13)
+        with TemporaryDirectory() as work:
+            out = Path(work)
+            (out / "metadata.json").write_text('{"accepted_solver_steps":3}')
+            frames = [{"step": i, "time_s": i * 1e-13} for i in range(4)]
+            (out / "frames.json").write_text(json.dumps({"frames": frames}))
+            directory = out / "fields/u"
+            directory.mkdir(parents=True)
+            for i in range(4):
+                values = np.tile([0., 0., 5e-14 * i**2], (32, 1))
+                (directory / f"step_{i}.json").write_text(json.dumps(
+                    {"component_count": 3, "values": values.tolist()},
+                ))
+            summary = {"final_step": 3}
+            self.assertLess(check_free_translation(out, summary, force)["max_displacement_error_m"], 1e-25)
+            first = directory / "step_1.json"
+            snapshot = json.loads(first.read_text())
+            for fraction in (0.75, 0.5):
+                snapshot["values"][16][2] = fraction * 5e-14
+                first.write_text(json.dumps(snapshot))
+                with self.assertRaisesRegex(AssertionError, "step 1 translation error"):
+                    check_free_translation(out, summary, force)
+
     def test_tilted_cube_requires_work_in_the_reduced_energy(self) -> None:
         from examples.validation.magnetoelastic_uniform_loads import _cube_response, build_cube
 

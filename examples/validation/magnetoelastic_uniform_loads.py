@@ -1,4 +1,4 @@
-"""Signed uniform stress on a free magnetostrictive cube in the four Fullmag solvers."""
+"""Signed stress on a free magnetostrictive cube and uniform acceleration of a split bilayer."""
 from __future__ import annotations
 
 import argparse
@@ -11,8 +11,10 @@ import numpy as np
 
 if __package__:
     from . import magnetoelastic_g1_variational_fd as g1
+    from ._mechanical_run_evidence import extract_lane_and_receipt
 else:
     import magnetoelastic_g1_variational_fd as g1
+    from _mechanical_run_evidence import extract_lane_and_receipt
 
 
 def build_cube(engine: str, device: str, increment: float, *, loaded_step: str | None = None):
@@ -136,6 +138,98 @@ def check_tilted(work_dir: Path) -> list[dict]:
     return records
 
 
+def build_split_body(device: str, force: tuple[float, float, float]):
+    """A freely translating bilayer. No interface spring can act in the exact solution."""
+    fm = g1.fm
+    fm.reset()
+    study = fm.study("split_body")
+    study.engine("fdm")
+    study.device(device, precision="double")
+    study.mode("strict")
+    study.cell(10e-9, 10e-9, 10e-9)
+    study.pbc(x=True, y=True, z=False, demag="open")
+    block = fm.Box(20e-9, 20e-9, 40e-9)
+    lower = study.geometry(block.translate((10e-9, 10e-9, 20e-9)), name="bottom", object_id="bottom-id")
+    upper = study.solid(block.translate((10e-9, 10e-9, 60e-9)), name="top", object_id="top-id")
+    for obj in (lower, upper):
+        obj.elasticity = fm.Elasticity.isotropic(E=70e9, nu=0.3, rho=2700.0)
+    # A uniform decoupled magnet selects the same coupled driver on all three lanes.
+    lower.Ms = 140e3
+    lower.Aex = 3.7e-12
+    lower.alpha = 0.05
+    lower.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    lower.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=0.0, B2=0.0, include_rotation=False, anisotropy_reference="clamped",
+    )
+    study.exchange()
+    study.disable_demag()
+    lower.mechanical_bc.traction_free(faces=("z-",))
+    upper.mechanical_bc.traction_free(faces=("z+",))
+    study.mechanical_interfaces.add_schoenberg(
+        "contact", lower, upper, k_n=2e18, k_t=1e18, normal=(0.0, 0.0, 1.0),
+    )
+    study.add(fm.MechanicalLoad(kind="body_force", f=force))
+    dt = 1e-13
+    study.solver(integrator="heun", fix_dt=dt)
+    study.stages.add_run(3 * dt, mechanics="elastodynamics", mechanical_scheme="verlet", mechanical_dt=dt)
+    ir = study.to_ir(stage_index=0, include_geometry_assets=False)
+    return g1._attach_zarr_stage_autosave(
+        ir, stage_id="uniform_acceleration", fields=("u", "m"),
+        scalars=("E_el", "E_kin_el", "E_total"), every_s=dt,
+    )
+
+
+def check_free_translation(output: Path, summary: dict, force: tuple[float, float, float]) -> dict:
+    """Compare every cell and time, including the two layers next to the split faces."""
+    frames = json.loads((output / "frames.json").read_text())["frames"]
+    meta = json.loads((output / "metadata.json").read_text())
+    if (summary["final_step"] != 3 or meta["accepted_solver_steps"] != 3
+            or [row["step"] for row in frames] != [0, 1, 2, 3]):
+        raise AssertionError(f"{output}: missing initial, intermediate or terminal state")
+    worst = 0.0
+    for step, frame in enumerate(frames):
+        t = step * 1e-13
+        if not math.isclose(t, frame["time_s"], rel_tol=2e-15, abs_tol=0.0):
+            raise AssertionError(f"{output}: unexpected time for step {step}")
+        expected = 0.5 * (np.asarray(force) / 2700.0) * t**2
+        u = g1.load_field(output, "u", index=step)
+        if u.shape != (32, 3) or not np.isfinite(u).all():
+            raise AssertionError(f"{output}: expected 32 finite three-component displacements")
+        error = float(np.max(np.abs(u - expected)))
+        worst = max(worst, error)
+        if error > 2e-25:
+            raise AssertionError(f"{output}: step {step} translation error {error:.6g} m")
+    return {"max_displacement_error_m": worst}
+
+
+def check_split_body(work_dir: Path) -> list[dict]:
+    work_dir.mkdir(parents=True, exist_ok=False)
+    records = []
+    for device, expected in (("cpu", "fdm_cpu_reference"), ("cpu", "fdm_cpu_native_hpc"), ("gpu", "fdm_gpu_cuda")):
+        for tag, force in (("plus", (0.0, 0.0, 2.7e16)), ("minus", (0.0, 0.0, -2.7e16)),
+                           ("mixed", (2.7e16, -1.35e16, 2.7e16))):
+            output = work_dir / f"{expected}_{tag}.zarr"
+            ir = build_split_body(device, force)
+            env = {}
+            if device == "cpu":
+                env["FULLMAG_FDM_EXECUTION"] = "cpu" if expected == "fdm_cpu_reference" else expected
+            summary, _ = g1.run_problem_direct(ir, until_s=3 * 1e-13, out_dir=output, extra_env=env)
+            lane, receipt = extract_lane_and_receipt(
+                output, summary, expected_engine="fdm", expected_device=device,
+            )
+            if lane != expected:
+                raise AssertionError(f"{output}: expected {expected}, got {lane}")
+            if device == "gpu":
+                mask = receipt["fdm_gpu_execution_receipt"]["executed_device_operator_mask"]
+                if not mask & (1 << 19) or not mask & (1 << 8):
+                    raise AssertionError(f"{output}: expected coupled Verlet on CUDA")
+            result = check_free_translation(output, summary, force)
+            records.append({"lane": lane, "receipt": receipt, "force_N_m3": force,
+                            "archive": output.name, "sha256": g1.zarr_tree_sha256(output), **result})
+            (work_dir / "results.json").write_text(json.dumps(records, indent=2, allow_nan=False))
+    return records
+
+
 def check(work_dir: Path) -> list[dict]:
     work_dir.mkdir(parents=True, exist_ok=False)
     records = []
@@ -178,6 +272,9 @@ def check(work_dir: Path) -> list[dict]:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--loaded-step", action="store_true", help="Check tilted PG-BB and NCG steps on all five lanes")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--split-body", action="store_true", help="Check uniform acceleration across a split interface")
+    modes.add_argument("--loaded-step", action="store_true", help="Check tilted PG-BB and NCG steps on all five lanes")
     args = parser.parse_args()
-    (check_tilted if args.loaded_step else check)(args.out_dir)
+    run = check_split_body if args.split_body else check_tilted if args.loaded_step else check
+    run(args.out_dir)
