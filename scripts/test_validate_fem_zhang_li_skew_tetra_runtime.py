@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,6 +59,38 @@ def write_runtime_artifacts(artifact_dir: Path) -> None:
 
 
 class ZhangLiRuntimeProvenanceTests(unittest.TestCase):
+    def test_mesh_source_checks_file_identity_including_extended_windows_paths(self) -> None:
+        validator = load_validator()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            mesh = root / "fixture.mesh.json"
+            mesh.write_bytes(b"fixture")
+            if os.name == "nt":
+                alias = Path("\\\\?\\" + str(mesh))
+            else:
+                alias = root / "hardlink.mesh.json"
+                alias.hardlink_to(mesh)
+            self.assertTrue(mesh.samefile(alias))
+            other = root / "other.mesh.json"
+            other.write_bytes(mesh.read_bytes())
+            artifacts = root / "artifacts"
+            write_runtime_artifacts(artifacts)
+            request = dict(backend="fem", device="cpu", precision="double", mode="strict", fallback_policy="forbidden")
+            result = dict(artifact_dir=str(artifacts), requested_execution=request, **request)
+            metadata = artifacts / "metadata.json"
+            metadata.write_text(json.dumps({**json.loads(metadata.read_text()), "requested_execution": request}))
+            final = artifacts / "m_final.json"
+            data = json.loads(final.read_text())
+            data["layout"]["mesh_source"] = str(alias)
+            final.write_text(json.dumps(data))
+            validator.check_runtime_provenance("sample", result, "fem_cpu_native", mesh, "cpu")
+            for invalid in (str(other), str(root / "absent.mesh.json"), None):
+                with self.subTest(source=invalid):
+                    data["layout"]["mesh_source"] = invalid
+                    final.write_text(json.dumps(data))
+                    with self.assertRaisesRegex(ValueError, "mesh source"):
+                        validator.check_runtime_provenance("sample", result, "fem_cpu_native", mesh, "cpu")
+
     def test_rejects_forged_cli_requested_execution_without_matching_artifact_intent(self) -> None:
         validator = load_validator()
         with tempfile.TemporaryDirectory() as temporary_directory:
