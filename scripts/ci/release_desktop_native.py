@@ -287,11 +287,17 @@ def build_fullmag(work, repo):
         env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
         env["INCLUDE"] = str(prefix / "include") + os.pathsep + env["INCLUDE"]
         env["LIB"] = str(prefix / "lib") + os.pathsep + env["LIB"]
-        flags += ["-DPKG_CONFIG_EXECUTABLE=" + pkgconf.as_posix()]
+        # MSVC's OpenMP 2.0 front end rejects the unsigned indices used in
+        # FDM loops (C3016). Keep the portable loops in this desktop profile.
+        flags += ["-DPKG_CONFIG_EXECUTABLE=" + pkgconf.as_posix(), "-DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON"]
     configure(work, repo / "native", build, flags, env)
     subprocess.run([
         "cmake", "--build", build, "--parallel", "3", "--target",
-        "fullmag_fdm", "fullmag_fem", "fullmag_postprocess", "--", "-k", "35",
+        "fullmag_fdm", "fullmag_fem", "fullmag_postprocess", "fdm_aligned_buffer_contract", "--", "-k", "35",
+    ], env=env, check=True)
+    subprocess.run([
+        "ctest", "--test-dir", build / "backends/fdm", "--output-on-failure",
+        "--no-tests=error", "-R", "^fdm_aligned_buffer_contract$",
     ], env=env, check=True)
 
 

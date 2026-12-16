@@ -45,7 +45,9 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__)
+#if defined(_WIN32)
+#include <malloc.h>
+#elif defined(__linux__)
 #include <sys/mman.h>
 #endif
 
@@ -156,7 +158,11 @@ struct AlignedPaddedF64Buffer {
 
     void release() {
         if (ptr != nullptr) {
+#if defined(_WIN32)
+            _aligned_free(ptr);
+#else
             std::free(ptr);
+#endif
             ptr = nullptr;
         }
         count = 0;
@@ -170,7 +176,11 @@ struct AlignedPaddedF64Buffer {
         const size_t raw_elems = logical_count + static_cast<size_t>(kTailPadFp64);
         const size_t aligned_elems = ((raw_elems + 7u) / 8u) * 8u;
         const size_t bytes = aligned_elems * sizeof(double);
+#if defined(_WIN32)
+        void *mem = _aligned_malloc(bytes, kCacheAlignBytes);
+#else
         void *mem = std::aligned_alloc(kCacheAlignBytes, bytes);
+#endif
         if (mem == nullptr) return false;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         if (bytes >= (2u * 1024u * 1024u)) {

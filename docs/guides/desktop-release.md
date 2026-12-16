@@ -20,8 +20,9 @@ a compatible NVIDIA driver and a GPU with compute capability 8.0 or later. Run `
 the engines on this computer. On Windows use `bin\fullmag.exe runtime doctor`.
 
 The desktop FEM build uses serial MFEM and hypre, with cuDSS for supported
-GPU solves. MPI, parallel hypre, libCEED and SLEPc are unavailable. Features that
-use a managed compute service require a separate service configuration.
+GPU solves. MPI, parallel hypre, libCEED, oneMKL and SLEPc are unavailable.
+The Windows build runs the native C++ loops without OpenMP. Features that use
+a managed compute service require a separate service configuration.
 
 ## Check the installation
 
