@@ -16,6 +16,19 @@ import urllib.request
 import uuid
 
 
+def check_waiting_controls(status, solver, queue):
+    # A cached "running" state here can leave Compute disabled until a later command.
+    solve = [control for control in queue["runtime_controls"] if control["kind"] == "solve"]
+    if (status["lifecycle"]["solver"] != "waiting_for_compute"
+            or status["lifecycle"]["commandability"] != "allowed"
+            or status["run"]["solver_steps"] != 0
+            or solver["run_id"] != status["run"]["run_id"]
+            or solver["runtime_state"] != "waiting_for_compute" or solver["is_busy"]
+            or len(solve) != 1 or solve[0]["enabled"] is not True):
+        raise ValueError(f"Compute blocked before launch: {status['lifecycle']}, "
+                         f"solver={solver['runtime_state']}, solve={solve}")
+
+
 def check_result_close(results: Path, *, solve: bool) -> None:
     if (results / ".fullmag-active.lock").exists():
         raise RuntimeError("The closed desktop script left its output directory locked")
@@ -36,9 +49,8 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, 
     receipt = directory / "receipt.json"
     child_env = dict(env, FULLMAG_API_INSTANCE_ID=instance, FULLMAG_API_BIND_IP="127.0.0.1",
                      FULLMAG_LAUNCHED_BY="desktop", FULLMAG_REPO_ROOT=str(cli.parent.parent))
-    if solve:
-        # A tiny solve can finish between two UI publications.
-        child_env["FULLMAG_LIVE_PUBLISH_INTERVAL_MS"] = "1800"
+    # Catch incorrect first publications even when the next update would repair them.
+    child_env["FULLMAG_LIVE_PUBLISH_INTERVAL_MS"] = "1800"
     process = subprocess.Popen([
         cli, "--interactive", *([] if solve else ["--wait-for-solve"]), "--ui", "desktop", "--launched-by", "desktop",
         "--api-port", str(port), "--expect-script-sha256", hashlib.sha256(script.read_bytes()).hexdigest(),
@@ -75,6 +87,13 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, 
                 live = json.load(response)["resources"]
             if not expected_grid or live.get("domain_generation_id") != expected_grid:
                 raise ValueError(f"Desktop workspace did not accept the solver grid: {live.get('domain_generation_id')}")
+        else:
+            def read_resource(path):
+                with client.open(api + "/v2/sessions/current/" + path, timeout=10) as response:
+                    return json.load(response)
+
+            check_waiting_controls(read_resource("status"), read_resource("simulation/solver/status"),
+                                   read_resource("simulation/commands"))
     finally:
         if process.poll() is None:
             (directory / "stop-request").touch()

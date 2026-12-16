@@ -308,6 +308,23 @@ class NativeDesktopReleaseTests(unittest.TestCase):
             self.assertLess(commands.index("stage_release_native.py"), commands.index("stage_release_runtime.py"))
             self.assertLess(commands.index("stage_release_runtime.py"), commands.index("files_sha256"))
 
+    def test_first_compute_requires_the_same_ready_run_in_all_three_resources(self):
+        check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_waiting_controls"]
+        status = dict(lifecycle=dict(solver="waiting_for_compute", commandability="allowed"),
+                      run=dict(run_id="r", solver_steps=0))
+        solver = dict(runtime_state="waiting_for_compute", is_busy=False, run_id="r")
+        queue = dict(runtime_controls=[dict(kind="solve", enabled=True)])
+        check(status, solver, queue)
+        for readings in (
+            (dict(status, lifecycle=dict(solver="running", commandability="forbidden")), solver, queue),
+            (status, dict(solver, runtime_state="running", is_busy=True), queue),
+            (status, dict(solver, run_id="old"), queue),
+            (status, solver, dict(runtime_controls=[dict(kind="solve", enabled=False)])),
+            (status, solver, dict(runtime_controls=[])),
+        ):
+            with self.subTest(readings=readings), self.assertRaisesRegex(ValueError, "Compute blocked"):
+                check(*readings)
+
     def test_mpi_relaxation_includes_a_separate_initial_sample(self):
         smoke = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))
         check = smoke["check_demag_samples"]

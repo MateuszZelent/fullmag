@@ -10665,7 +10665,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         mut stage_execution_plans,
         mut current_plan_summary,
         mut initial_execution_plan,
-        initial_live_state,
+        mut initial_live_state,
         initial_fem_mesh,
         mut initial_fem_mesh_asset,
     ) = run_solver_initialization(&live_workspace, !solver_initialization_required, || {
@@ -10836,12 +10836,34 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         execution_mode_name(final_execution_mode),
         execution_precision_name(final_precision),
     );
+    // Publish the gate with the prepared domain. A transient running state can
+    // leave the desktop tracking an active solver before the first Compute.
+    let wait_for_solve_requested = attached_wait_for_solve_enabled()
+        || stages[0]
+            .ir
+            .problem_meta
+            .runtime_metadata
+            .get("wait_for_solve")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+    let wait_for_solve_supported = wait_for_solve_supported(&initial_execution_plan.backend_plan);
+    let hold_for_compute = wait_for_solve_should_block(
+        wait_for_solve_requested,
+        wait_for_solve_supported,
+        args.headless,
+    );
+    let initial_status = if hold_for_compute {
+        set_live_state_status(&mut initial_live_state, "waiting_for_compute", Some(false));
+        "waiting_for_compute"
+    } else {
+        "running"
+    };
     let initial_live_metadata =
-        current_live_metadata(&stages[0].ir, &initial_execution_plan, "running");
+        current_live_metadata(&stages[0].ir, &initial_execution_plan, initial_status);
     let initial_mesh_workspace = current_mesh_workspace(
         &stages[0].ir,
         &initial_execution_plan,
-        "running",
+        initial_status,
         current_mesh_quality.as_ref(),
         &current_mesh_history,
     );
@@ -10849,7 +10871,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         session: build_session_manifest(
             &session_id,
             &run_id,
-            "running",
+            initial_status,
             interactive_requested,
             &script_path,
             &final_problem_name,
@@ -10859,7 +10881,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             started_at_unix_ms,
             plan_summary_json(&current_plan_summary),
         ),
-        run: build_run_manifest(&run_id, &session_id, "running", &artifact_dir),
+        run: build_run_manifest(&run_id, &session_id, initial_status, &artifact_dir),
         live_state: initial_live_state,
         fem_mesh: initial_fem_mesh,
         metadata: Some(initial_live_metadata),
@@ -11337,53 +11359,22 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     display_selection_handle.enable_command_polling();
 
     // ── wait_for_solve gate ──────────────────────────────────────────────
-    let wait_for_solve_requested = attached_wait_for_solve_enabled()
-        || stages
-            .first()
-            .map(|stage| {
-                stage
-                    .ir
-                    .problem_meta
-                    .runtime_metadata
-                    .get("wait_for_solve")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-    let _is_fem_backend = matches!(&initial_execution_plan.backend_plan, BackendPlanIR::Fem(_));
-    let wait_for_solve_supported = wait_for_solve_supported(&initial_execution_plan.backend_plan);
     if let Some(command_id) = grid_refresh_command_id.as_deref() {
         anyhow::ensure!(
             !command_id.is_empty()
-                && wait_for_solve_should_block(wait_for_solve_requested, wait_for_solve_supported, args.headless)
+                && hold_for_compute
                 && matches!(&initial_execution_plan.backend_plan, BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_)),
             "grid-only attached runtime requires an interactive FDM wait-for-solve command pin"
         );
     }
 
-    if wait_for_solve_should_block(
-        wait_for_solve_requested,
-        wait_for_solve_supported,
-        args.headless,
-    ) {
+    if hold_for_compute {
         let wait_message = wait_for_solve_prompt(&initial_execution_plan.backend_plan);
         eprintln!("[fullmag] {}", wait_message.to_lowercase());
         live_workspace.push_log("system", wait_message);
         crate::script_launch::note_stage(crate::script_launch::Stage::WaitingForSolve);
         // Switch to slow publish mode — solver loop will produce its own cadenced updates.
         live_workspace.set_publish_fast_mode(false);
-        live_workspace.update(|state| {
-            state.session.status = "waiting_for_compute".to_string();
-            state.run.status = "waiting_for_compute".to_string();
-            set_live_state_status(&mut state.live_state, "waiting_for_compute", Some(false));
-            state.mesh_workspace = current_mesh_workspace(
-                &stages[0].ir,
-                &initial_execution_plan,
-                "waiting_for_compute",
-                current_mesh_quality.as_ref(),
-                &current_mesh_history,
-            );
-        });
 
         // ── Auto-coarsen: if mesh exceeds the interactive RAM budget, remesh with larger hmax ──
         if let BackendPlanIR::Fem(fem_plan) = &initial_execution_plan.backend_plan {
