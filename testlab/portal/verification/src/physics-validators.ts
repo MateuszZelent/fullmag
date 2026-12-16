@@ -664,16 +664,32 @@ function estimateCrossCorrelationLagSeconds(
   return (bestK + subSampleShift) * dt;
 }
 
+// TableAutoSave may already have emitted the endpoint when the MuMax3 worker
+// appends TableSave(). Collapse exactly one identical (time, value) pair for
+// this metric without modifying the recorded series or sorting any other rows.
+function withoutRepeatedOracleEndpoint(curve: SeriesCurve): SeriesCurve {
+  const { x, y } = curve;
+  if (!Array.isArray(x) || !Array.isArray(y) || x.length < 3 || x.length !== y.length) {
+    return curve;
+  }
+  const last = x.length - 1;
+  if (x[last] !== x[last - 1] || y[last] !== y[last - 1]) return curve;
+  return { ...curve, x: x.slice(0, last), y: y.slice(0, last) };
+}
+
 /**
  * Evaluates full trajectory closeness (`series.close`): domain coverage >= 0.98,
  * continuous piecewise-linear relative L2 & L_inf norms, cross-correlation phase lag |Delta t_lag|,
  * and linearly interpolated zero-crossing switching time |Delta t_switch|.
  */
 export function evaluateSeriesClose(
-  baseline: SeriesCurve,
+  rawBaseline: SeriesCurve,
   candidate: SeriesCurve,
   rule: SeriesCloseAssertion,
 ): SeriesAssertionOutcome {
+  const baseline = rule.baseline_source === "oracle_mumax3"
+    ? withoutRepeatedOracleEndpoint(rawBaseline)
+    : rawBaseline;
   const expectedUnit = rule.unit.trim();
   const baseUnit = baseline.unit ? baseline.unit.trim() : expectedUnit;
   const candUnit = candidate.unit ? candidate.unit.trim() : expectedUnit;
