@@ -169,15 +169,6 @@ export function StartScreen({ kernel }: ModuleProps) {
     pendingScriptImportDecision.current?.("cancel");
     pendingScriptImportDecision.current = null;
   }, []);
-  const computeProbe = useComputeProbe();
-  const { compute } = computeProbe;
-  const executionAvailability = useExecutionAvailability({
-    compute,
-    error: computeProbe.error,
-    nodeInventory: computeProbe.nodeInventory,
-    refreshing: computeProbe.refreshing,
-    stale: computeProbe.stale,
-  });
   const authorName = useAuthorName();
   const {
     section,
@@ -192,6 +183,10 @@ export function StartScreen({ kernel }: ModuleProps) {
     startScreenStore.getServerSnapshot,
   );
   const homeViewOpen = useSyncExternalStore(homeView.subscribe, homeView.isOpen, () => false);
+  const computeProbe = useComputeProbe(canUseDesktopFs && selectedScriptId != null && section === "home");
+  const { compute } = computeProbe;
+  const executionAvailability = useExecutionAvailability(computeProbe);
+  const scriptAvailability = useExecutionAvailability(computeProbe, computeProbe.standaloneScriptGpu);
   const archivedResults = useWorkspaceArchivedResults(section === "home", homeViewOpen);
   const apiScope = kernel.api.resourceCacheScope;
   const currentApiScope = useRef(apiScope);
@@ -852,7 +847,7 @@ export function StartScreen({ kernel }: ModuleProps) {
           void scripts.forget(id);
         },
         onCreateProjectFromScript: createProjectFromServerScript,
-        executionAvailability,
+        executionAvailability: scriptAvailability,
       }}
       projectCreator={projectCreator}
       scriptSaver={scriptSaver}

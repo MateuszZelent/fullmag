@@ -9,10 +9,12 @@ import {
   usePlatformCapabilitiesResource,
   usePlatformComputeNodesResource,
   usePlatformGpuInventoryResource,
+  usePlatformRuntimeServiceResource,
 } from "@/kernel/resources/runtimeExplorerResources";
 import { useCpuTelemetryResource, useGpuTelemetryResource } from "@/kernel/resources/studyRuntimeResources";
 
 import { probeCompute } from "./computeProbe";
+import { standaloneScriptGpuReady } from "./executionAvailability";
 import {
   computeFromTelemetry,
   describeRuntimeLanes,
@@ -53,14 +55,22 @@ function elapsedSinceResourceReceipt<TData>(
 }
 
 /** One owner for the rail, settings, templates and project compatibility checks. */
-export function useComputeProbe(): ComputeProbeController {
+export function useComputeProbe(localScript = false): ComputeProbeController {
   const { api } = useKernel();
   const cpu = useCpuTelemetryResource();
   const gpu = useGpuTelemetryResource();
   const capabilities = usePlatformCapabilitiesResource();
-  const platformGpus = usePlatformGpuInventoryResource();
   const nodeInventoryResource = usePlatformComputeNodesResource();
   const nodeInventoryData = nodeInventoryResource.data;
+  const checkStandalone = localScript && nodeInventoryData?.state === "not_probed" &&
+    nodeInventoryData.nodes.length === 0 && typeof api.platform?.runtimeService === "function";
+  const runtimeService = usePlatformRuntimeServiceResource({
+    enabled: checkStandalone,
+    pollIntervalMs: COMPUTE_POLL_MS,
+  });
+  const platformGpus = usePlatformGpuInventoryResource({
+    pollIntervalMs: checkStandalone ? COMPUTE_POLL_MS : 0,
+  });
   const nodeInventoryStatus = nodeInventoryResource.status;
   const nodeInventoryRefreshError = nodeInventoryResource.refreshError;
   const [freshnessNow, setFreshnessNow] = useState<number | undefined>(undefined);
@@ -81,6 +91,10 @@ export function useComputeProbe(): ComputeProbeController {
   const cpuTelemetryReceipt = useMemo(
     () => resourceReceipt(cpu.data),
     [cpu.data],
+  );
+  const inventoryReceipt = useMemo(
+    () => resourceReceipt(platformGpus.data),
+    [platformGpus.data],
   );
   const gpuTelemetryReceipt = useMemo(
     () => resourceReceipt(gpu.data),
@@ -180,6 +194,7 @@ export function useComputeProbe(): ComputeProbeController {
   const { refetch: refetchGpu } = gpu;
   const { refetch: refetchCapabilities } = capabilities;
   const { refetch: refetchPlatformGpus } = platformGpus;
+  const { refetch: refetchRuntimeService } = runtimeService;
   const { refetch: refetchNodeInventory } = nodeInventoryResource;
   const updateNodePolicy = useCallback(async (
     nodeId: string,
@@ -209,9 +224,11 @@ export function useComputeProbe(): ComputeProbeController {
     refetchGpu();
     refetchCapabilities();
     refetchPlatformGpus();
+    if (checkStandalone) refetchRuntimeService();
     refetchNodeInventory();
     setDesktopRefreshId((id) => id + 1);
-  }, [refetchCpu, refetchGpu, refetchCapabilities, refetchPlatformGpus, refetchNodeInventory]);
+  }, [checkStandalone, refetchCpu, refetchGpu, refetchCapabilities, refetchPlatformGpus,
+    refetchNodeInventory, refetchRuntimeService]);
 
   // Sampling owns no extra cache or transport. Hidden windows do not request samples.
   useEffect(() => {
@@ -283,6 +300,13 @@ export function useComputeProbe(): ComputeProbeController {
   return {
     compute,
     nodeInventory,
+    standaloneScriptGpu: standaloneScriptGpuReady({
+      localScript: checkStandalone,
+      compute,
+      service: runtimeService,
+      inventory: platformGpus,
+      inventoryAgeMs: elapsedSinceResourceReceipt(inventoryReceipt, platformGpus.data, resourceClockNow),
+    }),
     canEditNodePolicy: localAuthoringPinAllowed && hasLocalComputeOperator,
     canPublishExecutionProfiles: localAuthoringPinAllowed && hasLocalComputeOperator,
     refreshing: (needsDesktop && desktopRefreshing) ||
