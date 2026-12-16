@@ -1,6 +1,5 @@
 """Connect the hosted native build to Cargo and stage only runtime libraries."""
 import argparse
-import hashlib
 import os
 from pathlib import Path
 import re
@@ -84,35 +83,41 @@ def stage_linux(root, work, notices):
                 raise ValueError(f"Runtime dependency resolved outside the archive: {line}")
 
 
-def stage_windows(root, work, repo, notices):
+def stage_windows_dependencies(root, repo, *, work=None):
+    """Resolve the executable directory independently of Python and the runner PATH."""
     sys.path.insert(0, str(repo / "scripts/windows"))
     from plan_pe_dependencies import plan_dependencies
-    from verify_pe_dependencies import audit_bin
+    from verify_pe_dependencies import audit_bin, file_sha256
 
     out = root / "bin"
-    for module in MODULES:
-        copy_library(product(work / "build", f"fullmag_{module}.dll"), out)
-    ports = repo / "_deps/vcpkg/installed/x64-windows"
-    cuda = work / "cuda/bin"
     redist = Path(os.environ["VCToolsRedistDir"]) / "x64"
-    roots = [ports / "bin", cuda, work / "cudss/bin"]
-    roots.extend(p for p in redist.iterdir() if re.fullmatch(r"Microsoft\.VC\d+\.(CRT|OpenMP|CXXAMP)", p.name))
+    roots = [p for p in redist.iterdir() if re.fullmatch(r"Microsoft\.VC\d+\.(CRT|OpenMP|CXXAMP)", p.name)]
     dumpbin = Path(os.environ["VCToolsInstallDir"]) / "bin/Hostx64/x64/dumpbin.exe"
-    # cuBLAS and cuSPARSE may load these two dynamically on first use.
-    for pattern in ("cublasLt64_*.dll", "nvJitLink_*.dll"):
-        path = product(cuda, pattern)
-        check_cuda_name(path.name)
-        copy_library(path, out)
-    plan = plan_dependencies(out, dumpbin, roots, allow_cuda_driver=True)
+    native = work is not None
+    if native:
+        cuda = work / "cuda/bin"
+        roots.extend([repo / "_deps/vcpkg/installed/x64-windows/bin", cuda, work / "cudss/bin"])
+        # cuBLAS and cuSPARSE may load these two dynamically on first use.
+        for pattern in ("cublasLt64_*.dll", "nvJitLink_*.dll"):
+            path = product(cuda, pattern)
+            check_cuda_name(path.name)
+            copy_library(path, out)
+    plan = plan_dependencies(out, dumpbin, roots, allow_cuda_driver=native)
     for item in plan["sources"]:
         source = Path(item["source"])
-        if source.is_relative_to(cuda):
+        if native and source.is_relative_to(cuda):
             check_cuda_name(source.name)
         file = copy_library(source, out)
-        with file.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
-                raise ValueError(f"Windows library digest mismatch: {file}")
-    audit_bin(out, dumpbin, allow_cuda_driver=True)
+        if file_sha256(file) != item["sha256"]:
+            raise ValueError(f"Windows library digest mismatch: {file}")
+    audit_bin(out, dumpbin, allow_cuda_driver=native)
+
+
+def stage_windows(root, work, repo, notices):
+    for module in MODULES:
+        copy_library(product(work / "build", f"fullmag_{module}.dll"), root / "bin")
+    stage_windows_dependencies(root, repo, work=work)
+    ports = repo / "_deps/vcpkg/installed/x64-windows"
     for package in ("gmp", "mpfr", "boost-math", "boost-multiprecision"):
         shutil.copyfile(ports / "share" / package / "copyright", notices / f"{package}.txt")
 
@@ -128,8 +133,8 @@ def main():
         sys.exit("A pinned GitHub-hosted desktop release checkout is required")
     work = Path(os.environ["RUNNER_TEMP"]).resolve() / "fullmag-native"
     windows = os.name == "nt"
-    links = link_directories(work / "build", windows)
     if args.archive is None:
+        links = link_directories(work / "build", windows)
         with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
             for name, path in links.items():
                 print(f"{name}={path}", file=env)
@@ -137,6 +142,9 @@ def main():
     root = args.archive.resolve(strict=True)
     if root.parent != repo / "dist" or not root.name.startswith("fullmag-"):
         sys.exit("Expected the desktop package under dist/")
+    if windows and os.environ.get("DESKTOP_PROFILE") == "reference":
+        stage_windows_dependencies(root, repo)
+        return
     notices = root / "licenses"
     notices.mkdir(exist_ok=True)
     shutil.copyfile(work / "cuda/LICENSE", notices / "NVIDIA-CUDA.txt")

@@ -111,6 +111,37 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         for shared in ("libcublasLt.so.12", "cufft64_11.dll", "nvJitLink_120_0.dll", "libnvJitLink.so.12"):
             packager["check_cuda_name"](shared)
 
+    def test_reference_windows_stages_only_the_imported_application_local_crt(self):
+        from scripts.test_windows_pe_dependencies import image
+
+        stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_native.py"))
+        out = self.work / "bin"
+        out.mkdir()
+        image(out / "fullmag-ui.exe")
+        redist = self.work / "redist"
+        crt = redist / "x64/Microsoft.VC143.CRT"
+        crt.mkdir(parents=True)
+        for name in ("vcruntime140.dll", "vcruntime140_1.dll", "unused.dll"):
+            image(crt / name)
+        dependencies = {
+            "fullmag-ui.exe": ["vcruntime140_1.dll", "kernel32.dll"],
+            "vcruntime140_1.dll": ["vcruntime140.dll"],
+            "vcruntime140.dll": ["ucrtbase.dll"],
+        }
+
+        def dump(command, **kwargs):
+            names = dependencies[Path(command[-1]).name]
+            report = ["File Type: DLL", "Image has the following dependencies:", *names, "Summary"]
+            return subprocess.CompletedProcess(command, 0, stdout="\n".join(report))
+
+        env = {"VCToolsRedistDir": str(redist), "VCToolsInstallDir": str(self.work)}
+        with mock.patch.dict(os.environ, env), mock.patch.object(subprocess, "run", side_effect=dump):
+            stage["stage_windows_dependencies"](self.work, ROOT)
+            self.assertEqual({p.name for p in out.iterdir()}, set(dependencies))
+            dependencies["fullmag-ui.exe"].append("nvcuda.dll")
+            with self.assertRaisesRegex(ValueError, "Missing SDK dependency"):
+                stage["stage_windows_dependencies"](self.work, ROOT)
+
     def test_only_complete_archive_pairs_are_publishable(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
         inputs = workflow[True]["workflow_dispatch"]["inputs"]

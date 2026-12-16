@@ -359,6 +359,11 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --dir apps/control-room build
 
+      - name: Select the application-local Visual C++ runtime
+        if: inputs.solver_profile == 'reference'
+        shell: pwsh
+        run: ./scripts/ci/select_release_msvc.ps1
+
       - name: Assemble Windows release bundle
         shell: pwsh
         env:
@@ -385,10 +390,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows embedded Python staging failed" }
           Copy-Item -LiteralPath LICENSE, NOTICE, CITATION.cff, CITATION.bib -Destination $DIST
           $identity = Get-Content source-identity.json -Raw | ConvertFrom-Json
+          python -B scripts/ci/stage_release_native.py $DIST
+          if ($LASTEXITCODE) { throw "Windows runtime staging failed" }
           $runtimeArgs = @()
           if ($env:DESKTOP_PROFILE -eq 'native') {
-            python -B scripts/ci/stage_release_native.py $DIST
-            if ($LASTEXITCODE) { throw "Native runtime staging failed" }
             $runtimeArgs += "--native"
           }
           python -B scripts/ci/stage_release_runtime.py $DIST $TAG @runtimeArgs

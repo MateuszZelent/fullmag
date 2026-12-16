@@ -17,22 +17,7 @@ runs:
     - name: Select Visual Studio 2022 x64
       if: runner.os == 'Windows'
       shell: pwsh
-      run: |
-        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-        $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        if (-not $vs) { throw "Visual Studio 2022 x64 is missing" }
-        Push-Location -LiteralPath (Join-Path $vs 'Common7\Tools')
-        try {
-          $vars = & cmd.exe /d /c 'call .\VsDevCmd.bat -no_logo -arch=x64 -host_arch=x64 && set'
-          if ($LASTEXITCODE) { throw "MSVC configuration failed" }
-        } finally {
-          Pop-Location
-        }
-        foreach ($line in $vars) {
-          if ($line -match '^(INCLUDE|LIB|LIBPATH|Path|WindowsSDKDir|WindowsSDKVersion|VCToolsInstallDir|VCToolsRedistDir|VCINSTALLDIR|VSINSTALLDIR|VSCMD_ARG_TGT_ARCH)=') {
-            $line >> $env:GITHUB_ENV
-          }
-        }
+      run: ./scripts/ci/select_release_msvc.ps1
 
     - name: Prepare the pinned CUDA development libraries without a driver
       shell: pwsh
