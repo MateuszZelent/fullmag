@@ -1018,7 +1018,7 @@
       "mode": "solver_headless",
       "target": "fullmag-solver",
       "profile": "fullmag-solver-gpu",
-      "timeout_s": 1200,
+      "timeout_s": 86400,
       "catalog_tier": "release_gate",
       "test_level": "physics_validation",
       "purposes": ["regression", "scientific_qualification", "release_gate"],

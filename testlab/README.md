@@ -156,6 +156,23 @@ administrację, urządzenia oraz wyniki obliczeń. Bramka nie łączy się z dzi
 Hubem i nie uruchamia solverów. Kwalifikacja wykonawców i testy aktualizacji
 Windows pozostają osobnymi zadaniami.
 
+## µMAG Standard Problem #4, pole 1
+
+W badaniu `mumag-sp4` każdy wariant ma do 24 godzin na wykonanie.
+Plik `adapters/fullmag-scenarios/mumag-sp4/reference.mx3` korzysta ze
+standardowego warunku końca `Relax()` jak w `external_solvers/3/test/standardproblem4.mx3`.
+Dodatni próg maksymalnego momentu może zatrzymać relaksację w pętli,
+gdy szum numeryczny FP32 uniemożliwia jego osiągnięcie. Domyślna procedura
+MuMax3 ocenia spadek energii i poprawę normy momentu. Szczegóły opisuje
+[nota 0980, sekcja 3.3.1](../docs/physics/0980-mumag-standard-problem-4-fem-application-validation.md#331-exact-mumax3-reference-behavior)
+oraz funkcja `Relax` w `external_solvers/3/engine/relax.go`.
+
+Fullmag zachowuje własne `add_relax(tolT=1e-6)` i limit 100 000 kroków.
+Porównanie obejmuje stan S, przebiegi średnich składowych magnetyzacji
+w czasie 1 ns po włączeniu pola oraz pierwsze przejście średniej składowej
+x przez zero. Tolerancja czasu przełączenia wynosi 25 ps. Wydłużenie
+limitu wykonania nie zmienia tych kryteriów ani czasu fizycznego.
+
 ## Odbiór przypadku anisenergy
 
 Katalog i kreator korzystają z jednego [pakietu](adapters/fullmag-scenarios/anisenergy-parity-convergence/).
