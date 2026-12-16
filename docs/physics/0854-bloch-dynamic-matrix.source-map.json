@@ -110,7 +110,8 @@
       "sources": [
         "basis",
         "solve",
-        "reconstruct"
+        "reconstruct",
+        "check-stripes"
       ]
     },
     {
@@ -387,6 +388,12 @@
       "path": "examples/validation/check_bdmm_uniform.py",
       "symbol": "check_uniform",
       "responsibility": "Niezależna kontrola modów jednorodnego filmu"
+    },
+    {
+      "id": "check-stripes",
+      "path": "examples/validation/check_bdmm_stripes.py",
+      "symbol": "check_stripes",
+      "responsibility": "Kontrola częstości, obwiedni i wag jednowarstwowej cykloidy"
     }
   ],
   "public_api": {

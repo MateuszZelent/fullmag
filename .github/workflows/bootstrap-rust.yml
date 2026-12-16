@@ -90,17 +90,21 @@ jobs:
           cargo test --locked -p fullmag-plan -p fullmag-runner -p fullmag-application -p fullmag-authoring --lib bdmm
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::bdmm_publication_requires_its_exact_cpu_basis_and_envelopes -- --exact
 
-      - name: Compare folded BDMM bands and complex envelopes to the uniform film
+      - name: Compare BDMM bands and complex envelopes to uniform and stripe references
+        env:
+          OPENBLAS_NUM_THREADS: "1"
         run: |
-          case_root="$(mktemp -d "$RUNNER_TEMP/fullmag-bdmm.XXXXXX")"
-          cargo run --locked -p fullmag-cli --bin fullmag -- \
-              examples/validation/bdmm_uniform.py --headless \
-              --python "$(command -v python)" --data-format zarr \
-              --workspace-root "$case_root/sessions" --temp-dir "$case_root/scratch" \
-              --output-dir "$case_root/results.zarr" --receipt "$case_root/receipt.json"
-          python -B examples/validation/check_bdmm_uniform.py \
-              --run-receipt "$case_root/receipt.json" \
-              "$case_root/results.zarr"/stages/stage_*/eigen/spectrum.v2.json
+          for film in uniform stripes; do
+            case_root="$(mktemp -d "$RUNNER_TEMP/fullmag-bdmm.XXXXXX")"
+            cargo run --locked -p fullmag-cli --bin fullmag -- \
+                "examples/validation/bdmm_$film.py" --headless \
+                --python "$(command -v python)" --data-format zarr \
+                --workspace-root "$case_root/sessions" --temp-dir "$case_root/scratch" \
+                --output-dir "$case_root/results.zarr" --receipt "$case_root/receipt.json"
+            python -B "examples/validation/check_bdmm_$film.py" \
+                --run-receipt "$case_root/receipt.json" \
+                "$case_root/results.zarr/artifacts/eigen/spectrum.v2.json"
+          done
 
       - name: Check native harmonic susceptibility ABI
         run: |

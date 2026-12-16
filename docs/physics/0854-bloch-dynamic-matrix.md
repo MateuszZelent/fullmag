@@ -340,6 +340,19 @@ obcięcia bazy. Oba odnoszą normę błędu do większej z wartości
 $\gamma_0\max |(K_P)_{ij}|$ i $|\omega|$. Nawet niski błąd w rzucie
 wymaga kontroli zbieżności częstości i wag pod wpływem zwiększania bazy.
 
+[Kontrola pasków](../../examples/validation/check_bdmm_stripes.py) korzysta
+z tego samego stanu równowagi. Dla tej jednowarstwowej cykloidy
+przy $q_y=0$ sztywności wychylenia w płaszczyźnie xz i wychylenia
+wzdłuż y tworzą osobne bloki. Po wyeliminowaniu jednej współrzędnej
+kwadraty częstości wynikają z wartości własnych iloczynu tych bloków.
+Skrypt buduje je w NumPy przez jawną macierz fal płaskich. Porównuje
+328 częstości, sprawdza zespolone obwiednie w obu równaniach ruchu
+i przelicza 13 448 wektorów wag. Granice błędu wynoszą $10^{-8}$ dla
+częstości względnej i normy residuum podzielonej przez $|\omega|$
+oraz $10^{-10}$ dla składowej normalnej i wag. To test dyskretnego
+modelu dla ustalonego okresu. Porównanie z dynamiką czasową wymaga
+osobnego przebiegu.
+
 (limitations)=
 ## Granice weryfikacji
 
@@ -378,3 +391,4 @@ Sama nota i testy operatora nie kwalifikują czasu skanu ani GPU.
 | `packages/fullmag-py/src/fullmag/analysis/bdmm.py` | `project_mode_envelope` | Wybrana głębokość detekcji |
 | `packages/fullmag-py/src/fullmag/analysis/bdmm_fit.py` | `fit_frequencies` | Przypisanie obserwacji i koszt |
 | `examples/validation/check_bdmm_uniform.py` | `check_uniform` | Niezależna kontrola modów jednorodnego filmu |
+| `examples/validation/check_bdmm_stripes.py` | `check_stripes` | Kontrola częstości, obwiedni i wag jednowarstwowej cykloidy |
