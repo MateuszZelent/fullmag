@@ -104,11 +104,11 @@ ENGINES = {
 }
 
 
-def check_execution(run, actual, backend, device):
+def check_execution(run, actual, backend, device, *, demag=False):
     family, engine, _ = ENGINES[backend, device]
     expected = {"backend": backend, "device": device, "precision": "double", "mode": "strict"}
     requested = run["requested_execution"]
-    if (run["status"] != "completed" or run["total_steps"] != (4 if backend == "fdm" else 10)
+    if (run["status"] != "completed" or run["total_steps"] != (4 if backend == "fdm" or demag else 10)
             or not math.isfinite(run["final_e_total"])
             or any(requested.get(k) != v or actual.get(k) != v for k, v in expected.items())
             or requested.get("fallback_policy") != "forbidden"
@@ -117,13 +117,34 @@ def check_execution(run, actual, backend, device):
         raise ValueError(f"Incorrect {backend} {device} execution: requested={requested}, resolved={actual}")
 
 
-def run_case(root, examples, work, env, backend, device):
+def check_demag_samples(run, rows):
+    # The desktop CSV includes the initial state before the accepted iterations.
+    if [int(row["step"]) for row in rows] != list(range(run["total_steps"] + 1)):
+        raise ValueError("Expected the initial state followed by each accepted FEM step")
+    initial = rows[0]
+    if (float(initial["time"]) != 0 or float(initial["solver_dt"]) != 0
+            or not 0 <= float(initial["max_torque_T"]) < math.inf
+            or not math.isfinite(float(initial["E_total"]))
+            or float(rows[1]["E_total"]) > float(initial["E_total"]) + 1e-24
+            or not 0 < float(initial["E_demag"]) < math.inf
+            or not 0 < run["final_e_demag"] < math.inf):
+        raise ValueError("Invalid initial state or demagnetization energy in the FEM relaxation sample")
+
+
+def run_case(root, examples, work, env, backend, device, *, demag=False):
     family, engine, provenance = ENGINES[backend, device]
     name = "fdm_cpu_relax_smoke.py" if backend == "fdm" else "fem_zhang_li_skew_tetra_runtime.py"
+    if demag:
+        name = "fem_relax_gpu_smoke.py"
+        algorithm = "projected_gradient_bb"
+        env = dict(env, FULLMAG_RELAX_DEVICE=device, FULLMAG_RELAX_ALGORITHM=algorithm,
+                   FULLMAG_RELAX_MAX_STEPS="4", FULLMAG_RELAX_ENABLE_DEMAG="1")
+        if device == "gpu":
+            env["FULLMAG_FEM_REQUIRE_GPU"] = "1"
     work.mkdir()
     script = work / name
     files = [name]
-    if backend == "fem":
+    if backend == "fem" and not demag:
         files.append("assets/zhang_li_skew_tetra_r0.mesh.json")
         env = dict(env, FULLMAG_ZHANG_LI_DEVICE=device)
     for filename in files:
@@ -154,7 +175,7 @@ def run_case(root, examples, work, env, backend, device):
     manifest = json.loads((pack / "manifest.json").read_text(encoding="utf-8"))
     if actual["worker"] != manifest["worker"] or not (pack / actual["worker"]).samefile(cli):
         raise ValueError(f"Receipt does not identify the packaged worker: {actual['worker']}")
-    check_execution(run, actual, backend, device)
+    check_execution(run, actual, backend, device, demag=demag)
     zarr = script.with_suffix(".zarr")
     if not (zarr / "fullmag-run.json").is_file() or not (zarr / "artifacts").samefile(run["artifact_dir"]):
         raise ValueError(f"Missing desktop Zarr artifacts for {engine}")
@@ -164,8 +185,19 @@ def run_case(root, examples, work, env, backend, device):
             or recorded["precision"] != "double"):
         raise ValueError(f"Incorrect saved field provenance for {engine}")
     if backend == "fem":
-        # Reuse the independent checks for the pinned mesh, material and integrator.
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    if demag:
+        import validate_fem_relaxation_runtime_log as relax
+        artifacts = zarr / "artifacts"
+        relax.validate_summary(run, algorithm, 4)
+        relax.validate_metadata(relax.load_metadata(artifacts), algorithm, device, 4, demag_enabled=True)
+        rows = relax.load_scalar_rows(artifacts)
+        check_demag_samples(run, rows)
+        relax.validate_scalars(rows[1:], run, algorithm, 4, relax.MIN_RELATIVE_ENERGY_DECREASE,
+                               relax.MAX_FINAL_TORQUE_GROWTH_FACTOR)
+        print(f"Verified FEM {device} demagnetization with {algorithm}", flush=True)
+    elif backend == "fem":
+        # Reuse the independent checks for the pinned mesh, material and integrator.
         import validate_fem_zhang_li_skew_tetra_runtime as validate
         validate.check_run(engine, run)
         validate.check_runtime_provenance(engine, run, engine, work / files[1], device)
@@ -191,7 +223,8 @@ def check_fem_build(info: FemAvailability, *, mpi: bool, gpu: bool) -> None:
         raise ValueError("FEM GPU demag unavailable on this device")
 
 
-def check_native_fem(root: Path, gpu: bool) -> None:
+def check_native_fem(root: Path, gpu: bool) -> bool:
+    """Check built features and report whether this package includes MPI."""
     windows = os.name == "nt"
     mpi = (root / ("prerequisites/MSMpiSetup.exe" if windows else "lib/libmpi.so.12")).is_file()
     if "DESKTOP_MPI" in os.environ and mpi != (os.environ["DESKTOP_MPI"] == "1"):
@@ -207,7 +240,7 @@ def check_native_fem(root: Path, gpu: bool) -> None:
     check_fem_build(info, mpi=mpi, gpu=gpu)
     if mpi:
         print("Verified CUDA-enabled MFEM and GPU hypre in the MPI build", flush=True)
-        return
+        return True
     # Serial MFEM must reject an MPI-only solve before touching a GPU.
     probe = native.fullmag_fem_gpu_mechanics_probe_v1
     probe.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_char), ctypes.c_uint64]
@@ -216,6 +249,7 @@ def check_native_fem(root: Path, gpu: bool) -> None:
     code = probe(b"ceed_pa_and_hypre_dual_path", message, len(message))
     if code == 0 or b"requires MPI-enabled MFEM" not in message.value:
         raise ValueError(f"Unexpected serial FEM capability response: {code} {message.value!r}")
+    return False
 
 
 def smoke(root: Path, examples: Path, work: Path, native: bool, gpu: bool) -> None:
@@ -257,14 +291,15 @@ finally:
     doctor = subprocess.check_output([cli, "runtime", "doctor"], cwd=work, env=env, text=True, timeout=45)
     print(doctor, flush=True)
     (work / "doctor.txt").write_text(doctor, encoding="utf-8")
-    if native:
-        check_native_fem(root, gpu)
+    mpi = native and check_native_fem(root, gpu)
     for backend in ("fdm", "fem") if native else ("fdm",):
         for device in ("cpu", "gpu") if gpu else ("cpu",):
             family = ENGINES[backend, device][0]
             if f"OK {family} {backend}/{device}/double (strict)" not in doctor.splitlines():
                 raise ValueError(f"Missing engine {family} in runtime doctor")
             run_case(root, examples, work / f"{backend}-{device}", env, backend, device)
+            if mpi and backend == "fem":
+                run_case(root, examples, work / f"demag-{device}", env, backend, device, demag=True)
     if gpu:
         import validate_fem_zhang_li_skew_tetra_runtime as validate
         results = [json.loads((work / f"fem-{device}/summary.json").read_text(encoding="utf-8"))

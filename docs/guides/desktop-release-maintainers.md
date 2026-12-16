@@ -66,8 +66,10 @@ załadowanych bibliotek. Sam wynik `runtime doctor` opisuje dostępność.
 Próbki obejmują krótką relaksację FDM z polem odmagnesowania i dynamikę
 FEM bez tego pola na ustalonej siatce. [Warunki wyboru FEM na GPU](../specs/capability-matrix-v0.md#fem-gpu-selection-for-models-without-demagnetization)
 rozróżniają dostępność CUDA i dostępność solvera Poissona na urządzeniu.
-Dla `native-mpi` dodatkowo sprawdź `examples/fem_relax_gpu_smoke.py`
-z polem odmagnesowania. Użyj świeżej kopii na każde urządzenie.
+W profilu `native-mpi` test uruchamia też `examples/fem_relax_gpu_smoke.py`
+z polem odmagnesowania na CPU, a z opcją `--gpu` również na GPU. Dla każdej
+kopii sprawdza stan początkowy i cztery kroki relaksacji. Przy wymuszonym
+GPU wymaga potwierdzenia, że solver Poissona pracował na karcie.
 Szczegóły ograniczeń każdej edycji opisuje instrukcja w paczce.
 
 ## Publikacja

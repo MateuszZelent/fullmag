@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -306,6 +307,24 @@ class NativeDesktopReleaseTests(unittest.TestCase):
                 self.assertIn(f"{package}/fem-gpu", commands)
             self.assertLess(commands.index("stage_release_native.py"), commands.index("stage_release_runtime.py"))
             self.assertLess(commands.index("stage_release_runtime.py"), commands.index("files_sha256"))
+
+    def test_mpi_relaxation_includes_a_separate_initial_sample(self):
+        smoke = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))
+        check = smoke["check_demag_samples"]
+        run = dict(total_steps=4, final_e_demag=1.5e-18)
+        rows = [dict(step=str(i), time="0", solver_dt="0", E_total=str(6 - i),
+                     max_torque_T="1", E_demag="1.5e-18") for i in range(5)]
+        check(run, rows)
+        for samples in (rows[1:], rows[:-1], [rows[0], *rows], [rows[0], rows[2], *rows[2:]]):
+            with self.subTest(samples=samples), self.assertRaises(ValueError):
+                check(run, samples)
+        for column, value in (("time", "1"), ("solver_dt", "1"), ("max_torque_T", "nan"),
+                              ("E_total", "1"), ("E_demag", "0")):
+            with self.subTest(column=column), self.assertRaises(ValueError):
+                check(run, [{**rows[0], column: value}, *rows[1:]])
+        for final in (0, -1, math.inf, math.nan):
+            with self.subTest(final=final), self.assertRaises(ValueError):
+                check(dict(run, final_e_demag=final), rows)
 
     def test_strict_execution_refuses_missing_or_changed_requested_device_and_fallback(self):
         check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_execution"]
