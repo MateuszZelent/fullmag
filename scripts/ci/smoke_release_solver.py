@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -151,6 +152,11 @@ def check_demag_samples(run, rows):
 
 
 def check_worker_exit(process, receipt: Path):
+    if process.returncode:
+        # MPICH aborts on stderr but UCX writes the underlying cause to stdout.
+        for line in process.stdout.splitlines():
+            if re.match(r"^\[.+\]\s+\S+:\d+\s+UCX\s+ERROR\b", line):
+                print(line, file=sys.stderr, flush=True)
     process.check_returncode()
     report = json.loads(receipt.read_text(encoding="utf-8"))
     outcome = report["outcome"]
@@ -258,6 +264,27 @@ def check_fem_build(info: FemAvailability, *, mpi: bool, gpu: bool) -> None:
         raise ValueError("FEM GPU demag unavailable on this device")
 
 
+def check_mpich_singleton(root: Path, python: Path, work: Path, env: dict) -> None:
+    # Broken inter-process transports must not prevent a single-rank desktop solve.
+    # Exercise the actual packaged UCX loader in a separate MPI lifetime. The
+    # subsequent solver tests keep the caller's original MPI settings.
+    probe_env = {key: value for key, value in env.items() if not key.startswith("UCX_")}
+    probe_env.update(HOME=str(work), MPIR_CVAR_CH4_NETMOD="ucx", UCX_WARN_UNUSED_ENV_VARS="n",
+                     UCX_POSIX_BW="0MBs", UCX_SYSV_BW="0MBs")
+    probe = """
+import ctypes, sys
+mpi = ctypes.CDLL(sys.argv[1])
+provided = ctypes.c_int()
+if mpi.MPI_Init_thread(None, None, 1, ctypes.byref(provided)) != 0:
+    raise RuntimeError("MPICH initialization failed")
+if mpi.MPI_Finalize() != 0 or provided.value < 1:
+    raise RuntimeError("Expected a clean shutdown with MPI_THREAD_FUNNELED support")
+"""
+    subprocess.run([python, "-B", "-I", "-c", probe, root / "lib/libmpi.so.12"],
+                   check=True, cwd=work, env=probe_env, timeout=30)
+    print("Verified single-process MPICH without inter-process transports", flush=True)
+
+
 def check_native_fem(root: Path, gpu: bool) -> bool:
     """Check built features and report whether this package includes MPI."""
     windows = os.name == "nt"
@@ -340,6 +367,8 @@ finally:
     print(doctor, flush=True)
     (work / "doctor.txt").write_text(doctor, encoding="utf-8")
     mpi = native and check_native_fem(root, gpu)
+    if mpi and not windows:
+        check_mpich_singleton(root, python, work, env)
     for backend in ("fdm", "fem") if native else ("fdm",):
         for device in ("cpu", "gpu") if gpu else ("cpu",):
             family = ENGINES[backend, device][0]

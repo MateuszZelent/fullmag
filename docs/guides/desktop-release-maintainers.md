@@ -24,8 +24,14 @@ gh workflow run release.yml --ref master -f solver_profile=native-mpi -f platfor
 `platform=linux` i `platform=windows` skracają diagnostykę do jednego
 systemu. Wymagają `publish=false`, podobnie jak `native-check`.
 
-Dla `native-mpi` Linux zawiera biblioteki MPICH. W Windows także praca na
-CPU wymaga zainstalowanego Microsoft MPI. Jeśli go brakuje, uruchom
+W linuksowym `native-mpi` biblioteki MPICH korzystają domyślnie z komunikacji
+wewnątrz jednego procesu. Solver FEM używa `MPI_COMM_SELF`. Plik
+`lib/etc/ucx/ucx.conf` ustawia `UCX_TLS=self` tylko dla bibliotek z paczki.
+Jawna zmienna `UCX_TLS` ma pierwszeństwo. Test wydania uruchamia też MPICH
+z niedostępnymi transportami pamięci współdzielonej.
+
+W Windows także praca na CPU wymaga zainstalowanego Microsoft MPI.
+Jeśli go brakuje, uruchom
 `prerequisites\MSMpiSetup.exe` przed testami. Workflow weryfikuje sumę
 instalatora i używa go tylko na tymczasowym runnerze Windows.
 

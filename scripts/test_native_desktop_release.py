@@ -100,6 +100,7 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         stage["stage_mpich"](dest, lib, notices)
         self.assertEqual((lib / "libmpi.so.12").read_bytes(), b"example")
         self.assertEqual(len(list((lib / "mpich").iterdir())), 6)
+        self.assertEqual((lib / "etc/ucx/ucx.conf").read_bytes(), b"UCX_TLS=self\n")
         self.assertFalse((lib / "include").exists())
         self.assertEqual((notices / "MPICH/LICENSE.ofi").read_bytes(), b"notice")
 
@@ -379,6 +380,16 @@ class NativeDesktopReleaseTests(unittest.TestCase):
             receipt.write_text(json.dumps({"outcome": failed}), encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "receipt"):
                 check(subprocess.CompletedProcess([], 0, summary, ""), receipt)
+
+    def test_worker_failure_reports_ucx_diagnostics_from_stdout_without_dumping_results(self):
+        check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_worker_exit"]
+        diagnostic = "[worker:0] address.c:1007 UCX  ERROR failed to unpack address"
+        failed = subprocess.CompletedProcess([], 15, diagnostic + '\n{"data": "private"}', "MPI failed")
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                check(failed, self.work / "no-receipt.json")
+        self.assertEqual(raised.exception.returncode, 15)
+        self.assertEqual(errors.getvalue().strip(), diagnostic)
 
     def test_strict_execution_refuses_missing_or_changed_requested_device_and_fallback(self):
         check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_execution"]

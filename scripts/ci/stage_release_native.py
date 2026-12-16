@@ -94,6 +94,12 @@ def stage_mpich(prefix, lib, notices):
     # The upstream libmpi.so.12 searches $ORIGIN/mpich for libfabric and UCX.
     copy_library(prefix / "lib/libmpi.so.12", lib)
     shutil.copytree(prefix / "lib/mpich", lib / "mpich")
+    # UCX reads ../etc/ucx/ucx.conf relative to lib/mpich/libucs.so.0.
+    # Desktop hypre uses MPI_COMM_SELF. Skip unrelated network and shared
+    # memory transports at startup, while respecting an explicit UCX_TLS.
+    config = lib / "etc/ucx/ucx.conf"
+    config.parent.mkdir(parents=True)
+    config.write_bytes(b"UCX_TLS=self\n")
     shutil.copytree(prefix / "licenses", notices / "MPICH")
 
 
