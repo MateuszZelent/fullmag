@@ -191,13 +191,14 @@ def patch_header(path, old, new, count=1):
 def external_cuda_functions(source):
     # NVCC on Windows uses the address of the enclosing host function when
     # lowering extended lambdas. It needs external linkage, even for templates.
+    declaration = r"^(?P<template>template<[^\n]+> )?static(?: inline)?(?P<space>[ \n])void "
     functions = re.compile(
-        r"^static (?:inline )?void (\w+)\s*\([^;{}]*\)\s*\{(.*?)^\}", re.M | re.S
+        declaration + r"(?P<name>\w+)\s*\([^;{}]*\)\s*\{(?P<body>.*?)^\}", re.M | re.S
     )
     launch = re.compile(r"MFEM_(?:FORALL|LAMBDA|DEVICE|HOST_DEVICE)|\bforall\w*[(<]|ForallWrap|mfem::forall|\breduce\(")
-    names = [name for name, body in functions.findall(source) if launch.search(body)]
+    names = [item["name"] for item in functions.finditer(source) if launch.search(item["body"])]
     for name in set(names):
-        source = re.sub(rf"^static (?:inline )?void {name}\b", f"inline void {name}", source, flags=re.M)
+        source = re.sub(declaration + rf"{name}\b", rf"\g<template>inline\g<space>void {name}", source, flags=re.M)
     return source, len(names)
 
 
@@ -226,7 +227,7 @@ def prepare_windows_mfem(src):
                 text = text.replace("namespace\n{", f"namespace {ns} {{}}\nusing namespace {ns};\nnamespace {ns}\n{{")
             if text != original:
                 path.write_text(text, encoding="utf-8")
-    if count != 68:
+    if count != 72:
         raise ValueError(f"Unexpected number of MFEM CUDA helpers: {count}")
 
 

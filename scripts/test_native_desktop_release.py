@@ -190,6 +190,17 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(result, sample.replace("static void Apply", "inline void Apply"))
 
+    def test_windows_nvcc_also_requires_external_linkage_on_split_templates(self):
+        sample = (
+            "template<int D = 0, int Q = 0> static\n"
+            "void GradAssemble2D(int ne, int q)\n{\n"
+            "   mfem::forall_2D(ne, q, q, [=] MFEM_HOST_DEVICE (int e) {});\n}\n"
+            "template<int N> static\nvoid Ordinary()\n{\n}\n"
+        )
+        result, count = self.native["external_cuda_functions"](sample)
+        self.assertEqual(count, 1)
+        self.assertEqual(result, sample.replace("static", "inline", 1))
+
     def test_windows_mfem_uses_the_portable_integer_log(self):
         header = self.work / "reducers.hpp"
         stub = "#elif defined(_MSC_VER)\n      return sizeof(unsigned) * 8 - __lzclz(N);\n#else\n"
