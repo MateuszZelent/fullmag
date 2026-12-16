@@ -127,6 +127,15 @@ def cmake_env(work):
     return env
 
 
+def msvc_compiler_flags():
+    # MFEM uses M_PI in __host__ __device__ functions. Both front ends
+    # must see _USE_MATH_DEFINES before any math header is included.
+    return [
+        "-DCMAKE_CXX_FLAGS=/EHsc /bigobj /Zc:preprocessor /utf-8 -D_USE_MATH_DEFINES",
+        "-DCMAKE_CUDA_FLAGS=-Xcompiler=/bigobj,/utf-8 -D_USE_MATH_DEFINES",
+    ]
+
+
 def configure(work, src, dest, flags, env):
     args = [
         "cmake", "-G", "Ninja", "-S", src, "-B", dest, "-DCMAKE_BUILD_TYPE=Release",
@@ -134,8 +143,7 @@ def configure(work, src, dest, flags, env):
         "-DCUDAToolkit_ROOT=" + (work / "cuda").as_posix(), "-DCMAKE_CXX_STANDARD=17",
     ]
     if WINDOWS:
-        args.extend(["-DCMAKE_CXX_FLAGS=/EHsc /bigobj /Zc:preprocessor /utf-8",
-                     "-DCMAKE_CUDA_FLAGS=-Xcompiler=/bigobj,/utf-8"])
+        args.extend(msvc_compiler_flags())
     subprocess.run([*args, *flags], env=env, check=True)
 
 
@@ -167,7 +175,7 @@ def build_mfem(work, src):
         "-DMFEM_USE_CUDA=ON", "-DMFEM_USE_EXCEPTIONS=ON", "-DMFEM_ENABLE_TESTING=OFF",
         "-DMFEM_ENABLE_EXAMPLES=OFF", "-DMFEM_ENABLE_MINIAPPS=OFF",
     ], env)
-    subprocess.run(["cmake", "--build", build, "--target", "mfem", "--parallel", "3"], env=env, check=True)
+    subprocess.run(["cmake", "--build", build, "--target", "mfem", "--parallel", "3", "--", "-k", "8"], env=env, check=True)
     subprocess.run(["cmake", "--install", build], env=env, check=True)
 
 

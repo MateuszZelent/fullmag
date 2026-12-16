@@ -69,6 +69,11 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertTrue((lib / "libcudart_static.a").is_file())
         self.assertFalse((lib / "libcublas_static.a").exists())
 
+    def test_enable_msvc_math_constants_for_host_and_cuda(self):
+        for flag in self.native["msvc_compiler_flags"]():
+            self.assertIn("-D_USE_MATH_DEFINES", flag)
+        self.assertEqual(len(self.native["msvc_compiler_flags"]()), 2)
+
     def test_windows_mfem_uses_the_portable_integer_log(self):
         header = self.work / "reducers.hpp"
         stub = "#elif defined(_MSC_VER)\n      return sizeof(unsigned) * 8 - __lzclz(N);\n#else\n"
