@@ -5987,6 +5987,18 @@ FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1
     uint64_t out_element_field_re_im_count,
     char *error_buffer,
     size_t error_buffer_len);
+FULLMAG_FEM_API int fullmag_fem_p2_volume_average_gradient_workspace_periodic_dof_map_v1(
+    void *workspace,
+    const uint32_t *vertex_reduced_class,
+    uint64_t vertex_class_count,
+    const uint32_t *periodic_node_pairs,
+    uint64_t periodic_node_pairs_len,
+    uint32_t *out_dof_reduced_class,
+    uint32_t *out_dof_phase_vertex_pair,
+    uint64_t out_dof_count,
+    uint64_t *out_reduced_phi_dof_count,
+    char *error_buffer,
+    size_t error_buffer_len);
 FULLMAG_FEM_API void fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(
     void *workspace);
 

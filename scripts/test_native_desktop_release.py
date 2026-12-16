@@ -186,6 +186,27 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         for shared in ("libcublasLt.so.12", "cufft64_11.dll", "nvJitLink_120_0.dll", "libnvJitLink.so.12"):
             packager["check_cuda_name"](shared)
 
+    def test_fem_binary_must_export_the_p2_gradient_api_before_linking_rust(self):
+        verify = runpy.run_path(str(ROOT / "scripts/ci/stage_release_native.py"))["verify_fem_exports"]
+        names = ["fullmag_fem_compute_p2_tet4_edge_dofs"] + [
+            f"fullmag_fem_p2_volume_average_gradient_workspace_{op}_v1"
+            for op in ("create", "evaluate", "periodic_dof_map", "destroy")
+        ]
+        for windows in (True, False):
+            with self.subTest(windows=windows), mock.patch.dict(os.environ, VCToolsInstallDir=str(self.work)):
+                binary = self.work / ("fullmag_fem.dll" if windows else "libfullmag_fem.so")
+                prefix = "     18   11 00009F10 " if windows else "0000000000009f10 T "
+                exports = "\n".join(prefix + name for name in names)
+                with mock.patch("subprocess.check_output", return_value=exports) as listing:
+                    verify(binary, windows)
+                    self.assertIn(binary, listing.call_args.args[0])
+                    # The serial Windows build linked its DLL but failed at the Rust link.
+                    listing.return_value = prefix + names[0] + "\n" + prefix + names[1] + "_other"
+                    with self.assertRaisesRegex(ValueError, "workspace_create_v1") as missing:
+                        verify(binary, windows)
+                    for name in names[1:]:
+                        self.assertIn(name, str(missing.exception))
+
     def test_reference_windows_stages_only_the_imported_application_local_crt(self):
         from scripts.test_windows_pe_dependencies import image
 

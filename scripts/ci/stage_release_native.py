@@ -40,6 +40,23 @@ def link_directories(build, windows):
     }
 
 
+def verify_fem_exports(library, windows):
+    """Check the namespace-scoped C entry points before the Rust link."""
+    if windows:
+        dumpbin = Path(os.environ["VCToolsInstallDir"]) / "bin/Hostx64/x64/dumpbin.exe"
+        command = [dumpbin, "/nologo", "/exports", library]
+    else:
+        command = ["nm", "-D", "--defined-only", library]
+    output = subprocess.check_output(command, text=True, errors="replace")
+    names = set(re.findall(r"\bfullmag_fem_\w+\b", output))
+    required = {"fullmag_fem_compute_p2_tet4_edge_dofs"}
+    required.update(f"fullmag_fem_p2_volume_average_gradient_workspace_{op}_v1"
+                    for op in ("create", "evaluate", "periodic_dof_map", "destroy"))
+    if missing := sorted(required - names):
+        raise ValueError(f"{library.name} lacks FEM exports: {', '.join(missing)}")
+    print(f"Verified {len(required)} P2 exports in {library.name}")
+
+
 def copy_library(source, directory):
     if not source.is_file() or source.stat().st_size == 0:
         raise ValueError(f"Missing shared library: {source}")
@@ -160,6 +177,8 @@ def main():
     windows = os.name == "nt"
     if args.archive is None:
         links = link_directories(work / "build", windows)
+        library = product(work / "build", "fullmag_fem.dll" if windows else "libfullmag_fem.so")
+        verify_fem_exports(library, windows)
         with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
             for name, path in links.items():
                 print(f"{name}={path}", file=env)

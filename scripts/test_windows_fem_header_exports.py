@@ -17,6 +17,15 @@ DECLARATION = re.compile(
 )
 
 
+def test_rust_p2_bindings_are_declared_in_the_public_fem_header():
+    bindings = (ROOT / "crates/fullmag-fem-sys/src/lib.rs").read_text(encoding="utf-8")
+    required = set(re.findall(r"pub fn (fullmag_fem_p2_volume_average_gradient_workspace_\w+)\(", bindings))
+    exported = {name for _, name in DECLARATION.findall(
+        HEADER.read_text(encoding="utf-8").replace("FULLMAG_FEM_API ", "")
+    )}
+    assert required and required <= exported, sorted(required - exported)
+
+
 @pytest.fixture(scope="module")
 def msvc_preprocessor():
     if os.name != "nt":
