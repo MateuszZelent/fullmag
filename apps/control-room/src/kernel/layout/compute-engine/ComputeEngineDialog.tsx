@@ -937,8 +937,8 @@ export function ComputeEngineDialog({
                     <span>CPUs</span>
                     <input
                       type="number"
-                      min={1}
-                      max={256}
+                      min={4}
+                      max={128}
                       className="fm-compute-engine-dialog__input"
                       value={effectivePolicy.pcss_defaults.num_cpus}
                       onChange={(e) => {
@@ -946,7 +946,10 @@ export function ComputeEngineDialog({
                         if (!Number.isFinite(v)) return;
                         updateDraft((cur) => ({
                           ...cur,
-                          pcss_defaults: { ...cur.pcss_defaults, num_cpus: Math.max(1, v) },
+                          pcss_defaults: {
+                            ...cur.pcss_defaults,
+                            num_cpus: Math.min(128, Math.max(4, v)),
+                          },
                         }));
                       }}
                     />
@@ -957,7 +960,7 @@ export function ComputeEngineDialog({
                     <input
                       type="number"
                       min={1}
-                      max={2048}
+                      max={1024}
                       className="fm-compute-engine-dialog__input"
                       value={effectivePolicy.pcss_defaults.memory_gb}
                       onChange={(e) => {
@@ -965,7 +968,10 @@ export function ComputeEngineDialog({
                         if (!Number.isFinite(v)) return;
                         updateDraft((cur) => ({
                           ...cur,
-                          pcss_defaults: { ...cur.pcss_defaults, memory_gb: Math.max(1, v) },
+                          pcss_defaults: {
+                            ...cur.pcss_defaults,
+                            memory_gb: Math.min(1024, Math.max(1, v)),
+                          },
                         }));
                       }}
                     />

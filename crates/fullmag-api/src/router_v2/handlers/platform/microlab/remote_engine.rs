@@ -1471,10 +1471,11 @@ impl HybridEngineCoordinator {
                 "A valid MicroLab project_id >= 1 is required.".to_string(),
             ));
         }
-        if req.num_cpus == 0 || req.num_cpus > 256 || req.memory_gb == 0 || req.memory_gb > 2048 {
+        if req.num_cpus < 4 || req.num_cpus > 128 || req.memory_gb == 0 || req.memory_gb > 1024 {
             return Err(bad_request(
                 "remote_engine_invalid_resources",
-                "num_cpus (1..=256) and memory_gb (1..=2048) must be within bounds.".to_string(),
+                "PCSS remote-controlled reservations require num_cpus in 4..=128 and memory_gb in 1..=1024."
+                    .to_string(),
             ));
         }
         if !(MIN_RESERVED_MINUTES..=MAX_RESERVED_MINUTES).contains(&req.duration_minutes) {
@@ -1497,7 +1498,7 @@ impl HybridEngineCoordinator {
 
         let time_limit = minutes_to_slurm_hms(req.duration_minutes);
         let reservation_id = Uuid::new_v4().to_string();
-        let request_id = format!("res-{}", &reservation_id[..8]);
+        let request_id = reservation_id.clone();
         let worker_name = format!(
             "{}-engine",
             sanitize_worker_label(name)
@@ -1529,7 +1530,7 @@ impl HybridEngineCoordinator {
                 ApiError::with_status_and_code(
                     StatusCode::BAD_GATEWAY,
                     "remote_engine_enqueue_failed",
-                    workspace::redact_and_truncate(Some(err), 256)
+                    workspace::redact_and_truncate(Some(err), 384)
                         .unwrap_or_else(|| "Failed to reserve PCSS worker.".to_string()),
                 )
             })?;
@@ -2929,7 +2930,7 @@ impl HybridEngineCoordinator {
             None,
         );
 
-        let request_id = format!("pc-{}", &Uuid::new_v4().to_string()[..8]);
+        let request_id = Uuid::new_v4().to_string();
         let worker_name = format!(
             "pc-{}-{}",
             sanitize_worker_label(&stage.stage_kind),
@@ -2942,8 +2943,8 @@ impl HybridEngineCoordinator {
                 project_id,
                 &worker_name,
                 policy.pcss_defaults.partition,
-                policy.pcss_defaults.num_cpus,
-                policy.pcss_defaults.memory_gb,
+                policy.pcss_defaults.num_cpus.clamp(4, 128),
+                policy.pcss_defaults.memory_gb.clamp(1, 1024),
                 &policy.pcss_defaults.per_compute_time_limit,
                 &request_id,
             )
@@ -3739,8 +3740,12 @@ mod tests {
             _num_cpus: u32,
             _memory_gb: u32,
             _time_limit: &'a str,
-            _request_id: &'a str,
+            request_id: &'a str,
         ) -> super::super::BoxFuture<'a, Result<u64, String>> {
+            assert!(
+                Uuid::parse_str(request_id).is_ok(),
+                "MicroLab enqueue requires a canonical UUID request_id, got: {request_id}"
+            );
             let id = self.next_task_id.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { Ok(id) })
         }
@@ -4052,6 +4057,31 @@ mod tests {
             .unwrap();
         assert_eq!(put_resp.status(), StatusCode::OK);
         assert!(state_file.exists(), "Policy must persist atomically to host state file");
+
+        // 1b. Reject PCSS remote-controlled reservation with < 4 CPUs locally before hitting MicroLab.
+        let low_cpu_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/reservations")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(super::super::SESSION_HEADER, &login.session_handle)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Too Few CPUs",
+                            "project_id": 9,
+                            "partition": "proxima",
+                            "requested_device": "gpu",
+                            "num_cpus": 2,
+                            "memory_gb": 16,
+                            "duration_minutes": 60
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(low_cpu_resp.status(), StatusCode::BAD_REQUEST);
 
         // 2. Allocate 3-day (4320m) Reserved Engine — verify multi-day JWT warning since no host token saved.
         let res_resp = app
