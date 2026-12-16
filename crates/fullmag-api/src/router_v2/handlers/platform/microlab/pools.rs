@@ -44,10 +44,7 @@ const MAX_POOL_WORKERS: usize = 32;
 const MAX_POOL_TASKS: usize = 1000;
 pub(super) const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_INPUT_FILE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_OUTPUT_FILE_BYTES: usize = 256 * 1024 * 1024;
-const MAX_OUTPUT_FILES_PER_SHARD: usize = 512;
 const MAX_SHARD_ATTEMPTS: u32 = 3;
-const MAX_FILE_TREE_DEPTH: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -2230,6 +2227,80 @@ pub(super) async fn bind_worker_script(
     Ok((id, rev))
 }
 
+fn invalid_artifact(detail: impl Into<String>) -> ShardExecError {
+    ShardExecError::Deterministic {
+        summary: "Worker returned an incomplete or unsafe artifact listing.".into(),
+        details: detail.into(),
+    }
+}
+
+/// Output trees include nested Zarr arrays. The four-component *upload* policy
+/// is intentionally not used to filter solver output.
+pub(super) fn output_path_parts(path: &str) -> Result<(&str, &str), ShardExecError> {
+    if path.len() > 4096
+        || path.split('/').count() > 65
+        || path.split('/').any(|part| {
+            part.is_empty()
+                || part.len() > 255
+                || matches!(part, "." | ".." | ".fullmag")
+                || part.contains(['\\', ':'])
+                || part.chars().any(char::is_control)
+                || part.ends_with(['.', ' '])
+        })
+    {
+        return Err(invalid_artifact("Invalid relative output path"));
+    }
+    Ok(path.rsplit_once('/').unwrap_or(("", path)))
+}
+
+async fn persist_worker_download(
+    mut response: reqwest::Response,
+    directory: &Path,
+    name: &str,
+    expected_size: u64,
+    expected_hash: Option<&str>,
+) -> Result<String, ShardExecError> {
+    use tokio::io::AsyncWriteExt;
+    if response.status() != StatusCode::OK {
+        return Err(classify_http_failure(response, "download artifact").await);
+    }
+    let failure = |e: std::io::Error| ShardExecError::Deterministic {
+        summary: format!("Cannot persist output artifact '{name}'."),
+        details: e.to_string(),
+    };
+    let (temporary, target) = prepare_output_file(directory, name).map_err(failure)?;
+    let (file, pending) = temporary.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    let mut size = 0u64;
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| ShardExecError::Transient(format!("Download interrupted: {e}")))?
+    {
+        size = size.checked_add(chunk.len() as u64)
+            .filter(|&n| n <= expected_size)
+            .ok_or_else(|| invalid_artifact("Artifact exceeds declared length"))?;
+        hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(failure)?;
+    }
+    if size != expected_size {
+        return Err(ShardExecError::Transient(format!(
+            "Short artifact download ({size}/{expected_size} bytes)."
+        )));
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    if expected_hash.is_some_and(|s| !s.eq_ignore_ascii_case(&digest)) {
+        return Err(invalid_artifact("Artifact SHA-256 mismatch"));
+    }
+    file.flush().await.map_err(failure)?;
+    file.sync_all().await.map_err(failure)?;
+    drop(file);
+    pending.persist(target).map_err(|e| failure(e.error))?;
+    sync_output_directory(directory).map_err(failure)?;
+    Ok(digest)
+}
+
 pub(super) async fn collect_worker_outputs(
     client: &reqwest::Client,
     base_url: &str,
@@ -2238,115 +2309,57 @@ pub(super) async fn collect_worker_outputs(
     staged_paths: &HashSet<String>,
     shard_out_dir: &Path,
 ) -> Result<Vec<PoolOutputFile>, ShardExecError> {
-    let mut pending_dirs = vec![(String::new(), 0usize)];
-    let mut remote_files = Vec::new();
-
-    while let Some((rel_dir, depth)) = pending_dirs.pop() {
-        let url = if rel_dir.is_empty() {
-            format!("{base_url}/v2/sessions/current/files")
-        } else {
-            format!(
-                "{base_url}/v2/sessions/current/files?path={}",
-                percent_encode_query_value(&rel_dir)
-            )
-        };
+    let mut pending = vec![String::new()];
+    let mut seen = HashSet::new();
+    let mut collected = Vec::new();
+    while let Some(directory) = pending.pop() {
         let mut req = client
-            .get(url)
+            .get(format!("{base_url}/v2/sessions/current/files"))
             .bearer_auth(token)
             .header(header::ACCEPT, "application/json");
+        if !directory.is_empty() {
+            req = req.query(&[("path", &directory)]);
+        }
         if let Some(ref scope) = *session_scope {
             req = req.header(SESSION_SCOPE_HEADER, scope);
         }
         let resp = send_worker_request(req, session_scope).await?;
         let doc: serde_json::Value = parse_worker_json(resp, "list session files").await?;
-        let Some(entries) = doc["entries"].as_array() else {
-            continue;
-        };
+        let entries = doc["entries"].as_array().ok_or_else(|| invalid_artifact("Missing entries"))?;
+        if doc["truncated"] == true || !doc["next_cursor"].is_null() {
+            return Err(invalid_artifact("Incomplete directory listing"));
+        }
         for item in entries {
-            let Some(rel_path) = item["relative_path"].as_str() else {
-                continue;
-            };
-            let Ok((subdir, file_name)) = validate_remote_rel_path(rel_path) else {
-                continue;
-            };
-            let kind = item["kind"].as_str().unwrap_or("");
-            let is_dir_like = item["size_bytes"].is_null()
-                || matches!(kind, "dir" | "zarr" | "run_dir")
-                    && item["size_bytes"].as_u64().is_none();
-            if is_dir_like {
-                if depth < MAX_FILE_TREE_DEPTH {
-                    pending_dirs.push((rel_path.to_owned(), depth + 1));
-                }
+            let path = item["relative_path"].as_str().ok_or_else(|| invalid_artifact("Missing path"))?;
+            let (parent, name) = output_path_parts(path)?;
+            if staged_paths.contains(path) {
                 continue;
             }
-            if staged_paths.contains(rel_path) {
+            if parent != directory || !seen.insert(path.to_owned()) || item["readable"] == false {
+                return Err(invalid_artifact("Unexpected, duplicate or unreadable entry"));
+            }
+            if seen.len() > 1_000_000 {
+                return Err(invalid_artifact("Output tree exceeds one million entries"));
+            }
+            if item.get("size_bytes").is_some_and(serde_json::Value::is_null) {
+                pending.push(path.to_owned());
                 continue;
             }
-            remote_files.push((rel_path.to_owned(), subdir, file_name));
-            if remote_files.len() >= MAX_OUTPUT_FILES_PER_SHARD {
-                break;
+            let size = item["size_bytes"].as_u64().ok_or_else(|| invalid_artifact("Missing size"))?;
+            let mut download = client
+                .get(format!("{base_url}/v2/sessions/current/files/download"))
+                .query(&[("path", path)])
+                .bearer_auth(token);
+            if let Some(ref scope) = *session_scope {
+                download = download.header(SESSION_SCOPE_HEADER, scope);
             }
-        }
-        if remote_files.len() >= MAX_OUTPUT_FILES_PER_SHARD {
-            break;
+            let response = send_worker_request(download, session_scope).await?;
+            let digest = persist_worker_download(
+                response, &shard_out_dir.join(parent), name, size, item["sha256"].as_str(),
+            ).await?;
+            collected.push(PoolOutputFile { path: path.into(), size, sha256: Some(digest) });
         }
     }
-
-    let mut collected = Vec::with_capacity(remote_files.len());
-    if !remote_files.is_empty() {
-        fs::create_dir_all(shard_out_dir).map_err(|err| ShardExecError::Deterministic {
-            summary: "Failed to create shard output directory on local host.".to_string(),
-            details: err.to_string(),
-        })?;
-    }
-
-    for (rel_path, subdir, file_name) in remote_files {
-        let mut req = client
-            .get(format!(
-                "{base_url}/v2/sessions/current/files/download?path={}",
-                percent_encode_query_value(&rel_path)
-            ))
-            .bearer_auth(token);
-        if let Some(ref scope) = *session_scope {
-            req = req.header(SESSION_SCOPE_HEADER, scope);
-        }
-        let mut resp = send_worker_request(req, session_scope).await?;
-        if !resp.status().is_success() {
-            return Err(classify_http_failure(resp, "download artifact").await);
-        }
-        let mut data = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|err| ShardExecError::Transient(format!("Download interrupted: {err}")))?
-        {
-            if data.len().saturating_add(chunk.len()) > MAX_OUTPUT_FILE_BYTES {
-                return Err(ShardExecError::Deterministic {
-                    summary: format!("Output artifact '{rel_path}' exceeds 256 MiB per-file limit."),
-                    details: rel_path,
-                });
-            }
-            data.extend_from_slice(&chunk);
-        }
-        let digest = sha256_hex(&data);
-        let dest_dir = if subdir.is_empty() {
-            shard_out_dir.to_path_buf()
-        } else {
-            shard_out_dir.join(&subdir)
-        };
-        write_confined_output_atomic(&dest_dir, &file_name, &data).map_err(|err| {
-            ShardExecError::Deterministic {
-                summary: format!("Failed to persist downloaded artifact '{rel_path}'."),
-                details: err.to_string(),
-            }
-        })?;
-        collected.push(PoolOutputFile {
-            path: rel_path,
-            size: data.len() as u64,
-            sha256: Some(digest),
-        });
-    }
-
     Ok(collected)
 }
 
@@ -2633,18 +2646,6 @@ pub(super) fn sanitize_worker_label(name: &str) -> String {
     out
 }
 
-fn percent_encode_query_value(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -2709,11 +2710,14 @@ fn read_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ApiEr
     Ok(buf)
 }
 
-pub(super) fn write_confined_output_atomic(
+fn prepare_output_file(
     dest_dir: &Path,
     file_name: &str,
-    contents: &[u8],
-) -> std::io::Result<()> {
+) -> std::io::Result<(tempfile::NamedTempFile, PathBuf)> {
+    if !matches!(Path::new(file_name).components().collect::<Vec<_>>().as_slice(),
+                 [Component::Normal(n)] if *n == file_name) {
+        return Err(std::io::Error::other("expected a single output file name"));
+    }
     for ancestor in dest_dir.ancestors() {
         if ancestor.as_os_str().is_empty() {
             break;
@@ -2733,30 +2737,27 @@ pub(super) fn write_confined_output_atomic(
             "target output file is a symlink",
         ));
     }
-    let tmp_path = dest_dir.join(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    Ok((tempfile::Builder::new().prefix(".fullmag-transfer-").tempfile_in(dest_dir)?, target))
+}
+
+fn sync_output_directory(directory: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&tmp_path)?;
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(contents)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, &target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    fs::File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
     Ok(())
+}
+
+pub(super) fn write_confined_output_atomic(
+    dest_dir: &Path,
+    file_name: &str,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    let (mut file, target) = prepare_output_file(dest_dir, file_name)?;
+    file.write_all(contents)?;
+    file.as_file().sync_all()?;
+    file.persist(target).map_err(|e| e.error)?;
+    sync_output_directory(dest_dir)
 }
 
 fn fs_confinement_error(message: &'static str) -> ApiError {
@@ -2864,6 +2865,58 @@ mod tests {
 
     const TEST_CLI_TOKEN: &str = "A_valid_cli_token-123";
     const TEST_USER_ID: i64 = 17;
+
+    #[tokio::test]
+    async fn artifact_stream_verifies_length_and_digest_before_atomic_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let target = dir.join("data");
+        fs::write(&target, b"old").unwrap();
+        for (size, hash) in [(2, None), (6, None), (3, Some("bad"))] {
+            let response = axum::http::Response::new("new").into();
+            assert!(persist_worker_download(response, dir, "data", size, hash).await.is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        }
+        let response = axum::http::Response::new("new").into();
+        let actual = persist_worker_download(response, dir, "data", 3, Some(&sha256_hex(b"new"))).await.unwrap();
+        assert_eq!(actual, sha256_hex(b"new"));
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(prepare_output_file(dir, "../escape").is_err());
+    }
+
+    #[tokio::test]
+    async fn artifact_tree_retains_all_chunks_beyond_old_file_and_depth_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Router::new()
+            .route("/v2/sessions/current/files", get(|Query(q): Query<HashMap<String, String>>| async move {
+                let parent = q.get("path").map(String::as_str).unwrap_or("");
+                let entries = if parent == "run.zarr/a/b/c/d/e" {
+                    (0..513).map(|i| serde_json::json!({
+                        "relative_path": format!("{parent}/{i}"), "size_bytes": 1, "kind": "file",
+                    })).collect::<Vec<_>>()
+                } else {
+                    let child = ["run.zarr", "run.zarr/a", "run.zarr/a/b", "run.zarr/a/b/c", "run.zarr/a/b/c/d", "run.zarr/a/b/c/d/e"]
+                        .into_iter().find(|p| output_path_parts(p).unwrap().0 == parent).unwrap();
+                    vec![serde_json::json!({"relative_path":child, "size_bytes":null, "kind":"dir"})]
+                };
+                Json(serde_json::json!({"entries": entries}))
+            }))
+            .route("/v2/sessions/current/files/download", get(|| async { "x" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = collect_worker_outputs(
+            &reqwest::Client::builder().no_proxy().build().unwrap(), &base, "test",
+            &mut None, &HashSet::new(), dir.path(),
+        ).await.unwrap();
+        server.abort();
+        assert_eq!(result.len(), 513);
+        assert_eq!(fs::read(dir.path().join("run.zarr/a/b/c/d/e/512")).unwrap(), b"x");
+        for bad in ["../out", "a//b", "/abs", "C:/file", ".fullmag/hidden"] {
+            assert!(output_path_parts(bad).is_err());
+        }
+    }
 
     #[test]
     fn interactive_worker_enqueue_preserves_uuid_and_has_no_headless_scripts() {

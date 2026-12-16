@@ -217,24 +217,30 @@ pub async fn list_session_files(
         let mut entries = Vec::new();
         let mut total_bytes: u64 = 0;
 
-        for raw in read_dir.flatten() {
-            if entries.len() >= MAX_SESSION_FILE_ENTRIES {
-                break;
-            }
-            let path = raw.path();
-            let Some(name) = path.file_name().and_then(OsStr::to_str).map(str::to_string) else {
-                continue;
-            };
+        let incomplete = || ApiError::with_status_and_code(
+            StatusCode::CONFLICT,
+            "session_directory_changed",
+            "Cannot enumerate all session files. Refresh the directory and retry.",
+        );
+        for raw in read_dir {
+            let path = raw.map_err(|_| incomplete())?.path();
+            let name = path.file_name().and_then(OsStr::to_str).map(str::to_string)
+                .ok_or_else(incomplete)?;
             if name == INTERNAL_SESSION_META_DIR
                 || (name.starts_with(".fullmag-upload-") && name.ends_with(".part"))
             {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
+            let meta = fs::symlink_metadata(&path).map_err(|_| incomplete())?;
             if is_symlink_or_reparse(&meta) {
                 continue;
+            }
+            if entries.len() >= MAX_SESSION_FILE_ENTRIES {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "session_directory_too_large",
+                    format!("Directory exceeds {MAX_SESSION_FILE_ENTRIES} entries. No partial listing was returned."),
+                ));
             }
             let is_dir = meta.is_dir();
             let size_bytes = if is_dir { None } else { Some(meta.len()) };
