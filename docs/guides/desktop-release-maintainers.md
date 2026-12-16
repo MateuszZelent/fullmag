@@ -1,0 +1,75 @@
+# Budowanie aplikacji Fullmag na Windows i Linux
+
+[Workflow release](../../.github/workflows/release.yml) uruchamia się ręcznie.
+Dla użytkownika przeznaczona jest [instrukcja z archiwum](desktop-release.md).
+Poniższe kroki służą zespołowi przygotowującemu wydanie.
+
+## Paczki do sprawdzenia
+
+Uruchom workflow dla wybranej gałęzi. Poniższe polecenie wybiera `master`
+i wyłącza publikację. Wyniki znajdziesz w sekcji **Artifacts** danego
+przebiegu. GitHub nie utworzy tagu ani wydania.
+
+```sh
+gh workflow run release.yml --ref master -f solver_profile=native -f platform=both -f publish=false
+```
+
+| `solver_profile` | Wynik |
+|---|---|
+| `native` | Tauri z FDM i FEM na CPU oraz GPU, bibliotekami CUDA i narzędziami do tworzenia siatki |
+| `reference` | Tauri z referencyjnym FDM na CPU |
+| `native-check` | Kontrola kompilacji bibliotek C++ i CUDA bez pakowania aplikacji |
+
+`platform=linux` i `platform=windows` skracają diagnostykę do jednego
+systemu. Wymagają `publish=false`, podobnie jak `native-check`.
+
+Zapisz identyfikator przebiegu, pełny SHA commita i sumy obu archiwów.
+Pobierając wynik z interfejsu Actions, rozpakuj najpierw zewnętrzny plik
+artefaktu. Zachowaj wewnętrzny ZIP dla Windows albo tar.gz dla Linuksa
+i wypakuj go do osobnego katalogu. W każdym jest plik `release-manifest.json`.
+
+## Weryfikacja na docelowym sprzęcie
+
+Runner kompiluje kod CUDA bez karty. Sprawdza pliki rozpakowanego archiwum,
+uruchamia CLI i API oraz krótki przykład na CPU. Dla `native` wykonuje też
+test siatki Gmsh i obliczenie FEM na CPU. W Linuksie otwiera okno Tauri
+pod Xvfb. Do potwierdzenia wykonania CUDA potrzebny jest jeszcze komputer
+z kompatybilną kartą i sterownikiem NVIDIA dla każdego systemu.
+
+Uruchom testy z checkoutu tego samego commita, z którego powstała paczka.
+Użyj Pythona 3.12 i zastąp pola w nawiasach własnymi wartościami.
+`<katalog>` zawiera `bin` i `release-manifest.json`. Jako `<dowody>` podaj
+nowy katalog w przestrzeni wyników tego zadania, poza rozpakowaną paczką.
+
+```sh
+python -B scripts/ci/verify_release_bundle.py "<katalog>" "<tag>" "<pełny-SHA>" "<platforma>"
+python -B scripts/ci/smoke_release_solver.py "<katalog>" examples/fdm_cpu_relax_smoke.py --gpu --evidence "<dowody>"
+```
+
+Dla pierwszego polecenia wybierz `linux-x86_64` albo `windows-x86_64`.
+W drugim poleceniu `--gpu` wymaga wykonania czterech wariantów na tym samym
+komputerze. Zostawia podsumowania, pliki `receipt.json` i wyniki Zarr
+dla FDM i FEM. Sprawdza zgodność żądanego i wybranego urządzenia oraz
+porównuje końcowe pola FEM na tej samej siatce. Wariant testu `--native`
+ogranicza się do CPU. Dla wydania `reference` pomiń oba przełączniki.
+
+Sprawdź też otwarcie okna, uruchomienie skryptu, wynik i zamknięcie API.
+Do dowodów wykonania na GPU dołącz ślad kerneli z Nsight Systems dla
+procesu solvera, model karty, wersję sterownika oraz ścieżki i sumy
+załadowanych bibliotek. Sam wynik `runtime doctor` opisuje dostępność.
+Próbki obejmują krótką relaksację FDM i dynamikę FEM na ustalonej siatce.
+Szczegóły ograniczeń tej edycji opisuje instrukcja w paczce.
+
+## Publikacja
+
+W formularzu Actions sprawdź ustawienie `publish` przed każdym startem.
+Publikacja wymaga `platform=both` i kompletu dwóch archiwów. Nowy przebieg
+ponownie buduje paczki. Kwalifikacja dotyczy dokładnego SHA i sum plików
+z tego przebiegu.
+
+Zespół konfiguruje `FULLMAGVALID_HUB_URL`, sekret `FULLMAGVALID_API_TOKEN`
+oraz publiczny klucz `FULLMAGVALID_RELEASE_PUBLIC_KEY` do weryfikacji podpisu.
+[Kontrola FullMagValid](../../scripts/ci/verify_fullmagvalid_release_gate.py)
+blokuje stabilne wydanie bez potwierdzenia. Dopiero po niej workflow wiąże
+tag z commitem i publikuje dwa archiwa oraz `SHA256SUMS`. Raport
+kwalifikacji i załączniki pozostają w katalogu tymczasowym runnera.

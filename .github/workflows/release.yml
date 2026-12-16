@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       solver_profile:
-        description: 'Desktop archives (reference or native) or a native compiler check'
+        description: 'native = FDM/FEM CPU + CUDA, reference = FDM CPU, native-check = libraries only'
         required: true
         type: choice
         default: reference
@@ -44,6 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag_name: ${{ steps.tag.outputs.tag_name }}
+      edition: ${{ steps.tag.outputs.edition }}
       timestamp: ${{ steps.tag.outputs.timestamp }}
       version_prefix: ${{ steps.tag.outputs.version_prefix }}
       is_prerelease: ${{ inputs.is_prerelease }}
@@ -81,6 +82,13 @@ jobs:
             TAG_NAME="v${PREFIX}-${TIMESTAMP}"
           fi
 
+          case "$SOLVER_PROFILE" in
+            native) EDITION="FDM and experimental FEM on CPU and CUDA 12.8. GPU runs need a compatible NVIDIA driver and compute capability 8.0 or later." ;;
+            reference) EDITION="FDM CPU reference solver only." ;;
+            native-check) EDITION="Compiler check only." ;;
+            *) echo "Unknown solver profile" >&2; exit 2 ;;
+          esac
+          echo "edition=${EDITION}" >> "$GITHUB_OUTPUT"
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "timestamp=${TIMESTAMP}" >> "$GITHUB_OUTPUT"
           echo "version_prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
@@ -514,6 +522,11 @@ jobs:
           name: Fullmag Release ${{ needs.prepare-release.outputs.tag_name }}
           body: |
             ## Fullmag Release `${{ needs.prepare-release.outputs.tag_name }}`
+
+            ${{ needs.prepare-release.outputs.edition }}
+
+            Extract the whole archive. Open `bin\fullmag-ui.exe` on Windows or
+            `./bin/fullmag-ui` on Linux. See `readme.md` in the archive for prerequisites and examples.
 
             - **Release Tag**: `${{ needs.prepare-release.outputs.tag_name }}`
             - **Base Iteration**: `${{ needs.prepare-release.outputs.version_prefix }}`

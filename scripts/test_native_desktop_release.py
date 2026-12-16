@@ -126,6 +126,27 @@ class NativeDesktopReleaseTests(unittest.TestCase):
                         complete = profile in {"reference", "native"} and platform == "both"
                         self.assertEqual(result.returncode == 0, publish == "false" or complete, result.stderr)
 
+    def test_release_notes_identify_the_solver_edition_before_download(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+        prepare = workflow["jobs"]["prepare-release"]
+        step = prepare["steps"][0]
+        self.assertEqual(step["env"]["SOLVER_PROFILE"], "${{ inputs.solver_profile }}")
+        self.assertEqual(prepare["outputs"]["edition"], "${{ steps.tag.outputs.edition }}")
+        publish = workflow["jobs"]["publish-release"]["steps"]
+        body = next(s for s in publish if s.get("name") == "Create GitHub Release")["with"]["body"]
+        self.assertIn("${{ needs.prepare-release.outputs.edition }}", body)
+        self.assertNotIn("fullmagvalid", body.lower())
+        for profile in ("reference", "native"):
+            output = self.work / profile
+            env = dict(os.environ, GITHUB_OUTPUT=str(output), SOLVER_PROFILE=profile,
+                       PLATFORM="both", PUBLISH="true", VERSION_PREFIX_INPUT="0.1.0", CUSTOM_TAG_INPUT="")
+            subprocess.run(["bash", "-c", step["run"]], env=env, check=True, capture_output=True)
+            edition = dict(line.split("=", 1) for line in output.read_text().splitlines())["edition"]
+            self.assertIn("FDM", edition)
+            self.assertIn("CPU", edition)
+            self.assertEqual("CUDA" in edition, profile == "native")
+            self.assertEqual("FEM" in edition, profile == "native")
+
     def test_native_release_builds_and_stages_both_backends_in_the_archive_job(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
         self.assertIn("native", workflow[True]["workflow_dispatch"]["inputs"]["solver_profile"]["options"])
