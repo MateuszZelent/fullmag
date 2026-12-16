@@ -8,7 +8,7 @@ on:
         required: true
         type: choice
         default: reference
-        options: [reference, native-check]
+        options: [reference, native-check, linux-check, windows-check]
       version_prefix:
         description: 'Iterative version prefix (e.g. 0.1.0)'
         required: true
@@ -51,7 +51,7 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          if [[ "$SOLVER_PROFILE" == native-check && "$PUBLISH" == true ]]; then
+          if [[ "$SOLVER_PROFILE" == *-check && "$PUBLISH" == true ]]; then
             echo "Native compiler checks cannot be published. Disable publish." >&2
             exit 2
           fi
@@ -81,8 +81,10 @@ jobs:
 
   native-check:
     needs: prepare-release
-    if: inputs.solver_profile == 'native-check'
+    if: endsWith(inputs.solver_profile, '-check')
     uses: ./.github/workflows/desktop-native.yml
+    with:
+      profile: ${{ inputs.solver_profile }}
 
   build-linux:
     needs: prepare-release
