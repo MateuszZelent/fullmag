@@ -195,6 +195,7 @@
     {"id": "C_pp_fdm", "latex": "$\\mathbf{C}_{pp}$", "meaning": "diagonal pressure compliance matrix $V_c / \\lambda_{\\text{split},c}$", "si_unit": "$\\mathrm{m^3\\,Pa^{-1}}$"}
   ],
   "sources": [
+    {"id": "source-fdm-body-handoff", "path": "crates/fullmag-runner/src/fdm/mod.rs", "symbol": "native_face_body_forces", "responsibility": "Recombine the reference face pair for the native full-face binding."},
     {"id": "source-fdm-body-split", "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/v22_mechanics.rs", "symbol": "build_v22_extension", "responsibility": "Split each interface face into two half volumes with corresponding body forces."},
     {"id": "source-fdm-body-split-native", "path": "backends/fdm/cpu/elastodynamics/v22_mechanics_cpu.cpp", "symbol": "cpu_hpc_set_v22", "responsibility": "Partition the unsplit native face load between the two interface displacements."},
     {"id": "source-fdm-body-split-cuda", "path": "backends/fdm/gpu/cuda/elastodynamics/v22_mechanics_gpu.cu", "symbol": "k_v22_apply_external_and_mask_faces", "responsibility": "Apply the normal body force to both split face displacements in the CUDA residual."},

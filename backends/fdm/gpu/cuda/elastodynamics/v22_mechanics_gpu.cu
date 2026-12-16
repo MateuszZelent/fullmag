@@ -2026,42 +2026,35 @@ __global__ void k_v22_eval_schoenberg_edges(
 __global__ void k_v22_apply_external_and_mask_faces(
     V22PackView pv,
     const DeviceFaceInfo *fx, const DeviceFaceInfo *fy, const DeviceFaceInfo *fz,
+    const uint32_t *f2s_x, const uint32_t *f2s_y, const uint32_t *f2s_z,
     const double *dyn_fx, const double *dyn_fy, const double *dyn_fz,
     bool has_dyn_face, double load_scale, bool include_external_loads,
     double *pack_res)
 {
     const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (tid >= pv.off_usp) return;
-    if (tid < pv.off_uy) {
-        const auto &fi = fx[tid];
-        if (fi.active && !fi.is_dirichlet) {
-            if (include_external_loads) {
-                pack_res[tid] += load_scale * (fi.static_force_n + (has_dyn_face ? dyn_fx[tid] : 0.0));
-            }
-        } else {
-            pack_res[tid] = 0.0;
-        }
-    } else if (tid < pv.off_uz) {
-        const uint32_t f = static_cast<uint32_t>(tid - pv.off_uy);
-        const auto &fi = fy[f];
-        if (fi.active && !fi.is_dirichlet) {
-            if (include_external_loads) {
-                pack_res[tid] += load_scale * (fi.static_force_n + (has_dyn_face ? dyn_fy[f] : 0.0));
-            }
-        } else {
-            pack_res[tid] = 0.0;
-        }
-    } else {
-        const uint32_t f = static_cast<uint32_t>(tid - pv.off_uz);
-        const auto &fi = fz[f];
-        if (!pv.plane_stress_2d && fi.active && !fi.is_dirichlet) {
-            if (include_external_loads) {
-                pack_res[tid] += load_scale * (fi.static_force_n + (has_dyn_face ? dyn_fz[f] : 0.0));
-            }
-        } else {
-            pack_res[tid] = 0.0;
+    const bool x = tid < pv.off_uy;
+    const bool z = tid >= pv.off_uz;
+    const uint64_t f = x ? tid : tid - (z ? pv.off_uz : pv.off_uy);
+    const auto &face = (x ? fx : (z ? fz : fy))[f];
+    if (!face.active || face.is_dirichlet || (z && pv.plane_stress_2d)) {
+        pack_res[tid] = 0.0;
+        return;
+    }
+    if (!include_external_loads) return;
+
+    double force = face.static_force_n;
+    if (pv.has_schoenberg && force != 0.0) {
+        const auto *map = x ? f2s_x : (z ? f2s_z : f2s_y);
+        const uint32_t split = map ? map[f] : UINT32_MAX;
+        if (split != UINT32_MAX) {
+            // One thread owns this interior face and its unique plus-side slot.
+            force *= 0.5;
+            pack_res[pv.off_usp + split] += load_scale * force;
         }
     }
+    if (has_dyn_face) force += (x ? dyn_fx : (z ? dyn_fz : dyn_fy))[f];
+    pack_res[tid] += load_scale * force;
 }
 
 __global__ void k_v22_reduce_cell_summary(
@@ -2816,6 +2809,7 @@ bool eval_v22_forces_and_residuals_gpu(
     }
     k_v22_apply_external_and_mask_faces<<<blocks_for(v.off_usp), kThreads, 0, stream>>>(
         pv, ws->d_faces_x, ws->d_faces_y, ws->d_faces_z,
+        v.d_face_to_split[0], v.d_face_to_split[1], v.d_face_to_split[2],
         ws->d_fx, ws->d_fy, ws->d_fz, has_dyn_face,
         load_scale, include_external_loads, d_pack_res);
 
