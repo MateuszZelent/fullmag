@@ -703,6 +703,32 @@ pub fn synthesize_receipt(
     })
 }
 
+/// A worker can report success and then fail in a native library destructor.
+/// Keep its solver and result metadata, and record how the process ended.
+pub fn reconcile_worker_exit(receipt: &mut Value, exit_code: Option<i32>) {
+    if receipt["outcome"]["status"] != "completed" || exit_code == Some(0) {
+        return;
+    }
+    let outcome = &mut receipt["outcome"];
+    let (status, error) = match exit_code {
+        Some(130) => (
+            "cancelled",
+            "The worker was stopped after reporting completion".to_owned(),
+        ),
+        Some(code) => (
+            "failed",
+            format!("The worker exited with code {code} after reporting completion"),
+        ),
+        None => (
+            "failed",
+            "The worker ended without an exit code after reporting completion".to_owned(),
+        ),
+    };
+    outcome["status"] = json!(status);
+    outcome["error"] = json!(error);
+    outcome["exit_code"] = json!(exit_code);
+}
+
 /// Complete a CLI receipt with what only the host knows: the consent and the
 /// literal request (`auto` stays `auto`).
 pub fn finalize_receipt(
@@ -1191,6 +1217,45 @@ mod tests {
         assert_eq!(receipt["requested"]["device"], "auto", "auto stays auto");
         assert_eq!(receipt["requested"]["precision"], "as_authored");
         assert_eq!(receipt["window_opened"], true);
+    }
+
+    #[test]
+    fn script_mode_worker_exit_overrides_a_premature_success_in_history() {
+        let crash = 0xc0000409_u32 as i32;
+        for (code, expected) in [
+            (Some(crash), "failed"),
+            (None, "failed"),
+            (Some(130), "cancelled"),
+        ] {
+            let mut receipt = sample_receipt();
+            let original = receipt.clone();
+            reconcile_worker_exit(&mut receipt, code);
+            assert_eq!(receipt["outcome"]["status"], expected);
+            assert_eq!(receipt["outcome"]["exit_code"], json!(code));
+            assert!(receipt["outcome"]["error"].is_string());
+            for field in ["resolved", "results", "ids", "requested"] {
+                assert_eq!(receipt[field], original[field]);
+            }
+            let event = run_event(Path::new("C:/w/sp4.py"), &receipt, "now");
+            assert_eq!(event.detail["status"], expected);
+            assert_eq!(event.detail["exit_code"], json!(code));
+            assert_eq!(event.meta_patch.unwrap()["last_run"]["status"], expected);
+        }
+    }
+
+    #[test]
+    fn script_mode_worker_exit_preserves_confirmed_success_and_solver_errors() {
+        let mut receipt = sample_receipt();
+        reconcile_worker_exit(&mut receipt, Some(0));
+        assert_eq!(receipt, sample_receipt());
+
+        let mut unavailable = sample_receipt();
+        unavailable["outcome"] = json!({"status": "failed", "error": "no GPU", "exit_code": 14});
+        for code in [Some(0), Some(14), None] {
+            let mut observed = unavailable.clone();
+            reconcile_worker_exit(&mut observed, code);
+            assert_eq!(observed, unavailable);
+        }
     }
 
     #[test]

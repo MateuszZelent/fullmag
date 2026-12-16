@@ -185,11 +185,13 @@ jobs:
         if: inputs.solver_profile == 'reference'
         run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop
 
+      - name: Check desktop worker shutdown and history
+        run: cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace script_mode_worker_exit receipts_are_validated the_run_event_is_one_desktop_event
+
       - name: Run reference binary tests before packaging
         if: inputs.solver_profile == 'reference'
         run: |
           cargo test --locked -p fullmag-build-info -p fullmag-cli --lib
-          cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace
           cargo test --locked --release -p fullmag-cli --bin fullmag -- script_mode_ terminal_publication::tests live_delta_routing_tests asynchronous_initial_snapshot_keeps_its_capture_coordinates idle_preview_refresh_cannot_replace_newer_terminal_preview_provenance packaged_static_control_room_ non_current_session_matches_targets_explicit_session_status_with_scope_and_auth
           python scripts/ci/smoke_release_binaries.py target/release "$GITHUB_SHA"
 
@@ -348,6 +350,9 @@ jobs:
         if: inputs.solver_profile == 'reference'
         shell: pwsh
         run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop
+
+      - name: Check desktop worker shutdown and history
+        run: cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace script_mode_worker_exit receipts_are_validated the_run_event_is_one_desktop_event
 
       - name: Run reference binary tests before packaging
         if: inputs.solver_profile == 'reference'

@@ -245,6 +245,19 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 "precision": "double", "public": True, "stability": "production",
             }])
 
+    def test_every_archive_job_checks_the_tauri_worker_exit_before_packaging(self) -> None:
+        jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        for job in ("build-linux", "build-windows"):
+            with self.subTest(job=job):
+                steps = jobs[job]["steps"]
+                checks = [step for step in steps if "cargo test" in step.get("run", "")
+                          and "-p fullmag-desktop --bin fullmag-ui" in step["run"]]
+                self.assertEqual(len(checks), 1)
+                self.assertNotIn("if", checks[0])
+                self.assertIn("script_mode_worker_exit", checks[0]["run"].split())
+                stage = next(s for s in steps if "stage_release_runtime.py" in s.get("run", ""))
+                self.assertLess(steps.index(checks[0]), steps.index(stage))
+
     def test_both_release_jobs_smoke_the_packaged_cpu_solver_before_upload(self) -> None:
         jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
         for job in ("build-linux", "build-windows"):

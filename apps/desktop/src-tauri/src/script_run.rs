@@ -1166,6 +1166,7 @@ impl Supervisor {
                     &now,
                 )
             });
+        reconcile_worker_exit(&mut receipt, exit_code);
         finalize_receipt(
             &mut receipt,
             self.shared.consent_mode,
