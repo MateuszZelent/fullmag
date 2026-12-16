@@ -3,7 +3,7 @@ name: Build native desktop solvers
 on:
   workflow_call:
     inputs:
-      profile:
+      platform:
         type: string
         required: true
 
@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-2022]
-        exclude: ${{ fromJSON(inputs.profile == 'windows-check' && '[{"os":"ubuntu-22.04"}]' || inputs.profile == 'linux-check' && '[{"os":"windows-2022"}]' || '[]') }}
+        exclude: ${{ fromJSON(inputs.platform == 'windows' && '[{"os":"ubuntu-22.04"}]' || inputs.platform == 'linux' && '[{"os":"windows-2022"}]' || '[]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     steps:

@@ -2,7 +2,9 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import runpy
 import tarfile
 import tempfile
@@ -108,6 +110,21 @@ class NativeDesktopReleaseTests(unittest.TestCase):
                     packager["check_cuda_name"](driver)
         for shared in ("libcublasLt.so.12", "cufft64_11.dll", "nvJitLink_120_0.dll", "libnvJitLink.so.12"):
             packager["check_cuda_name"](shared)
+
+    def test_only_complete_archive_pairs_are_publishable(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+        inputs = workflow[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["platform"]["default"], "both")
+        script = workflow["jobs"]["prepare-release"]["steps"][0]["run"]
+        for profile in inputs["solver_profile"]["options"]:
+            for platform in inputs["platform"]["options"]:
+                for publish in ("true", "false"):
+                    with self.subTest(profile=profile, platform=platform, publish=publish):
+                        env = dict(os.environ, GITHUB_OUTPUT=str(self.work / "outputs"), SOLVER_PROFILE=profile,
+                                   PLATFORM=platform, PUBLISH=publish, VERSION_PREFIX_INPUT="0.1.0", CUSTOM_TAG_INPUT="")
+                        result = subprocess.run(["bash", "-c", script], env=env, capture_output=True)
+                        complete = profile in {"reference", "native"} and platform == "both"
+                        self.assertEqual(result.returncode == 0, publish == "false" or complete, result.stderr)
 
     def test_native_release_builds_and_stages_both_backends_in_the_archive_job(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())

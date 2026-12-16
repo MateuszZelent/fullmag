@@ -8,7 +8,13 @@ on:
         required: true
         type: choice
         default: reference
-        options: [reference, native, native-check, linux-check, windows-check]
+        options: [reference, native, native-check]
+      platform:
+        description: 'Build one platform for testing or both for a release'
+        required: true
+        type: choice
+        default: both
+        options: [both, linux, windows]
       version_prefix:
         description: 'Iterative version prefix (e.g. 0.1.0)'
         required: true
@@ -48,11 +54,12 @@ jobs:
           VERSION_PREFIX_INPUT: ${{ inputs.version_prefix }}
           CUSTOM_TAG_INPUT: ${{ inputs.custom_tag }}
           SOLVER_PROFILE: ${{ inputs.solver_profile }}
+          PLATFORM: ${{ inputs.platform }}
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          if [[ "$SOLVER_PROFILE" == *-check && "$PUBLISH" == true ]]; then
-            echo "Native compiler checks cannot be published. Disable publish." >&2
+          if [[ "$PUBLISH" == true && ( "$SOLVER_PROFILE" == native-check || "$PLATFORM" != both ) ]]; then
+            echo "Publishing requires both platform archives. Disable publish for checks." >&2
             exit 2
           fi
           TIMESTAMP="$(date -u +'%Y%m%d-%H%M%S')"
@@ -81,14 +88,14 @@ jobs:
 
   native-check:
     needs: prepare-release
-    if: endsWith(inputs.solver_profile, '-check')
+    if: inputs.solver_profile == 'native-check'
     uses: ./.github/workflows/desktop-native.yml
     with:
-      profile: ${{ inputs.solver_profile }}
+      platform: ${{ inputs.platform }}
 
   build-linux:
     needs: prepare-release
-    if: inputs.solver_profile == 'reference' || inputs.solver_profile == 'native'
+    if: (inputs.solver_profile == 'reference' || inputs.solver_profile == 'native') && (inputs.platform == 'both' || inputs.platform == 'linux')
     runs-on: ubuntu-22.04
     timeout-minutes: 350
     env:
@@ -265,7 +272,7 @@ jobs:
 
   build-windows:
     needs: prepare-release
-    if: inputs.solver_profile == 'reference' || inputs.solver_profile == 'native'
+    if: (inputs.solver_profile == 'reference' || inputs.solver_profile == 'native') && (inputs.platform == 'both' || inputs.platform == 'windows')
     runs-on: windows-2022
     timeout-minutes: 350
     env:
