@@ -73,6 +73,61 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertTrue((lib / "libcudart_static.a").is_file())
         self.assertFalse((lib / "libcublas_static.a").exists())
 
+    def test_mpich_stages_only_the_pinned_runtime_its_headers_and_licenses(self):
+        archive = self.work / "mpich.whl"
+        unpack = self.native["unpack_mpich"]
+        dest = self.work / "mpich"
+        with zipfile.ZipFile(archive, "w") as data:
+            for file in ("include/mpi.h", "include/mpi_proto.h", "include/mpio.h", "lib/libmpi.so.12",
+                         "lib/mpich/libfabric.so.1", "lib/mpich/libucs.so.0", "lib/mpich/libuct.so.0",
+                         "lib/mpich/libucs_signal.so.0", "lib/mpich/libucm.so.0", "lib/mpich/libucp.so.0",
+                         "bin/mpiexec", "lib/mpich/libfabric/libverbs-fi.so", "../../escape"):
+                data.writestr("mpich-4.3.2.data/data/" + file, b"example")
+            for item in ("LICENSE", "LICENSE.ofi", "LICENSE.ucx"):
+                data.writestr("mpich-4.3.2.dist-info/licenses/" + item, b"notice")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            unpack(archive, dest, "0" * 64)
+        self.assertFalse(dest.exists())
+        unpack(archive, dest, hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.assertEqual((dest / "include/mpi.h").read_bytes(), b"example")
+        self.assertFalse((dest / "bin").exists())
+        self.assertFalse((self.work / "escape").exists())
+        stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_native.py"))
+        lib, notices = self.work / "lib", self.work / "notices"
+        lib.mkdir()
+        notices.mkdir()
+        stage["stage_mpich"](dest, lib, notices)
+        self.assertEqual((lib / "libmpi.so.12").read_bytes(), b"example")
+        self.assertEqual(len(list((lib / "mpich").iterdir())), 6)
+        self.assertFalse((lib / "include").exists())
+        self.assertEqual((notices / "MPICH/LICENSE.ofi").read_bytes(), b"notice")
+
+    def test_mpi_flags_use_the_same_distribution_as_the_packaged_libraries(self):
+        flags = self.native["mpi_flags"]
+        with mock.patch.dict(flags.__globals__, DEVICE_POISSON=True, WINDOWS=False):
+            args = flags(self.work)
+            for lang in ("C", "CXX"):
+                self.assertIn(f"-DMPI_{lang}_COMPILER_INCLUDE_DIRS=" + (self.work / "mpich/include").as_posix(), args)
+                self.assertIn(f"-DMPI_{lang}_LIB_NAMES=mpi", args)
+            self.assertIn("-DMPI_mpi_LIBRARY=" + (self.work / "mpich/lib/libmpi.so.12").as_posix(), args)
+        with mock.patch.dict(flags.__globals__, DEVICE_POISSON=True, WINDOWS=True):
+            self.assertIn("-DMPI_GUESS_LIBRARY_NAME=MSMPI", flags(self.work))
+        with mock.patch.dict(flags.__globals__, DEVICE_POISSON=False):
+            self.assertEqual(flags(self.work), [])
+
+    def test_msmpi_packaging_rejects_an_unverified_installer(self):
+        stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_native.py"))
+        installer = self.work / "MSMpiSetup.exe"
+        installer.write_bytes(b"fixture")
+        root = self.work / "archive"
+        root.mkdir()
+        with self.assertRaisesRegex(ValueError, "Microsoft MPI"):
+            stage["stage_msmpi"](self.work, root)
+        self.assertFalse((root / "prerequisites").exists())
+        with mock.patch.dict(stage["stage_msmpi"].__globals__, MSMPI_HASH=hashlib.sha256(b"fixture").hexdigest()):
+            stage["stage_msmpi"](self.work, root)
+        self.assertEqual((root / "prerequisites/MSMpiSetup.exe").read_bytes(), b"fixture")
+
     def test_device_poisson_pairs_cuda_hypre_with_mpi_mfem(self):
         for mpi in (False, True):
             with self.subTest(mpi=mpi):

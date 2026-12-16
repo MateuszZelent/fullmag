@@ -14,11 +14,6 @@ runs:
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends libgmp-dev libmpfr-dev libboost-dev libglu1-mesa ninja-build pkg-config patchelf
 
-    - name: Install MPICH development files for the device Poisson check
-      if: runner.os == 'Linux' && env.DESKTOP_MPI == '1'
-      shell: bash
-      run: sudo apt-get install -y --no-install-recommends mpich libmpich-dev
-
     - name: Select Visual Studio 2022 x64
       if: runner.os == 'Windows'
       shell: pwsh
@@ -41,7 +36,7 @@ runs:
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ${{ runner.temp }}/fullmag-native/hypre
-        key: hypre-9dc9e18aed6a-fp64-${{ env.DESKTOP_MPI == '1' && 'sm80-mpi-cuda12.8.1' || 'serial' }}-${{ inputs.platform }}-v1
+        key: hypre-9dc9e18aed6a-fp64-${{ env.DESKTOP_MPI == '1' && (runner.os == 'Linux' && 'sm80-mpich4.3.2-cuda12.8.1' || 'sm80-mpi-cuda12.8.1') || 'serial' }}-${{ inputs.platform }}-v1
 
     - name: Build hypre
       if: steps.hypre.outputs.cache-hit != 'true'
@@ -60,7 +55,7 @@ runs:
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ${{ runner.temp }}/fullmag-native/mfem
-        key: mfem-d964264cdb9a-cuda-12.8.1-sm80-fp64-${{ env.DESKTOP_MPI == '1' && 'mpi-hypre9dc9e18aed6a' || 'serial' }}-${{ inputs.platform }}-v1
+        key: mfem-d964264cdb9a-cuda-12.8.1-sm80-fp64-${{ env.DESKTOP_MPI == '1' && (runner.os == 'Linux' && 'mpich4.3.2-hypre9dc9e18aed6a' || 'mpi-hypre9dc9e18aed6a') || 'serial' }}-${{ inputs.platform }}-v1
 
     - name: Fetch MFEM sources
       uses: actions/checkout@v7

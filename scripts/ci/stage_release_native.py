@@ -1,5 +1,6 @@
 """Connect the hosted native build to Cargo and stage only runtime libraries."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -50,7 +51,26 @@ def copy_library(source, directory):
     return target
 
 
-def stage_linux(root, work, notices):
+MSMPI_HASH = "47443829114d8d8670f77af98939fe876d33eceb35d0ce4e0e85efeec4d87213"
+
+
+def stage_msmpi(work, root):
+    installer = work / "MSMpiSetup.exe"
+    if hashlib.sha256(installer.read_bytes()).hexdigest() != MSMPI_HASH:
+        raise ValueError("Unexpected Microsoft MPI installer SHA-256")
+    folder = root / "prerequisites"
+    folder.mkdir()
+    shutil.copyfile(installer, folder / installer.name)
+
+
+def stage_mpich(prefix, lib, notices):
+    # The upstream libmpi.so.12 searches $ORIGIN/mpich for libfabric and UCX.
+    copy_library(prefix / "lib/libmpi.so.12", lib)
+    shutil.copytree(prefix / "lib/mpich", lib / "mpich")
+    shutil.copytree(prefix / "licenses", notices / "MPICH")
+
+
+def stage_linux(root, work, notices, *, mpi=False):
     lib = root / "lib"
     lib.mkdir()
     for module in MODULES:
@@ -59,6 +79,8 @@ def stage_linux(root, work, notices):
         # Keep transitive dependencies in the same directory without modifying
         # any NVIDIA redistributable or requiring a global LD_LIBRARY_PATH.
         subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", path], check=True)
+    if mpi:
+        stage_mpich(work / "mpich", lib, notices)
     copy_library(work / "cudss/lib/libcudss.so.0", lib)
     for name in CUDA_LIBS:
         check_cuda_name(name)
@@ -79,11 +101,14 @@ def stage_linux(root, work, notices):
             if " => " not in line:
                 continue
             soname, resolved = line.strip().split(" => ", 1)
-            if (lib / soname).is_file() and not Path(resolved.rsplit(" (", 1)[0]).samefile(lib / soname):
+            expected = lib / soname
+            if mpi and (lib / "mpich" / soname).is_file():
+                expected = lib / "mpich" / soname
+            if expected.is_file() and not Path(resolved.rsplit(" (", 1)[0]).samefile(expected):
                 raise ValueError(f"Runtime dependency resolved outside the archive: {line}")
 
 
-def stage_windows_dependencies(root, repo, *, work=None):
+def stage_windows_dependencies(root, repo, *, work=None, mpi=False):
     """Resolve the executable directory independently of Python and the runner PATH."""
     sys.path.insert(0, str(repo / "scripts/windows"))
     from plan_pe_dependencies import plan_dependencies
@@ -102,7 +127,7 @@ def stage_windows_dependencies(root, repo, *, work=None):
             path = product(cuda, pattern)
             check_cuda_name(path.name)
             copy_library(path, out)
-    plan = plan_dependencies(out, dumpbin, roots, allow_cuda_driver=native)
+    plan = plan_dependencies(out, dumpbin, roots, allow_cuda_driver=native, allow_msmpi=mpi)
     for item in plan["sources"]:
         source = Path(item["source"])
         if native and source.is_relative_to(cuda):
@@ -110,13 +135,13 @@ def stage_windows_dependencies(root, repo, *, work=None):
         file = copy_library(source, out)
         if file_sha256(file) != item["sha256"]:
             raise ValueError(f"Windows library digest mismatch: {file}")
-    audit_bin(out, dumpbin, allow_cuda_driver=native)
+    audit_bin(out, dumpbin, allow_cuda_driver=native, allow_msmpi=mpi)
 
 
-def stage_windows(root, work, repo, notices):
+def stage_windows(root, work, repo, notices, *, mpi=False):
     for module in MODULES:
         copy_library(product(work / "build", f"fullmag_{module}.dll"), root / "bin")
-    stage_windows_dependencies(root, repo, work=work)
+    stage_windows_dependencies(root, repo, work=work, mpi=mpi)
     ports = repo / "_deps/vcpkg/installed/x64-windows"
     for package in ("gmp", "mpfr", "boost-math", "boost-multiprecision", "boost-rational"):
         shutil.copyfile(ports / "share" / package / "copyright", notices / f"{package}.txt")
@@ -155,10 +180,21 @@ def main():
     for license_file in hypre.glob("LICENSE*"):
         if license_file.is_file():
             shutil.copyfile(license_file, notices / f"hypre-{license_file.name}.txt")
+    mpi = os.environ.get("DESKTOP_MPI") == "1"
     if windows:
-        stage_windows(root, work, repo, notices)
+        if mpi:
+            from release_desktop_native import MSMPI_URL, download
+
+            installer = work / "MSMpiSetup.exe"
+            download(MSMPI_URL + "msmpisetup.exe", installer)
+            stage_msmpi(work, root)
+            # Install on the disposable hosted test runner only. The archive
+            # carries Microsoft's unmodified installer for a user to run.
+            if not (Path(os.environ["SystemRoot"]) / "System32/msmpi.dll").is_file():
+                subprocess.run([installer, "-unattend"], check=True, timeout=180)
+        stage_windows(root, work, repo, notices, mpi=mpi)
     else:
-        stage_linux(root, work, notices)
+        stage_linux(root, work, notices, mpi=mpi)
 
 
 if __name__ == "__main__":

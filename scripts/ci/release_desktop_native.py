@@ -91,7 +91,7 @@ def download(url, target):
             with urllib.request.urlopen(url, timeout=100) as response, target.open("wb") as file:
                 shutil.copyfileobj(response, file, length=1024**2)
                 if "Content-Length" in response.headers and file.tell() != int(response.headers["Content-Length"]):
-                    raise OSError("Truncated NVIDIA download")
+                    raise OSError(f"Truncated download of {target.name}")
             return
         except OSError:
             if attempt == 2:
@@ -135,13 +135,50 @@ def install_cudss(work):
         unpack_cuda(archive, work / "cudss", info["sha256"])
 
 
+MPICH_WHEEL = (
+    "https://files.pythonhosted.org/packages/dd/8f/39928760a15e4af007f8d1db3d5241a8b3dad53b0a32ee016acb994b58c3/"
+    "mpich-4.3.2-py3-none-manylinux_2_28_x86_64.whl"
+)
+MPICH_HASH = "afb503104df7e3ba828d86e78f54427ef410e9fc4a2da113de529fc851128ed4"
+MSMPI_URL = "https://download.microsoft.com/download/7/2/7/72731ebb-b63c-4170-ade7-836966263a8f/"
+
+
+def unpack_mpich(archive, dest, expected):
+    """Use one MPICH ABI for compilation and delivery, without a system MPI installation."""
+    if sha256(archive) != expected:
+        raise ValueError("MPICH SHA-256 mismatch")
+    with zipfile.ZipFile(archive) as source:
+        for path in (
+            "include/mpi.h", "include/mpi_proto.h", "include/mpio.h", "lib/libmpi.so.12",
+            "lib/mpich/libfabric.so.1", "lib/mpich/libucs.so.0", "lib/mpich/libuct.so.0",
+            "lib/mpich/libucs_signal.so.0", "lib/mpich/libucm.so.0", "lib/mpich/libucp.so.0",
+        ):
+            target = dest / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.open("mpich-4.3.2.data/data/" + path) as reader, target.open("xb") as writer:
+                shutil.copyfileobj(reader, writer)
+        notices = dest / "licenses"
+        notices.mkdir()
+        for name in source.namelist():
+            if name.startswith("mpich-4.3.2.dist-info/licenses/LICENSE"):
+                with (notices / PurePosixPath(name).name).open("xb") as out:
+                    out.write(source.read(name))
+        if not (notices / "LICENSE").is_file():
+            raise ValueError("Missing MPICH license")
+
+
 def prepare_mpi_sdk(work):
     # The pinned MS-MPI SDK is an administrative extraction for this hosted
     # build only. Its import library is not the redistributable runtime.
-    if not WINDOWS or not DEVICE_POISSON:
+    if not DEVICE_POISSON:
+        return
+    if not WINDOWS:
+        wheel = work / "mpich.whl"
+        download(MPICH_WHEEL, wheel)
+        unpack_mpich(wheel, work / "mpich", MPICH_HASH)
         return
     msi = work / "msmpisdk.msi"
-    download("https://download.microsoft.com/download/7/2/7/72731ebb-b63c-4170-ade7-836966263a8f/msmpisdk.msi", msi)
+    download(MSMPI_URL + "msmpisdk.msi", msi)
     with msi.open("rb") as source:
         digest = hashlib.file_digest(source, "sha512").hexdigest()
     if digest != ("5083f186b463895e804ae73bb36a16f7d5706340a6dc929c0c511b510ad80bd8"
@@ -154,13 +191,17 @@ def prepare_mpi_sdk(work):
         raise ValueError("Microsoft MPI SDK does not have the expected x64 layout")
 
 
-def mpi_flags():
+def mpi_flags(work):
     if not DEVICE_POISSON:
         return []
     flags = ["-DMPI_CXX_SKIP_MPICXX=ON"]
     if WINDOWS:
         return flags + ["-DMPI_GUESS_LIBRARY_NAME=MSMPI"]
-    return flags + ["-DMPI_C_COMPILER=/usr/bin/mpicc.mpich", "-DMPI_CXX_COMPILER=/usr/bin/mpicxx.mpich"]
+    prefix = work / "mpich"
+    for lang in ("C", "CXX"):
+        flags += [f"-DMPI_{lang}_COMPILER_INCLUDE_DIRS=" + (prefix / "include").as_posix(),
+                  f"-DMPI_{lang}_LIB_NAMES=mpi"]
+    return flags + ["-DMPI_mpi_LIBRARY=" + (prefix / "lib/libmpi.so.12").as_posix()]
 
 
 def cmake_env(work):
@@ -175,6 +216,8 @@ def cmake_env(work):
         env["NVCC_PREPEND_FLAGS"] = "--forward-unknown-to-host-compiler --forward-slash-prefix-opts -Xcompiler=/Zc:preprocessor"
     else:
         env["LD_LIBRARY_PATH"] = str(cuda / "lib")
+        if DEVICE_POISSON:
+            env["LD_LIBRARY_PATH"] += os.pathsep + str(work / "mpich/lib")
     return env
 
 
@@ -195,7 +238,7 @@ def configure(work, src, dest, flags, env):
     ]
     if WINDOWS:
         args.extend(msvc_compiler_flags())
-    subprocess.run([*args, *mpi_flags(), *flags], env=env, check=True)
+    subprocess.run([*args, *mpi_flags(work), *flags], env=env, check=True)
 
 
 def select_portable_mfem_reducer(header):
