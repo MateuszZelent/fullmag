@@ -1,7 +1,7 @@
 "use client";
 
 import { CircleCheck, LogOut, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
-import { useId } from "react";
+import { useId, useState } from "react";
 
 import { microLabModule, useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import { useMicroLabSession, type MicroLabClient } from "@/kernel/resources/useMicroLabSession";
@@ -18,6 +18,17 @@ export function MicroLabAccountSettings({ client }: { readonly client?: MicroLab
   const switchId = `${sectionId}-enabled`;
   const labelId = `${sectionId}-enabled-label`;
   const hintId = `${sectionId}-enabled-hint`;
+  const [settingError, setSettingError] = useState<string | null>(null);
+
+  async function setEnabled(next: boolean) {
+    setSettingError(null);
+    try {
+      if (client?.available()) await microLabModule.setEnabledFromClient(next, client);
+      else microLabModule.setEnabled(next);
+    } catch {
+      setSettingError("MicroLab settings changed in another local Fullmag build. Refresh and try again.");
+    }
+  }
 
   return (
     <section aria-labelledby={titleId} className="fm-start-section fm-start-account">
@@ -41,15 +52,69 @@ export function MicroLabAccountSettings({ client }: { readonly client?: MicroLab
           aria-labelledby={labelId}
           checked={enabled}
           id={switchId}
-          onCheckedChange={microLabModule.setEnabled}
+          onCheckedChange={(next) => void setEnabled(next)}
         />
       </div>
+      {settingError && <p className="fm-ml-auth-form__error" role="alert">{settingError}</p>}
+      {client?.available() && <MicroLabProfileSettings client={client} />}
       {enabled && (client?.available() ? (
         <MicroLabAccountPanel client={client} />
       ) : (
         <p className="fm-start-account__note">Open the local Fullmag workspace to sign in to MicroLab.</p>
       ))}
     </section>
+  );
+}
+
+function MicroLabProfileSettings({ client }: { readonly client: MicroLabClient }) {
+  const { device, updateProfilePreferences } = useMicroLabSession(client);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const preferences = device?.preferences;
+  if (!preferences) return null;
+
+  async function update(patch: { readonly remember_on_host?: boolean; readonly auto_sign_in?: boolean }) {
+    setPending(true);
+    setError(null);
+    try {
+      await updateProfilePreferences(patch);
+    } catch {
+      setError("MicroLab preferences changed elsewhere or the shared profile is unavailable. Refresh and try again.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div aria-label="Shared Windows-user MicroLab settings" className="fm-start-account__profile-settings" role="group">
+      <label className="fm-start-setting fm-start-account__toggle-row">
+        <span className="fm-start-account__toggle-copy">
+          <span className="fm-start-account__label">Remember encrypted token on this host</span>
+          <span className="fm-start-account__toggle-hint">
+            Available to trusted Fullmag builds for this Windows user.
+          </span>
+        </span>
+        <Switch
+          checked={preferences.remember_on_host}
+          disabled={pending}
+          onCheckedChange={(remember_on_host) => void update({ remember_on_host })}
+        />
+      </label>
+      <label className="fm-start-setting fm-start-account__toggle-row">
+        <span className="fm-start-account__toggle-copy">
+          <span className="fm-start-account__label">Sign in automatically</span>
+          <span className="fm-start-account__toggle-hint">
+            Resume saved access when a local Fullmag build opens.
+          </span>
+        </span>
+        <Switch
+          checked={preferences.auto_sign_in}
+          disabled={pending || !preferences.remember_on_host || !device?.host_token_saved}
+          onCheckedChange={(auto_sign_in) => void update({ auto_sign_in })}
+        />
+      </label>
+      {error && <p className="fm-ml-auth-form__error" role="alert">{error}</p>}
+    </div>
   );
 }
 

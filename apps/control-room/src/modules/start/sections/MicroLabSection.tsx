@@ -109,6 +109,20 @@ function formatExpiryCountdown(expiresAtMs: number, fallbackLabel: string, nowMs
 
 export function MicroLabSection(props: MicroLabProps) {
   const enabled = useMicroLabEnabled();
+  const [enablePending, setEnablePending] = useState(false);
+  const [enableError, setEnableError] = useState<string | null>(null);
+
+  async function enable() {
+    setEnablePending(true);
+    setEnableError(null);
+    try {
+      await microLabModule.setEnabledFromClient(true, props.client);
+    } catch {
+      setEnableError("MicroLab settings changed in another local Fullmag build. Refresh and try again.");
+    } finally {
+      setEnablePending(false);
+    }
+  }
 
   if (!enabled) {
     return (
@@ -126,17 +140,19 @@ export function MicroLabSection(props: MicroLabProps) {
           </p>
           <div className="fm-ml-disabled-card__actions">
             <Button
-              onClick={() => microLabModule.setEnabled(true)}
+              disabled={enablePending}
+              onClick={() => void enable()}
               type="button"
               variant="primary"
             >
-              Enable MicroLab
+              {enablePending ? "Enabling…" : "Enable MicroLab"}
             </Button>
             <Button onClick={props.onSettings} type="button" variant="ghost">
               <Settings aria-hidden="true" data-icon="inline-start" size={14} />
               Integration settings
             </Button>
           </div>
+          {enableError && <p className="fm-ml-auth-form__error" role="alert">{enableError}</p>}
         </div>
       </section>
     );

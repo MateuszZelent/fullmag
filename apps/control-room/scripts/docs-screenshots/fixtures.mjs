@@ -1,3 +1,4 @@
+import { isMicroLabDeviceRead, NO_MICROLAB_ACCOUNT } from "../lib/microlab-device-fixture.mjs";
 import { createHash } from "node:crypto";
 import {
   binaryRangeFulfillOptions,
@@ -1664,6 +1665,9 @@ export function createDocsFixtureContext({
           uptime_seconds: 128,
           backend_ready: true,
         }));
+      }
+      if (isMicroLabDeviceRead(p, method)) {
+        return fulfill(jsonResponse(NO_MICROLAB_ACCOUNT));
       }
       if (p === "/v2/platform/public-context") {
         return fulfill(jsonResponse({

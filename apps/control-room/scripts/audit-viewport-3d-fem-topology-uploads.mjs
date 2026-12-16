@@ -1,3 +1,4 @@
+import { isMicroLabDeviceRead, NO_MICROLAB_ACCOUNT } from "./lib/microlab-device-fixture.mjs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
@@ -1059,6 +1060,9 @@ async function installFemFixtureApi(page, fixture) {
         status: "ok",
         uptime_seconds: 1,
       });
+    }
+    if (isMicroLabDeviceRead(requestPath, request.method())) {
+      return fulfillJson(route, NO_MICROLAB_ACCOUNT);
     }
     if (requestPath === "/v2/platform/public-context") {
       return fulfillJson(route, {
