@@ -23,6 +23,7 @@ mod antenna_retained_direct;
 mod antenna_projection;
 mod antenna_validity;
 mod antenna_zeeman;
+mod bdmm;
 mod compute_resources;
 mod current_transport;
 mod dispersive_nep;
@@ -485,6 +486,35 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
         resolved_backend == BackendTarget::Fdm && routes_to_fdm_multilayer(problem),
     )?;
 
+    let is_bdmm = matches!(
+        &problem.study,
+        StudyIR::Eigenmodes {
+            operator: fullmag_ir::EigenOperatorConfigIR {
+                kind: fullmag_ir::EigenOperatorIR::Bdmm(_),
+                ..
+            },
+            ..
+        }
+    );
+    if is_bdmm && resolved_backend != BackendTarget::Fdm {
+        return Err(PlanError {
+            reasons: vec!["bdmm requires the FDM CPU double backend; fallback=none".into()],
+        });
+    }
+    if matches!(
+        &problem.study,
+        StudyIR::FrequencyResponse {
+            operator: fullmag_ir::EigenOperatorConfigIR {
+                kind: fullmag_ir::EigenOperatorIR::Bdmm(_),
+                ..
+            },
+            ..
+        }
+    ) {
+        return Err(PlanError {
+            reasons: vec!["bdmm supports eigenmodes only; fallback=none".into()],
+        });
+    }
     let mut execution_plan = match resolved_backend {
         BackendTarget::Fem => match &problem.study {
             StudyIR::Eigenmodes { .. } => fem::plan_fem_eigen(problem, resolved_backend),
@@ -509,7 +539,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
                     ],
                 });
             }
-            if let StudyIR::Eigenmodes {
+            if is_bdmm {
+                bdmm::plan_fdm_bdmm(problem, resolved_backend)
+            } else if let StudyIR::Eigenmodes {
                 include_mechanics,
                 ref spin_wave_bc,
                 ..

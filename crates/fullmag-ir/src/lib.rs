@@ -4582,9 +4582,14 @@ match &study {
         equilibrium,
         k_sampling,
         bias_field_sweep,
+        normalization,
         damping_policy,
         spin_wave_bc,
         magnetostatic_bc,
+        mode_tracking,
+        include_mechanics,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
         ..
     } => {
         validate_frequency_response_dynamics(dynamics, &mut errors);
@@ -4594,11 +4599,38 @@ match &study {
         match operator.kind {
             EigenOperatorIR::LinearizedLlg => {}
             EigenOperatorIR::Full2x2 => {}
+            EigenOperatorIR::Bdmm(basis) => {
+                if *normalization != EigenNormalizationIR::UnitL2 {
+                    errors.push("eigenmodes.bdmm requires unit_l2 normalization".to_string());
+                }
+                if basis.thickness_modes == Some(0) {
+                    errors.push("eigenmodes.bdmm.thickness_modes must be positive".to_string());
+                }
+                if *damping_policy != EigenDampingPolicyIR::Ignore
+                    || spin_wave_bc.kind() != SpinWaveBoundaryKindIR::Floquet
+                    || !magnetostatic_bc.is_open()
+                    || !spin_wave_bc.boundary_pair_ids().is_empty()
+                {
+                    errors.push("eigenmodes.bdmm requires conservative damping, grid Floquet seams and open magnetostatics".to_string());
+                }
+                if matches!(equilibrium, EquilibriumSourceIR::Artifact { .. })
+                    || bias_field_sweep.is_some()
+                    || mode_tracking.is_some()
+                    || *include_mechanics
+                    || equilibrium_mechanics.is_some()
+                    || mechanical_damping_policy.is_some()
+                {
+                    errors.push("eigenmodes.bdmm does not support artifact equilibrium, field sweeps, explicit mode tracking or mechanics".to_string());
+                }
+            }
         }
         match target {
             EigenTargetIR::Lowest => {}
             EigenTargetIR::Nearest { frequency_hz } => {
-                if *frequency_hz <= 0.0 {
+                if !frequency_hz.is_finite()
+                    || *frequency_hz < 0.0
+                    || (*frequency_hz == 0.0 && !matches!(operator.kind, EigenOperatorIR::Bdmm(_)))
+                {
                     errors.push(
                         "eigenmodes.target.frequency_hz must be positive".to_string(),
                     );
@@ -4834,6 +4866,9 @@ match &study {
         match operator.kind {
             EigenOperatorIR::LinearizedLlg => {}
             EigenOperatorIR::Full2x2 => {}
+            EigenOperatorIR::Bdmm(_) => {
+                errors.push("frequency_response does not support the BDMM operator".to_string());
+            }
         }
         if let EquilibriumSourceIR::Artifact { path } = equilibrium {
             if path.trim().is_empty() {

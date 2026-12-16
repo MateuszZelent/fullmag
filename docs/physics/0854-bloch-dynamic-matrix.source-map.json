@@ -1,0 +1,484 @@
+{
+  "document": {
+    "path": "docs/physics/0854-bloch-dynamic-matrix.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented"
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "The planner requires CPU FP64 and the operator uses the CPU Hermitian solver."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "BDMM requires a uniformly sampled periodic FDM film."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "BDMM requires a uniformly sampled periodic FDM film."
+    }
+  ],
+  "equations": [
+    {
+      "id": "bdmm-static",
+      "symbols": [
+        "energy",
+        "mag",
+        "field",
+        "ms",
+        "mu0",
+        "volume",
+        "order"
+      ],
+      "sources": [
+        "energy",
+        "field"
+      ]
+    },
+    {
+      "id": "bdmm-iec",
+      "symbols": [
+        "coupling",
+        "mag",
+        "area",
+        "energy",
+        "dot"
+      ],
+      "sources": [
+        "plan",
+        "energy",
+        "field"
+      ]
+    },
+    {
+      "id": "bdmm-bloch",
+      "symbols": [
+        "distance",
+        "order",
+        "wave",
+        "mag",
+        "amplitude",
+        "time",
+        "omega"
+      ],
+      "sources": [
+        "basis",
+        "field",
+        "weights"
+      ]
+    },
+    {
+      "id": "bdmm-kernel",
+      "symbols": [
+        "ms",
+        "order",
+        "mag",
+        "field",
+        "wave",
+        "demag",
+        "laplace",
+        "distance"
+      ],
+      "sources": [
+        "field",
+        "tensor"
+      ]
+    },
+    {
+      "id": "bdmm-pencil",
+      "symbols": [
+        "stiffness",
+        "moment",
+        "volume",
+        "ms",
+        "mag",
+        "field",
+        "basis",
+        "gamma",
+        "frequency",
+        "omega"
+      ],
+      "sources": [
+        "basis",
+        "solve",
+        "reconstruct"
+      ]
+    },
+    {
+      "id": "bdmm-weights",
+      "symbols": [
+        "power",
+        "amplitude",
+        "order"
+      ],
+      "sources": [
+        "weights",
+        "projection",
+        "track"
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "id": "energy",
+      "latex": "E",
+      "meaning": "Energia",
+      "si_unit": "J"
+    },
+    {
+      "id": "mag",
+      "latex": "\\mathbf m_0,\\delta\\mathbf m",
+      "meaning": "Magnetyzacja względna i jej perturbacja",
+      "si_unit": "1"
+    },
+    {
+      "id": "field",
+      "latex": "\\mathbf H, r",
+      "meaning": "Pole i norma momentu",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "ms",
+      "latex": "M_s",
+      "meaning": "Magnetyzacja nasycenia",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "mu0",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "N/A²"
+    },
+    {
+      "id": "volume",
+      "latex": "V",
+      "meaning": "Objętość komórki",
+      "si_unit": "m³"
+    },
+    {
+      "id": "distance",
+      "latex": "\\Lambda,x,y,z,\\Delta x",
+      "meaning": "Okres, współrzędne i krok",
+      "si_unit": "m"
+    },
+    {
+      "id": "order",
+      "latex": "N_x,n,i,j,a",
+      "meaning": "Liczba komórek i indeksy",
+      "si_unit": "1"
+    },
+    {
+      "id": "wave",
+      "latex": "G,q_x,q_y,k_n",
+      "meaning": "Wektory sieci odwrotnej, Blocha i widma",
+      "si_unit": "rad/m"
+    },
+    {
+      "id": "amplitude",
+      "latex": "\\mathbf c_n",
+      "meaning": "Amplituda przestrzenna",
+      "si_unit": "1"
+    },
+    {
+      "id": "time",
+      "latex": "t",
+      "meaning": "Czas",
+      "si_unit": "s"
+    },
+    {
+      "id": "omega",
+      "latex": "\\omega",
+      "meaning": "Częstość kołowa",
+      "si_unit": "rad/s"
+    },
+    {
+      "id": "frequency",
+      "latex": "f",
+      "meaning": "Częstotliwość",
+      "si_unit": "Hz"
+    },
+    {
+      "id": "demag",
+      "latex": "\\mathsf N",
+      "meaning": "Tensor odmagnesowania",
+      "si_unit": "1"
+    },
+    {
+      "id": "laplace",
+      "latex": "D(k)",
+      "meaning": "Symbol laplasjanu",
+      "si_unit": "1/m²"
+    },
+    {
+      "id": "basis",
+      "latex": "T,P,J,v",
+      "meaning": "Bazy, obrót i współrzędne modu",
+      "si_unit": "1"
+    },
+    {
+      "id": "gamma",
+      "latex": "\\gamma_0",
+      "meaning": "Współczynnik żyromagnetyczny dla pola H",
+      "si_unit": "m/(A s)"
+    },
+    {
+      "id": "moment",
+      "latex": "W",
+      "meaning": "Moment magnetyczny",
+      "si_unit": "A m²"
+    },
+    {
+      "id": "stiffness",
+      "latex": "K",
+      "meaning": "Sztywność w jednostkach pola",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "power",
+      "latex": "I,w",
+      "meaning": "Wagi harmonicznych i detektora",
+      "si_unit": "1"
+    },
+    {
+      "id": "coupling",
+      "latex": "J_1,J_2",
+      "meaning": "Stałe sprzężenia powierzchniowego",
+      "si_unit": "J/m²"
+    },
+    {
+      "id": "dot",
+      "latex": "s",
+      "meaning": "Iloczyn skalarny magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "area",
+      "latex": "S",
+      "meaning": "Pole powierzchni",
+      "si_unit": "m²"
+    }
+  ],
+  "sources": [
+    {
+      "id": "api",
+      "path": "packages/fullmag-py/src/fullmag/model/eigen.py",
+      "symbol": "class BlochBasis",
+      "responsibility": "Granice bazy"
+    },
+    {
+      "id": "script",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "add_eigenmodes",
+      "responsibility": "Budowa etapu"
+    },
+    {
+      "id": "ir",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "BlochBasisIR",
+      "responsibility": "Zapis bazy"
+    },
+    {
+      "id": "admission",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "validate_bdmm",
+      "responsibility": "Weryfikacja planu przed obliczeniami"
+    },
+    {
+      "id": "plan",
+      "path": "crates/fullmag-plan/src/bdmm.rs",
+      "symbol": "plan_fdm_bdmm",
+      "responsibility": "Siatka, materiały i pary powierzchni"
+    },
+    {
+      "id": "tensor",
+      "path": "crates/fullmag-fdm-demag/src/bloch_slab.rs",
+      "symbol": "BlochSlabOperator",
+      "responsibility": "Tensor Greena warstw"
+    },
+    {
+      "id": "energy",
+      "path": "crates/fullmag-runner/src/fdm/bdmm/mod.rs",
+      "symbol": "static_field_and_energy",
+      "responsibility": "Energia i moment w równowadze"
+    },
+    {
+      "id": "field",
+      "path": "crates/fullmag-runner/src/fdm/bdmm/field.rs",
+      "symbol": "apply",
+      "responsibility": "Pole i jego pochodna"
+    },
+    {
+      "id": "basis",
+      "path": "crates/fullmag-runner/src/fdm/bdmm/spectrum.rs",
+      "symbol": "Basis",
+      "responsibility": "Baza Fouriera i profile DCT"
+    },
+    {
+      "id": "solve",
+      "path": "crates/fullmag-runner/src/fdm/bdmm/spectrum.rs",
+      "symbol": "solve",
+      "responsibility": "Redukcja hermitowska i jądro"
+    },
+    {
+      "id": "reconstruct",
+      "path": "crates/fullmag-runner/src/fdm/bdmm/spectrum.rs",
+      "symbol": "make_mode",
+      "responsibility": "Obwiednia i residua"
+    },
+    {
+      "id": "track",
+      "path": "crates/fullmag-runner/src/eigen/tracking.rs",
+      "symbol": "track_branches",
+      "responsibility": "Ciągłość gałęzi"
+    },
+    {
+      "id": "weights",
+      "path": "crates/fullmag-runner/src/fdm/bdmm_run.rs",
+      "symbol": "harmonics",
+      "responsibility": "Wagi i rozwinięcie stref"
+    },
+    {
+      "id": "bridge",
+      "path": "crates/fullmag-runner/src/fdm/bdmm_run.rs",
+      "symbol": "solve_bdmm_spectrum_json",
+      "responsibility": "Wykonanie próby w pamięci"
+    },
+    {
+      "id": "client",
+      "path": "packages/fullmag-py/src/fullmag/analysis/bdmm.py",
+      "symbol": "solve_bdmm",
+      "responsibility": "Wywołanie z Pythona"
+    },
+    {
+      "id": "projection",
+      "path": "packages/fullmag-py/src/fullmag/analysis/bdmm.py",
+      "symbol": "project_mode_envelope",
+      "responsibility": "Wybrana głębokość detekcji"
+    },
+    {
+      "id": "fit",
+      "path": "packages/fullmag-py/src/fullmag/analysis/bdmm_fit.py",
+      "symbol": "fit_frequencies",
+      "responsibility": "Przypisanie obserwacji i koszt"
+    },
+    {
+      "id": "check",
+      "path": "examples/validation/check_bdmm_uniform.py",
+      "symbol": "check_uniform",
+      "responsibility": "Niezależna kontrola modów jednorodnego filmu"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "method",
+        "type": "str lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "bdmm dla konserwatywnych modów",
+        "meaning": "Wybór metody",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.operator.kind.bdmm"
+      },
+      {
+        "python": "basis",
+        "type": "BlochBasis lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "tylko z method=bdmm",
+        "meaning": "Baza pełna albo obcięta",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.operator.kind.bdmm"
+      },
+      {
+        "python": "BlochBasis.harmonics",
+        "type": "int lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "M ≥ 0, 2M+1 ≤ Nx",
+        "meaning": "Najwyższy rząd symetryczny",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.operator.kind.bdmm.harmonics"
+      },
+      {
+        "python": "BlochBasis.thickness_modes",
+        "type": "int lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "1 ≤ P ≤ Nz",
+        "meaning": "Liczba profili grubości",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.operator.kind.bdmm.thickness_modes"
+      },
+      {
+        "python": "operator",
+        "type": "str",
+        "default": "linearized_llg",
+        "si_unit": "1",
+        "validation": "wymagane full_2x2",
+        "meaning": "Dwie składowe styczne",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.operator.kind"
+      },
+      {
+        "python": "bc",
+        "type": "str",
+        "default": "free",
+        "si_unit": "1",
+        "validation": "wymagane floquet",
+        "meaning": "Faza na szwie siatki",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.spin_wave_bc"
+      },
+      {
+        "python": "equilibrium_source",
+        "type": "str",
+        "default": "relax",
+        "si_unit": "1",
+        "validation": "provided lub relax",
+        "meaning": "Źródło stanu stacjonarnego",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.equilibrium.kind"
+      },
+      {
+        "python": "k_sampling",
+        "type": "KPath lub None",
+        "default": "None",
+        "si_unit": "rad/m",
+        "validation": "podpisane q w pierwszej strefie, qz=0",
+        "meaning": "Próbki wektora Blocha",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.k_sampling"
+      },
+      {
+        "python": "count",
+        "type": "int",
+        "default": "10",
+        "si_unit": "1",
+        "validation": "1 do połowy wymiaru macierzy",
+        "meaning": "Limit modów na próbkę",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.count"
+      },
+      {
+        "python": "include_demag",
+        "type": "bool lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "zgodność z energią",
+        "meaning": "Pole dipolowe w statyce i dynamice",
+        "backend_support": "FDM CPU FP64",
+        "problem_ir": "study.operator.include_demag"
+      }
+    ]
+  }
+}

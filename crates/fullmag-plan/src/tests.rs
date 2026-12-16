@@ -12855,6 +12855,110 @@ fn fdm_bloch_slab_rejects_material_owned_dmi_and_anisotropy() {
 }
 
 #[test]
+fn bdmm_plans_signed_stripe_basis_and_rejects_unsupported_requests() {
+    let mut problem = fdm_bloch_slab_problem();
+    let hints = problem.backend_policy.discretization_hints.as_mut().unwrap().fdm.as_mut().unwrap();
+    hints.cell = [25e-9, 20e-9, 2e-9];
+    hints.default_cell = Some(hints.cell);
+    let StudyIR::Eigenmodes { operator, target, k_sampling, sampling, .. } = &mut problem.study else {
+        unreachable!();
+    };
+    operator.kind = EigenOperatorIR::Bdmm(BlochBasisIR {
+        harmonics: Some(1),
+        thickness_modes: Some(2),
+    });
+    *target = EigenTargetIR::Nearest { frequency_hz: 0.0 };
+    *k_sampling = Some(KSamplingIR::Path {
+        points: vec![
+            KPointIR { label: None, k_vector: [-1e7, 0.0, 0.0] },
+            KPointIR { label: None, k_vector: [1e7, 0.0, 0.0] },
+        ],
+        samples_per_segment: vec![4],
+        closed: false,
+    });
+    sampling.outputs.push(OutputIR::DispersionCurve {
+        name: "stripe".into(),
+        include_branch_table: true,
+    });
+    let planned = plan(&problem).expect("signed BDMM stripe should plan");
+    let BackendPlanIR::FdmEigen(eigen) = planned.backend_plan else {
+        panic!("expected an FDM eigen plan");
+    };
+    assert_eq!(eigen.fdm_base.grid.cells, [8, 1, 3]);
+    assert_eq!(eigen.validate_bdmm(), Ok(()));
+
+    let mut gpu = problem.clone();
+    gpu.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device": "gpu"}),
+    );
+    assert!(plan(&gpu).is_err());
+    let StudyIR::Eigenmodes { operator, .. } = &mut problem.study else { unreachable!() };
+    operator.kind = EigenOperatorIR::Bdmm(BlochBasisIR {
+        harmonics: Some(4),
+        thickness_modes: None,
+    });
+    assert!(plan(&problem).is_err());
+}
+
+#[test]
+fn bdmm_preserves_direct_material_fields() {
+    let mut problem = fdm_bloch_slab_problem();
+    let StudyIR::Eigenmodes { operator, .. } = &mut problem.study else { unreachable!() };
+    operator.kind = EigenOperatorIR::Bdmm(BlochBasisIR::default());
+    problem.materials[0].ms_field = Some(vec![790e3, 800e3, 810e3]);
+    problem.materials[0].a_field = Some(vec![12e-12, 13e-12, 14e-12]);
+    let BackendPlanIR::FdmEigen(eigen) = plan(&problem).expect("direct cell fields should plan").backend_plan else {
+        panic!("expected an FDM eigen plan");
+    };
+    assert_eq!(eigen.fdm_base.material.ms_field, problem.materials[0].ms_field);
+    assert_eq!(eigen.fdm_base.material.a_field, problem.materials[0].a_field);
+    assert_eq!(eigen.validate_bdmm(), Ok(()));
+}
+
+#[test]
+fn bdmm_resolves_complete_iec_surfaces_and_decouples_unlinked_objects() {
+    let mut problem = stacked_two_body_multilayer_problem();
+    let GeometryEntryIR::Translate { by, .. } = &mut problem.geometry.entries[1] else {
+        unreachable!();
+    };
+    by[2] = 2e-9;
+    let hints = problem.backend_policy.discretization_hints.as_mut().unwrap().fdm.as_mut().unwrap();
+    hints.cell = [5e-9, 20e-9, 2e-9];
+    hints.default_cell = Some(hints.cell);
+    problem.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device": "cpu"}),
+    );
+    problem.pbc = fdm_bloch_slab_problem().pbc;
+    problem.study = fdm_bloch_slab_problem().study;
+    let StudyIR::Eigenmodes { operator, .. } = &mut problem.study else { unreachable!() };
+    operator.kind = EigenOperatorIR::Bdmm(BlochBasisIR::default());
+    problem.mtj_schema_version = Some("1.0.0".into());
+    problem.couplings.push(CouplingIR {
+        coupling_id: "iec".into(),
+        kind: CouplingKindIR::InterlayerExchange,
+        source: CouplingEndpointIR::Surface { object: "free".into(), selector: "top".into() },
+        target: CouplingEndpointIR::Surface { object: "ref".into(), selector: "bottom".into() },
+        enabled: true,
+        parameters: CouplingParametersIR::InterlayerExchange { j1: -0.65e-3, j2: Some(-0.05e-3) },
+        capability_policy: CouplingCapabilityPolicyIR::RequireRuntime,
+    });
+    let BackendPlanIR::FdmEigen(eigen) = plan(&problem).expect("touching IEC layers should plan").backend_plan else {
+        panic!("expected an FDM eigen plan");
+    };
+    assert_eq!(eigen.fdm_base.grid.cells, [8, 1, 2]);
+    assert_eq!(eigen.bdmm_interfaces, vec![BdmmInterfaceIR {
+        lower: 0, upper: 1, j1: -0.65e-3, j2: -0.05e-3,
+    }]);
+    problem.couplings.clear();
+    let BackendPlanIR::FdmEigen(eigen) = plan(&problem).expect("unlinked layers should plan").backend_plan else {
+        panic!("expected an FDM eigen plan");
+    };
+    assert_eq!(eigen.bdmm_interfaces, vec![BdmmInterfaceIR {
+        lower: 0, upper: 1, j1: 0.0, j2: 0.0,
+    }]);
+}
+
+#[test]
 fn fdm_eigenmodes_remain_explicitly_not_executable() {
     let mut encoded = serde_json::to_value(k0_periodic_airbox_fem_eigen_ir()).unwrap();
     encoded["materials"][0]["damping"] = serde_json::json!(0.0);

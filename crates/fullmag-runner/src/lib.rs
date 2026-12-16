@@ -119,6 +119,7 @@ pub use fem_static_pbc_attestation::{
 };
 pub mod eigen;
 mod fdm;
+pub use fdm::bdmm_run::solve_bdmm_spectrum_json;
 pub use fdm::live_layout::{live_fdm_grid_layout, live_fdm_multilayer_grid_layout};
 pub use fdm::spectral::run_fdm_spectral_probe;
 mod accepted_materialization;
