@@ -24,9 +24,11 @@ __global__ void llg_rhs_fused_kernel(
     double *__restrict__ block_max_rhs,
     const uint8_t *__restrict__ magnetic_node_mask,
     const double *__restrict__ alpha_field,
+    const double *__restrict__ ms_field,
     double gamma, double uniform_alpha,
     bool use_alpha_field,
     bool precession_enabled,
+    bool mask_zero_ms,
     int N)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -34,7 +36,8 @@ __global__ void llg_rhs_fused_kernel(
     double local_norm = 0.0;
 
     if (i < N) {
-        if (magnetic_node_mask != nullptr && magnetic_node_mask[i] == 0u) {
+        if ((magnetic_node_mask != nullptr && magnetic_node_mask[i] == 0u) ||
+            (mask_zero_ms && ms_field != nullptr && !(ms_field[i] > 0.0))) {
             dmx[i] = 0.0;
             dmy[i] = 0.0;
             dmz[i] = 0.0;
@@ -91,12 +94,15 @@ void fullmag_cuda_llg_rhs_fused(
     double gamma, double alpha,
     bool use_alpha_field,
     bool precession_enabled,
-    int N, cudaStream_t stream)
+    int N, cudaStream_t stream,
+    const double *ms_field,
+    bool mask_zero_ms)
 {
     const int num_blocks = (N + kBlockSize - 1) / kBlockSize;
     llg_rhs_fused_kernel<<<num_blocks, kBlockSize, 0, stream>>>(
         mx, my, mz, hx, hy, hz, dmx, dmy, dmz,
-        block_max_rhs, magnetic_node_mask, alpha_field, gamma, alpha, use_alpha_field, precession_enabled, N);
+        block_max_rhs, magnetic_node_mask, alpha_field, ms_field,
+        gamma, alpha, use_alpha_field, precession_enabled, mask_zero_ms, N);
 }
 
 __global__ void rhs_norm_blocks_kernel(

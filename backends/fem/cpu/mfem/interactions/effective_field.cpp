@@ -10,6 +10,7 @@
 #include "cpu/mfem/interactions/effective_field.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/integrators/llb_integrator.hpp"
 #include "cpu/mfem/interactions/anisotropy.hpp"
 #include "cpu/mfem/interactions/demag.hpp"
 #include "cpu/mfem/interactions/demag_poisson.hpp"
@@ -64,7 +65,8 @@ bool has_terms_beyond_exchange_and_static_bias(const Context &ctx)
         || ctx.stt.zhang_li_enabled
         || ctx.stt.slonczewski_enabled
         || ctx.sot.enabled
-        || (ctx.thermal_brown.temperature > 0.0);
+        || (ctx.thermal_brown.temperature > 0.0)
+        || ctx.llb.enabled;
 }
 
 } // namespace
@@ -300,6 +302,23 @@ bool compute_effective_fields_for_magnetization(
         } else {
             ctx.interfacial_anisotropy.energy_joules = 0.0;
             ctx.interfacial_anisotropy.max_field_apm = 0.0;
+        }
+        if (ctx.llb.enabled) {
+            add_llb_longitudinal_field_aos(ctx, m_xyz, h_eff_xyz);
+        }
+        if (ctx.material_fields.allow_zero_ms) {
+            const size_t node_count = h_eff_xyz.size() / 3u;
+            const double uniform_ms = ctx.material_fields.material.saturation_magnetisation;
+            for (size_t node = 0; node < node_count; ++node) {
+                const double ms_i = scalar_field_value(
+                    ctx.material_fields.Ms_field, node, uniform_ms);
+                if (!(ms_i > 0.0)) {
+                    const size_t base = node * 3u;
+                    h_eff_xyz[base + 0] = 0.0;
+                    h_eff_xyz[base + 1] = 0.0;
+                    h_eff_xyz[base + 2] = 0.0;
+                }
+            }
         }
         if (!project_static_periodic_aos_checked(ctx, h_eff_xyz, error)) {
             error = "effective-field periodic projection failed: " + error;

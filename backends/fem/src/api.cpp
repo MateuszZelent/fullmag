@@ -147,6 +147,27 @@ static_assert(offsetof(fullmag_fem_local_node_map_v1, local_node_count) == 16u,
 static_assert(offsetof(fullmag_fem_local_node_map_v1, core_periodic_map_revision) == 48u,
     "local-node map ABI revision offset changed");
 
+static_assert(sizeof(fullmag_fem_vdw_thermo_llb_ext_v1) == 200u,
+    "vdw_thermo_llb_ext_v1 ABI size changed");
+static_assert(alignof(fullmag_fem_vdw_thermo_llb_ext_v1) == 8u,
+    "vdw_thermo_llb_ext_v1 ABI alignment changed");
+static_assert(offsetof(fullmag_fem_vdw_thermo_llb_ext_v1, exchange_stiffness_perp) == 16u,
+    "vdw_thermo_llb_ext_v1 exchange_stiffness_perp offset changed");
+static_assert(offsetof(fullmag_fem_vdw_thermo_llb_ext_v1, a_perp_field) == 48u,
+    "vdw_thermo_llb_ext_v1 a_perp_field offset changed");
+static_assert(offsetof(fullmag_fem_vdw_thermo_llb_ext_v1, allow_zero_ms) == 112u,
+    "vdw_thermo_llb_ext_v1 allow_zero_ms offset changed");
+static_assert(offsetof(fullmag_fem_vdw_thermo_llb_ext_v1, enable_llb) == 116u,
+    "vdw_thermo_llb_ext_v1 enable_llb offset changed");
+static_assert(offsetof(fullmag_fem_vdw_thermo_llb_ext_v1, tc_field) == 184u,
+    "vdw_thermo_llb_ext_v1 tc_field offset changed");
+static_assert(sizeof(fullmag_fem_plan_desc_v6) == 1704u,
+    "fullmag_fem_plan_desc_v6 ABI size changed");
+static_assert(alignof(fullmag_fem_plan_desc_v6) == 8u,
+    "fullmag_fem_plan_desc_v6 ABI alignment changed");
+static_assert(offsetof(fullmag_fem_plan_desc_v6, base) == 16u,
+    "fullmag_fem_plan_desc_v6 base offset changed");
+
 bool collect_local_node_map(
     const fullmag::fem::Context &ctx,
     LocalNodeMapSnapshot &snapshot,
@@ -6074,7 +6095,8 @@ static fullmag_fem_backend *create_versioned_plan_backend(
     const uint32_t *non_magnetic_solid_markers = nullptr,
     uint64_t non_magnetic_solid_marker_count = 0u,
     const uint32_t *scalar_potential_tie_pairs = nullptr,
-    uint64_t scalar_potential_tie_pair_count = 0u)
+    uint64_t scalar_potential_tie_pair_count = 0u,
+    const fullmag_fem_vdw_thermo_llb_ext_v1 *vdw_thermo_llb_ext = nullptr)
 {
     if (plan == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_backend_create_v4 received null plan");
@@ -6174,6 +6196,13 @@ static fullmag_fem_backend *create_versioned_plan_backend(
         handle->context,
         base.has_rotated_interfacial_dmi,
         base.rotated_interfacial_dmi_constant);
+    if (!fullmag::fem::initialize_vdw_thermo_llb_ext(
+            handle->context, vdw_thermo_llb_ext, error)) {
+        fullmag_fem_set_global_error(error);
+        fullmag_fem_set_handle_error(handle, error);
+        delete handle;
+        return nullptr;
+    }
     // Must be recorded BEFORE initialize_backend_runtime triggers
     // gpu_demag_poisson_initialize inside create.
 #if FULLMAG_HAS_MFEM_STACK
@@ -6424,6 +6453,142 @@ fullmag_fem_backend *fullmag_fem_backend_create_v6_with_mtj_ties_v1(
         non_magnetic_solid_marker_count,
         scalar_potential_tie_pairs,
         scalar_potential_tie_pair_count);
+}
+
+static bool validate_plan_desc_v6_prefix(
+    const fullmag_fem_plan_desc_v6 *plan,
+    const char *entrypoint_name,
+    fullmag::fem::GpuDemagSolverStrategy &out_strategy)
+{
+    if (plan == nullptr) {
+        fullmag_fem_set_global_error(std::string(entrypoint_name) + " received null plan");
+        return false;
+    }
+    if (plan->abi_version != FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION ||
+        plan->struct_size != sizeof(fullmag_fem_plan_desc_v6)) {
+        fullmag_fem_set_global_error(
+            std::string(entrypoint_name) + " plan ABI version/size mismatch");
+        return false;
+    }
+    const fullmag_fem_plan_desc_v5 &base_v5 = plan->base;
+    if (base_v5.abi_version != FULLMAG_FEM_PLAN_DESC_V5_ABI_VERSION ||
+        base_v5.struct_size != sizeof(fullmag_fem_plan_desc_v5) || base_v5.reserved != 0u) {
+        fullmag_fem_set_global_error(
+            std::string(entrypoint_name) + " base v5 plan ABI version/size/reserved mismatch");
+        return false;
+    }
+    switch (base_v5.gpu_demag_solver_strategy) {
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO:
+        out_strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG:
+        out_strategy = fullmag::fem::GpuDemagSolverStrategy::CgAmg;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS:
+        out_strategy = fullmag::fem::GpuDemagSolverStrategy::Cudss;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32:
+        out_strategy = fullmag::fem::GpuDemagSolverStrategy::CudssFp32;
+        break;
+    default:
+        fullmag_fem_set_global_error(
+            std::string(entrypoint_name) + " received unsupported gpu_demag_solver_strategy");
+        return false;
+    }
+    const fullmag_fem_plan_desc_v4 &base_v4 = base_v5.base;
+    if (base_v4.abi_version != FULLMAG_FEM_PLAN_DESC_V4_ABI_VERSION ||
+        base_v4.struct_size != sizeof(fullmag_fem_plan_desc_v4) || base_v4.reserved != 0u) {
+        fullmag_fem_set_global_error(
+            std::string(entrypoint_name) + " base v4 plan ABI version/size/reserved mismatch");
+        return false;
+    }
+    return true;
+}
+
+fullmag_fem_backend *fullmag_fem_backend_create_v7(
+    const fullmag_fem_plan_desc_v6 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config)
+{
+    fullmag::fem::GpuDemagSolverStrategy strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+    if (!validate_plan_desc_v6_prefix(plan, "fullmag_fem_backend_create_v7", strategy)) {
+        return nullptr;
+    }
+    const fullmag_fem_plan_desc_v4 &base_v4 = plan->base.base;
+    return create_versioned_plan_backend(
+        &base_v4.base,
+        adaptive_config,
+        &base_v4.poisson_boundary_marker,
+        strategy,
+        nullptr,
+        0u,
+        nullptr,
+        0u,
+        plan->vdw_thermo_llb_ext);
+}
+
+fullmag_fem_backend *fullmag_fem_backend_create_v7_with_nm_markers_v1(
+    const fullmag_fem_plan_desc_v6 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count)
+{
+    fullmag::fem::GpuDemagSolverStrategy strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+    if (!validate_plan_desc_v6_prefix(
+            plan, "fullmag_fem_backend_create_v7_with_nm_markers_v1", strategy)) {
+        return nullptr;
+    }
+    if (non_magnetic_solid_marker_count > 0u && non_magnetic_solid_markers == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v7_with_nm_markers_v1 received null markers with non-zero count");
+        return nullptr;
+    }
+    const fullmag_fem_plan_desc_v4 &base_v4 = plan->base.base;
+    return create_versioned_plan_backend(
+        &base_v4.base,
+        adaptive_config,
+        &base_v4.poisson_boundary_marker,
+        strategy,
+        non_magnetic_solid_markers,
+        non_magnetic_solid_marker_count,
+        nullptr,
+        0u,
+        plan->vdw_thermo_llb_ext);
+}
+
+fullmag_fem_backend *fullmag_fem_backend_create_v7_with_mtj_ties_v1(
+    const fullmag_fem_plan_desc_v6 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count,
+    const uint32_t *scalar_potential_tie_pairs,
+    uint64_t scalar_potential_tie_pair_count)
+{
+    fullmag::fem::GpuDemagSolverStrategy strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+    if (!validate_plan_desc_v6_prefix(
+            plan, "fullmag_fem_backend_create_v7_with_mtj_ties_v1", strategy)) {
+        return nullptr;
+    }
+    if (non_magnetic_solid_marker_count > 0u && non_magnetic_solid_markers == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v7_with_mtj_ties_v1 received null markers with non-zero count");
+        return nullptr;
+    }
+    if (scalar_potential_tie_pair_count > 0u && scalar_potential_tie_pairs == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v7_with_mtj_ties_v1 received null tie pairs with non-zero count");
+        return nullptr;
+    }
+    const fullmag_fem_plan_desc_v4 &base_v4 = plan->base.base;
+    return create_versioned_plan_backend(
+        &base_v4.base,
+        adaptive_config,
+        &base_v4.poisson_boundary_marker,
+        strategy,
+        non_magnetic_solid_markers,
+        non_magnetic_solid_marker_count,
+        scalar_potential_tie_pairs,
+        scalar_potential_tie_pair_count,
+        plan->vdw_thermo_llb_ext);
 }
 
 int fullmag_fem_get_regional_field_drive_abi_layout(

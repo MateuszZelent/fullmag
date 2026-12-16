@@ -275,7 +275,8 @@ bool compute_bulk_dmi_field(
                     static_cast<uint64_t>(n),
                     uniform_Ms,
                     h_dmi_xyz.data(),
-                    error)) {
+                    error,
+                    ctx.material_fields.allow_zero_ms)) {
                 return false;
             }
             if (dmi_energy != nullptr) {
@@ -462,7 +463,8 @@ bool compute_bulk_dmi_field(
             static_cast<uint64_t>(n),
             uniform_Ms,
             h_dmi_xyz.data(),
-            error)) {
+            error,
+            ctx.material_fields.allow_zero_ms)) {
         return false;
     }
 

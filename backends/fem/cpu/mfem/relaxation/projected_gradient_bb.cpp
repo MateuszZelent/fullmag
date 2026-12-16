@@ -89,7 +89,8 @@ void update_bb_step_size(
                 double moment_weight = 0.0;
                 if (dg0_lumped) {
                     moment_weight = dg0_w_ms[node];
-                    if (!std::isfinite(moment_weight) || moment_weight <= 0.0) {
+                    if (!std::isfinite(moment_weight) ||
+                        (ctx.material_fields.allow_zero_ms ? moment_weight < 0.0 : moment_weight <= 0.0)) {
                         s_dot_s = invalid_metric;
                         s_dot_y = invalid_metric;
                         y_dot_y = invalid_metric;
@@ -107,7 +108,8 @@ void update_bb_step_size(
                         ctx.material_fields.Ms_field,
                         node,
                         ctx.material_fields.material.saturation_magnetisation);
-                    if (!std::isfinite(ms) || ms <= 0.0) {
+                    if (!std::isfinite(ms) ||
+                        (ctx.material_fields.allow_zero_ms ? ms < 0.0 : ms <= 0.0)) {
                         s_dot_s = invalid_metric;
                         s_dot_y = invalid_metric;
                         y_dot_y = invalid_metric;

@@ -31,6 +31,7 @@
 #include "cpu/mfem/interactions/thermal_brown.hpp"
 #include "cpu/mfem/interactions/zeeman.hpp"
 #include "cpu/mfem/integrators/adaptive_dt.hpp"
+#include "cpu/mfem/integrators/llb_integrator.hpp"
 #include "cpu/mfem/integrators/rk_step_transaction.hpp"
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/runtime/field_refresh.hpp"
@@ -159,6 +160,10 @@ bool build_context_from_plan(
     }
 
     initialize_thermal_brown_plan_fields(ctx, plan);
+
+    if (!validate_llb_plan_fields(ctx, error)) {
+        return false;
+    }
 
     context_populate_device_info(ctx);
     if (!ctx.mesh.scalar_potential_tie_pairs.empty() && ctx.demag.enabled &&

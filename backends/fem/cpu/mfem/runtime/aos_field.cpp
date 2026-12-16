@@ -447,6 +447,18 @@ bool normalize_active_magnetization_aos(
                 magnetization_node_context(ctx, node, nodes, x, y, z);
             return false;
         }
+        if (ctx.llb.enabled) {
+            continue;
+        }
+        if (ctx.material_fields.allow_zero_ms) {
+            const double ms_i = scalar_field_value(
+                ctx.material_fields.Ms_field,
+                node,
+                ctx.material_fields.material.saturation_magnetisation);
+            if (!(ms_i > 0.0)) {
+                continue;
+            }
+        }
         const double norm = vector_norm3(x, y, z);
         if (!(norm >= std::numeric_limits<double>::min()) || !std::isfinite(norm)) {
             error = "active magnetic node has zero, subnormal, or invalid magnetization norm" +

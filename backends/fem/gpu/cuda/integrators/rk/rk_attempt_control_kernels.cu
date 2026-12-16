@@ -31,7 +31,10 @@ __global__ void deferred_normalize_kernel(
     const FemGpuComponentField target,
     const FemGpuComponentField safe_fallback,
     const uint8_t *__restrict__ magnetic_node_mask,
+    const double *__restrict__ ms_field,
     GpuRkAttemptControlPacket *__restrict__ packet,
+    bool normalize_unit_sphere,
+    bool allow_zero_ms,
     int N)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -41,6 +44,18 @@ __global__ void deferred_normalize_kernel(
     const double x = target.x[i];
     const double y = target.y[i];
     const double z = target.z[i];
+    if (!normalize_unit_sphere ||
+        (allow_zero_ms && ms_field != nullptr && !(ms_field[i] > 0.0))) {
+        if (isfinite(x) && isfinite(y) && isfinite(z)) {
+            return;
+        }
+        target.x[i] = safe_fallback.x[i];
+        target.y[i] = safe_fallback.y[i];
+        target.z[i] = safe_fallback.z[i];
+        atomicOr(reinterpret_cast<unsigned long long *>(&packet->flags),
+                 static_cast<unsigned long long>(GpuRkAttemptFlagInvalidNormalization));
+        return;
+    }
     const double norm = sqrt(x * x + y * y + z * z);
     if (isfinite(x) && isfinite(y) && isfinite(z) &&
         isfinite(norm) && norm >= DBL_MIN) {
@@ -90,13 +105,19 @@ void fullmag_cuda_normalize_vectors_deferred(
     GpuRkAttemptControlPacket *packet,
     int N,
     cudaStream_t stream,
-    GpuPerformanceCounterState *performance_counters)
+    GpuPerformanceCounterState *performance_counters,
+    bool normalize_unit_sphere,
+    const double *ms_field,
+    bool allow_zero_ms)
 {
     deferred_normalize_kernel<<<(N + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
         target,
         safe_fallback,
         magnetic_node_mask,
+        ms_field,
         packet,
+        normalize_unit_sphere,
+        allow_zero_ms,
         N);
     if (performance_counters != nullptr) {
         GpuPerformanceCounterDelta delta{};

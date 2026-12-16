@@ -69,7 +69,10 @@ bool gpu_rk_run_rk23_stage_sequence(
         gpu.rk.attempt_control.device,
         n,
         stream,
-        &ctx.gpu_state.performance_counters);
+        &ctx.gpu_state.performance_counters,
+        !ctx.llb.enabled,
+        gpu.materials.ms,
+        ctx.material_fields.allow_zero_ms);
     if (!cuda_launch_ok("launch GPU RK23 midpoint/normalize", reason)) {
         return false;
     }

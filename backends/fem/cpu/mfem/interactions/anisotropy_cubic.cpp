@@ -160,6 +160,9 @@ void compute_cubic_anisotropy_field(
             continue;
         }
         const double Ms_i = ctx.material_fields.Ms_field.empty() ? uniform_Ms : ctx.material_fields.Ms_field[i];
+        if (!(Ms_i > 0.0)) {
+            continue;
+        }
         const double Kc1_i = ctx.material_fields.Kc1_field.empty() ? uniform_Kc1 : ctx.material_fields.Kc1_field[i];
         const double Kc2_i = ctx.material_fields.Kc2_field.empty() ? uniform_Kc2 : ctx.material_fields.Kc2_field[i];
         const double Kc3_i = ctx.material_fields.Kc3_field.empty() ? uniform_Kc3 : ctx.material_fields.Kc3_field[i];

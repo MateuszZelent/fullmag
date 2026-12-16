@@ -67,7 +67,9 @@ __global__ void uniaxial_anisotropy_field_energy_blocks_kernel(
         h_ani_y[i] = hy;
         h_ani_z[i] = hz;
         if constexpr (ComputeEnergy) {
-            local = (-ku_i * m_dot_u2 - ku2_i * m_dot_u2 * m_dot_u2) * lumped_mass[i];
+            if (ms_i > 0.0) {
+                local = (-ku_i * m_dot_u2 - ku2_i * m_dot_u2 * m_dot_u2) * lumped_mass[i];
+            }
         }
     } else if (i < N) {
         h_ani_x[i] = 0.0;
@@ -188,9 +190,11 @@ __global__ void cubic_anisotropy_field_energy_blocks_kernel(
         h_cubic_y[i] = hy;
         h_cubic_z[i] = hz;
         if constexpr (ComputeEnergy) {
-            local =
-                (kc1_i * sigma + kc2_i * m1sq_m2sq * m3sq + kc3_i * sigma * sigma) *
-                lumped_mass[i];
+            if (ms_i > 0.0) {
+                local =
+                    (kc1_i * sigma + kc2_i * m1sq_m2sq * m3sq + kc3_i * sigma * sigma) *
+                    lumped_mass[i];
+            }
         }
     } else if (i < N) {
         h_cubic_x[i] = 0.0;

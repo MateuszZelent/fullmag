@@ -871,6 +871,52 @@ typedef struct fullmag_fem_plan_desc_v5 {
     fullmag_fem_plan_desc_v4 base;
 } fullmag_fem_plan_desc_v5;
 
+/* Versioned extension for curvilinear van der Waals anisotropic exchange
+   (A_par / A_perp + local normal), zero-Ms paramagnetic subdomain masking,
+   and singularity-free Brillouin-Landau LLB thermodynamics (docs/physics/1070).
+   Exact LP64 size = 200 bytes, alignment = 8 bytes, zero implicit padding. */
+#define FULLMAG_FEM_VDW_THERMO_LLB_EXT_V1_ABI_VERSION 1u
+typedef struct fullmag_fem_vdw_thermo_llb_ext_v1 {
+    uint32_t abi_version;                  /* FULLMAG_FEM_VDW_THERMO_LLB_EXT_V1_ABI_VERSION */
+    uint32_t struct_size;                  /* sizeof(fullmag_fem_vdw_thermo_llb_ext_v1) == 200 */
+    int32_t has_exchange_stiffness_perp;   /* 0 or 1 */
+    int32_t has_exchange_normal;           /* 0 or 1 */
+    double exchange_stiffness_perp;        /* A_perp [J/m] (>= 0) */
+    double exchange_normal[3];             /* uniform unit normal n_hat */
+    const double *a_perp_field;            /* optional per-node A_perp(r) [J/m] */
+    uint64_t a_perp_field_len;
+    const double *exchange_normal_x_field; /* optional per-node n_x(r) */
+    uint64_t exchange_normal_x_field_len;
+    const double *exchange_normal_y_field; /* optional per-node n_y(r) */
+    uint64_t exchange_normal_y_field_len;
+    const double *exchange_normal_z_field; /* optional per-node n_z(r) */
+    uint64_t exchange_normal_z_field_len;
+    int32_t allow_zero_ms;                 /* 0 or 1: allow Ms_i >= 0 paramagnetic masking */
+    int32_t enable_llb;                    /* 0 or 1: Brillouin-Landau LLB in R^3 (FP64 only) */
+    double llb_temperature_k;              /* bath temperature T [K] (>= 0) */
+    double llb_spin_s;                     /* atomic spin quantum number S > 0 */
+    double llb_lambda_damp;                /* microscopic bath coupling lambda > 0 */
+    double llb_mu_at_j_per_t;              /* atomic magnetic moment mu_at [J/T] > 0 */
+    double llb_curie_temperature_k;        /* uniform Curie temperature Tc [K] > 0 */
+    double llb_m_reg;                      /* regularization epsilon_m (0 => default 1e-12) */
+    int32_t llb_enable_thermal_noise;      /* 0 or 1: Evans FDT transverse + longitudinal noise */
+    uint32_t reserved0;                    /* Must be zero. */
+    uint64_t llb_thermal_seed;             /* deterministic PRNG seed for LLB thermal noise */
+    const double *tc_field;                /* optional per-node Curie temperature Tc(r) [K] */
+    uint64_t tc_field_len;
+} fullmag_fem_vdw_thermo_llb_ext_v1;
+
+/* Versioned plan wrapper delivering vdw_thermo_llb_ext BEFORE backend
+   material validation, exchange operator assembly, and GPU bootstrap.
+   Exact LP64 size = 1704 bytes, alignment = 8 bytes. */
+#define FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION 6u
+typedef struct fullmag_fem_plan_desc_v6 {
+    uint32_t abi_version;                                       /* FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION */
+    uint32_t struct_size;                                       /* sizeof(fullmag_fem_plan_desc_v6) == 1704 */
+    const fullmag_fem_vdw_thermo_llb_ext_v1 *vdw_thermo_llb_ext;/* nullable => defaults */
+    fullmag_fem_plan_desc_v5 base;
+} fullmag_fem_plan_desc_v6;
+
 /*
  * Standalone M1 steady charge/spin transport ABI.
  *
@@ -4383,6 +4429,11 @@ FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v6(
     const fullmag_fem_adaptive_config_v2 *adaptive_config
 );
 
+FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v7(
+    const fullmag_fem_plan_desc_v6 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config
+);
+
 FULLMAG_FEM_API int fullmag_fem_get_regional_field_drive_abi_layout(
     fullmag_fem_regional_field_drive_abi_layout *out_layout
 );
@@ -5442,6 +5493,22 @@ FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v6_with_nm_marke
 
 FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v6_with_mtj_ties_v1(
     const fullmag_fem_plan_desc_v5 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count,
+    const uint32_t *scalar_potential_tie_pairs,
+    uint64_t scalar_potential_tie_pair_count
+);
+
+FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v7_with_nm_markers_v1(
+    const fullmag_fem_plan_desc_v6 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count
+);
+
+FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_v7_with_mtj_ties_v1(
+    const fullmag_fem_plan_desc_v6 *plan,
     const fullmag_fem_adaptive_config_v2 *adaptive_config,
     const uint32_t *non_magnetic_solid_markers,
     uint64_t non_magnetic_solid_marker_count,

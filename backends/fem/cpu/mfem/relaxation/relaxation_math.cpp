@@ -54,8 +54,20 @@ double invalid_metric_value()
 
 bool magnetic_node(const Context &ctx, size_t node)
 {
-    return ctx.mesh.magnetic_node_mask.empty() ||
-        ctx.mesh.magnetic_node_mask[node] != 0u;
+    if (!ctx.mesh.magnetic_node_mask.empty() &&
+        ctx.mesh.magnetic_node_mask[node] == 0u) {
+        return false;
+    }
+    if (ctx.material_fields.allow_zero_ms) {
+        const double ms = scalar_field_value(
+            ctx.material_fields.Ms_field,
+            node,
+            ctx.material_fields.material.saturation_magnetisation);
+        if (!(ms > 0.0)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -655,7 +667,8 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
         double moment_weight = 0.0;
         if (dg0_lumped) {
             moment_weight = dg0_w_ms[node];
-            if (!std::isfinite(moment_weight) || moment_weight <= 0.0) {
+            if (!std::isfinite(moment_weight) ||
+                (ctx.material_fields.allow_zero_ms ? moment_weight < 0.0 : moment_weight <= 0.0)) {
                 return {invalid_metric_value(), invalid_metric_value()};
             }
         } else {
@@ -664,7 +677,9 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
                 ctx.material_fields.Ms_field,
                 node,
                 ctx.material_fields.material.saturation_magnetisation);
-            if (!std::isfinite(mass) || mass <= 0.0 || !std::isfinite(ms) || ms <= 0.0) {
+            const bool ms_invalid = !std::isfinite(ms) ||
+                (ctx.material_fields.allow_zero_ms ? ms < 0.0 : ms <= 0.0);
+            if (!std::isfinite(mass) || mass <= 0.0 || ms_invalid) {
                 return {invalid_metric_value(), invalid_metric_value()};
             }
             moment_weight = ms * mass;
@@ -1331,7 +1346,10 @@ bool pgbb_accepted_guard_inputs(
         ctx.anisotropy.uniaxial_enabled || ctx.anisotropy.cubic_enabled ||
         ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled ||
         ctx.dmi.bulk_enabled || ctx.magnetoelastic.enabled ||
-        ctx.thermal_brown.temperature > 0.0 || ctx.frozen_spins.enabled() ||
+        ctx.thermal_brown.temperature > 0.0 || ctx.llb.enabled || ctx.frozen_spins.enabled() ||
+        ctx.material_fields.allow_zero_ms ||
+        ctx.material_fields.has_exchange_stiffness_perp ||
+        !ctx.material_fields.A_perp_field.empty() ||
         !ctx.mesh.periodic_node_pairs.empty() || !ctx.mesh.periodic_reduced_node.empty() ||
         ctx.oersted.has_stage_callback || ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
         ctx.stage_transport.has_stage_callback || ctx.tunnel_transport.enabled ||

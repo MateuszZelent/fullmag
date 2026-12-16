@@ -133,7 +133,8 @@ bool upload_legacy_sparse_exchange_to_gpu_state(
     const int *row_offsets_raw = exchange_spmat.GetI();
     const int *col_indices_raw = exchange_spmat.GetJ();
     const double *values_raw = exchange_spmat.GetData();
-    if (row_offsets_raw == nullptr || col_indices_raw == nullptr || values_raw == nullptr) {
+    if (row_offsets_raw == nullptr ||
+        (nnz > 0 && (col_indices_raw == nullptr || values_raw == nullptr))) {
         error = "legacy sparse exchange CSR data pointers are null";
         return false;
     }
@@ -160,10 +161,13 @@ bool upload_legacy_sparse_exchange_to_gpu_state(
         col_indices[static_cast<size_t>(i)] = static_cast<uint32_t>(col_indices_raw[i]);
     }
 
-    std::vector<double> canonical_values(values_raw, values_raw + nnz);
-    if (!canonicalize_legacy_exchange_graph_laplacian(
-            row_offsets, col_indices, canonical_values, false, error)) {
-        return false;
+    std::vector<double> canonical_values;
+    if (nnz > 0) {
+        canonical_values.assign(values_raw, values_raw + nnz);
+        if (!canonicalize_legacy_exchange_graph_laplacian(
+                row_offsets, col_indices, canonical_values, false, error)) {
+            return false;
+        }
     }
 
     std::vector<double> inv_lumped(ctx.integration_weights.mfem_lumped_mass.size(), 0.0);

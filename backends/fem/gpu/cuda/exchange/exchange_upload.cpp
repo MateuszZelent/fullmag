@@ -119,7 +119,8 @@ bool gpu_exchange_upload_legacy_sparse(
         return false;
     }
     const uint64_t nnz = csr_values_len;
-    if (csr_row_offsets == nullptr || csr_col_indices == nullptr || csr_values == nullptr ||
+    if (csr_row_offsets == nullptr ||
+        (nnz > 0 && (csr_col_indices == nullptr || csr_values == nullptr)) ||
         lumped_mass == nullptr || inv_lumped_mass == nullptr) {
         error = "FemGpuState exchange CSR upload received a null pointer";
         return false;
@@ -153,12 +154,14 @@ bool gpu_exchange_upload_legacy_sparse(
         const std::vector<uint32_t> host_row_offsets(
             csr_row_offsets,
             csr_row_offsets + csr_row_offsets_len);
-        const std::vector<uint32_t> host_col_indices(
-            csr_col_indices,
-            csr_col_indices + csr_col_indices_len);
-        const std::vector<double> host_values(
-            csr_values,
-            csr_values + csr_values_len);
+        const std::vector<uint32_t> host_col_indices =
+            csr_col_indices_len > 0
+                ? std::vector<uint32_t>(csr_col_indices, csr_col_indices + csr_col_indices_len)
+                : std::vector<uint32_t>{};
+        const std::vector<double> host_values =
+            csr_values_len > 0
+                ? std::vector<double>(csr_values, csr_values + csr_values_len)
+                : std::vector<double>{};
         const std::vector<double> host_lumped_mass(
             lumped_mass,
             lumped_mass + lumped_mass_len);
@@ -243,20 +246,22 @@ bool gpu_exchange_upload_legacy_sparse(
                 cudaMemcpyHostToDevice),
             "cudaMemcpy FemGpuState exchange CSR row_offsets host->device",
             error) ||
-        !cuda_ok(cudaMemcpy(
-                legacy_exchange.csr_col_indices,
-                csr_col_indices,
-                col_indices_bytes,
-                cudaMemcpyHostToDevice),
-            "cudaMemcpy FemGpuState exchange CSR col_indices host->device",
-            error) ||
-        !cuda_ok(cudaMemcpy(
-                legacy_exchange.csr_values,
-                csr_values,
-                values_bytes,
-                cudaMemcpyHostToDevice),
-            "cudaMemcpy FemGpuState exchange CSR values host->device",
-            error) ||
+        (col_indices_bytes > 0 &&
+         !cuda_ok(cudaMemcpy(
+                 legacy_exchange.csr_col_indices,
+                 csr_col_indices,
+                 col_indices_bytes,
+                 cudaMemcpyHostToDevice),
+             "cudaMemcpy FemGpuState exchange CSR col_indices host->device",
+             error)) ||
+        (values_bytes > 0 &&
+         !cuda_ok(cudaMemcpy(
+                 legacy_exchange.csr_values,
+                 csr_values,
+                 values_bytes,
+                 cudaMemcpyHostToDevice),
+             "cudaMemcpy FemGpuState exchange CSR values host->device",
+             error)) ||
         !cuda_ok(cudaMemcpy(
                 mesh_metrics.lumped_mass,
                 lumped_mass,
@@ -279,20 +284,22 @@ bool gpu_exchange_upload_legacy_sparse(
                   cudaMemcpyHostToDevice),
               "cudaMemcpy FemGpuState periodic reduced row offsets host->device",
               error) ||
-          !cuda_ok(cudaMemcpy(
-                  legacy_exchange.periodic_reduced_col_indices,
-                  periodic_reduced.col_indices.data(),
-                  periodic_reduced.col_indices.size() * sizeof(uint32_t),
-                  cudaMemcpyHostToDevice),
-              "cudaMemcpy FemGpuState periodic reduced column indices host->device",
-              error) ||
-          !cuda_ok(cudaMemcpy(
-                  legacy_exchange.periodic_reduced_values,
-                  periodic_reduced.values.data(),
-                  periodic_reduced.values.size() * sizeof(double),
-                  cudaMemcpyHostToDevice),
-              "cudaMemcpy FemGpuState periodic reduced values host->device",
-              error) ||
+          (!periodic_reduced.col_indices.empty() &&
+           !cuda_ok(cudaMemcpy(
+                   legacy_exchange.periodic_reduced_col_indices,
+                   periodic_reduced.col_indices.data(),
+                   periodic_reduced.col_indices.size() * sizeof(uint32_t),
+                   cudaMemcpyHostToDevice),
+               "cudaMemcpy FemGpuState periodic reduced column indices host->device",
+               error)) ||
+          (!periodic_reduced.values.empty() &&
+           !cuda_ok(cudaMemcpy(
+                   legacy_exchange.periodic_reduced_values,
+                   periodic_reduced.values.data(),
+                   periodic_reduced.values.size() * sizeof(double),
+                   cudaMemcpyHostToDevice),
+               "cudaMemcpy FemGpuState periodic reduced values host->device",
+               error)) ||
           !cuda_ok(cudaMemcpy(
                   legacy_exchange.periodic_reduced_mass,
                   periodic_reduced.reduced_mass.data(),

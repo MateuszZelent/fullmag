@@ -826,7 +826,8 @@ bool supports_accepted_state(const Context &ctx, std::string &error)
         (ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_HEUN &&
          ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_RK4) ||
         !(ctx.base_plan.dt_seconds > 0.0) || !std::isfinite(ctx.base_plan.dt_seconds) ||
-        ctx.adaptive_dt.enabled || ctx.demag.enabled || ctx.thermal_brown.temperature > 0.0) {
+        ctx.adaptive_dt.enabled || ctx.demag.enabled || ctx.thermal_brown.temperature > 0.0 ||
+        (ctx.llb.enabled && ctx.llb.enable_thermal_noise)) {
         error = "accepted-state recovery supports only FP64 fixed-step Heun/RK4 without adaptive stepping, demag, or thermal noise";
         return false;
     }
@@ -1112,7 +1113,8 @@ int context_upload_magnetization_f64(
             ctx.dmi.rotated_interfacial_enabled ||
             ctx.dmi.bulk_enabled || ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
             ctx.magnetoelastic.enabled || ctx.stt.zhang_li_enabled ||
-            ctx.stt.slonczewski_enabled || ctx.thermal_brown.temperature > 0.0) {
+            ctx.stt.slonczewski_enabled || ctx.thermal_brown.temperature > 0.0 ||
+            ctx.llb.enabled) {
             error = "upload_magnetization: MFEM context is not initialized for enabled field terms";
             return FULLMAG_FEM_ERR_INTERNAL;
         }

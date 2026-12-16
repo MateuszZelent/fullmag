@@ -36,6 +36,7 @@ bool dmi_project_lumped_field(
     uint64_t node_count,
     double uniform_ms,
     double *out_h_xyz,
-    std::string &error);
+    std::string &error,
+    bool allow_zero_ms = false);
 
 } // namespace fullmag::fem
