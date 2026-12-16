@@ -60,6 +60,7 @@ export function buildHydratedEigenmodesBaseline({
       d.bc === "pinned" ||
       d.bc === "periodic_1d" ||
       d.bc === "periodic_2d" ||
+      d.bc === "floquet" ||
       !d.bc?.trim();
     const calculationMode: EigenmodesStageSpecDraft["calculationMode"] =
       d.calculationMode === "free_modes"
@@ -105,7 +106,9 @@ export function buildHydratedEigenmodesBaseline({
         d.biasFieldContinuationSeed === "previous_accepted_equilibrium"
           ? "previous_accepted_equilibrium"
           : "initial_state",
-      operator: d.operator === "full_2x2" ? "full_2x2" : "linearized_llg",
+      operator: d.operator === "bdmm" ? "bdmm" : d.operator === "full_2x2" ? "full_2x2" : "linearized_llg",
+      bdmmHarmonics: d.bdmmHarmonics ?? "",
+      bdmmThicknessModes: d.bdmmThicknessModes ?? "",
       includeDemag: d.includeDemag ?? true,
       dampingPolicy: d.dampingPolicy === "include" ? "include" : "ignore",
       lateralBc: knownBc
@@ -158,6 +161,8 @@ export function createFallbackEigenmodesBaseline(
       biasEquilibriumPolicy: "relax_each",
       biasContinuationSeed: "initial_state",
       operator: "linearized_llg",
+      bdmmHarmonics: "",
+      bdmmThicknessModes: "",
       includeDemag: true,
       dampingPolicy: "ignore",
       lateralBc: "free",
@@ -247,6 +252,19 @@ export function deriveEigenmodesFieldPatch<K extends keyof EigenmodesStageSpecDr
   value: EigenmodesStageSpecDraft[K],
   nextDraft: EigenmodesStageSpecDraft,
 ): Partial<EigenmodesStageSpecDraft> | null {
+        if (key === "operator" && value === "bdmm") {
+          return {
+            includeDemag: true,
+            dampingPolicy: "ignore",
+            lateralBc: "floquet",
+            magnetostaticBc: "open",
+            normalization: "unit_l2",
+            equilibriumSource: nextDraft.equilibriumSource === "artifact" ? "relax" : nextDraft.equilibriumSource,
+            enableBiasSweep: false,
+            calculationMode: "dispersion_modal",
+            kSamplingMode: nextDraft.kSamplingMode === "none" ? "k_path" : nextDraft.kSamplingMode,
+          };
+        }
         if (key === "enableBiasSweep" && value === true) {
           if (!nextDraft.biasFieldSamplesApmText.trim()) {
             return {
