@@ -402,7 +402,11 @@ impl LocalLiveWorkspace {
             state.superseded_pending_preview_fields.clear();
             state.clear_preview_cache = true;
             state.preview_cache_revision = state.preview_cache_revision.saturating_add(1);
-            state.field_generation = None;
+            // A terminal replacement, its generation and the cache clear form
+            // one transaction until take_publish_delta_parts drains them.
+            if !state.replace_latest_fields {
+                state.field_generation = None;
+            }
         });
     }
 
@@ -2506,6 +2510,32 @@ mod tests {
         assert_eq!(pending[0].config_revision, 2);
         assert_eq!(pending[0].vector_field_values, vec![0.0, 0.0, 2.0]);
         assert_eq!(state.preview_cache_revision, 2);
+    }
+
+    #[test]
+    fn script_mode_close_preserves_an_unsent_terminal_field_generation() {
+        let mut state = workspace_with_domain_mesh().snapshot();
+        let mut field = preview_field("H_eff", 1, 2.0);
+        field.spatial_kind = "grid".into();
+        field.quantity_domain = "full_domain".into();
+        let mut update = preview_update(field);
+        update.finished = true;
+        update.stats.step = 4;
+        update.cached_preview_fields = Some(vec![update.preview_field.take().unwrap()]);
+        ingest_preview_fields_from_update(&mut state, &mut update);
+        let generation = state.field_generation.clone().unwrap();
+
+        // Simulate closing before the publisher wakes up to take this delta.
+        let workspace = LocalLiveWorkspace::new(state, CurrentLivePublisher::disabled());
+        workspace.discard_retained_observations();
+        let mut closed = workspace.snapshot();
+        let first = closed.publish_delta();
+        assert!(first.replace_latest_fields && first.clear_preview_cache);
+        assert_eq!(first.field_generation, Some(generation));
+        assert_eq!(first.latest_fields.unwrap().0["H_eff"]["source_step"], 4);
+        let next = closed.publish_delta();
+        assert!(!next.replace_latest_fields);
+        assert!(next.field_generation.is_none());
     }
 
     #[test]
