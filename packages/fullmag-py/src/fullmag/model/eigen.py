@@ -43,6 +43,32 @@ SUPPORTED_K0_KITTEL_DEMAG_KINDS = {
 _U32_MAX = 0xFFFF_FFFF
 
 
+@dataclass(frozen=True, slots=True)
+class BlochBasis:
+    """BDMM trial space. None retains every grid degree of freedom on that axis.
+
+    harmonics=M uses the orders -M through M of the tangent amplitudes.
+    thickness_modes retains that many cosine profiles, starting at zero.
+    Output harmonics describe the reconstructed Cartesian field.
+    """
+
+    harmonics: int | None = None
+    thickness_modes: int | None = None
+
+    def __post_init__(self) -> None:
+        for key, minimum in (("harmonics", 0), ("thickness_modes", 1)):
+            value = getattr(self, key)
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, Integral):
+                    raise TypeError(f"BlochBasis.{key} must be an integer or None")
+                if not minimum <= value <= _U32_MAX:
+                    raise ValueError(f"BlochBasis.{key} must be in [{minimum}, {_U32_MAX}]")
+                object.__setattr__(self, key, int(value))
+
+    def to_ir(self) -> dict[str, int | None]:
+        return {"harmonics": self.harmonics, "thickness_modes": self.thickness_modes}
+
+
 def _normalize_vec3(value: Sequence[float], name: str) -> KVector:
     if isinstance(value, (str, bytes, bytearray)):
         raise ValueError(f"{name} must have exactly three numeric components")

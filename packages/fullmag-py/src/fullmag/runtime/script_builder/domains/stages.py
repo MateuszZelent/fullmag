@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from fullmag.runtime.static_field_probe import stage_probe_quantity
+from fullmag.runtime.script_builder.bloch_basis import render_bloch_basis
 from fullmag.runtime.script_builder.authoring_doc import (
     AuthoringDoc,
     normalize_adaptive_timestep_fields,
@@ -1521,7 +1522,8 @@ def _render_stages(
                 if count is None:
                     raise ValueError("canonical rewrite received an invalid eigen_count")
             target = _override_string(stage_override, "eigen_target", study.target) or study.target
-            operator = _override_string(stage_override, "eigen_operator", study.operator) or study.operator
+            default_operator = study.method or study.operator
+            operator = _override_string(stage_override, "eigen_operator", default_operator) or default_operator
             include_demag_ov = stage_override.get("eigen_include_demag")
             include_demag = bool(include_demag_ov) if isinstance(include_demag_ov, bool) else study.include_demag
             equilibrium_source = _override_string(stage_override, "eigen_equilibrium_source", study.equilibrium_source) or study.equilibrium_source
@@ -1552,7 +1554,10 @@ def _render_stages(
             frequency_max = _override_number(stage_override, "eigen_frequency_max", study.frequency_max)
             if frequency_max is not None:
                 call_parts.append(f"frequency_max={_py_number(frequency_max)}")
-            if operator != "linearized_llg":
+            if operator == "bdmm":
+                call_parts.extend(["method='bdmm'", "operator='full_2x2'",
+                                   f"basis={render_bloch_basis(stage_override, study.basis)}"])
+            elif operator != "linearized_llg":
                 call_parts.append(f"operator={_py_repr(operator)}")
             call_parts.append(f"include_demag={include_demag!r}")
             call_parts.append(f"equilibrium_source={_py_repr(equilibrium_source)}")
@@ -3786,7 +3791,10 @@ def emit_stages(
                         e_kwargs.append((target_k, val))
                         break
             op = stage.get("operator") or stage.get("eigen_operator")
-            if op not in (None, "linearized_llg"):
+            if op == "bdmm":
+                e_kwargs.extend([("method", "bdmm"), ("operator", "full_2x2"),
+                                 ("basis", RawExpr(render_bloch_basis(stage)))])
+            elif op not in (None, "linearized_llg"):
                 e_kwargs.append(("operator", str(op)))
             inc_demag = stage.get("include_demag", stage.get("eigen_include_demag"))
             if isinstance(inc_demag, bool):
@@ -4649,6 +4657,7 @@ def _render_scene_stage_bootstrap(
                 "eigen_solver_max_linear_iterations", "max_linear_iterations",
                 "eigen_target", "eigen_target_frequency", "eigen_frequency_min",
                 "eigen_frequency_max", "eigen_operator", "eigen_include_demag",
+                "bdmm_harmonics", "bdmm_thickness_modes",
                 "eigen_equilibrium_source", "eigen_equilibrium_artifact",
                 "eigen_normalization", "eigen_damping_policy", "eigen_k_vector",
                 "eigen_k_path", "eigen_spin_wave_bc", "eigen_spin_wave_bc_config",
@@ -4743,7 +4752,12 @@ def _render_scene_stage_bootstrap(
         )
         if raw_k_path not in (None, "") and rendered_k_path is None:
             raise ValueError("SceneDocument eigenmodes k_path is invalid")
+        is_bdmm = kwargs["operator"] == "bdmm"
+        if is_bdmm:
+            kwargs.update(operator="full_2x2", method="bdmm")
         call_parts = [f"{key}={_python_literal(value)}" for key, value in kwargs.items()]
+        if is_bdmm:
+            call_parts.append(f"basis={render_bloch_basis(stage)}")
         if rendered_k_path is not None:
             call_parts.append(f"k_sampling={rendered_k_path}")
         raw_bc = stage.get("eigen_spin_wave_bc_config")

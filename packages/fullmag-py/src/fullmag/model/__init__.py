@@ -271,6 +271,7 @@ from .study import AntennaFieldSolve, BiasCurrentSweep, FieldOnly, Eigenmodes, F
 from .study import DispersiveNep, FiniteKResponseAnalysis, FloquetStability
 from .eigen import (
     BiasFieldSweep,
+    BlochBasis,
     DispersionValidationScenario,
     K0KittelFieldSample,
     K0KittelFieldSweepValidation,
@@ -491,6 +492,7 @@ __all__ = [
     "FemEigenSolverPolicy",
     "FrozenSpins",
     "BiasFieldSweep",
+    "BlochBasis",
     "DispersionValidationScenario",
     "K0KittelFieldSample",
     "K0KittelFieldSweepValidation",

@@ -260,7 +260,7 @@ from fullmag.model.discretization import (
     _MESH_SIZE_PRESET_ALIASES,
 )
 from fullmag.model.geometry import Box, Translate
-from fullmag.model.eigen import BiasFieldSweep, serialize_dispersion_validation, serialize_k0_kittel_validation
+from fullmag.model.eigen import BiasFieldSweep, BlochBasis, serialize_dispersion_validation, serialize_k0_kittel_validation
 
 VISUALIZATION_MODE = ("surface", "vectors", "wireframe", "surface+edges", "points")
 SURFACE_COLOR_SOURCE = (
@@ -4232,6 +4232,8 @@ class RunStageSpec:
 
 @dataclass(frozen=True, slots=True)
 class EigenmodesStageSpec:
+    method: str | None = None
+    basis: BlochBasis | None = None
     count: int = 10
     target: str = "lowest"
     target_frequency: float | None = None
@@ -4809,6 +4811,8 @@ def run_stage(
 @_not_in_live_mode('declared stages belong to `fullmag script.py`; in live mode call fm.relax()/fm.run() directly')
 def eigenmodes_stage(
     *,
+    method: str | None = None,
+    basis: BlochBasis | None = None,
     count: int = 10,
     target: str = "lowest",
     target_frequency: float | None = None,
@@ -4839,6 +4843,8 @@ def eigenmodes_stage(
         solver_max_linear_iterations=solver_max_linear_iterations,
     )
     return EigenmodesStageSpec(
+        method=method,
+        basis=basis,
         count=count,
         target=target,
         target_frequency=target_frequency,
@@ -5122,6 +5128,8 @@ def _capture_stage(
         return CapturedStage(
             problem=_build_problem(
                 study_kind="eigenmodes",
+                eigen_method=stage_spec.method,
+                eigen_basis=stage_spec.basis,
                 eigen_count=stage_spec.count,
                 eigen_target=stage_spec.target,
                 eigen_target_frequency=stage_spec.target_frequency,
@@ -6661,6 +6669,8 @@ class StudyStagesBuilder:
         self,
         *,
         stage_id: str | None = None,
+        method: str | None = None,
+        basis: BlochBasis | None = None,
         count: int = 10,
         target: str = "lowest",
         target_frequency: float | None = None,
@@ -6687,6 +6697,8 @@ class StudyStagesBuilder:
     ) -> "StudyStagesBuilder":
         return self.add_stage(
             eigenmodes_stage(
+                method=method,
+                basis=basis,
                 count=count,
                 target=target,
                 target_frequency=target_frequency,
@@ -9796,6 +9808,8 @@ class StudyBuilder:
     def eigenmodes(
         self,
         *,
+        method: str | None = None,
+        basis: BlochBasis | None = None,
         count: int = 10,
         target: str = "lowest",
         target_frequency: float | None = None,
@@ -9815,6 +9829,8 @@ class StudyBuilder:
         include_mechanics: bool | None = None,
     ) -> Any:
         return eigenmodes(
+            method=method,
+            basis=basis,
             count=count,
             target=target,
             target_frequency=target_frequency,
@@ -12955,6 +12971,8 @@ def _build_problem(
     eigen_frequency_min: float | None = None,
     eigen_frequency_max: float | None = None,
     eigen_operator: str = "linearized_llg",
+    eigen_method: str | None = None,
+    eigen_basis: BlochBasis | None = None,
     eigen_include_demag: bool | None = None,
     eigen_equilibrium_source: str = "relax",
     eigen_equilibrium_artifact: str | None = None,
@@ -13289,6 +13307,8 @@ def _build_problem(
             else eigen_include_mechanics
         )
         study = Eigenmodes(
+            method=eigen_method,
+            basis=eigen_basis,
             outputs=eigen_outputs,
             count=eigen_count,
             target=eigen_target,
@@ -14309,6 +14329,8 @@ def Minimize(
 @_not_in_live_mode('eigenmode studies run through `fullmag script.py`')
 def eigenmodes(
     *,
+    method: str | None = None,
+    basis: BlochBasis | None = None,
     count: int = 10,
     target: str = "lowest",
     target_frequency: float | None = None,
@@ -14363,6 +14385,8 @@ def eigenmodes(
         eigen_frequency_min=frequency_min,
         eigen_frequency_max=frequency_max,
         eigen_operator=operator,
+        eigen_method=method,
+        eigen_basis=basis,
         eigen_include_demag=include_demag,
         eigen_equilibrium_source=equilibrium_source,
         eigen_equilibrium_artifact=equilibrium_artifact,

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from fullmag.runtime.static_field_probe import stage_probe_quantity
+from fullmag.runtime.script_builder.bloch_basis import bloch_basis_from_stage
 
 from .authoring_doc import (
     AuthoringDoc,
@@ -3798,6 +3799,7 @@ def _apply_stage(
                 "eigen_solver_max_linear_iterations", "max_linear_iterations",
                 "eigen_target", "eigen_target_frequency", "eigen_frequency_min",
                 "eigen_frequency_max", "eigen_operator", "eigen_include_demag",
+                "bdmm_harmonics", "bdmm_thickness_modes",
                 "eigen_equilibrium_source", "eigen_equilibrium_artifact",
                 "eigen_normalization", "eigen_damping_policy", "eigen_k_vector",
                 "eigen_k_path", "eigen_spin_wave_bc", "eigen_spin_wave_bc_config",
@@ -3821,6 +3823,8 @@ def _apply_stage(
             "damping_policy": _text(stage.get("eigen_damping_policy")) or "ignore",
             "magnetostatic_bc": _text(stage.get("eigen_magnetostatic_bc")) or "open",
         }
+        if e_kw["operator"] == "bdmm":
+            e_kw.update(operator="full_2x2", method="bdmm", basis=bloch_basis_from_stage(stage))
         for target_k, source_k in (
             ("target_frequency", "eigen_target_frequency"),
             ("frequency_min", "eigen_frequency_min"),
