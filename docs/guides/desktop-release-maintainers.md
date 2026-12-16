@@ -82,8 +82,10 @@ Szczegóły ograniczeń każdej edycji opisuje instrukcja w paczce.
 
 W formularzu Actions sprawdź ustawienie `publish` przed każdym startem.
 Publikacja wymaga `platform=both` i kompletu dwóch archiwów. Nowy przebieg
-ponownie buduje paczki. Kwalifikacja dotyczy dokładnego SHA i sum plików
-z tego przebiegu.
+ponownie buduje paczki. Hub sprawdza wyniki testów dla wskazanego commita.
+Workflow porównuje commit i skrót SHA-256 pliku `SHA256SUMS` z danymi
+w podpisanym potwierdzeniu. Jeżeli choć jedno archiwum ma inną sumę,
+potwierdzenie z poprzedniego przebiegu nie wystarczy do publikacji.
 
 Zespół konfiguruje `FULLMAGVALID_HUB_URL`, sekret `FULLMAGVALID_API_TOKEN`
 oraz publiczny klucz `FULLMAGVALID_RELEASE_PUBLIC_KEY` do weryfikacji podpisu.
