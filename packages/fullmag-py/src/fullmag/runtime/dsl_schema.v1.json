@@ -148,7 +148,7 @@
       "name": "anisU",
       "owner": "MagnetHandle",
       "scene_field": "material.anisU",
-      "summary": "uniaxial axes",
+      "summary": "uniaxial easy axis (uniform or curvilinear)",
       "unit": "1"
     },
     "MagnetHandle.dbulk": {
@@ -388,7 +388,7 @@
       "name": "anisU",
       "owner": "ObjectRegionMaterialProxy",
       "scene_field": "material.anisU",
-      "summary": "uniaxial axes",
+      "summary": "uniaxial easy axis (uniform or curvilinear)",
       "unit": "1"
     },
     "SolidHandle.elasticity": {
@@ -16387,12 +16387,12 @@
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "interface normal",
+          "meaning": "uniform or curvilinear interface normal",
           "name": "interface_normal",
-          "problem_ir": "interface_normal",
+          "problem_ir": "interface_normal / interface_normal_field",
           "required": false,
           "unit": "1",
-          "validation": "length-3 sequence via `as_vector3` when supplied; planner/backend validates finiteness, non-zero norm, and normalizes"
+          "validation": "length-3 sequence via `as_vector3` or 3-component vector `MaterialParameterField` (`surface_normal`, `vector_function`, `sampled`); planner/backend enforces finite non-singular norm (`> 10^{-8}`) and normalizes"
         }
       ],
       "summary": "Construct a Fullmag InterfacialDMI model object.",
@@ -18009,12 +18009,12 @@
           "control": "vec3",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "uniaxial axes",
+          "meaning": "uniaxial easy axis (uniform or curvilinear)",
           "name": "anisU",
           "problem_ir": "anisotropy_axis",
           "required": false,
           "unit": "1",
-          "validation": "typed when supplied"
+          "validation": "finite 3-tuple or 3-component vector field (`surface_normal`, `vector_function`, `sampled`)"
         },
         {
           "annotation": "float | None",
@@ -18613,9 +18613,11 @@
           "default": "outward",
           "default_repr": "'outward'",
           "kind": "keyword_only",
-          "meaning": "Polarity parameter for fm.MaterialParameterField.surface_normal (str).",
+          "meaning": "shell normal orientation polarity",
           "name": "polarity",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.polarity`",
+          "required": false,
+          "validation": "exactly `outward` or `inward`"
         },
         {
           "annotation": "str",
@@ -18623,18 +18625,22 @@
           "default": "auto",
           "default_repr": "'auto'",
           "kind": "keyword_only",
-          "meaning": "Source entity, surface, or equilibrium source.",
+          "meaning": "geometry normal extraction tier",
           "name": "source",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.source`",
+          "required": false,
+          "validation": "one of `auto`, `analytic_sdf`, `cad_brep`, `mesh_harmonic`"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Unit parameter for fm.MaterialParameterField.surface_normal (str | None).",
+          "meaning": "surface-normal field unit metadata",
           "name": "unit",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.unit`",
+          "required": false,
+          "validation": "non-empty metadata when supplied; no dimensional check"
         }
       ],
       "summary": "Construct MaterialParameterField via MaterialParameterField.surface_normal.",
@@ -34235,9 +34241,11 @@
           "default": "outward",
           "default_repr": "'outward'",
           "kind": "keyword_only",
-          "meaning": "Polarity parameter for fm.fields.surface_normal (str).",
+          "meaning": "shell normal orientation polarity",
           "name": "polarity",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.polarity`",
+          "required": false,
+          "validation": "exactly `outward` or `inward`"
         },
         {
           "annotation": "str",
@@ -34245,18 +34253,22 @@
           "default": "auto",
           "default_repr": "'auto'",
           "kind": "keyword_only",
-          "meaning": "Source entity, surface, or equilibrium source.",
+          "meaning": "geometry normal extraction tier",
           "name": "source",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.source`",
+          "required": false,
+          "validation": "one of `auto`, `analytic_sdf`, `cad_brep`, `mesh_harmonic`"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Unit parameter for fm.fields.surface_normal (str | None).",
+          "meaning": "surface-normal field unit metadata",
           "name": "unit",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.unit`",
+          "required": false,
+          "validation": "non-empty metadata when supplied; no dimensional check"
         }
       ],
       "summary": "Curvilinear local unit surface normal field evaluated by the planner.",
@@ -41247,13 +41259,14 @@
         },
         {
           "annotation": "int",
-          "control": "integer",
+          "control": "number",
           "default": 1,
           "default_repr": "1",
           "kind": "positional_or_keyword",
           "meaning": "Polarity parameter for texture.bloch_point (int).",
           "name": "polarity",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "float | None",
@@ -53953,6 +53966,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "09cf7a24d9f5e4b71681ceef2def6fd17eba243e82ae5824275bc514717ce28f",
+  "schema_sha256": "cd8df7dd1b0297b702e9999ab26430d58f32a4bd39a2ed41ae8746931f49faeb",
   "schema_version": "dsl_schema.v1"
 }

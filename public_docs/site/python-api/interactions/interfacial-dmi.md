@@ -4,8 +4,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-11-26
-reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
+last_updated: 2026-12-16
+reviewed_revision: 19446343fca8be8ed3a5144fbb5f24b2c0e4df53
 ---
 
 # Interfacial DMI
@@ -21,7 +21,7 @@ In stage-first study scripts, per-magnet interfacial DMI is also authored direct
 (python-api-interactions-interfacial-dmi-governing-equations)=
 ## Governing equations
 
-Interfacial Dzyaloshinskii–Moriya interaction with symmetry-breaking unit normal $\hat{\mathbf{n}}$ (defaulting to $\hat{\mathbf{z}}$ when `interface_normal=None`) contributes energy density $w_{\mathrm{Dind}} = D\,\big[(\mathbf{m}\cdot\hat{\mathbf{n}})(\nabla\cdot\mathbf{m}) - (\mathbf{m}\cdot\nabla)(\mathbf{m}\cdot\hat{\mathbf{n}})\big]$. Rotated interfacial DMI applies the rotated chiral energy density (`E_rotated_dmi`, effective field `H_rotated_dmi`) over the selected `object_ids` or global magnetic domain. Full continuum equations and rotated-normal forms are documented in {doc}`../../physics/interactions/dmi/interfacial` and {doc}`../../physics/interactions/dmi/index`.
+Interfacial Dzyaloshinskii–Moriya interaction with symmetry-breaking unit normal $\hat{\mathbf{n}}(\mathbf{r})$ (defaulting to $\hat{\mathbf{z}}$ when `interface_normal=None`) uses canonical Lifshitz Form A $w_{\mathrm{Dind}} = \mathbf{d}(\mathbf{r})\cdot[\mathbf{m}(\nabla\cdot\mathbf{m}) - (\mathbf{m}\cdot\nabla)\mathbf{m}]$ with $\mathbf{d}(\mathbf{r}) = D(\mathbf{r})\hat{\mathbf{n}}(\mathbf{r})$, which reduces to the standard planar formula when $\nabla\hat{\mathbf{n}} = \mathbf{0}$ and avoids spurious Weingarten anisotropy on curved 3D shells. Rotated interfacial DMI applies the rotated chiral energy density (`E_rotated_dmi`, effective field `H_rotated_dmi`) over the selected `object_ids` or global magnetic domain. Full continuum equations, curvilinear derivations, and rotated-normal forms are documented in {doc}`../../physics/interactions/dmi/interfacial`, {doc}`../../physics/curvilinear-geometries`, and {doc}`../../physics/interactions/dmi/index`.
 
 (python-api-interactions-interfacial-dmi-symbols-and-si-units)=
 ## Symbols and SI units
@@ -31,7 +31,7 @@ Interfacial Dzyaloshinskii–Moriya interaction with symmetry-breaking unit norm
 (python-api-interactions-interfacial-dmi-assumptions-and-validity)=
 ## Assumptions and validity
 
-- `fm.InterfacialDMI(D, interface_normal=None)` validates `D` in Python via `require_finite(D, "D")` (sign preserved). When supplied, `interface_normal` is converted by `fullmag._validation.as_vector3`, which checks **only** that the sequence has length 3 and converts components via `float(...)`. Python construction does **not** reject non-finite or zero-norm `interface_normal` vectors and does **not** normalize `interface_normal`; finiteness, non-zero norm, and unit-vector normalization are enforced at planner and backend lowering.
+- `fm.InterfacialDMI(D, interface_normal=None)` validates `D` in Python via `require_finite(D, "D")` (sign preserved). When supplied as a sequence, `interface_normal` is converted by `fullmag._validation.as_vector3`, which checks length 3 and converts components via `float(...)`; finiteness, non-zero norm, and unit-vector normalization are enforced at planner and backend lowering. When supplied as a 3-component vector `MaterialParameterField` (`fm.fields.surface_normal`, `fm.fields.vector_function`, or `fm.fields.sampled(..., component_count=3)`), it lowers to `interface_normal_field` and is resolved by the four-tier normal pipeline with fail-closed `degenerate_normal_field` checks (`‖n‖ ≤ 10⁻⁸`).
 - `fm.RotatedInterfacialDMI(D, object_ids=None)` validates `D` via `require_finite(D, "D")`. When `object_ids` is provided, Python construction rejects bare strings/bytes, non-string elements, empty sequences, blank IDs, and duplicate IDs. `study.terms.add(...)` allows at most one `RotatedInterfacialDMI` term per study.
 
 (python-api-interactions-interfacial-dmi-python-api)=
@@ -48,7 +48,7 @@ Interfacial Dzyaloshinskii–Moriya interaction with symmetry-breaking unit norm
 | Python name | Type | Default | SI unit | Validation | Meaning | FEM/FDM CPU/GPU support | ProblemIR destination |
 |---|---|---|---|---|---|---|---|
 | `fm.InterfacialDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite scalar via `require_finite`; sign preserved | interfacial DMI constant | FEM/FDM CPU/GPU: IR and chiral exchange/DMI kernels | `D` |
-| `fm.InterfacialDMI.interface_normal` | `Sequence[float] \| None` | `None` | $1$ | length-3 sequence via `as_vector3` when supplied; planner/backend validates finiteness, non-zero norm, and normalizes | interface normal | FEM/FDM CPU/GPU: IR; off-axis support is backend-specific | `interface_normal` |
+| `fm.InterfacialDMI.interface_normal` | `Sequence[float] \| MaterialParameterField \| None` | `None` | $1$ | length-3 sequence via `as_vector3` or 3-component vector `MaterialParameterField` (`surface_normal`, `vector_function`, `sampled`); planner/backend enforces finite non-singular norm (`> 10^{-8}`) and normalizes | uniform or curvilinear interface normal | FDM/FEM CPU & GPU (FP64) arbitrary/curvilinear; FDM GPU FP32 $+\hat{\mathbf z}$ only | `interface_normal / interface_normal_field` |
 | `fm.RotatedInterfacialDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite scalar via `require_finite`; sign preserved | rotated interfacial DMI constant | FEM/FDM CPU/GPU: IR; observables `E_rotated_dmi`, `H_rotated_dmi` | `D` |
 | `fm.RotatedInterfacialDMI.object_ids` | `Sequence[str] \| None` | `None` | $1$ | non-empty sequence of unique non-empty strings when supplied | target magnetic object IDs for rotated DMI | FEM/FDM CPU/GPU: IR; planner resolves object scope | `object_ids` |
 
@@ -87,7 +87,7 @@ rdmi_ir = rotated_dmi.to_ir()
 (python-api-interactions-interfacial-dmi-problem-ir)=
 ## ProblemIR
 
-- `fm.InterfacialDMI(D, interface_normal=...).to_ir()` emits `{"kind": "interfacial_dmi", "D": ...}` and includes `"interface_normal": [nx, ny, nz]` when supplied (preserving authored floats until planner normalization).
+- `fm.InterfacialDMI(D, interface_normal=...).to_ir()` emits `{"kind": "interfacial_dmi", "D": ...}` and includes `"interface_normal": [nx, ny, nz]` for a constant 3-vector or `"interface_normal_field": {...}` for a curvilinear `MaterialParameterField` (`surface_normal`, `vector_function`, or `sampled`).
 - `fm.RotatedInterfacialDMI(D, object_ids=...).to_ir()` emits `{"kind": "rotated_interfacial_dmi", "D": ...}` and includes `"object_ids": [...]` when supplied. Its scalar energy and field observables are `"E_rotated_dmi"` and `"H_rotated_dmi"`.
 
 (python-api-interactions-interfacial-dmi-round-trip-and-failure-semantics)=
@@ -102,10 +102,10 @@ The Python contract supplies `D`, authored `interface_normal`, and `object_ids` 
 
 | Solver | Device | `InterfacialDMI` | `RotatedInterfacialDMI` (`E_rotated_dmi`, `H_rotated_dmi`) | Performance reference |
 |---|---|---|---|---|
-| `FDM` | `CPU` | Supported (chiral FD stencil + open BC) | Supported on qualified FDM paths | {ref}`numerical-methods-performance-fdm-core` |
-| `FDM` | `GPU` | Supported (CUDA chiral FD kernel) | Supported on qualified FDM GPU paths | {ref}`numerical-methods-performance-fdm-core` |
-| `FEM` | `CPU` | Supported (nodal/weak-form CSR assembly) | Supported on FEM CPU weak-form assembly | {doc}`../../physics/interactions/dmi/interfacial` |
-| `FEM` | `GPU` | Supported (unified preassembled CSR GPU DMI, PR `#577`) | Supported via unified CSR GPU DMI | {ref}`numerical-methods-performance-fem-gpu-kernels` |
+| `FDM` | `CPU` | Supported (`+z` fast path + conservative Bond-Moriya & T0+ cut-cell for curvilinear normals) | Supported on qualified FDM paths | {doc}`../../physics/curvilinear-geometries` |
+| `FDM` | `GPU` | Supported (FP64/FP32 `+z` + FP64 CUDA Bond-Moriya `dmi_bond_moriya.cuh`; FP32 curvilinear fail-closed) | Supported on qualified FDM GPU paths | {ref}`numerical-methods-performance-fdm-core` |
+| `FEM` | `CPU` | Supported (weak-form + quadrature-assembled curvilinear CSR `d_ij`) | Supported on FEM CPU weak-form assembly | {doc}`../../physics/curvilinear-geometries` |
+| `FEM` | `GPU` | Supported (unified preassembled CSR GPU DMI including curvilinear `d_e(q)`, RTX 4080 SUPER verified) | Supported via unified CSR GPU DMI | {ref}`numerical-methods-performance-fem-gpu-kernels` |
 
 (python-api-interactions-interfacial-dmi-implementation-mapping)=
 ## Implementation mapping
@@ -122,7 +122,7 @@ Focused repository unit tests covering interfacial DMI IR lowering include `test
 (python-api-interactions-interfacial-dmi-limitations)=
 ## Limitations and Control Room
 
-Control Room has no standalone form route for `fm.InterfacialDMI` or `fm.RotatedInterfacialDMI`; interfacial DMI constants (`Dind`) are authored via owning object/region material panels (`apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialSpec.tsx`) when exposed, and `RotatedInterfacialDMI` terms are authored in Python scripts. See {doc}`/frontend/capability-register`.
+Interfacial DMI constants (`Dind`) and curvilinear interface-normal fields (`Uniform`, `Surface normal`, `Vector fn`, `Sampled`) are editable directly in Control Room via the Object Material, Object Physics (Interfacial DMI), and Region Magnetic Parameters Inspectors (`ObjectMaterialSpec.tsx`, `ObjectPhysicsSpec.tsx`, `RegionMagneticParametersSpec.tsx`, backed by `curvilinearNormalField.ts`), exporting canonical `fm.fields.surface_normal(...)` / `fm.fields.vector_function(...)` scripts. `RotatedInterfacialDMI` terms remain Python-authored. See {doc}`/frontend/inspectors/objects-and-materials`, {doc}`/frontend/inspectors/physics-antennas-and-transport`, and {doc}`/frontend/capability-register`.
 
 (python-api-interactions-interfacial-dmi-scientific-bibliography)=
 ## Scientific bibliography

@@ -82,10 +82,28 @@ values $\boldsymbol\theta$:
 p_{\mathrm{function}}(\mathbf x)=F(\mathbf x_f;\boldsymbol\theta),
 ```
 
-for example the damping ramp of the function-field example below. In every family,
-$\mathbf x_f$ is evaluated in the authored `object` or `world` frame. A sampled field instead
-references an immutable asset and declares its component count, mesh location, and unit metadata;
-sampled material-field materialization is currently authoring-only and is rejected by the planner.
+for example the damping ramp of the function-field example below. For directional material
+parameters (`AnisotropyAxis` and `DmiInterfaceNormal`) on three-dimensional curved shells, FullMag
+also provides geometry-resolved surface-normal fields (`fm.fields.surface_normal`) and
+three-component analytic vector functions (`fm.fields.vector_function`):
+
+```{math}
+:label: eq-material-spatial-vector-function
+\hat{\mathbf n}_{\mathrm{vec}}(\mathbf x)
+=\frac{\mathbf F_{\mathrm{vec}}(\mathbf x_f;\boldsymbol\theta)}
+{\lVert\mathbf F_{\mathrm{vec}}(\mathbf x_f;\boldsymbol\theta)\rVert},
+\qquad
+\lVert\mathbf F_{\mathrm{vec}}(\mathbf x_f;\boldsymbol\theta)\rVert > 10^{-8},
+```
+
+while `fm.fields.surface_normal(polarity=..., source=...)` resolves unit shell normals through the
+deterministic four-tier planner pipeline (`analytic_sdf` $\to$ `cad_brep` $\to$ `mesh_harmonic` $\to$
+explicit vector fields); see {doc}`../../physics/curvilinear-geometries`. In every analytic family,
+$\mathbf x_f$ is evaluated in the authored `object` or `world` frame. An inline sampled field
+(`fm.fields.sampled(..., values=[...])`) attaches its flat array directly to
+`material_field_assets` for FDM cell or FEM node materialization across all four FP64 lanes;
+external sampled asset references without inline `values` remain authoring-only and are rejected
+before materialization.
 
 (python-api-materials-spatial-parameter-fields-symbols-and-si-units)=
 ## Symbols and SI units
@@ -104,6 +122,8 @@ sampled material-field materialization is currently authoring-only and is reject
 | $\mathbf c$ | radial centre in the declared frame | $\mathrm m$ |
 | $r$ | radial transition radius | $\mathrm m$ |
 | $F$ | authored equation of a function field | parameter-dependent |
+| $\mathbf F_{\mathrm{vec}}$ | authored three-component vector equation of a vector function field | $1$ |
+| $\hat{\mathbf n}_{\mathrm{vec}}$ | unit-normalized direction evaluated from a vector function field | $1$ |
 | $\boldsymbol\theta$ | named parameter values of a function field | SI unit of each parameter |
 | $w_{a_*}$ | transition weight for the winning assignment | $1$ |
 | `priority` | integer precedence input | $1$ |
@@ -124,11 +144,15 @@ second free choice.
   remains responsible for lane-specific legality.
 - `frame` is exactly `object` or `world`. Object-frame fields move with the object; world-frame
   fields remain fixed in laboratory coordinates.
-- Scalar parameters use scalar fields. Directional parameters such as `AnisotropyAxis` require a
-  three-component constant or sampled representation supported by the selected lane.
+- Scalar parameters use scalar fields. Directional parameters (`AnisotropyAxis`,
+  `DmiInterfaceNormal`) accept a finite three-vector constant, `fm.fields.surface_normal`,
+  `fm.fields.vector_function`, or a 3-component inline `fm.fields.sampled(..., values=[...])`
+  asset, normalized at planning with fail-closed rejection (`degenerate_normal_field`) whenever
+  $\|\mathbf n\| \le 10^{-8}$.
 - `sampled` fields require a non-empty asset identity, `component_count >= 1`, an explicit location
-  from `cell`, `node`, `element`, or `quadrature`, and a non-empty unit. They are currently
-  authoring-only: `evaluate_parameter_field` rejects sampled values before materialization.
+  from `cell`, `node`, `element`, or `quadrature`, and a non-empty unit. Inline `values` arrays are
+  materialized on FDM (`location="cell"`) and FEM (`location="node"`); external asset references
+  without inline `values` are rejected fail-closed before materialization.
 - Region membership is evaluated before conflict resolution. A region-local assignment does not
   affect points outside that region.
 - Equal-precedence overlaps with `conflict_policy="error"` fail closed. They are not resolved by
@@ -156,6 +180,7 @@ The canonical authoring vocabulary is:
 | `Alpha` | `alpha` | scalar | $1$ |
 | `Ku1`, `Ku2` | `ku1`, `ku2` | scalar | $\mathrm{J\,m^{-3}}$ |
 | `AnisotropyAxis` | `anisotropy_axis` | three-vector | $1$ |
+| `DmiInterfaceNormal` | `dmi_interface_normal` | three-vector | $1$ |
 | `Kc1`, `Kc2`, `Kc3` | `kc1`, `kc2`, `kc3` | scalar | $\mathrm{J\,m^{-3}}$ |
 | `Dind`, `Dbulk` | `dind`, `dbulk` | scalar | $\mathrm{J\,m^{-2}}$ |
 
@@ -190,12 +215,21 @@ The serialized form always uses the canonical ProblemIR name.
 | `fm.fields.function.frame` | `str` | `"object"` | $1$ | exactly `object` or `world` | coordinate frame of x, y, z | sampled by the planner on FDM/FEM CPU/GPU | `material_parameter_fields[].value.frame` |
 | `fm.fields.function.unit` | `str \| None` | `None` | $1$ | optional SI unit of the parameter, checked at assignment | function-field value unit metadata | all lanes preserve metadata; runtime does not convert | `material_parameter_fields[].value.unit` |
 | `fm.fields.function.**values` | `numbers.Real` | required unless a def default exists | SI unit of each parameter | finite real, not bool; every given name must be used by a string; reserved names, frame and unit are rejected | named parameter values | sampled by the planner on FDM/FEM CPU/GPU | `material_parameter_fields[].value.function.parameters` |
+| `MaterialParameterField.surface_normal.polarity` | `str` | `"outward"` | $1$ | exactly `outward` or `inward` | shell normal orientation polarity | resolved by the 4-tier normal pipeline on FDM/FEM CPU/GPU (FP64) | `material_parameter_fields[].value.polarity` |
+| `MaterialParameterField.surface_normal.source` | `str` | `"auto"` | $1$ | one of `auto`, `analytic_sdf`, `cad_brep`, `mesh_harmonic` | geometry normal extraction tier | resolved by `crates/fullmag-plan/src/surface_normal.rs` on FDM/FEM CPU/GPU (FP64) | `material_parameter_fields[].value.source` |
+| `MaterialParameterField.surface_normal.unit` | `str \| None` | `None` | $1$ | non-empty metadata when supplied; no dimensional check | surface-normal field unit metadata | all lanes preserve metadata; runtime does not convert | `material_parameter_fields[].value.unit` |
+| `fm.fields.vector_function.source` | `Sequence[str] \| Callable` | required | $1$ | 3-tuple of `field_expr.v1` strings or callable returning 3 numeric expressions; non-singular norm $> 10^{-8}$ | 3-component analytic direction field `(fx, fy, fz)` | evaluated and normalized by planner on FDM/FEM CPU/GPU (FP64) | `material_parameter_fields[].value.function.outputs` |
+| `fm.fields.vector_function.frame` | `str` | `"object"` | $1$ | exactly `object` or `world` | coordinate frame of x, y, z | evaluated and normalized by planner on FDM/FEM CPU/GPU (FP64) | `material_parameter_fields[].value.frame` |
+| `fm.fields.vector_function.unit` | `str \| None` | `None` | $1$ | non-empty metadata when supplied | vector-function unit metadata | all lanes preserve metadata; runtime does not convert | `material_parameter_fields[].value.unit` |
+| `fm.fields.vector_function.**values` | `numbers.Real` | required unless a def default exists | SI unit of each parameter | finite real, not bool; reserved names, frame and unit rejected | named parameter values for vector expressions | evaluated by planner on FDM/FEM CPU/GPU (FP64) | `material_parameter_fields[].value.function.parameters` |
 
-The public convenience namespace `fm.fields` may expose the same typed factories. The serialized
-payload is identical; the factory spelling is not a second physical model. `fm.fields.function` has
-no `MaterialParameterField` spelling. `film.alpha = <field>` assigns a field to the whole object
-(assignment id `<object>:object:alpha`); another field replaces it, and a later number changes only
-the base value.
+The public convenience namespace `fm.fields` exposes the same typed factories (`fm.fields.constant`,
+`fm.fields.linear`, `fm.fields.radial`, `fm.fields.sampled`, `fm.fields.surface_normal`,
+`fm.fields.function`, and `fm.fields.vector_function`). The serialized payload is identical;
+the factory spelling is not a second physical model. `fm.fields.function` and
+`fm.fields.vector_function` have no `MaterialParameterField` spelling. `film.alpha = <field>`,
+`film.anisU = <vector_field>`, and `film.dmi_interface_normal = <vector_field>` assign a field to
+the whole object; another field replaces it, and a later constant changes only the base value.
 
 ### Assignment controls
 
@@ -300,6 +334,48 @@ study.stages.add_run(stage_id="ringdown", until=1e-12)
 The strip spans $x_f\in[-2,2]\,\mu\mathrm m$ in its object frame: $\alpha=0.01$ up to
 $x_f=1.4\,\mu\mathrm m$, $\alpha=0.0725$ at $x_f=1.7\,\mu\mathrm m$ and $\alpha=0.51$ at the
 end.
+
+### Curvilinear surface-normal and vector-function example
+
+On curved 3D shells, attach `fm.fields.surface_normal(...)` or `fm.fields.vector_function(...)` to
+`anisU` and `dmi_interface_normal` (see {doc}`../../physics/curvilinear-geometries` for the full
+physical formulation and FDM/FEM discretization):
+
+```python
+# %% Hollow cylindrical nanotube with surface_normal PMA and analytic vector_function iDMI
+import fullmag as fm
+
+nm = 1.0e-9
+study = fm.study("nanotube_curvilinear_fields")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.fdm(
+    default_cell=(2 * nm, 2 * nm, 2 * nm),
+    boundary_correction="volume",
+    boundary_phi_floor=0.05,
+)
+
+tube = study.geometry(
+    fm.Difference(
+        fm.Cylinder(radius=27 * nm, height=80 * nm, name="outer"),
+        fm.Cylinder(radius=23 * nm, height=80 * nm, name="inner"),
+        name="nanotube",
+    ),
+    name="nanotube",
+)
+tube.Ms = 800e3
+tube.Aex = 13e-12
+tube.alpha = 0.02
+tube.Ku1 = 4.0e5
+tube.anisU = fm.fields.surface_normal(polarity="outward", source="analytic_sdf")
+tube.Dind = 1.5e-3
+tube.dmi_interface_normal = fm.fields.vector_function(("x", "y", "0"), frame="object", unit="1")
+tube.m = fm.texture.uniform(0.0, 0.0, 1.0)
+
+study.exchange()
+study.stages.add_relax(stage_id="relax_tube", algorithm="projected_gradient_bb", max_steps=100)
+```
 
 (python-api-materials-spatial-parameter-fields-problem-ir)=
 ## ProblemIR
@@ -452,9 +528,14 @@ requires interaction-specific observables, convergence, and device evidence.
 ## Limitations
 
 - Arbitrary Python callables are intentionally not serializable field definitions. A `def` given to
-  `fm.fields.function` is accepted only when it is transpiled to an equation.
-- The current analytic family is constant, linear, radial, and scalar function fields; vector
-  function fields and `fm.init.from_function` are not available.
+  `fm.fields.function` or `fm.fields.vector_function` is accepted only when it is transpiled to
+  `field_expr.v1` expressions.
+- The current analytic family covers `constant`, `linear`, `radial`, scalar `function`,
+  geometry-resolved `surface_normal`, and 3-component `vector_function` fields; `fm.init.from_function`
+  for arbitrary initial-magnetization callbacks remains separate.
+- On `FDM GPU`, spatially varying curvilinear material fields (`anisotropy_axis_field`,
+  `dmi_vector_field`, `ku1_field`) require `precision="double"` (`FP64`) and fail closed in `FP32`
+  (`spatial_material_requires_fp64`).
 - Sampled-field interpolation is not globally interchangeable between cell, node, element, and
   quadrature locations.
 - Object-region v1 supports a bounded set of canonical shapes and realization policies.
@@ -479,7 +560,12 @@ Status: Scalar magnetic constants (per-object and per-region) are `partial`; ana
 | Parameters documented on this page | `Model Explorer -> Objects -> <object> -> Material` / `Regions` | `partial` | Apply scalar material or region draft (`ObjectMaterialSpec`, `RegionMagneticParametersSpec`); dependent physics and mesh resources become stale |
 | Parameters without a named UI field | `Model Explorer -> Objects -> <object> -> Material` | `Python-only` | Authored in Python |
 
-Scalar material constants are editable in `ObjectMaterialSpec` and `RegionMagneticParametersSpec`; analytical spatial parameter fields (`linear`, `radial`, `sampled`) and unlisted tensors remain Python-only. A region's function field is shown read-only (equation, locals, parameter values) in `RegionMagneticParametersSpec` and kept unchanged when other fields are edited.
+Scalar material constants and curvilinear vector normal fields (`Uniform`, `Surface normal`,
+`Vector fn`, `Sampled` for `anisotropy_axis` and `dmi_interface_normal`) are editable in
+`ObjectMaterialSpec`, `ObjectPhysicsSpec`, and `RegionMagneticParametersSpec`; scalar analytical
+spatial laws (`linear`, `radial`) remain Python-only. A region's scalar function field is shown
+read-only (equation, locals, parameter values) in `RegionMagneticParametersSpec` and kept
+unchanged when other fields are edited.
 See {doc}`/frontend/inspectors/objects-and-materials` and [Control Room capability register](/frontend/capability-register) for the UI support matrix.
 Frontend source owner: `apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialSpec.tsx` (`ObjectMaterialSpec`) and `apps/control-room/src/modules/inspector/inspectors/objects/regions/RegionMagneticParametersSpec.tsx` (`RegionMagneticParametersSpec`).
 
@@ -501,6 +587,9 @@ Frontend source owner: `apps/control-room/src/modules/inspector/inspectors/objec
 | Rust region transitions | `crates/fullmag-plan/src/material_transition.rs` | `resolved_region_transition` | boundary smoothing and transition resolution | planner tests |
 | runnable example | `examples/region_owned_gradient_ms.py` | module-level stage-first study | region-owned FEM gradient scenario | documentation example validation |
 | function field factory | `packages/fullmag-py/src/fullmag/model/field_function.py` | `function` | string and def forms of `fm.fields.function` | `tests/test_material_field_function.py` |
+| vector function factory | `packages/fullmag-py/src/fullmag/model/field_function.py` | `vector_function` | 3-component `field_expr.v1` vector-field constructor | `tests/test_curvilinear_fields.py` |
+| surface normal factory | `packages/fullmag-py/src/fullmag/fields.py` | `surface_normal` | geometry-resolved `surface_normal` factory (`polarity`, `source`) | `tests/test_curvilinear_fields.py` |
+| four-tier normal pipeline | `crates/fullmag-plan/src/surface_normal.rs` | `resolve_surface_normal_points` | `analytic_sdf`, `cad_brep`, `mesh_harmonic`, and explicit vector field evaluation | planner curvilinear tests |
 | function field IR check | `crates/fullmag-ir/src/model.rs` | `compile_field_function` | version, values, name, field-kind equations | `crates/fullmag-ir/tests/material_field_function.rs` |
 | function field sampling | `crates/fullmag-plan/src/material.rs` | `evaluate_parameter_field` | per-point value in the declared frame | planner material tests |
 | CUDA material-field gate | `crates/fullmag-plan/src/validate.rs` | `validate_region_owned_planning` | single-grid CUDA accepts cellwise fields, multilayer CUDA rejects | planner capability tests |

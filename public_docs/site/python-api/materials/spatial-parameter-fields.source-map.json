@@ -1,6 +1,6 @@
 {
   "document": {
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
+    "reviewed_revision": "19446343fca8be8ed3a5144fbb5f24b2c0e4df53",
     "path": "public_docs/site/python-api/materials/spatial-parameter-fields.md"
   },
   "backend_matrix": [
@@ -85,6 +85,20 @@
         "function-field-ir-check",
         "function-field-sampling"
       ]
+    },
+    {
+      "id": "eq-material-spatial-vector-function",
+      "symbols": [
+        "n_vec",
+        "F_vec",
+        "theta",
+        "xf"
+      ],
+      "sources": [
+        "vector-function-factory",
+        "surface-normal-factory",
+        "surface-normal-pipeline"
+      ]
     }
   ],
   "symbols": [
@@ -167,6 +181,18 @@
       "si_unit": "parameter-dependent"
     },
     {
+      "id": "F_vec",
+      "latex": "$\\mathbf F_{\\mathrm{vec}}$",
+      "meaning": "authored three-component vector equation of a vector function field",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "n_vec",
+      "latex": "$\\hat{\\mathbf n}_{\\mathrm{vec}}$",
+      "meaning": "unit-normalized direction evaluated from a vector function field",
+      "si_unit": "$1$"
+    },
+    {
       "id": "theta",
       "latex": "$\\boldsymbol\\theta$",
       "meaning": "named parameter values of a function field",
@@ -215,6 +241,24 @@
       "path": "packages/fullmag-py/src/fullmag/model/field_function.py",
       "symbol": "function",
       "responsibility": "Builds function-field payloads from an equation string or a def."
+    },
+    {
+      "id": "vector-function-factory",
+      "path": "packages/fullmag-py/src/fullmag/model/field_function.py",
+      "symbol": "vector_function",
+      "responsibility": "Builds 3-component vector_function field_expr.v1 payloads for anisotropy axes and DMI normals."
+    },
+    {
+      "id": "surface-normal-factory",
+      "path": "packages/fullmag-py/src/fullmag/fields.py",
+      "symbol": "surface_normal",
+      "responsibility": "Builds geometry-resolved surface_normal field descriptors with polarity and source tier."
+    },
+    {
+      "id": "surface-normal-pipeline",
+      "path": "crates/fullmag-plan/src/surface_normal.rs",
+      "symbol": "resolve_surface_normal_points",
+      "responsibility": "Evaluates the 4-tier normal pipeline with degenerate_normal_field validation."
     },
     {
       "id": "function-field-ir-check",
@@ -434,6 +478,66 @@
         "si_unit": "$1$",
         "validation": "optional SI unit of the parameter, checked at assignment",
         "meaning": "function-field value unit metadata",
+        "backend_support": "all lanes preserve metadata; runtime does not convert",
+        "problem_ir": "`material_parameter_fields[].value.unit`"
+      },
+      {
+        "python": "MaterialParameterField.surface_normal.polarity",
+        "type": "str",
+        "default": "\"outward\"",
+        "si_unit": "$1$",
+        "validation": "exactly `outward` or `inward`",
+        "meaning": "shell normal orientation polarity",
+        "backend_support": "resolved by the 4-tier normal pipeline on FDM/FEM CPU/GPU (FP64)",
+        "problem_ir": "`material_parameter_fields[].value.polarity`"
+      },
+      {
+        "python": "MaterialParameterField.surface_normal.source",
+        "type": "str",
+        "default": "\"auto\"",
+        "si_unit": "$1$",
+        "validation": "one of `auto`, `analytic_sdf`, `cad_brep`, `mesh_harmonic`",
+        "meaning": "geometry normal extraction tier",
+        "backend_support": "resolved by `crates/fullmag-plan/src/surface_normal.rs` on FDM/FEM CPU/GPU (FP64)",
+        "problem_ir": "`material_parameter_fields[].value.source`"
+      },
+      {
+        "python": "MaterialParameterField.surface_normal.unit",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-empty metadata when supplied; no dimensional check",
+        "meaning": "surface-normal field unit metadata",
+        "backend_support": "all lanes preserve metadata; runtime does not convert",
+        "problem_ir": "`material_parameter_fields[].value.unit`"
+      },
+      {
+        "python": "fm.fields.vector_function.source",
+        "type": "Sequence[str] | Callable",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "3-tuple of `field_expr.v1` strings or callable returning 3 numeric expressions; non-singular norm $> 10^{-8}$",
+        "meaning": "3-component analytic direction field `(fx, fy, fz)`",
+        "backend_support": "evaluated and normalized by planner on FDM/FEM CPU/GPU (FP64)",
+        "problem_ir": "`material_parameter_fields[].value.function.outputs`"
+      },
+      {
+        "python": "fm.fields.vector_function.frame",
+        "type": "str",
+        "default": "\"object\"",
+        "si_unit": "$1$",
+        "validation": "exactly `object` or `world`",
+        "meaning": "coordinate frame of x, y, z",
+        "backend_support": "evaluated and normalized by planner on FDM/FEM CPU/GPU (FP64)",
+        "problem_ir": "`material_parameter_fields[].value.frame`"
+      },
+      {
+        "python": "fm.fields.vector_function.unit",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "non-empty metadata when supplied",
+        "meaning": "vector-function unit metadata",
         "backend_support": "all lanes preserve metadata; runtime does not convert",
         "problem_ir": "`material_parameter_fields[].value.unit`"
       }

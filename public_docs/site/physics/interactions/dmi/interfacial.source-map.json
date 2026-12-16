@@ -1,16 +1,16 @@
 {
   "document": {
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
-    "reviewed_at": "2026-11-26",
+    "reviewed_revision": "19446343fca8be8ed3a5144fbb5f24b2c0e4df53",
+    "reviewed_at": "2026-12-16",
     "path": "public_docs/site/physics/interactions/dmi/interfacial.md",
     "title": "Interfacial Dzyaloshinskii–Moriya interaction",
     "interaction": "interfacial DMI"
   },
   "backend_matrix": [
-    {"solver": "FDM", "device": "CPU", "status": "reference", "reason": "Double-precision centered-difference field and cell-volume energy reference."},
-    {"solver": "FDM", "device": "GPU", "status": "implemented", "reason": "FP64 and FP32 fused field kernels and DMI energy reduction are present; executed-device qualification is separate."},
-    {"solver": "FEM", "device": "CPU", "status": "implemented", "reason": "MFEM quadrature weak residual, lumped projection, material field, and energy path are present across tet4, prism6, and mixed meshes."},
-    {"solver": "FEM", "device": "GPU", "status": "implemented", "reason": "Unified CSR GPU DMI (dmi_csr_*) across tet4, 2D periodic tet4, prism6, and mixed meshes with CUB block reductions and intermediate RK energy gating is qualified on RTX 4080 SUPER (h_rel <= 6.59e-16, E_rel <= 4.76e-14)."}
+    {"solver": "FDM", "device": "CPU", "status": "reference", "reason": "Double-precision centered-difference (+z fast path) and conservative Bond-Moriya curvilinear interfacial DMI with optional T0+ cut-cell apertures."},
+    {"solver": "FDM", "device": "GPU", "status": "implemented", "reason": "FP64/FP32 +z fused field kernels plus FP64 CUDA Bond-Moriya curvilinear interfacial DMI (dmi_bond_moriya.cuh, RTX 4080 SUPER verified with 0 memcheck errors; FP32 curvilinear fails closed)."},
+    {"solver": "FEM", "device": "CPU", "status": "implemented", "reason": "MFEM quadrature weak residual and quadrature-assembled CSR (order 2 on tet4, order 3 on multilinear prism6/pyramid5/hex8) supporting uniform and curvilinear dmi_normal_field."},
+    {"solver": "FEM", "device": "GPU", "status": "implemented", "reason": "Unified CSR GPU DMI (dmi_csr_*) across tet4, 2D periodic tet4, prism6, and mixed meshes including curvilinear d_e(q) quadrature assembly; verified on RTX 4080 SUPER (uniform h_rel <= 6.59e-16, curvilinear CPU/GPU parity < 1e-12, 0 memcheck errors)."}
   ],
   "sources": [
     {"id": "python-term", "path": "packages/fullmag-py/src/fullmag/model/energy.py", "symbol": "class InterfacialDMI", "responsibility": "Explicit public constructor and energy-term serialization."},
@@ -77,7 +77,7 @@
     "constructors": ["fullmag.InterfacialDMI", "fullmag.Material"],
     "parameters": [
       {"python": "InterfacialDMI.D", "type": "float", "default": "required", "si_unit": "$\\mathrm{J\\,m^{-2}}$", "validation": "finite", "meaning": "scalar interfacial DMI coefficient and chirality sign", "backend_support": "FDM/FEM CPU/GPU", "problem_ir": "`energy_terms[].D` for `kind=interfacial_dmi`"},
-      {"python": "InterfacialDMI.interface_normal", "type": "Sequence[float] | None", "default": "None", "si_unit": "$1$", "validation": "length 3; finite; FEM non-zero; FDM normalized +z only", "meaning": "interface symmetry axis", "backend_support": "FDM +z; FEM any non-zero normalized axis", "problem_ir": "`energy_terms[].interface_normal` when supplied"},
+      {"python": "InterfacialDMI.interface_normal", "type": "Sequence[float] | MaterialParameterField | None", "default": "None", "si_unit": "$1$", "validation": "length 3 finite non-zero or 3-component vector field (`surface_normal`, `vector_function`, `sampled`); FDM GPU FP32 $+\\hat{\\mathbf z}$ only", "meaning": "interface symmetry axis or curvilinear normal field", "backend_support": "FDM CPU/GPU (FP64) & FEM CPU/GPU (FP64) arbitrary/curvilinear; FDM GPU FP32 $+\\hat{\\mathbf z}$", "problem_ir": "`energy_terms[].interface_normal` or `interface_normal_field`"},
       {"python": "Material.Dind", "type": "float | None", "default": "None", "si_unit": "$\\mathrm{J\\,m^{-2}}$", "validation": "finite when supplied; FEM planner resolves active value", "meaning": "material-owned scalar iDMI coefficient", "backend_support": "FEM CPU/GPU; not a native FDM scalar route", "problem_ir": "`materials[].interfacial_dmi`"},
       {"python": "Material.Dind_field", "type": "list[float] | None", "default": "None", "si_unit": "$\\mathrm{J\\,m^{-2}}$", "validation": "FEM node cardinality and finite values validated downstream", "meaning": "spatial nodal iDMI coefficient", "backend_support": "FEM CPU/GPU", "problem_ir": "`materials[].dind_field`"}
     ]

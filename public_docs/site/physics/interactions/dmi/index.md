@@ -101,7 +101,10 @@ with volume effective field
 ```
 
 The sign of $D$, the interface-normal orientation, and the coordinate handedness jointly
-determine chirality. None may be silently changed during normalization.
+determine chirality. None may be silently changed during normalization. For spatially varying
+curvilinear normals $\hat{\mathbf n}(\mathbf r)$ on 3D curved shells (where canonical Lifshitz
+Form A $w_{\mathrm i} = \mathbf d(\mathbf r)\cdot[\mathbf m(\nabla\cdot\mathbf m) - (\mathbf m\cdot\nabla)\mathbf m]$
+must be used to avoid spurious Weingarten anisotropy), see {doc}`/physics/curvilinear-geometries`.
 
 ```{figure} /_static/diagrams/dmi-three-variants-chirality.svg
 :alt: Three-panel comparison of Fullmag's three Dzyaloshinskii-Moriya interaction operators: interfacial DMI with Moriya vector perpendicular to bond and interface normal stabilizing a Néel cycloid and Néel skyrmion, isotropic bulk DMI with Moriya vector parallel to bond stabilizing a Bloch helix and Bloch skyrmion, and rotated interfacial DMI stabilizing an in-plane Göbel 2019 bimeron.
@@ -139,20 +142,24 @@ exchange condition while retaining DMI generally loses the chiral boundary twist
 boundaries remove that exterior surface term but require consistent periodic neighbor mapping.
 See {doc}`boundary-conditions` for all three natural boundary laws.
 
-The FDM interfacial path is restricted to the canonical $+\hat{\mathbf z}$ normal. FEM may
-represent a general finite non-zero normal. Bulk-DMI FDM support is subject to the planner's
-all-axis periodicity and topology restrictions. Spatial coefficient fields (`Dind_field`,
-`Dbulk_field`) must match the realized FEM mesh.
+For canonical $+\hat{\mathbf z}$ thin films, FDM uses its centered-difference fast path (FP64 and
+FP32); for tilted or spatially varying curvilinear normals (`fm.fields.surface_normal`,
+`fm.fields.vector_function`, `fm.fields.sampled`), FDM executes the conservative FP64 Bond-Moriya
+operator (rejecting FP32 fail-closed with `spatial_material_requires_fp64`), while FEM executes
+quadrature-assembled skew-symmetric CSR across `tet4`, `prism6`, `pyramid5`, `hex8`, and `mixed`
+meshes. Bulk-DMI FDM support remains subject to the planner's all-axis periodicity and topology
+restrictions. Spatial coefficient fields (`Dind_field`, `Dbulk_field`) must match the realized FEM
+mesh. See {doc}`/physics/curvilinear-geometries` for the full curvilinear formulation and benchmarks.
 
 (physics-dmi-discrete-realization)=
 ## Backend capability matrix
 
 | Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Exact boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | explicit/material coefficient | reference executable (`fields/dmi.rs`) | bounded stencil tests | interfacial normal fixed to $+\hat{\mathbf z}$; bulk DMI requires 3D PBC |
-| FDM | GPU | same canonical intent | implemented FP64/FP32 fused kernels and separate energy reduction | device parity workload-specific | canonical $+\hat{\mathbf z}$ interfacial normal; bulk DMI requires 3D PBC; multilayer rejects bulk DMI |
-| FEM | CPU | scalar/spatial material routes | implemented MFEM weak residual + lumped projection | weak-form and mesh convergence tests across `tet4`, `prism6`, `mixed` | general oriented interfacial normal; open and periodic boundaries |
-| FEM | GPU | same resolved FEM IR | unified preassembled skew-symmetric CSR GPU DMI (`dmi_csr_*`) across `tet4`, `prism6`, `mixed`, and 2D periodic meshes + `cub::BlockReduce` / `energy_out=nullptr` RK gating | RTX 4080 SUPER qualified (`h_rel <= 1.12e-15`, `E_rel <= 4.76e-14`, 15 configs, 0 memcheck errors) | strict device-resident FP64; no silent CPU fallback |
+| FDM | CPU | explicit/material coefficient + `interface_normal_field` | reference executable (`fields/dmi.rs`, $+\hat{\mathbf z}$ stencil and conservative Bond-Moriya + T0+ cut-cell) | bounded stencil & curvilinear arc BVP tests | supports $+\hat{\mathbf z}$, arbitrary uniform, and curvilinear normal fields; bulk DMI requires 3D PBC |
+| FDM | GPU | same canonical intent | implemented FP64/FP32 $+\hat{\mathbf z}$ fused kernels + FP64 CUDA Bond-Moriya (`dmi_bond_moriya.cuh`) | RTX 4080 SUPER verified for FP64 Bond-Moriya (`0` memcheck errors); FP32 curvilinear fails closed | FP32 restricted to $+\hat{\mathbf z}$; bulk DMI requires 3D PBC; multilayer rejects bulk DMI |
+| FEM | CPU | scalar/spatial material routes + `dmi_normal_field` | implemented MFEM weak residual + quadrature CSR (`order=2` `tet4`, `order=3` `prism6`/`pyramid5`/`hex8`) | weak-form, 964-node `prism6` spherical shell, and arc BVP convergence tests | arbitrary uniform and curvilinear normal fields; open and periodic boundaries |
+| FEM | GPU | same resolved FEM IR | unified preassembled skew-symmetric CSR GPU DMI (`dmi_csr_*`) including curvilinear $\mathbf d_e(q)$ + `cub::BlockReduce` / `energy_out=nullptr` RK gating | RTX 4080 SUPER qualified (`h_rel <= 1.12e-15`, `E_rel <= 4.76e-14`; curvilinear CPU↔GPU parity `< 1e-12`, 0 memcheck errors) | strict device-resident FP64; no silent CPU fallback |
 
 See {ref}`numerical-methods-performance-fem-gpu-demag` and
 {ref}`numerical-methods-performance-fem-gpu-kernels` for the unified CSR GPU DMI operator,
