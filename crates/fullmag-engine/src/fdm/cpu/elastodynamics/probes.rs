@@ -3694,14 +3694,18 @@ mod elastic_pk1_snapshot_tests {
 mod split_traction_tests {
     use super::*;
 
-    fn response(traction: [f64; 3]) -> StaggeredMechanicalState {
+    const DT: f64 = 5.0e-14;
+    const DZ: f64 = 1.0e-8;
+    const DENSITY: f64 = 2700.0;
+
+    fn engine(traction: [f64; 3]) -> FdmCpuElastodynamicsEngine {
         let c = isotropic_mat6(70e9, 0.3);
         let mut plan = make_base_plan(
-            [2, 2, 4], [1e-8; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
+            [2, 2, 4], [DZ; 3], FdmMechanicalLayoutIR::VirieuxSplitAnis,
             FdmMechanicalModeIR::VerletSubcycled,
             vec![
-                make_material_plan(1, "bot", false, 2700.0, &c, MechanicalDampingIR::None, None, false, false),
-                make_material_plan(2, "top", false, 2700.0, &c, MechanicalDampingIR::None, None, false, false),
+                make_material_plan(1, "bot", false, DENSITY, &c, MechanicalDampingIR::None, None, false, false),
+                make_material_plan(2, "top", false, DENSITY, &c, MechanicalDampingIR::None, None, false, false),
             ],
             [vec![1; 8], vec![2; 8]].concat(),
         );
@@ -3749,8 +3753,36 @@ mod split_traction_tests {
             },
         });
         let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [true, true, false]).unwrap();
-        let dt = 5.0e-14;
-        engine.mechanical_dt = Some(dt);
+        engine.mechanical_dt = Some(DT);
+        engine
+    }
+
+    #[test]
+    fn mixed_idt_first_drift_matches_the_applied_surface_traction() {
+        let pressure = [1.0e7, -4.0e6, 2.5e6];
+        let mut solver = engine(pressure);
+        let mut state = solver.initial_state();
+        solver.advance_stage_subcycled(&mut state, 0.0, DT, None, None, None).unwrap();
+        let fields = solver.reconstruct_cell_observables(&mut state, None, None, DT).unwrap();
+        // The entire periodic cross section lies under the negative finger.
+        // During the first drift there is no internal elastic force. Averaging
+        // the normal displacement of the half-mass boundary face with the
+        // unmoved inner face gives the same cell mass per area as in shear.
+        for ix in 0..2 {
+            for iy in 0..2 {
+                let top = fields.u[solver.grid.cell_idx(ix, iy, 3)];
+                for axis in 0..3 {
+                    let expected = -0.5 * pressure[axis] * DT * DT / (DENSITY * DZ);
+                    let relative = (top[axis] - expected).abs() / expected.abs();
+                    assert!(relative < 1e-12, "first drift ({ix}, {iy}), axis {axis}: {relative}");
+                }
+            }
+        }
+    }
+
+    fn response(traction: [f64; 3]) -> StaggeredMechanicalState {
+        let mut engine = engine(traction);
+        let dt = DT;
         let mut state = engine.initial_state();
         for n in 0..12 {
             engine.advance_stage_subcycled(&mut state, n as f64 * dt, dt, None, None, None).unwrap();
