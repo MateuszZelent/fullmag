@@ -140,6 +140,15 @@ samples even when the time stamps coincide. For three accepted updates,
 a field with period one must have samples at steps 0, 1, 2 and 3. A field
 with period two must have samples at 0, 2 and 3.
 
+For CPU FDM with coupled quasistatic mechanics, the initial equilibrium
+is eligible for the torque test. Only accepted updates enter the
+50-step energy window. When static loads are present, this window tracks
+the reduced potential in [0710](0710-fdm-magnetoelastic-small-strain.md).
+The scalar table continues to report stored energy. Exhausting the
+Armijo trials before a stopping criterion is met is a failed solve.
+Do not publish the rejected trial or count the unchanged starting
+state as a successful update.
+
 (symbols-and-si-units)=
 
 ### 2.2 Symbols and SI Units

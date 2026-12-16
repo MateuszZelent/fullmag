@@ -313,7 +313,28 @@ in the accepted-energy stopping window.
 ```
 
 Here $E_{\mathrm{int}}$ includes the magnetic, elastic and magnetoelastic
-energies. `E_total` keeps its energy-balance convention. It excludes the
+energies. With piezoelectricity replace the elastic term by the electric
+enthalpy $H_{\mathrm{piezo}}=E_{\mathrm{el}}+E_{\mathrm{coup}}-E_{\mathrm{elec}}$,
+where $E_{\mathrm{coup}}=-\int E_i e_{ij}\epsilon_j\,dV$ and
+$E_{\mathrm{elec}}=\tfrac12\int E_i\kappa^S_{ij}E_j\,dV$. This is the
+[stress-charge convention, Eq. 24](https://batra.me.vt.edu/content/dam/batra_me_vt_edu/publications/ieee2005%281079-1093%29.pdf#page=4).
+For prescribed volume charge and floating-electrode charge add
+$\sum_c \rho_{f,c} V_c \phi_c + \sum_b Q_b \phi_b$ to the potential
+used for minimization, with the same positive source sign as the right
+hand side of the discrete Gauss equation. This follows by varying
+$H_{\mathrm{piezo}}$ with respect to the free potential degrees of freedom.
+Prescribed voltages are held fixed and have no additional source term.
+The charge work is zero for neutral floating electrodes with no volume
+charge. Keep charge work separate from the reported enthalpy.
+
+Check the resident trial subtotal against $E_{\mathrm{mel}}+H_{\mathrm{piezo}}$
+with nonzero piezoelectric coupling and a prescribed voltage. In a charged
+case compare the additional potential against the sum over the actual
+electric degrees of freedom. The CUDA finite-strain and slip-interface
+kernels do not solve the coupled Gauss equation. Reject simultaneous
+quasistatic piezoelectricity and those kernels explicitly.
+
+`E_total` keeps its energy-balance convention. It excludes the
 work of the static mechanical loading. The stress vector contains tensor
 shears in Pa, and the work-conjugate strain vector contains doubled shears
 in the order `xx, yy, zz, yz, xz, xy`. A prescribed stress enters the residual
@@ -349,10 +370,24 @@ step. Check both signs and a load with tangential components using
 
 The last sum keeps the work on eliminated boundary coordinates. The
 dimensionless shear coordinate $q_g$ has a work coefficient $Q_g$ in J.
-In the linear closure the coordinate is the tensor shear. A single
-loaded side contributes twice the edge volume times the signed
-tangential traction to its work coefficient. At a corner with two free
-sides, multiply the sum of the signed tractions by the edge volume.
+In the linear closure the coordinate is the tensor shear. Write
+$\gamma_1=\partial_q u_p$ and $\gamma_2=\partial_p u_q$. At a single
+free q wall the physical gradient is $\gamma_1=2q_g-\gamma_2$,
+where $\gamma_2$ is the known tangential derivative. The signed
+traction $s_q t_p$ therefore contributes
+$-V_e s_q t_p(2q_g-\gamma_2)$ to the potential in addition to
+$-A_q t_p u_{p,\mathrm{in}}$, with $A_q=2V_e/h_q$. Keep the known
+derivative in this expression. Its variation supplies the traction
+term in the force on $u_q$ even when $q_g$ is fixed. Exchange p and q
+at a free p wall. A check with nonzero known gradient distinguishes
+this work from the partial derivative with respect to the ghost
+coordinate alone. On the equilibrated wall $\sigma_{pq}=s_q t_p$.
+The derivative of the internal energy at fixed tensor shear with respect
+to $\gamma_2$ is $V_e(\sigma_{qp}-\sigma_{pq})$. Adding the derivative
+of the load term gives $V_e\sigma_{qp}$. The usual face scatter already
+contains this last quantity, so a separate traction scatter to the same
+two faces would count it twice. At a corner with two free sides, multiply the sum
+of the signed tractions by the edge volume.
 In the formulation with an explicit boundary displacement gradient,
 the coefficient is the edge volume times the signed traction on each
 loaded side. For the shared corner coordinate add both contributions.
@@ -362,6 +397,16 @@ present in a quasistatic solve, evaluate it at the fixed study time.
 Use the same signed cell stresses, normal forces and tangential
 tractions as in that solve. Do not integrate drive power over the
 fictitious minimization steps or include dissipative stresses.
+
+A separate check uses a linear elastic solid with no magnetic eigenstress
+and homogeneous displacement constraints. At equilibrium $K u=f$, so
+the applied work is $f^T u=2U_{\mathrm{el}}$. Use this equality for a
+clamped body with a body force and for a free cube with balanced normal
+and shear tractions. For an isotropic cube of volume $V$ and shear modulus
+$\mu$, choose $T_{xx}=-T_{yy}=\sigma$ and $T_{xy}=T_{yx}=\tau$.
+The strain energy must be $V(\sigma^2+\tau^2)/(2\mu)$ whether the stress
+is uniform in the volume or applied through the corresponding tractions
+on the four lateral walls. Include the acoustic traction at fixed phase.
 
 The [minimum potential energy formulation](https://docs.fenicsproject.org/dolfinx/main/cpp/demos/demo_hyperelasticity.html)
 uses stored energy less the applied work. The derivative of the loaded
