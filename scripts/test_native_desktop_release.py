@@ -160,6 +160,17 @@ class NativeDesktopReleaseTests(unittest.TestCase):
             self.assertIn("-D_USE_MATH_DEFINES", flag)
         self.assertEqual(len(self.native["msvc_compiler_flags"]()), 2)
 
+    def test_windows_only_gives_cuda_lambda_hosts_external_linkage(self):
+        patch = self.native["external_cuda_functions"]
+        sample = (
+            "static void init() { int value = 2;\n}\n"
+            "template<int N>\nstatic void Apply(double *x)\n{\n"
+            "   mfem::forall(N, [=] MFEM_HOST_DEVICE (int i) { x[i] = 0; });\n}\n"
+        )
+        result, count = patch(sample)
+        self.assertEqual(count, 1)
+        self.assertEqual(result, sample.replace("static void Apply", "inline void Apply"))
+
     def test_windows_mfem_uses_the_portable_integer_log(self):
         header = self.work / "reducers.hpp"
         stub = "#elif defined(_MSC_VER)\n      return sizeof(unsigned) * 8 - __lzclz(N);\n#else\n"

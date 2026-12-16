@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import stat
 import subprocess
@@ -162,11 +163,60 @@ def select_portable_mfem_reducer(header):
     header.write_bytes(original.replace(branch, b"#else"))
 
 
+def patch_header(path, old, new, count=1):
+    raw = path.read_bytes()
+    if raw.count(old) != count:
+        raise ValueError(f"Unexpected MFEM source: {path.name}")
+    path.write_bytes(raw.replace(old, new))
+
+
+def external_cuda_functions(source):
+    # NVCC on Windows uses the address of the enclosing host function when
+    # lowering extended lambdas. It needs external linkage, even for templates.
+    functions = re.compile(
+        r"^static (?:inline )?void (\w+)\s*\([^;{}]*\)\s*\{(.*?)^\}", re.M | re.S
+    )
+    launch = re.compile(r"MFEM_(?:FORALL|LAMBDA|DEVICE|HOST_DEVICE)|\bforall\w*[(<]|ForallWrap|mfem::forall|\breduce\(")
+    names = [name for name, body in functions.findall(source) if launch.search(body)]
+    for name in set(names):
+        source = re.sub(rf"^static (?:inline )?void {name}\b", f"inline void {name}", source, flags=re.M)
+    return source, len(names)
+
+
+def prepare_windows_mfem(src):
+    select_portable_mfem_reducer(src / "general/reducers.hpp")
+    patch_header(src / "linalg/kernels.hpp", b"const real_t Epsilon =", b"constexpr real_t Epsilon =")
+    # These are host-only lambdas. Retain the abort, avoiding device inline
+    # assembly in NVCC's MSVC pass over the host code.
+    patch_header(src / "fem/integ/bilininteg_hcurl_kernels.hpp",
+                 b'MFEM_ABORT_KERNEL("This kernel should only be used on GPU.");',
+                 b'MFEM_ABORT("This kernel should only be used on GPU.");', 3)
+    count = 0
+    for folder in ("fem", "linalg"):
+        for path in sorted((src / folder).rglob("*.cpp")):
+            relative = path.relative_to(src).as_posix()
+            if relative.startswith(("fem/gslib", "linalg/hypre")):
+                continue
+            original = path.read_text(encoding="utf-8")
+            text, changed = external_cuda_functions(original)
+            count += changed
+            if relative in ("fem/qspace.cpp", "fem/integ/bilininteg_interp_pa.cpp",
+                            "fem/integ/bilininteg_mixedcurl_pa.cpp"):
+                if text.count("namespace\n{") != 1:
+                    raise ValueError(f"Unexpected anonymous namespace in {relative}")
+                ns = f"windows_cuda_{path.stem}"
+                text = text.replace("namespace\n{", f"namespace {ns} {{}}\nusing namespace {ns};\nnamespace {ns}\n{{")
+            if text != original:
+                path.write_text(text, encoding="utf-8")
+    if count != 68:
+        raise ValueError(f"Unexpected number of MFEM CUDA helpers: {count}")
+
+
 def build_mfem(work, src):
     if subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip() != MFEM_REF:
         raise ValueError("Unexpected MFEM source revision")
     if WINDOWS:
-        select_portable_mfem_reducer(src / "general/reducers.hpp")
+        prepare_windows_mfem(src)
     build = work / "mfem-build"
     env = cmake_env(work)
     configure(work, src, build, [
