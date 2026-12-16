@@ -1055,7 +1055,7 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             out = Path(directory)
 
-            def extract(**updates):
+            def extract(*, identity="projected_gradient_bb", expected=None, **updates):
                 accounting = {
                     "executed": "cuda_fem_initial_equilibrium", "requested": "strict_device",
                     "precision": "double", "resolved": "device_resident", "execution_class": "device_resident",
@@ -1076,12 +1076,13 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                     },
                     "fem_gpu_minimizer_execution_receipt": {
                         "schema_version": "fullmag.fem.gpu.minimizer-execution-receipt.v1",
-                        "algorithm": "projected_gradient_bb", "accounting": accounting,
+                        "algorithm": identity, "accounting": accounting,
                     },
                 }
                 (out / "metadata.json").write_text(json.dumps({"execution_provenance": provenance}))
                 return extract_lane_and_receipt(
                     out, {"status": "completed"}, expected_engine="fem", expected_device="gpu",
+                    **({"expected_minimizer": expected} if expected else {}),
                 )
 
             self.assertEqual(extract()[0], "fem_native_gpu")
@@ -1090,6 +1091,23 @@ class QualificationScriptsAndOracleTests(unittest.TestCase):
                              {"required_operator_mask": 1024}, {"accounting_valid": False}, {"fallback_count": 1}):
                 with self.subTest(override=override), self.assertRaises(AssertionError):
                     extract(**override)
+
+            # A real one-step NCG evaluation differs from BB only by its minimizer bit.
+            ncg = dict(identity="nonlinear_cg", expected="nonlinear_cg", executed="cuda_fem",
+                       accepted_step_count=1, required_operator_mask=26897,
+                       resolved_device_operator_mask=26897, executed_device_operator_mask=26897)
+            self.assertEqual(extract(**ncg)[0], "fem_native_gpu")
+            initial = {**ncg, "executed": "cuda_fem_initial_equilibrium",
+                       "accepted_step_count": 0, "executed_device_operator_mask": 24849}
+            self.assertEqual(extract(**initial)[0], "fem_native_gpu")
+            for override in ({"identity": "projected_gradient_bb"}, {"expected": "projected_gradient_bb"},
+                             {"expected": None}, {"accepted_step_count": True}, {"executed_device_operator_mask": 24849},
+                             {"required_operator_mask": 25873, "resolved_device_operator_mask": 25873,
+                              "executed_device_operator_mask": 25873},
+                             {"required_operator_mask": 27921, "resolved_device_operator_mask": 27921,
+                              "executed_device_operator_mask": 27921}):
+                with self.subTest(ncg=override), self.assertRaises(AssertionError):
+                    extract(**{**ncg, **override})
 
     def test_qualified_mode_selectors_reach_the_eigenstage_ir(self) -> None:
         import fullmag as fm
