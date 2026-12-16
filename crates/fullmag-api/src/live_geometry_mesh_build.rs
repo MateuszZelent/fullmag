@@ -18,6 +18,7 @@ use fullmag_ir::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
 use crate::router_v2::handlers::simulation::commands::{
@@ -33,6 +34,7 @@ const GEOMETRY_MESH_BUILD_SCHEMA: &str = "fullmag.geometry_mesh_build.v1";
 const MESH_NAME: &str = "study_domain";
 const GEOMETRY_INPUT_BINDING_SCHEMA: &str = "fullmag.geometry_mesh_input.v1";
 const GEOMETRY_REUSE_SCHEMA: &str = "fullmag.live_geometry_reuse_asset.v1";
+const NATIVE_GEOMETRY_MESH_IDENTITY_SCHEMA: &str = "fullmag.native_geometry_mesh_identity.v1";
 pub(crate) const GEOMETRY_REUSE_KEY: &str = "geometry_reuse_asset";
 const MAX_GEOMETRY_REUSE_BYTES: u64 = 256 * 1024 * 1024;
 /// Exit code of `fullmag.meshing.geometry_mesh_build` for an authored input
@@ -519,6 +521,39 @@ pub(crate) struct GeometryReuseReference {
     input_sha256: String,
     asset_sha256: String,
     byte_count: u64,
+    // Older Live snapshots remain eligible for ordinary local reuse. A strict
+    // remote handoff must require this evidence, not accept a missing identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_mesh_identity: Option<NativeGeometryMeshIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeGeometryMeshIdentity {
+    schema_version: String,
+    topology_fingerprint_v3: String,
+    node_order_sha256: String,
+}
+
+impl NativeGeometryMeshIdentity {
+    fn from_mesh(mesh: &MeshIR) -> Result<Self, String> {
+        let topology_fingerprint_v3 = mesh.mixed_topology_fingerprint_v3()?;
+        // Fingerprint the producer MeshIR's ordered coordinates; this is not
+        // a digest of a solver's normalized region labels or native FE DOFs.
+        let mut order = Sha256::new();
+        order.update(b"fullmag.native_geometry_mesh.node_order.v1\0");
+        order.update((mesh.nodes.len() as u64).to_le_bytes());
+        for node in &mesh.nodes {
+            for coordinate in node {
+                order.update(coordinate.to_bits().to_le_bytes());
+            }
+        }
+        Ok(Self {
+            schema_version: NATIVE_GEOMETRY_MESH_IDENTITY_SCHEMA.to_owned(),
+            topology_fingerprint_v3,
+            node_order_sha256: format!("{:x}", order.finalize()),
+        })
+    }
 }
 
 pub(crate) fn geometry_reuse_reference(
@@ -557,14 +592,19 @@ pub(crate) fn load_geometry_reuse_asset(
     }
     let asset: FemDomainMeshAssetIR = serde_json::from_slice(&bytes)
         .map_err(|error| corrupt(format!("the bound mesh asset is invalid: {error}")))?;
-    if asset.mesh.is_none() || asset.mesh_source.is_some() {
-        return Err(corrupt(
-            "the bound mesh asset is not an inline geometry mesh".into(),
-        ));
-    }
+    let mesh = match (asset.mesh.as_ref(), asset.mesh_source.as_ref()) {
+        (Some(mesh), None) => mesh,
+        _ => return Err(corrupt("the bound mesh asset is not an inline geometry mesh".into())),
+    };
     asset
         .validate()
         .map_err(|errors| corrupt(errors.join("; ")))?;
+    if let Some(expected) = &reference.native_mesh_identity {
+        let observed = NativeGeometryMeshIdentity::from_mesh(mesh).map_err(corrupt)?;
+        if &observed != expected {
+            return Err(corrupt("the bound native geometry mesh identity changed".into()));
+        }
+    }
     Ok(Some(asset))
 }
 
@@ -581,6 +621,12 @@ fn persist_geometry_reuse_asset(
         byte_count <= MAX_GEOMETRY_REUSE_BYTES,
         "mesh asset exceeds the Live reuse bound"
     );
+    let mesh = match (asset.mesh.as_ref(), asset.mesh_source.as_ref()) {
+        (Some(mesh), None) => mesh,
+        _ => anyhow::bail!("geometry reuse requires an inline native mesh"),
+    };
+    let native_mesh_identity =
+        NativeGeometryMeshIdentity::from_mesh(mesh).map_err(anyhow::Error::msg)?;
     let store = fullmag_session::SessionStore::open_existing(store_root.to_path_buf())?;
     let asset_sha256 = store.cas().put(&bytes)?;
     Ok(GeometryReuseReference {
@@ -591,17 +637,22 @@ fn persist_geometry_reuse_asset(
         input_sha256,
         asset_sha256,
         byte_count,
+        native_mesh_identity: Some(native_mesh_identity),
     })
 }
 
 impl GeometryReuseReference {
     pub(crate) fn provenance(&self) -> Value {
-        json!({
+        let mut provenance = json!({
             "source": "geometry_only_mesh",
             "source_scene_revision": self.source_scene_revision,
             "input_sha256": self.input_sha256,
             "asset_sha256": self.asset_sha256,
-        })
+        });
+        if let Some(identity) = &self.native_mesh_identity {
+            provenance["native_mesh_identity"] = json!(identity);
+        }
+        provenance
     }
 }
 
