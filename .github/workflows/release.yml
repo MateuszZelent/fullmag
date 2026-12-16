@@ -118,7 +118,12 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            dbus-x11 \
+            python3-psutil \
+            python3-xlib \
+            xauth \
+            xvfb
 
       - name: Build Control Room Web App
         env:
@@ -209,6 +214,8 @@ jobs:
           python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64
           python "$GITHUB_WORKSPACE/scripts/ci/smoke_release_binaries.py" bin "$GITHUB_SHA"
           python -B "$GITHUB_WORKSPACE/scripts/ci/smoke_release_solver.py" . "$GITHUB_WORKSPACE/examples/fdm_cpu_relax_smoke.py"
+          xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" dbus-run-session -- \
+            /usr/bin/python3 -B "$GITHUB_WORKSPACE/scripts/ci/smoke_release_gui.py" .
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v7

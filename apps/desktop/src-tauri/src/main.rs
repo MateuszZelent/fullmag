@@ -18,7 +18,8 @@ use commands::AppConfig;
 use fullmag_runtime_control::window_bridge::{
     WindowBridgeSessionBootstrap, WINDOW_BRIDGE_BOOTSTRAP_STDIN_ENV,
 };
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use std::sync::Mutex;
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use workspace_commands::WorkspaceHost;
 
 fn read_external_window_bridge_bootstrap(
@@ -141,7 +142,7 @@ fn main() {
 
             if let Some(mut sidecar) = sidecar {
                 sidecar.start_runtime_attach();
-                app.manage(sidecar);
+                app.manage(Mutex::new(Some(sidecar)));
             }
 
             Ok(())
@@ -187,6 +188,16 @@ fn main() {
             script_save::script_save_new,
             script_save::script_save_and_bind,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running fullmag-ui");
+        .build(tauri::generate_context!())
+        .expect("error while building fullmag-ui")
+        .run(|app, event| {
+            // Tauri may exit the process without dropping managed state. A close
+            // request can still be cancelled, so release our API only on Exit.
+            if let RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<Mutex<Option<ApiSidecar>>>() {
+                    let sidecar = state.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    drop(sidecar);
+                }
+            }
+        });
 }
