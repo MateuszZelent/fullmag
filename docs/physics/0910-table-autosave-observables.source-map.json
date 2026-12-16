@@ -117,7 +117,10 @@
       ],
       "sources": [
         "table-store",
-        "table-final-step"
+        "table-final-step",
+        "cuda-minimizer-accepted-fields",
+        "cuda-step-fields",
+        "cuda-step-field-test"
       ]
     },
     {
@@ -643,6 +646,24 @@
       "responsibility": "Verify accepted-step rows at the initial, periodic, and terminal states."
     },
     {
+      "id": "cuda-minimizer-accepted-fields",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs",
+      "symbol": "record_accepted_state",
+      "responsibility": "Publish scalar data and due fields only after accepting the CUDA trial."
+    },
+    {
+      "id": "cuda-step-fields",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs",
+      "symbol": "record_cuda_due_fields",
+      "responsibility": "Share per-field cadence and snapshot deduplication with final publication."
+    },
+    {
+      "id": "cuda-step-field-test",
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "cuda_direct_minimizers_save_each_due_field_at_the_accepted_step",
+      "responsibility": "Check BB and nonlinear CG stage indices at two field cadences and a shared terminal state."
+    },
+    {
       "id": "native-fem-origin-limit",
       "path": "crates/fullmag-runner/src/dispatch.rs",
       "symbol": "native_fem_requires_initial_snapshot",
@@ -1022,6 +1043,11 @@
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "table_store_appends_initial_periodic_and_final_accepted_steps",
       "scope": "Accepted-step cadence and final-state insertion."
+    },
+    {
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "cuda_direct_minimizers_save_each_due_field_at_the_accepted_step",
+      "scope": "Check BB and nonlinear CG stage indices at two field cadences and a shared terminal state."
     },
     {
       "path": "crates/fullmag-runner/src/dispatch.rs",

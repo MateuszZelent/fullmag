@@ -118,6 +118,13 @@ trust-region, or adaptive-controller candidates are diagnostics, not table
 rows. A relaxation table always includes the initial and final state; a final
 state already on cadence is not duplicated.
 
+For single-layer FDM relaxation the same rule applies independently to
+each field requested with `FieldAutosave.every_steps`. Direct minimization
+can keep physical time fixed at zero. Use the accepted step to distinguish
+samples even when the time stamps coincide. For three accepted updates,
+a field with period one must have samples at steps 0, 1, 2 and 3. A field
+with period two must have samples at 0, 2 and 3.
+
 (symbols-and-si-units)=
 
 ### 2.2 Symbols and SI Units
@@ -230,6 +237,16 @@ populated from the current magnetization before the row is stored; they must
 never be copied from an uninitialized step-stat snapshot.
 FDM uses the cell measure multiplied by `M_s`; the same reducer is used for
 the global step statistics and the table row.
+
+In CUDA projected gradient BB and nonlinear CG, copy a due field after the
+trial has been accepted and before another trial overwrites the device state.
+The quasistatic evaluation already supplies the displacement, strain and
+stress for that magnetization. Read those fields from the accepted evaluation.
+An extra equilibrium solve would change the sampled state. Initial, periodic
+and final publication share the record of each field's last accepted step.
+This prevents a duplicate when regular output and stage autosave request
+the same terminal field. No field transfer is needed on an iteration with
+no field consumer.
 
 ### 3.2 FEM
 
@@ -582,6 +599,10 @@ kwalifikacji pełnego biegu na urządzeniu.
 - Bounded artifact-pipeline and solver-callback timing regression tests.
 - Direct-minimizer scalar-row regression with nonuniform magnetization,
   including the per-object scalar map.
+- CUDA BB and nonlinear CG with an overlapping regular output and unequal
+  field periods. Check the stage index for every accepted step and exactly
+  one final sample per field. For a coupled cube with period one, also
+  compare the step indices of `m`, `u`, `eps`, `sigma` and the scalar table.
 - v2 route tests for cursor, columns, limit, unit metadata, and scalar
   compatibility.
 - frontend API facade and resource-hook tests proving bounded fetches and no
@@ -663,6 +684,9 @@ kwalifikacji pełnego biegu na urządzeniu.
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_persists_averaged_components_from_accepted_direct_step` | Verify scalar magnetization values are taken from the accepted state. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_appends_on_simulation_time_cadence` | Verify initial sampling and coalesced physical-time cadence. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_appends_initial_periodic_and_final_accepted_steps` | Verify accepted-step initial, periodic, and terminal rows. |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `record_accepted_state` | Publish scalar data and due fields only after accepting the CUDA trial. |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_fields` | Share per-field cadence and snapshot deduplication with final publication. |
+| `crates/fullmag-runner/src/artifact_pipeline.rs` | `cuda_direct_minimizers_save_each_due_field_at_the_accepted_step` | Check BB and nonlinear CG stage indices at two field cadences and a shared terminal state. |
 | `crates/fullmag-runner/src/dispatch.rs` | `native_fem_requires_initial_snapshot` | Request initialized native FEM stats for live, minimizer, field, and physical-time table consumers. |
 | `crates/fullmag-runner/src/dispatch.rs` | `native_fem_should_initialize_stage_autosave_table` | Admit the scalar origin event for a fresh physical-time FEM LLG stage. |
 | `crates/fullmag-runner/src/artifact_pipeline.rs` | `record_stage_autosave_scalar` | Enqueue initialized scalar stats for the StageAutosave table. |

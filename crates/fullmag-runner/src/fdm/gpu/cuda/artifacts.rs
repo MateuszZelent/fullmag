@@ -480,11 +480,32 @@ pub(crate) fn record_cuda_due_outputs(
             .filter(|schedule| clock.output_due(schedule, stats.time))
             .map(|schedule| schedule.name.clone()),
     );
-    #[cfg(any(feature = "fem-gpu", feature = "cuda"))]
+    record_cuda_due_fields(
+        backend, plan, cell_count, stats, due_field_names, capture_ledger, artifacts, gpu_transport,
+    )?;
+    clock.advance_outputs(field_schedules, stats.time);
+    Ok(())
+}
+
+/// Merge ordinary output with per-field accepted-step requests. Direct
+/// minimizers have no periodic time events between the initial and final state.
+pub(super) fn record_cuda_due_fields(
+    backend: &NativeFdmBackend,
+    plan: &FdmPlanIR,
+    cell_count: usize,
+    stats: &StepStats,
+    mut due_field_names: Vec<String>,
+    capture_ledger: &mut CudaFieldCaptureLedger,
+    artifacts: &mut ArtifactRecorder,
+    gpu_transport: Option<&mut GpuM1TransportSession<NativeGpuM1TransportAbi>>,
+) -> Result<(), RunError> {
     append_unique_field_names(
         &mut due_field_names,
         artifacts.due_accepted_step_fields(stats.step, false),
     );
+    if due_field_names.is_empty() {
+        return Ok(());
+    }
     let due_field_names = capture_ledger.uncaptured_names(due_field_names, stats.step, stats.time);
     let mut transport_names = Vec::new();
     let mut native_names = Vec::new();
@@ -560,7 +581,6 @@ pub(crate) fn record_cuda_due_outputs(
         }
         capture_ledger.mark_recorded(&name, stats.step, stats.time);
     }
-    clock.advance_outputs(field_schedules, stats.time);
     Ok(())
 }
 

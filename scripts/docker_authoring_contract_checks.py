@@ -221,6 +221,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'artifact_pipeline::tests::regular_zarr_metadata_batches_samples_and_publishes_frame_index_after_shapes',
              'artifact_pipeline::tests::zarr_field_sample_indexes_survive_interleaved_buffer_flushes',
              'artifact_pipeline::tests::duplicate_mechanical_initial_field_does_not_consume_the_next_deadline',
+             'artifact_pipeline::tests::cuda_direct_minimizers_save_each_due_field_at_the_accepted_step',
+             'fdm::gpu::cuda::direct_minimizer::tests::cuda_nonlinear_cg_converges_and_gates_live_magnetization_cadence',
+             'fdm::gpu::cuda::direct_minimizer::tests::nonlinear_cg_hot_loop_avoids_copy_m_on_trials_and_gates_live_magnetization',
              'artifact_pipeline::tests::field_autosave_filters_on_the_producer_clock_and_publishes_physical_time'),
         ),
         "magnetoelastic-contracts": tuple(

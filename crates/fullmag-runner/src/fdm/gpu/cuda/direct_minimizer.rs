@@ -6,12 +6,14 @@
 //!
 //! Single-layer `projected_gradient_bb` runs fully device-resident (both FP64
 //! and FP32): only compact control scalar reductions cross D2H inside the hot
-//! loop, and magnetization is downloaded only on demanded live snapshots or
+//! loop. Field transfers serve requested autosaves, live snapshots and
 //! terminal finalization.
 
 use fullmag_ir::{ExecutionPrecision, FdmPlanIR, RelaxationControlIR};
 
 use crate::artifact_pipeline::ArtifactRecorder;
+use crate::fdm::gpu::cuda::artifacts::{record_cuda_due_fields, CudaFieldCaptureLedger};
+use crate::fdm::gpu::cuda::spin_transport::{GpuM1TransportSession, NativeGpuM1TransportAbi};
 use crate::fdm::gpu::cuda::live_observations::FdmLiveObservationScheduler;
 use crate::fdm::gpu::cuda::native::{
     NativeFdmBackend, SINGLE_LAYER_BB_OP_CAPTURE, SINGLE_LAYER_BB_OP_EVALUATE,
@@ -42,6 +44,40 @@ use std::time::Instant;
 
 const EVAL_SCALAR_D2H_BYTES: u64 = (SINGLE_LAYER_BB_SCALAR_COUNT * std::mem::size_of::<f64>()) as u64;
 const TRIAL_SCALAR_D2H_BYTES: u64 = (2 * std::mem::size_of::<f64>()) as u64;
+
+pub(crate) struct DirectMinimizerOutputs<'a> {
+    pub(super) artifacts: &'a mut ArtifactRecorder,
+    pub(super) steps: &'a mut Vec<StepStats>,
+    pub(super) capture_ledger: &'a mut CudaFieldCaptureLedger,
+    pub(super) gpu_transport: Option<&'a mut GpuM1TransportSession<NativeGpuM1TransportAbi>>,
+}
+
+impl DirectMinimizerOutputs<'_> {
+    fn record_accepted_state(
+        &mut self,
+        backend: &NativeFdmBackend,
+        plan: &FdmPlanIR,
+        cell_count: usize,
+        stats: &StepStats,
+    ) -> Result<(), RunError> {
+        self.artifacts.observe_energy_evaluation();
+        self.artifacts.record_scalar(stats)?;
+        // The accepted evaluation still owns the matching quasistatic state.
+        // Capture it before another trial overwrites the device workspace.
+        record_cuda_due_fields(
+            backend,
+            plan,
+            cell_count,
+            stats,
+            Vec::new(),
+            self.capture_ledger,
+            self.artifacts,
+            self.gpu_transport.as_deref_mut(),
+        )?;
+        self.steps.push(stats.clone());
+        Ok(())
+    }
+}
 
 pub(crate) struct CudaDirectMinimizerOutcome {
     pub(crate) latest_stats: Option<StepStats>,
@@ -341,8 +377,7 @@ fn execute_resident_projected_gradient_bb(
     control: &RelaxationControlIR,
     mut current_stats: StepStats,
     mut live: Option<&mut LiveStepConsumer<'_>>,
-    artifacts: &mut ArtifactRecorder,
-    steps: &mut Vec<StepStats>,
+    outputs: &mut DirectMinimizerOutputs<'_>,
     energy_plateau: &mut RelaxationEnergyPlateauWindow,
     mut last_preview_revision: Option<u64>,
     mut live_observations: Option<&mut FdmLiveObservationScheduler>,
@@ -772,9 +807,7 @@ fn execute_resident_projected_gradient_bb(
             accepted_stats.vortex_core = backend.snapshot_mtj_observables_v1(false, true)?.1;
         }
 
-        artifacts.observe_energy_evaluation();
-        artifacts.record_scalar(&accepted_stats)?;
-        steps.push(accepted_stats.clone());
+        outputs.record_accepted_state(backend, plan, cell_count, &accepted_stats)?;
         latest_stats = Some(accepted_stats.clone());
         current_stats = accepted_stats;
 
@@ -805,8 +838,7 @@ fn execute_resident_nonlinear_cg(
     control: &RelaxationControlIR,
     mut current_stats: StepStats,
     mut live: Option<&mut LiveStepConsumer<'_>>,
-    artifacts: &mut ArtifactRecorder,
-    steps: &mut Vec<StepStats>,
+    outputs: &mut DirectMinimizerOutputs<'_>,
     energy_plateau: &mut RelaxationEnergyPlateauWindow,
     mut last_preview_revision: Option<u64>,
     mut live_observations: Option<&mut FdmLiveObservationScheduler>,
@@ -1244,9 +1276,7 @@ fn execute_resident_nonlinear_cg(
             step_scalar_syncs,
         );
 
-        artifacts.observe_energy_evaluation();
-        artifacts.record_scalar(&accepted_stats)?;
-        steps.push(accepted_stats.clone());
+        outputs.record_accepted_state(backend, plan, cell_count, &accepted_stats)?;
         latest_stats = Some(accepted_stats.clone());
         current_stats = accepted_stats;
 
@@ -1277,8 +1307,7 @@ pub(crate) fn execute_direct_minimizer(
     direct_minimizer: DirectMinimizerControl<'_>,
     mut current_stats: StepStats,
     mut live: Option<&mut LiveStepConsumer<'_>>,
-    artifacts: &mut ArtifactRecorder,
-    steps: &mut Vec<StepStats>,
+    outputs: &mut DirectMinimizerOutputs<'_>,
     energy_plateau: &mut RelaxationEnergyPlateauWindow,
     mut last_preview_revision: Option<u64>,
     mut live_observations: Option<&mut FdmLiveObservationScheduler>,
@@ -1292,8 +1321,7 @@ pub(crate) fn execute_direct_minimizer(
             direct_minimizer.control,
             current_stats,
             live,
-            artifacts,
-            steps,
+            outputs,
             energy_plateau,
             last_preview_revision,
             live_observations,
@@ -1308,8 +1336,7 @@ pub(crate) fn execute_direct_minimizer(
             direct_minimizer.control,
             current_stats,
             live,
-            artifacts,
-            steps,
+            outputs,
             energy_plateau,
             last_preview_revision,
             live_observations,
@@ -1695,9 +1722,7 @@ pub(crate) fn execute_direct_minimizer(
             accepted_stats.vortex_core = backend.snapshot_mtj_observables_v1(false, true)?.1;
         }
 
-        artifacts.observe_energy_evaluation();
-        artifacts.record_scalar(&accepted_stats)?;
-        steps.push(accepted_stats.clone());
+        outputs.record_accepted_state(backend, plan, cell_count, &accepted_stats)?;
         latest_stats = Some(accepted_stats.clone());
         current_stats = accepted_stats;
 

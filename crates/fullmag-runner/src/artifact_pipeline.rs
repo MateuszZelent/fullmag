@@ -3601,6 +3601,104 @@ mod tests {
         assert!(recorder.due_accepted_step_fields(2, true).is_empty());
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_direct_minimizers_save_each_due_field_at_the_accepted_step() {
+        use crate::autosave_storage::StageSampleCoordinate;
+        use crate::fdm::gpu::cuda::{execute::execute_cuda_fdm, native::is_cuda_available};
+        use fullmag_ir::{BackendTarget, ExecutionMode, FdmPlanIR, OutputIR, RelaxationAlgorithmIR};
+
+        if !is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_REQUIRE_CUDA_TESTS").as_deref(), Ok("1"));
+            return;
+        }
+
+        for algorithm in [
+            RelaxationAlgorithmIR::ProjectedGradientBb,
+            RelaxationAlgorithmIR::NonlinearCg,
+        ] {
+            let output = tempfile::tempdir().unwrap();
+            let recording = tempfile::tempdir().unwrap();
+            let mut config = physical_field_autosave_config(1.0);
+            config.policy.fields[0].every_seconds = None;
+            config.policy.fields[0].every_steps = Some(1);
+            config.policy.fields.push(fullmag_ir::FieldAutosaveIR {
+                quantity: "H_eff".into(),
+                every_steps: Some(2),
+                ..config.policy.fields[0].clone()
+            });
+            let context = FieldArtifactContext {
+                snapshot_owner: None,
+                problem_name: "cuda-minimizer".into(),
+                ir_version: "v0".into(),
+                source_hash: None,
+                execution_mode: ExecutionMode::Strict,
+                layout: serde_json::json!({"kind": "fdm", "grid": [4, 4, 1]}),
+                magnetization_field_semantics: Ok(None),
+                execution_resolution: None,
+            };
+            let mut pipeline = ArtifactPipeline::start_with_stage_autosave_roots_and_identity_and_field_storage(
+                output.path().into(), recording.path().into(), context, 2, Some(config),
+                None, Some("run".into()), FieldArtifactStorage::Zarr,
+            ).unwrap();
+
+            let mut plan = FdmPlanIR {
+                grid: fullmag_ir::GridDimensions { cells: [4, 4, 1] },
+                cell_size: [4e-9; 3],
+                precision: fullmag_ir::ExecutionPrecision::Double,
+                enable_exchange: true,
+                enable_demag: false,
+                external_field: Some([1e5, 0.0, 0.0]),
+                initial_magnetization: vec![[0.6, 0.8, 0.0]; 16],
+                gyromagnetic_ratio: 2.211e5,
+                relaxation: Some(fullmag_ir::RelaxationControlIR {
+                    algorithm,
+                    stop: fullmag_ir::RelaxStopIR {
+                        torque_tolerance_apm: None,
+                        energy_tolerance_j: None,
+                        max_steps: Some(3),
+                        max_relaxation_time_s: None,
+                    },
+                }),
+                ..FdmPlanIR::default()
+            };
+            plan.material.saturation_magnetisation = 8e5;
+            plan.material.exchange_stiffness = 1.3e-11;
+            plan.material.damping = 0.5;
+            // Both the ordinary output and stage autosave request the terminal m.
+            let outputs = [OutputIR::Field { name: "m".into(), every_seconds: 1e-12 }];
+            let run = execute_cuda_fdm(
+                BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan, 1e-9,
+                &outputs, None, Some(pipeline.sender()), None,
+            ).expect("three accepted CUDA relaxation steps");
+            assert_eq!(run.result.steps.last().unwrap().step, 3);
+            let summary = pipeline.finish().unwrap();
+            assert_eq!(summary.field_snapshots_written, 7);
+            let index = crate::autosave_zarr::read_logical_index(
+                &recording.path().join("state.zarr"),
+            ).unwrap();
+            assert_eq!(index.len(), 7);
+            let frames: crate::frames_index::FramesIndexDocument =
+                serde_json::from_slice(&fs::read(output.path().join("frames.json")).unwrap()).unwrap();
+            for (name, expected) in [("m", vec![0, 1, 2, 3]), ("H_eff", vec![0, 2, 3])] {
+                let part = format!("/fields/{name}/");
+                let recorded = index.iter()
+                    .filter(|item| item.payload_ref.contains(&part))
+                    .map(|item| match item.coordinate {
+                        StageSampleCoordinate::AcceptedStep { accepted_step } => accepted_step,
+                        other => panic!("unexpected field coordinate {other:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(recorded, expected, "autosave {name}");
+                let ordinary = frames.frames.iter()
+                    .filter(|entry| entry.quantity_ids.iter().any(|id| id == name))
+                    .map(|entry| entry.step)
+                    .collect::<Vec<_>>();
+                assert_eq!(ordinary, expected, "frame index {name}");
+            }
+        }
+    }
+
     #[cfg(feature = "fem-native")]
     #[test]
     fn compact_fem_scalar_and_tensor_autosave_preserve_the_native_layout() {
