@@ -194,7 +194,19 @@ bool build_gpu_dmi_csr_from_mfem(
     const double nx = ctx.dmi.interface_normal[0];
     const double ny = ctx.dmi.interface_normal[1];
     const double nz = ctx.dmi.interface_normal[2];
-    if (conventional_active &&
+    const bool has_spatial_normal =
+        !ctx.dmi.interface_normal_x_field.empty() ||
+        !ctx.dmi.interface_normal_y_field.empty() ||
+        !ctx.dmi.interface_normal_z_field.empty();
+    if (conventional_active && has_spatial_normal) {
+        if (ctx.dmi.interface_normal_x_field.size() != static_cast<size_t>(n_nodes) ||
+            ctx.dmi.interface_normal_y_field.size() != static_cast<size_t>(n_nodes) ||
+            ctx.dmi.interface_normal_z_field.size() != static_cast<size_t>(n_nodes)) {
+            error = "CSR interfacial DMI assembly requires interface_normal_{x,y,z}_field length to match mesh node count";
+            return false;
+        }
+    }
+    if (conventional_active && !has_spatial_normal &&
         (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz))) {
         error = "CSR interfacial DMI assembly requires a finite interface normal";
         return false;
@@ -210,6 +222,8 @@ bool build_gpu_dmi_csr_from_mfem(
         std::vector<int> gdofs;
         std::vector<double> signs;
         std::vector<std::array<double, 3>> elem_g;
+        std::vector<std::array<double, 3>> elem_dvec;
+        std::vector<std::array<double, 3>> elem_d_spatial;
 
         const int n_elements = mesh->GetNE();
         for (int elem = 0; elem < n_elements; ++elem) {
@@ -239,6 +253,8 @@ bool build_gpu_dmi_csr_from_mfem(
             double elem_d_bulk = 0.0;
             double elem_d_int = 0.0;
             double elem_d_rot = 0.0;
+            const bool use_spatial_curvilinear_dmi =
+                !bulk_mode && conventional_active && has_spatial_normal;
             if (bulk_mode) {
                 if (!ctx.material_fields.Dbulk_field.empty()) {
                     for (int a = 0; a < local_ndof; ++a) {
@@ -261,7 +277,37 @@ bool build_gpu_dmi_csr_from_mfem(
                     continue;
                 }
             } else {
-                if (conventional_active) {
+                bool any_spatial_nonzero = false;
+                if (use_spatial_curvilinear_dmi) {
+                    elem_dvec.resize(static_cast<size_t>(local_ndof));
+                    for (int a = 0; a < local_ndof; ++a) {
+                        const int gdof = gdofs[static_cast<size_t>(a)];
+                        if (gdof < 0 || static_cast<uint32_t>(gdof) >= n_nodes) {
+                            error = "CSR curvilinear interfacial DMI assembly encountered out-of-range element DOF";
+                            return false;
+                        }
+                        const size_t idx = static_cast<size_t>(gdof);
+                        const double d_a = !ctx.material_fields.Dind_field.empty()
+                            ? ctx.material_fields.Dind_field[idx]
+                            : ctx.dmi.interfacial_D;
+                        const double nx_a = ctx.dmi.interface_normal_x_field[idx];
+                        const double ny_a = ctx.dmi.interface_normal_y_field[idx];
+                        const double nz_a = ctx.dmi.interface_normal_z_field[idx];
+                        if (!std::isfinite(d_a) || !std::isfinite(nx_a) ||
+                            !std::isfinite(ny_a) || !std::isfinite(nz_a)) {
+                            error = "CSR curvilinear interfacial DMI assembly encountered non-finite nodal D or normal";
+                            return false;
+                        }
+                        elem_dvec[static_cast<size_t>(a)] = {
+                            d_a * nx_a,
+                            d_a * ny_a,
+                            d_a * nz_a,
+                        };
+                        if (d_a != 0.0) {
+                            any_spatial_nonzero = true;
+                        }
+                    }
+                } else if (conventional_active) {
                     if (!ctx.material_fields.Dind_field.empty()) {
                         for (int a = 0; a < local_ndof; ++a) {
                             const int gdof = gdofs[static_cast<size_t>(a)];
@@ -283,20 +329,34 @@ bool build_gpu_dmi_csr_from_mfem(
                     error = "CSR interfacial DMI assembly encountered non-finite interfacial D";
                     return false;
                 }
-                if (elem_d_int == 0.0 && elem_d_rot == 0.0) {
+                if (!any_spatial_nonzero && elem_d_int == 0.0 && elem_d_rot == 0.0) {
                     continue;
                 }
             }
 
             mesh->GetElementTransformation(elem, &T);
+            // Curvilinear nodal interpolation d_e(q) = sum_c phi_c(q) (D_c n_c)
+            // raises integrand polynomial degree by p: 2p is exact on tet4, while
+            // non-tetrahedral elements (prism6, pyramid5, hex8) require 3p.
+            const int quad_order =
+                (use_spatial_curvilinear_dmi &&
+                 fe->GetGeomType() != mfem::Geometry::TETRAHEDRON)
+                    ? (3 * fe->GetOrder())
+                    : (2 * fe->GetOrder());
             const mfem::IntegrationRule &ir =
-                mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder());
+                mfem::IntRules.Get(fe->GetGeomType(), quad_order);
             shape.SetSize(local_ndof);
             dshape.SetSize(local_ndof, 3);
 
             const size_t pair_table_size =
                 static_cast<size_t>(local_ndof) * static_cast<size_t>(local_ndof);
-            elem_g.assign(pair_table_size, {0.0, 0.0, 0.0});
+            const bool need_elem_g = !use_spatial_curvilinear_dmi || rotated_active;
+            if (need_elem_g) {
+                elem_g.assign(pair_table_size, {0.0, 0.0, 0.0});
+            }
+            if (use_spatial_curvilinear_dmi) {
+                elem_d_spatial.assign(pair_table_size, {0.0, 0.0, 0.0});
+            }
 
             for (int q = 0; q < ir.GetNPoints(); ++q) {
                 const mfem::IntegrationPoint &ip = ir.IntPoint(q);
@@ -312,6 +372,18 @@ bool build_gpu_dmi_csr_from_mfem(
                 fe->CalcShape(ip, shape);
                 fe->CalcPhysDShape(T, dshape);
 
+                double dqx = 0.0;
+                double dqy = 0.0;
+                double dqz = 0.0;
+                if (use_spatial_curvilinear_dmi) {
+                    for (int c = 0; c < local_ndof; ++c) {
+                        const double sc = signs[static_cast<size_t>(c)] * shape(c);
+                        dqx += sc * elem_dvec[static_cast<size_t>(c)][0];
+                        dqy += sc * elem_dvec[static_cast<size_t>(c)][1];
+                        dqz += sc * elem_dvec[static_cast<size_t>(c)][2];
+                    }
+                }
+
                 for (int a = 0; a < local_ndof; ++a) {
                     const double sa = shape(a);
                     const double dxa = dshape(a, 0);
@@ -321,11 +393,25 @@ bool build_gpu_dmi_csr_from_mfem(
                     for (int b = a + 1; b < local_ndof; ++b) {
                         const double sb = shape(b);
                         const double factor = w * sign_a * signs[static_cast<size_t>(b)];
-                        auto &g = elem_g[static_cast<size_t>(a) * static_cast<size_t>(local_ndof) +
-                                         static_cast<size_t>(b)];
-                        g[0] += factor * (sa * dshape(b, 0) - sb * dxa);
-                        g[1] += factor * (sa * dshape(b, 1) - sb * dya);
-                        g[2] += factor * (sa * dshape(b, 2) - sb * dza);
+                        const double gx = factor * (sa * dshape(b, 0) - sb * dxa);
+                        const double gy = factor * (sa * dshape(b, 1) - sb * dya);
+                        const double gz = factor * (sa * dshape(b, 2) - sb * dza);
+                        const size_t pair_idx =
+                            static_cast<size_t>(a) * static_cast<size_t>(local_ndof) +
+                            static_cast<size_t>(b);
+                        if (need_elem_g) {
+                            auto &g = elem_g[pair_idx];
+                            g[0] += gx;
+                            g[1] += gy;
+                            g[2] += gz;
+                        }
+                        if (use_spatial_curvilinear_dmi) {
+                            auto &ds = elem_d_spatial[pair_idx];
+                            // d_ab += (g_ab(q) x d_e(q)) * w_q
+                            ds[0] += gy * dqz - gz * dqy;
+                            ds[1] += gz * dqx - gx * dqz;
+                            ds[2] += gx * dqy - gy * dqx;
+                        }
                     }
                 }
             }
@@ -341,25 +427,33 @@ bool build_gpu_dmi_csr_from_mfem(
                         gdof_a == gdof_b) {
                         continue;
                     }
-                    const auto &g =
-                        elem_g[static_cast<size_t>(a) * static_cast<size_t>(local_ndof) +
-                               static_cast<size_t>(b)];
+                    const size_t pair_idx =
+                        static_cast<size_t>(a) * static_cast<size_t>(local_ndof) +
+                        static_cast<size_t>(b);
                     double dx = 0.0;
                     double dy = 0.0;
                     double dz = 0.0;
                     if (bulk_mode) {
+                        const auto &g = elem_g[pair_idx];
                         // Bulk DMI: d_ij = +D_bulk * g_ij
                         dx = elem_d_bulk * g[0];
                         dy = elem_d_bulk * g[1];
                         dz = elem_d_bulk * g[2];
                     } else {
-                        if (elem_d_int != 0.0) {
+                        if (use_spatial_curvilinear_dmi) {
+                            const auto &ds = elem_d_spatial[pair_idx];
+                            dx += ds[0];
+                            dy += ds[1];
+                            dz += ds[2];
+                        } else if (elem_d_int != 0.0) {
+                            const auto &g = elem_g[pair_idx];
                             // Conventional interfacial DMI: d_ij = D_int * (g_ij x n_hat)
                             dx += elem_d_int * (g[1] * nz - g[2] * ny);
                             dy += elem_d_int * (g[2] * nx - g[0] * nz);
                             dz += elem_d_int * (g[0] * ny - g[1] * nx);
                         }
                         if (elem_d_rot != 0.0) {
+                            const auto &g = elem_g[pair_idx];
                             // Rotated interfacial DMI (Goebel D21=D32): d_ij = D_rot * (0, -g_x, -g_y)
                             dy += -elem_d_rot * g[0];
                             dz += -elem_d_rot * g[1];

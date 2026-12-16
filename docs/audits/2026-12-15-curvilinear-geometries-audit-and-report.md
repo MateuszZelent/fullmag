@@ -282,3 +282,42 @@ obejmujący **14 testów w 7 klasach** (`SymPy` + `NumPy` + `SciPy` + kontrakt
      jak i w operatorze Bond-Moriya oraz na ścieżce `FDM CPU`;
    - umożliwić `InterfacialAnisotropy` (`1010`) pobranie geometrycznych normalnych
      ścianek $\hat{\mathbf n}_\Gamma(\mathbf r)$ na zakrzywionych interfejsach.
+
+---
+
+## 6. Domknięcie wdrożenia produkcyjnego (2026-12-16)
+
+Warstwy 1–4 planu wdrożenia (z wyjątkiem osobnej ścieżki `InterfacialAnisotropy`
+z noty `1010`, odroczonej do dedykowanego zadania) oraz pełne wsparcie autorskie
+w Control Room UI zostały zaimplementowane i zweryfikowane w gałęzi
+`antigravity/curvilinear-full-impl-20261215`:
+
+- **Warstwa 1 (Python DSL, `fullmag-expr`, `ProblemIR`, `fullmag-authoring`, `fullmag-plan`):**
+  wdrożono `fm.fields.surface_normal(...)`, `fm.fields.vector_function(...)`,
+  `Material(anisU=...)`, `InterfacialDMI(D, interface_normal=...)` dla pól
+  wektorowych, 4-poziomowy potok normalnych w `crates/fullmag-plan/src/surface_normal.rs`
+  z bramką fail-closed `degenerate_normal_field` oraz rozszerzono `boundary_geometry.rs`
+  o twarde maskowanie apertur ścianek na styku z próżnią (`fullmag-plan` 764/764 PASS,
+  `fullmag-py` 125+ testów PASS).
+- **Warstwa 2 (`FEM CPU` + `FEM GPU` FP64):** wdrożono kwadraturowy montaż
+  krzywoliniowego CSR `build_gpu_dmi_csr_from_mfem` (`order=2` na `tet4`, `order=3`
+  na `prism6`/`pyramid5`/`hex8`), `set_dmi_interface_normal_field`, `dmi_normal_field`
+  w C ABI / `fullmag-fem-sys` (61/61 PASS) / `native_fem.rs`. Zweryfikowano na
+  `NVIDIA GeForce RTX 4080 SUPER`: `fem_curvilinear_dmi_contract` PASS (w tym
+  964-węzłowa powłoka sferyczna `prism6` zgodna z $8\pi R h D$ w $<3\%$ i parytet
+  CPU↔GPU $<10^{-12}$), `compute-sanitizer --tool memcheck` `0 errors`, regresja
+  `cuda_csr_dmi_prism_contract` PASS.
+- **Warstwa 3 (`FDM CPU` + `FDM GPU` FP64):** wdrożono zachowawczy operator
+  Bond-Moriya z arytmetyczną średnią więziową (`crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs`,
+  448/448 PASS; `backends/fdm/gpu/cuda/interactions/dmi_bond_moriya.cuh` + 8 kerneli
+  FP64 + `exchange_t0_fp64.cu`), `fullmag-fdm-sys` (41/41 PASS) oraz blokadę
+  fail-closed FP32 (`spatial_material_requires_fp64`). Zweryfikowano na
+  `NVIDIA GeForce RTX 4080 SUPER`: `fdm_curvilinear_dmi_cuda_runtime` PASS i
+  `compute-sanitizer --tool memcheck` `0 errors`.
+- **Warstwa 4 (`fullmag-api`, OpenAPI v2, Control Room UI):** wygenerowano
+  zaktualizowane typy OpenAPI v2 (`just docker-dev-codegen`) i modele Pythona,
+  wdrożono obsługę `Uniform` / `Surface normal` / `Vector fn` / `Sampled` w
+  Inspectorach `Object Material`, `Physics Module` (Uniaxial Anisotropy +
+  Interfacial DMI z powiadomieniem FP64 dla FDM) oraz `Region Magnetic Parameters`
+  (`apps/control-room`: `typecheck`, `check:api-hygiene`, `check:architecture-hygiene`,
+  `eslint --max-warnings=0`, 234/234 plików Vitest / 2233/2233 testów PASS).

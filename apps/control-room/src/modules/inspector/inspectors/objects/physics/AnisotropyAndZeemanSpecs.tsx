@@ -16,6 +16,14 @@ import type {
   InspectorActionContext,
   InspectorRowSpec,
 } from "../../../template";
+import {
+  CURVILINEAR_MODE_OPTIONS,
+  formatCurvilinearSampledSummary,
+  serializeCurvilinearVectorFieldToSceneField,
+  SURFACE_NORMAL_POLARITY_OPTIONS,
+  SURFACE_NORMAL_SOURCE_OPTIONS,
+  VECTOR_FUNCTION_FRAME_OPTIONS,
+} from "../curvilinearNormalField";
 import type { PhysicsModuleDraft } from "./physicsShared";
 
 export function buildAnisotropyAndZeemanRows(): InspectorRowSpec<PhysicsModuleDraft>[] {
@@ -63,15 +71,117 @@ export function buildAnisotropyAndZeemanRows(): InspectorRowSpec<PhysicsModuleDr
       showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "uniaxial_anisotropy",
     },
     {
+      key: "uniaxialAxisMode",
+      type: "segmented",
+      label: "Easy / cone axis field",
+      symbol: <>{"u\u0302(r)"}</>,
+      structural: true,
+      options: CURVILINEAR_MODE_OPTIONS,
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "uniaxial_anisotropy",
+      hint: "Choose a uniform axis, local curvilinear surface normal (radial PMA), or analytic vector function.",
+    },
+    {
       key: "uniaxialAxis",
       type: "vector3",
       label: "Easy / cone symmetry axis",
       symbol: <>{"u\u0302"}</>,
       axisPresets: true,
       normalizeAction: true,
-      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "uniaxial_anisotropy",
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "uniaxial_anisotropy" &&
+        d.uniaxialAxisMode === "uniform",
       validate: (vec: readonly [number, number, number]) =>
         vectorNorm(vec) < 1e-12 ? "Uniaxial axis must be non-zero." : null,
+    },
+    {
+      key: "uniaxialAxisPolarity",
+      type: "segmented",
+      label: "Normal polarity",
+      options: SURFACE_NORMAL_POLARITY_OPTIONS,
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "uniaxial_anisotropy" &&
+        d.uniaxialAxisMode === "surface_normal",
+    },
+    {
+      key: "uniaxialAxisSource",
+      type: "select",
+      label: "Normal geometry source",
+      options: SURFACE_NORMAL_SOURCE_OPTIONS,
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "uniaxial_anisotropy" &&
+        d.uniaxialAxisMode === "surface_normal",
+      hint: "Resolves local unit normal u\u0302(r) = \u00b1n\u0302(r). Prefer curved shells, tubes, or caps; singular solid centers fail closed.",
+    },
+    {
+      key: "uniaxialAxisFrame",
+      type: "segmented",
+      label: "Expression coordinate frame",
+      options: VECTOR_FUNCTION_FRAME_OPTIONS,
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "uniaxial_anisotropy" &&
+        d.uniaxialAxisMode === "vector_function",
+    },
+    {
+      key: "uniaxialAxisExprX",
+      type: "expression",
+      label: "Axis component X",
+      symbol: (
+        <>
+          u<sub>x</sub>
+        </>
+      ),
+      placeholder: "x",
+      allowedVariables: ["x", "y", "z"],
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "uniaxial_anisotropy" &&
+        d.uniaxialAxisMode === "vector_function",
+      validate: (v: string) =>
+        v.trim().length === 0 ? "Expression for u_x is required." : null,
+    },
+    {
+      key: "uniaxialAxisExprY",
+      type: "expression",
+      label: "Axis component Y",
+      symbol: (
+        <>
+          u<sub>y</sub>
+        </>
+      ),
+      placeholder: "y",
+      allowedVariables: ["x", "y", "z"],
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "uniaxial_anisotropy" &&
+        d.uniaxialAxisMode === "vector_function",
+      validate: (v: string) =>
+        v.trim().length === 0 ? "Expression for u_y is required." : null,
+    },
+    {
+      key: "uniaxialAxisExprZ",
+      type: "expression",
+      label: "Axis component Z",
+      symbol: (
+        <>
+          u<sub>z</sub>
+        </>
+      ),
+      placeholder: "z",
+      allowedVariables: ["x", "y", "z"],
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "uniaxial_anisotropy" &&
+        d.uniaxialAxisMode === "vector_function",
+      validate: (v: string) =>
+        v.trim().length === 0 ? "Expression for u_z is required." : null,
+    },
+    {
+      type: "readonly",
+      label: "Authored sampled axis field",
+      mono: true,
+      showWhen: (d: PhysicsModuleDraft) =>
+        d.moduleKind === "uniaxial_anisotropy" &&
+        d.uniaxialAxisMode === "sampled",
+      format: (d: PhysicsModuleDraft) =>
+        formatCurvilinearSampledSummary(d.uniaxialAxisSampledField),
     },
     {
       type: "readonly",
@@ -198,12 +308,26 @@ export function buildAnisotropyObjectParams(
   draft: PhysicsModuleDraft,
 ): JsonObject | null {
   switch (draft.moduleKind) {
-    case "uniaxial_anisotropy":
+    case "uniaxial_anisotropy": {
+      const axisField = serializeCurvilinearVectorFieldToSceneField({
+        mode: draft.uniaxialAxisMode,
+        uniform: draft.uniaxialAxis,
+        polarity: draft.uniaxialAxisPolarity,
+        source: draft.uniaxialAxisSource,
+        exprX: draft.uniaxialAxisExprX,
+        exprY: draft.uniaxialAxisExprY,
+        exprZ: draft.uniaxialAxisExprZ,
+        frame: draft.uniaxialAxisFrame,
+        preservedFunctionMeta: draft.uniaxialAxisFunctionMeta,
+        preservedSampledField: draft.uniaxialAxisSampledField,
+      });
       return {
         ku1: draft.ku1,
         ku2: draft.ku2,
         axis: normalizeVector3(draft.uniaxialAxis, [0, 0, 1]),
+        axis_field: axisField,
       };
+    }
     case "cubic_anisotropy":
       return {
         kc1: draft.kc1,

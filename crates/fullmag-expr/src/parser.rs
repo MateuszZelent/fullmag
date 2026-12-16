@@ -47,7 +47,10 @@ impl Variable {
     /// Whether a function of `kind` may read this variable.
     fn is_read_by(self, kind: FunctionKind) -> bool {
         match kind {
-            FunctionKind::Mask | FunctionKind::Distance | FunctionKind::Field => {
+            FunctionKind::Mask
+            | FunctionKind::Distance
+            | FunctionKind::Field
+            | FunctionKind::VectorField => {
                 matches!(self, Self::X | Self::Y | Self::Z)
             }
             FunctionKind::Time => self == Self::T,
@@ -120,7 +123,10 @@ impl Func1 {
             Self::Log1p => matches!(kind, FunctionKind::Profile | FunctionKind::Distance),
             Self::Heaviside => matches!(
                 kind,
-                FunctionKind::Mask | FunctionKind::Time | FunctionKind::Field
+                FunctionKind::Mask
+                    | FunctionKind::Time
+                    | FunctionKind::Field
+                    | FunctionKind::VectorField
             ),
             _ => true,
         }

@@ -67,6 +67,18 @@ uint64_t compute_interfacial_dmi_csr_fingerprint(
     h = mix_dmi_csr_key(h, double_bits_dmi_csr(ctx.dmi.interface_normal[0]));
     h = mix_dmi_csr_key(h, double_bits_dmi_csr(ctx.dmi.interface_normal[1]));
     h = mix_dmi_csr_key(h, double_bits_dmi_csr(ctx.dmi.interface_normal[2]));
+    h = mix_dmi_csr_key(h, static_cast<uint64_t>(ctx.dmi.interface_normal_x_field.size()));
+    for (double v : ctx.dmi.interface_normal_x_field) {
+        h = mix_dmi_csr_key(h, double_bits_dmi_csr(v));
+    }
+    h = mix_dmi_csr_key(h, static_cast<uint64_t>(ctx.dmi.interface_normal_y_field.size()));
+    for (double v : ctx.dmi.interface_normal_y_field) {
+        h = mix_dmi_csr_key(h, double_bits_dmi_csr(v));
+    }
+    h = mix_dmi_csr_key(h, static_cast<uint64_t>(ctx.dmi.interface_normal_z_field.size()));
+    for (double v : ctx.dmi.interface_normal_z_field) {
+        h = mix_dmi_csr_key(h, double_bits_dmi_csr(v));
+    }
     h = mix_dmi_csr_key(h, static_cast<uint64_t>(rotated_active));
     h = mix_dmi_csr_key(h, double_bits_dmi_csr(ctx.dmi.rotated_interfacial_D));
     h = mix_dmi_csr_key(h, static_cast<uint64_t>(ctx.material_fields.Dind_field.size()));
@@ -313,6 +325,19 @@ bool compute_interfacial_dmi_field(
     dmi_workspace->prepare_thread_residuals(parallel_dmi ? dmi_threads : 1, n * 3u);
     dmi_workspace->prepare_element_evaluation(*fes, parallel_dmi ? dmi_threads : 1);
 
+    const bool has_spatial_normal =
+        conventional_active &&
+        (!ctx.dmi.interface_normal_x_field.empty() ||
+         !ctx.dmi.interface_normal_y_field.empty() ||
+         !ctx.dmi.interface_normal_z_field.empty());
+    if (has_spatial_normal &&
+        (ctx.dmi.interface_normal_x_field.size() != n ||
+         ctx.dmi.interface_normal_y_field.size() != n ||
+         ctx.dmi.interface_normal_z_field.size() != n)) {
+        error = "interfacial DMI normal field length must match mesh node count";
+        return false;
+    }
+
     auto accumulate_element = [&](int elem, int thread_index, double &thread_energy) {
         if (!ctx.mesh.magnetic_element_mask.empty() &&
             static_cast<size_t>(elem) < ctx.mesh.magnetic_element_mask.size() &&
@@ -344,7 +369,25 @@ bool compute_interfacial_dmi_field(
         }
 
         double elem_D = 0.0;
-        if (!ctx.material_fields.Dind_field.empty()) {
+        std::vector<std::array<double, 3>> elem_dvec;
+        if (has_spatial_normal) {
+            elem_dvec.resize(static_cast<size_t>(local_ndof), {0.0, 0.0, 0.0});
+            for (int i = 0; i < local_ndof; ++i) {
+                const int gdof = dofs[i] >= 0 ? dofs[i] : -1 - dofs[i];
+                if (gdof < 0 || static_cast<size_t>(gdof) >= n) {
+                    continue;
+                }
+                const double sign = dofs[i] >= 0 ? 1.0 : -1.0;
+                const double d_i = !ctx.material_fields.Dind_field.empty()
+                    ? ctx.material_fields.Dind_field[static_cast<size_t>(gdof)]
+                    : uniform_D;
+                elem_dvec[static_cast<size_t>(i)] = {
+                    sign * d_i * ctx.dmi.interface_normal_x_field[static_cast<size_t>(gdof)],
+                    sign * d_i * ctx.dmi.interface_normal_y_field[static_cast<size_t>(gdof)],
+                    sign * d_i * ctx.dmi.interface_normal_z_field[static_cast<size_t>(gdof)],
+                };
+            }
+        } else if (!ctx.material_fields.Dind_field.empty()) {
             for (int i = 0; i < local_ndof; ++i) {
                 const int gdof = dofs[i] >= 0 ? dofs[i] : -1 - dofs[i];
                 elem_D += ctx.material_fields.Dind_field[gdof];
@@ -355,7 +398,9 @@ bool compute_interfacial_dmi_field(
         }
 
         const mfem::IntegrationRule &ir =
-            *dmi_workspace->element_rules[static_cast<size_t>(elem)];
+            (has_spatial_normal && fe->GetGeomType() != mfem::Geometry::TETRAHEDRON)
+                ? mfem::IntRules.Get(fe->GetGeomType(), 3 * fe->GetOrder())
+                : *dmi_workspace->element_rules[static_cast<size_t>(elem)];
 
         for (int q = 0; q < ir.GetNPoints(); ++q) {
             const mfem::IntegrationPoint &ip = ir.IntPoint(q);
@@ -366,9 +411,29 @@ bool compute_interfacial_dmi_field(
                 dmi_workspace->dshape_by_thread[static_cast<size_t>(thread_index)];
             fe->CalcPhysDShape(*T, dshape);
 
-            const double nx = ctx.dmi.interface_normal[0];
-            const double ny = ctx.dmi.interface_normal[1];
-            const double nz = ctx.dmi.interface_normal[2];
+            mfem::Vector &shape =
+                dmi_workspace->shape_by_thread[static_cast<size_t>(thread_index)];
+            fe->CalcShape(ip, shape);
+
+            double nx = ctx.dmi.interface_normal[0];
+            double ny = ctx.dmi.interface_normal[1];
+            double nz = ctx.dmi.interface_normal[2];
+            double q_D = elem_D;
+            if (has_spatial_normal) {
+                nx = 0.0;
+                ny = 0.0;
+                nz = 0.0;
+                for (int i = 0; i < local_ndof; ++i) {
+                    const double si = shape(i);
+                    nx += si * elem_dvec[static_cast<size_t>(i)][0];
+                    ny += si * elem_dvec[static_cast<size_t>(i)][1];
+                    nz += si * elem_dvec[static_cast<size_t>(i)][2];
+                }
+                // Interfacial DMI energy density and weak residual are strictly
+                // linear in d_q = D_q * n_hat_q, so passing d_q with q_D = 1.0
+                // preserves exact algebraic identity with the CSR path.
+                q_D = 1.0;
+            }
 
             double dm[3][3] = {};
             for (int i = 0; i < local_ndof; ++i) {
@@ -390,9 +455,6 @@ bool compute_interfacial_dmi_field(
                 nx * dm[0][2] + ny * dm[1][2] + nz * dm[2][2],
             };
 
-            mfem::Vector &shape =
-                dmi_workspace->shape_by_thread[static_cast<size_t>(thread_index)];
-            fe->CalcShape(ip, shape);
             double m_q[3] = {};
             for (int i = 0; i < local_ndof; ++i) {
                 m_q[0] += mx_elem(i) * shape(i);
@@ -426,7 +488,7 @@ bool compute_interfacial_dmi_field(
                     dmi_accumulate_interfacial_residual(
                         data,
                         n_hat,
-                        elem_D,
+                        q_D,
                         &thread_residual[static_cast<size_t>(gdof) * 3u]);
                 }
                 if (rotated_active) {
@@ -438,19 +500,14 @@ bool compute_interfacial_dmi_field(
             }
 
             if (dmi_energy != nullptr) {
-                double mx_q = 0.0;
-                double my_q = 0.0;
-                double mz_q = 0.0;
-                for (int i = 0; i < local_ndof; ++i) {
-                    mx_q += mx_elem(i) * shape(i);
-                    my_q += my_elem(i) * shape(i);
-                    mz_q += mz_elem(i) * shape(i);
-                }
+                const double mx_q = m_q[0];
+                const double my_q = m_q[1];
+                const double mz_q = m_q[2];
                 if (conventional_active) {
                     const double m_dot_n = mx_q * nx + my_q * ny + mz_q * nz;
                     const double m_grad_mn =
                         mx_q * grad_mn[0] + my_q * grad_mn[1] + mz_q * grad_mn[2];
-                    thread_energy += elem_D * (m_dot_n * div_m - m_grad_mn) * w;
+                    thread_energy += q_D * (m_dot_n * div_m - m_grad_mn) * w;
                 }
                 if (rotated_active) {
                     thread_energy += uniform_rotated_D *

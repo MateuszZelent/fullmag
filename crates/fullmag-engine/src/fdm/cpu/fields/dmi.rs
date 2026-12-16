@@ -19,12 +19,19 @@ impl ExchangeLlgProblem {
         else {
             return 0.0;
         };
-        self.dmi_energy_with_coefficients(|flat| magnetization[flat], 0.0, rotated, 0.0)
+        self.dmi_energy_with_coefficients(
+            |flat| magnetization[flat],
+            false,
+            0.0,
+            rotated,
+            0.0,
+        )
     }
 
     pub fn dmi_energy_density_from_vectors(&self, magnetization: &[Vector3]) -> Vec<f64> {
         self.dmi_energy_density_with_coefficients(
             magnetization,
+            self.has_interfacial_dmi(),
             self.terms.interfacial_dmi.unwrap_or(0.0),
             self.terms.rotated_interfacial_dmi.unwrap_or(0.0),
             self.terms.bulk_dmi.unwrap_or(0.0),
@@ -42,33 +49,51 @@ impl ExchangeLlgProblem {
         else {
             return vec![0.0; self.grid.cell_count()];
         };
-        self.dmi_energy_density_with_coefficients(magnetization, 0.0, rotated, 0.0)
+        self.dmi_energy_density_with_coefficients(magnetization, false, 0.0, rotated, 0.0)
     }
 
     fn dmi_energy_density_with_coefficients(
         &self,
         magnetization: &[Vector3],
+        include_interfacial: bool,
         interfacial: f64,
         rotated: f64,
         bulk: f64,
     ) -> Vec<f64> {
-        if interfacial == 0.0 && rotated == 0.0 && bulk == 0.0 {
+        let use_curvilinear = include_interfacial && self.uses_curvilinear_interfacial_dmi();
+        let legacy_interfacial = if include_interfacial && !use_curvilinear {
+            interfacial
+        } else {
+            0.0
+        };
+        if !use_curvilinear && legacy_interfacial == 0.0 && rotated == 0.0 && bulk == 0.0 {
             return vec![0.0; self.grid.cell_count()];
         }
 
         let cell_volume = self.cell_size.volume();
         let compute = |flat: usize| {
-            if self.is_active(flat) {
-                self.dmi_cell_face_energy_with_coefficients(
+            if !self.is_active(flat) {
+                return 0.0;
+            }
+            let mut density = 0.0;
+            if use_curvilinear {
+                let (_, e_cell) = self
+                    .curvilinear_interfacial_dmi_cell_residual_and_energy(
+                        &|index| magnetization[index],
+                        flat,
+                    );
+                density += e_cell / cell_volume;
+            }
+            if legacy_interfacial != 0.0 || rotated != 0.0 || bulk != 0.0 {
+                density += self.dmi_cell_face_energy_with_coefficients(
                     &|index| magnetization[index],
                     flat,
-                    interfacial,
+                    legacy_interfacial,
                     rotated,
                     bulk,
-                ) / cell_volume
-            } else {
-                0.0
+                ) / cell_volume;
             }
+            density
         };
 
         #[cfg(feature = "parallel")]
@@ -85,10 +110,7 @@ impl ExchangeLlgProblem {
     }
 
     pub(crate) fn dmi_energy_from_soa(&self, magnetization: &VectorFieldSoA) -> f64 {
-        let interfacial_dmi = match self.terms.interfacial_dmi {
-            Some(d) if d.abs() > 0.0 => Some(d),
-            _ => None,
-        };
+        let has_interfacial = self.has_interfacial_dmi();
         let bulk_dmi = match self.terms.bulk_dmi {
             Some(d) if d.abs() > 0.0 => Some(d),
             _ => None,
@@ -97,7 +119,7 @@ impl ExchangeLlgProblem {
             Some(d) if d.abs() > 0.0 => Some(d),
             _ => None,
         };
-        if interfacial_dmi.is_none() && rotated_interfacial_dmi.is_none() && bulk_dmi.is_none() {
+        if !has_interfacial && rotated_interfacial_dmi.is_none() && bulk_dmi.is_none() {
             return 0.0;
         }
 
@@ -116,6 +138,7 @@ impl ExchangeLlgProblem {
     {
         self.dmi_energy_with_coefficients(
             value,
+            self.has_interfacial_dmi(),
             self.terms.interfacial_dmi.unwrap_or(0.0),
             self.terms.rotated_interfacial_dmi.unwrap_or(0.0),
             self.terms.bulk_dmi.unwrap_or(0.0),
@@ -125,6 +148,7 @@ impl ExchangeLlgProblem {
     fn dmi_energy_with_coefficients<F>(
         &self,
         value: F,
+        include_interfacial: bool,
         interfacial: f64,
         rotated: f64,
         bulk: f64,
@@ -132,37 +156,179 @@ impl ExchangeLlgProblem {
     where
         F: Fn(usize) -> Vector3 + Sync,
     {
+        let use_curvilinear = include_interfacial && self.uses_curvilinear_interfacial_dmi();
+        let legacy_interfacial = if include_interfacial && !use_curvilinear {
+            interfacial
+        } else {
+            0.0
+        };
+        if !use_curvilinear && legacy_interfacial == 0.0 && rotated == 0.0 && bulk == 0.0 {
+            return 0.0;
+        }
+        let cell_energy = |flat: usize| {
+            let mut e = 0.0;
+            if use_curvilinear {
+                let (_, e_cell) =
+                    self.curvilinear_interfacial_dmi_cell_residual_and_energy(&value, flat);
+                e += e_cell;
+            }
+            if legacy_interfacial != 0.0 || rotated != 0.0 || bulk != 0.0 {
+                e += self.dmi_cell_face_energy_with_coefficients(
+                    &value,
+                    flat,
+                    legacy_interfacial,
+                    rotated,
+                    bulk,
+                );
+            }
+            e
+        };
         #[cfg(feature = "parallel")]
         {
             (0..self.grid.cell_count())
                 .into_par_iter()
                 .filter(|&flat| self.is_active(flat))
-                .map(|flat| {
-                    self.dmi_cell_face_energy_with_coefficients(
-                        &value,
-                        flat,
-                        interfacial,
-                        rotated,
-                        bulk,
-                    )
-                })
+                .map(cell_energy)
                 .sum()
         }
         #[cfg(not(feature = "parallel"))]
         {
             (0..self.grid.cell_count())
                 .filter(|&flat| self.is_active(flat))
-                .map(|flat| {
-                    self.dmi_cell_face_energy_with_coefficients(
-                        &value,
-                        flat,
-                        interfacial,
-                        rotated,
-                        bulk,
-                    )
-                })
+                .map(cell_energy)
                 .sum()
         }
+    }
+
+    /// Conservative arithmetic-averaged Bond-Moriya interfacial DMI residual
+    /// density `r_i = sum_{j in N_act(i)} (f_ij / dx_b) * (e_{i->j} x d_ij) x m_j`
+    /// [J/m³] and cell energy `e_i = 0.5 * V_0 * (m_i . r_i)` [J], where
+    /// `d_ij = 0.5 * (d_i + d_j)` and `D_{i->j} = -D_{j->i}`.
+    ///
+    /// Reduces identically to the canonical `+z` central stencil + Rohart-Thiaville
+    /// boundary condition when `d_i = (0, 0, D)` and `f_ij = 1`, while remaining
+    /// strictly variational (`H_i = -1/(mu0 * Ms_i * phi_i) * r_i = -(1/(mu0 Ms_i V_i)) dE/dm_i`)
+    /// for arbitrary curvilinear normal fields and cut-cell geometries.
+    #[inline]
+    fn curvilinear_interfacial_dmi_cell_residual_and_energy<F>(
+        &self,
+        value: &F,
+        flat: usize,
+    ) -> (Vector3, f64)
+    where
+        F: Fn(usize) -> Vector3,
+    {
+        if !self.is_active(flat) {
+            return ([0.0, 0.0, 0.0], 0.0);
+        }
+        let cc = self.dmi_cut_cell.as_deref();
+        if let Some(cc) = cc {
+            if cc.volume_fraction[flat] <= 0.0 {
+                return ([0.0, 0.0, 0.0], 0.0);
+            }
+        }
+        let nx = self.grid.nx;
+        let ny = self.grid.ny;
+        let nz = self.grid.nz;
+        let x = flat % nx;
+        let y = (flat / nx) % ny;
+        let z = flat / (nx * ny);
+        let px = matches!(self.boundary_policy.x, AxisBoundary::Periodic);
+        let py = matches!(self.boundary_policy.y, AxisBoundary::Periodic);
+        let pz = matches!(self.boundary_policy.z, AxisBoundary::Periodic);
+        let di = self.interfacial_dmi_vector_at(flat);
+        let mut r = [0.0, 0.0, 0.0];
+
+        let mut accum_bond =
+            |neighbor: usize, axis: usize, sign: f64, face_link: f64, inv_step: f64| {
+                if neighbor == flat || face_link <= 0.0 || !self.is_active(neighbor) {
+                    return;
+                }
+                if let Some(cc) = cc {
+                    if cc.volume_fraction[neighbor] <= 0.0 {
+                        return;
+                    }
+                }
+                let dj = self.interfacial_dmi_vector_at(neighbor);
+                let dij_x = 0.5 * (di[0] + dj[0]);
+                let dij_y = 0.5 * (di[1] + dj[1]);
+                let dij_z = 0.5 * (di[2] + dj[2]);
+                let w = face_link * inv_step;
+                // D_{i->j} / V_0 = (f_ij / dx_b) * (e_{i->j} x d_ij)
+                let (dx_v, dy_v, dz_v) = match axis {
+                    0 => (0.0, -sign * w * dij_z, sign * w * dij_y),
+                    1 => (sign * w * dij_z, 0.0, -sign * w * dij_x),
+                    2 => (-sign * w * dij_y, sign * w * dij_x, 0.0),
+                    _ => unreachable!(),
+                };
+                let mj = value(neighbor);
+                r[0] += dy_v * mj[2] - dz_v * mj[1];
+                r[1] += dz_v * mj[0] - dx_v * mj[2];
+                r[2] += dx_v * mj[1] - dy_v * mj[0];
+            };
+
+        let inv_dx = 1.0 / self.cell_size.dx;
+        let inv_dy = 1.0 / self.cell_size.dy;
+        let inv_dz = 1.0 / self.cell_size.dz;
+
+        if px || x + 1 < nx {
+            let nb = self.grid.index(neighbor_index(x, nx, 1, px), y, z);
+            let f = cc.map_or(1.0, |c| c.face_link_xp[flat]);
+            accum_bond(nb, 0, 1.0, f, inv_dx);
+        }
+        if px || x > 0 {
+            let nb = self.grid.index(neighbor_index(x, nx, -1, px), y, z);
+            let f = cc.map_or(1.0, |c| c.face_link_xm[flat]);
+            accum_bond(nb, 0, -1.0, f, inv_dx);
+        }
+        if py || y + 1 < ny {
+            let nb = self.grid.index(x, neighbor_index(y, ny, 1, py), z);
+            let f = cc.map_or(1.0, |c| c.face_link_yp[flat]);
+            accum_bond(nb, 1, 1.0, f, inv_dy);
+        }
+        if py || y > 0 {
+            let nb = self.grid.index(x, neighbor_index(y, ny, -1, py), z);
+            let f = cc.map_or(1.0, |c| c.face_link_ym[flat]);
+            accum_bond(nb, 1, -1.0, f, inv_dy);
+        }
+        if pz || z + 1 < nz {
+            let nb = self.grid.index(x, y, neighbor_index(z, nz, 1, pz));
+            let f = cc.map_or(1.0, |c| c.face_link_zp[flat]);
+            accum_bond(nb, 2, 1.0, f, inv_dz);
+        }
+        if pz || z > 0 {
+            let nb = self.grid.index(x, y, neighbor_index(z, nz, -1, pz));
+            let f = cc.map_or(1.0, |c| c.face_link_zm[flat]);
+            accum_bond(nb, 2, -1.0, f, inv_dz);
+        }
+
+        let mi = value(flat);
+        let cell_energy = 0.5 * self.cell_size.volume() * (mi[0] * r[0] + mi[1] * r[1] + mi[2] * r[2]);
+        (r, cell_energy)
+    }
+
+    #[inline]
+    fn curvilinear_interfacial_dmi_field_at<F>(&self, value: &F, flat: usize) -> Vector3
+    where
+        F: Fn(usize) -> Vector3,
+    {
+        if !self.is_active(flat) {
+            return [0.0, 0.0, 0.0];
+        }
+        let phi = self
+            .dmi_cut_cell
+            .as_deref()
+            .map_or(1.0, |cc| cc.volume_fraction[flat]);
+        if phi <= 0.0 {
+            return [0.0, 0.0, 0.0];
+        }
+        let ms = self.ms_at(flat);
+        if ms <= 0.0 {
+            return [0.0, 0.0, 0.0];
+        }
+        let (r, _) = self.curvilinear_interfacial_dmi_cell_residual_and_energy(value, flat);
+        let inv = -1.0 / (MU0 * ms * phi);
+        [r[0] * inv, r[1] * inv, r[2] * inv]
     }
 
     fn dmi_cell_face_energy_with_coefficients<F>(
@@ -460,6 +626,25 @@ impl ExchangeLlgProblem {
     }
 
     pub fn interfacial_dmi_field(&self, magnetization: &[Vector3]) -> Vec<Vector3> {
+        if !self.has_interfacial_dmi() {
+            return zero_vectors(self.grid.cell_count());
+        }
+        if self.uses_curvilinear_interfacial_dmi() {
+            let compute = |flat: usize| {
+                self.curvilinear_interfacial_dmi_field_at(&|idx| magnetization[idx], flat)
+            };
+            #[cfg(feature = "parallel")]
+            {
+                return (0..self.grid.cell_count())
+                    .into_par_iter()
+                    .map(compute)
+                    .collect();
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                return (0..self.grid.cell_count()).map(compute).collect();
+            }
+        }
         let d = match self.terms.interfacial_dmi {
             Some(d) if d.abs() > 0.0 => d,
             _ => return zero_vectors(self.grid.cell_count()),
@@ -623,6 +808,19 @@ impl ExchangeLlgProblem {
         magnetization: &VectorFieldSoA,
         h_eff: &mut VectorFieldSoA,
     ) {
+        if !self.has_interfacial_dmi() {
+            return;
+        }
+        if self.uses_curvilinear_interfacial_dmi() {
+            let value = |idx: usize| [magnetization.x[idx], magnetization.y[idx], magnetization.z[idx]];
+            for flat in 0..self.grid.cell_count() {
+                let h = self.curvilinear_interfacial_dmi_field_at(&value, flat);
+                h_eff.x[flat] += h[0];
+                h_eff.y[flat] += h[1];
+                h_eff.z[flat] += h[2];
+            }
+            return;
+        }
         let d = match self.terms.interfacial_dmi {
             Some(d) if d.abs() > 0.0 => d,
             _ => return,
@@ -815,6 +1013,31 @@ impl ExchangeLlgProblem {
         magnetization: &[Vector3],
         h_eff: &mut [Vector3],
     ) {
+        if !self.has_interfacial_dmi() {
+            return;
+        }
+        if self.uses_curvilinear_interfacial_dmi() {
+            let compute = |flat: usize, h: &mut Vector3| {
+                let dh = self.curvilinear_interfacial_dmi_field_at(&|idx| magnetization[idx], flat);
+                h[0] += dh[0];
+                h[1] += dh[1];
+                h[2] += dh[2];
+            };
+            #[cfg(feature = "parallel")]
+            {
+                h_eff.par_iter_mut().enumerate().for_each(|(flat, h)| {
+                    compute(flat, h);
+                });
+                return;
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                for flat in 0..self.grid.cell_count() {
+                    compute(flat, &mut h_eff[flat]);
+                }
+                return;
+            }
+        }
         let d = match self.terms.interfacial_dmi {
             Some(d) if d.abs() > 0.0 => d,
             _ => return,
@@ -1008,5 +1231,264 @@ impl ExchangeLlgProblem {
                 compute(flat, &mut h_eff[flat]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod curvilinear_dmi_tests {
+    use super::*;
+    use crate::{
+        CellSize, DmiCutCellGeometry, EffectiveFieldTerms, FdmBoundaryPolicy, GridShape, LlgConfig,
+        MaterialParameters, TimeIntegrator,
+    };
+
+    #[test]
+    fn bond_moriya_matches_legacy_z_normal_across_mask_and_boundaries() {
+        let grid = GridShape::new(5, 4, 2).expect("valid grid");
+        let cell_size = CellSize::new(2.0e-9, 2.5e-9, 3.0e-9).expect("valid cell size");
+        let material = MaterialParameters::new(8.0e5, 1.3e-11, 0.02).expect("valid material");
+        let dynamics = LlgConfig::new(2.211e5, TimeIntegrator::Heun).expect("valid dynamics");
+        let d = 1.8e-3;
+        let mut mask = vec![true; grid.cell_count()];
+        mask[grid.index(0, 0, 0)] = false;
+        mask[grid.index(2, 1, 1)] = false;
+        mask[grid.index(4, 3, 0)] = false;
+
+        let terms = EffectiveFieldTerms {
+            exchange: false,
+            demag: false,
+            interfacial_dmi: Some(d),
+            ..Default::default()
+        };
+        let legacy = ExchangeLlgProblem::with_terms_and_mask(
+            grid,
+            cell_size,
+            material,
+            dynamics.clone(),
+            terms.clone(),
+            Some(mask.clone()),
+        )
+        .expect("legacy problem");
+        let bond = ExchangeLlgProblem::with_terms_and_mask(
+            grid,
+            cell_size,
+            material,
+            dynamics,
+            terms,
+            Some(mask),
+        )
+        .expect("bond problem")
+        .with_dmi_fields(None, Some(vec![[0.0, 0.0, d]; grid.cell_count()]))
+        .expect("dmi vector field");
+
+        let m: Vec<Vector3> = (0..grid.cell_count())
+            .map(|i| {
+                let x = (i % 5) as f64;
+                let y = ((i / 5) % 4) as f64;
+                let z = (i / 20) as f64;
+                let v = [
+                    (0.4 * x + 0.2 * y + 0.1).sin(),
+                    (0.3 * y - 0.5 * z + 0.7).cos(),
+                    0.5 + 0.3 * (0.2 * x - 0.3 * y + 0.4 * z).sin(),
+                ];
+                let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                [v[0] / n, v[1] / n, v[2] / n]
+            })
+            .collect();
+
+        let h_legacy = legacy.interfacial_dmi_field(&m);
+        let h_bond = bond.interfacial_dmi_field(&m);
+        let mut max_h = 0.0_f64;
+        let mut max_diff = 0.0_f64;
+        for (a, b) in h_legacy.iter().zip(&h_bond) {
+            for c in 0..3 {
+                max_h = max_h.max(a[c].abs());
+                max_diff = max_diff.max((a[c] - b[c]).abs());
+            }
+        }
+        assert!(max_h > 0.0);
+        assert!(
+            max_diff / max_h < 1e-14,
+            "Bond-Moriya +z field must match legacy stencil + Rohart-Thiaville BC (rel diff = {})",
+            max_diff / max_h
+        );
+
+        let e_legacy = legacy.dmi_energy_from_vectors(&m);
+        let e_bond = bond.dmi_energy_from_vectors(&m);
+        assert!(
+            (e_legacy - e_bond).abs() <= 1e-14 * e_legacy.abs().max(1e-30),
+            "Bond-Moriya +z energy must match legacy energy ({e_legacy} vs {e_bond})"
+        );
+
+        let mut soa_m = VectorFieldSoA::zeros(grid.cell_count());
+        for (i, v) in m.iter().enumerate() {
+            soa_m.x[i] = v[0];
+            soa_m.y[i] = v[1];
+            soa_m.z[i] = v[2];
+        }
+        let mut h_soa = VectorFieldSoA::zeros(grid.cell_count());
+        bond.interfacial_dmi_field_add_into_soa(&soa_m, &mut h_soa);
+        for (i, hb) in h_bond.iter().enumerate() {
+            assert!((h_soa.x[i] - hb[0]).abs() <= 1e-14 * max_h);
+            assert!((h_soa.y[i] - hb[1]).abs() <= 1e-14 * max_h);
+            assert!((h_soa.z[i] - hb[2]).abs() <= 1e-14 * max_h);
+        }
+        let e_soa = bond.dmi_energy_from_soa(&soa_m);
+        assert!((e_soa - e_bond).abs() <= 1e-14 * e_bond.abs().max(1e-30));
+    }
+
+    #[test]
+    fn curvilinear_bond_moriya_with_cut_cell_is_strictly_variational() {
+        let grid = GridShape::new(4, 4, 3).expect("valid grid");
+        let cell_size = CellSize::new(2.0e-9, 2.0e-9, 2.0e-9).expect("valid cell size");
+        let material = MaterialParameters::new(8.0e5, 1.3e-11, 0.02).expect("valid material");
+        let dynamics = LlgConfig::new(2.211e5, TimeIntegrator::Heun).expect("valid dynamics");
+        let n_cells = grid.cell_count();
+
+        let mut d_vec = Vec::with_capacity(n_cells);
+        let mut ms_field = Vec::with_capacity(n_cells);
+        let mut vol_frac = vec![1.0; n_cells];
+        let mut mask = vec![true; n_cells];
+        for i in 0..n_cells {
+            let x = (i % 4) as f64 - 1.5;
+            let y = ((i / 4) % 4) as f64 - 1.5;
+            let z = (i / 16) as f64 - 1.0;
+            let r = (x * x + y * y + z * z).sqrt().max(0.5);
+            let d_i = 1.5e-3 * (1.0 + 0.1 * x);
+            d_vec.push([d_i * x / r, d_i * y / r, d_i * z / r]);
+            ms_field.push(7.0e5 + 2.0e4 * (i % 5) as f64);
+            if i == 0 {
+                mask[i] = false;
+                vol_frac[i] = 0.0;
+            } else if i % 7 == 0 {
+                vol_frac[i] = 0.55;
+            }
+        }
+        let mut f_xp = vec![0.0; n_cells];
+        let mut f_xm = vec![0.0; n_cells];
+        let mut f_yp = vec![0.0; n_cells];
+        let mut f_ym = vec![0.0; n_cells];
+        let mut f_zp = vec![0.0; n_cells];
+        let mut f_zm = vec![0.0; n_cells];
+        for z in 0..3 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    let i = grid.index(x, y, z);
+                    if !mask[i] {
+                        continue;
+                    }
+                    if x + 1 < 4 {
+                        let j = grid.index(x + 1, y, z);
+                        if mask[j] {
+                            let a = 0.5 * (vol_frac[i] + vol_frac[j]);
+                            f_xp[i] = a;
+                            f_xm[j] = a;
+                        }
+                    }
+                    if y + 1 < 4 {
+                        let j = grid.index(x, y + 1, z);
+                        if mask[j] {
+                            let a = 0.5 * (vol_frac[i] + vol_frac[j]);
+                            f_yp[i] = a;
+                            f_ym[j] = a;
+                        }
+                    }
+                    if z + 1 < 3 {
+                        let j = grid.index(x, y, z + 1);
+                        if mask[j] {
+                            let a = 0.5 * (vol_frac[i] + vol_frac[j]);
+                            f_zp[i] = a;
+                            f_zm[j] = a;
+                        }
+                    }
+                }
+            }
+        }
+        let cut_cell = DmiCutCellGeometry {
+            volume_fraction: vol_frac.clone(),
+            face_link_xp: f_xp,
+            face_link_xm: f_xm,
+            face_link_yp: f_yp,
+            face_link_ym: f_ym,
+            face_link_zp: f_zp,
+            face_link_zm: f_zm,
+        };
+        let mut problem = ExchangeLlgProblem::with_terms_and_mask(
+            grid,
+            cell_size,
+            material,
+            dynamics,
+            EffectiveFieldTerms {
+                exchange: false,
+                demag: false,
+                ..Default::default()
+            },
+            Some(mask.clone()),
+        )
+        .expect("problem")
+        .with_spatial_fields(Some(ms_field.clone()), None, None)
+        .expect("ms_field")
+        .with_dmi_fields(None, Some(d_vec))
+        .expect("dmi_vec")
+        .with_dmi_cut_cell_geometry(Some(cut_cell))
+        .expect("cut_cell");
+        problem.boundary_policy = FdmBoundaryPolicy::default();
+
+        let m: Vec<Vector3> = (0..n_cells)
+            .map(|i| {
+                if !mask[i] {
+                    return [0.0, 0.0, 0.0];
+                }
+                let f = i as f64;
+                let v = [(0.37 * f).sin(), (0.53 * f + 0.4).cos(), 0.7 + 0.2 * (0.29 * f).sin()];
+                let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                [v[0] / n, v[1] / n, v[2] / n]
+            })
+            .collect();
+        let dm: Vec<Vector3> = (0..n_cells)
+            .map(|i| {
+                if !mask[i] {
+                    return [0.0, 0.0, 0.0];
+                }
+                let f = i as f64;
+                [(0.71 * f + 0.1).cos(), (0.43 * f - 0.3).sin(), (0.61 * f + 0.8).cos()]
+            })
+            .collect();
+
+        let h = problem.interfacial_dmi_field(&m);
+        let eps = 1e-6;
+        let m_plus: Vec<Vector3> = m
+            .iter()
+            .zip(&dm)
+            .map(|(a, b)| [a[0] + eps * b[0], a[1] + eps * b[1], a[2] + eps * b[2]])
+            .collect();
+        let m_minus: Vec<Vector3> = m
+            .iter()
+            .zip(&dm)
+            .map(|(a, b)| [a[0] - eps * b[0], a[1] - eps * b[1], a[2] - eps * b[2]])
+            .collect();
+        let e_plus = problem.dmi_energy_from_vectors(&m_plus);
+        let e_minus = problem.dmi_energy_from_vectors(&m_minus);
+        let fd_deriv = (e_plus - e_minus) / (2.0 * eps);
+
+        let v0 = cell_size.volume();
+        let field_deriv: f64 = (0..n_cells)
+            .filter(|&i| mask[i])
+            .map(|i| {
+                let h_dot_dm = h[i][0] * dm[i][0] + h[i][1] * dm[i][1] + h[i][2] * dm[i][2];
+                -MU0 * ms_field[i] * vol_frac[i] * v0 * h_dot_dm
+            })
+            .sum();
+        let rel_err = (fd_deriv - field_deriv).abs() / fd_deriv.abs().max(1e-30);
+        assert!(
+            rel_err < 1e-10,
+            "curvilinear cut-cell Bond-Moriya H must match -dE/dm (rel_err = {rel_err})"
+        );
+
+        // Verify Euler energy density sum == total energy
+        let density = problem.dmi_energy_density_from_vectors(&m);
+        let sum_density_e: f64 = density.iter().sum::<f64>() * v0;
+        let e0 = problem.dmi_energy_from_vectors(&m);
+        assert!((sum_density_e - e0).abs() <= 1e-14 * e0.abs().max(1e-30));
     }
 }

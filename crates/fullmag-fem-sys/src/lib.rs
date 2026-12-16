@@ -4116,6 +4116,13 @@ extern "C" {
         stage_start_time_s: f64,
     ) -> i32;
     pub fn fullmag_fem_backend_invalidate_fsal(handle: *mut fullmag_fem_backend) -> i32;
+    pub fn fullmag_fem_backend_set_dmi_normal_field_v1(
+        handle: *mut fullmag_fem_backend,
+        nx: *const f64,
+        ny: *const f64,
+        nz: *const f64,
+        len: u64,
+    ) -> i32;
     pub fn fullmag_fem_backend_set_stage_oersted_callback_v1(
         handle: *mut fullmag_fem_backend,
         callback: *const fullmag_fem_stage_oersted_callback_v1,

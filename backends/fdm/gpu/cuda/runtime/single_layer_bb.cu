@@ -11,6 +11,7 @@
 #include "context.hpp"
 #include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "../interactions/regional_field_drive.cuh"
+#include "../interactions/dmi_bond_moriya.cuh"
 
 #include <cuda_runtime.h>
 
@@ -301,6 +302,7 @@ struct SingleLayerBbMetricsParams {
     double D_interfacial;
     double D_rotated_interfacial;
     double D_bulk;
+    CurvilinearDmiDeviceParams curvilinear_dmi;
     double mel_b1;
     double mel_b2;
     double e11;
@@ -882,12 +884,34 @@ __global__ void evaluate_metrics_kernel(
             const Vec3 m_yp = read_vec<Scalar>(p.m, yp);
 
             if (p.has_interfacial_dmi) {
-                const double dmx_dx = (m_xp.x - m_xm.x) * p.inv_2dx;
-                const double dmy_dy = (m_yp.y - m_ym.y) * p.inv_2dy;
-                const double dmz_dx = (m_xp.z - m_xm.z) * p.inv_2dx;
-                const double dmz_dy = (m_yp.z - m_ym.z) * p.inv_2dy;
-                v[5] += p.cell_volume * p.D_interfacial *
-                    (m.z * (dmx_dx + dmy_dy) - m.x * dmz_dx - m.y * dmz_dy);
+                if (sizeof(Scalar) == sizeof(double) && p.curvilinear_dmi.enabled) {
+                    double rx = 0.0, ry = 0.0, rz = 0.0, phi_c = 1.0;
+                    bond_moriya_dmi_residual_fp64(
+                        p.curvilinear_dmi,
+                        idx,
+                        static_cast<uint32_t>(ix),
+                        static_cast<uint32_t>(iy),
+                        static_cast<uint32_t>(iz),
+                        static_cast<uint32_t>(p.nx),
+                        static_cast<uint32_t>(p.ny),
+                        static_cast<uint32_t>(p.nz),
+                        p.periodic_x, p.periodic_y, p.periodic_z,
+                        2.0 * p.inv_2dx, 2.0 * p.inv_2dy, 2.0 * p.inv_2dz,
+                        static_cast<const Scalar *>(p.m.x),
+                        static_cast<const Scalar *>(p.m.y),
+                        static_cast<const Scalar *>(p.m.z),
+                        p.active_mask, p.active_mask != nullptr ? 1 : 0,
+                        nullptr, 0u,
+                        rx, ry, rz, phi_c);
+                    v[5] += p.cell_volume * 0.5 * (m.x * rx + m.y * ry + m.z * rz);
+                } else {
+                    const double dmx_dx = (m_xp.x - m_xm.x) * p.inv_2dx;
+                    const double dmy_dy = (m_yp.y - m_ym.y) * p.inv_2dy;
+                    const double dmz_dx = (m_xp.z - m_xm.z) * p.inv_2dx;
+                    const double dmz_dy = (m_yp.z - m_ym.z) * p.inv_2dy;
+                    v[5] += p.cell_volume * p.D_interfacial *
+                        (m.z * (dmx_dx + dmy_dy) - m.x * dmz_dx - m.y * dmz_dy);
+                }
             }
             if (p.has_rotated_interfacial_dmi) {
                 const double sx = 2.0 * p.cell_volume * p.inv_2dx;
@@ -1239,6 +1263,9 @@ SingleLayerBbMetricsParams make_metrics_params(Context &ctx) {
     p.D_interfacial = ctx.D_interfacial;
     p.D_rotated_interfacial = ctx.D_rotated_interfacial;
     p.D_bulk = ctx.D_bulk;
+    p.curvilinear_dmi = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
+        ? make_single_grid_curvilinear_dmi_params(ctx)
+        : make_disabled_curvilinear_dmi_params();
     p.prescribed = ctx.prescribed_mel;
     p.mel_b1 = ctx.mel_b1;
     p.mel_b2 = ctx.mel_b2;

@@ -2038,6 +2038,30 @@ pub enum SceneMaterialParameterName {
     Dind,
     #[serde(alias = "Dbulk", alias = "dbulk")]
     Dbulk,
+    #[serde(
+        alias = "DmiInterfaceNormal",
+        alias = "dmiInterfaceNormal",
+        alias = "dmi_interface_normal"
+    )]
+    DmiInterfaceNormal,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneSurfaceNormalPolarity {
+    #[default]
+    Outward,
+    Inward,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneSurfaceNormalSource {
+    #[default]
+    Auto,
+    AnalyticSdf,
+    CadBrep,
+    MeshHarmonic,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
@@ -2082,6 +2106,24 @@ pub enum SceneMaterialParameterField {
     /// A scalar equation of `x, y, z` (`fm.fields.function`); the same
     /// `FunctionIR` as `MaterialParameterFieldIR::Function`.
     Function {
+        #[schema(value_type = Object)]
+        function: fullmag_ir::FunctionIR,
+        #[serde(default)]
+        frame: SceneRegionFrame,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    /// Curvilinear local unit surface normal field (`fm.fields.surface_normal`).
+    SurfaceNormal {
+        #[serde(default)]
+        polarity: SceneSurfaceNormalPolarity,
+        #[serde(default)]
+        source: SceneSurfaceNormalSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    /// A 3-component vector equation of `x, y, z` (`fm.fields.vector_function`).
+    VectorFunction {
         #[schema(value_type = Object)]
         function: fullmag_ir::FunctionIR,
         #[serde(default)]

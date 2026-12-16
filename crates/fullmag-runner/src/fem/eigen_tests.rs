@@ -1418,6 +1418,7 @@ fn relax_source_plan_from_eigen(plan: &FemEigenPlanIR) -> fullmag_ir::FemPlanIR 
         interfacial_dmi: plan.interfacial_dmi,
         rotated_interfacial_dmi: None,
         dmi_interface_normal: plan.dmi_interface_normal,
+        dmi_normal_field: None,
         bulk_dmi: plan.bulk_dmi,
         dind_field: None,
         dbulk_field: None,

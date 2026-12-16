@@ -154,6 +154,7 @@ extern "C" __global__ void exchange_field_t0_fp64_kernel(
     const double *, const double *, const double *, const double *,
     const double *, const double *,
     const double *, const double *, const double *,
+    const uint8_t *, int,
     double, double, double, double, double, double,
     uint32_t, uint32_t, uint32_t);
 
@@ -191,6 +192,7 @@ void launch_exchange_field_fp64(Context &ctx, cudaStream_t stream) {
             ctx.face_link_yp, ctx.face_link_ym,
             ctx.face_link_zp, ctx.face_link_zm,
             ctx.exchange_face_xp, ctx.exchange_face_yp, ctx.exchange_face_zp,
+            ctx.active_mask, ctx.has_active_mask ? 1 : 0,
             ctx.Ms, ctx.A,
             inv_dx2, inv_dy2, inv_dz2,
             ctx.phi_floor,

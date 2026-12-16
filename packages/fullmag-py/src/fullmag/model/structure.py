@@ -51,7 +51,7 @@ class Material:
     alpha: float
     Ku1: float | None = None
     Ku2: float | None = None
-    anisU: tuple[float, float, float] | None = None
+    anisU: tuple[float, float, float] | MaterialParameterField | None = None
     Kc1: float | None = None
     Kc2: float | None = None
     Kc3: float | None = None
@@ -81,7 +81,14 @@ class Material:
         if self.Ku2 is not None:
             require_finite(self.Ku2, "Ku2")
         if self.anisU is not None:
-            object.__setattr__(self, "anisU", as_vector3(self.anisU, "anisU"))
+            if isinstance(self.anisU, MaterialParameterField):
+                field_kind = str(self.anisU.to_ir().get("kind", ""))
+                if field_kind not in {"surface_normal", "vector_function", "sampled", "constant"}:
+                    raise ValueError(
+                        f"Material.anisU field kind '{field_kind}' is not a valid vector field"
+                    )
+            else:
+                object.__setattr__(self, "anisU", as_vector3(self.anisU, "anisU"))
         if self.anisC1 is not None:
             object.__setattr__(self, "anisC1", as_vector3(self.anisC1, "anisC1"))
         if self.anisC2 is not None:
@@ -129,7 +136,12 @@ class Material:
             "damping": self.alpha,
             "uniaxial_anisotropy": self.Ku1,
             "uniaxial_anisotropy_k2": self.Ku2,
-            "anisotropy_axis": list(self.anisU) if self.anisU else None,
+            "anisotropy_axis": (
+                list(self.anisU)
+                if self.anisU is not None
+                and not isinstance(self.anisU, MaterialParameterField)
+                else None
+            ),
             "cubic_anisotropy_kc1": self.Kc1,
             "cubic_anisotropy_kc2": self.Kc2,
             "cubic_anisotropy_kc3": self.Kc3,
@@ -190,12 +202,15 @@ _MATERIAL_PARAMETER_NAMES = {
     "Kc3",
     "Dind",
     "Dbulk",
+    "DmiInterfaceNormal",
 }
+_VECTOR_MATERIAL_PARAMETER_NAMES = {"AnisotropyAxis", "DmiInterfaceNormal"}
 _MATERIAL_PARAMETER_UNITS = {
     "Ms": "A/m",
     "Aex": "J/m",
     "Alpha": "1",
     "AnisotropyAxis": "1",
+    "DmiInterfaceNormal": "1",
     "Ku1": "J/m^3",
     "Ku2": "J/m^3",
     "Kc1": "J/m^3",
@@ -211,6 +226,8 @@ _REGION_CONFLICT_POLICIES = {"error", "higher_priority_wins", "min_mesh_size_win
 _MATERIAL_TRANSITION_KINDS = {"mesh_relative", "metric", "sharp"}
 _MATERIAL_TRANSITION_SCOPES = {"boundary", "inside", "outside"}
 _MATERIAL_FIELD_LOCATIONS = {"cell", "node", "element", "quadrature"}
+_SURFACE_NORMAL_POLARITIES = {"outward", "inward"}
+_SURFACE_NORMAL_SOURCES = {"auto", "analytic_sdf", "cad_brep", "mesh_harmonic"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +322,24 @@ class MaterialParameterField:
             },
             values=normalized_values,
         )
+
+    @staticmethod
+    def surface_normal(
+        *,
+        polarity: str = "outward",
+        source: str = "auto",
+        unit: str | None = None,
+    ) -> "MaterialParameterField":
+        normalized_polarity = _normalize_choice(polarity, _SURFACE_NORMAL_POLARITIES, "polarity")
+        normalized_source = _normalize_choice(source, _SURFACE_NORMAL_SOURCES, "source")
+        payload: dict[str, object] = {
+            "kind": "surface_normal",
+            "polarity": normalized_polarity,
+            "source": normalized_source,
+        }
+        if unit is not None:
+            payload["unit"] = require_non_empty(unit, "unit")
+        return MaterialParameterField(payload)
 
     def to_ir(self) -> dict[str, object]:
         return dict(self.payload)
@@ -809,6 +844,8 @@ def _normalize_parameter_name(value: str) -> str:
         "anisu": "AnisotropyAxis",
         "dbulk": "Dbulk",
         "dind": "Dind",
+        "dmi_interface_normal": "DmiInterfaceNormal",
+        "dmiinterfacenormal": "DmiInterfaceNormal",
         "kc1": "Kc1",
         "kc2": "Kc2",
         "kc3": "Kc3",
@@ -844,6 +881,7 @@ def _parameter_name_to_ir(value: str) -> str:
         "Kc3": "kc3",
         "Dind": "dind",
         "Dbulk": "dbulk",
+        "DmiInterfaceNormal": "dmi_interface_normal",
     }[_normalize_parameter_name(value)]
 
 
@@ -852,20 +890,27 @@ def _validate_material_parameter_field(parameter: str, field_value: MaterialPara
     expected_unit = _MATERIAL_PARAMETER_UNITS[parameter]
     field_kind = payload.get("kind")
     unit = payload.get("unit")
+    is_vector = parameter in _VECTOR_MATERIAL_PARAMETER_NAMES
     if field_kind == "sampled":
         if not isinstance(unit, str):
             raise ValueError(f"{parameter} sampled field unit must be {expected_unit!r}")
         comp_count = payload.get("component_count")
-        expected_components = 3 if parameter == "AnisotropyAxis" else 1
+        expected_components = 3 if is_vector else 1
         if comp_count != expected_components:
             raise ValueError(
                 f"{parameter} sampled field requires component_count={expected_components}, got {comp_count!r}"
             )
-    if field_kind == "function" and parameter == "AnisotropyAxis":
+    if field_kind == "function" and is_vector:
         raise ValueError(
-            "AnisotropyAxis is a vector parameter; fm.fields.function gives a scalar field"
+            f"{parameter} is a vector parameter; fm.fields.function gives a scalar field (use fm.fields.vector_function)"
         )
-    if parameter in {"Alpha", "AnisotropyAxis"}:
+    if field_kind in {"linear", "radial"} and is_vector:
+        raise ValueError(f"{parameter} is a vector parameter and does not accept {field_kind!r} scalar fields")
+    if field_kind in {"surface_normal", "vector_function"} and not is_vector:
+        raise ValueError(
+            f"{parameter} is a scalar parameter; {field_kind!r} requires a 3-vector parameter"
+        )
+    if parameter in {"Alpha", "AnisotropyAxis", "DmiInterfaceNormal"}:
         allowed_units = {expected_unit, "dimensionless"}
     else:
         allowed_units = {expected_unit}
@@ -880,21 +925,21 @@ def _validate_material_parameter_field(parameter: str, field_value: MaterialPara
             raise ValueError("Ms sampled values must be > 0")
         if parameter in {"Aex", "Alpha"} and any(v < 0.0 for v in field_value.values):
             raise ValueError(f"{parameter} sampled values must be >= 0")
-        if parameter == "AnisotropyAxis":
+        if is_vector:
             vals = field_value.values
             for i in range(0, len(vals), 3):
                 n = math.sqrt(vals[i] ** 2 + vals[i + 1] ** 2 + vals[i + 2] ** 2)
                 if not math.isfinite(n) or n <= 1e-12:
-                    raise ValueError("AnisotropyAxis sampled vectors must have norm > 1e-12")
+                    raise ValueError(f"{parameter} sampled vectors must have norm > 1e-12")
     if field_kind != "constant":
         return
     value = payload.get("value")
-    if parameter == "AnisotropyAxis":
+    if is_vector:
         if not isinstance(value, (list, tuple)) or len(value) != 3:
-            raise ValueError("AnisotropyAxis constant value must be a 3-vector")
+            raise ValueError(f"{parameter} constant value must be a 3-vector")
         n = math.sqrt(sum(float(c) ** 2 for c in value))
         if not math.isfinite(n) or n <= 1e-12:
-            raise ValueError("AnisotropyAxis constant vector must have norm > 1e-12")
+            raise ValueError(f"{parameter} constant vector must have norm > 1e-12")
         return
     if not isinstance(value, (int, float)):
         return

@@ -258,6 +258,8 @@ pub struct FdmMultilayerPlanIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interfacial_dmi: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmi_interface_normal: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated_interfacial_dmi: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bulk_dmi: Option<f64>,
@@ -613,6 +615,8 @@ struct FdmMultilayerPlanWireIR {
     #[serde(default)]
     interfacial_dmi: Option<f64>,
     #[serde(default)]
+    dmi_interface_normal: Option<[f64; 3]>,
+    #[serde(default)]
     rotated_interfacial_dmi: Option<f64>,
     #[serde(default)]
     bulk_dmi: Option<f64>,
@@ -853,6 +857,7 @@ impl<'de> Deserialize<'de> for FdmMultilayerPlanIR {
             fft: wire.fft,
             external_field: wire.external_field,
             interfacial_dmi: wire.interfacial_dmi,
+            dmi_interface_normal: wire.dmi_interface_normal,
             rotated_interfacial_dmi: wire.rotated_interfacial_dmi,
             bulk_dmi: wire.bulk_dmi,
             gyromagnetic_ratio: wire.gyromagnetic_ratio,
@@ -1479,6 +1484,7 @@ mod multilayer_contract_tests {
             fft: None,
             external_field: None,
             interfacial_dmi: None,
+            dmi_interface_normal: None,
             rotated_interfacial_dmi: None,
             bulk_dmi: None,
             gyromagnetic_ratio: 1.0,

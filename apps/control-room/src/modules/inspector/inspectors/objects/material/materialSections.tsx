@@ -39,6 +39,14 @@ import type {
   InspectorRowSpec,
   InspectorSectionSpec,
 } from "../../../template";
+import {
+  CURVILINEAR_MODE_OPTIONS,
+  formatCurvilinearSampledSummary,
+  formatCurvilinearVectorSummary,
+  SURFACE_NORMAL_POLARITY_OPTIONS,
+  SURFACE_NORMAL_SOURCE_OPTIONS,
+  VECTOR_FUNCTION_FRAME_OPTIONS,
+} from "../curvilinearNormalField";
 import { buildElasticAndMagnetoelasticSection } from "./materialElasticSection";
 import { MaterialLibraryPickerDialog } from "./MaterialLibraryPickerDialog";
 import { computePendingPhysicsActivations } from "./materialPhysicsAutoActivation";
@@ -540,7 +548,22 @@ export function buildMaterialSpecSections({
       showWhen: (d) => d.isMagneticBody,
       summary: (d) =>
         d.uniaxialEnabled
-          ? `Ku1 = ${(d.ku1 / 1e3).toFixed(1)} kJ/m\u00b3 \u00b7 Ku2 = ${(d.ku2 / 1e3).toFixed(1)} kJ/m\u00b3`
+          ? `Ku1 = ${(d.ku1 / 1e3).toFixed(1)} kJ/m\u00b3 \u00b7 Ku2 = ${(d.ku2 / 1e3).toFixed(1)} kJ/m\u00b3${
+              d.uniaxialAxisMode !== "uniform"
+                ? ` \u00b7 ${formatCurvilinearVectorSummary({
+                    mode: d.uniaxialAxisMode,
+                    uniform: d.uniaxialAxis,
+                    polarity: d.uniaxialAxisPolarity,
+                    source: d.uniaxialAxisSource,
+                    exprX: d.uniaxialAxisExprX,
+                    exprY: d.uniaxialAxisExprY,
+                    exprZ: d.uniaxialAxisExprZ,
+                    frame: d.uniaxialAxisFrame,
+                    preservedFunctionMeta: d.uniaxialAxisFunctionMeta,
+                    preservedSampledField: d.uniaxialAxisSampledField,
+                  })}`
+                : ""
+            }`
           : "Disabled",
       rows: [
         {
@@ -590,15 +613,106 @@ export function buildMaterialSpecSections({
           showWhen: (d) => d.uniaxialEnabled,
         },
         {
+          key: "uniaxialAxisMode",
+          type: "segmented",
+          label: "Uniaxial axis field",
+          symbol: <>{"u\u0302(r)"}</>,
+          structural: true,
+          options: CURVILINEAR_MODE_OPTIONS,
+          showWhen: (d) => d.uniaxialEnabled,
+          hint: "Select a uniform easy axis, local curvilinear surface normal (radial PMA), or analytic vector function.",
+        },
+        {
           key: "uniaxialAxis",
           type: "vector3",
           label: "Uniaxial symmetry axis",
           symbol: <>{"u\u0302"}</>,
           axisPresets: true,
           normalizeAction: true,
-          showWhen: (d) => d.uniaxialEnabled,
+          showWhen: (d) => d.uniaxialEnabled && d.uniaxialAxisMode === "uniform",
           validate: (vec) =>
             vectorNorm(vec) < 1e-12 ? "Uniaxial symmetry axis must be non-zero." : null,
+        },
+        {
+          key: "uniaxialAxisPolarity",
+          type: "segmented",
+          label: "Normal polarity",
+          options: SURFACE_NORMAL_POLARITY_OPTIONS,
+          showWhen: (d) =>
+            d.uniaxialEnabled && d.uniaxialAxisMode === "surface_normal",
+        },
+        {
+          key: "uniaxialAxisSource",
+          type: "select",
+          label: "Normal geometry source",
+          options: SURFACE_NORMAL_SOURCE_OPTIONS,
+          showWhen: (d) =>
+            d.uniaxialEnabled && d.uniaxialAxisMode === "surface_normal",
+          hint: "Resolves local unit normal u\u0302(r) = \u00b1n\u0302(r). Prefer curved shells, tubes, or caps; singular solid centers fail closed.",
+        },
+        {
+          key: "uniaxialAxisFrame",
+          type: "segmented",
+          label: "Expression coordinate frame",
+          options: VECTOR_FUNCTION_FRAME_OPTIONS,
+          showWhen: (d) =>
+            d.uniaxialEnabled && d.uniaxialAxisMode === "vector_function",
+        },
+        {
+          key: "uniaxialAxisExprX",
+          type: "expression",
+          label: "Axis component X",
+          symbol: (
+            <>
+              u<sub>x</sub>
+            </>
+          ),
+          placeholder: "x",
+          allowedVariables: ["x", "y", "z"],
+          showWhen: (d) =>
+            d.uniaxialEnabled && d.uniaxialAxisMode === "vector_function",
+          validate: (v) =>
+            v.trim().length === 0 ? "Expression for u_x is required." : null,
+        },
+        {
+          key: "uniaxialAxisExprY",
+          type: "expression",
+          label: "Axis component Y",
+          symbol: (
+            <>
+              u<sub>y</sub>
+            </>
+          ),
+          placeholder: "y",
+          allowedVariables: ["x", "y", "z"],
+          showWhen: (d) =>
+            d.uniaxialEnabled && d.uniaxialAxisMode === "vector_function",
+          validate: (v) =>
+            v.trim().length === 0 ? "Expression for u_y is required." : null,
+        },
+        {
+          key: "uniaxialAxisExprZ",
+          type: "expression",
+          label: "Axis component Z",
+          symbol: (
+            <>
+              u<sub>z</sub>
+            </>
+          ),
+          placeholder: "z",
+          allowedVariables: ["x", "y", "z"],
+          showWhen: (d) =>
+            d.uniaxialEnabled && d.uniaxialAxisMode === "vector_function",
+          validate: (v) =>
+            v.trim().length === 0 ? "Expression for u_z is required." : null,
+        },
+        {
+          type: "readonly",
+          label: "Authored sampled axis field",
+          mono: true,
+          showWhen: (d) => d.uniaxialEnabled && d.uniaxialAxisMode === "sampled",
+          format: (d) =>
+            formatCurvilinearSampledSummary(d.uniaxialAxisSampledField),
         },
         {
           type: "readonly",

@@ -43,6 +43,7 @@ pub type Vector3 = [f64; 3];
 // ── Re-exports from FDM modules ───────────────────────────────────────
 pub use fdm::constant_z_field_llg_from_positive_x;
 pub use fdm::neighbor_index;
+pub use fdm::shared::problem::DmiCutCellGeometry;
 pub use fdm::shared::frozen_spins::FrozenSpinsState;
 pub use fdm::{
     build_exchange_operator, first_decoupled_connection, harmonic_exchange, ExchangeFaces,

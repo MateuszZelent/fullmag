@@ -176,6 +176,22 @@ uint64_t ncg_configuration_signature(const Context &ctx) noexcept
         signature, static_cast<uint64_t>(ctx.anisotropy.cubic_enabled));
     signature = mix_signature(
         signature, static_cast<uint64_t>(ctx.dmi.interfacial_enabled));
+    signature = mix_signature(signature, double_signature(ctx.dmi.interfacial_D));
+    for (double value : ctx.dmi.interface_normal) {
+        signature = mix_signature(signature, double_signature(value));
+    }
+    signature = mix_signature(signature, ctx.dmi.interface_normal_x_field.size());
+    for (double value : ctx.dmi.interface_normal_x_field) {
+        signature = mix_signature(signature, double_signature(value));
+    }
+    signature = mix_signature(signature, ctx.dmi.interface_normal_y_field.size());
+    for (double value : ctx.dmi.interface_normal_y_field) {
+        signature = mix_signature(signature, double_signature(value));
+    }
+    signature = mix_signature(signature, ctx.dmi.interface_normal_z_field.size());
+    for (double value : ctx.dmi.interface_normal_z_field) {
+        signature = mix_signature(signature, double_signature(value));
+    }
     signature = mix_signature(
         signature, static_cast<uint64_t>(ctx.dmi.rotated_interfacial_enabled));
     signature = mix_signature(signature, double_signature(ctx.dmi.rotated_interfacial_D));

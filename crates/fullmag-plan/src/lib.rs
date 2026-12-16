@@ -54,6 +54,7 @@ mod spin_torque;
 mod spin_transport;
 pub mod study_catalog;
 pub mod study_lowering;
+mod surface_normal;
 mod surface_selectors;
 mod util;
 mod validate;

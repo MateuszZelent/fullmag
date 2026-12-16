@@ -1,14 +1,21 @@
 import type {
+  JsonObject,
   MaterialAnisotropyReference,
   MaterialClass,
   MaterialElasticSymmetry,
   MaterialMagnetoelasticKind,
   MaterialMechanicalDamping,
-  MaterialReferenceResource,
   MaterialResource,
   SceneResource,
 } from "@/kernel/api/apiTypes";
-import { ControlRoomApiError } from "@/kernel/api/ControlRoomApi";
+import {
+  type CurvilinearNormalMode,
+  parseCurvilinearVectorField,
+  serializeCurvilinearVectorFieldToSceneField,
+  type SurfaceNormalPolarity,
+  type SurfaceNormalSource,
+  type VectorFunctionFrame,
+} from "../curvilinearNormalField";
 import {
   defaultVoigt21FromSymmetry,
   type Matrix3x3,
@@ -38,10 +45,7 @@ import {
   type SceneObjectItem as SceneObject,
   vectorNorm,
 } from "../../../panels/model-roots/SpecInspectorHost";
-import {
-  MaterialAssignmentAfterCreateError,
-  normalizeMaterialRef,
-} from "../../../panels/ObjectMaterialPanelModel";
+import { normalizeMaterialRef } from "../../../panels/ObjectMaterialPanelModel";
 import type {
   RevisionConflictState,
   UnifiedObjectMaterialDraft,
@@ -184,20 +188,50 @@ export function buildUniaxialInteractionPayload(draft: {
   ku1: number;
   ku2: number;
   uniaxialAxis: readonly [number, number, number];
+  uniaxialAxisMode?: CurvilinearNormalMode;
+  uniaxialAxisPolarity?: SurfaceNormalPolarity;
+  uniaxialAxisSource?: SurfaceNormalSource;
+  uniaxialAxisExprX?: string;
+  uniaxialAxisExprY?: string;
+  uniaxialAxisExprZ?: string;
+  uniaxialAxisFrame?: VectorFunctionFrame;
+  uniaxialAxisFunctionMeta?: JsonObject | null;
+  uniaxialAxisSampledField?: JsonObject | null;
 }): {
   enabled: boolean;
   present: boolean;
-  params: { ku1: number; ku2: number; axis: [number, number, number] };
+  params: {
+    ku1: number;
+    ku2: number;
+    axis: [number, number, number];
+    axis_field?: JsonObject;
+  };
 } {
   const axis = normalizeVector3(draft.uniaxialAxis, [0, 0, 1]);
+  const axisField =
+    draft.uniaxialAxisMode && draft.uniaxialAxisMode !== "uniform"
+      ? serializeCurvilinearVectorFieldToSceneField({
+          mode: draft.uniaxialAxisMode,
+          uniform: axis,
+          polarity: draft.uniaxialAxisPolarity ?? "outward",
+          source: draft.uniaxialAxisSource ?? "auto",
+          exprX: draft.uniaxialAxisExprX ?? "x",
+          exprY: draft.uniaxialAxisExprY ?? "y",
+          exprZ: draft.uniaxialAxisExprZ ?? "z",
+          frame: draft.uniaxialAxisFrame ?? "object",
+          preservedFunctionMeta: draft.uniaxialAxisFunctionMeta ?? null,
+          preservedSampledField: draft.uniaxialAxisSampledField ?? null,
+        })
+      : null;
   const hasNonZeroConstants = Math.abs(draft.ku1) > 0 || Math.abs(draft.ku2) > 0;
   return {
     enabled: draft.uniaxialEnabled,
-    present: draft.uniaxialEnabled || hasNonZeroConstants,
+    present: draft.uniaxialEnabled || hasNonZeroConstants || axisField !== null,
     params: {
       ku1: draft.ku1,
       ku2: draft.ku2,
       axis,
+      ...(axisField ? { axis_field: axisField } : {}),
     },
   };
 }
@@ -767,6 +801,17 @@ export function buildBaselineMaterialDraft(
     matId ||
     `Material (${objectDisplayName})`;
 
+  const wholeObjectAxisAssignment = Array.isArray(sceneObj?.material_parameter_fields)
+    ? sceneObj.material_parameter_fields.find(
+        (entry) => !entry.region_id && entry.parameter === "anisotropy_axis",
+      )
+    : undefined;
+  const parsedUniaxialAxis = parseCurvilinearVectorField(
+    uniaxial?.params.axis_field ?? wholeObjectAxisAssignment?.value,
+    uniaxial?.params.axis,
+    [0, 0, 1],
+  );
+
   return {
     objectId,
     objectName: objectDisplayName,
@@ -791,7 +836,16 @@ export function buildBaselineMaterialDraft(
     ),
     ku1,
     ku2,
-    uniaxialAxis: readVec3(uniaxial?.params.axis, [0, 0, 1]),
+    uniaxialAxisMode: parsedUniaxialAxis.mode,
+    uniaxialAxis: parsedUniaxialAxis.uniform,
+    uniaxialAxisPolarity: parsedUniaxialAxis.polarity,
+    uniaxialAxisSource: parsedUniaxialAxis.source,
+    uniaxialAxisExprX: parsedUniaxialAxis.exprX,
+    uniaxialAxisExprY: parsedUniaxialAxis.exprY,
+    uniaxialAxisExprZ: parsedUniaxialAxis.exprZ,
+    uniaxialAxisFrame: parsedUniaxialAxis.frame,
+    uniaxialAxisFunctionMeta: parsedUniaxialAxis.preservedFunctionMeta,
+    uniaxialAxisSampledField: parsedUniaxialAxis.preservedSampledField,
     cubicEnabled: Boolean(cubic ? cubic.enabled : Math.abs(kc1) > 0 || Math.abs(kc2) > 0),
     kc1,
     kc2,
@@ -855,40 +909,8 @@ export function buildBaselineMaterialDraft(
   };
 }
 
-export function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.trim().length > 0) {
-    return error.message.trim();
-  }
-  return "Material authoring request failed.";
-}
-
-export function isRevisionConflictError(error: unknown): boolean {
-  if (error instanceof MaterialAssignmentAfterCreateError) {
-    return isRevisionConflictError(error.cause);
-  }
-  if (error instanceof ControlRoomApiError && error.status === 409) {
-    return true;
-  }
-  if (
-    Boolean(error) &&
-    typeof error === "object" &&
-    (error as { status?: unknown }).status === 409
-  ) {
-    return true;
-  }
-  return /revision_conflict|revision mismatch|\b409\b/i.test(errorMessage(error));
-}
-
-export function formatReferencesSummary(
-  references: readonly MaterialReferenceResource[] | null | undefined,
-): string {
-  if (!references || references.length === 0) return "None";
-  return references
-    .map(
-      (ref) =>
-        [ref.label, ref.citation, ref.url]
-          .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-          .join(" \u2014 ") || "Reference",
-    )
-    .join("; ");
-}
+export {
+  errorMessage,
+  formatReferencesSummary,
+  isRevisionConflictError,
+} from "./materialDraftTypes";

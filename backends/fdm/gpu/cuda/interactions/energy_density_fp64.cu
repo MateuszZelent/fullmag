@@ -3,6 +3,7 @@
 
 #include "context.hpp"
 #include "regional_field_drive.cuh"
+#include "dmi_bond_moriya.cuh"
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -116,6 +117,7 @@ __global__ void energy_density_kernel(
     double d_interfacial,
     double d_rotated_interfacial,
     double d_bulk,
+    CurvilinearDmiDeviceParams curvilinear_dmi,
     double inv_2dx,
     double inv_2dy,
     double inv_2dz,
@@ -267,11 +269,31 @@ __global__ void energy_density_kernel(
         }
 
         if (include_interfacial_dmi && !wants_rotated_dmi) {
-            const double dmx_dx = (static_cast<double>(mx[xp]) - static_cast<double>(mx[xm])) * inv_2dx;
-            const double dmy_dy = (static_cast<double>(my[yp]) - static_cast<double>(my[ym])) * inv_2dy;
-            const double dmz_dx = (static_cast<double>(mz[xp]) - static_cast<double>(mz[xm])) * inv_2dx;
-            const double dmz_dy = (static_cast<double>(mz[yp]) - static_cast<double>(mz[ym])) * inv_2dy;
-            dmi_density += d_interfacial * (mmz * (dmx_dx + dmy_dy) - mmx * dmz_dx - mmy * dmz_dy);
+            if (sizeof(Scalar) == sizeof(double) && curvilinear_dmi.enabled) {
+                double rx = 0.0, ry = 0.0, rz = 0.0, phi_c = 1.0;
+                bond_moriya_dmi_residual_fp64(
+                    curvilinear_dmi,
+                    index,
+                    static_cast<uint32_t>(ix),
+                    static_cast<uint32_t>(iy),
+                    static_cast<uint32_t>(iz),
+                    static_cast<uint32_t>(nx),
+                    static_cast<uint32_t>(ny),
+                    static_cast<uint32_t>(nz),
+                    periodic_x, periodic_y, periodic_z,
+                    2.0 * inv_2dx, 2.0 * inv_2dy, 2.0 * inv_2dz,
+                    mx, my, mz,
+                    active_mask, has_active_mask,
+                    nullptr, 0u,
+                    rx, ry, rz, phi_c);
+                dmi_density += 0.5 * (mmx * rx + mmy * ry + mmz * rz);
+            } else {
+                const double dmx_dx = (static_cast<double>(mx[xp]) - static_cast<double>(mx[xm])) * inv_2dx;
+                const double dmy_dy = (static_cast<double>(my[yp]) - static_cast<double>(my[ym])) * inv_2dy;
+                const double dmz_dx = (static_cast<double>(mz[xp]) - static_cast<double>(mz[xm])) * inv_2dx;
+                const double dmz_dy = (static_cast<double>(mz[yp]) - static_cast<double>(mz[ym])) * inv_2dy;
+                dmi_density += d_interfacial * (mmz * (dmx_dx + dmy_dy) - mmx * dmz_dx - mmy * dmz_dy);
+            }
         }
         if (include_rotated_interfacial_dmi) {
             if (has_xp) {
@@ -430,6 +452,7 @@ bool launch_energy_density_observable(
             ctx.current_time,
             drive_scale,
             ctx.D_interfacial, ctx.D_rotated_interfacial, ctx.D_bulk,
+            make_single_grid_curvilinear_dmi_params(ctx),
             0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,
             ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
             ctx.has_magnetoelastic ? 1 : 0, ctx.prescribed_mel, ctx.mel_b1, ctx.mel_b2,
@@ -505,6 +528,7 @@ bool launch_energy_density_observable(
             ctx.current_time,
             drive_scale,
             ctx.D_interfacial, ctx.D_rotated_interfacial, ctx.D_bulk,
+            make_disabled_curvilinear_dmi_params(),
             0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,
             ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
             ctx.has_magnetoelastic ? 1 : 0, ctx.prescribed_mel, ctx.mel_b1, ctx.mel_b2,

@@ -31,7 +31,7 @@ import ast
 import keyword
 import math
 import numbers
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Sequence
 
 from fullmag._validation import require_non_empty
 from fullmag.model.mask_function import (
@@ -247,4 +247,155 @@ def compile_field_function(function_ir: Mapping[str, object]) -> Callable[[float
     return evaluate
 
 
-__all__ = ["FieldFunctionError", "compile_field_function", "function"]
+def vector_function(
+    source: Sequence[str] | Callable[..., object],
+    /,
+    *,
+    frame: str = "object",
+    unit: str | None = None,
+    **values: float,
+) -> MaterialParameterField:
+    """A 3-component vector material parameter field given as equations of position.
+
+    ``source`` is a 3-tuple/list of equation strings ``(nx, ny, nz)`` in Python
+    syntax or a ``def`` returning a 3-tuple ``(nx, ny, nz)`` whose first three
+    parameters are ``x, y, z`` (metres, in ``frame``). The planner evaluates the
+    vector at every active FDM cell or FEM node, normalizes it to unit length,
+    and rejects degenerate vectors (``||N|| <= 1e-8``).
+    """
+    normalized_frame = _normalize_choice(frame, _REGION_FRAMES, "frame")
+    numbers_ = {name: _real(name, value) for name, value in values.items()}
+    if isinstance(source, (tuple, list)):
+        function_ir = _from_vector_texts(source, numbers_)
+    elif callable(source):
+        function_ir = _from_vector_def(source, numbers_)
+    else:
+        raise FieldFunctionError(
+            "character 0: fm.fields.vector_function takes a 3-tuple of equation strings "
+            f"or a def, not {type(source).__name__}"
+        )
+    payload: dict[str, object] = {
+        "kind": "vector_function",
+        "function": function_ir,
+        "frame": normalized_frame,
+    }
+    if unit is not None:
+        payload["unit"] = require_non_empty(unit, "unit")
+    return MaterialParameterField(payload)
+
+
+def _from_vector_texts(texts: Sequence[object], values: Mapping[str, float]) -> dict[str, object]:
+    for name in values:
+        _check_parameter_name(name)
+    if len(texts) != 3:
+        raise FieldFunctionError(
+            f"character 0: fm.fields.vector_function requires 3 component equations, got {len(texts)}"
+        )
+    names = frozenset(values)
+    used: set[str] = set()
+    stripped_outputs: list[str] = []
+    for idx, text in enumerate(texts):
+        if not isinstance(text, str):
+            raise FieldFunctionError(
+                f"character 0: vector_function component[{idx}] must be a string, got {type(text).__name__}"
+            )
+        checkers: list[_FieldFormulaChecker] = []
+
+        def make_checker(offset: int) -> _FieldFormulaChecker:
+            checker = _FieldFormulaChecker(names, offset)
+            checkers.append(checker)
+            return checker
+
+        try:
+            _check_formula_text(text, make_checker)
+        except FormulaError as error:
+            raise FieldFunctionError(str(error)) from None
+        used.update(checkers[-1].used)
+        stripped_outputs.append(text.strip(" \t"))
+    unused = [name for name in values if name not in used]
+    if unused:
+        raise FieldFunctionError(
+            f"parameter {unused[0]!r}: none of the vector equations use it; remove it or use it"
+        )
+    payload: dict[str, object] = {"expression_version": FIELD_EXPR_VERSION}
+    if values:
+        payload["parameters"] = [{"name": name, "value": value} for name, value in values.items()]
+    payload["outputs"] = stripped_outputs
+    return payload
+
+
+def _from_vector_def(source: Callable[..., object], values: Mapping[str, float]) -> dict[str, object]:
+    try:
+        bound = _bind(_Function, _transpile(source, "mask"), values)
+    except MaskFunctionError as error:
+        raise FieldFunctionError(str(error)) from None
+    for parameter in bound.parameters:
+        if parameter.name in _CALL_KEYWORDS:
+            raise FieldFunctionError(
+                f"parameter {parameter.name!r}: {parameter.name} is a keyword of "
+                "fm.fields.vector_function; rename the parameter"
+            )
+    payload = bound.to_ir()
+    if "parameters" in payload:
+        payload["parameters"] = [
+            {"name": parameter.name, "value": parameter.value} for parameter in bound.parameters
+        ]
+    return payload
+
+
+def compile_vector_field_function(
+    function_ir: Mapping[str, object],
+) -> Callable[[float, float, float], tuple[float, float, float]]:
+    """Evaluator of a stored 3-vector field function ``(x, y, z) -> (vx, vy, vz)``."""
+    if function_ir.get("expression_version") != FIELD_EXPR_VERSION:
+        raise FieldFunctionError(f"character 0: expression_version must be {FIELD_EXPR_VERSION!r}")
+    outputs = list(function_ir.get("outputs") or ())
+    if len(outputs) != 3:
+        raise FieldFunctionError(
+            f"character 0: a vector field function has three outputs, got {len(outputs)}"
+        )
+    parameters = [
+        (str(item["name"]), float(item["value"])) for item in function_ir.get("parameters") or ()
+    ]
+    names = [name for name, _ in parameters]
+    local_steps: list[Callable[..., float]] = []
+    for item in function_ir.get("locals") or ():
+        known = frozenset(names)
+        try:
+            tree = _check_formula_text(
+                str(item["expression"]), lambda offset: _FieldFormulaChecker(known, offset)
+            )
+        except FormulaError as error:
+            raise FieldFunctionError(str(error)) from None
+        local_steps.append(_evaluator(tree, (*_VARIABLES, *names)))
+        names.append(str(item["name"]))
+    output_steps: list[Callable[..., float]] = []
+    known = frozenset(names)
+    for expr in outputs:
+        try:
+            tree = _check_formula_text(str(expr), lambda offset: _FieldFormulaChecker(known, offset))
+        except FormulaError as error:
+            raise FieldFunctionError(str(error)) from None
+        output_steps.append(_evaluator(tree, (*_VARIABLES, *names)))
+    parameter_values = tuple(value for _, value in parameters)
+
+    def evaluate(x: float, y: float, z: float) -> tuple[float, float, float]:
+        arguments = [float(x), float(y), float(z), *parameter_values]
+        for step in local_steps:
+            arguments.append(step(*arguments))
+        return (
+            output_steps[0](*arguments),
+            output_steps[1](*arguments),
+            output_steps[2](*arguments),
+        )
+
+    return evaluate
+
+
+__all__ = [
+    "FieldFunctionError",
+    "compile_field_function",
+    "compile_vector_field_function",
+    "function",
+    "vector_function",
+]

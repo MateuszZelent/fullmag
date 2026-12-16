@@ -3957,6 +3957,7 @@ fn make_test_plan() -> fullmag_ir::FemPlanIR {
         interfacial_dmi: None,
         rotated_interfacial_dmi: None,
         dmi_interface_normal: None,
+        dmi_normal_field: None,
         bulk_dmi: None,
         dind_field: None,
         dbulk_field: None,
@@ -6289,6 +6290,30 @@ impl NativeFemBackend {
             }
         }
         mtj_interfaces::configure_from_plan(backend.handle, plan)?;
+        if let Some(dmi_normal_field) = plan.dmi_normal_field.as_ref().filter(|v| !v.is_empty()) {
+            let mut nx = Vec::with_capacity(dmi_normal_field.len());
+            let mut ny = Vec::with_capacity(dmi_normal_field.len());
+            let mut nz = Vec::with_capacity(dmi_normal_field.len());
+            for n in dmi_normal_field {
+                nx.push(n[0]);
+                ny.push(n[1]);
+                nz.push(n[2]);
+            }
+            let rc = unsafe {
+                ffi::fullmag_fem_backend_set_dmi_normal_field_v1(
+                    backend.handle,
+                    nx.as_ptr(),
+                    ny.as_ptr(),
+                    nz.as_ptr(),
+                    dmi_normal_field.len() as u64,
+                )
+            };
+            if rc != ffi::FULLMAG_FEM_OK {
+                return Err(backend.last_error_or(
+                    "setting curvilinear FEM interfacial DMI normal field failed",
+                ));
+            }
+        }
         if tier2_spin_transport::plan_has_tier2_spin_transport(plan) {
             if let Some(tunnel) = plan
                 .mtj_interfaces
@@ -11734,6 +11759,9 @@ struct NativeFemSessionKey {
     d_interfacial_bits: Option<u64>,
     d_rotated_bits: Option<u64>,
     d_bulk_bits: Option<u64>,
+    dmi_interface_normal_bits: Option<[u64; 3]>,
+    dmi_normal_field_hash: u64,
+    anisotropy_axis_field_hash: u64,
     mechanical_context_digest: Option<[u8; 32]>,
     has_oersted: bool,
     has_spin_torque: bool,
@@ -11811,6 +11839,37 @@ impl NativeFemSessionKey {
             d_interfacial_bits: plan.interfacial_dmi.map(f64::to_bits),
             d_rotated_bits: plan.rotated_interfacial_dmi.map(f64::to_bits),
             d_bulk_bits: plan.bulk_dmi.map(f64::to_bits),
+            dmi_interface_normal_bits: plan
+                .dmi_interface_normal
+                .map(|n| [n[0].to_bits(), n[1].to_bits(), n[2].to_bits()]),
+            dmi_normal_field_hash: {
+                let mut h: u64 = 0xcbf29ce484222325;
+                if let Some(field) = plan.dmi_normal_field.as_ref() {
+                    h ^= field.len() as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                    for n in field {
+                        for c in n {
+                            h ^= c.to_bits();
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                }
+                h
+            },
+            anisotropy_axis_field_hash: {
+                let mut h: u64 = 0xcbf29ce484222325;
+                if let Some(field) = plan.anisotropy_axis_field.as_ref() {
+                    h ^= field.len() as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                    for a in field {
+                        for c in a {
+                            h ^= c.to_bits();
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                }
+                h
+            },
             mechanical_context_digest: Self::mechanical_context_digest(plan)?,
             has_oersted: plan.has_oersted_cylinder
                 || plan
@@ -14577,6 +14636,7 @@ mod tests {
             interfacial_dmi: None,
             rotated_interfacial_dmi: None,
             dmi_interface_normal: None,
+            dmi_normal_field: None,
             bulk_dmi: None,
             dind_field: None,
             dbulk_field: None,

@@ -2437,11 +2437,17 @@ pub(crate) fn validate_dmi_energy_terms(problem: &ProblemIR, errors: &mut Vec<St
             EnergyTermIR::InterfacialDmi {
                 d,
                 interface_normal,
+                interface_normal_field,
             } => {
                 conventional_dmi_count += 1;
                 if !d.is_finite() {
                     errors.push(format!(
                         "energy_terms[{index}] interfacial_dmi D must be finite"
+                    ));
+                }
+                if interface_normal.is_some() && interface_normal_field.is_some() {
+                    errors.push(format!(
+                        "energy_terms[{index}] interfacial_dmi cannot specify both interface_normal and interface_normal_field"
                     ));
                 }
                 if let Some(normal) = interface_normal {
@@ -2458,6 +2464,14 @@ pub(crate) fn validate_dmi_energy_terms(problem: &ProblemIR, errors: &mut Vec<St
                             ));
                         }
                     }
+                }
+                if let Some(field) = interface_normal_field {
+                    crate::validate_material_parameter_field(
+                        &format!("energy_terms[{index}].interface_normal_field"),
+                        crate::MaterialParameterNameIR::DmiInterfaceNormal,
+                        field,
+                        errors,
+                    );
                 }
             }
             EnergyTermIR::RotatedInterfacialDmi { d, object_ids } => {

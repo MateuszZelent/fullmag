@@ -4993,6 +4993,7 @@ fn fem_backend_with_mesh_asset_plans_successfully() {
         fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 3.0e-3,
             interface_normal: Some([0.0, 0.0, 2.0]),
+            interface_normal_field: None,
         },
     ];
 
@@ -5471,6 +5472,7 @@ fn fem_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mode() {
         fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 3.0e-3,
             interface_normal: None,
+            interface_normal_field: None,
         },
     ];
 
@@ -7755,6 +7757,7 @@ fn rotated_interfacial_dmi_rejects_mixed_dmi_energy_channels() {
         EnergyTermIR::InterfacialDmi {
             d: 1.0e-3,
             interface_normal: None,
+            interface_normal_field: None,
         },
         EnergyTermIR::BulkDmi { d: 1.0e-3 },
     ] {
@@ -9722,6 +9725,7 @@ fn stacked_two_body_multilayer_problem_with_dmi() -> ProblemIR {
         fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 1.5e-3,
             interface_normal: None,
+            interface_normal_field: None,
         },
         fullmag_ir::EnergyTermIR::Demag {
             realization: fullmag_ir::RequestedFemDemagIR::Auto,
@@ -11885,6 +11889,7 @@ fn fem_eigen_backend_with_mesh_asset_plans_successfully() {
         fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 2.5e-3,
             interface_normal: Some([0.0, 3.0, 4.0]),
+            interface_normal_field: None,
         },
     ];
     ir.study = fullmag_ir::StudyIR::Eigenmodes {
@@ -13685,6 +13690,7 @@ fn fem_eigen_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mo
         fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 3.0e-3,
             interface_normal: None,
+            interface_normal_field: None,
         },
     ];
     ir.study = fullmag_ir::StudyIR::Eigenmodes {
@@ -14566,6 +14572,7 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
         fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: -0.0,
             interface_normal: None,
+            interface_normal_field: None,
         },
         fullmag_ir::EnergyTermIR::BulkDmi { d: 0.0 },
     ]);
@@ -14585,6 +14592,7 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
         .push(fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 1.0e-3,
             interface_normal: None,
+            interface_normal_field: None,
         });
     let interfacial_dmi_plan = plan(&active_interfacial_dmi)
         .expect("C-2: Floquet airbox Schur lane must admit nonzero interfacial DMI");
@@ -18246,21 +18254,34 @@ fn fdm_bulk_dmi_rejects_open_boundaries_until_natural_boundary_is_qualified() {
 }
 
 #[test]
-fn fdm_interfacial_dmi_rejects_non_z_interface_normal_instead_of_ignoring_it() {
+fn fdm_interfacial_dmi_accepts_non_z_normal_in_fp64_and_rejects_in_cuda_fp32() {
     let mut ir = ProblemIR::bootstrap_example();
+    ir.backend_policy.execution_precision = ExecutionPrecision::Double;
     ir.energy_terms.push(EnergyTermIR::InterfacialDmi {
         d: 1.0e-3,
         interface_normal: Some([1.0, 0.0, 0.0]),
+        interface_normal_field: None,
     });
 
-    let error = plan(&ir).expect_err("FDM must not silently discard an unsupported iDMI normal");
+    let planned = plan(&ir).expect("FDM FP64 Bond-Moriya accepts arbitrary uniform normal");
+    let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    assert_eq!(fdm.dmi_interface_normal, Some([1.0, 0.0, 0.0]));
+
+    let mut ir_fp32 = ir.clone();
+    ir_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+    ir_fp32.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"requested_device": "gpu", "device": "gpu"}),
+    );
+    let err = plan(&ir_fp32).expect_err("forced FDM CUDA FP32 must reject non-+z iDMI normal");
     assert!(
-        error.reasons.iter().any(|reason| {
-            reason.contains("InterfacialDmi.interface_normal")
-                && reason.contains("+z interface normal")
-        }),
+        err.reasons
+            .iter()
+            .any(|reason| reason.contains("spatial_material_requires_fp64")),
         "unexpected planner errors: {:?}",
-        error.reasons
+        err.reasons
     );
 }
 
@@ -19378,6 +19399,7 @@ fn fem_planner_accepts_cpu_dmi_terms_and_nodal_d_fields_on_certified_mixed_p1() 
         fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 2.0e-3,
             interface_normal: None,
+            interface_normal_field: None,
         },
         fullmag_ir::EnergyTermIR::BulkDmi { d: 3.0e-3 },
     ]);
@@ -19409,6 +19431,7 @@ fn fem_planner_accepts_gpu_dmi_on_certified_mixed_p1() {
         fullmag_ir::EnergyTermIR::InterfacialDmi {
             d: 2.0e-3,
             interface_normal: None,
+            interface_normal_field: None,
         },
         fullmag_ir::EnergyTermIR::BulkDmi { d: 3.0e-3 },
     ]);
@@ -19757,6 +19780,7 @@ fn fem_planner_accepts_certified_pure_prism_p2_cpu_and_gpu_with_dmi_and_rebinds_
                 fullmag_ir::EnergyTermIR::InterfacialDmi {
                     d: 2.0e-3,
                     interface_normal: None,
+                    interface_normal_field: None,
                 },
                 fullmag_ir::EnergyTermIR::BulkDmi { d: 3.0e-3 },
             ]);
@@ -24910,4 +24934,201 @@ fn fem_eigen_heterogeneous_magnets_match_relax_material_fields() {
         eigen_plan.dmi_interface_normal,
         relax_plan.dmi_interface_normal
     );
+}
+
+#[test]
+fn curvilinear_spherical_shell_surface_normal_resolves_radial_anisotropy_and_dmi_in_fdm() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+    ir.geometry.entries = vec![GeometryEntryIR::Difference {
+        name: "shell".to_string(),
+        base: Box::new(GeometryEntryIR::Sphere {
+            name: "outer".to_string(),
+            radius: 10e-9,
+        }),
+        tool: Box::new(GeometryEntryIR::Sphere {
+            name: "inner".to_string(),
+            radius: 6e-9,
+        }),
+    }];
+    ir.regions[0].geometry = "shell".to_string();
+    ir.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
+        fdm: Some(fullmag_ir::FdmHintsIR {
+            cell: [2e-9, 2e-9, 2e-9],
+            default_cell: None,
+            per_magnet: None,
+            demag: None,
+            boundary_correction: Some("volume".to_string()),
+            boundary_phi_floor: Some(0.05),
+            boundary_delta_min: None,
+            projection_policy: None,
+        }),
+        fem: None,
+        hybrid: None,
+    });
+    ir.materials[0].uniaxial_anisotropy = Some(4.5e5);
+    ir.material_parameter_fields.push(MaterialParameterAssignmentIR {
+        assignment_id: "shell:object:anisotropy_axis".to_string(),
+        owner_object: ir.magnets[0].name.clone(),
+        region_id: None,
+        parameter: MaterialParameterNameIR::AnisotropyAxis,
+        value: MaterialParameterFieldIR::SurfaceNormal {
+            polarity: SurfaceNormalPolarityIR::Outward,
+            source: SurfaceNormalSourceIR::AnalyticSdf,
+            unit: None,
+        },
+        priority: 0,
+        conflict_policy: RegionConflictPolicyIR::Error,
+    });
+    ir.energy_terms.push(EnergyTermIR::InterfacialDmi {
+        d: 1.5e-3,
+        interface_normal: None,
+        interface_normal_field: Some(MaterialParameterFieldIR::SurfaceNormal {
+            polarity: SurfaceNormalPolarityIR::Outward,
+            source: SurfaceNormalSourceIR::Auto,
+            unit: None,
+        }),
+    });
+
+    let planned = plan(&ir).expect("hollow spherical shell with surface_normal PMA+iDMI must plan");
+    let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    let mask = fdm.active_mask.as_ref().expect("shell must have active_mask");
+    let anis = fdm
+        .material
+        .anisotropy_axis_field
+        .as_ref()
+        .expect("shell must resolve anisotropy_axis_field");
+    let dmi = fdm
+        .material
+        .dmi_vector_field
+        .as_ref()
+        .expect("shell must resolve dmi_vector_field");
+    let bg = fdm
+        .boundary_geometry
+        .as_ref()
+        .expect("spherical shell must resolve cut-cell boundary_geometry");
+
+    let [nx, ny, nz] = [
+        fdm.grid.cells[0] as usize,
+        fdm.grid.cells[1] as usize,
+        fdm.grid.cells[2] as usize,
+    ];
+    let mut checked_active = 0usize;
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let idx = ix + nx * (iy + ny * iz);
+                if !mask[idx] {
+                    assert_eq!(bg.face_link_xp[idx], 0.0);
+                    assert_eq!(bg.face_link_xm[idx], 0.0);
+                    continue;
+                }
+                checked_active += 1;
+                let x = fdm.origin_m[0] + (ix as f64 + 0.5) * fdm.cell_size[0];
+                let y = fdm.origin_m[1] + (iy as f64 + 0.5) * fdm.cell_size[1];
+                let z = fdm.origin_m[2] + (iz as f64 + 0.5) * fdm.cell_size[2];
+                let r = (x * x + y * y + z * z).sqrt();
+                let expected = [x / r, y / r, z / r];
+                for c in 0..3 {
+                    assert!(
+                        (anis[idx][c] - expected[c]).abs() < 1e-12,
+                        "radial PMA mismatch at cell ({ix},{iy},{iz})"
+                    );
+                    assert!(
+                        (dmi[idx][c] - 1.5e-3 * expected[c]).abs() < 1e-12,
+                        "radial iDMI vector mismatch at cell ({ix},{iy},{iz})"
+                    );
+                }
+            }
+        }
+    }
+    assert!(checked_active > 0, "shell must contain active cells");
+}
+
+#[test]
+fn curvilinear_solid_sphere_surface_normal_fails_closed_at_origin() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.geometry.entries = vec![GeometryEntryIR::Sphere {
+        name: "ball".to_string(),
+        radius: 5e-9,
+    }];
+    ir.regions[0].geometry = "ball".to_string();
+    // Odd cell count (5x5x5) places the center cell directly at (0, 0, 0).
+    ir.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
+        fdm: Some(fullmag_ir::FdmHintsIR {
+            cell: [2e-9, 2e-9, 2e-9],
+            default_cell: None,
+            per_magnet: None,
+            demag: None,
+            boundary_correction: None,
+            boundary_phi_floor: None,
+            boundary_delta_min: None,
+            projection_policy: None,
+        }),
+        fem: None,
+        hybrid: None,
+    });
+    ir.material_parameter_fields.push(MaterialParameterAssignmentIR {
+        assignment_id: "ball:object:anisotropy_axis".to_string(),
+        owner_object: ir.magnets[0].name.clone(),
+        region_id: None,
+        parameter: MaterialParameterNameIR::AnisotropyAxis,
+        value: MaterialParameterFieldIR::SurfaceNormal {
+            polarity: SurfaceNormalPolarityIR::Outward,
+            source: SurfaceNormalSourceIR::AnalyticSdf,
+            unit: None,
+        },
+        priority: 0,
+        conflict_policy: RegionConflictPolicyIR::Error,
+    });
+
+    let err = plan(&ir).expect_err("solid sphere containing origin must fail closed");
+    assert!(
+        err.reasons
+            .iter()
+            .any(|reason| reason.contains("degenerate_normal_field")),
+        "expected degenerate_normal_field, got {:?}",
+        err.reasons
+    );
+}
+
+#[test]
+fn curvilinear_vector_function_resolves_in_fdm_and_fem() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+    ir.materials[0].uniaxial_anisotropy = Some(1.0e5);
+    ir.material_parameter_fields.push(MaterialParameterAssignmentIR {
+        assignment_id: "vf:axis".to_string(),
+        owner_object: ir.magnets[0].name.clone(),
+        region_id: None,
+        parameter: MaterialParameterNameIR::AnisotropyAxis,
+        value: MaterialParameterFieldIR::VectorFunction {
+            function: FunctionIR {
+                expression_version: "field_expr.v1".to_string(),
+                name: None,
+                parameters: vec![],
+                locals: vec![],
+                outputs: vec!["1.0".to_string(), "0.0".to_string(), "1.0".to_string()],
+            },
+            frame: RegionFrameIR::Object,
+            unit: None,
+        },
+        priority: 0,
+        conflict_policy: RegionConflictPolicyIR::Error,
+    });
+    let planned = plan(&ir).expect("vector_function AnisotropyAxis must plan");
+    let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    let anis = fdm
+        .material
+        .anisotropy_axis_field
+        .as_ref()
+        .expect("tilted constant vector_function must populate anisotropy_axis_field");
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    assert!((anis[0][0] - inv_s2).abs() < 1e-12);
+    assert!(anis[0][1].abs() < 1e-12);
+    assert!((anis[0][2] - inv_s2).abs() < 1e-12);
 }

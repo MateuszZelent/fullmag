@@ -33,6 +33,18 @@ fn run_in_rayon_worker<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Cut-cell volume fraction and symmetric face apertures for conservative T0+ DMI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DmiCutCellGeometry {
+    pub volume_fraction: Vec<f64>,
+    pub face_link_xp: Vec<f64>,
+    pub face_link_xm: Vec<f64>,
+    pub face_link_yp: Vec<f64>,
+    pub face_link_ym: Vec<f64>,
+    pub face_link_zp: Vec<f64>,
+    pub face_link_zm: Vec<f64>,
+}
+
 #[derive(Debug)]
 pub struct ExchangeLlgProblem {
     pub grid: GridShape,
@@ -77,6 +89,13 @@ pub struct ExchangeLlgProblem {
     pub ku1_field: Option<Vec<f64>>,
     pub ku2_field: Option<Vec<f64>>,
     pub anisotropy_axis_field: Option<Vec<Vector3>>,
+    /// Uniform unit interface normal for interfacial DMI (defaults to `+z` when `None`).
+    pub dmi_interface_normal: Option<Vector3>,
+    /// Per-cell interfacial DMI vector field `d_i = D_i * n_hat_i` [J/m²].
+    /// Supersedes scalar `terms.interfacial_dmi` + `dmi_interface_normal` when set.
+    pub dmi_vector_field: Option<Vec<Vector3>>,
+    /// Optional cut-cell volume fraction and face apertures for conservative T0+ DMI.
+    pub dmi_cut_cell: Option<std::sync::Arc<DmiCutCellGeometry>>,
     /// Per-connection exchange coefficients (note 0104,
     /// `material-fdm-connection-coefficient`). `None` keeps the per-cell
     /// harmonic stencil built from `a_field`.
@@ -193,6 +212,9 @@ impl ExchangeLlgProblem {
             ku1_field: None,
             ku2_field: None,
             anisotropy_axis_field: None,
+            dmi_interface_normal: None,
+            dmi_vector_field: None,
+            dmi_cut_cell: None,
             exchange_faces: None,
             regional_field_drives: Vec::new(),
             slonczewski_time_expression: None,
@@ -1173,6 +1195,111 @@ impl ExchangeLlgProblem {
         Ok(self)
     }
 
+    /// Attach uniform interface normal and/or per-cell DMI vector field
+    /// `d_i = D_i * n_hat_i` [J/m²] for curvilinear Bond-Moriya interfacial DMI.
+    pub fn with_dmi_fields(
+        mut self,
+        dmi_interface_normal: Option<Vector3>,
+        dmi_vector_field: Option<Vec<Vector3>>,
+    ) -> Result<Self> {
+        let normalized_normal = if let Some(normal) = dmi_interface_normal {
+            if normal.iter().any(|v| !v.is_finite()) {
+                return Err(EngineError::new(
+                    "dmi_interface_normal contains non-finite components",
+                ));
+            }
+            let norm_val = crate::vector::norm(normal);
+            if norm_val <= 1.0e-12 {
+                return Err(EngineError::new(
+                    "degenerate_normal_field: dmi_interface_normal has near-zero norm",
+                ));
+            }
+            Some(crate::vector::scale(normal, 1.0 / norm_val))
+        } else {
+            None
+        };
+        if let Some(ref field) = dmi_vector_field {
+            let n = self.grid.cell_count();
+            if field.len() != n {
+                return Err(EngineError::new(format!(
+                    "dmi_vector_field length {} does not match grid cell count {}",
+                    field.len(),
+                    n
+                )));
+            }
+            if field
+                .iter()
+                .any(|v| v.iter().any(|component| !component.is_finite()))
+            {
+                return Err(EngineError::new(
+                    "dmi_vector_field contains non-finite components",
+                ));
+            }
+        }
+        self.dmi_interface_normal = normalized_normal;
+        self.dmi_vector_field = dmi_vector_field;
+        Ok(self)
+    }
+
+    /// Attach cut-cell volume fraction and face apertures for conservative T0+ DMI.
+    pub fn with_dmi_cut_cell_geometry(
+        mut self,
+        geometry: Option<DmiCutCellGeometry>,
+    ) -> Result<Self> {
+        if let Some(ref cc) = geometry {
+            let n = self.grid.cell_count();
+            for (name, buf) in [
+                ("volume_fraction", &cc.volume_fraction),
+                ("face_link_xp", &cc.face_link_xp),
+                ("face_link_xm", &cc.face_link_xm),
+                ("face_link_yp", &cc.face_link_yp),
+                ("face_link_ym", &cc.face_link_ym),
+                ("face_link_zp", &cc.face_link_zp),
+                ("face_link_zm", &cc.face_link_zm),
+            ] {
+                if buf.len() != n {
+                    return Err(EngineError::new(format!(
+                        "dmi_cut_cell.{name} length {} does not match grid cell count {n}",
+                        buf.len()
+                    )));
+                }
+                if buf.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0 + 1e-12) {
+                    return Err(EngineError::new(format!(
+                        "dmi_cut_cell.{name} contains out-of-range or non-finite values"
+                    )));
+                }
+            }
+        }
+        self.dmi_cut_cell = geometry.map(std::sync::Arc::new);
+        Ok(self)
+    }
+
+    #[inline]
+    pub fn has_interfacial_dmi(&self) -> bool {
+        self.dmi_vector_field.is_some()
+            || self.terms.interfacial_dmi.is_some_and(|d| d.abs() > 0.0)
+    }
+
+    #[inline]
+    pub fn uses_curvilinear_interfacial_dmi(&self) -> bool {
+        self.dmi_vector_field.is_some()
+            || self.dmi_cut_cell.is_some()
+            || self.dmi_interface_normal.is_some_and(|n| {
+                n[0].abs() > 1e-12 || n[1].abs() > 1e-12 || (n[2] - 1.0).abs() > 1e-12
+            })
+    }
+
+    #[inline]
+    pub fn interfacial_dmi_vector_at(&self, i: usize) -> Vector3 {
+        if let Some(field) = self.dmi_vector_field.as_ref() {
+            field[i]
+        } else {
+            let d = self.terms.interfacial_dmi.unwrap_or(0.0);
+            let n = self.dmi_interface_normal.unwrap_or([0.0, 0.0, 1.0]);
+            [d * n[0], d * n[1], d * n[2]]
+        }
+    }
+
     /// Attach the realized exchange operator. `Uniform` keeps the scalar
     /// stencil; `Faces` replaces the per-cell harmonic stencil.
     pub fn with_exchange_operator(mut self, operator: crate::ExchangeOperator) -> Result<Self> {
@@ -1340,6 +1467,9 @@ impl Clone for ExchangeLlgProblem {
             ku1_field: self.ku1_field.clone(),
             ku2_field: self.ku2_field.clone(),
             anisotropy_axis_field: self.anisotropy_axis_field.clone(),
+            dmi_interface_normal: self.dmi_interface_normal,
+            dmi_vector_field: self.dmi_vector_field.clone(),
+            dmi_cut_cell: self.dmi_cut_cell.clone(),
             exchange_faces: self.exchange_faces.clone(),
             regional_field_drives: self.regional_field_drives.clone(),
             slonczewski_time_expression: self.slonczewski_time_expression.clone(),

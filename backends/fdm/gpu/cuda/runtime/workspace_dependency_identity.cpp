@@ -99,6 +99,14 @@ bool context_build_workspace_dependency_identity_v1(
         append_double(material, ctx.gamma);
         append_u32(material, ctx.has_interfacial_dmi ? 1U : 0U);
         append_double(material, ctx.D_interfacial);
+        append_u32(material, ctx.has_curvilinear_dmi ? 1U : 0U);
+        for (double value : ctx.dmi_interface_normal) append_double(material, value);
+        if (!ctx.dmi_vec_host.empty()) {
+            append_double_array(
+                material,
+                ctx.dmi_vec_host.data(),
+                static_cast<uint64_t>(ctx.dmi_vec_host.size()));
+        }
         append_u32(material, ctx.has_rotated_interfacial_dmi ? 1U : 0U);
         append_double(material, ctx.D_rotated_interfacial);
         append_u32(material, ctx.has_bulk_dmi ? 1U : 0U);

@@ -1375,6 +1375,8 @@ struct ApiDocPart9;
         crate::schemas::authoring::MaterialParameterFieldResource,
         crate::schemas::authoring::MaterialParameterFieldListResource,
         crate::schemas::authoring::MaterialParameterFieldDataSummaryResource,
+        fullmag_authoring::SceneSurfaceNormalPolarity,
+        fullmag_authoring::SceneSurfaceNormalSource,
         crate::schemas::authoring::MaterialParameterFieldDataListResource,
         crate::schemas::authoring::MaterialParameterFieldDataResource,
         crate::schemas::authoring::CouplingEndpointResolutionResource,

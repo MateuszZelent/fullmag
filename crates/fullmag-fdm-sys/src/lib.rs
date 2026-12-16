@@ -29,6 +29,9 @@ pub const FULLMAG_FDM_PIEZOELECTRIC_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1: u64 = 1_u64 << 4;
 pub const FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1: u64 = 1_u64 << 5;
 pub const FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1: u64 = 1_u64 << 6;
+pub const FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1: u64 = 1_u64 << 7;
+pub const FULLMAG_FDM_CURVILINEAR_DMI_ABI_V1: u32 = 1;
+pub const FULLMAG_FDM_MULTILAYER_CURVILINEAR_DMI_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1: u32 = 1;
@@ -423,6 +426,39 @@ pub struct fullmag_fdm_multilayer_spatial_material_fields_desc_v1 {
     pub abi_version: u32,
     pub struct_size: u32,
     pub layers: *const fullmag_fdm_layer_spatial_material_v1,
+    pub entry_count: u32,
+    pub reserved0: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_curvilinear_dmi_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub has_uniform_normal: u32,
+    pub reserved0: u32,
+    pub uniform_normal_xyz: [f64; 3],
+    pub dmi_vector_xyz: *const f64,
+    pub dmi_vector_len: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_layer_curvilinear_dmi_v1 {
+    pub layer_index: u32,
+    pub has_uniform_normal: u32,
+    pub cell_count: u64,
+    pub uniform_normal_xyz: [f64; 3],
+    pub dmi_vector_xyz: *const f64,
+    pub dmi_vector_len: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_multilayer_curvilinear_dmi_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub layers: *const fullmag_fdm_layer_curvilinear_dmi_v1,
     pub entry_count: u32,
     pub reserved0: u32,
 }
@@ -2562,6 +2598,16 @@ extern "C" {
     pub fn fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
         handle: *mut fullmag_fdm_backend,
         descriptor: *const fullmag_fdm_multilayer_spatial_material_fields_desc_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_curvilinear_dmi_v1(
+        handle: *mut fullmag_fdm_backend,
+        descriptor: *const fullmag_fdm_curvilinear_dmi_desc_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_multilayer_curvilinear_dmi_v1(
+        handle: *mut fullmag_fdm_backend,
+        descriptor: *const fullmag_fdm_multilayer_curvilinear_dmi_desc_v1,
     ) -> i32;
 
     pub fn fullmag_fdm_backend_set_multilayer_thermal_v1(
@@ -5766,6 +5812,32 @@ mod tests {
             *mut fullmag_fdm_backend,
             *const fullmag_fdm_multilayer_spatial_material_fields_desc_v1,
         ) -> i32 = fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1;
+    }
+
+    #[test]
+    fn curvilinear_dmi_abi_v1_layouts_match_c() {
+        assert_eq!(FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1, 1_u64 << 7);
+        assert_eq!(FULLMAG_FDM_CURVILINEAR_DMI_ABI_V1, 1);
+        assert_eq!(FULLMAG_FDM_MULTILAYER_CURVILINEAR_DMI_ABI_V1, 1);
+        assert_eq!(size_of::<fullmag_fdm_curvilinear_dmi_desc_v1>(), 56);
+        assert_eq!(align_of::<fullmag_fdm_curvilinear_dmi_desc_v1>(), 8);
+        assert_eq!(offset_of!(fullmag_fdm_curvilinear_dmi_desc_v1, uniform_normal_xyz), 16);
+        assert_eq!(offset_of!(fullmag_fdm_curvilinear_dmi_desc_v1, dmi_vector_xyz), 40);
+        assert_eq!(offset_of!(fullmag_fdm_curvilinear_dmi_desc_v1, dmi_vector_len), 48);
+        assert_eq!(size_of::<fullmag_fdm_layer_curvilinear_dmi_v1>(), 56);
+        assert_eq!(align_of::<fullmag_fdm_layer_curvilinear_dmi_v1>(), 8);
+        assert_eq!(offset_of!(fullmag_fdm_layer_curvilinear_dmi_v1, uniform_normal_xyz), 16);
+        assert_eq!(offset_of!(fullmag_fdm_layer_curvilinear_dmi_v1, dmi_vector_xyz), 40);
+        assert_eq!(size_of::<fullmag_fdm_multilayer_curvilinear_dmi_desc_v1>(), 24);
+        assert_eq!(align_of::<fullmag_fdm_multilayer_curvilinear_dmi_desc_v1>(), 8);
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_curvilinear_dmi_desc_v1,
+        ) -> i32 = fullmag_fdm_backend_set_curvilinear_dmi_v1;
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_multilayer_curvilinear_dmi_desc_v1,
+        ) -> i32 = fullmag_fdm_backend_set_multilayer_curvilinear_dmi_v1;
     }
 
     #[test]

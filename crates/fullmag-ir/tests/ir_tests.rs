@@ -7322,14 +7322,17 @@ fn validation_rejects_invalid_dmi_energy_terms() {
         EnergyTermIR::InterfacialDmi {
             d: f64::NAN,
             interface_normal: Some([0.0, 0.0, 1.0]),
+            interface_normal_field: None,
         },
         EnergyTermIR::InterfacialDmi {
             d: 1.0e-3,
             interface_normal: Some([0.0, f64::INFINITY, 0.0]),
+            interface_normal_field: None,
         },
         EnergyTermIR::InterfacialDmi {
             d: 1.0e-3,
             interface_normal: Some([0.0, 0.0, 0.0]),
+            interface_normal_field: None,
         },
         EnergyTermIR::BulkDmi { d: f64::INFINITY },
     ];

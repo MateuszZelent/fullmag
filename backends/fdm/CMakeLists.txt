@@ -551,6 +551,31 @@ if(FULLMAG_ENABLE_CUDA)
         ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
     )
 
+    add_executable(curvilinear_dmi_cuda_runtime
+        tests/curvilinear_dmi_cuda_runtime.cpp
+    )
+    target_include_directories(curvilinear_dmi_cuda_runtime PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(curvilinear_dmi_cuda_runtime PRIVATE
+        fullmag_fdm
+        CUDA::cudart
+    )
+    set_target_properties(curvilinear_dmi_cuda_runtime PROPERTIES
+        BUILD_RPATH "$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(curvilinear_dmi_cuda_runtime PRIVATE
+            -Wall -Wextra -Wpedantic -Werror
+        )
+    endif()
+    add_test(NAME fdm_curvilinear_dmi_cuda_runtime
+             COMMAND curvilinear_dmi_cuda_runtime)
+    set_tests_properties(fdm_curvilinear_dmi_cuda_runtime PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+
     add_executable(mtj_m3_3b_multilayer_thermal_cuda_contract
         tests/mtj_m3_3b_multilayer_thermal_cuda_contract.cpp
     )

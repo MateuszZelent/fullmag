@@ -164,6 +164,7 @@ try:
         _finite_number,
         _magnet_dmi,
         _magnet_interfacial_dmi_normal,
+        _magnet_interfacial_dmi_normal_field,
         _normalize_mapping,
         _normalize_unit_vec3,
         _number_or_none,
@@ -706,12 +707,18 @@ def _render_geometry_and_materials(
         dmi = _magnet_dmi(problem, magnet, "Dind", InterfacialDMI)
         if dmi is not None:
             lines.append(f"{var_name}.Dind = {_py_float_roundtrip(dmi)}")
-            dmi_normal = _magnet_interfacial_dmi_normal(problem)
-            if dmi_normal is not None and not _is_default_z_normal(dmi_normal):
+            dmi_normal_field = _magnet_interfacial_dmi_normal_field(problem)
+            if dmi_normal_field is not None:
                 lines.append(
-                    f"{var_name}.dmi_interface_normal = ({_py_float_roundtrip(dmi_normal[0])}, "
-                    f"{_py_float_roundtrip(dmi_normal[1])}, {_py_float_roundtrip(dmi_normal[2])})"
+                    f"{var_name}.dmi_interface_normal = {_render_material_parameter_field_expr(dmi_normal_field)}"
                 )
+            else:
+                dmi_normal = _magnet_interfacial_dmi_normal(problem)
+                if dmi_normal is not None and not _is_default_z_normal(dmi_normal):
+                    lines.append(
+                        f"{var_name}.dmi_interface_normal = ({_py_float_roundtrip(dmi_normal[0])}, "
+                        f"{_py_float_roundtrip(dmi_normal[1])}, {_py_float_roundtrip(dmi_normal[2])})"
+                    )
         bulk_dmi = _magnet_dmi(problem, magnet, "Dbulk", BulkDMI)
         if bulk_dmi is not None:
             lines.append(f"{var_name}.Dbulk = {_py_float_roundtrip(bulk_dmi)}")
@@ -831,6 +838,11 @@ def _render_region_owned_authoring(
             ):
                 lines.append(f"{magnet_var}.alpha = {field_expr}")
                 continue
+            if _is_object_anisotropy_axis_field(
+                assignment.to_ir(), magnet_name=magnet.name
+            ):
+                lines.append(f"{magnet_var}.anisU = {field_expr}")
+                continue
             kwargs = [
                 _py_repr(assignment.parameter),
                 field_expr,
@@ -872,6 +884,21 @@ def _is_object_alpha_function(assignment: Mapping[str, object], *, magnet_name: 
         and payload.get("kind") == "function"
         and str(assignment.get("parameter")).lower() == "alpha"
         and assignment.get("assignment_id") == f"{magnet_name}:object:alpha"
+        and assignment.get("region_id") is None
+        and not assignment.get("priority")
+        and assignment.get("conflict_policy", "error") == "error"
+    )
+
+
+def _is_object_anisotropy_axis_field(assignment: Mapping[str, object], *, magnet_name: str) -> bool:
+    """Whole-object anisotropy axis field set via ``body.anisU = fm.fields.<kind>(...)``."""
+    value = assignment.get("value")
+    payload = value.to_ir() if hasattr(value, "to_ir") else value
+    return (
+        isinstance(payload, Mapping)
+        and payload.get("kind") in {"surface_normal", "vector_function", "sampled", "constant"}
+        and str(assignment.get("parameter")).lower() in {"anisotropy_axis", "anisotropyaxis", "anisu"}
+        and assignment.get("assignment_id") == f"{magnet_name}:object:anisotropy_axis"
         and assignment.get("region_id") is None
         and not assignment.get("priority")
         and assignment.get("conflict_policy", "error") == "error"
@@ -980,11 +1007,22 @@ def _render_region_owned_authoring_from_override(
         object_id = str(g.get("object_id") or g.get("id") or magnet_name)
         raw_assignments = g.get("material_parameter_fields")
         assignments = raw_assignments if isinstance(raw_assignments, list) else []
+        uniaxial_override = _physics_stack_uniaxial_params(
+            g.get("physics_stack") if isinstance(g.get("physics_stack"), list) else []
+        )
+        emitted_axis_field_in_stack = bool(
+            uniaxial_override is not None
+            and isinstance(uniaxial_override.get("axis_field"), Mapping)
+        )
         for raw_assignment in assignments:
             assignment = _normalize_mapping(raw_assignment)
             field_expr = _render_material_parameter_field_expr(assignment.get("value"), functions)
             if _is_object_alpha_function(assignment, magnet_name=magnet_name):
                 lines.append(f"{magnet_var}.alpha = {field_expr}")
+                continue
+            if _is_object_anisotropy_axis_field(assignment, magnet_name=magnet_name):
+                if not emitted_axis_field_in_stack:
+                    lines.append(f"{magnet_var}.anisU = {field_expr}")
                 continue
             kwargs = [
                 _py_repr(str(assignment.get("parameter"))),
@@ -1197,6 +1235,42 @@ def _render_material_parameter_field_expr(
         if isinstance(raw_values, (list, tuple)):
             kwargs.append(f"values=[{', '.join(_py_float_roundtrip(float(v)) for v in raw_values)}]")
         return f"fm.fields.sampled({', '.join(kwargs)})"
+    if kind == "surface_normal":
+        kwargs = []
+        polarity = str(payload.get("polarity") or "outward")
+        source = str(payload.get("source") or "auto")
+        if polarity != "outward":
+            kwargs.append(f"polarity={_py_repr(polarity)}")
+        if source != "auto":
+            kwargs.append(f"source={_py_repr(source)}")
+        unit = payload.get("unit")
+        if unit is not None:
+            kwargs.append(f"unit={_py_repr(str(unit))}")
+        return f"fm.fields.surface_normal({', '.join(kwargs)})"
+    if kind == "vector_function":
+        fn = _normalize_mapping(payload.get("function"))
+        outputs = list(fn.get("outputs") or ())
+        if len(outputs) != 3:
+            raise ValueError("vector_function material field requires 3 outputs")
+        if fn.get("name") is None and not fn.get("locals"):
+            tuple_expr = f"({_py_repr(str(outputs[0]))}, {_py_repr(str(outputs[1]))}, {_py_repr(str(outputs[2]))})"
+            arguments = [tuple_expr]
+        elif functions is not None:
+            arguments = [functions.vector_def_name(fn)]
+        else:
+            tuple_expr = f"({_py_repr(str(outputs[0]))}, {_py_repr(str(outputs[1]))}, {_py_repr(str(outputs[2]))})"
+            arguments = [tuple_expr]
+        arguments.extend(
+            f"{item['name']}={_py_float_roundtrip(float(item['value']))}"
+            for item in fn.get("parameters") or []
+        )
+        frame = payload.get("frame")
+        if frame not in (None, "object"):
+            arguments.append(f"frame={_py_repr(str(frame))}")
+        unit = payload.get("unit")
+        if unit is not None:
+            arguments.append(f"unit={_py_repr(str(unit))}")
+        return f"fm.fields.vector_function({', '.join(arguments)})"
     raise ValueError(f"unsupported material parameter field kind {kind!r}")
 
 
@@ -1251,6 +1325,23 @@ class _FieldFunctionRenderer:
             name = _unique_identifier(str(function.get("name") or "material_field"), self._taken)
             self._defs[body_key] = name
             self.def_lines.extend(_render_mask_function_def("field", name, function))
+            self.def_lines.extend(["", ""])
+        return name
+
+    def vector_def_name(self, function: Mapping[str, object]) -> str:
+        body_key = json.dumps(
+            {"kind": "vector_field"}
+            | {key: function.get(key) for key in ("name", "locals", "outputs")}
+            | {"parameters": [item["name"] for item in function.get("parameters") or []]},
+            sort_keys=True,
+        )
+        name = self._defs.get(body_key)
+        if name is None:
+            name = _unique_identifier(
+                str(function.get("name") or "vector_material_field"), self._taken
+            )
+            self._defs[body_key] = name
+            self.def_lines.extend(_render_mask_function_def("mask", name, function))
             self.def_lines.extend(["", ""])
         return name
 
@@ -1387,12 +1478,18 @@ def _render_geometries_from_override(
         dmi = dmi_selection["dind"]
         if dmi is not None:
             lines.append(f"{var_name}.Dind = {_py_float_roundtrip(dmi)}")  # type: ignore[arg-type]
-            dmi_normal = dmi_selection["dmi_interface_normal"]
-            if dmi_normal is not None:
+            dmi_normal_field = dmi_selection.get("dmi_interface_normal_field")
+            if isinstance(dmi_normal_field, Mapping):
                 lines.append(
-                    f"{var_name}.dmi_interface_normal = ({_py_float_roundtrip(dmi_normal[0])}, "  # type: ignore[index]
-                    f"{_py_float_roundtrip(dmi_normal[1])}, {_py_float_roundtrip(dmi_normal[2])})"  # type: ignore[index]
+                    f"{var_name}.dmi_interface_normal = {_render_material_parameter_field_expr(dmi_normal_field)}"
                 )
+            else:
+                dmi_normal = dmi_selection["dmi_interface_normal"]
+                if dmi_normal is not None:
+                    lines.append(
+                        f"{var_name}.dmi_interface_normal = ({_py_float_roundtrip(dmi_normal[0])}, "  # type: ignore[index]
+                        f"{_py_float_roundtrip(dmi_normal[1])}, {_py_float_roundtrip(dmi_normal[2])})"  # type: ignore[index]
+                    )
         bulk_dmi = dmi_selection["dbulk"]
         if bulk_dmi is not None:
             lines.append(f"{var_name}.Dbulk = {_py_float_roundtrip(bulk_dmi)}")  # type: ignore[arg-type]
@@ -1403,13 +1500,19 @@ def _render_geometries_from_override(
             lines.append(f"{var_name}.Ku1 = {_py_float_roundtrip(ku1_val)}")  # type: ignore[arg-type]
             if ku2_val != 0.0:
                 lines.append(f"{var_name}.Ku2 = {_py_float_roundtrip(ku2_val)}")  # type: ignore[arg-type]
-            axis = uniaxial["axis"]  # type: ignore[index]
-            axis0 = axis[0]  # type: ignore[index]
-            axis1 = axis[1]  # type: ignore[index]
-            axis2 = axis[2]  # type: ignore[index]
-            lines.append(
-                f"{var_name}.anisU = ({_py_float_roundtrip(axis0)}, {_py_float_roundtrip(axis1)}, {_py_float_roundtrip(axis2)})"
-            )
+            axis_field = uniaxial.get("axis_field")
+            if isinstance(axis_field, Mapping):
+                lines.append(
+                    f"{var_name}.anisU = {_render_material_parameter_field_expr(axis_field)}"
+                )
+            else:
+                axis = uniaxial["axis"]  # type: ignore[index]
+                axis0 = axis[0]  # type: ignore[index]
+                axis1 = axis[1]  # type: ignore[index]
+                axis2 = axis[2]  # type: ignore[index]
+                lines.append(
+                    f"{var_name}.anisU = ({_py_float_roundtrip(axis0)}, {_py_float_roundtrip(axis1)}, {_py_float_roundtrip(axis2)})"
+                )
         cubic = _physics_stack_cubic_params(physics_stack)
         if cubic is not None:
             kc1_val = cubic["kc1"]  # type: ignore[index]
@@ -1640,6 +1743,21 @@ def _physics_stack_dmi_interface_normal(
     return None
 
 
+def _physics_stack_dmi_interface_normal_field(
+    stack: list[dict[str, object]],
+) -> dict[str, object] | None:
+    for entry in stack:
+        if entry.get("kind") != "interfacial_dmi":
+            continue
+        if not bool(entry.get("enabled", True)):
+            return None
+        params = entry.get("params") if isinstance(entry.get("params"), dict) else {}  # type: ignore[assignment]
+        raw_field = params.get("interface_normal_field")
+        if isinstance(raw_field, Mapping) and "kind" in raw_field:
+            return dict(raw_field)
+    return None
+
+
 def _physics_stack_bulk_dmi_value(stack: list[dict[str, object]]) -> float | None:
     for entry in stack:
         if entry.get("kind") != "bulk_dmi":
@@ -1663,10 +1781,17 @@ def _physics_stack_uniaxial_params(
         ku1 = _number_or_none(params.get("ku1"))
         ku2 = _number_or_none(params.get("ku2"))
         axis = _normalize_vec3(params.get("axis"), fallback=(0.0, 0.0, 1.0))
+        raw_axis_field = params.get("axis_field")
+        axis_field = (
+            dict(raw_axis_field)
+            if isinstance(raw_axis_field, Mapping) and "kind" in raw_axis_field
+            else None
+        )
         return {
             "ku1": ku1 if ku1 is not None else 0.0,
             "ku2": ku2 if ku2 is not None else 0.0,
             "axis": axis,
+            "axis_field": axis_field,
         }
     return None
 
@@ -1793,18 +1918,22 @@ def _resolve_geometry_dmi_selection(
     dind = _physics_stack_dmi_value(normalized_stack)
     dbulk = _physics_stack_bulk_dmi_value(normalized_stack)
     dmi_normal: tuple[float, float, float] | None = None
+    dmi_normal_field: dict[str, object] | None = None
     if dind is not None:
-        stack_normal = _physics_stack_dmi_interface_normal(normalized_stack)
-        if stack_normal is not None and not _is_default_z_normal(stack_normal):
-            dmi_normal = (float(stack_normal[0]), float(stack_normal[1]), float(stack_normal[2]))
-        else:
-            mat_normal = _scene_float_sequence(mat.get("dmi_interface_normal"), count=3)
-            if mat_normal is not None and not _is_default_z_normal(mat_normal):
-                dmi_normal = (float(mat_normal[0]), float(mat_normal[1]), float(mat_normal[2]))
+        dmi_normal_field = _physics_stack_dmi_interface_normal_field(normalized_stack)
+        if dmi_normal_field is None:
+            stack_normal = _physics_stack_dmi_interface_normal(normalized_stack)
+            if stack_normal is not None and not _is_default_z_normal(stack_normal):
+                dmi_normal = (float(stack_normal[0]), float(stack_normal[1]), float(stack_normal[2]))
+            else:
+                mat_normal = _scene_float_sequence(mat.get("dmi_interface_normal"), count=3)
+                if mat_normal is not None and not _is_default_z_normal(mat_normal):
+                    dmi_normal = (float(mat_normal[0]), float(mat_normal[1]), float(mat_normal[2]))
     return {
         "physics_stack": normalized_stack,
         "dind": dind,
         "dmi_interface_normal": dmi_normal,
+        "dmi_interface_normal_field": dmi_normal_field,
         "dbulk": dbulk,
     }
 
@@ -3676,12 +3805,12 @@ def emit_geometry_materials(
                         ),
                     )
                 )
-            dmi_normal = dmi_selection["dmi_interface_normal"]
-            if dmi_normal is not None:
+            dmi_normal_field = dmi_selection.get("dmi_interface_normal_field")
+            if isinstance(dmi_normal_field, Mapping):
                 statements.append(
                     AssignStmt(
                         target=f"{var_name}.dmi_interface_normal",
-                        value=tuple(dmi_normal),  # type: ignore[arg-type]
+                        value=RawExpr(_render_material_parameter_field_expr(dmi_normal_field)),
                         meta=StatementMeta(
                             domain="geometry_materials",
                             entity_id=obj_id,
@@ -3690,6 +3819,21 @@ def emit_geometry_materials(
                         ),
                     )
                 )
+            else:
+                dmi_normal = dmi_selection["dmi_interface_normal"]
+                if dmi_normal is not None:
+                    statements.append(
+                        AssignStmt(
+                            target=f"{var_name}.dmi_interface_normal",
+                            value=tuple(dmi_normal),  # type: ignore[arg-type]
+                            meta=StatementMeta(
+                                domain="geometry_materials",
+                                entity_id=obj_id,
+                                field_path="material.dmi_interface_normal",
+                                surface=surface,
+                            ),
+                        )
+                    )
 
             uniaxial = _physics_stack_uniaxial_params(normalized_stack)
             if uniaxial is not None:
@@ -3720,10 +3864,17 @@ def emit_geometry_materials(
                         )
                     )
                 if "anisU" not in emitted_mat_attrs:
+                    axis_field = uniaxial.get("axis_field")
+                    if isinstance(axis_field, Mapping):
+                        anis_u_value: object = RawExpr(
+                            _render_material_parameter_field_expr(axis_field)
+                        )
+                    else:
+                        anis_u_value = tuple(uniaxial["axis"])  # type: ignore[arg-type]
                     statements.append(
                         AssignStmt(
                             target=f"{var_name}.anisU",
-                            value=tuple(uniaxial["axis"]),
+                            value=anis_u_value,
                             meta=StatementMeta(
                                 domain="geometry_materials",
                                 entity_id=obj_id,

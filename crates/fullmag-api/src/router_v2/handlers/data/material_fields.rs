@@ -299,6 +299,8 @@ fn material_field_metadata(
         fullmag_authoring::SceneMaterialParameterField::Radial { unit, .. } => unit.clone(),
         fullmag_authoring::SceneMaterialParameterField::Sampled { unit, .. } => Some(unit.clone()),
         fullmag_authoring::SceneMaterialParameterField::Function { unit, .. } => unit.clone(),
+        fullmag_authoring::SceneMaterialParameterField::SurfaceNormal { unit, .. } => unit.clone(),
+        fullmag_authoring::SceneMaterialParameterField::VectorFunction { unit, .. } => unit.clone(),
     };
     let frame = match field {
         fullmag_authoring::SceneMaterialParameterField::Linear { frame, .. } => Some(
@@ -309,7 +311,8 @@ fn material_field_metadata(
                 .to_string(),
         ),
         fullmag_authoring::SceneMaterialParameterField::Radial { frame, .. }
-        | fullmag_authoring::SceneMaterialParameterField::Function { frame, .. } => Some(
+        | fullmag_authoring::SceneMaterialParameterField::Function { frame, .. }
+        | fullmag_authoring::SceneMaterialParameterField::VectorFunction { frame, .. } => Some(
             serde_json::to_value(frame)
                 .unwrap()
                 .as_str()

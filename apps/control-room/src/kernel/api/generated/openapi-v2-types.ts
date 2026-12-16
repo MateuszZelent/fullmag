@@ -23223,9 +23223,21 @@ export interface components {
             /** @enum {string} */
             kind: "function";
             unit?: string | null;
+        } | {
+            /** @enum {string} */
+            kind: "surface_normal";
+            polarity?: components["schemas"]["SceneSurfaceNormalPolarity"];
+            source?: components["schemas"]["SceneSurfaceNormalSource"];
+            unit?: string | null;
+        } | {
+            frame?: components["schemas"]["SceneRegionFrame"];
+            function: Record<string, unknown>;
+            /** @enum {string} */
+            kind: "vector_function";
+            unit?: string | null;
         };
         /** @enum {string} */
-        SceneMaterialParameterName: "ms" | "aex" | "alpha" | "ku1" | "ku2" | "anisotropy_axis" | "kc1" | "kc2" | "kc3" | "dind" | "dbulk";
+        SceneMaterialParameterName: "ms" | "aex" | "alpha" | "ku1" | "ku2" | "anisotropy_axis" | "kc1" | "kc2" | "kc3" | "dind" | "dbulk" | "dmi_interface_normal";
         SceneMaterialParameterValue: number | number[];
         SceneMaterialReference: {
             citation?: string | null;
@@ -23814,6 +23826,10 @@ export interface components {
             /** Format: double */
             offset_m: number;
         };
+        /** @enum {string} */
+        SceneSurfaceNormalPolarity: "outward" | "inward";
+        /** @enum {string} */
+        SceneSurfaceNormalSource: "auto" | "analytic_sdf" | "cad_brep" | "mesh_harmonic";
         SceneSurfaceRef: {
             object_id: string;
             orientation: number[];
