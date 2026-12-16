@@ -122,15 +122,53 @@ async fn absorbing_boundary_build_mesh_and_patch_publish_fem_nodes_without_solve
         identity["topology_fingerprint_v3"].as_str().unwrap(),
         ordered_mesh.mixed_topology_fingerprint_v3().unwrap(),
     );
-    assert_eq!(identity["node_order_sha256"].as_str().unwrap().len(), 64);
+    // Independently construct the v1 byte preimage from the real producer's
+    // coordinates. A constant digest would pass a width-only assertion.
+    let mut order_preimage = b"fullmag.native_geometry_mesh.node_order.v1\0".to_vec();
+    order_preimage.extend_from_slice(&(ordered_mesh.nodes.len() as u64).to_le_bytes());
+    for coordinate in ordered_mesh.nodes.iter().flatten() {
+        order_preimage.extend_from_slice(&coordinate.to_bits().to_le_bytes());
+    }
+    assert_eq!(
+        identity["node_order_sha256"].as_str().unwrap(),
+        fullmag_application::study_artifact_content_sha256(&order_preimage),
+    );
 
+    // Keep the physical mesh unchanged but put its vertices in reverse
+    // order, rewriting every node index. Give the reference the new valid
+    // CAS digest and topology fingerprint, but retain the old ordered-node
+    // digest. Reload must still reject this genuine carrier permutation.
+    let mut reordered = asset.clone();
+    let remapped_mesh = reordered.mesh.as_mut().unwrap();
+    let last_node = u32::try_from(remapped_mesh.nodes.len() - 1).unwrap();
+    assert_ne!(remapped_mesh.nodes.first(), remapped_mesh.nodes.last());
+    remapped_mesh.nodes.reverse();
+    for index in &mut remapped_mesh.cells.nodes {
+        *index = last_node - *index;
+    }
+    for index in &mut remapped_mesh.facets.nodes {
+        *index = last_node - *index;
+    }
+    for pair in &mut remapped_mesh.periodic_node_pairs {
+        pair.node_a = last_node - pair.node_a;
+        pair.node_b = last_node - pair.node_b;
+    }
+    let reordered_topology = remapped_mesh.mixed_topology_fingerprint_v3().unwrap();
+    reordered.validate().unwrap();
+    let reordered_bytes = serde_json::to_vec(&reordered).unwrap();
+    let reordered_sha = store.cas().put(&reordered_bytes).unwrap();
+    assert_ne!(reordered_sha.as_str(), provenance["asset_sha256"].as_str().unwrap());
     let mut tampered = selected.clone();
-    tampered.mesh_workspace.as_mut().unwrap()[mesh_build::GEOMETRY_REUSE_KEY]
-        ["native_mesh_identity"]["node_order_sha256"] = json!("0".repeat(64));
+    let tampered_doc =
+        &mut tampered.mesh_workspace.as_mut().unwrap()[mesh_build::GEOMETRY_REUSE_KEY];
+    tampered_doc["asset_sha256"] = json!(reordered_sha);
+    tampered_doc["byte_count"] = json!(reordered_bytes.len());
+    tampered_doc["native_mesh_identity"]["topology_fingerprint_v3"] =
+        json!(reordered_topology);
     let tampered_reference = mesh_build::geometry_reuse_reference(&tampered, &context).unwrap();
     assert!(
         mesh_build::load_geometry_reuse_asset(&store, &scene, &tampered_reference).is_err(),
-        "a valid CAS digest must not excuse a mismatched ordered mesh identity"
+        "a valid CAS/topology digest must not excuse a different node order"
     );
 
     assert!(asset.object_region_markers.is_empty());
