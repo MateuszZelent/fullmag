@@ -69,6 +69,16 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertTrue((lib / "libcudart_static.a").is_file())
         self.assertFalse((lib / "libcublas_static.a").exists())
 
+    def test_windows_mfem_uses_the_portable_integer_log(self):
+        header = self.work / "reducers.hpp"
+        stub = "#elif defined(_MSC_VER)\n      return sizeof(unsigned) * 8 - __lzclz(N);\n#else\n"
+        header.write_bytes((stub + "      int res = 0;\n").replace("\n", "\r\n").encode())
+        patch = self.native["select_portable_mfem_reducer"]
+        patch(header)
+        self.assertEqual(header.read_bytes(), b"#else\r\n      int res = 0;\r\n")
+        with self.assertRaisesRegex(ValueError, "MFEM"):
+            patch(header)
+
     def test_native_build_requires_both_cuda_backends(self):
         flags = self.native["fullmag_flags"](self.work)
         self.assertIn("-DFULLMAG_USE_MFEM_STACK=ON", flags)

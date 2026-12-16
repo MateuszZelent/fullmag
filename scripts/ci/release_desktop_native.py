@@ -139,9 +139,26 @@ def configure(work, src, dest, flags, env):
     subprocess.run([*args, *flags], env=env, check=True)
 
 
+def select_portable_mfem_reducer(header):
+    # v4.10 spells the MSVC bit-count intrinsic __lzclz. Use the existing
+    # portable branch for this host-only block-size calculation on Windows.
+    original = header.read_bytes()
+    newline = b"\r\n" if b"\r\n" in original else b"\n"
+    branch = newline.join((
+        b"#elif defined(_MSC_VER)",
+        b"      return sizeof(unsigned) * 8 - __lzclz(N);",
+        b"#else",
+    ))
+    if original.count(branch) != 1:
+        raise ValueError("Unexpected MFEM reducer source")
+    header.write_bytes(original.replace(branch, b"#else"))
+
+
 def build_mfem(work, src):
     if subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip() != MFEM_REF:
         raise ValueError("Unexpected MFEM source revision")
+    if WINDOWS:
+        select_portable_mfem_reducer(src / "general/reducers.hpp")
     build = work / "mfem-build"
     env = cmake_env(work)
     configure(work, src, build, [
