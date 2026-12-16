@@ -69,7 +69,7 @@ fn add_initial_state_warnings(
     warnings: &mut Vec<String>,
     max_effective_field_amplitude: Option<f64>,
     max_rhs_amplitude: Option<f64>,
-    exchange_enabled: bool,
+    exchange_can_be_sole_term: bool,
     demag_enabled: bool,
     external_field: Option<[f64; 3]>,
     damping: f64,
@@ -86,7 +86,7 @@ fn add_initial_state_warnings(
         );
     }
 
-    if exchange_enabled && !demag_enabled && !has_external_field && uniform_initial_state {
+    if exchange_can_be_sole_term && !demag_enabled && !has_external_field && uniform_initial_state {
         warnings.push(
             "Demag and external field are both disabled while the initial magnetization is uniform. In this exchange-only configuration H_eff is zero, so the solver should remain static until the state is perturbed.".to_string(),
         );
@@ -114,7 +114,7 @@ fn diagnose_initial_state(
     boundary_face_count: Option<usize>,
     max_effective_field_amplitude: Option<f64>,
     max_rhs_amplitude: Option<f64>,
-    exchange_enabled: bool,
+    exchange_can_be_sole_term: bool,
     demag_enabled: bool,
     external_field: Option<[f64; 3]>,
     damping: f64,
@@ -134,7 +134,7 @@ fn diagnose_initial_state(
         &mut diagnostic.warnings,
         diagnostic.max_effective_field_amplitude,
         diagnostic.max_rhs_amplitude,
-        exchange_enabled,
+        exchange_can_be_sole_term,
         demag_enabled,
         external_field,
         damping,
@@ -151,7 +151,31 @@ fn diagnose_initial_state(
     Ok(diagnostic)
 }
 
+fn fdm_needs_strain(plan: &FdmPlanIR) -> bool {
+    plan.elastodynamics.is_some()
+        || plan.mel_uniform_strain.is_some()
+        || plan.mel_b1.is_some()
+        || plan.mel_b2.is_some()
+}
+
 pub(crate) fn diagnose_initial_fdm_plan(plan: &FdmPlanIR) -> Result<InitialStateDiagnostic> {
+    // This preflight has no initialized mechanical state. A partial H_eff
+    // cannot establish either zero torque or exchange-only equilibrium.
+    if fdm_needs_strain(plan) {
+        return diagnose_initial_state(
+            plan.initial_magnetization.len(),
+            None,
+            None,
+            None,
+            false,
+            plan.enable_demag,
+            plan.external_field,
+            plan.material.damping,
+            plan.relaxation.as_ref(),
+            magnetization_is_uniform(&plan.initial_magnetization),
+        );
+    }
+
     let grid = GridShape::new(
         plan.grid.cells[0] as usize,
         plan.grid.cells[1] as usize,
@@ -234,13 +258,14 @@ pub(crate) fn diagnose_initial_fdm_plan(plan: &FdmPlanIR) -> Result<InitialState
 pub(crate) fn diagnose_initial_fem_plan(plan: &FemPlanIR) -> Result<InitialStateDiagnostic> {
     fullmag_ir::validate_mesh_for_execution(&plan.mesh)
         .map_err(|errors| anyhow!("diagnostic FEM topology error: {}", errors.join("; ")))?;
-    if !fem_plan_uses_legacy_diagnostic_topology(plan) {
+    let needs_strain = plan.mechanics.is_some() || plan.magnetoelastic.is_some();
+    if needs_strain || !fem_plan_uses_legacy_diagnostic_topology(plan) {
         return diagnose_initial_state(
             plan.mesh.nodes.len(),
             Some(plan.mesh.facet_count()),
             None,
             None,
-            plan.enable_exchange,
+            plan.enable_exchange && !needs_strain,
             plan.enable_demag,
             plan.external_field,
             plan.material.damping,
@@ -398,7 +423,7 @@ fn diagnose_initial_multilayer_plan(plan: &FdmMultilayerPlanIR) -> InitialStateD
         &mut diagnostic.warnings,
         None,
         None,
-        plan.enable_exchange,
+        plan.enable_exchange && plan.elastodynamics.is_none(),
         plan.enable_demag,
         plan.external_field,
         if damping.is_finite() { damping } else { 0.0 },
@@ -453,7 +478,7 @@ pub(crate) fn diagnose_initial_backend_plan(
                 Some(plan.mesh.facet_count()),
                 None,
                 None,
-                plan.enable_exchange,
+                plan.enable_exchange && !plan.include_mechanics && plan.mechanical_plan.is_none(),
                 plan.enable_demag,
                 plan.external_field,
                 if plan.material.damping.is_finite() {
@@ -475,7 +500,7 @@ pub(crate) fn diagnose_initial_backend_plan(
                 Some(plan.mesh.facet_count()),
                 None,
                 None,
-                plan.enable_exchange,
+                plan.enable_exchange && !plan.include_mechanics && plan.mechanical_plan.is_none(),
                 plan.enable_demag,
                 plan.external_field,
                 if plan.material.damping.is_finite() {
@@ -496,7 +521,9 @@ pub(crate) fn diagnose_initial_backend_plan(
                 None,
                 None,
                 None,
-                plan.fdm_base.enable_exchange,
+                plan.fdm_base.enable_exchange
+                    && plan.elastodynamics.is_none()
+                    && !fdm_needs_strain(&plan.fdm_base),
                 plan.fdm_base.enable_demag,
                 plan.fdm_base.external_field,
                 if plan.fdm_base.material.damping.is_finite() {
@@ -517,7 +544,9 @@ pub(crate) fn diagnose_initial_backend_plan(
                 None,
                 None,
                 None,
-                plan.fdm_base.enable_exchange,
+                plan.fdm_base.enable_exchange
+                    && plan.elastodynamics.is_none()
+                    && !fdm_needs_strain(&plan.fdm_base),
                 plan.fdm_base.enable_demag,
                 plan.fdm_base.external_field,
                 if plan.fdm_base.material.damping.is_finite() {

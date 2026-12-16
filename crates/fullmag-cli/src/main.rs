@@ -2092,6 +2092,63 @@ mod tests {
     }
 
     #[test]
+    fn magnetoelastic_preflight_defers_field_and_torque_to_the_solver() {
+        let strain = [0.0, 0.0, 0.0, 0.0, 0.0, 2e-5];
+        let fdm = fullmag_ir::FdmPlanIR {
+            grid: GridDimensions { cells: [2, 1, 1] },
+            cell_size: [2e-9; 3],
+            region_mask: vec![0; 2],
+            initial_magnetization: vec![[1.0, 0.0, 0.0]; 2],
+            enable_exchange: true,
+            enable_demag: false,
+            external_field: None,
+            gyromagnetic_ratio: 2.211e5,
+            material: FdmMaterialIR {
+                saturation_magnetisation: 8e5,
+                exchange_stiffness: 13e-12,
+                damping: 0.0,
+                ..Default::default()
+            },
+            mel_b1: Some(1e6),
+            mel_b2: Some(2e6),
+            mel_uniform_strain: Some(strain),
+            relaxation: Some(RelaxationControlIR {
+                algorithm: RelaxationAlgorithmIR::LlgOverdamped,
+                stop: fullmag_ir::RelaxStopIR {
+                    torque_tolerance_apm: Some(1e-6),
+                    energy_tolerance_j: None,
+                    max_steps: Some(100),
+                    max_relaxation_time_s: None,
+                },
+            }),
+            ..Default::default()
+        };
+        let diagnostic = diagnose_initial_fdm_plan(&fdm).unwrap();
+        assert_eq!(diagnostic.max_effective_field_amplitude, None);
+        assert_eq!(diagnostic.max_rhs_amplitude, None);
+        assert_eq!(diagnostic.warnings.len(), 1);
+        assert!(diagnostic.warnings[0].contains("alpha=0"));
+
+        let mut execution = fullmag_plan::plan(&shared_domain_fem_problem()).unwrap();
+        let BackendPlanIR::Fem(fem) = &mut execution.backend_plan else {
+            panic!("expected FEM fixture");
+        };
+        fem.enable_exchange = true;
+        fem.enable_demag = false;
+        fem.external_field = None;
+        fem.initial_magnetization = vec![[1.0, 0.0, 0.0]; fem.mesh.nodes.len()];
+        fem.magnetoelastic = Some(fullmag_ir::FemMagnetoelasticPlanIR {
+            b1: 1e6,
+            b2: 2e6,
+            prescribed_strain: Some(strain),
+        });
+        let diagnostic = crate::diagnostics::diagnose_initial_fem_plan(fem).unwrap();
+        assert_eq!(diagnostic.max_effective_field_amplitude, None);
+        assert_eq!(diagnostic.max_rhs_amplitude, None);
+        assert!(diagnostic.warnings.is_empty(), "{:?}", diagnostic.warnings);
+    }
+
+    #[test]
     fn diagnose_initial_fdm_plan_warns_for_uniform_exchange_only_state() {
         let plan = fullmag_ir::FdmPlanIR {
             grid: GridDimensions { cells: [4, 1, 1] },
