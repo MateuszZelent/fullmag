@@ -292,7 +292,9 @@ def hypre_flags(work, *, mpi):
     return [
         "-DCMAKE_INSTALL_PREFIX=" + (work / "hypre").as_posix(), "-DCMAKE_INSTALL_LIBDIR=lib",
         "-DBUILD_SHARED_LIBS=OFF", "-DHYPRE_ENABLE_MPI=" + enabled, "-DHYPRE_ENABLE_CUDA=" + enabled,
-        "-DHYPRE_ENABLE_OPENMP=OFF", "-DHYPRE_BUILD_TESTS=OFF", "-DHYPRE_BUILD_EXAMPLES=OFF",
+        # Match the container baseline. CUDA hypre auto-selects Umpire unless explicitly disabled.
+        "-DHYPRE_ENABLE_UMPIRE=OFF", "-DHYPRE_ENABLE_OPENMP=OFF",
+        "-DHYPRE_BUILD_TESTS=OFF", "-DHYPRE_BUILD_EXAMPLES=OFF",
     ]
 
 

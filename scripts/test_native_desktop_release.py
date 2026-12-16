@@ -81,6 +81,7 @@ class NativeDesktopReleaseTests(unittest.TestCase):
                 setting = "ON" if mpi else "OFF"
                 self.assertIn(f"-DHYPRE_ENABLE_MPI={setting}", flags)
                 self.assertIn(f"-DHYPRE_ENABLE_CUDA={setting}", flags)
+                self.assertIn("-DHYPRE_ENABLE_UMPIRE=OFF", flags)
                 self.assertIn(f"-DMFEM_USE_MPI={setting}", mfem)
                 self.assertIn("-DMFEM_USE_CUDA=ON", mfem)
                 self.assertEqual("-DHYPRE_DIR=" + (self.work / "hypre").as_posix() in mfem, mpi)
