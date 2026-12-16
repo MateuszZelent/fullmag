@@ -562,7 +562,7 @@ set(FULLMAG_CUDSS_ROOT "$ENV{FULLMAG_CUDSS_ROOT}" CACHE PATH
     "Private CUDA 12 cuDSS SDK for native FEM sparse direct solvers")
 set(FULLMAG_FEM_CUDSS_SUPPORTED FALSE)
 set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED FALSE)
-if(UNIX AND NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
+if(NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
    FULLMAG_ENABLE_FEM_GPU AND FULLMAG_CUDSS_ROOT)
     unset(FULLMAG_CUDSS_INCLUDE_DIR)
     unset(FULLMAG_CUDSS_INCLUDE_DIR CACHE)
@@ -635,6 +635,11 @@ set_source_files_properties(
 )
 
 if(FULLMAG_USE_MFEM_STACK)
+    # Serial MFEM does not transitively provide hypre for runtime build information.
+    if(FULLMAG_FEM_HYPRE_ROOT)
+        find_package(HYPRE CONFIG REQUIRED PATHS "${FULLMAG_FEM_HYPRE_ROOT}/lib/cmake/HYPRE" NO_DEFAULT_PATH)
+        target_link_libraries(fullmag_fem PRIVATE HYPRE::HYPRE)
+    endif()
     # DOC-ANCHOR: antenna-surface-gmp-dependency
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(FULLMAG_SURFACE_ARITHMETIC REQUIRED IMPORTED_TARGET gmp "mpfr>=4.1")

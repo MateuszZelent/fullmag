@@ -7,6 +7,7 @@ import runpy
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 import yaml
@@ -199,12 +200,39 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "MFEM"):
             patch(header)
 
+    def test_cudss_is_pinned_separately_and_uses_cuda12(self):
+        for windows, platform in ((True, "windows-x86_64"), (False, "linux-x86_64")):
+            with self.subTest(platform=platform):
+                install = self.native["install_cudss"]
+                data = {"libcudss": {platform: {"cuda12": {
+                    "relative_path": "libcudss/test.zip", "sha256": "a" * 64, "size": 20,
+                }}}}
+                content = json.dumps(data).encode()
+
+                def download(_url, target):
+                    target.write_bytes(content)
+
+                with mock.patch.dict(install.__globals__, WINDOWS=windows, download=download):
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        install(self.work)
+                    with mock.patch.dict(install.__globals__, CUDSS_HASH=hashlib.sha256(content).hexdigest(),
+                                         unpack_cuda=mock.Mock()) as env:
+                        install(self.work)
+                        args = env["unpack_cuda"].call_args.args
+                        self.assertEqual(args[1:], (self.work / "cudss", "a" * 64))
+
     def test_native_build_requires_both_cuda_backends(self):
         flags = self.native["fullmag_flags"](self.work)
         self.assertIn("-DFULLMAG_USE_MFEM_STACK=ON", flags)
         self.assertIn("-DFULLMAG_ENABLE_CUDA=ON", flags)
         self.assertIn("-DFULLMAG_ENABLE_FEM_GPU=ON", flags)
         self.assertIn("-DFULLMAG_FEM_REQUIRE_GPU=ON", flags)
+        self.assertIn("-DFULLMAG_CUDSS_ROOT=" + (self.work / "cudss").as_posix(), flags)
+        self.assertIn("-DFULLMAG_FEM_HYPRE_ROOT=" + (self.work / "hypre").as_posix(), flags)
+        action = yaml.safe_load((ROOT / ".github/actions/desktop-native/action.yml").read_text())
+        checkout = {step["with"]["repository"]: step["with"]["ref"] for step in action["runs"]["steps"]
+                    if "repository" in step.get("with", {})}
+        self.assertEqual(checkout["hypre-space/hypre"], self.native["HYPRE_REF"])
         flow = yaml.safe_load((ROOT / ".github/workflows/desktop-native.yml").read_text())
         self.assertEqual(flow["permissions"], {"contents": "read"})
         self.assertEqual(flow["jobs"]["compile"]["strategy"]["fail-fast"], False)

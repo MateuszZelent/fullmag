@@ -60,6 +60,7 @@ def stage_linux(root, work, notices):
         # Keep transitive dependencies in the same directory without modifying
         # any NVIDIA redistributable or requiring a global LD_LIBRARY_PATH.
         subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", path], check=True)
+    copy_library(work / "cudss/lib/libcudss.so.0", lib)
     for name in CUDA_LIBS:
         check_cuda_name(name)
         source = work / "cuda/lib" / name
@@ -94,7 +95,7 @@ def stage_windows(root, work, repo, notices):
     ports = repo / "_deps/vcpkg/installed/x64-windows"
     cuda = work / "cuda/bin"
     redist = Path(os.environ["VCToolsRedistDir"]) / "x64"
-    roots = [ports / "bin", cuda]
+    roots = [ports / "bin", cuda, work / "cudss/bin"]
     roots.extend(p for p in redist.iterdir() if re.fullmatch(r"Microsoft\.VC\d+\.(CRT|OpenMP|CXXAMP)", p.name))
     dumpbin = Path(os.environ["VCToolsInstallDir"]) / "bin/Hostx64/x64/dumpbin.exe"
     # cuBLAS and cuSPARSE may load these two dynamically on first use.
@@ -112,7 +113,7 @@ def stage_windows(root, work, repo, notices):
             if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
                 raise ValueError(f"Windows library digest mismatch: {file}")
     audit_bin(out, dumpbin, allow_cuda_driver=True)
-    for package in ("gmp", "mpfr"):
+    for package in ("gmp", "mpfr", "boost-math", "boost-multiprecision"):
         shutil.copyfile(ports / "share" / package / "copyright", notices / f"{package}.txt")
 
 
@@ -139,7 +140,13 @@ def main():
     notices = root / "licenses"
     notices.mkdir(exist_ok=True)
     shutil.copyfile(work / "cuda/LICENSE", notices / "NVIDIA-CUDA.txt")
+    shutil.copyfile(work / "cudss/LICENSE", notices / "NVIDIA-cuDSS.txt")
     shutil.copyfile(repo / "_deps/mfem/LICENSE", notices / "MFEM.txt")
+    hypre = repo / "_deps/hypre"
+    shutil.copyfile(hypre / "COPYRIGHT", notices / "hypre-COPYRIGHT.txt")
+    for license_file in hypre.glob("LICENSE*"):
+        if license_file.is_file():
+            shutil.copyfile(license_file, notices / f"hypre-{license_file.name}.txt")
     if windows:
         stage_windows(root, work, repo, notices)
     else:

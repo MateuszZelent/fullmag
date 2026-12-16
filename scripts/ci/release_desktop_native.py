@@ -18,6 +18,9 @@ import zipfile
 
 REDIST = "https://developer.download.nvidia.com/compute/cuda/redist/"
 CUDA = "12.8.1"
+CUDSS_URL = "https://developer.download.nvidia.com/compute/cudss/redist/"
+CUDSS_HASH = "77ce67314c6b0107bd2112e6ad6de65a955a246190492234f9470fc2a702fa0b"
+HYPRE_REF = "9dc9e18aed6a945a95f966e57daacfb1c269f6ec"
 MANIFEST_HASH = "249e28a83008d711d5f72880541c8be6253f6d61608461de4fcb715554a6cf17"
 COMPONENTS = (
     "cuda_cccl", "cuda_cudart", "cuda_nvcc", "cuda_nvtx", "cuda_profiler_api",
@@ -114,6 +117,21 @@ def install_cuda(work):
     if not WINDOWS:
         (cuda / "lib64").symlink_to("lib", target_is_directory=True)
     subprocess.run([cuda / "bin" / ("nvcc.exe" if WINDOWS else "nvcc"), "--version"], check=True)
+
+
+def install_cudss(work):
+    manifest = work / "cudss.json"
+    download(CUDSS_URL + "redistrib_0.8.0.json", manifest)
+    if sha256(manifest) != CUDSS_HASH:
+        raise ValueError("cuDSS redistribution manifest SHA-256 mismatch")
+    platform = "windows-x86_64" if WINDOWS else "linux-x86_64"
+    info = json.loads(manifest.read_bytes())["libcudss"][platform]["cuda12"]
+    rel = info["relative_path"]
+    print("Staging", rel, info["size"], flush=True)
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        archive = Path(tmp) / Path(rel).name
+        download(CUDSS_URL + rel, archive)
+        unpack_cuda(archive, work / "cudss", info["sha256"])
 
 
 def cmake_env(work):
@@ -229,12 +247,28 @@ def build_mfem(work, src):
     subprocess.run(["cmake", "--install", build], env=env, check=True)
 
 
+def build_hypre(work, src):
+    if subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip() != HYPRE_REF:
+        raise ValueError("Unexpected hypre source revision")
+    build = work / "hypre-build"
+    subprocess.run([
+        "cmake", "-G", "Ninja", "-S", src / "src", "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=" + (work / "hypre").as_posix(), "-DCMAKE_INSTALL_LIBDIR=lib",
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", "-DBUILD_SHARED_LIBS=OFF", "-DHYPRE_ENABLE_MPI=OFF",
+        "-DHYPRE_ENABLE_OPENMP=OFF", "-DHYPRE_ENABLE_CUDA=OFF", "-DHYPRE_BUILD_TESTS=OFF",
+        "-DHYPRE_BUILD_EXAMPLES=OFF",
+    ], check=True)
+    subprocess.run(["cmake", "--build", build, "--target", "install", "--parallel", "3"], check=True)
+
+
 def fullmag_flags(work):
     prefix = (work / "mfem").as_posix()
     return [
         "-DFULLMAG_USE_MFEM_STACK=ON", "-DFULLMAG_ENABLE_CUDA=ON", "-DFULLMAG_ENABLE_FEM_GPU=ON",
         "-DFULLMAG_FEM_REQUIRE_GPU=ON", "-DFULLMAG_FEM_WITH_SLEPC=OFF", "-DFULLMAG_FEM_BUILD_TESTS=OFF",
         "-DFULLMAG_FEM_WITH_MKL=OFF", "-DFULLMAG_FDM_ENABLE_MKL=OFF", "-DFULLMAG_FDM_ENABLE_MPI=OFF",
+        "-DFULLMAG_FEM_HYPRE_ROOT=" + (work / "hypre").as_posix(),
+        "-DFULLMAG_CUDSS_ROOT=" + (work / "cudss").as_posix(),
         "-DFULLMAG_FEM_DEPENDENCY_PREFIX=" + prefix, "-DCMAKE_PREFIX_PATH=" + prefix,
         "-DFULLMAG_FDM_CUDA_ARCHITECTURES=" + ARCH, "-DFULLMAG_ENABLE_CUPTI_ACTIVITY_TRACE=OFF",
     ]
@@ -250,18 +284,19 @@ def build_fullmag(work, repo):
         prefix = repo / "_deps/vcpkg/installed/x64-windows"
         pkgconf = next((prefix / "tools").rglob("pkgconf.exe"))
         env["PKG_CONFIG_PATH"] = str(prefix / "lib/pkgconfig")
+        env["INCLUDE"] = str(prefix / "include") + os.pathsep + env["INCLUDE"]
         env["LIB"] = str(prefix / "lib") + os.pathsep + env["LIB"]
         flags += ["-DPKG_CONFIG_EXECUTABLE=" + pkgconf.as_posix()]
     configure(work, repo / "native", build, flags, env)
     subprocess.run([
         "cmake", "--build", build, "--parallel", "3", "--target",
-        "fullmag_fdm", "fullmag_fem", "fullmag_postprocess", "--", "-k", "15",
+        "fullmag_fdm", "fullmag_fem", "fullmag_postprocess", "--", "-k", "35",
     ], env=env, check=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=["toolkit", "mfem", "backends"])
+    parser.add_argument("step", choices=["toolkit", "mfem", "hypre", "backends"])
     step = parser.parse_args().step
     repo = Path(__file__).resolve().parents[2]
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
@@ -274,6 +309,9 @@ if __name__ == "__main__":
     print("Release native build", head, step, workspace, "free bytes", shutil.disk_usage(workspace).free, flush=True)
     if step == "toolkit":
         install_cuda(workspace)
+        install_cudss(workspace)
+    elif step == "hypre":
+        build_hypre(workspace, repo / "_deps/hypre")
     elif step == "mfem":
         build_mfem(workspace, repo / "_deps/mfem")
     else:
