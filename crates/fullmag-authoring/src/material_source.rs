@@ -110,6 +110,22 @@ pub struct SceneMaterialSourceProperties {
     pub ms: Option<f64>,
     #[serde(default, rename = "Aex")]
     pub aex: Option<f64>,
+    #[serde(
+        default,
+        rename = "A_perp",
+        alias = "exchange_stiffness_perp",
+        alias = "aex_perp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub a_perp: Option<f64>,
+    #[serde(
+        default,
+        rename = "Tc",
+        alias = "curie_temperature",
+        alias = "tc",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tc: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f64>,
     #[serde(default, rename = "Dind")]
@@ -178,6 +194,8 @@ impl SceneMaterialSourceProperties {
     pub fn has_magnetic_fields(&self) -> bool {
         self.ms.is_some()
             || self.aex.is_some()
+            || self.a_perp.is_some()
+            || self.tc.is_some()
             || self.alpha.is_some()
             || self.dind.is_some()
             || self.dbulk.is_some()
@@ -1728,6 +1746,20 @@ pub fn validate_material_properties_for_class(
                     );
                 }
             }
+            if let Some(a_perp) = properties.a_perp {
+                if !a_perp.is_finite() || a_perp < 0.0 {
+                    return Err(
+                        "invalid A_perp: expected a finite non-negative SI value (J/m)".into(),
+                    );
+                }
+            }
+            if let Some(tc) = properties.tc {
+                if !tc.is_finite() || tc <= 0.0 {
+                    return Err(
+                        "invalid Tc: expected a finite positive Curie temperature (K)".into(),
+                    );
+                }
+            }
             for (name, value) in [("Dind", properties.dind), ("Dbulk", properties.dbulk)] {
                 if let Some(value) = value {
                     if !value.is_finite() {
@@ -1771,6 +1803,20 @@ pub fn validate_material_properties_for_class(
             }
             if require_publish_complete && aex <= 0.0 {
                 return Err("published material source requires Ms and positive Aex".into());
+            }
+            if let Some(a_perp) = properties.a_perp {
+                if !a_perp.is_finite() || a_perp < 0.0 {
+                    return Err(
+                        "invalid A_perp: expected a finite non-negative SI value (J/m)".into(),
+                    );
+                }
+            }
+            if let Some(tc) = properties.tc {
+                if !tc.is_finite() || tc <= 0.0 {
+                    return Err(
+                        "invalid Tc: expected a finite positive Curie temperature (K)".into(),
+                    );
+                }
             }
             let alpha = properties
                 .alpha

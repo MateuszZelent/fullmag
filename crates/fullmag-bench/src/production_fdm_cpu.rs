@@ -720,15 +720,9 @@ fn accuracy_problem(timestep_s: f64) -> ProblemIR {
     let StudyIR::TimeEvolution { dynamics, sampling, .. } = &mut problem.study else {
         unreachable!("bootstrap fixture is time evolution");
     };
-    let DynamicsIR::Llg {
-        integrator,
-        fixed_timestep,
-        adaptive_timestep,
-        ..
-    } = dynamics;
-    *integrator = "heun".to_string();
-    *fixed_timestep = Some(timestep_s);
-    *adaptive_timestep = None;
+    *dynamics.integrator_mut() = "heun".to_string();
+    *dynamics.fixed_timestep_mut() = Some(timestep_s);
+    *dynamics.adaptive_timestep_mut() = None;
     sampling.outputs = vec![OutputIR::Field {
         name: "m".to_string(),
         every_seconds: ACCURACY_FINAL_TIME_S,

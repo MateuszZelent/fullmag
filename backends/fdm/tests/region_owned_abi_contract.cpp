@@ -122,8 +122,9 @@ void native_backend_validates_cellwise_ms_and_alpha() {
     check(source.find("has_cellwise_dmi_field") != std::string::npos &&
               source.find("plan->dbulk_field_len != 0") != std::string::npos,
           "native FDM backend must keep rejecting cellwise DMI fields");
-    check(source.find("{\"ms_field\", plan->ms_field, plan->ms_field_len, true}") != std::string::npos,
-          "native FDM backend must validate ms_field length and positivity on active cells");
+    check(source.find("{\"ms_field\", plan->ms_field, plan->ms_field_len, !allow_zero_ms}") !=
+              std::string::npos,
+          "native FDM backend must validate ms_field length and positivity on active cells (unless allow_zero_ms)");
     check(source.find("{\"alpha_field\", plan->alpha_field, plan->alpha_field_len, false}") !=
               std::string::npos,
           "native FDM backend must validate alpha_field length and range");

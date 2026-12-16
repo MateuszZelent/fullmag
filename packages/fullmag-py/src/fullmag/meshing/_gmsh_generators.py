@@ -32,6 +32,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
 )
 
@@ -76,6 +77,7 @@ from ._gmsh_waveguides import (
     add_arch_waveguide_to_occ,
     add_antenna_layout_to_occ,
     add_sin_waveguide_to_occ,
+    add_wrinkle_shell_to_occ,
 )
 from ._gmsh_occ import _configure_axis_periodic_surfaces, _scale_periodic_boundary_pairs
 
@@ -419,6 +421,7 @@ def generate_mesh(
             Ellipse,
             ArchWaveguide,
             SinWaveguide,
+            WrinkleShell,
             *ANTENNA_LAYOUT_TYPES,
         ),
     ):
@@ -933,6 +936,8 @@ def _add_geometry_to_occ(
         return add_arch_waveguide_to_occ(gmsh, geometry, scale=scale)
     if isinstance(geometry, SinWaveguide):
         return add_sin_waveguide_to_occ(gmsh, geometry, scale=scale)
+    if isinstance(geometry, WrinkleShell):
+        return add_wrinkle_shell_to_occ(gmsh, geometry, scale=scale)
     if isinstance(geometry, ANTENNA_LAYOUT_TYPES):
         return add_antenna_layout_to_occ(gmsh, geometry, scale=scale)
     if isinstance(geometry, Difference):

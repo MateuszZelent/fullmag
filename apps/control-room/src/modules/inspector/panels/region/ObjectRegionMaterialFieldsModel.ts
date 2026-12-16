@@ -51,6 +51,8 @@ export interface MaterialFieldRealizationRow {
 export const MATERIAL_FIELD_PARAMETERS: SceneMaterialParameterName[] = [
   "ms",
   "aex",
+  "aex_perp",
+  "tc",
   "alpha",
   "ku1",
   "ku2",
@@ -72,11 +74,13 @@ function vector3FromValue(
 export function unitForMaterialParameter(
   parameter: SceneMaterialParameterName,
 ): string {
-  if (parameter === "aex") return "J/m";
-  if (parameter === "alpha") return "";
-  if (parameter === "ku1" || parameter === "ku2") return "J/m^3";
-  if (parameter === "dind" || parameter === "dbulk") return "J/m^2";
-  if (parameter === "anisotropy_axis" || parameter === "dmi_interface_normal") {
+  const param = String(parameter);
+  if (param === "aex" || param === "aex_perp") return "J/m";
+  if (param === "tc") return "K";
+  if (param === "alpha") return "";
+  if (param === "ku1" || param === "ku2") return "J/m^3";
+  if (param === "dind" || param === "dbulk") return "J/m^2";
+  if (param === "anisotropy_axis" || param === "dmi_interface_normal") {
     return "";
   }
   return "A/m";

@@ -53,9 +53,9 @@ from fullmag.model.mtj import (
 )
 from fullmag.model.current_transport import CurrentTransport
 from fullmag.model.discretization import DiscretizationHints, FEM, PerObjectMeshRecipe
-from fullmag.model.dynamics import LLG, PrescribedStrain
+from fullmag.model.dynamics import LLBDynamics, LLG, MagneticDynamics, PrescribedStrain
 from fullmag.model.domain_frame import build_domain_frame, geometry_bounds
-from fullmag.model.energy import AirBoxPolicy, BulkDMI, CubicAnisotropy, Demag, Exchange, InterfacialDMI, Magnetoelastic, OerstedField, OerstedCylinder, PiecewiseLinear, RotatedInterfacialDMI, StaticFieldMap, ThermalNoise, UniaxialAnisotropy, Zeeman
+from fullmag.model.energy import AirBoxPolicy, BulkDMI, CubicAnisotropy, Demag, DipolarTipField, Exchange, InterfacialDMI, Magnetoelastic, OerstedField, OerstedCylinder, PiecewiseLinear, RotatedInterfacialDMI, StaticFieldMap, ThermalNoise, UniaxialAnisotropy, Zeeman
 from fullmag.model.spin_torque import (
     LegacySpinTorque,
     PrescribedSpinOrbitTorque,
@@ -106,6 +106,8 @@ from fullmag.model.structure import (
     NonMagneticSolid,
     ObjectRegion,
     Region,
+    StrainThermodynamicLaw,
+    Thermodynamics,
     _parameter_name_to_ir,
 )
 from fullmag.model.study import (
@@ -2441,7 +2443,7 @@ class RuntimeSelection:
 backend = RuntimeSelection()
 
 
-EnergyTerm = Exchange | Demag | InterfacialDMI | RotatedInterfacialDMI | BulkDMI | Zeeman | StaticFieldMap | Magnetoelastic | UniaxialAnisotropy | OerstedCylinder | OerstedField | CubicAnisotropy | ThermalNoise
+EnergyTerm = Exchange | Demag | InterfacialDMI | RotatedInterfacialDMI | BulkDMI | Zeeman | StaticFieldMap | DipolarTipField | Magnetoelastic | UniaxialAnisotropy | OerstedCylinder | OerstedField | CubicAnisotropy | ThermalNoise
 CurrentModule = AntennaFieldSource | CurrentTransport
 LegacyOutputSpec = SaveField | SaveScalar | Snapshot
 OutputSpec = LegacyOutputSpec | SaveSpectrum | SaveMode | SaveDispersion | SaveEigenDiagnostics
@@ -2786,6 +2788,11 @@ def build_problem_builder_manifest(
             "spin_torque": _legacy_spin_torque_fields(problem) or None,
             "spin_torque_modules": _spin_torque_modules_ir(problem),
             "temperature": problem.temperature,
+            **(
+                {"thermodynamics": problem.thermodynamics.to_ir()}
+                if problem.thermodynamics is not None
+                else {}
+            ),
         },
     }
     if study_pipeline is not None:
@@ -3018,7 +3025,7 @@ class Problem:
     magnets: Sequence[Ferromagnet]
     energy: Sequence[EnergyTerm]
     study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | NonlinearAutoOscillator | NonlinearDispersion | NonlinearFrequencyResponse | FloquetStability | DispersiveNep | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None = None
-    dynamics: LLG | None = None
+    dynamics: MagneticDynamics | None = None
     outputs: Sequence[LegacyOutputSpec] | None = None
     discretization: DiscretizationHints | None = None
     description: str | None = None
@@ -3060,6 +3067,8 @@ class Problem:
     spin_transports: Sequence[SpinDriftDiffusion] = ()
     # Temperature for Brown thermal field [K] (optional, 0 = no noise)
     temperature: float | None = None
+    # Thermodynamic Callen-Callen/Kuz'min scaling law and paramagnetic masking policy
+    thermodynamics: Thermodynamics | None = None
     # Magnetoelastic (optional)
     elastic_materials: Sequence[ElasticMaterial] = ()
     elastic_bodies: Sequence[ElasticBody] = ()
@@ -4621,6 +4630,10 @@ class Problem:
             **({
                 "temperature": self.temperature,
             } if self.temperature is not None else {}),
+            # Thermodynamics (Callen-Callen / Kuz'min scaling & paramagnetic masking)
+            **({
+                "thermodynamics": self.thermodynamics.to_ir(),
+            } if self.thermodynamics is not None else {}),
             # Magnetoelastic extensions
             "elastic_materials": [em.to_ir() for em in self.elastic_materials],
             "elastic_bodies": [eb.to_ir() for eb in self.elastic_bodies],
@@ -4905,23 +4918,27 @@ class Problem:
         seen: set[str] = set()
         for magnet in self.magnets:
             has_whole_object_axis = False
+            has_whole_object_a_perp = False
+            has_whole_object_tc = False
             for assignment in magnet.material_parameter_fields:
                 if assignment.assignment_id in seen:
                     raise ValueError(
                         f"material parameter assignment_id '{assignment.assignment_id}' is defined multiple times"
                     )
-                if (
-                    assignment.region_id is None
-                    and assignment.parameter in {"anisotropy_axis", "AnisotropyAxis"}
-                ):
-                    has_whole_object_axis = True
+                if assignment.region_id is None:
+                    if assignment.parameter in {"anisotropy_axis", "AnisotropyAxis"}:
+                        has_whole_object_axis = True
+                    elif assignment.parameter in {"aex_perp", "AexPerp"}:
+                        has_whole_object_a_perp = True
+                    elif assignment.parameter in {"tc", "Tc"}:
+                        has_whole_object_tc = True
                 assignments.append(assignment)
                 seen.add(assignment.assignment_id)
+            owner_id = magnet.object_id or magnet.name
             if (
                 not has_whole_object_axis
                 and isinstance(magnet.material.anisU, MaterialParameterField)
             ):
-                owner_id = magnet.object_id or magnet.name
                 assignment_id = f"{owner_id}:object:anisotropy_axis"
                 if assignment_id not in seen:
                     assignments.append(
@@ -4930,6 +4947,36 @@ class Problem:
                             owner_object=owner_id,
                             parameter="AnisotropyAxis",
                             value=magnet.material.anisU,
+                        )
+                    )
+                    seen.add(assignment_id)
+            if (
+                not has_whole_object_a_perp
+                and isinstance(magnet.material.A_perp, MaterialParameterField)
+            ):
+                assignment_id = f"{owner_id}:object:aex_perp"
+                if assignment_id not in seen:
+                    assignments.append(
+                        MaterialParameterAssignment(
+                            assignment_id=assignment_id,
+                            owner_object=owner_id,
+                            parameter="AexPerp",
+                            value=magnet.material.A_perp,
+                        )
+                    )
+                    seen.add(assignment_id)
+            if (
+                not has_whole_object_tc
+                and isinstance(magnet.material.Tc_field, MaterialParameterField)
+            ):
+                assignment_id = f"{owner_id}:object:tc"
+                if assignment_id not in seen:
+                    assignments.append(
+                        MaterialParameterAssignment(
+                            assignment_id=assignment_id,
+                            owner_object=owner_id,
+                            parameter="Tc",
+                            value=magnet.material.Tc_field,
                         )
                     )
                     seen.add(assignment_id)

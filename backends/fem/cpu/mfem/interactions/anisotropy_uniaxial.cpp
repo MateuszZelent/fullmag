@@ -199,6 +199,9 @@ void compute_uniaxial_anisotropy_field(
             continue;
         }
         const double Ms_i = ctx.material_fields.Ms_field.empty() ? uniform_Ms : ctx.material_fields.Ms_field[i];
+        if (!(Ms_i > 0.0)) {
+            continue;
+        }
         const double Ku_i = ctx.material_fields.Ku_field.empty() ? uniform_Ku : ctx.material_fields.Ku_field[i];
         const double Ku2_i = ctx.material_fields.Ku2_field.empty() ? uniform_Ku2 : ctx.material_fields.Ku2_field[i];
         const double ux = use_axis_field ? ctx.anisotropy.uniaxial_axis_x_field[i] : uniform_ux;

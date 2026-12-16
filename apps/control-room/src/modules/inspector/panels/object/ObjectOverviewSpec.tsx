@@ -357,6 +357,16 @@ function estimateGeometryMetrics(
       volumeText: l > 0 && w > 0 && h > 0 ? formatVolumeAuto(l * w * h) : null,
     };
   }
+  if (lower === "wrinkleshell" || lower === "wrinkle_shell") {
+    const w = Number(params.width) || 0;
+    const py = Number(params.period_y) || 0;
+    const t = Number(params.thickness) || 0;
+    return {
+      kind: "WrinkleShell",
+      spanText: w > 0 && py > 0 && t > 0 ? formatSpanAuto([w, py, t]) : null,
+      volumeText: w > 0 && py > 0 && t > 0 ? formatVolumeAuto(w * py * t) : null,
+    };
+  }
   return { kind, spanText: null, volumeText: null };
 }
 

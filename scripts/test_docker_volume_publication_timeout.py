@@ -55,6 +55,33 @@ class PublicationTimeoutTests(unittest.TestCase):
         with self.assertRaises(BuildControlError):
             self.validate()
 
+    def test_headless_requires_a_pinned_frontend_that_never_started(self):
+        zero = '0001-01-01T00:00:00Z'
+        self.validate(ui_mode='headless', frontend_started_at=zero)
+        for mode, start in (('headless', 'boot'), ('other', zero), ('gui', zero)):
+            with self.subTest(mode=mode, start=start), self.assertRaises(BuildControlError):
+                self.validate(ui_mode=mode, frontend_started_at=start)
+        state = dict(self.exit, Status='created', ExitCode=0, StartedAt=zero, FinishedAt=zero, Dead=False)
+        frontend = dict(State=state, RestartCount=0)
+        timeout.validate_frontend(frontend, 'headless')
+        for key, value in (
+            ('Status', 'exited'), ('Running', True), ('StartedAt', 'later'), ('Pid', 99),
+            ('ExitCode', 2), ('OOMKilled', True), ('Paused', True), ('Dead', True),
+            ('Restarting', True), ('Error', 'error'), ('FinishedAt', 'end'),
+        ):
+            with self.subTest(key=key), self.assertRaises(BuildControlError):
+                timeout.validate_frontend(dict(frontend, State={**state, key: value}), 'headless')
+        with self.assertRaises(BuildControlError):
+            timeout.validate_frontend(dict(frontend, RestartCount=1), 'headless')
+
+    def test_gui_health_and_headless_creation_are_not_interchangeable(self):
+        healthy = {'State': {'Running': True, 'Health': {'Status': 'healthy'}}}
+        timeout.validate_frontend(healthy, 'gui')
+        with self.assertRaises(BuildControlError):
+            timeout.validate_frontend(healthy, 'headless')
+        with self.assertRaises(BuildControlError):
+            timeout.validate_frontend({'State': {'Running': False}}, 'gui')
+
     def test_never_reconcile_a_build_in_flight_or_a_different_incarnation(self):
         timeout.validate_exit(self.exit, 'boot')
         for key, value in (

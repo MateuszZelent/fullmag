@@ -184,6 +184,36 @@
         "problem_ir": "bulk_dmi"
       },
       {
+        "python": "Material.A_perp",
+        "type": "float or MaterialParameterField or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{J\\,m^{-1}}$",
+        "validation": "finite and non-negative scalar or typed scalar field when supplied",
+        "meaning": "out-of-plane vdW exchange stiffness (`None` selects isotropic $A_\\perp = A$)",
+        "backend_support": "FEM/FDM CPU/GPU (FP64); FDM GPU FP32 isotropic only",
+        "problem_ir": "exchange_stiffness_perp"
+      },
+      {
+        "python": "Material.Tc",
+        "type": "float or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{K}$",
+        "validation": "strictly positive when supplied",
+        "meaning": "uniform Curie temperature for thermodynamic scaling and LLB dynamics",
+        "backend_support": "FEM/FDM CPU/GPU (FP64)",
+        "problem_ir": "curie_temperature"
+      },
+      {
+        "python": "Material.Tc_field",
+        "type": "float or MaterialParameterField or list[float] or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{K}$",
+        "validation": "strictly positive scalar, typed scalar field, or positive numeric sequence when supplied",
+        "meaning": "spatially varying Curie temperature field",
+        "backend_support": "FEM/FDM CPU/GPU (FP64)",
+        "problem_ir": "curie_temperature_field"
+      },
+      {
         "python": "Material.Ms_field",
         "type": "list[float] | None",
         "default": "None",
@@ -202,6 +232,16 @@
         "meaning": "spatial exchange field",
         "backend_support": "FEM/FDM CPU/GPU: IR; resolver-specific",
         "problem_ir": "a_field"
+      },
+      {
+        "python": "Material.A_perp_field",
+        "type": "list[float] | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{J\\,m^{-1}}$",
+        "validation": "finite non-negative numeric sequence when supplied",
+        "meaning": "spatial out-of-plane vdW exchange stiffness field",
+        "backend_support": "FEM/FDM CPU/GPU (FP64)",
+        "problem_ir": "a_perp_field"
       },
       {
         "python": "Material.alpha_field",

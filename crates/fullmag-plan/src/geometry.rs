@@ -129,6 +129,15 @@ pub(crate) enum GeometryShape {
         arch_height: f64,
         z0: f64,
     },
+    WrinkleShell {
+        width: f64,
+        period_y: f64,
+        thickness: f64,
+        profile_expr: String,
+        membrane_strain: f64,
+        c13_over_c33: f64,
+        z0: f64,
+    },
     Imported {
         source: String,
         format: String,
@@ -241,6 +250,28 @@ pub(crate) fn ir_to_shape(entry: &GeometryEntryIR) -> Result<GeometryShape, Stri
             arch_height: *arch_height,
             z0: *z0,
         }),
+        GeometryEntryIR::WrinkleShell {
+            width,
+            period_y,
+            thickness,
+            profile_expr,
+            membrane_strain,
+            c13_over_c33,
+            z0,
+            ..
+        } => {
+            let compiled = compile_wrinkle_profile(profile_expr)?;
+            validate_wrinkle_shell_regularity(&compiled, *width, *period_y, *thickness)?;
+            Ok(GeometryShape::WrinkleShell {
+                width: *width,
+                period_y: *period_y,
+                thickness: *thickness,
+                profile_expr: profile_expr.clone(),
+                membrane_strain: *membrane_strain,
+                c13_over_c33: *c13_over_c33,
+                z0: *z0,
+            })
+        }
         GeometryEntryIR::ImportedGeometry { source, format, .. } => Ok(GeometryShape::Imported {
             source: source.clone(),
             format: format.clone(),
@@ -393,6 +424,7 @@ pub(crate) fn extract_multilayer_geometry(
         | GeometryEntryIR::PolygonPrism { .. }
         | GeometryEntryIR::SinWaveguide { .. }
         | GeometryEntryIR::ArchWaveguide { .. }
+        | GeometryEntryIR::WrinkleShell { .. }
         | GeometryEntryIR::ImportedGeometry { .. }
         | GeometryEntryIR::Difference { .. }
         | GeometryEntryIR::Union { .. }
@@ -518,6 +550,17 @@ pub(crate) fn shape_local_bounds(shape: &GeometryShape) -> Option<([f64; 3], [f6
                 [-length * 0.5, -width * 0.5, z_min],
                 [length * 0.5, width * 0.5, z_max],
             ))
+        }
+        GeometryShape::WrinkleShell {
+            width,
+            period_y,
+            thickness,
+            profile_expr,
+            z0,
+            ..
+        } => {
+            let compiled = compile_wrinkle_profile(profile_expr).ok()?;
+            Some(wrinkle_shell_bounds(&compiled, *width, *period_y, *thickness, *z0))
         }
         GeometryShape::Difference { base, .. } => shape_local_bounds(base),
         GeometryShape::Union { a, b } | GeometryShape::Xor { left: a, right: b } => {
@@ -717,6 +760,24 @@ impl GeometryShape {
                 arch_height: *arch_height,
                 z0: *z0,
             },
+            Self::WrinkleShell {
+                width,
+                period_y,
+                thickness,
+                profile_expr,
+                membrane_strain,
+                c13_over_c33,
+                z0,
+            } => GeometryEntryIR::WrinkleShell {
+                name: "fdm-wrinkle-shell".to_string(),
+                width: *width,
+                period_y: *period_y,
+                thickness: *thickness,
+                profile_expr: profile_expr.clone(),
+                membrane_strain: *membrane_strain,
+                c13_over_c33: *c13_over_c33,
+                z0: *z0,
+            },
             Self::Imported { source, format } => GeometryEntryIR::ImportedGeometry {
                 name: "fdm-imported-geometry".to_string(),
                 source: source.clone(),
@@ -791,6 +852,7 @@ impl GeometryShape {
         match self {
             Self::SinWaveguide { .. }
             | Self::ArchWaveguide { .. }
+            | Self::WrinkleShell { .. }
             | Self::Ellipse { .. }
             | Self::Cone { .. }
             | Self::Torus { .. }
@@ -848,6 +910,13 @@ pub(crate) enum CompiledGeometryShape {
         width: f64,
         height: f64,
         arch_height: f64,
+        z0: f64,
+    },
+    WrinkleShell {
+        width: f64,
+        period_y: f64,
+        thickness: f64,
+        profile: CompiledWrinkleProfile,
         z0: f64,
     },
     Translate {
@@ -989,6 +1058,24 @@ impl CompiledGeometryShape {
                 arch_height: *arch_height,
                 z0: *z0,
             }),
+            GeometryShape::WrinkleShell {
+                width,
+                period_y,
+                thickness,
+                profile_expr,
+                z0,
+                ..
+            } => {
+                let profile = compile_wrinkle_profile(profile_expr)
+                    .map_err(|msg| SelectionError::new("selection_invalid_geometry", msg))?;
+                Ok(Self::WrinkleShell {
+                    width: *width,
+                    period_y: *period_y,
+                    thickness: *thickness,
+                    profile,
+                    z0: *z0,
+                })
+            }
             GeometryShape::Translate { child, by } => Ok(Self::Translate {
                 child: Box::new(Self::from_shape(child)?),
                 by: *by,
@@ -1097,6 +1184,16 @@ impl CompiledGeometryShape {
                 *arch_height,
                 *z0,
             )),
+            Self::WrinkleShell {
+                width,
+                period_y,
+                thickness,
+                profile,
+                z0,
+            } => Ok(
+                evaluate_wrinkle_shell_sdf(profile, *width, *period_y, *thickness, *z0, point)
+                    <= 1.0e-15,
+            ),
             Self::Translate { child, by } => {
                 child.contains([point[0] - by[0], point[1] - by[1], point[2] - by[2]])
             }
@@ -2211,6 +2308,68 @@ pub(crate) fn voxelize_shape(
             }
             (bbox, Some(mask), [nx, ny, nz], bounds_min)
         }
+        GeometryShape::WrinkleShell {
+            width,
+            period_y,
+            thickness,
+            profile_expr,
+            z0,
+            ..
+        } => {
+            let compiled = match compile_wrinkle_profile(profile_expr) {
+                Ok(c) => c,
+                Err(msg) => {
+                    errors.push(msg);
+                    return ([*width, *period_y, *thickness], None, [1, 1, 1], [0.0; 3]);
+                }
+            };
+            let (bounds_min, bounds_max) =
+                wrinkle_shell_bounds(&compiled, *width, *period_y, *thickness, *z0);
+            let raw_bbox = [
+                bounds_max[0] - bounds_min[0],
+                bounds_max[1] - bounds_min[1],
+                bounds_max[2] - bounds_min[2],
+            ];
+            // Normal-offset curved shell bounds along x and z are generally non-integer
+            // multiples of (dx, dz); strictly enclose them with a centered ceil-padded FDM
+            // box so active_mask and T0 cut-cell apertures capture the exact curved surface
+            // without clipping, while keeping y exact so periodic period_y divisibility is
+            // still enforced by validate_realized_grid.
+            let nx = ((raw_bbox[0] / cell_size[0]) - GRID_TOLERANCE).ceil().max(1.0) as u32;
+            let ny = (raw_bbox[1] / cell_size[1]).round().max(1.0) as u32;
+            let nz = ((raw_bbox[2] / cell_size[2]) - GRID_TOLERANCE).ceil().max(1.0) as u32;
+            let realized_lx = nx as f64 * cell_size[0];
+            let realized_lz = nz as f64 * cell_size[2];
+            let origin = [
+                0.5 * (bounds_min[0] + bounds_max[0]) - 0.5 * realized_lx,
+                bounds_min[1],
+                0.5 * (bounds_min[2] + bounds_max[2]) - 0.5 * realized_lz,
+            ];
+            let bbox = [realized_lx, raw_bbox[1], realized_lz];
+            let Some(n) = checked_voxel_count([nx, ny, nz], errors) else {
+                return (bbox, None, [nx, ny, nz], origin);
+            };
+            let mut mask = vec![false; n];
+            for iz in 0..nz {
+                for iy in 0..ny {
+                    for ix in 0..nx {
+                        let px = origin[0] + (ix as f64 + 0.5) * cell_size[0];
+                        let py = origin[1] + (iy as f64 + 0.5) * cell_size[1];
+                        let pz = origin[2] + (iz as f64 + 0.5) * cell_size[2];
+                        let idx = (ix + nx * (iy + ny * iz)) as usize;
+                        mask[idx] = evaluate_wrinkle_shell_sdf(
+                            &compiled,
+                            *width,
+                            *period_y,
+                            *thickness,
+                            *z0,
+                            [px, py, pz],
+                        ) <= 1.0e-15;
+                    }
+                }
+            }
+            (bbox, Some(mask), [nx, ny, nz], origin)
+        }
         GeometryShape::Imported { source, format } => {
             errors.push(format!(
                 "geometry '{}:{}' requires a precomputed FDM grid asset in the public multilayer planner",
@@ -2408,6 +2567,213 @@ pub(crate) fn cell_for_magnet(hints: &FdmHintsIR, magnet_name: &str) -> Result<[
             magnet_name, reason
         )
     })
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledWrinkleProfile {
+    pub expr: String,
+    pub func: fullmag_expr::CompiledFunction,
+}
+
+impl PartialEq for CompiledWrinkleProfile {
+    fn eq(&self, other: &Self) -> bool {
+        self.expr == other.expr
+    }
+}
+
+pub(crate) fn compile_wrinkle_profile(expr: &str) -> Result<CompiledWrinkleProfile, String> {
+    let outputs = [expr.to_string()];
+    let func = fullmag_expr::compile_function(
+        &fullmag_expr::FunctionSource {
+            parameters: &[],
+            locals: &[],
+            outputs: &outputs,
+        },
+        fullmag_expr::FunctionKind::Field,
+    )
+    .map_err(|e| format!("wrinkle_shell profile_expr compile error: {}", e.message))?;
+    Ok(CompiledWrinkleProfile {
+        expr: expr.to_string(),
+        func,
+    })
+}
+
+fn wrinkle_eval_surface_and_grad(
+    profile: &CompiledWrinkleProfile,
+    width: f64,
+    period_y: f64,
+    z0: f64,
+    x: f64,
+    y: f64,
+) -> (f64, f64, f64) {
+    let eps = (width.min(period_y) * 1.0e-6).clamp(1.0e-13, 1.0e-11);
+    let zm = z0 + profile.func.eval_field([x, y, 0.0]);
+    let zx = (profile.func.eval_field([x + eps, y, 0.0])
+        - profile.func.eval_field([x - eps, y, 0.0]))
+        / (2.0 * eps);
+    let zy = (profile.func.eval_field([x, y + eps, 0.0])
+        - profile.func.eval_field([x, y - eps, 0.0]))
+        / (2.0 * eps);
+    (zm, zx, zy)
+}
+
+pub(crate) fn validate_wrinkle_shell_regularity(
+    profile: &CompiledWrinkleProfile,
+    width: f64,
+    period_y: f64,
+    thickness: f64,
+) -> Result<(), String> {
+    let eps = (width.min(period_y) * 1.0e-5).clamp(1.0e-12, 1.0e-10);
+    let nx = 65usize;
+    let ny = 9usize;
+    let mut max_kappa = 0.0_f64;
+    for ix in 0..nx {
+        let x = -0.5 * width + width * (ix as f64) / ((nx - 1) as f64);
+        for iy in 0..ny {
+            let y = -0.5 * period_y + period_y * (iy as f64) / ((ny - 1) as f64);
+            let zc = profile.func.eval_field([x, y, 0.0]);
+            let zxp = profile.func.eval_field([x + eps, y, 0.0]);
+            let zxm = profile.func.eval_field([x - eps, y, 0.0]);
+            let zyp = profile.func.eval_field([x, y + eps, 0.0]);
+            let zym = profile.func.eval_field([x, y - eps, 0.0]);
+            let zpp = profile.func.eval_field([x + eps, y + eps, 0.0]);
+            let zpm = profile.func.eval_field([x + eps, y - eps, 0.0]);
+            let zmp = profile.func.eval_field([x - eps, y + eps, 0.0]);
+            let zmm = profile.func.eval_field([x - eps, y - eps, 0.0]);
+            if !zc.is_finite() {
+                return Err("wrinkle_shell profile_expr evaluated to non-finite value".to_string());
+            }
+            let zx = (zxp - zxm) / (2.0 * eps);
+            let zy = (zyp - zym) / (2.0 * eps);
+            let zxx = (zxp - 2.0 * zc + zxm) / (eps * eps);
+            let zyy = (zyp - 2.0 * zc + zym) / (eps * eps);
+            let zxy = (zpp - zpm - zmp + zmm) / (4.0 * eps * eps);
+            let g = 1.0 + zx * zx + zy * zy;
+            let mean_h = ((1.0 + zy * zy) * zxx - 2.0 * zx * zy * zxy + (1.0 + zx * zx) * zyy)
+                / (2.0 * g * g.sqrt());
+            let gauss_k = (zxx * zyy - zxy * zxy) / (g * g);
+            let disc = (mean_h * mean_h - gauss_k).max(0.0).sqrt();
+            let k1 = (mean_h + disc).abs();
+            let k2 = (mean_h - disc).abs();
+            max_kappa = max_kappa.max(k1.max(k2));
+        }
+    }
+    let focal_ratio = 0.5 * thickness * max_kappa;
+    if !focal_ratio.is_finite() || focal_ratio >= 1.0 {
+        return Err(format!(
+            "focal_singularity: WrinkleShell normal-offset regularity violated (h/2 * max|kappa| = {focal_ratio:.4} >= 1.0)"
+        ));
+    }
+    Ok(())
+}
+
+fn project_to_wrinkle_midsurface(
+    profile: &CompiledWrinkleProfile,
+    width: f64,
+    period_y: f64,
+    z0: f64,
+    point: [f64; 3],
+) -> (f64, f64, f64, [f64; 3]) {
+    let mut x0 = point[0];
+    let mut y0 = point[1];
+    for _ in 0..6 {
+        let (zm, zx, zy) = wrinkle_eval_surface_and_grad(profile, width, period_y, z0, x0, y0);
+        let dx = x0 - point[0];
+        let dy = y0 - point[1];
+        let dz = zm - point[2];
+        let gx = dx + dz * zx;
+        let gy = dy + dz * zy;
+        let h11 = 1.0 + zx * zx;
+        let h12 = zx * zy;
+        let h22 = 1.0 + zy * zy;
+        let det = h11 * h22 - h12 * h12;
+        if det <= 1.0e-30 {
+            break;
+        }
+        let step_x = (h22 * gx - h12 * gy) / det;
+        let step_y = (-h12 * gx + h11 * gy) / det;
+        x0 -= step_x;
+        y0 -= step_y;
+        if step_x * step_x + step_y * step_y < 1.0e-30 {
+            break;
+        }
+    }
+    let (zm, zx, zy) = wrinkle_eval_surface_and_grad(profile, width, period_y, z0, x0, y0);
+    let sqrt_g = (1.0 + zx * zx + zy * zy).sqrt();
+    let n = [-zx / sqrt_g, -zy / sqrt_g, 1.0 / sqrt_g];
+    let xi = (point[0] - x0) * n[0] + (point[1] - y0) * n[1] + (point[2] - zm) * n[2];
+    (x0, y0, xi, n)
+}
+
+pub(crate) fn evaluate_wrinkle_shell_sdf(
+    profile: &CompiledWrinkleProfile,
+    width: f64,
+    period_y: f64,
+    thickness: f64,
+    z0: f64,
+    point: [f64; 3],
+) -> f64 {
+    let (x0, y0, xi, _) = project_to_wrinkle_midsurface(profile, width, period_y, z0, point);
+    let d_x = x0.abs() - 0.5 * width;
+    let d_y = y0.abs() - 0.5 * period_y;
+    let d_n = xi.abs() - 0.5 * thickness;
+    let outside = (d_x.max(0.0).powi(2) + d_y.max(0.0).powi(2) + d_n.max(0.0).powi(2)).sqrt();
+    let inside = d_x.max(d_y).max(d_n).min(0.0);
+    outside + inside
+}
+
+pub(crate) fn evaluate_wrinkle_shell_normal(
+    profile: &CompiledWrinkleProfile,
+    width: f64,
+    period_y: f64,
+    z0: f64,
+    point: [f64; 3],
+) -> [f64; 3] {
+    let (_, _, _, n) = project_to_wrinkle_midsurface(profile, width, period_y, z0, point);
+    n
+}
+
+pub(crate) fn wrinkle_shell_bounds(
+    profile: &CompiledWrinkleProfile,
+    width: f64,
+    period_y: f64,
+    thickness: f64,
+    z0: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let nx = 65usize;
+    let ny = 9usize;
+    let half_h = 0.5 * thickness;
+    let mut x_min = -0.5 * width;
+    let mut x_max = 0.5 * width;
+    let mut y_min = -0.5 * period_y;
+    let mut y_max = 0.5 * period_y;
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for ix in 0..nx {
+        let x = -0.5 * width + width * (ix as f64) / ((nx - 1) as f64);
+        for iy in 0..ny {
+            let y = -0.5 * period_y + period_y * (iy as f64) / ((ny - 1) as f64);
+            let (zm, zx, zy) = wrinkle_eval_surface_and_grad(profile, width, period_y, z0, x, y);
+            let sqrt_g = (1.0 + zx * zx + zy * zy).sqrt();
+            let nx_v = -zx / sqrt_g;
+            let ny_v = -zy / sqrt_g;
+            let nz_v = 1.0 / sqrt_g;
+            for sign in [-1.0_f64, 1.0_f64] {
+                let rx = x + sign * half_h * nx_v;
+                let ry = y + sign * half_h * ny_v;
+                let rz = zm + sign * half_h * nz_v;
+                x_min = x_min.min(rx);
+                x_max = x_max.max(rx);
+                if ny_v.abs() > 1.0e-12 {
+                    y_min = y_min.min(ry);
+                    y_max = y_max.max(ry);
+                }
+                z_min = z_min.min(rz);
+                z_max = z_max.max(rz);
+            }
+        }
+    }
+    ([x_min, y_min, z_min], [x_max, y_max, z_max])
 }
 
 #[cfg(test)]

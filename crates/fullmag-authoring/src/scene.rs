@@ -814,6 +814,255 @@ where
     Option::<fullmag_ir::FdmPeriodicityIR>::deserialize(deserializer).map(Some)
 }
 
+fn default_llb_spin_s() -> f64 {
+    1.5
+}
+
+fn default_llb_lambda_damp() -> f64 {
+    0.02
+}
+
+fn default_llb_m_reg() -> f64 {
+    1.0e-12
+}
+
+fn default_thermo_nu_a() -> f64 {
+    1.8
+}
+
+fn default_thermo_nu_k() -> f64 {
+    3.0
+}
+
+fn default_thermo_nu_d() -> f64 {
+    1.8
+}
+
+fn default_thermo_kuzmin_s() -> f64 {
+    1.6
+}
+
+fn default_thermo_kuzmin_beta() -> f64 {
+    0.36
+}
+
+fn deserialize_optional_u64_decimal_seed<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::Number(num)) => {
+            if let Some(u) = num.as_u64() {
+                Ok(Some(u.to_string()))
+            } else {
+                Err(serde::de::Error::custom(
+                    "thermal_seed must be a non-negative integer or decimal u64 string",
+                ))
+            }
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "thermal_seed must be a decimal u64 string or unsigned integer",
+        )),
+    }
+}
+
+/// Authored spin dynamics equation (`llg` vs singularity-free Brillouin-Landau `llb`).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SceneStudyDynamicsState {
+    Llg {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gyromagnetic_ratio: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integrator: Option<String>,
+    },
+    Llb {
+        temperature_k: f64,
+        #[serde(default = "default_llb_spin_s")]
+        spin_s: f64,
+        #[serde(default = "default_llb_lambda_damp")]
+        lambda_damp: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mu_at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gyromagnetic_ratio: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integrator: Option<String>,
+        #[serde(default)]
+        stochastic: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_optional_u64_decimal_seed"
+        )]
+        thermal_seed: Option<String>,
+        #[serde(default = "default_llb_m_reg")]
+        m_reg: f64,
+    },
+}
+
+impl SceneStudyDynamicsState {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Llg {
+                gyromagnetic_ratio, ..
+            } => {
+                if let Some(gamma) = gyromagnetic_ratio {
+                    if !gamma.is_finite() || *gamma <= 0.0 {
+                        return Err("study.dynamics.gyromagnetic_ratio must be finite and > 0");
+                    }
+                }
+                Ok(())
+            }
+            Self::Llb {
+                temperature_k,
+                spin_s,
+                lambda_damp,
+                mu_at,
+                gyromagnetic_ratio,
+                thermal_seed,
+                m_reg,
+                ..
+            } => {
+                if !temperature_k.is_finite() || *temperature_k < 0.0 {
+                    return Err("study.dynamics.temperature_k must be finite and >= 0 K");
+                }
+                if !spin_s.is_finite() || *spin_s <= 0.0 {
+                    return Err("study.dynamics.spin_s must be finite and > 0");
+                }
+                if !lambda_damp.is_finite() || *lambda_damp <= 0.0 {
+                    return Err("study.dynamics.lambda_damp must be finite and > 0");
+                }
+                if let Some(mu) = mu_at {
+                    if !mu.is_finite() || *mu <= 0.0 {
+                        return Err("study.dynamics.mu_at must be finite and > 0 J/T");
+                    }
+                }
+                if let Some(gamma) = gyromagnetic_ratio {
+                    if !gamma.is_finite() || *gamma <= 0.0 {
+                        return Err("study.dynamics.gyromagnetic_ratio must be finite and > 0");
+                    }
+                }
+                if !m_reg.is_finite() || *m_reg <= 0.0 {
+                    return Err("study.dynamics.m_reg must be finite and > 0");
+                }
+                if let Some(seed) = thermal_seed {
+                    if seed.is_empty()
+                        || seed.starts_with('0')
+                        || seed.len() > 20
+                        || !seed.bytes().all(|b| b.is_ascii_digit())
+                        || !matches!(seed.parse::<u64>(), Ok(v) if v > 0)
+                    {
+                        return Err(
+                            "study.dynamics.thermal_seed must be a canonical positive u64 decimal string",
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Authored Callen-Callen / Kuz'min strain-thermodynamic rescaling law.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SceneStrainThermodynamicLawState {
+    pub tc0_k: f64,
+    #[serde(default = "default_thermo_nu_a")]
+    pub nu_a: f64,
+    #[serde(default = "default_thermo_nu_k")]
+    pub nu_k: f64,
+    #[serde(default = "default_thermo_nu_d")]
+    pub nu_d: f64,
+    #[serde(default = "default_thermo_kuzmin_s")]
+    pub kuzmin_s: f64,
+    #[serde(default = "default_thermo_kuzmin_beta")]
+    pub kuzmin_beta: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_k: Option<f64>,
+    #[serde(default = "default_true")]
+    pub allow_zero_ms: bool,
+    #[serde(default)]
+    pub chi_pm_curie_constant_k: f64,
+}
+
+impl SceneStrainThermodynamicLawState {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.tc0_k.is_finite() || self.tc0_k <= 0.0 {
+            return Err("study.thermodynamics.scaling.tc0_k must be finite and > 0 K");
+        }
+        if !self.nu_a.is_finite() || self.nu_a <= 1.0 {
+            return Err("study.thermodynamics.scaling.nu_a must be finite and > 1");
+        }
+        if !self.nu_k.is_finite() || self.nu_k <= 1.0 {
+            return Err("study.thermodynamics.scaling.nu_k must be finite and > 1");
+        }
+        if !self.nu_d.is_finite() || self.nu_d <= 1.0 {
+            return Err("study.thermodynamics.scaling.nu_d must be finite and > 1");
+        }
+        if !self.kuzmin_s.is_finite() || self.kuzmin_s <= 0.0 {
+            return Err("study.thermodynamics.scaling.kuzmin_s must be finite and > 0");
+        }
+        if !self.kuzmin_beta.is_finite() || self.kuzmin_beta <= 0.0 {
+            return Err("study.thermodynamics.scaling.kuzmin_beta must be finite and > 0");
+        }
+        if let Some(temp) = self.temperature_k {
+            if !temp.is_finite() || temp < 0.0 {
+                return Err("study.thermodynamics.scaling.temperature_k must be finite and >= 0 K");
+            }
+        }
+        if !self.chi_pm_curie_constant_k.is_finite() || self.chi_pm_curie_constant_k < 0.0 {
+            return Err(
+                "study.thermodynamics.scaling.chi_pm_curie_constant_k must be finite and >= 0",
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Authored study-level thermodynamic scaling and paramagnetic subdomain mask state.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SceneStudyThermodynamicsState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaling: Option<SceneStrainThermodynamicLawState>,
+    #[serde(default)]
+    pub allow_zero_ms: bool,
+}
+
+impl SceneStudyThermodynamicsState {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(scaling) = &self.scaling {
+            scaling.validate()?;
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_scene_dynamics_presence<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Box<SceneStudyDynamicsState>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Box<SceneStudyDynamicsState>>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_scene_thermodynamics_presence<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Box<SceneStudyThermodynamicsState>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Box<SceneStudyThermodynamicsState>>::deserialize(deserializer).map(Some)
+}
+
 /// A stage scalar that is numeric in the canonical scene representation.
 ///
 /// `LegacyText` is retained only to read older script-builder archives. Valid
@@ -1307,6 +1556,20 @@ pub struct SceneStudyState {
     #[serde(default, skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_scene_thermal_noise_presence")]
     pub thermal_noise: Option<Option<crate::ScriptBuilderThermalNoiseState>>,
+    // Missing preserves script intent; null explicitly resets to default LLG dynamics.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_scene_dynamics_presence"
+    )]
+    pub dynamics: Option<Option<Box<SceneStudyDynamicsState>>>,
+    // Missing preserves script intent; null explicitly clears thermodynamic scaling.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_scene_thermodynamics_presence"
+    )]
+    pub thermodynamics: Option<Option<Box<SceneStudyThermodynamicsState>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated_interfacial_dmi: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2016,6 +2279,14 @@ pub enum SceneMaterialParameterName {
     Ms,
     #[serde(alias = "Aex", alias = "aex")]
     Aex,
+    #[serde(
+        alias = "AexPerp",
+        alias = "aexPerp",
+        alias = "A_perp",
+        alias = "a_perp",
+        alias = "exchange_stiffness_perp"
+    )]
+    AexPerp,
     #[serde(alias = "Alpha", alias = "alpha")]
     Alpha,
     #[serde(alias = "Ku1", alias = "ku1")]
@@ -2044,6 +2315,15 @@ pub enum SceneMaterialParameterName {
         alias = "dmi_interface_normal"
     )]
     DmiInterfaceNormal,
+    #[serde(
+        alias = "Tc",
+        alias = "tc",
+        alias = "Tc_field",
+        alias = "tc_field",
+        alias = "curie_temperature",
+        alias = "curie_temperature_field"
+    )]
+    Tc,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, utoipa::ToSchema)]

@@ -667,6 +667,95 @@ bool gpu_state_upload_ms_weighted_node_volumes(
     return true;
 }
 
+bool gpu_state_upload_llb_tc_field(
+    FemGpuState &state,
+    const double *tc_field,
+    uint64_t tc_field_len,
+    double uniform_tc_k,
+    TransferAudit &audit,
+    std::string &error)
+{
+    if (!state.lifecycle.allocated) {
+        state.materials.tc_uploaded = false;
+        return true;
+    }
+    const uint64_t node_count = state.lifecycle.node_count;
+    if (tc_field_len != 0u && (tc_field == nullptr || tc_field_len != node_count)) {
+        error = "FEM GPU LLB tc_field length must match FEM node count";
+        return false;
+    }
+    if (state.materials.tc == nullptr) {
+        if (!gpu_device_allocate_double(
+                state.materials.tc, node_count, state.lifecycle.device_bytes, error)) {
+            return false;
+        }
+    }
+    std::vector<double> expanded;
+    const double *src = tc_field;
+    if (tc_field_len == 0u) {
+        expanded.assign(static_cast<size_t>(node_count), uniform_tc_k);
+        src = expanded.data();
+    }
+    if (!gpu_mtj_runtime_coefficients_upload(
+            src,
+            node_count,
+            state.materials.tc,
+            audit,
+            error)) {
+        state.materials.tc_uploaded = false;
+        return false;
+    }
+    state.materials.tc_uploaded = true;
+    state.rk.fsal_valid = false;
+    invalidate_rk_endpoint(state);
+    return true;
+}
+
+bool gpu_state_upload_active_nonzero_ms_mask(
+    FemGpuState &state,
+    const uint8_t *active_mask,
+    uint64_t active_mask_len,
+    TransferAudit &audit,
+    std::string &error)
+{
+    if (!state.lifecycle.allocated) {
+        state.mesh_regions.active_nonzero_ms_node_count = 0;
+        return true;
+    }
+    const uint64_t node_count = state.lifecycle.node_count;
+    if (active_mask == nullptr || active_mask_len != node_count) {
+        error = "FEM GPU active nonzero-Ms mask length must match FEM node count";
+        return false;
+    }
+    if (state.mesh_regions.active_nonzero_ms_node_mask == nullptr) {
+        if (!gpu_device_allocate_u8(
+                state.mesh_regions.active_nonzero_ms_node_mask,
+                node_count,
+                state.lifecycle.device_bytes,
+                error)) {
+            return false;
+        }
+    }
+#if FULLMAG_HAS_CUDA_RUNTIME
+    const size_t bytes = static_cast<size_t>(node_count) * sizeof(uint8_t);
+    const cudaError_t rc = cudaMemcpy(
+        state.mesh_regions.active_nonzero_ms_node_mask,
+        active_mask,
+        bytes,
+        cudaMemcpyHostToDevice);
+    if (rc != cudaSuccess) {
+        error = std::string("cudaMemcpy active_nonzero_ms_node_mask failed: ") +
+            cudaGetErrorString(rc);
+        return false;
+    }
+    record_host_to_device(audit, static_cast<uint64_t>(bytes));
+#else
+    (void)audit;
+#endif
+    state.mesh_regions.active_nonzero_ms_node_count = node_count;
+    return true;
+}
+
 bool gpu_state_upload_stt_target_mask(
     FemGpuState &state,
     const uint8_t *active_node_mask,

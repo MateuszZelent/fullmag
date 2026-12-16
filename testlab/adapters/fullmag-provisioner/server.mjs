@@ -58,6 +58,8 @@ const EXEC_SOLVER_SAFE_ENV_RE =
   /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
 // Standalone agent, no compiled @testlab/contracts dependency on the host.
 const MAX_SCENARIO_TIMEOUT_S = 86_400;
+// Match runner-solver's outage tolerance through claim, renewal and handoff.
+const BUILD_JOB_LEASE_S = 30 * 60;
 const EXEC_SOLVER_MAX_STDOUT_CHARS = 512 * 1024;
 const REPO_SUITE_TIMEOUT_MS = 180_000;
 const REPO_SUITE_MAX_OUTPUT_CHARS = 512 * 1024;
@@ -1536,12 +1538,12 @@ export async function executeBuildUpOrExecJob(job, ctx) {
   }, 250);
   flushTimer.unref?.();
 
-  // Renew SQLite job lease (`lease_ttl_s = 120`) every 25s during long builds so active builds never expire.
+  // Keep renewing every 25s, even when the Hub is slow to answer.
   const leaseHeartbeatTimer = setInterval(() => {
     ctx
       .portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/heartbeat`, {
         claimed_by: claimedBy,
-        lease_ttl_s: 120,
+        lease_ttl_s: BUILD_JOB_LEASE_S,
       })
       .catch(() => {});
   }, ctx.jobHeartbeatMs);
@@ -1895,7 +1897,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
 
       try {
         // The build may have outlived its job. Check ownership before attaching a runner.
-        await confirmCheckout(ctx, job.job_id, "heartbeat", { claimed_by: claimedBy, lease_ttl_s: 120 });
+        await confirmCheckout(ctx, job.job_id, "heartbeat", { claimed_by: claimedBy, lease_ttl_s: BUILD_JOB_LEASE_S });
         const containers = await listDockerContainersAsync(ctx.execCmd);
         const frontendName = `${lease.composeProject}-frontend-1`;
         const matchedBackend = containers.find(c => c.project === lease.composeProject && c.name === backendContainer);
@@ -2433,7 +2435,7 @@ export async function runConcurrentProvisionerLoops(config = {}) {
       runLaneClaimLoop({
         poolLane: "build_up",
         lanes: ["build_up"],
-        leaseTtlS: 120,
+        leaseTtlS: BUILD_JOB_LEASE_S,
         loopWaitMs: waitMs,
       }),
     ]);

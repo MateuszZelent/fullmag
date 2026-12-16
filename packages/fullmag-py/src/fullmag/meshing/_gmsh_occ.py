@@ -30,6 +30,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
 )
 from ._gmsh_types import MeshData, SharedDomainMeshResult
@@ -145,6 +146,7 @@ def is_occ_compatible(geometries: list[Geometry]) -> bool:
                 PolygonPrism,
                 ArchWaveguide,
                 SinWaveguide,
+                WrinkleShell,
                 *ANTENNA_LAYOUT_TYPES,
             ),
         ):

@@ -3,8 +3,8 @@
 use crate::fdm::shared::observables::{EffectiveFieldObservables, StepReport};
 use crate::vector::normalized;
 use crate::{
-    EngineError, EvaluationRequest, ExchangeLlgProblem, FftWorkspace, GridShape, Result, Vector3,
-    VectorFieldSoA, FDM_ADAPTIVE_CONTROLLER_MAX_REJECTED_ATTEMPTS,
+    EngineError, EngineErrorCode, EvaluationRequest, ExchangeLlgProblem, FftWorkspace, GridShape,
+    Result, Vector3, VectorFieldSoA, FDM_ADAPTIVE_CONTROLLER_MAX_REJECTED_ATTEMPTS,
     FDM_ADAPTIVE_CONTROLLER_POLICY_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -306,6 +306,69 @@ impl ExchangeLlgState {
             adaptive_previous_error: None,
             abm_history: AbmHistory::new(),
         })
+    }
+
+    /// Construct an unprojected R^3 magnetization state (for LLB dynamics) without
+    /// normalizing vectors to the unit sphere. Rejects non-finite components fail-closed.
+    pub fn new_unprojected(grid: GridShape, magnetization: Vec<Vector3>) -> Result<Self> {
+        if magnetization.len() != grid.cell_count() {
+            return Err(EngineError::new(format!(
+                "magnetization length {} does not match grid cell count {}",
+                magnetization.len(),
+                grid.cell_count()
+            )));
+        }
+        for v in &magnetization {
+            if v.iter().any(|c| c.is_nan()) {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::NaNValue,
+                    "unprojected magnetization contains NaN",
+                ));
+            }
+            if v.iter().any(|c| c.is_infinite()) {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InfiniteValue,
+                    "unprojected magnetization contains infinite value",
+                ));
+            }
+        }
+        Ok(Self {
+            grid,
+            magnetization,
+            time_seconds: 0.0,
+            k_fsal: None,
+            adaptive_previous_error: None,
+            abm_history: AbmHistory::new(),
+        })
+    }
+
+    /// Replace the magnetization vector without normalizing to the unit sphere (for LLB).
+    pub fn set_magnetization_unprojected(&mut self, magnetization: Vec<Vector3>) -> Result<()> {
+        if magnetization.len() != self.grid.cell_count() {
+            return Err(EngineError::new(format!(
+                "magnetization length {} does not match grid cell count {}",
+                magnetization.len(),
+                self.grid.cell_count()
+            )));
+        }
+        for v in &magnetization {
+            if v.iter().any(|c| c.is_nan()) {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::NaNValue,
+                    "unprojected magnetization contains NaN",
+                ));
+            }
+            if v.iter().any(|c| c.is_infinite()) {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InfiniteValue,
+                    "unprojected magnetization contains infinite value",
+                ));
+            }
+        }
+        self.magnetization = magnetization;
+        self.invalidate_fsal();
+        self.reset_abm_history();
+        Ok(())
     }
 
     pub fn uniform(grid: GridShape, value: Vector3) -> Result<Self> {

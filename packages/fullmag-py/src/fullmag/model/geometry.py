@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ast
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from numbers import Real
 from typing import Annotated, Literal, TypeAlias
+
+import numpy as np
 
 from fullmag._schema_meta import ParamMeta
 from fullmag._validation import (
@@ -2217,6 +2220,529 @@ class ArchWaveguide(_GeometryOps):
         }
 
 
+_WRINKLE_SAFE_FUNCS: dict[str, object] = {
+    "sin": np.sin,
+    "cos": np.cos,
+    "tan": np.tan,
+    "asin": np.arcsin,
+    "acos": np.arccos,
+    "atan": np.arctan,
+    "sinh": np.sinh,
+    "cosh": np.cosh,
+    "tanh": np.tanh,
+    "exp": np.exp,
+    "log": np.log,
+    "sqrt": np.sqrt,
+    "abs": np.abs,
+    "pow": np.power,
+    "min": np.minimum,
+    "max": np.maximum,
+}
+
+_WRINKLE_SAFE_CONSTS: dict[str, float] = {
+    "pi": math.pi,
+    "e": math.e,
+}
+
+
+def _parse_wrinkle_profile_ast(profile_expr: str) -> tuple[ast.Expression, bool]:
+    """Parse and validate a safe symbolic profile expression z(x) or z(x, y)."""
+    text = require_non_empty(profile_expr, "profile")
+    try:
+        tree = ast.parse(text, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"invalid WrinkleShell profile expression {text!r}: {exc}") from exc
+
+    uses_y = False
+    for node in ast.walk(tree):
+        if isinstance(
+            node,
+            (
+                ast.Expression,
+                ast.BinOp,
+                ast.UnaryOp,
+                ast.Add,
+                ast.Sub,
+                ast.Mult,
+                ast.Div,
+                ast.Pow,
+                ast.USub,
+                ast.UAdd,
+                ast.Load,
+            ),
+        ):
+            continue
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError(
+                    f"WrinkleShell profile expression must use real numeric constants, got {node.value!r}"
+                )
+            continue
+        if isinstance(node, ast.Name):
+            if node.id == "y":
+                uses_y = True
+            elif node.id not in ("x", *_WRINKLE_SAFE_CONSTS, *_WRINKLE_SAFE_FUNCS):
+                raise ValueError(
+                    f"WrinkleShell profile expression references unsupported symbol {node.id!r}"
+                )
+            continue
+        if isinstance(node, ast.Call):
+            if (
+                not isinstance(node.func, ast.Name)
+                or node.func.id not in _WRINKLE_SAFE_FUNCS
+                or node.keywords
+            ):
+                raise ValueError(
+                    "WrinkleShell profile expression only allows standard math function calls"
+                )
+            continue
+        raise ValueError(
+            f"WrinkleShell profile expression contains unsupported syntax: {type(node).__name__}"
+        )
+    return tree, uses_y
+
+
+def _eval_wrinkle_ast(node: ast.AST, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    if isinstance(node, ast.Expression):
+        return _eval_wrinkle_ast(node.body, x, y)
+    if isinstance(node, ast.Constant):
+        return np.full_like(x, float(node.value), dtype=np.float64)
+    if isinstance(node, ast.Name):
+        if node.id == "x":
+            return x
+        if node.id == "y":
+            return y
+        if node.id in _WRINKLE_SAFE_CONSTS:
+            return np.full_like(x, _WRINKLE_SAFE_CONSTS[node.id], dtype=np.float64)
+        raise ValueError(f"unsupported symbol {node.id!r}")
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_wrinkle_ast(node.operand, x, y)
+        if isinstance(node.op, ast.USub):
+            return -operand
+        if isinstance(node.op, ast.UAdd):
+            return operand
+        raise ValueError(f"unsupported unary op {type(node.op).__name__}")
+    if isinstance(node, ast.BinOp):
+        left = _eval_wrinkle_ast(node.left, x, y)
+        right = _eval_wrinkle_ast(node.right, x, y)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            return left / right
+        if isinstance(node.op, ast.Pow):
+            return np.power(left, right)
+        raise ValueError(f"unsupported binary op {type(node.op).__name__}")
+    if isinstance(node, ast.Call):
+        assert isinstance(node.func, ast.Name)
+        fn = _WRINKLE_SAFE_FUNCS[node.func.id]
+        args = [_eval_wrinkle_ast(arg, x, y) for arg in node.args]
+        return np.asarray(fn(*args), dtype=np.float64)  # type: ignore[operator]
+    raise ValueError(f"unsupported AST node {type(node).__name__}")
+
+
+@dataclass(frozen=True, slots=True)
+class WrinkleShell(_GeometryOps):
+    """Normal-offset constant-thickness curvilinear 2D vdW wrinkle shell.
+
+    Models a shell of constant normal thickness ``h = thickness`` around the
+    mid-surface ``r0(x, y) = (x, y, z0 + profile(x, y))`` for
+    ``x in [-width/2, +width/2]`` and ``y in [-period_y/2, +period_y/2]``:
+
+        r(x, y, xi) = r0(x, y) + xi * n0(x, y),   xi in [-h/2, +h/2].
+
+    Enforces the focal caustic regularity condition
+    ``(h / 2) * max(|kappa_1|, |kappa_2|) < 1`` at construction time.
+    """
+
+    width: float
+    period_y: float
+    thickness: float
+    profile_expr: str
+    membrane_strain: float = 0.0
+    c13_over_c33: float = 0.25
+    z0: float = 0.0
+    name: str = "wrinkle_shell"
+
+    def __init__(
+        self,
+        width: float,
+        period_y: float,
+        thickness: float,
+        profile: str | None = None,
+        *,
+        profile_expr: str | None = None,
+        membrane_strain: float = 0.0,
+        c13_over_c33: float = 0.25,
+        z0: float = 0.0,
+        name: str = "wrinkle_shell",
+    ) -> None:
+        if profile is not None and profile_expr is not None and profile != profile_expr:
+            raise ValueError("specify either 'profile' or 'profile_expr', not both")
+        resolved_profile = profile if profile is not None else profile_expr
+        if resolved_profile is None:
+            raise ValueError("WrinkleShell requires a symbolic 'profile' expression")
+        object.__setattr__(self, "width", require_positive(width, "width"))
+        object.__setattr__(self, "period_y", require_positive(period_y, "period_y"))
+        object.__setattr__(self, "thickness", require_positive(thickness, "thickness"))
+        object.__setattr__(self, "profile_expr", require_non_empty(resolved_profile, "profile"))
+        object.__setattr__(self, "membrane_strain", _require_finite(membrane_strain, "membrane_strain"))
+        object.__setattr__(self, "c13_over_c33", _require_finite(c13_over_c33, "c13_over_c33"))
+        object.__setattr__(self, "z0", _require_finite(z0, "z0"))
+        object.__setattr__(self, "name", require_non_empty(name, "name"))
+
+        # Parse and validate focal caustic regularity (h/2)*max|kappa| < 1.
+        _parse_wrinkle_profile_ast(self.profile_expr)
+        focal_ratio = self.max_focal_ratio()
+        if not math.isfinite(focal_ratio) or focal_ratio >= 1.0 - 1.0e-9:
+            raise ValueError(
+                f"focal_singularity: WrinkleShell thickness h={self.thickness:.3e} m "
+                f"violates normal-offset regularity (0.5*h*max|kappa|={focal_ratio:.6g} >= 1)"
+            )
+
+    @property
+    def profile(self) -> str:
+        return self.profile_expr
+
+    @property
+    def geometry_name(self) -> str:
+        return self.name
+
+    @property
+    def uses_y_coordinate(self) -> bool:
+        _, uses_y = _parse_wrinkle_profile_ast(self.profile_expr)
+        return uses_y
+
+    def _eval_profile_arrays(
+        self,
+        x: np.ndarray,
+        y: np.ndarray,
+    ) -> np.ndarray:
+        tree, _ = _parse_wrinkle_profile_ast(self.profile_expr)
+        bx, by = np.broadcast_arrays(
+            np.asarray(x, dtype=np.float64),
+            np.asarray(y, dtype=np.float64),
+        )
+        val = self.z0 + _eval_wrinkle_ast(tree, bx, by)
+        if not np.all(np.isfinite(val)):
+            raise ValueError("WrinkleShell profile evaluated to non-finite values")
+        return val
+
+    def mid_surface_z(
+        self,
+        x: float | np.ndarray,
+        y: float | np.ndarray = 0.0,
+    ) -> float | np.ndarray:
+        scalar = np.ndim(x) == 0 and np.ndim(y) == 0
+        out = self._eval_profile_arrays(np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64))
+        return float(out.item()) if scalar else out
+
+    def _derivatives(
+        self,
+        x: np.ndarray,
+        y: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        hx = max(1.0e-12, 1.0e-5 * self.width)
+        hy = max(1.0e-12, 1.0e-5 * self.period_y)
+        bx, by = np.broadcast_arrays(
+            np.asarray(x, dtype=np.float64),
+            np.asarray(y, dtype=np.float64),
+        )
+        z = self._eval_profile_arrays(bx, by)
+        zp_x = self._eval_profile_arrays(bx + hx, by)
+        zm_x = self._eval_profile_arrays(bx - hx, by)
+        zx = (zp_x - zm_x) / (2.0 * hx)
+        zxx = (zp_x - 2.0 * z + zm_x) / (hx * hx)
+
+        if self.uses_y_coordinate:
+            zp_y = self._eval_profile_arrays(bx, by + hy)
+            zm_y = self._eval_profile_arrays(bx, by - hy)
+            zy = (zp_y - zm_y) / (2.0 * hy)
+            zyy = (zp_y - 2.0 * z + zm_y) / (hy * hy)
+            zpp = self._eval_profile_arrays(bx + hx, by + hy)
+            zpm = self._eval_profile_arrays(bx + hx, by - hy)
+            zmp = self._eval_profile_arrays(bx - hx, by + hy)
+            zmm = self._eval_profile_arrays(bx - hx, by - hy)
+            zxy = (zpp - zpm - zmp + zmm) / (4.0 * hx * hy)
+        else:
+            zeros = np.zeros_like(z)
+            zy = zeros
+            zxy = zeros
+            zyy = zeros
+        return z, zx, zy, zxx, zxy, zyy
+
+    def surface_normal(
+        self,
+        x: float | np.ndarray,
+        y: float | np.ndarray = 0.0,
+    ) -> tuple[float, float, float] | np.ndarray:
+        scalar = np.ndim(x) == 0 and np.ndim(y) == 0
+        _, zx, zy, _, _, _ = self._derivatives(
+            np.asarray(x, dtype=np.float64),
+            np.asarray(y, dtype=np.float64),
+        )
+        inv_g = 1.0 / np.sqrt(1.0 + zx * zx + zy * zy)
+        nx = -zx * inv_g
+        ny = -zy * inv_g
+        nz = inv_g
+        if scalar:
+            return (float(nx.item()), float(ny.item()), float(nz.item()))
+        return np.stack([nx, ny, nz], axis=-1)
+
+    def principal_curvatures(
+        self,
+        x: float | np.ndarray,
+        y: float | np.ndarray = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(kappa_1, kappa_2, mean_H, gauss_K)`` on the mid-surface."""
+        _, zx, zy, zxx, zxy, zyy = self._derivatives(
+            np.asarray(x, dtype=np.float64),
+            np.asarray(y, dtype=np.float64),
+        )
+        e_form = 1.0 + zx * zx
+        f_form = zx * zy
+        g_form = 1.0 + zy * zy
+        det_g = e_form * g_form - f_form * f_form
+        sqrt_g = np.sqrt(det_g)
+        l_form = zxx / sqrt_g
+        m_form = zxy / sqrt_g
+        n_form = zyy / sqrt_g
+        mean_h = (e_form * n_form - 2.0 * f_form * m_form + g_form * l_form) / (2.0 * det_g)
+        gauss_k = (l_form * n_form - m_form * m_form) / det_g
+        disc = np.sqrt(np.maximum(0.0, mean_h * mean_h - gauss_k))
+        kappa_1 = mean_h + disc
+        kappa_2 = mean_h - disc
+        return kappa_1, kappa_2, mean_h, gauss_k
+
+    def max_focal_ratio(self, *, n_samples_x: int = 257, n_samples_y: int = 33) -> float:
+        """Compute ``(h / 2) * max(|kappa_1|, |kappa_2|)`` over the mid-surface domain."""
+        xs = np.linspace(-0.5 * self.width, 0.5 * self.width, max(9, int(n_samples_x)), dtype=np.float64)
+        if self.uses_y_coordinate:
+            ys = np.linspace(-0.5 * self.period_y, 0.5 * self.period_y, max(5, int(n_samples_y)), dtype=np.float64)
+            gx, gy = np.meshgrid(xs, ys, indexing="ij")
+        else:
+            gx = xs
+            gy = np.zeros_like(xs)
+        k1, k2, _, _ = self.principal_curvatures(gx, gy)
+        max_k = float(np.max(np.maximum(np.abs(k1), np.abs(k2))))
+        return 0.5 * self.thickness * max_k
+
+    def project_foot_point(
+        self,
+        x: float | np.ndarray,
+        y: float | np.ndarray,
+        z: float | np.ndarray,
+        *,
+        iterations: int = 6,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Project 3D point(s) onto the mid-surface foot-point ``(x0, y0, xi, n0)``."""
+        px, py, pz = np.broadcast_arrays(
+            np.asarray(x, dtype=np.float64),
+            np.asarray(y, dtype=np.float64),
+            np.asarray(z, dtype=np.float64),
+        )
+        half_w = 0.5 * self.width
+        half_py = 0.5 * self.period_y
+        x0 = np.clip(px, -half_w, half_w).copy()
+        y0 = np.clip(py, -half_py, half_py).copy() if self.uses_y_coordinate else py.copy()
+
+        for _ in range(iterations):
+            z0, zx, zy, zxx, zxy, zyy = self._derivatives(x0, y0)
+            dx = x0 - px
+            dy = y0 - py
+            dz = z0 - pz
+            gx = dx + dz * zx
+            if not self.uses_y_coordinate:
+                hxx = np.maximum(1.0e-12, 1.0 + zx * zx + dz * zxx)
+                step_x = np.clip(gx / hxx, -0.25 * self.width, 0.25 * self.width)
+                x0 = np.clip(x0 - step_x, -half_w, half_w)
+            else:
+                gy = dy + dz * zy
+                hxx = 1.0 + zx * zx + dz * zxx
+                hxy = zx * zy + dz * zxy
+                hyy = 1.0 + zy * zy + dz * zyy
+                det = hxx * hyy - hxy * hxy
+                safe_det = np.where(np.abs(det) > 1.0e-18, det, 1.0)
+                step_x = np.where(np.abs(det) > 1.0e-18, (hyy * gx - hxy * gy) / safe_det, 0.0)
+                step_y = np.where(np.abs(det) > 1.0e-18, (hxx * gy - hxy * gx) / safe_det, 0.0)
+                x0 = np.clip(x0 - np.clip(step_x, -0.25 * self.width, 0.25 * self.width), -half_w, half_w)
+                y0 = np.clip(y0 - np.clip(step_y, -0.25 * self.period_y, 0.25 * self.period_y), -half_py, half_py)
+
+        z0, zx, zy, _, _, _ = self._derivatives(x0, y0)
+        inv_g = 1.0 / np.sqrt(1.0 + zx * zx + zy * zy)
+        nx = -zx * inv_g
+        ny = -zy * inv_g
+        nz = inv_g
+        xi = (px - x0) * nx + (py - y0) * ny + (pz - z0) * nz
+        normal = np.stack([nx, ny, nz], axis=-1)
+        return x0, y0, xi, normal
+
+    def top_surface_z(
+        self,
+        x: float | np.ndarray,
+        y: float | np.ndarray = 0.0,
+    ) -> float | np.ndarray:
+        """Exact upper offset surface elevation ``z_top(x, y)`` for MFM lift scans."""
+        scalar = np.ndim(x) == 0 and np.ndim(y) == 0
+        qx, qy = np.broadcast_arrays(
+            np.asarray(x, dtype=np.float64),
+            np.asarray(y, dtype=np.float64),
+        )
+        half_h = 0.5 * self.thickness
+        half_w = 0.5 * self.width
+        half_py = 0.5 * self.period_y
+        x0 = np.clip(qx, -half_w, half_w).copy()
+        y0 = np.clip(qy, -half_py, half_py).copy() if self.uses_y_coordinate else qy.copy()
+        # Solve x0 + (h/2)*nx(x0, y0) = qx, y0 + (h/2)*ny(x0, y0) = qy via fixed-point iteration
+        for _ in range(6):
+            _, zx, zy, _, _, _ = self._derivatives(x0, y0)
+            inv_g = 1.0 / np.sqrt(1.0 + zx * zx + zy * zy)
+            nx = -zx * inv_g
+            ny = -zy * inv_g
+            x0 = np.clip(qx - half_h * nx, -half_w, half_w)
+            if self.uses_y_coordinate:
+                y0 = np.clip(qy - half_h * ny, -half_py, half_py)
+        z0, zx, zy, _, _, _ = self._derivatives(x0, y0)
+        nz = 1.0 / np.sqrt(1.0 + zx * zx + zy * zy)
+        z_top = z0 + half_h * nz
+        return float(z_top.item()) if scalar else z_top
+
+    def evaluate_strain(
+        self,
+        x: float | np.ndarray,
+        y: float | np.ndarray,
+        z: float | np.ndarray,
+        *,
+        component: Literal["effective", "ss", "nn", "tensor"] = "effective",
+    ) -> float | np.ndarray | dict[str, np.ndarray]:
+        """Evaluate Kirchhoff-Love curvilinear shell strain at 3D point(s) ``(x, y, z)``.
+
+        Uses ``eps_eff = membrane_strain - 2 * H(x0, y0) * xi`` (reducing to
+        ``membrane_strain - kappa_1 * xi`` for 1D ridges) and
+        ``eps_nn = -(C13 / C33) * eps_eff``.
+        """
+        scalar = np.ndim(x) == 0 and np.ndim(y) == 0 and np.ndim(z) == 0
+        x0, y0, xi, _ = self.project_foot_point(x, y, z)
+        k1, k2, mean_h, _ = self.principal_curvatures(x0, y0)
+        eps_eff = self.membrane_strain - 2.0 * mean_h * xi
+        eps_nn = -self.c13_over_c33 * eps_eff
+        if component == "tensor":
+            return {
+                "eps_eff": eps_eff,
+                "eps_ss": self.membrane_strain - xi * k1,
+                "eps_yy": -xi * k2,
+                "eps_nn": eps_nn,
+                "xi": xi,
+            }
+        if component == "nn":
+            out = eps_nn
+        elif component == "ss":
+            out = self.membrane_strain - xi * k1
+        elif component == "effective":
+            out = eps_eff
+        else:
+            raise ValueError(
+                f"component must be 'effective', 'ss', 'nn', or 'tensor', got {component!r}"
+            )
+        return float(out.item()) if scalar else out
+
+    def kirchhoff_love_strain_field(
+        self,
+        *,
+        frame: str = "object",
+        unit: str = "1",
+    ) -> object:
+        """Return a symbolic ``MaterialParameterField`` encoding Kirchhoff-Love in-plane strain.
+
+        Evaluates the centered-difference Weingarten curvature of ``profile_expr``
+        directly in ``fullmag_expr`` syntax so both FEM and FDM planners evaluate
+        the same spatial strain law without host-side discretization lock-in.
+        """
+        from fullmag.model.field_function import function as field_function
+
+        hx = max(1.0e-12, 1.0e-4 * self.width)
+        p0 = f"({self.profile_expr})"
+        # Substitute standalone variable `x` safely via AST rewriting
+        p_plus_x = _substitute_expr_var(self.profile_expr, "x", f"(x + {hx:.12e})")
+        p_minus_x = _substitute_expr_var(self.profile_expr, "x", f"(x - {hx:.12e})")
+        zx = f"(({p_plus_x} - {p_minus_x}) / ({2.0 * hx:.12e}))"
+        zxx = f"(({p_plus_x} - 2.0 * {p0} + {p_minus_x}) / ({hx * hx:.12e}))"
+        z_mid = f"({self.z0:.12e} + {p0})"
+        if not self.uses_y_coordinate:
+            sqrt_g = f"sqrt(1.0 + ({zx})**2)"
+            xi_expr = f"((z - {z_mid}) / {sqrt_g})"
+            kappa_expr = f"(({zxx}) / ({sqrt_g}**3))"
+            strain_expr = f"({self.membrane_strain:.12e} - ({xi_expr}) * ({kappa_expr}))"
+        else:
+            hy = max(1.0e-12, 1.0e-4 * self.period_y)
+            p_plus_y = _substitute_expr_var(self.profile_expr, "y", f"(y + {hy:.12e})")
+            p_minus_y = _substitute_expr_var(self.profile_expr, "y", f"(y - {hy:.12e})")
+            zy = f"(({p_plus_y} - {p_minus_y}) / ({2.0 * hy:.12e}))"
+            zyy = f"(({p_plus_y} - 2.0 * {p0} + {p_minus_y}) / ({hy * hy:.12e}))"
+            g_det = f"(1.0 + ({zx})**2 + ({zy})**2)"
+            sqrt_g = f"sqrt({g_det})"
+            xi_expr = f"((z - {z_mid}) / {sqrt_g})"
+            two_h = f"(((1.0 + ({zx})**2) * ({zyy}) + (1.0 + ({zy})**2) * ({zxx})) / (({g_det}) * ({sqrt_g})))"
+            strain_expr = f"({self.membrane_strain:.12e} - ({xi_expr}) * ({two_h}))"
+        return field_function(strain_expr, frame=frame, unit=unit)
+
+    def bounds(self, *, n_samples_x: int = 129, n_samples_y: int = 17) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """Return ``(min_xyz, max_xyz)`` bounding box of the normal-offset shell."""
+        xs = np.linspace(-0.5 * self.width, 0.5 * self.width, max(9, int(n_samples_x)), dtype=np.float64)
+        half_py = 0.5 * self.period_y
+        if self.uses_y_coordinate:
+            ys = np.linspace(-half_py, half_py, max(5, int(n_samples_y)), dtype=np.float64)
+            gx, gy = np.meshgrid(xs, ys, indexing="ij")
+        else:
+            gx = xs
+            gy = np.zeros_like(xs)
+        z0, zx, zy, _, _, _ = self._derivatives(gx, gy)
+        inv_g = 1.0 / np.sqrt(1.0 + zx * zx + zy * zy)
+        nx = -zx * inv_g
+        ny = -zy * inv_g
+        nz = inv_g
+        half_h = 0.5 * self.thickness
+        x_top = gx + half_h * nx
+        x_bot = gx - half_h * nx
+        z_top = z0 + half_h * nz
+        z_bot = z0 - half_h * nz
+        if self.uses_y_coordinate:
+            y_top = gy + half_h * ny
+            y_bot = gy - half_h * ny
+            y_min = float(min(np.min(y_top), np.min(y_bot)))
+            y_max = float(max(np.max(y_top), np.max(y_bot)))
+        else:
+            y_min = -half_py
+            y_max = half_py
+        return (
+            (float(min(np.min(x_top), np.min(x_bot))), y_min, float(min(np.min(z_top), np.min(z_bot)))),
+            (float(max(np.max(x_top), np.max(x_bot))), y_max, float(max(np.max(z_top), np.max(z_bot)))),
+        )
+
+    def to_ir(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "kind": "wrinkle_shell",
+            "width": self.width,
+            "period_y": self.period_y,
+            "thickness": self.thickness,
+            "profile_expr": self.profile_expr,
+            "membrane_strain": self.membrane_strain,
+            "c13_over_c33": self.c13_over_c33,
+            "z0": self.z0,
+        }
+
+
+def _substitute_expr_var(expr: str, var_name: str, replacement_expr: str) -> str:
+    """Safely replace standalone identifier ``var_name`` in an arithmetic expression."""
+    import re
+
+    return f"({re.sub(rf'(?<![A-Za-z0-9_]){re.escape(var_name)}(?![A-Za-z0-9_])', replacement_expr, expr)})"
+
+
 @dataclass(frozen=True, slots=True)
 class Ellipsoid(_GeometryOps):
     """Ellipsoid centered at origin with semi-axes (rx, ry, rz).
@@ -3026,6 +3552,7 @@ Geometry: TypeAlias = (
     | Cylinder
     | SinWaveguide
     | ArchWaveguide
+    | WrinkleShell
     | Ellipsoid
     | Ellipse
     | Cone

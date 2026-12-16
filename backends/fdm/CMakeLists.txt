@@ -67,6 +67,7 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/interactions/energy_density_fp64.cu
         gpu/cuda/interactions/demag_boundary_fp64.cu
         gpu/cuda/integrators/llg_fp64.cu
+        gpu/cuda/integrators/llb_heun_fp64.cu
         gpu/cuda/integrators/transport_rhs_fp64.cu
         gpu/cuda/integrators/llg_fp32.cu
         gpu/cuda/integrators/llg_dp45_fp64.cu
@@ -573,6 +574,31 @@ if(FULLMAG_ENABLE_CUDA)
     add_test(NAME fdm_curvilinear_dmi_cuda_runtime
              COMMAND curvilinear_dmi_cuda_runtime)
     set_tests_properties(fdm_curvilinear_dmi_cuda_runtime PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+
+    add_executable(vdw_llb_cuda_runtime
+        tests/vdw_llb_cuda_runtime.cpp
+    )
+    target_include_directories(vdw_llb_cuda_runtime PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(vdw_llb_cuda_runtime PRIVATE
+        fullmag_fdm
+        CUDA::cudart
+    )
+    set_target_properties(vdw_llb_cuda_runtime PROPERTIES
+        BUILD_RPATH "$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(vdw_llb_cuda_runtime PRIVATE
+            -Wall -Wextra -Wpedantic -Werror
+        )
+    endif()
+    add_test(NAME fdm_vdw_llb_cuda_runtime
+             COMMAND vdw_llb_cuda_runtime)
+    set_tests_properties(fdm_vdw_llb_cuda_runtime PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
     )
 

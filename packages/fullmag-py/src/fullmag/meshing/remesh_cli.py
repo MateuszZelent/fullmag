@@ -68,6 +68,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
 )
 
@@ -136,6 +137,17 @@ def _geometry_from_ir(entry: dict[str, Any]) -> Any:
             entry["arch_height"],
             z0=entry.get("z0", 0.0),
             name=entry.get("name", "arch_waveguide"),
+        )
+    if kind == "wrinkle_shell":
+        return WrinkleShell(
+            entry["width"],
+            entry["period_y"],
+            entry["thickness"],
+            profile=entry["profile_expr"],
+            membrane_strain=entry.get("membrane_strain", 0.0),
+            c13_over_c33=entry.get("c13_over_c33", 0.25),
+            z0=entry.get("z0", 0.0),
+            name=entry.get("name", "wrinkle_shell"),
         )
     if kind == "ellipsoid":
         radii = entry["radii"]

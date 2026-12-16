@@ -433,6 +433,187 @@ void test_uniform_and_variational_parity()
     check(rel_err < 1e-12, "curvilinear FEM iDMI directional derivative must match H = -dE/dm");
 }
 
+void test_simultaneous_nodal_dind_and_curvilinear_normal()
+{
+    const auto mesh = make_tet4_box(3, 3, 2, 30e-9, 30e-9, 8e-9);
+    const size_t n = mesh.n_nodes;
+    std::vector<double> m_xyz(n * 3u, 0.0);
+    std::vector<double> delta_m(n * 3u, 0.0);
+    std::vector<double> dind_field(n, 0.0);
+    std::vector<double> nx(n), ny(n), nz(n);
+
+    for (size_t i = 0; i < n; ++i) {
+        const double x = mesh.nodes_xyz[i * 3u + 0u];
+        const double y = mesh.nodes_xyz[i * 3u + 1u];
+        const double z = mesh.nodes_xyz[i * 3u + 2u];
+        const double mx = std::sin(1.1e8 * x + 0.2) * std::cos(0.8e8 * y);
+        const double my = std::cos(0.7e8 * y - 0.3) * std::cos(0.6e8 * z);
+        const double mz = 0.55 + 0.35 * std::sin(0.9e8 * (x - y));
+        const double m_len = std::sqrt(mx * mx + my * my + mz * mz);
+        m_xyz[i * 3u + 0u] = mx / m_len;
+        m_xyz[i * 3u + 1u] = my / m_len;
+        m_xyz[i * 3u + 2u] = mz / m_len;
+
+        delta_m[i * 3u + 0u] = std::sin(1.3e8 * x + 0.5 * static_cast<double>(i));
+        delta_m[i * 3u + 1u] = std::cos(0.9e8 * y - 0.3 * static_cast<double>(i));
+        delta_m[i * 3u + 2u] = std::sin(1.4e8 * z + 0.7 * static_cast<double>(i));
+
+        // Nodal spatially varying D_ind(r) = D_0 * (1 + 0.8 * x / Lx - 0.4 * y / Ly)
+        dind_field[i] = 1.6e-3 * (1.0 + 0.8 * (x / 30e-9) - 0.4 * (y / 30e-9));
+        // Simultaneously varying curvilinear surface normal n_hat(r)
+        const double vx = 0.30 * std::sin(3.14159265358979323846 * x / 30e-9);
+        const double vy = -0.25 * std::cos(3.14159265358979323846 * y / 30e-9);
+        const double vz = 0.92;
+        const double vn = std::sqrt(vx * vx + vy * vy + vz * vz);
+        nx[i] = vx / vn;
+        ny[i] = vy / vn;
+        nz[i] = vz / vn;
+    }
+
+    ScopedFemContext scoped;
+    init_context(scoped, mesh, 1.6e-3, m_xyz);
+    scoped.ctx.material_fields.Dind_field = dind_field;
+    std::string error;
+    check(
+        fullmag::fem::set_dmi_interface_normal_field(
+            scoped.ctx, nx.data(), ny.data(), nz.data(), n, error),
+        error.c_str());
+
+    GpuDmiCsrHostData csr;
+    check(fullmag::fem::build_gpu_dmi_csr_from_mfem(scoped.ctx, false, csr, error), error.c_str());
+    verify_csr_skew_symmetry(csr);
+
+    std::vector<double> h_cpu;
+    double e_cpu = 0.0;
+    check(
+        fullmag::fem::compute_interfacial_dmi_field(scoped.ctx, m_xyz, h_cpu, &e_cpu, error),
+        error.c_str());
+
+    const double eps = 1e-3;
+    std::vector<double> m_plus(n * 3u), m_minus(n * 3u), h_tmp;
+    for (size_t i = 0; i < n * 3u; ++i) {
+        m_plus[i] = m_xyz[i] + eps * delta_m[i];
+        m_minus[i] = m_xyz[i] - eps * delta_m[i];
+    }
+    double e_plus = 0.0, e_minus = 0.0;
+    check(
+        fullmag::fem::compute_interfacial_dmi_field(scoped.ctx, m_plus, h_tmp, &e_plus, error),
+        error.c_str());
+    check(
+        fullmag::fem::compute_interfacial_dmi_field(scoped.ctx, m_minus, h_tmp, &e_minus, error),
+        error.c_str());
+    const double fd_deriv = (e_plus - e_minus) / (2.0 * eps);
+    double field_deriv = 0.0;
+    const double ms = scoped.ctx.material_fields.material.saturation_magnetisation;
+    for (size_t i = 0; i < n; ++i) {
+        const double vol = scoped.ctx.integration_weights.mfem_lumped_mass[i];
+        const double h_dot_dm =
+            h_cpu[i * 3u + 0u] * delta_m[i * 3u + 0u] +
+            h_cpu[i * 3u + 1u] * delta_m[i * 3u + 1u] +
+            h_cpu[i * 3u + 2u] * delta_m[i * 3u + 2u];
+        field_deriv += -fullmag::fem::kMu0 * ms * vol * h_dot_dm;
+    }
+    const double rel_err = std::abs(fd_deriv - field_deriv) / std::max(1e-30, std::abs(fd_deriv));
+    check(
+        rel_err < 1e-12,
+        "simultaneous nodal Dind_field + curvilinear normal directional derivative must match H = -dE/dm");
+
+#if defined(FULLMAG_HAS_CUDA_RUNTIME) && FULLMAG_HAS_CUDA_RUNTIME
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0) {
+        auto &ctx = scoped.ctx;
+        check_ok(
+            fullmag::fem::gpu_state_initialize(
+                ctx.gpu_state.device,
+                ctx.mesh.n_nodes,
+                FULLMAG_FEM_INTEGRATOR_HEUN,
+                true,
+                false,
+                m_xyz.data(),
+                static_cast<uint64_t>(m_xyz.size()),
+                ctx.transfer_audit.audit,
+                error),
+            error,
+            "simultaneous Dind+normal gpu_state_initialize");
+        check_ok(
+            fullmag::fem::gpu_state_upload_runtime_coefficients(
+                ctx.gpu_state.device,
+                ctx.integration_weights.mfem_lumped_mass.data(),
+                static_cast<uint64_t>(ctx.integration_weights.mfem_lumped_mass.size()),
+                nullptr, 0u, ctx.material_fields.material.saturation_magnetisation,
+                nullptr, 0u, ctx.material_fields.material.exchange_stiffness,
+                nullptr, 0u, ctx.material_fields.material.damping,
+                nullptr, 0u,
+                nullptr, 0u,
+                nullptr, 0u, 0.0,
+                nullptr, 0u, 0.0,
+                nullptr, 0u, 1.0,
+                dind_field.data(), static_cast<uint64_t>(dind_field.size()),
+                nullptr, 0u,
+                nullptr, 0u,
+                nullptr, 0u,
+                nullptr, 0u,
+                ctx.mesh.magnetic_node_mask.data(),
+                static_cast<uint64_t>(ctx.mesh.magnetic_node_mask.size()),
+                nullptr, 0u,
+                nullptr, 0u,
+                ctx.transfer_audit.audit,
+                error),
+            error,
+            "simultaneous Dind+normal gpu_state_upload_runtime_coefficients");
+        check_ok(
+            fullmag::fem::context_upload_mfem_exchange_to_gpu_state(ctx, error),
+            error,
+            "simultaneous Dind+normal exchange upload");
+        check_ok(
+            fullmag::fem::context_upload_mfem_dmi_to_gpu_state(ctx, error),
+            error,
+            "simultaneous Dind+normal DMI CSR upload");
+        check_ok(
+            fullmag::fem::gpu_rk_reduce_final_dmi_energy_terms(
+                ctx, nullptr, static_cast<uint64_t>(n), error),
+            error,
+            "simultaneous Dind+normal gpu_rk_reduce_final_dmi_energy_terms");
+        check(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize failed");
+
+        std::vector<double> h_gpu;
+        check_ok(
+            fullmag::fem::gpu_state_download_component_aos(
+                ctx.gpu_state.device,
+                ctx.gpu_state.device.fields.h_dmi,
+                h_gpu,
+                ctx.transfer_audit.audit,
+                "simultaneous_dind_normal_h_dmi_gpu",
+                error),
+            error,
+            "download simultaneous Dind+normal h_dmi");
+        double e_gpu = 0.0;
+        check(
+            cudaMemcpy(
+                &e_gpu,
+                fullmag::fem::gpu_rk_final_scalar_result(
+                    ctx.gpu_state.device,
+                    fullmag::fem::GpuFinalScalarSlot::DmiEnergy),
+                sizeof(double),
+                cudaMemcpyDeviceToHost) == cudaSuccess,
+            "cudaMemcpy e_gpu failed");
+
+        double max_h_diff = 0.0;
+        double max_h = 0.0;
+        for (size_t i = 0; i < h_cpu.size(); ++i) {
+            max_h_diff = std::max(max_h_diff, std::abs(h_cpu[i] - h_gpu[i]));
+            max_h = std::max(max_h, std::abs(h_cpu[i]));
+        }
+        check(
+            max_h_diff / std::max(1.0, max_h) < 1e-12,
+            "simultaneous nodal Dind_field + curvilinear normal CPU/GPU field parity");
+        check(
+            std::abs(e_cpu - e_gpu) / std::max(1e-30, std::abs(e_cpu)) < 1e-12,
+            "simultaneous nodal Dind_field + curvilinear normal CPU/GPU energy parity");
+    }
+#endif
+}
+
 void test_spherical_shell_radial_hedgehog_and_gpu_parity()
 {
     constexpr double kPi = 3.14159265358979323846;
@@ -581,6 +762,7 @@ int main()
 {
     test_validation_fail_closed();
     test_uniform_and_variational_parity();
+    test_simultaneous_nodal_dind_and_curvilinear_normal();
     test_spherical_shell_radial_hedgehog_and_gpu_parity();
     std::printf("PASS: fem_curvilinear_dmi_contract\n");
     return 0;

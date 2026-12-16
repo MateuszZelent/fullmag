@@ -16,6 +16,7 @@
 #include "cpu/mfem/interactions/interface_stt.hpp"
 #include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
 #include "cpu/mfem/transport/tier2_spin_transport.hpp"
+#include "cpu/mfem/integrators/llb_integrator.hpp"
 #include "cpu/mfem/integrators/llg_rhs.hpp"
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/runtime/phase_timings.hpp"
@@ -80,11 +81,22 @@ bool evaluate_rk_stage_rhs(
     double max_rhs = 0.0;
     {
         ScopedPhaseTimer timer(timings != nullptr ? &timings->rhs_wall_time_ns : nullptr);
-        llg_rhs_aos(m_state, ws.h_eff_tmp,
-                    ctx.material_fields.material.gyromagnetic_ratio, ctx.material_fields.material.damping,
-                    ctx.material_fields.alpha_field.empty() ? nullptr : &ctx.material_fields.alpha_field,
-                    ctx.base_plan.precession_enabled,
-                    out_k, max_rhs, &ctx.mesh.magnetic_node_mask);
+        if (ctx.llb.enabled) {
+            llb_rhs_aos(
+                ctx,
+                m_state,
+                ws.h_eff_tmp,
+                ctx.adaptive_dt.current_dt,
+                ctx.state.step_count,
+                out_k,
+                max_rhs);
+        } else {
+            llg_rhs_aos(m_state, ws.h_eff_tmp,
+                        ctx.material_fields.material.gyromagnetic_ratio, ctx.material_fields.material.damping,
+                        ctx.material_fields.alpha_field.empty() ? nullptr : &ctx.material_fields.alpha_field,
+                        ctx.base_plan.precession_enabled,
+                        out_k, max_rhs, &ctx.mesh.magnetic_node_mask);
+        }
         add_stt_rhs_aos(ctx, m_state, out_k, max_rhs, ws.stt);
         add_sot_rhs_aos(
             ctx, m_state, out_k, max_rhs, evaluation_time_s, ctx.zeeman.stage_start_time_s);
@@ -93,6 +105,20 @@ bool evaluate_rk_stage_rhs(
         add_interface_stt_rhs_aos(ctx, ctx.tunnel_transport.stt, m_state, out_k, max_rhs);
         add_tier2_spin_transport_rhs_aos(ctx, m_state, out_k, max_rhs);
         zero_non_magnetic_nodes_aos(out_k, ctx.mesh.magnetic_node_mask);
+        if (ctx.material_fields.allow_zero_ms) {
+            const size_t node_count = out_k.size() / 3u;
+            const double uniform_ms = ctx.material_fields.material.saturation_magnetisation;
+            for (size_t node = 0; node < node_count; ++node) {
+                const double ms_i = scalar_field_value(
+                    ctx.material_fields.Ms_field, node, uniform_ms);
+                if (!(ms_i > 0.0)) {
+                    const size_t base = node * 3u;
+                    out_k[base + 0] = 0.0;
+                    out_k[base + 1] = 0.0;
+                    out_k[base + 2] = 0.0;
+                }
+            }
+        }
         if (ctx.frozen_spins.enabled()) {
             ctx.frozen_spins.zero_frozen_rhs(out_k);
         }

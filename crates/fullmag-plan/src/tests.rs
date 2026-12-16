@@ -4681,8 +4681,9 @@ fn explicit_stage_mechanics_none_disables_v1_and_v2_then_the_next_stage_can_coup
             }
             for (stage, requested) in [(0, MechanicsIR::Disabled), (1, MechanicsIR::PrescribedStrain)] {
                 let fullmag_ir::StudyIR::TimeEvolution { dynamics, mechanics, sampling, .. } = &mut problem.study else { unreachable!() };
-                let fullmag_ir::DynamicsIR::Llg { mechanics: legacy, .. } = dynamics;
-                *legacy = None;
+                if let fullmag_ir::DynamicsIR::Llg { mechanics: legacy, .. } = dynamics {
+                    *legacy = None;
+                }
                 *mechanics = Some(requested);
                 sampling.outputs.clear();
                 match plan(&problem).expect("stage should plan").backend_plan {
@@ -6602,6 +6603,7 @@ fn fem_backend_multibody_rejects_incompatible_cubic_anisotropy_axes() {
         bulk_dmi: None,
         dind_field: None,
         dbulk_field: None,
+        ..Default::default()
     });
     ir.geometry.entries.push(GeometryEntryIR::Box {
         name: "second".to_string(),
@@ -6756,6 +6758,7 @@ fn fem_plan_heterogeneous_materials_populates_region_materials_for_cuda() {
         bulk_dmi: Some(-1.5e-3),
         dind_field: None,
         dbulk_field: None,
+        ..Default::default()
     });
     ir.materials[0].uniaxial_anisotropy = Some(2.5e4);
     ir.materials[0].damping = 0.5;
@@ -6886,6 +6889,7 @@ fn fem_plan_promotes_active_anisotropy_axis_material_for_heterogeneous_regions()
         bulk_dmi: None,
         dind_field: None,
         dbulk_field: None,
+        ..Default::default()
     });
     ir.geometry.entries.push(GeometryEntryIR::Box {
         name: "cofeb_top_ring".to_string(),
@@ -10224,8 +10228,7 @@ fn staged_multilayer_reaches_rk4_and_rejects_rk45() {
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut cpu.study else {
         panic!("bootstrap study should be time evolution");
     };
-    let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-    *integrator = "rk4".to_string();
+    *dynamics.integrator_mut() = "rk4".to_string();
     let planned = plan(&cpu).expect("staged CPU multilayer must reach RK4");
     let BackendPlanIR::FdmMultilayer(multilayer) = planned.backend_plan else {
         panic!("expected multilayer plan");
@@ -10245,8 +10248,7 @@ fn staged_multilayer_reaches_rk4_and_rejects_rk45() {
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut cuda.study else {
         panic!("bootstrap study should be time evolution");
     };
-    let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-    *integrator = "rk45".to_string();
+    *dynamics.integrator_mut() = "rk45".to_string();
     let err = plan(&cuda).expect_err("non-native staged CUDA multilayer rejects RK45");
     assert!(err.reasons.iter().any(|reason| {
         reason.contains("staged") && reason.contains("CUDA") && reason.contains("rk23")
@@ -10259,8 +10261,7 @@ fn staged_cpu_multilayer_selects_stateful_abm3() {
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
         panic!("bootstrap study should be time evolution");
     };
-    let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-    *integrator = "abm3".to_string();
+    *dynamics.integrator_mut() = "abm3".to_string();
 
     let planned = plan(&ir).expect("staged CPU multilayer must select ABM3");
     let BackendPlanIR::FdmMultilayer(multilayer) = planned.backend_plan else {
@@ -10279,15 +10280,9 @@ fn staged_multilayer_rejects_adaptive_rk23() {
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
         panic!("bootstrap study should be time evolution");
     };
-    let fullmag_ir::DynamicsIR::Llg {
-        integrator,
-        fixed_timestep,
-        adaptive_timestep,
-        ..
-    } = dynamics;
-    *integrator = "rk23".to_string();
-    *fixed_timestep = None;
-    *adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+    *dynamics.integrator_mut() = "rk23".to_string();
+    *dynamics.fixed_timestep_mut() = None;
+    *dynamics.adaptive_timestep_mut() = Some(fullmag_ir::AdaptiveTimeStepIR {
         tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::Advanced,
         atol: 1.0e-6,
         rtol: 1.0e-4,
@@ -10318,15 +10313,9 @@ fn staged_multilayer_rejects_adaptive_rk23_max_error_convenience() {
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
         unreachable!()
     };
-    let fullmag_ir::DynamicsIR::Llg {
-        integrator,
-        fixed_timestep,
-        adaptive_timestep,
-        ..
-    } = dynamics;
-    *integrator = "rk23".to_string();
-    *fixed_timestep = None;
-    *adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+    *dynamics.integrator_mut() = "rk23".to_string();
+    *dynamics.fixed_timestep_mut() = None;
+    *dynamics.adaptive_timestep_mut() = Some(fullmag_ir::AdaptiveTimeStepIR {
         tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::MaxError,
         atol: 1e-6,
         rtol: 0.0,
@@ -10357,15 +10346,9 @@ fn set_adaptive_rk45(problem: &mut ProblemIR, mode: fullmag_ir::AdaptiveToleranc
         } => dynamics,
         _ => panic!("fixture must have dynamics"),
     };
-    let fullmag_ir::DynamicsIR::Llg {
-        integrator,
-        fixed_timestep,
-        adaptive_timestep,
-        ..
-    } = dynamics;
-    *integrator = "rk45".to_string();
-    *fixed_timestep = None;
-    *adaptive_timestep = Some(fullmag_ir::AdaptiveTimeStepIR {
+    *dynamics.integrator_mut() = "rk45".to_string();
+    *dynamics.fixed_timestep_mut() = None;
+    *dynamics.adaptive_timestep_mut() = Some(fullmag_ir::AdaptiveTimeStepIR {
         tolerance_mode: mode,
         atol: 1e-6,
         rtol: 1e-4,
@@ -10426,10 +10409,7 @@ fn adaptive_fdm_geometry_guards_are_cuda_only_and_preserved() {
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut cuda.study else {
         unreachable!()
     };
-    let fullmag_ir::DynamicsIR::Llg {
-        adaptive_timestep, ..
-    } = dynamics;
-    let adaptive = adaptive_timestep.as_mut().expect("adaptive policy");
+    let adaptive = dynamics.adaptive_timestep_mut().as_mut().expect("adaptive policy");
     adaptive.max_spin_rotation = Some(0.2);
     adaptive.norm_tolerance = Some(1.0e-6);
     let planned = plan(&cuda).expect("CUDA FDM must preserve enforced geometry guards");
@@ -10518,10 +10498,7 @@ fn adaptive_fdm_accepts_auto_intent_with_managed_device_override_without_mutatin
     else {
         unreachable!()
     };
-    let fullmag_ir::DynamicsIR::Llg {
-        adaptive_timestep, ..
-    } = dynamics;
-    let adaptive = adaptive_timestep.as_mut().expect("adaptive policy");
+    let adaptive = dynamics.adaptive_timestep_mut().as_mut().expect("adaptive policy");
     adaptive.max_spin_rotation = Some(0.2);
     adaptive.norm_tolerance = Some(1.0e-6);
     let cpu_guard_err = plan(&auto_cpu_with_cuda_guards)
@@ -10557,10 +10534,8 @@ fn adaptive_fdm_accepts_auto_intent_with_managed_device_override_without_mutatin
     else {
         unreachable!()
     };
-    let fullmag_ir::DynamicsIR::Llg {
-        adaptive_timestep, ..
-    } = dynamics;
-    adaptive_timestep
+    dynamics
+        .adaptive_timestep_mut()
         .as_mut()
         .expect("adaptive policy")
         .max_spin_rotation = Some(0.2);
@@ -10622,15 +10597,9 @@ fn fem_gpu_thermal_noise_plans_fixed_heun_and_rejects_adaptive_rk45() {
     let StudyIR::TimeEvolution { dynamics, .. } = &mut fixed.study else {
         panic!("FEM thermal test requires TimeEvolution");
     };
-    let DynamicsIR::Llg {
-        integrator,
-        fixed_timestep,
-        adaptive_timestep,
-        ..
-    } = dynamics;
-    *integrator = "heun".to_string();
-    *fixed_timestep = Some(1.0e-14);
-    *adaptive_timestep = None;
+    *dynamics.integrator_mut() = "heun".to_string();
+    *dynamics.fixed_timestep_mut() = Some(1.0e-14);
+    *dynamics.adaptive_timestep_mut() = None;
 
     let planned = plan(&fixed).expect("FEM GPU fixed-step Heun ThermalNoise must plan cleanly");
     let BackendPlanIR::Fem(fem) = planned.backend_plan else {
@@ -10661,15 +10630,9 @@ fn select_fixed_step_abm3(ir: &mut ProblemIR) {
     let StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
         panic!("ABM3 test requires time evolution");
     };
-    let DynamicsIR::Llg {
-        integrator,
-        fixed_timestep,
-        adaptive_timestep,
-        ..
-    } = dynamics;
-    *integrator = "abm3".to_string();
-    *fixed_timestep = Some(1.0e-15);
-    *adaptive_timestep = None;
+    *dynamics.integrator_mut() = "abm3".to_string();
+    *dynamics.fixed_timestep_mut() = Some(1.0e-15);
+    *dynamics.adaptive_timestep_mut() = None;
 }
 
 #[test]
@@ -10729,10 +10692,7 @@ fn fem_adaptive_modes_and_geometry_guards_reach_native_plan_controls() {
         let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
             unreachable!()
         };
-        let fullmag_ir::DynamicsIR::Llg {
-            adaptive_timestep, ..
-        } = dynamics;
-        let adaptive = adaptive_timestep.as_mut().unwrap();
+        let adaptive = dynamics.adaptive_timestep_mut().as_mut().unwrap();
         if zero_field == "atol" {
             adaptive.atol = 0.0;
         } else {
@@ -10758,10 +10718,7 @@ fn fem_adaptive_modes_and_geometry_guards_reach_native_plan_controls() {
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut max_error.study else {
         unreachable!()
     };
-    let fullmag_ir::DynamicsIR::Llg {
-        adaptive_timestep, ..
-    } = dynamics;
-    let adaptive = adaptive_timestep.as_mut().expect("adaptive policy");
+    let adaptive = dynamics.adaptive_timestep_mut().as_mut().expect("adaptive policy");
     adaptive.rtol = 0.0;
     let mut errors = Vec::new();
     validate::planned_study_controls(&max_error, BackendTarget::Fem, &mut errors);
@@ -10774,8 +10731,7 @@ fn native_cuda_three_d_identity_multilayer_keeps_supported_non_heun_integrators(
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
         panic!("bootstrap study should be time evolution");
     };
-    let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-    *integrator = "rk4".to_string();
+    *dynamics.integrator_mut() = "rk4".to_string();
     let planned = plan(&ir).expect("native CUDA multilayer v2 supports three_d identity RK4");
     let BackendPlanIR::FdmMultilayer(plan) = planned.backend_plan else {
         panic!("expected multilayer plan");
@@ -10796,8 +10752,7 @@ fn native_stacked_cuda_shape_does_not_admit_abi_v2_pair_payload() {
     let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut ir.study else {
         panic!("bootstrap study should be time evolution");
     };
-    let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-    *integrator = "rk4".to_string();
+    *dynamics.integrator_mut() = "rk4".to_string();
 
     let planned = plan(&ir).expect("RK4 auto stack must resolve to native single-grid CUDA");
     let BackendPlanIR::FdmMultilayer(plan) = planned.backend_plan else {
@@ -18261,7 +18216,47 @@ fn fdm_multilayer_periodic_xy_rejects_other_lanes_and_periodic_z() {
 
 #[test]
 fn fdm_periodic_boundary_correction_fails_closed_until_seam_parity() {
-    for correction in ["volume", "full"] {
+    // T0 ("volume") now supports periodic seam wrapping via compute_boundary_geometry_periodic
+    // on curved SDF geometries such as WrinkleShell.
+    {
+        let mut ir = ProblemIR::bootstrap_example();
+        ir.geometry.entries[0] = GeometryEntryIR::WrinkleShell {
+            name: "strip".to_string(),
+            width: 200e-9,
+            period_y: 40e-9,
+            thickness: 20e-9,
+            profile_expr: "20e-9 * exp(-(x*x) / (2.0 * (80e-9)**2))".to_string(),
+            membrane_strain: 0.0,
+            c13_over_c33: 0.25,
+            z0: 0.0,
+        };
+        let fdm = ir
+            .backend_policy
+            .discretization_hints
+            .as_mut()
+            .and_then(|hints| hints.fdm.as_mut())
+            .expect("bootstrap must carry FDM hints");
+        fdm.cell = [10e-9, 10e-9, 10e-9];
+        fdm.boundary_correction = Some("volume".to_string());
+        ir.pbc = Some(FdmPeriodicityIR {
+            axes: [
+                AxisBoundary::Open,
+                AxisBoundary::Periodic,
+                AxisBoundary::Open,
+            ],
+            demag: FdmDemagPeriodicityIR::Open,
+            image_counts: None,
+        });
+        let planned = plan(&ir).expect("periodic T0 ('volume') must plan with seam-aware apertures");
+        let BackendPlanIR::Fdm(fdm_plan) = planned.backend_plan else {
+            panic!("expected FDM plan");
+        };
+        assert_eq!(fdm_plan.boundary_correction.as_deref(), Some("volume"));
+        assert!(fdm_plan.boundary_geometry.is_some());
+    }
+
+    // T1 ("full") remains fail-closed under PBC.
+    {
         let mut ir = ProblemIR::bootstrap_example();
         let fdm = ir
             .backend_policy
@@ -18269,7 +18264,7 @@ fn fdm_periodic_boundary_correction_fails_closed_until_seam_parity() {
             .as_mut()
             .and_then(|hints| hints.fdm.as_mut())
             .expect("bootstrap must carry FDM hints");
-        fdm.boundary_correction = Some(correction.to_string());
+        fdm.boundary_correction = Some("full".to_string());
         ir.pbc = Some(FdmPeriodicityIR {
             axes: [
                 AxisBoundary::Periodic,
@@ -18280,11 +18275,11 @@ fn fdm_periodic_boundary_correction_fails_closed_until_seam_parity() {
             image_counts: None,
         });
 
-        let error = plan(&ir).expect_err("periodic T0/T1 must fail closed");
+        let error = plan(&ir).expect_err("periodic T1 ('full') must fail closed");
         assert!(error.reasons.iter().any(|reason| {
             reason.contains("boundary_correction")
-                && reason.contains(correction)
-                && reason.contains("seam-aware T0/T1 exchange parity")
+                && reason.contains("full")
+                && reason.contains("periodic")
         }));
     }
 }
@@ -18480,17 +18475,40 @@ fn fdm_interfacial_dmi_accepts_non_z_normal_in_fp64_and_rejects_in_cuda_fp32() {
 
 #[test]
 fn fdm_rejects_spatial_dmi_material_fields_before_the_native_abi() {
+    // Spatial bulk DMI field remains unexecutable before the native ABI.
     let mut ir = ProblemIR::bootstrap_example();
-    ir.materials[0].dind_field = Some(vec![1.0e-3; 8]);
-
-    let error = plan(&ir).expect_err("FDM must reject material DMI fields it cannot materialize");
+    ir.materials[0].dbulk_field = Some(vec![1.0e-3; 8]);
+    let error = plan(&ir).expect_err("FDM must reject dbulk_field it cannot materialize");
     assert!(
         error
             .reasons
             .iter()
-            .any(|reason| reason.contains("dind_field") && reason.contains("not executable")),
+            .any(|reason| reason.contains("dbulk_field") && reason.contains("not executable")),
         "unexpected planner errors: {:?}",
         error.reasons
+    );
+
+    // Spatial interfacial DMI field is now lowered into Bond-Moriya dmi_vector_field in FP64,
+    // and remains fail-closed under forced FP32 CUDA or mismatched length.
+    let mut ir_fp32 = ProblemIR::bootstrap_example();
+    ir_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+    ir_fp32.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"requested_device": "gpu", "device": "gpu"}),
+    );
+    ir_fp32.materials[0].dind_field = Some(vec![1.0e-3; 3000]);
+    let err_fp32 = plan(&ir_fp32).expect_err("FDM FP32 GPU must fail closed on spatial dind_field");
+    assert!(
+        err_fp32
+            .reasons
+            .iter()
+            .any(|reason| {
+                reason.contains("dind_field")
+                    || reason.contains("spatial_material_requires_fp64")
+                    || reason.contains("Double")
+            }),
+        "unexpected FP32 planner errors: {:?}",
+        err_fp32.reasons
     );
 }
 
@@ -21732,6 +21750,7 @@ fn fem_cpu_relaxation_rejects_conflicting_nodal_and_element_ms_before_native_cre
         bulk_dmi: None,
         dind_field: None,
         dbulk_field: None,
+        ..Default::default()
     });
     ir.geometry.entries.push(GeometryEntryIR::Box {
         name: "second".to_string(),
@@ -25002,6 +25021,7 @@ fn fem_eigen_heterogeneous_magnets_match_relax_material_fields() {
         kc3_field: None,
         dind_field: None,
         dbulk_field: None,
+        ..Default::default()
     });
     relax_ir.magnets.push(MagnetIR {
         object_id: None,
@@ -25324,4 +25344,345 @@ fn curvilinear_vector_function_resolves_in_fdm_and_fem() {
     assert!((anis[0][0] - inv_s2).abs() < 1e-12);
     assert!(anis[0][1].abs() < 1e-12);
     assert!((anis[0][2] - inv_s2).abs() < 1e-12);
+}
+
+#[test]
+fn boundary_geometry_periodic_wraps_seam_apertures() {
+    let sdf = |_x: f64, _y: f64, z: f64| (z - 10.0e-9).abs() - 5.0e-9;
+    let bg_open = crate::boundary_geometry::compute_boundary_geometry_periodic(
+        &sdf,
+        4,
+        4,
+        4,
+        5.0e-9,
+        5.0e-9,
+        5.0e-9,
+        false,
+        [false, false, false],
+    );
+    let bg_pbc_y = crate::boundary_geometry::compute_boundary_geometry_periodic(
+        &sdf,
+        4,
+        4,
+        4,
+        5.0e-9,
+        5.0e-9,
+        5.0e-9,
+        false,
+        [false, true, false],
+    );
+    let idx_y0 = 1 + 4 * (0 + 4 * 2);
+    let idx_ymax = 1 + 4 * (3 + 4 * 2);
+    assert_eq!(bg_open.face_link_ym[idx_y0], 0.0);
+    assert_eq!(bg_open.face_link_yp[idx_ymax], 0.0);
+    assert!(bg_pbc_y.face_link_ym[idx_y0] > 0.0);
+    assert_eq!(bg_pbc_y.face_link_ym[idx_y0], bg_pbc_y.face_link_yp[idx_ymax]);
+}
+
+#[test]
+fn dind_function_field_resolves_in_fem_and_fdm_fp64() {
+    let make_problem = |backend: BackendTarget| {
+        let mut ir = ProblemIR::bootstrap_example();
+        ir.backend_policy.requested_backend = backend;
+        ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+        if backend == BackendTarget::Fem {
+            attach_unit_fem_domain_mesh(&mut ir);
+        }
+        ir.energy_terms.push(fullmag_ir::EnergyTermIR::InterfacialDmi {
+            d: 3.0e-4,
+            interface_normal: Some([0.0, 0.0, 1.0]),
+            interface_normal_field: None,
+        });
+        ir.material_parameter_fields.push(MaterialParameterAssignmentIR {
+            assignment_id: "fn:dind".to_string(),
+            owner_object: ir.magnets[0].name.clone(),
+            region_id: None,
+            parameter: MaterialParameterNameIR::Dind,
+            value: MaterialParameterFieldIR::Function {
+                function: FunctionIR {
+                    expression_version: "field_expr.v1".to_string(),
+                    name: None,
+                    parameters: vec![],
+                    locals: vec![],
+                    outputs: vec!["3.0e-4 * (1.0 + x / 1.0e-6)".to_string()],
+                },
+                frame: RegionFrameIR::Object,
+                unit: Some("J/m^2".to_string()),
+            },
+            priority: 0,
+            conflict_policy: RegionConflictPolicyIR::Error,
+        });
+        ir
+    };
+
+    let fem_exec = plan(&make_problem(BackendTarget::Fem)).expect("FEM spatial Dind must plan");
+    let BackendPlanIR::Fem(fem) = fem_exec.backend_plan else {
+        panic!("expected FEM plan");
+    };
+    assert!(fem.dind_field.as_ref().is_some_and(|v| !v.is_empty()));
+
+    let mut fdm_ir = make_problem(BackendTarget::Fdm);
+    fdm_ir.material_parameter_fields.push(MaterialParameterAssignmentIR {
+        assignment_id: "fn:aex".to_string(),
+        owner_object: fdm_ir.magnets[0].name.clone(),
+        region_id: None,
+        parameter: MaterialParameterNameIR::Aex,
+        value: MaterialParameterFieldIR::Function {
+            function: FunctionIR {
+                expression_version: "field_expr.v1".to_string(),
+                name: None,
+                parameters: vec![],
+                locals: vec![],
+                outputs: vec!["1.3e-11 * (1.0 + 0.1 * x / 1.0e-6)".to_string()],
+            },
+            frame: RegionFrameIR::Object,
+            unit: Some("J/m".to_string()),
+        },
+        priority: 0,
+        conflict_policy: RegionConflictPolicyIR::Error,
+    });
+    fdm_ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(),
+        serde_json::json!({"device": "cuda"}),
+    );
+    let fdm_exec = plan(&fdm_ir).expect("FDM CUDA FP64 spatial Dind + variable Aex must plan");
+    let BackendPlanIR::Fdm(fdm) = fdm_exec.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    let dvec = fdm
+        .material
+        .dmi_vector_field
+        .as_ref()
+        .expect("FDM must pack spatial Dind into dmi_vector_field");
+    assert!(dvec.iter().any(|v| (v[2] - dvec[0][2]).abs() > 1e-9));
+    assert_eq!(fdm.cuda_heterogeneous_material_error(), None);
+
+    let mut fdm_fp32 = fdm_ir;
+    fdm_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+    assert!(plan(&fdm_fp32).is_err(), "FP32 spatial Dind must fail closed");
+}
+
+#[test]
+fn vdw_anisotropic_exchange_a_perp_and_fdm_monotonicity_diagnostic() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+    ir.materials[0].exchange_stiffness = 2.0e-12;
+    ir.materials[0].exchange_stiffness_perp = Some(2.0e-13);
+    ir.materials[0].anisotropy_axis = Some([1.0, 0.0, 1.0]);
+    let planned = plan(&ir).expect("FDM FP64 vdW A_perp must plan");
+    let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    assert_eq!(fdm.material.exchange_stiffness_perp, Some(2.0e-13));
+    let mono = fdm
+        .vdw_exchange_monotonicity
+        .expect("FDM vdW plan must record monotonicity diagnostic");
+    assert!(mono.min_axial_margin.is_finite());
+}
+
+#[test]
+fn strain_thermodynamic_law_callen_callen_and_zero_ms_mask() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+    ir.materials[0].curie_temperature = Some(61.0);
+    ir.thermodynamics = Some(fullmag_ir::ThermodynamicsIR {
+        scaling: Some(fullmag_ir::StrainThermodynamicLawIR {
+            tc0_k: 61.0,
+            nu_a: 1.8,
+            nu_k: 3.0,
+            nu_d: 1.8,
+            kuzmin_s: 1.6,
+            kuzmin_beta: 0.36,
+            temperature_k: Some(75.0),
+            allow_zero_ms: true,
+            chi_pm_curie_constant_k: 0.0,
+        }),
+        allow_zero_ms: true,
+    });
+    ir.material_parameter_fields.push(MaterialParameterAssignmentIR {
+        assignment_id: "fn:tc".to_string(),
+        owner_object: ir.magnets[0].name.clone(),
+        region_id: None,
+        parameter: MaterialParameterNameIR::Tc,
+        value: MaterialParameterFieldIR::Function {
+            function: FunctionIR {
+                expression_version: "field_expr.v1".to_string(),
+                name: None,
+                parameters: vec![],
+                locals: vec![],
+                outputs: vec!["61.0 + 200.0 * exp(-(x*x)/(2.0*(5.0e-8)*(5.0e-8)))".to_string()],
+            },
+            frame: RegionFrameIR::Object,
+            unit: Some("K".to_string()),
+        },
+        priority: 0,
+        conflict_policy: RegionConflictPolicyIR::Error,
+    });
+    let planned = plan(&ir).expect("Callen-Callen scaling with PM zero-Ms mask must plan");
+    let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    assert!(fdm.allow_zero_ms);
+    let ms = fdm.material.ms_field.as_ref().expect("rescaled ms_field");
+    assert!(ms.iter().any(|&v| v > 0.0), "crest must remain ferromagnetic");
+    assert!(ms.iter().all(|&v| v >= 0.0 && v.is_finite()));
+}
+
+#[test]
+fn llb_dynamics_plans_fp64_and_rejects_fp32() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+    ir.materials[0].curie_temperature = Some(61.0);
+    let sampling = ir.study.sampling().clone();
+    ir.study = StudyIR::TimeEvolution {
+        dynamics: DynamicsIR::Llb {
+            gyromagnetic_ratio: 2.211e5,
+            integrator: "heun".to_string(),
+            fixed_timestep: Some(2.0e-14),
+            adaptive_timestep: None,
+            field_refresh: None,
+            temperature_k: 100.0,
+            spin_s: 1.5,
+            lambda_damp: 0.02,
+            mu_at: None,
+            stochastic: false,
+            thermal_seed: None,
+            m_reg: 1.0e-12,
+        },
+        sampling,
+        mechanics: None,
+    };
+    let planned = plan(&ir).expect("FP64 LLB must plan");
+    let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    let llb = fdm.llb.as_ref().expect("resolved LLB plan");
+    assert_eq!(llb.temperature_k, 100.0);
+    assert_eq!(llb.spin_s, 1.5);
+    assert_eq!(fdm.projection_policy, Some(fullmag_ir::FdmProjectionPolicyIR::Unprojected));
+    assert!(fdm.allow_zero_ms);
+
+    ir.backend_policy.execution_precision = ExecutionPrecision::Single;
+    assert!(plan(&ir).is_err(), "FP32 LLB must fail closed");
+}
+
+#[test]
+fn dipolar_tip_field_lowers_to_periodic_mask_field_bases() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+    ir.energy_terms.push(fullmag_ir::EnergyTermIR::DipolarTipField {
+        id: Some("mfm_tip".to_string()),
+        position_m: [0.0, 0.0, 50.0e-9],
+        moment_am2: [0.0, 0.0, 1.0e-16],
+        monopole_am: 0.0,
+    });
+    let planned = plan(&ir).expect("DipolarTipField must plan in FDM");
+    let BackendPlanIR::Fdm(fdm) = planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    let tip = fdm
+        .mask_field_term_bases
+        .iter()
+        .find(|b| b.drive_id == "mfm_tip")
+        .expect("DipolarTipField must lower into mask_field_term_bases");
+    assert_eq!(tip.field_xyz.len(), fdm.initial_magnetization.len());
+    assert!(tip.field_xyz.iter().any(|h| h[2].abs() > 0.0));
+}
+
+#[test]
+fn dipolar_tip_field_periodic_seam_is_symmetric_and_canonicalized() {
+    let period_y = 80.0e-9;
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.energy_terms.push(fullmag_ir::EnergyTermIR::DipolarTipField {
+        id: Some("mfm_tip_centered".to_string()),
+        position_m: [0.0, 0.0, 92.5e-9],
+        moment_am2: [0.0, 0.0, -2.5e-16],
+        monopole_am: 0.0,
+    });
+    ir.energy_terms.push(fullmag_ir::EnergyTermIR::DipolarTipField {
+        id: Some("mfm_tip_shifted".to_string()),
+        position_m: [15.0e-9, 17.0e-9, 92.5e-9],
+        moment_am2: [0.0, 0.0, 2.5e-16],
+        monopole_am: 1.0e-9,
+    });
+    ir.energy_terms.push(fullmag_ir::EnergyTermIR::DipolarTipField {
+        id: Some("mfm_tip_on_seam".to_string()),
+        position_m: [0.0, -0.5 * period_y, 92.5e-9],
+        moment_am2: [0.0, 0.0, -2.5e-16],
+        monopole_am: 0.0,
+    });
+
+    // Exact periodic seam pairs (y_b = y_a + period_y, using a dyadic offset so binary float
+    // representation of +/-0.5*period_y +/- eps is exact on both sides of the rem_euclid wrap)
+    // plus one vacuum airbox node sitting directly on the tip position.
+    let eps = period_y * 2.0_f64.powi(-20);
+    let points = vec![
+        [10.0e-9, -0.5 * period_y, 50.0e-9],       // 0: y- seam
+        [10.0e-9, 0.5 * period_y, 50.0e-9],        // 1: y+ seam (exact)
+        [-25.0e-9, -0.5 * period_y + eps, 42.0e-9], // 2: +eps side of wrap
+        [-25.0e-9, 0.5 * period_y + eps, 42.0e-9],  // 3: periodic image (+period_y)
+        [-25.0e-9, -0.5 * period_y - eps, 42.0e-9], // 4: -eps side of wrap
+        [-25.0e-9, 0.5 * period_y - eps, 42.0e-9],  // 5: periodic image (+period_y)
+        [0.0, 0.0, 92.5e-9],                       // 6: inactive airbox node coinciding with tip
+    ];
+    let active_mask = [true, true, true, true, true, true, false];
+
+    // Layer 1: smooth C^2 tapered periodic sum agrees to < 1e-12 even without canonicalization.
+    let raw_bases = crate::material::resolve_dipolar_tip_field_bases(
+        &ir,
+        &points,
+        Some(&active_mask),
+        [None, Some(period_y), None],
+        &[],
+    )
+    .expect("periodic dipolar tip field resolution must succeed");
+    assert_eq!(raw_bases.len(), 3);
+    for basis in &raw_bases {
+        assert_eq!(basis.field_xyz[6], [0.0, 0.0, 0.0]);
+        for (a, b) in [(0usize, 1usize), (2usize, 3usize), (4usize, 5usize)] {
+            for c in 0..3 {
+                let lhs = basis.field_xyz[a][c];
+                let rhs = basis.field_xyz[b][c];
+                let tol = 1.0e-12 * lhs.abs().max(rhs.abs()).max(1.0);
+                assert!(
+                    (lhs - rhs).abs() <= tol,
+                    "drive '{}' pair ({a},{b}) component {c} mismatch: lhs={lhs:e}, rhs={rhs:e}",
+                    basis.drive_id
+                );
+            }
+        }
+    }
+    // Centered tip at y=0 must produce symmetric zero Hy on the y = +/- L_y/2 seam.
+    let centered = &raw_bases[0];
+    assert!(
+        centered.field_xyz[0][1].abs() <= 1.0e-12 * centered.field_xyz[0][2].abs().max(1.0),
+        "centered tip Hy on half-period seam must vanish by symmetry, got {:e}",
+        centered.field_xyz[0][1]
+    );
+
+    // Layer 2: Gmsh OCC mesh coordinate jitter (1e-11 m) is canonicalized to bitwise equality.
+    let jittered_points = vec![
+        [10.0e-9, -0.5 * period_y, 50.0e-9],
+        [10.0e-9 + 1.0e-11, 0.5 * period_y - 1.0e-11, 50.0e-9 + 1.0e-11],
+    ];
+    let pairs = vec![fullmag_ir::MeshPeriodicNodePairIR {
+        pair_id: "y_faces".to_string(),
+        node_a: 0,
+        node_b: 1,
+    }];
+    let canonical_bases = crate::material::resolve_dipolar_tip_field_bases(
+        &ir,
+        &jittered_points,
+        None,
+        [None, Some(period_y), None],
+        &pairs,
+    )
+    .expect("canonicalized periodic dipolar tip field must succeed");
+    for basis in &canonical_bases {
+        assert_eq!(
+            basis.field_xyz[0], basis.field_xyz[1],
+            "canonicalized periodic pair for '{}' must be bitwise identical",
+            basis.drive_id
+        );
+    }
 }

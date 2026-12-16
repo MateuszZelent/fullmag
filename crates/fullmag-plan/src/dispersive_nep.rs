@@ -318,6 +318,7 @@ fn write_binding(
         stt_thickness,
         stt_fixed_layer_position,
         temperature,
+        thermodynamics,
         elastic_materials,
         elastic_bodies,
         magnetostriction_laws,

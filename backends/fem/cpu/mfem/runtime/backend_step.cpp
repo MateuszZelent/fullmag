@@ -487,6 +487,10 @@ int run_backend_relaxation_step(
 {
 #if FULLMAG_HAS_MFEM_STACK
     error.clear();
+    if (ctx.llb.enabled) {
+        error = "direct spherical relaxation (PGBB/NLCG/TPI) is unsupported when Brillouin-Landau LLB is enabled; integrate damped R^3 LLB dynamics instead";
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (!validate_elementwise_ms_relaxation_support(ctx, error)) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }

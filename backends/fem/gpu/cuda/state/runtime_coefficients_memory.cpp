@@ -86,6 +86,8 @@ void gpu_runtime_coefficients_free(
     gpu_device_free_double(materials.kc1);
     gpu_device_free_double(materials.kc2);
     gpu_device_free_double(materials.kc3);
+    gpu_device_free_double(materials.tc);
+    materials.tc_uploaded = false;
     gpu_device_free_u8(mesh_regions.magnetic_node_mask);
     gpu_device_free_u8(mesh_regions.stt_active_node_mask);
     mesh_regions.stt_active_node_count = 0;
@@ -96,6 +98,8 @@ void gpu_runtime_coefficients_free(
     gpu_device_free_u8(mesh_regions.frozen_mask);
     gpu_device_free_u8(mesh_regions.free_node_mask);
     mesh_regions.free_node_mask_count = 0;
+    gpu_device_free_u8(mesh_regions.active_nonzero_ms_node_mask);
+    mesh_regions.active_nonzero_ms_node_count = 0;
     mesh_regions.frozen_node_count = 0;
     gpu_device_free_double(mesh_regions.frozen_reference_x);
     gpu_device_free_double(mesh_regions.frozen_reference_y);

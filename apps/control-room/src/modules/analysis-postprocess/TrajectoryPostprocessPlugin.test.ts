@@ -566,6 +566,7 @@ describe("TrajectoryPostprocessPlugin (Task 6)", () => {
       "analysis.transmission",
       "analysis.magnon-optics",
       "analysis.nonlinear-sto",
+      "analysis.mfm",
     ]);
     expect(optionals.every((m) => m.core === false)).toBe(true);
 

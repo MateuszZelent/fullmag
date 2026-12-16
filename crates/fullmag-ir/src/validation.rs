@@ -2578,6 +2578,84 @@ pub(crate) fn validate_static_field_map_energy_terms(
     }
 }
 
+pub(crate) fn validate_dipolar_tip_field_energy_terms(
+    problem: &ProblemIR,
+    errors: &mut Vec<String>,
+) {
+    for (index, term) in problem.energy_terms.iter().enumerate() {
+        let EnergyTermIR::DipolarTipField {
+            id,
+            position_m,
+            moment_am2,
+            monopole_am,
+        } = term
+        else {
+            continue;
+        };
+        if let Some(id) = id {
+            if id.trim().is_empty() {
+                errors.push(format!(
+                    "energy_terms[{index}] dipolar_tip_field id must not be empty when provided"
+                ));
+            }
+        }
+        if !vector3_is_finite(position_m) {
+            errors.push(format!(
+                "energy_terms[{index}] dipolar_tip_field position_m must contain finite values"
+            ));
+        }
+        if !vector3_is_finite(moment_am2) {
+            errors.push(format!(
+                "energy_terms[{index}] dipolar_tip_field moment_Am2 must contain finite values"
+            ));
+        }
+        if !monopole_am.is_finite() {
+            errors.push(format!(
+                "energy_terms[{index}] dipolar_tip_field monopole_Am must be finite"
+            ));
+        }
+    }
+}
+
+pub(crate) fn validate_thermodynamics(problem: &ProblemIR, errors: &mut Vec<String>) {
+    let Some(thermo) = problem.thermodynamics.as_ref() else {
+        return;
+    };
+    if let Some(scaling) = thermo.scaling.as_ref() {
+        if !scaling.tc0_k.is_finite() || scaling.tc0_k <= 0.0 {
+            errors.push("thermodynamics.scaling.tc0_k must be finite and > 0 K".to_string());
+        }
+        if !scaling.nu_a.is_finite() || scaling.nu_a <= 1.0 {
+            errors.push("thermodynamics.scaling.nu_a must be finite and > 1".to_string());
+        }
+        if !scaling.nu_k.is_finite() || scaling.nu_k <= 1.0 {
+            errors.push("thermodynamics.scaling.nu_k must be finite and > 1".to_string());
+        }
+        if !scaling.nu_d.is_finite() || scaling.nu_d <= 1.0 {
+            errors.push("thermodynamics.scaling.nu_d must be finite and > 1".to_string());
+        }
+        if !scaling.kuzmin_s.is_finite() || scaling.kuzmin_s <= 0.0 {
+            errors.push("thermodynamics.scaling.kuzmin_s must be finite and > 0".to_string());
+        }
+        if !scaling.kuzmin_beta.is_finite() || scaling.kuzmin_beta <= 0.0 {
+            errors.push("thermodynamics.scaling.kuzmin_beta must be finite and > 0".to_string());
+        }
+        if let Some(temp) = scaling.temperature_k {
+            if !temp.is_finite() || temp < 0.0 {
+                errors.push(
+                    "thermodynamics.scaling.temperature_k must be finite and >= 0 K".to_string(),
+                );
+            }
+        }
+        if !scaling.chi_pm_curie_constant_k.is_finite() || scaling.chi_pm_curie_constant_k < 0.0 {
+            errors.push(
+                "thermodynamics.scaling.chi_pm_curie_constant_k must be finite and >= 0"
+                    .to_string(),
+            );
+        }
+    }
+}
+
 pub(crate) fn validate_material_dmi_values(problem: &ProblemIR, errors: &mut Vec<String>) {
     for material in &problem.materials {
         if material
@@ -3868,9 +3946,7 @@ pub(crate) fn validate_spin_transport_modules(problem: &ProblemIR, errors: &mut 
     let llg_integrator = problem
         .study
         .optional_dynamics()
-        .map(|dynamics| match dynamics {
-            DynamicsIR::Llg { integrator, .. } => integrator.as_str(),
-        });
+        .map(DynamicsIR::integrator);
     let has_transient = problem
         .spin_transport_modules
         .iter()
@@ -6539,6 +6615,70 @@ fn validate_study_dynamics_with_integrator_policy(
             {
                 errors.push(
                     "llg.field_refresh.demag_interval_s must be finite and positive when provided"
+                        .to_string(),
+                );
+            }
+        }
+        DynamicsIR::Llb {
+            gyromagnetic_ratio,
+            integrator,
+            fixed_timestep,
+            adaptive_timestep,
+            field_refresh,
+            temperature_k,
+            spin_s,
+            lambda_damp,
+            mu_at,
+            m_reg,
+            ..
+        } => {
+            if !gyromagnetic_ratio.is_finite() || *gyromagnetic_ratio <= 0.0 {
+                errors.push("llb.gyromagnetic_ratio must be finite and positive".to_string());
+            }
+            if validate_integrator && integrator.trim().is_empty() {
+                errors.push("llb.integrator must not be empty".to_string());
+            } else if validate_integrator && !matches!(integrator.as_str(), "heun" | "rk23" | "auto")
+            {
+                errors.push("llb.integrator must be one of: heun, rk23, auto".to_string());
+            }
+            if fixed_timestep.is_some_and(|value| !value.is_finite() || value <= 0.0) {
+                errors.push(
+                    "llb.fixed_timestep must be finite and positive when provided".to_string(),
+                );
+            }
+            if validate_integrator && fixed_timestep.is_some() && adaptive_timestep.is_some() {
+                errors.push(
+                    "llb.fixed_timestep and llb.adaptive_timestep are mutually exclusive"
+                        .to_string(),
+                );
+            }
+            if validate_integrator {
+                if let Some(adaptive) = adaptive_timestep {
+                    validate_adaptive_timestep(integrator, adaptive, errors);
+                }
+            }
+            if !temperature_k.is_finite() || *temperature_k < 0.0 {
+                errors.push("llb.temperature_k must be finite and >= 0 K".to_string());
+            }
+            if !spin_s.is_finite() || *spin_s <= 0.0 {
+                errors.push("llb.spin_s must be finite and positive".to_string());
+            }
+            if !lambda_damp.is_finite() || *lambda_damp <= 0.0 {
+                errors.push("llb.lambda_damp must be finite and positive".to_string());
+            }
+            if mu_at.is_some_and(|value| !value.is_finite() || value <= 0.0) {
+                errors.push("llb.mu_at must be finite and positive when provided".to_string());
+            }
+            if !m_reg.is_finite() || *m_reg <= 0.0 {
+                errors.push("llb.m_reg must be finite and positive".to_string());
+            }
+            if field_refresh
+                .as_ref()
+                .and_then(|policy| policy.demag_interval_s)
+                .is_some_and(|value| !value.is_finite() || value <= 0.0)
+            {
+                errors.push(
+                    "llb.field_refresh.demag_interval_s must be finite and positive when provided"
                         .to_string(),
                 );
             }

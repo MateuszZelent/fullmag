@@ -2972,7 +2972,10 @@ fn script_imported_run_replays_its_captured_dynamics_and_sampling_after_duration
         adaptive_timestep,
         field_refresh,
         ..
-    } = dynamics;
+    } = dynamics
+    else {
+        panic!("expected LLG dynamics");
+    };
     assert_eq!(integrator, "rk4");
     assert_eq!(*fixed_timestep, Some(2e-15));
     assert!(adaptive_timestep.is_none());
@@ -3055,7 +3058,10 @@ fn script_imported_run_preserves_each_adaptive_snapshot_and_explicit_clear() {
             adaptive_timestep,
             fixed_timestep,
             ..
-        } = dynamics;
+        } = dynamics
+        else {
+            panic!("expected LLG dynamics");
+        };
         assert_eq!(
             *adaptive_timestep,
             Some(serde_json::from_value(policy).unwrap())
@@ -3123,7 +3129,10 @@ fn script_imported_run_preserves_each_adaptive_snapshot_and_explicit_clear() {
     };
     let fullmag_ir::DynamicsIR::Llg {
         adaptive_timestep, ..
-    } = dynamics;
+    } = dynamics
+    else {
+        panic!("expected LLG dynamics");
+    };
     assert!(adaptive_timestep.is_none());
 }
 
@@ -3216,9 +3225,21 @@ fn apply_imported_run_capture(ir: &mut ProblemIR, payload: &BTreeMap<String, Val
     else {
         bail!("script-imported Run did not materialize a time-evolution stage");
     };
-    let fullmag_ir::DynamicsIR::Llg {
-        integrator, fixed_timestep, adaptive_timestep, field_refresh, ..
-    } = dynamics;
+    let (integrator, fixed_timestep, adaptive_timestep, field_refresh) = match dynamics {
+        fullmag_ir::DynamicsIR::Llg {
+            integrator,
+            fixed_timestep,
+            adaptive_timestep,
+            field_refresh,
+            ..
+        } => (integrator, fixed_timestep, adaptive_timestep, Some(field_refresh)),
+        fullmag_ir::DynamicsIR::Llb {
+            integrator,
+            fixed_timestep,
+            adaptive_timestep,
+            ..
+        } => (integrator, fixed_timestep, adaptive_timestep, None),
+    };
     if let Some(value) = payload_string_value(payload.get("integrator"), "integrator")? {
         *integrator = value;
     }
@@ -3237,11 +3258,16 @@ fn apply_imported_run_capture(ir: &mut ProblemIR, payload: &BTreeMap<String, Val
         bail!("script-imported adaptive Run lacks its adaptive_timestep snapshot; export the source script again");
     }
     if payload.contains_key("demag_interval_s") {
-        *field_refresh = payload_f64(payload, "demag_interval_s")?.map(|interval| {
+        let parsed = payload_f64(payload, "demag_interval_s")?.map(|interval| {
             fullmag_ir::FieldRefreshPolicyIR {
                 demag_interval_s: Some(interval),
             }
         });
+        if let Some(field_refresh) = field_refresh {
+            *field_refresh = parsed;
+        } else if parsed.is_some() {
+            bail!("script-imported LLB Run does not support demag_interval_s field_refresh override");
+        }
     }
     if let Some(value) = payload.get("sampling").filter(|value| !value.is_null()) {
         let mut captured: fullmag_ir::SamplingIR = serde_json::from_value(value.clone())
@@ -3617,9 +3643,18 @@ pub(crate) fn apply_spectral_dynamics_overrides(
         bail!("spectral stage integrator must be a string");
     }
     apply_dynamics_overrides(dynamics, payload)?;
-    let fullmag_ir::DynamicsIR::Llg {
-        fixed_timestep, adaptive_timestep, ..
-    } = dynamics;
+    let (fixed_timestep, adaptive_timestep) = match dynamics {
+        fullmag_ir::DynamicsIR::Llg {
+            fixed_timestep,
+            adaptive_timestep,
+            ..
+        }
+        | fullmag_ir::DynamicsIR::Llb {
+            fixed_timestep,
+            adaptive_timestep,
+            ..
+        } => (fixed_timestep, adaptive_timestep),
+    };
     if let Some(value) = payload.get("adaptive_timestep") {
         *adaptive_timestep = decode_adaptive_timestep_snapshot(value, "spectral stage")?;
         if adaptive_timestep.is_some() {
@@ -4681,6 +4716,11 @@ fn apply_dynamics_overrides(
             integrator,
             fixed_timestep,
             ..
+        }
+        | fullmag_ir::DynamicsIR::Llb {
+            integrator,
+            fixed_timestep,
+            ..
         } => {
             let integrator_override = payload_string(payload, "integrator");
             if let Some(value) = integrator_override.as_ref() {
@@ -4702,6 +4742,13 @@ fn apply_relax_dynamics_overrides(
 ) -> Result<()> {
     match dynamics {
         fullmag_ir::DynamicsIR::Llg {
+            integrator,
+            fixed_timestep,
+            adaptive_timestep,
+            field_refresh,
+            ..
+        }
+        | fullmag_ir::DynamicsIR::Llb {
             integrator,
             fixed_timestep,
             adaptive_timestep,
@@ -6351,7 +6398,9 @@ mod nonlinear_orbit_payload_tests {
         let fullmag_ir::StudyIR::NonlinearDispersion { dynamics, orbit, .. } = stage.ir.study else {
             panic!("expected an orbit stage");
         };
-        let fullmag_ir::DynamicsIR::Llg { integrator, fixed_timestep, .. } = dynamics;
+        let fullmag_ir::DynamicsIR::Llg { integrator, fixed_timestep, .. } = dynamics else {
+            panic!("expected LLG dynamics");
+        };
         assert_eq!(integrator, "rk4");
         assert_eq!(fixed_timestep, Some(4.0e-14));
         assert_eq!(orbit.resolved_phase_counts(), (65, 131));
@@ -6376,7 +6425,9 @@ mod nonlinear_orbit_payload_tests {
             })),
         ]);
         apply_spectral_dynamics_overrides(&mut dynamics, &payload).unwrap();
-        let fullmag_ir::DynamicsIR::Llg { fixed_timestep, adaptive_timestep, .. } = &dynamics;
+        let fullmag_ir::DynamicsIR::Llg { fixed_timestep, adaptive_timestep, .. } = &dynamics else {
+            panic!("expected LLG dynamics");
+        };
         assert!(fixed_timestep.is_none());
         assert_eq!(adaptive_timestep.as_ref().unwrap().rtol, 1.0e-5);
         payload.insert("fixed_timestep".into(), serde_json::json!(4.0e-14));
@@ -6384,7 +6435,9 @@ mod nonlinear_orbit_payload_tests {
         payload.remove("adaptive_timestep");
         payload.insert("integrator".into(), serde_json::json!("rk4"));
         apply_spectral_dynamics_overrides(&mut dynamics, &payload).unwrap();
-        let fullmag_ir::DynamicsIR::Llg { fixed_timestep, adaptive_timestep, .. } = dynamics;
+        let fullmag_ir::DynamicsIR::Llg { fixed_timestep, adaptive_timestep, .. } = dynamics else {
+            panic!("expected LLG dynamics");
+        };
         assert_eq!(fixed_timestep, Some(4.0e-14));
         assert!(adaptive_timestep.is_none());
     }

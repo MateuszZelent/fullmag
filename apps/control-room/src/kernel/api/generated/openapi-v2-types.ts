@@ -1745,6 +1745,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/sessions/current/analysis/extensions/mfm-lift-scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Evaluate a dual-pass terrain-following MFM lift scan from the current session's
+         *     authoritative FDM or FEM magnetization state (`eq-vdw-mfm-phase-signal`).
+         */
+        post: operations["analysis_post_sessions_current_analysis_extensions_mfm_lift_scan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/sessions/current/analysis/extensions/objects/{object_id}/topological-charge": {
         parameters: {
             query?: never;
@@ -6722,6 +6742,26 @@ export interface paths {
         get: operations["analysis_get_sessions_session_id_analysis_eigenmodes_spectrum"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/extensions/mfm-lift-scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Evaluate a dual-pass terrain-following MFM lift scan from the current session's
+         *     authoritative FDM or FEM magnetization state (`eq-vdw-mfm-phase-signal`).
+         */
+        post: operations["analysis_post_sessions_session_id_analysis_extensions_mfm_lift_scan"];
         delete?: never;
         options?: never;
         head?: never;
@@ -18309,10 +18349,12 @@ export interface components {
             references?: components["schemas"]["MaterialReferenceResource"][] | null;
         };
         MaterialPropertiesPatchRequest: {
+            A_perp?: null | components["schemas"]["NullableF64PatchValue"];
             Aex?: null | components["schemas"]["NullableF64PatchValue"];
             Dbulk?: null | components["schemas"]["NullableF64PatchValue"];
             Dind?: null | components["schemas"]["NullableF64PatchValue"];
             Ms?: null | components["schemas"]["NullableF64PatchValue"];
+            Tc?: null | components["schemas"]["NullableF64PatchValue"];
             alpha?: null | components["schemas"]["NullableF64PatchValue"];
             anisotropy_reference?: null | components["schemas"]["MaterialAnisotropyReference"];
             b1_j_m3?: null | components["schemas"]["NullableF64PatchValue"];
@@ -18345,6 +18387,8 @@ export interface components {
         };
         MaterialPropertiesResource: {
             /** Format: double */
+            A_perp?: number | null;
+            /** Format: double */
             Aex?: number | null;
             /** Format: double */
             Dbulk?: number | null;
@@ -18352,6 +18396,8 @@ export interface components {
             Dind?: number | null;
             /** Format: double */
             Ms?: number | null;
+            /** Format: double */
+            Tc?: number | null;
             /** Format: double */
             alpha?: number | null;
             anisotropy_reference?: null | components["schemas"]["MaterialAnisotropyReference"];
@@ -19603,6 +19649,113 @@ export interface components {
             total_steps: number;
             /** Format: int64 */
             uptime_seconds: number;
+        };
+        /** @description Optional cross-check comparing dipolar vacuum `Hz_Apm` against FEM airbox `H_demag`/`demag_phi`. */
+        MfmAirboxCrossCheckResource: {
+            airbox_Hz_Apm: number[];
+            /** Format: double */
+            max_abs_diff_Apm: number;
+            phi_grad_Hz_Apm?: number[] | null;
+            /** Format: double */
+            phi_rel_l2_diff?: number | null;
+            /** Format: double */
+            rel_l2_diff: number;
+            /** Format: double */
+            rms_diff_Apm: number;
+            sampled_count: number;
+            total_scan_points: number;
+        };
+        /** @description Request payload for `POST /v2/sessions/current/analysis/extensions/mfm-lift-scan`. */
+        MfmLiftScanRequest: {
+            /**
+             * Format: double
+             * @description Cantilever quality factor divided by spring constant `Q_c / k_c` in `m / N` (`> 0`).
+             */
+            cantilever_q_over_k?: number;
+            /**
+             * Format: double
+             * @description Strictly positive terrain-following lift height in meters (`> 0`).
+             */
+            lift_m?: number;
+            /**
+             * Format: int32
+             * @description Scan grid sample count along x (`2..=128`; omit for automatic resolution).
+             */
+            nx?: number | null;
+            /**
+             * Format: int32
+             * @description Scan grid sample count along y (`1..=128`; `1` yields a 1D cross-section profile).
+             */
+            ny?: number | null;
+            object_id?: string | null;
+            /** @description Optional explicit PBC image summation half-counts `[ix, iy]` (`0..=16`). */
+            pbc_images?: number[] | null;
+            snapshot_id?: string | null;
+            stage_id?: string | null;
+            /** @description Tip magnetic dipole moment `(m_x, m_y, m_z)` in `A * m^2`. */
+            tip_moment_Am2?: number[];
+            /**
+             * Format: double
+             * @description Effective magnetic monopole charge `q_tip` in `A * m`.
+             */
+            tip_monopole_Am?: number;
+        };
+        /**
+         * @description Response resource for `POST /v2/sessions/current/analysis/extensions/mfm-lift-scan`.
+         *     Mirrors `fullmag.analysis.MfmScanResult.to_dict()` with Control Room provenance fields.
+         */
+        MfmLiftScanResource: {
+            Hz_Apm: number[];
+            active_source_count: number;
+            airbox_cross_check?: null | components["schemas"]["MfmAirboxCrossCheckResource"];
+            /** Format: int64 */
+            computed_at_unix_ms: number;
+            d2Hz_dz2: number[];
+            dFz_dz: number[];
+            dHz_dz: number[];
+            /** Format: int64 */
+            field_revision?: number | null;
+            /** Format: double */
+            lift_m: number;
+            /** Format: double */
+            min_clearance_m: number;
+            /** Format: int32 */
+            nx: number;
+            /** Format: int32 */
+            ny: number;
+            object_id?: string | null;
+            pbc_images: number[];
+            pbc_periods_m: (number | null)[];
+            phase_deg: number[];
+            /** Format: double */
+            phase_peak_to_peak_deg: number;
+            /** Format: double */
+            phase_peak_to_peak_rad: number;
+            phase_rad: number[];
+            scan_points_m: number[][];
+            /** Format: int64 */
+            scene_revision?: number | null;
+            schema_version: string;
+            source_count: number;
+            source_kind: string;
+            status: components["schemas"]["MfmLiftScanStatus"];
+            tip_spec: components["schemas"]["MfmTipSpecResource"];
+            top_surface_z_m: number[];
+            warnings?: string[];
+        };
+        /**
+         * @description Scientific status of a dual-pass terrain-following MFM lift scan.
+         * @enum {string}
+         */
+        MfmLiftScanStatus: "ready" | "no_current_magnetization" | "empty_support" | "invalid_input" | "collision" | "unsupported_discretization";
+        /** @description Point-dipole + point-monopole MFM probe specification matching `fullmag.analysis.MfmTipSpec.to_dict()`. */
+        MfmTipSpecResource: {
+            /** Format: double */
+            cantilever_q_over_k: number;
+            tip_moment_Am2: number[];
+            tip_moment_vector_Am2: number[];
+            /** Format: double */
+            tip_monopole_Am: number;
         };
         ModeCompositionDatasetPatch: {
             artifact_revision: string;
@@ -23391,7 +23544,7 @@ export interface components {
             unit?: string | null;
         };
         /** @enum {string} */
-        SceneMaterialParameterName: "ms" | "aex" | "alpha" | "ku1" | "ku2" | "anisotropy_axis" | "kc1" | "kc2" | "kc3" | "dind" | "dbulk" | "dmi_interface_normal";
+        SceneMaterialParameterName: "ms" | "aex" | "aex_perp" | "alpha" | "ku1" | "ku2" | "anisotropy_axis" | "kc1" | "kc2" | "kc3" | "dind" | "dbulk" | "dmi_interface_normal" | "tc";
         SceneMaterialParameterValue: number | number[];
         SceneMaterialReference: {
             citation?: string | null;
@@ -23423,6 +23576,8 @@ export interface components {
         SceneMaterialSourceKind: "builtin" | "custom" | "modified";
         SceneMaterialSourceProperties: {
             /** Format: double */
+            A_perp?: number | null;
+            /** Format: double */
             Aex?: number | null;
             /** Format: double */
             Dbulk?: number | null;
@@ -23430,6 +23585,8 @@ export interface components {
             Dind?: number | null;
             /** Format: double */
             Ms?: number | null;
+            /** Format: double */
+            Tc?: number | null;
             /** Format: double */
             alpha?: number | null;
             anisotropy_reference?: null | components["schemas"]["MaterialAnisotropyReference"];
@@ -23832,7 +23989,9 @@ export interface components {
             spin_torques?: components["schemas"]["SceneSpinTorque"][];
             spin_transports?: components["schemas"]["SceneSpinTransport"][];
             study?: ({
+                dynamics?: components["schemas"]["StudyDynamicsResource"] | null;
                 thermal_noise?: components["schemas"]["ThermalNoiseResource"] | null;
+                thermodynamics?: components["schemas"]["StudyThermodynamicsResource"] | null;
             } & {
                 [key: string]: unknown;
             }) | null;
@@ -26443,6 +26602,51 @@ export interface components {
             /** @description Opaque one-time token referencing `<state_root>/tmp/staged-imports/<token>.fms`. */
             staged_import_token: string;
         };
+        /** @description Strain-dependent Kuz'min/power-law thermodynamic scaling parameters (`StrainThermodynamicLaw`). */
+        StrainThermodynamicLawResource: {
+            /** @description Permit Ms(r, T) = 0 in paramagnetic subdomains where T >= Tc(r). */
+            allow_zero_ms: boolean;
+            /**
+             * Format: double
+             * @description Optional paramagnetic Curie constant C_pm in K (>= 0).
+             */
+            chi_pm_curie_constant_k: number;
+            /**
+             * Format: double
+             * @description Critical exponent beta in (0, 1).
+             */
+            kuzmin_beta: number;
+            /**
+             * Format: double
+             * @description Kuz'min shape parameter s (> 0).
+             */
+            kuzmin_s: number;
+            /**
+             * Format: double
+             * @description Exchange scaling exponent nu_A (> 0).
+             */
+            nu_a: number;
+            /**
+             * Format: double
+             * @description DMI scaling exponent nu_D (> 0).
+             */
+            nu_d: number;
+            /**
+             * Format: double
+             * @description Anisotropy scaling exponent nu_K (> 0).
+             */
+            nu_k: number;
+            /**
+             * Format: double
+             * @description Unstrained reference Curie temperature Tc0 in kelvin (> 0).
+             */
+            tc0_k: number;
+            /**
+             * Format: double
+             * @description Operating temperature T in kelvin (> 0).
+             */
+            temperature_k?: number | null;
+        };
         StructuredCommandRequest: (components["schemas"]["RuntimeCommandIntent"] & {
             /** Format: double */
             fixed_timestep?: number | null;
@@ -26543,6 +26747,48 @@ export interface components {
             origin: number[];
             shape: number[];
             spacing: number[];
+        };
+        /** @description Dynamics equation family (`llg` or `llb`) authored on `scene.study.dynamics`. */
+        StudyDynamicsResource: {
+            /** Format: double */
+            gyromagnetic_ratio?: number | null;
+            integrator?: string | null;
+            /** @enum {string} */
+            kind: "llg";
+        } | {
+            /** Format: double */
+            gyromagnetic_ratio?: number | null;
+            integrator?: string | null;
+            /** @enum {string} */
+            kind: "llb";
+            /**
+             * Format: double
+             * @description Microscopic bath coupling lambda (> 0).
+             */
+            lambda_damp?: number;
+            /**
+             * Format: double
+             * @description Transverse regularization floor m_reg (> 0).
+             */
+            m_reg?: number;
+            /**
+             * Format: double
+             * @description Optional explicit atomic magnetic moment mu_at in A*m^2 (> 0).
+             */
+            mu_at?: number | null;
+            /**
+             * Format: double
+             * @description Effective atomic spin quantum number S (> 0, e.g. 1.5 for CGT Cr3+).
+             */
+            spin_s?: number;
+            stochastic?: boolean;
+            /**
+             * Format: double
+             * @description Bath temperature T in kelvin (> 0).
+             */
+            temperature_k: number;
+            /** @description Lossless u64 decimal string when stochastic LLB noise is seeded. */
+            thermal_seed?: string | null;
         };
         /** @enum {string} */
         StudyResultAuthoredRelation: "matching_authored_input" | "authored_input_changed" | "stage_absent" | "authoring_unavailable";
@@ -26693,6 +26939,11 @@ export interface components {
             revision: string;
             /** Format: int64 */
             scene_revision?: number | null;
+        };
+        /** @description Study-level thermodynamic scaling configuration authored on `scene.study.thermodynamics`. */
+        StudyThermodynamicsResource: {
+            allow_zero_ms?: boolean;
+            scaling?: null | components["schemas"]["StrainThermodynamicLawResource"];
         };
         /** @enum {string} */
         SurfaceColorSource: "solid" | "orientation" | "component_x" | "component_y" | "component_z" | "magnitude" | "colormap";
@@ -35063,6 +35314,58 @@ export interface operations {
                 };
             };
             /** @description No eigen spectrum artifact */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_sessions_current_analysis_extensions_mfm_lift_scan: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MfmLiftScanRequest"];
+            };
+        };
+        responses: {
+            /** @description Dual-pass terrain-following MFM lift-scan result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MfmLiftScanResource"];
+                };
+            };
+            /** @description Invalid MFM tip/lift input or fail-closed collision */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No active live workspace or requested object not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -55763,6 +56066,61 @@ export interface operations {
                 };
             };
             /** @description No eigen spectrum artifact */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_sessions_session_id_analysis_extensions_mfm_lift_scan: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MfmLiftScanRequest"];
+            };
+        };
+        responses: {
+            /** @description Dual-pass terrain-following MFM lift-scan result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MfmLiftScanResource"];
+                };
+            };
+            /** @description Invalid MFM tip/lift input or fail-closed collision */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No active live workspace or requested object not found */
             404: {
                 headers: {
                     [name: string]: unknown;

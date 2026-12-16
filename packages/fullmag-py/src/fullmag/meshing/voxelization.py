@@ -27,6 +27,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
     rotation_matrix_from_quaternion,
 )
@@ -415,6 +416,8 @@ def _geometry_bounds(
         z_min = min(geometry.z0, geometry.z0 + geometry.arch_height) - half_height
         z_max = max(geometry.z0, geometry.z0 + geometry.arch_height) + half_height
         return (-half_length, -half_width, z_min), (half_length, half_width, z_max)
+    if isinstance(geometry, WrinkleShell):
+        return geometry.bounds()
     if isinstance(geometry, Ellipsoid):
         return (-geometry.rx, -geometry.ry, -geometry.rz), (geometry.rx, geometry.ry, geometry.rz)
     if isinstance(geometry, Ellipse):
@@ -668,6 +671,26 @@ def _contains(
             & (yy <= half_width)
             & (zz >= z_center - half_height)
             & (zz < z_center + half_height)
+        )
+
+    if isinstance(geometry, WrinkleShell):
+        x0, y0, xi, _ = geometry.project_foot_point(xx, yy, zz)
+        half_w = 0.5 * geometry.width
+        half_py = 0.5 * geometry.period_y
+        half_h = 0.5 * geometry.thickness
+        # Check exact normal-offset membership with lateral projection residual check
+        z0 = np.asarray(geometry.mid_surface_z(x0, y0), dtype=np.float64)
+        normals = np.asarray(geometry.surface_normal(x0, y0), dtype=np.float64)
+        rx = x0 + xi * normals[..., 0]
+        ry = y0 + xi * normals[..., 1]
+        rz = z0 + xi * normals[..., 2]
+        lat_err = np.sqrt((xx - rx) ** 2 + (yy - ry) ** 2 + (zz - rz) ** 2)
+        tol = 1.0e-9 * max(geometry.width, geometry.period_y, geometry.thickness)
+        return (
+            (np.abs(xi) <= half_h + tol)
+            & (np.abs(x0) <= half_w + tol)
+            & (np.abs(y0) <= half_py + tol)
+            & (lat_err <= tol + 1.0e-6 * geometry.thickness)
         )
 
     if isinstance(geometry, Ellipsoid):

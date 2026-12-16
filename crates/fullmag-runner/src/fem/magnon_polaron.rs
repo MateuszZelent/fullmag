@@ -727,6 +727,9 @@ fn build_fem_plan_from_frequency_response(
         use_consistent_mass: None,
         mtj_interfaces: None,
         voronoi_realizations: Vec::new(),
+        exchange_normal_field: None,
+        allow_zero_ms: false,
+        llb: None,
     }
 }
 
@@ -816,6 +819,9 @@ pub(crate) fn build_fem_plan_from_eigen(
         use_consistent_mass: None,
         mtj_interfaces: None,
         voronoi_realizations: Vec::new(),
+        exchange_normal_field: None,
+        allow_zero_ms: false,
+        llb: None,
     }
 }
 

@@ -76,7 +76,10 @@ pub(crate) fn slonczewski_torque_from_config(
     gyromagnetic_ratio: f64,
     saturation_magnetisation: f64,
 ) -> Vector3 {
-    let ms = saturation_magnetisation.max(1e-30);
+    if saturation_magnetisation <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let ms = saturation_magnetisation;
     let thickness = cfg.thickness.max(1e-30);
     let prefactor = slonczewski_prefactor(
         cfg.formula,
@@ -153,7 +156,10 @@ pub(crate) fn prescribed_sot_torque_from_config(
     gamma0: f64,
     alpha: f64,
 ) -> Vector3 {
-    let ms = saturation_magnetisation.max(1e-30);
+    if saturation_magnetisation <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let ms = saturation_magnetisation;
     let (damping_like, field_like) = prescribed_sot_scales(cfg, ms, gamma0, alpha);
     let [sx, sy, sz] = cfg.sigma;
     let snorm = (sx * sx + sy * sy + sz * sz).sqrt().max(1e-30);
@@ -289,7 +295,10 @@ impl ExchangeLlgProblem {
         const MU_B: f64 = 9.2740091523e-24;
         const E_CHARGE: f64 = 1.60217646e-19;
 
-        let ms = self.ms_at(flat).max(1e-30);
+        let ms = self.ms_at(flat);
+        if ms <= 0.0 {
+            return [0.0, 0.0, 0.0];
+        }
         let beta = cfg.non_adiabaticity;
         let alpha = self.alpha_at(flat);
         let b = (cfg.spin_polarization * MU_B) / (2.0 * E_CHARGE * ms * (1.0 + beta * beta));
@@ -416,7 +425,10 @@ impl ExchangeLlgProblem {
                 if !self.is_active(flat) {
                     return [0.0, 0.0, 0.0];
                 }
-                let ms = self.ms_at(flat).max(1e-30);
+                let ms = self.ms_at(flat);
+                if ms <= 0.0 {
+                    return [0.0, 0.0, 0.0];
+                }
                 let alpha = self.alpha_at(flat);
                 let (adiabatic_scale, cross_scale) = gilbert_zhang_li_scales(beta, alpha);
                 let b = (cfg.spin_polarization * MU_B) / (E_CHARGE * ms * (1.0 + beta * beta));
@@ -594,7 +606,10 @@ impl ExchangeLlgProblem {
             if !self.is_active(flat) {
                 return;
             }
-            let ms = self.ms_at(flat).max(1e-30);
+            let ms = self.ms_at(flat);
+            if ms <= 0.0 {
+                return;
+            }
             let alpha = self.alpha_at(flat);
             let (adiabatic_scale, cross_scale) = gilbert_zhang_li_scales(beta, alpha);
             let b = (cfg.spin_polarization * MU_B) / (E_CHARGE * ms * (1.0 + beta * beta));
@@ -727,7 +742,10 @@ impl ExchangeLlgProblem {
             if !self.is_active(flat) {
                 continue;
             }
-            let ms = self.ms_at(flat).max(1e-30);
+            let ms = self.ms_at(flat);
+            if ms <= 0.0 {
+                continue;
+            }
             let alpha = self.alpha_at(flat);
             let (adiabatic_scale, cross_scale) = gilbert_zhang_li_scales(beta, alpha);
             let b = (cfg.spin_polarization * MU_B) / (E_CHARGE * ms * (1.0 + beta * beta));

@@ -551,6 +551,10 @@ mod tests {
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             operator: EigenOperatorConfigIR {
                 kind: EigenOperatorIR::LinearizedLlg,

@@ -9853,8 +9853,7 @@ mod tests {
         let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut problem.study else {
             panic!("bootstrap problem must be a time-evolution study");
         };
-        let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-        *integrator = "auto".to_string();
+        *dynamics.integrator_mut() = "auto".to_string();
         let plan = fullmag_plan::plan(&problem).expect("auto integrator should plan");
 
         for engine in ["cpu_reference", "cuda_fdm"] {

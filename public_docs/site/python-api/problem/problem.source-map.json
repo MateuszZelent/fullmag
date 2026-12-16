@@ -296,6 +296,16 @@
         "problem_ir": "temperature"
       },
       {
+        "python": "Problem.thermodynamics",
+        "type": "Thermodynamics | None",
+        "default": "None",
+        "si_unit": "mixed",
+        "validation": "optional Callen-Callen / Kuz'min thermodynamic scaling law and paramagnetic zero-Ms masking policy",
+        "meaning": "optional Callen-Callen / Kuz'min thermodynamic scaling law and paramagnetic zero-Ms masking policy",
+        "backend_support": "optional Callen-Callen / Kuz'min thermodynamic scaling law and paramagnetic zero-Ms masking policy",
+        "problem_ir": "thermodynamics"
+      },
+      {
         "python": "Problem.elastic_materials",
         "type": "sequence",
         "default": "()",

@@ -83,6 +83,7 @@ import {
   ANALYSIS_MTJ_SPATIAL_FFT_FIELD_PATH,
   ANALYSIS_MTJ_SPATIAL_FFT_PATH,
   ANALYSIS_SPIN_WAVE_GAMMA_V1_PATH,
+  ANALYSIS_MFM_LIFT_SCAN_PATH,
   ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH,
   ANALYSIS_HYSTERESIS_POINTS_PATH,
   ANALYSIS_HYSTERESIS_METRICS_PATH,
@@ -706,6 +707,8 @@ import type {
   ScriptSyncRequest,
   ScriptSyncResponse,
   ScriptSourceResponse,
+  MfmLiftScanRequest,
+  MfmLiftScanResource,
   TopologicalChargeQuery,
   TopologicalChargeResource,
   SessionAssetImportResponse,
@@ -3176,6 +3179,15 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         this.analysis.frequencyDomain.responseMagneticSweep(options),
     },
     extensions: {
+      mfmLiftScan: (
+        request: MfmLiftScanRequest,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<MfmLiftScanResource, MfmLiftScanRequest>(
+          ANALYSIS_MFM_LIFT_SCAN_PATH,
+          request,
+          options,
+        ),
       objects: {
         topologicalCharge: (
           objectId: string,

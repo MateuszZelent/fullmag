@@ -86,6 +86,8 @@ struct FemGpuHeffAccumulateTerms {
     const double *h_therm_x = nullptr;
     const double *h_therm_y = nullptr;
     const double *h_therm_z = nullptr;
+    const double *ms = nullptr;
+    bool mask_zero_ms = false;
     uint32_t active_mask = 0u;
 };
 

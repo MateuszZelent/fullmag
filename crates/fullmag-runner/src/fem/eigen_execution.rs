@@ -749,6 +749,9 @@ fn bias_field_relax_plan(plan: &FemEigenPlanIR) -> fullmag_ir::FemPlanIR {
         use_consistent_mass: None,
         mtj_interfaces: plan.mtj_interfaces.clone(),
         voronoi_realizations: Vec::new(),
+        exchange_normal_field: None,
+        allow_zero_ms: false,
+        llb: None,
     }
 }
 

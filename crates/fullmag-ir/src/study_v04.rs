@@ -362,23 +362,16 @@ impl StudyIRV04 {
                 dynamics,
                 mechanics,
                 ..
-            } => mechanics.as_ref().or_else(|| {
-                let DynamicsIR::Llg { mechanics, .. } = dynamics;
-                mechanics.as_ref()
-            }),
+            } => mechanics.as_ref().or_else(|| dynamics.mechanics()),
             Self::Relaxation {
                 dynamics,
                 mechanics,
                 ..
-            } => mechanics.as_ref().or_else(|| {
-                dynamics.as_ref().and_then(|dynamics| {
-                    let DynamicsIR::Llg { mechanics, .. } = dynamics;
-                    mechanics.as_ref()
-                })
-            }),
+            } => mechanics
+                .as_ref()
+                .or_else(|| dynamics.as_ref().and_then(DynamicsIR::mechanics)),
             Self::Eigenmodes { dynamics, .. } | Self::FrequencyResponse { dynamics, .. } => {
-                let DynamicsIR::Llg { mechanics, .. } = dynamics;
-                mechanics.as_ref()
+                dynamics.mechanics()
             }
             Self::Hysteresis { .. }
             | Self::IvSweep { .. }
@@ -393,22 +386,16 @@ impl StudyIRV04 {
                 dynamics,
                 mechanics: Some(study_mechanics),
                 ..
-            } => {
-                let DynamicsIR::Llg { mechanics, .. } = dynamics;
-                mechanics
-                    .as_ref()
-                    .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics)
-            }
+            } => dynamics
+                .mechanics()
+                .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics),
             Self::Relaxation {
                 dynamics: Some(dynamics),
                 mechanics: Some(study_mechanics),
                 ..
-            } => {
-                let DynamicsIR::Llg { mechanics, .. } = dynamics;
-                mechanics
-                    .as_ref()
-                    .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics)
-            }
+            } => dynamics
+                .mechanics()
+                .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics),
             _ => false,
         }
     }

@@ -30,6 +30,22 @@ pub fn compute_boundary_geometry(
     dz: f64,
     compute_delta: bool,
 ) -> BoundaryGeometryIR {
+    compute_boundary_geometry_periodic(sdf, nx, ny, nz, dx, dy, dz, compute_delta, [false; 3])
+}
+
+/// Compute sub-cell boundary geometry from an SDF function with optional periodic
+/// seam wrapping along `[periodic_x, periodic_y, periodic_z]`.
+pub fn compute_boundary_geometry_periodic(
+    sdf: &dyn Fn(f64, f64, f64) -> f64,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    compute_delta: bool,
+    periodic: [bool; 3],
+) -> BoundaryGeometryIR {
     let n = (nx as usize) * (ny as usize) * (nz as usize);
 
     let mut volume_fraction = vec![0.0f64; n];
@@ -153,13 +169,16 @@ pub fn compute_boundary_geometry(
     // If either cell across a Cartesian face is empty (volume_fraction <= 0),
     // zero both sides of the face aperture so active boundary spins can never
     // couple to vacuum m = 0 in cut-cell T0 exchange or Bond-Moriya DMI.
+    // Along periodic PBC axes, wrap seam indices modulo the grid extent so
+    // opposite seam faces share identical symmetric apertures.
     let nx_u = nx as usize;
     let ny_u = ny as usize;
     let nz_u = nz as usize;
+    let cell_idx_3d = |x: usize, y: usize, z: usize| -> usize { x + nx_u * (y + ny_u * z) };
     for iz in 0..nz_u {
         for iy in 0..ny_u {
             for ix in 0..nx_u {
-                let idx = ix + nx_u * (iy + ny_u * iz);
+                let idx = cell_idx_3d(ix, iy, iz);
                 let active_i = volume_fraction[idx] > 0.0;
                 if !active_i {
                     face_link_xp[idx] = 0.0;
@@ -170,35 +189,92 @@ pub fn compute_boundary_geometry(
                     face_link_zm[idx] = 0.0;
                     continue;
                 }
-                if ix == 0 || volume_fraction[idx - 1] <= 0.0 {
+                // -x neighbor
+                let xm_nbr = if ix > 0 {
+                    Some(cell_idx_3d(ix - 1, iy, iz))
+                } else if periodic[0] && nx_u > 0 {
+                    Some(cell_idx_3d(nx_u - 1, iy, iz))
+                } else {
+                    None
+                };
+                if xm_nbr.is_none_or(|n_idx| volume_fraction[n_idx] <= 0.0) {
                     face_link_xm[idx] = 0.0;
                 }
-                if ix + 1 >= nx_u || volume_fraction[idx + 1] <= 0.0 {
-                    face_link_xp[idx] = 0.0;
+                // +x neighbor
+                let xp_nbr = if ix + 1 < nx_u {
+                    Some(cell_idx_3d(ix + 1, iy, iz))
+                } else if periodic[0] && nx_u > 0 {
+                    Some(cell_idx_3d(0, iy, iz))
                 } else {
-                    let sym = face_link_xp[idx].min(face_link_xm[idx + 1]);
-                    face_link_xp[idx] = sym;
-                    face_link_xm[idx + 1] = sym;
+                    None
+                };
+                match xp_nbr {
+                    Some(n_idx) if volume_fraction[n_idx] > 0.0 => {
+                        let sym = face_link_xp[idx].min(face_link_xm[n_idx]);
+                        face_link_xp[idx] = sym;
+                        face_link_xm[n_idx] = sym;
+                    }
+                    _ => {
+                        face_link_xp[idx] = 0.0;
+                    }
                 }
-                if iy == 0 || volume_fraction[idx - nx_u] <= 0.0 {
+                // -y neighbor
+                let ym_nbr = if iy > 0 {
+                    Some(cell_idx_3d(ix, iy - 1, iz))
+                } else if periodic[1] && ny_u > 0 {
+                    Some(cell_idx_3d(ix, ny_u - 1, iz))
+                } else {
+                    None
+                };
+                if ym_nbr.is_none_or(|n_idx| volume_fraction[n_idx] <= 0.0) {
                     face_link_ym[idx] = 0.0;
                 }
-                if iy + 1 >= ny_u || volume_fraction[idx + nx_u] <= 0.0 {
-                    face_link_yp[idx] = 0.0;
+                // +y neighbor
+                let yp_nbr = if iy + 1 < ny_u {
+                    Some(cell_idx_3d(ix, iy + 1, iz))
+                } else if periodic[1] && ny_u > 0 {
+                    Some(cell_idx_3d(ix, 0, iz))
                 } else {
-                    let sym = face_link_yp[idx].min(face_link_ym[idx + nx_u]);
-                    face_link_yp[idx] = sym;
-                    face_link_ym[idx + nx_u] = sym;
+                    None
+                };
+                match yp_nbr {
+                    Some(n_idx) if volume_fraction[n_idx] > 0.0 => {
+                        let sym = face_link_yp[idx].min(face_link_ym[n_idx]);
+                        face_link_yp[idx] = sym;
+                        face_link_ym[n_idx] = sym;
+                    }
+                    _ => {
+                        face_link_yp[idx] = 0.0;
+                    }
                 }
-                if iz == 0 || volume_fraction[idx - nx_u * ny_u] <= 0.0 {
+                // -z neighbor
+                let zm_nbr = if iz > 0 {
+                    Some(cell_idx_3d(ix, iy, iz - 1))
+                } else if periodic[2] && nz_u > 0 {
+                    Some(cell_idx_3d(ix, iy, nz_u - 1))
+                } else {
+                    None
+                };
+                if zm_nbr.is_none_or(|n_idx| volume_fraction[n_idx] <= 0.0) {
                     face_link_zm[idx] = 0.0;
                 }
-                if iz + 1 >= nz_u || volume_fraction[idx + nx_u * ny_u] <= 0.0 {
-                    face_link_zp[idx] = 0.0;
+                // +z neighbor
+                let zp_nbr = if iz + 1 < nz_u {
+                    Some(cell_idx_3d(ix, iy, iz + 1))
+                } else if periodic[2] && nz_u > 0 {
+                    Some(cell_idx_3d(ix, iy, 0))
                 } else {
-                    let sym = face_link_zp[idx].min(face_link_zm[idx + nx_u * ny_u]);
-                    face_link_zp[idx] = sym;
-                    face_link_zm[idx + nx_u * ny_u] = sym;
+                    None
+                };
+                match zp_nbr {
+                    Some(n_idx) if volume_fraction[n_idx] > 0.0 => {
+                        let sym = face_link_zp[idx].min(face_link_zm[n_idx]);
+                        face_link_zp[idx] = sym;
+                        face_link_zm[n_idx] = sym;
+                    }
+                    _ => {
+                        face_link_zp[idx] = 0.0;
+                    }
                 }
             }
         }
@@ -214,6 +290,7 @@ pub fn compute_boundary_geometry(
             dx,
             dy,
             dz,
+            periodic,
         );
 
     BoundaryGeometryIR {
@@ -408,6 +485,7 @@ fn compute_sparse_demag_correction(
     dx: f64,
     dy: f64,
     dz: f64,
+    periodic: [bool; 3],
 ) -> (Vec<i32>, Vec<i32>, Vec<f64>, u32) {
     let phi_thr_lo = 0.001; // cells with φ < this are empty
     let phi_thr_hi = 0.999; // cells with φ > this are fully interior
@@ -477,25 +555,40 @@ fn compute_sparse_demag_correction(
         let mut tensors = Vec::with_capacity(max_stencil_size);
 
         for dk in -CORR_RADIUS..=CORR_RADIUS {
-            let sz = tz as i32 + dk;
-            if sz < 0 || sz >= nz as i32 {
+            let sz_raw = tz as i32 + dk;
+            let sz = if periodic[2] {
+                sz_raw.rem_euclid(nz as i32)
+            } else if sz_raw < 0 || sz_raw >= nz as i32 {
                 continue;
-            }
+            } else {
+                sz_raw
+            };
             for dj in -CORR_RADIUS..=CORR_RADIUS {
-                let sy = ty as i32 + dj;
-                if sy < 0 || sy >= ny as i32 {
+                let sy_raw = ty as i32 + dj;
+                let sy = if periodic[1] {
+                    sy_raw.rem_euclid(ny as i32)
+                } else if sy_raw < 0 || sy_raw >= ny as i32 {
                     continue;
-                }
+                } else {
+                    sy_raw
+                };
                 for di in -CORR_RADIUS..=CORR_RADIUS {
-                    let sx = tx as i32 + di;
-                    if sx < 0 || sx >= nx as i32 {
+                    let sx_raw = tx as i32 + di;
+                    let sx = if periodic[0] {
+                        sx_raw.rem_euclid(nx as i32)
+                    } else if sx_raw < 0 || sx_raw >= nx as i32 {
                         continue;
-                    }
+                    } else {
+                        sx_raw
+                    };
                     if di == 0 && dj == 0 && dk == 0 {
                         continue;
                     } // self-term handled by FFT
 
                     let s_flat = cell_idx(sx as usize, sy as usize, sz as usize);
+                    if s_flat == t_flat {
+                        continue;
+                    }
                     let phi_s = volume_fraction[s_flat];
                     if phi_s < phi_thr_lo {
                         continue;

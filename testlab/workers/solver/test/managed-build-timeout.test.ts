@@ -20,23 +20,33 @@ async function run(t: TestContext, options: {
   cancelDuringBuild?: boolean;
   progress?: ("pending" | "running")[];
   repeat?: boolean;
+  leaseTtlS?: number;
+  backendOnly?: boolean;
+  readFailures?: (number | "fetch")[];
 }) {
   t.mock.timers.enable({ apis: options.cancelDuringBuild ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   let polls = 0;
-  const result = { starts: 0, requests: 0, verdict: "", cause: "", afterBuild: false };
+  const result = {
+    starts: 0, requests: 0, verdict: "", cause: "", afterBuild: false,
+    claimTtl: 0, renewals: [] as number[],
+  };
   let context: AttemptExecutionContext;
   const client = {
-    claimNext: async () => ({
-      attempt_id: "static-fields", mode: "solver_headless", timeout_s: options.timeoutSeconds ?? 1200,
-      execution_adapter: options.oracle === "adapter" ? "mumax3_oracle" : "fullmag_solver",
-      requested_solver_spec: { engine: options.oracle === "spec" ? "mumax3" : "fullmag" },
-      requested_commit_sha: options.unpinned ? null : commit,
-      target_checkout: options.noProvision && !options.oracle ? null : "master",
-      environment: { capabilities: options.oracle ? ["fullmag-checkout-provision"] : [] },
-    }),
-    heartbeat: async () => ({
-      cancel_requested: options.cancelled || (options.cancelDuringBuild && polls > 0),
-    }),
+    claimNext: async ({ lease_ttl_s }: { lease_ttl_s: number }) => {
+      result.claimTtl = lease_ttl_s;
+      return {
+        attempt_id: "static-fields", mode: "solver_headless", timeout_s: options.timeoutSeconds ?? 1200,
+        execution_adapter: options.oracle === "adapter" ? "mumax3_oracle" : "fullmag_solver",
+        requested_solver_spec: { engine: options.oracle === "spec" ? "mumax3" : "fullmag" },
+        requested_commit_sha: options.unpinned ? null : commit,
+        target_checkout: options.noProvision && !options.oracle ? null : "master",
+        environment: { capabilities: options.oracle ? ["fullmag-checkout-provision"] : [] },
+      };
+    },
+    heartbeat: async (_id: string, { lease_ttl_s }: { lease_ttl_s: number }) => {
+      result.renewals.push(lease_ttl_s);
+      return { cancel_requested: options.cancelled || (options.cancelDuringBuild && polls > 0) };
+    },
     fetchPackage: async () => ({ files: {} }),
     postEvents: async () => {},
     appendLogs: async () => {},
@@ -44,9 +54,16 @@ async function run(t: TestContext, options: {
       result.requests++;
       return { job_id: "job", status: "pending" };
     },
-    getProvisionJob: async () => {
+    getProvisionJob: async (_id: string, jobId: string) => {
+      assert.equal(jobId, "job");
       polls++;
       t.mock.timers.tick(options.buildMs ?? 0);
+      const failure = options.readFailures?.[polls - 1];
+      if (failure) {
+        if (failure !== 409) setImmediate(() => t.mock.timers.tick(5000));
+        if (failure === "fetch") throw new TypeError("fetch failed");
+        throw Object.assign(new Error("Hub unavailable"), { status: failure });
+      }
       const status = options.progress?.[polls - 1];
       if (status && !context.signal.aborted) {
         setImmediate(() => t.mock.timers.tick(5000));
@@ -61,11 +78,15 @@ async function run(t: TestContext, options: {
   };
   const loop = new WorkerRunnerLoop({
     client, workerId: "test", workerType: "runner-solver", capabilities: [],
-    supportedModes: ["solver_headless"], logger: () => {},
+    supportedModes: ["solver_headless"], logger: () => {}, leaseTtlS: options.leaseTtlS,
     executor: async (ctx) => {
       context = ctx;
       const checkout = { checkoutId: "master", needsFrontend: options.needsFrontend ?? false };
-      if (!options.noProvision) {
+      if (options.backendOnly) {
+        await ctx.executeFullmagBackendPython!({
+          checkoutId: "master", scriptRelPath: "test.py", files: [], env: {}, timeoutS: 43200,
+        });
+      } else if (!options.noProvision) {
         await ctx.provisionFullmagCheckout(checkout);
         result.afterBuild = true;
         if (options.repeat) await ctx.provisionFullmagCheckout(checkout);
@@ -78,6 +99,46 @@ async function run(t: TestContext, options: {
   assert.equal(await loop.runOnce(), true);
   return { ...result, polls };
 }
+
+test("solver claim and first heartbeat reserve the same 30 minute window", async (t) => {
+  const result = await run(t, { buildMs: 16_000 });
+  assert.equal(result.claimTtl, 1800);
+  assert.deepEqual(result.renewals, [1800]);
+});
+
+test("an explicit shorter lease applies to both claim and renewal", async (t) => {
+  const result = await run(t, { leaseTtlS: 90 });
+  assert.equal(result.claimTtl, 90);
+  assert.deepEqual(result.renewals, [90]);
+});
+
+test("transient Hub errors retry only the same checkout status read", async (t) => {
+  const result = await run(t, { readFailures: [502, "fetch", 504] });
+  assert.equal(result.verdict, "passed");
+  assert.equal(result.requests, 1);
+  assert.equal(result.polls, 4);
+  assert.equal(result.starts, 1);
+});
+
+test("a transient execution read never submits a second computation", async (t) => {
+  const result = await run(t, { backendOnly: true, readFailures: [503, "fetch"] });
+  assert.equal(result.verdict, "passed");
+  assert.equal(result.requests, 1);
+  assert.equal(result.polls, 3);
+});
+
+test("a lost lease is not retried as a temporary error", async (t) => {
+  const result = await run(t, { readFailures: [409] });
+  assert.equal(result.polls, 1);
+  assert.equal(result.starts, 0);
+});
+
+test("an expired checkout deadline interrupts retries", async (t) => {
+  const result = await run(t, { readFailures: [503], buildMs: 8 * 60 * minute - 100 });
+  assert.equal(result.polls, 1);
+  assert.equal(result.cause, "CHECKOUT_BUILD_TIMED_OUT");
+  assert.equal(result.starts, 0);
+});
 
 test("a cold managed checkout can take hours without consuming solver time", async (t) => {
   const result = await run(t, { buildMs: 135 * minute, executeMs: 20 * minute - 1 });

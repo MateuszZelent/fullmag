@@ -153,6 +153,10 @@ bool compute_adaptive_attempt_guard_metric(
     const std::vector<uint8_t> &frozen_node_mask,
     double &acceptance_metric,
     AdaptiveAttemptGuardMetrics &metrics,
-    std::string &error);
+    std::string &error,
+    bool unprojected_r3 = false,
+    const std::vector<double> *ms_field = nullptr,
+    double uniform_ms = 1.0,
+    bool allow_zero_ms = false);
 
 } // namespace fullmag::fem
