@@ -106,6 +106,48 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("fullmag-api.exe", content)
         self.assertIn("libdbus-1-dev", content)
 
+    def test_builds_pin_the_desktop_platform_and_include_private_python(self) -> None:
+        jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        self.assertEqual(jobs["build-linux"]["runs-on"], "ubuntu-22.04")
+        for job in ("build-linux", "build-windows"):
+            with self.subTest(job=job):
+                commands = "\n".join(step.get("run", "") for step in jobs[job]["steps"])
+                self.assertLess(commands.index("stage_release_python.py"), commands.index("--target"))
+                self.assertIn("--only-binary=:all:", commands)
+
+    def test_release_registers_only_the_shipped_cpu_engine(self) -> None:
+        stage = ROOT / "scripts/ci/stage_release_runtime.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            cli = root / "bin" / ("fullmag.exe" if sys.platform == "win32" else "fullmag")
+            command = [sys.executable, "-B", str(stage), str(root), "v1.2.3"]
+            missing = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("Missing packaged Fullmag CLI", missing.stderr)
+            cli.write_bytes(b"cli")
+            subprocess.run(command, check=True)
+            manifest = root / "runtimes/cpu-reference/manifest.json"
+            pack = json.loads(manifest.read_text())
+            self.assertEqual((pack["family"], pack["version"]), ("cpu-reference", "v1.2.3"))
+            self.assertEqual((manifest.parent / pack["worker"]).resolve(strict=True), cli)
+            self.assertEqual(pack["engines"], [{
+                "backend": "fdm", "device": "cpu", "mode": "strict",
+                "precision": "double", "public": True, "stability": "reference",
+            }])
+
+    def test_both_release_jobs_smoke_the_packaged_cpu_solver_before_upload(self) -> None:
+        jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        for job in ("build-linux", "build-windows"):
+            with self.subTest(job=job):
+                steps = jobs[job]["steps"]
+                commands = "\n".join(step.get("run", "") for step in steps)
+                self.assertIn("stage_release_runtime.py", commands)
+                self.assertIn("smoke_release_solver.py", commands)
+                self.assertLess(commands.index("stage_release_runtime.py"), commands.index("files_sha256"))
+                self.assertLess(commands.index("verify_release_bundle.py"), commands.index("smoke_release_solver.py"))
+                self.assertTrue(steps[-1]["uses"].startswith("actions/upload-artifact@"))
+
     def test_workflow_rejects_unsafe_release_inputs(self) -> None:
         content = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("CUSTOM_TAG_INPUT", content)

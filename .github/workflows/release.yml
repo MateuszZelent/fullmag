@@ -69,7 +69,7 @@ jobs:
 
   build-linux:
     needs: prepare-release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -167,9 +167,11 @@ jobs:
           python scripts/stage_control_room_static_runtime.py --source apps/control-room --destination "${WEB_DIR}"
           test -f "${WEB_DIR}/index.html"
           compgen -G "packages/fullmag-py/dist/*.whl" >/dev/null
+          python -B scripts/ci/stage_release_python.py "$DIST_DIR"
           cp packages/fullmag-py/dist/*.whl "${DIST_DIR}/python/"
-          python -m pip install --disable-pip-version-check --target "${DIST_DIR}/python/site-packages" packages/fullmag-py/dist/*.whl
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-compile --target "${DIST_DIR}/python/site-packages" packages/fullmag-py/dist/*.whl
           python -c "import sys; sys.path.insert(0, '${DIST_DIR}/python/site-packages'); import fullmag; print('fullmag import ok')"
+          python -B scripts/ci/stage_release_runtime.py "$DIST_DIR" "$TAG"
           cp LICENSE NOTICE CITATION.cff CITATION.bib readme.md "${DIST_DIR}/"
           python - "$DIST_DIR" "$TAG" "$GIT_SHA" <<'PY'
           import hashlib, json, os, pathlib, sys
@@ -206,6 +208,7 @@ jobs:
           cd "$RUNNER_TEMP/$bundle"
           python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64
           python "$GITHUB_WORKSPACE/scripts/ci/smoke_release_binaries.py" bin "$GITHUB_SHA"
+          python -B "$GITHUB_WORKSPACE/scripts/ci/smoke_release_solver.py" . "$GITHUB_WORKSPACE/examples/fdm_cpu_relax_smoke.py"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v7
@@ -302,11 +305,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Static UI runtime staging failed" }
           $wheel = Get-ChildItem packages\fullmag-py\dist\*.whl | Select-Object -First 1
           if (-not $wheel) { throw "Python wheel was not produced" }
+          python -B scripts/ci/stage_release_python.py $DIST
+          if ($LASTEXITCODE -ne 0) { throw "Windows embedded Python staging failed" }
           Copy-Item $wheel.FullName "$DIST\python\"
-          python -m pip install --disable-pip-version-check --target "$DIST\python\site-packages" $wheel.FullName
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-compile --target "$DIST\python\site-packages" $wheel.FullName
+          if ($LASTEXITCODE -ne 0) { throw "Windows Python package installation failed" }
           python -c "import sys; sys.path.insert(0, r'$DIST\python\site-packages'); import fullmag; print(fullmag.__version__ if hasattr(fullmag, '__version__') else 'fullmag import ok')"
           Copy-Item -LiteralPath LICENSE, NOTICE, CITATION.cff, CITATION.bib, readme.md -Destination $DIST
           $identity = Get-Content source-identity.json -Raw | ConvertFrom-Json
+          python -B scripts/ci/stage_release_runtime.py $DIST $TAG
+          if ($LASTEXITCODE -ne 0) { throw "Desktop runtime staging failed" }
           $files = @{}
           Get-ChildItem "$DIST" -File -Recurse -Force | Where-Object { $_.Name -ne "release-manifest.json" } | ForEach-Object {
             $relative = [System.IO.Path]::GetRelativePath((Resolve-Path $DIST).Path, $_.FullName).Replace('\', '/')
@@ -370,6 +378,8 @@ jobs:
           python "$env:GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . $env:TAG $env:GITHUB_SHA windows-x86_64
           if ($LASTEXITCODE -ne 0) { throw "Windows archive verification failed" }
           python "$env:GITHUB_WORKSPACE/scripts/ci/smoke_release_binaries.py" bin $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw "Windows CLI or API smoke failed" }
+          python -B "$env:GITHUB_WORKSPACE/scripts/ci/smoke_release_solver.py" . "$env:GITHUB_WORKSPACE/examples/fdm_cpu_relax_smoke.py"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7
