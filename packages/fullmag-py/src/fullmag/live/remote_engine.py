@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import os
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence
+from uuid import UUID, uuid4
 
 from fullmag.client import resolve_url
 from fullmag.client._transport import HttpTransport, is_loopback_host, normalize_base_url
@@ -54,7 +56,7 @@ __all__ = [
 
 VALID_ENGINE_TARGETS = frozenset({"local", "pcss_reserved", "pcss_per_compute"})
 VALID_LOCAL_LANES = frozenset({"auto", "fdm_cpu", "fdm_gpu", "fem_cpu", "fem_gpu"})
-VALID_TRANSFER_MODES = frozenset({"smart_sync", "full_mirror", "metadata_only"})
+VALID_TRANSFER_MODES = frozenset({"smart_sync", "full_mirror"})
 MIN_RESERVED_MINUTES = 30
 MAX_RESERVED_MINUTES = 7 * 24 * 60  # 10_080 min = 7 days (168:00:00)
 
@@ -420,6 +422,7 @@ class MicroLabRemoteEngine:
 
     _transport: Optional[HttpTransport] = field(default=None, init=False, repr=False)
     _resolved_handle: Optional[str] = field(default=None, init=False, repr=False)
+    _synced_policy: Optional[dict[str, Any]] = field(default=None, init=False, repr=False)
     _active_reservation: Optional[dict[str, Any]] = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -429,7 +432,7 @@ class MicroLabRemoteEngine:
                 f"device must be one of {sorted(VALID_DEVICES)}, got {self.device!r}"
             )
         if self.partition is None:
-            self.partition = "proxima" if self.device == "gpu" else "proxima"
+            self.partition = "standard" if self.device == "cpu" else "proxima"
         else:
             self.partition = self.partition.strip().lower()
         if self.partition not in VALID_PARTITIONS:
@@ -441,11 +444,23 @@ class MicroLabRemoteEngine:
                 f"Forced device='gpu' cannot run on CPU-only partition {self.partition!r}. "
                 "Use partition='proxima' or device='auto'/'cpu'."
             )
+        if self.device == "cpu" and self.partition == "proxima":
+            raise ExecutionLaneViolationError("CPU only requires 'standard' or 'proxima-cpu'.")
+        if self.project_id is not None:
+            _validate_positive_int("project_id", self.project_id)
         _validate_positive_int("num_cpus", self.num_cpus)
         _validate_positive_int("memory_gb", self.memory_gb)
         _validate_positive_int("pool_max_workers", self.pool_max_workers)
+        if not 4 <= self.num_cpus <= 128:
+            raise ValueError("num_cpus must be between 4 and 128.")
+        if self.memory_gb > 1024:
+            raise ValueError("memory_gb must be between 1 and 1024.")
+        if self.pool_max_workers > 32:
+            raise ValueError("pool_max_workers must be between 1 and 32.")
         self.reserved_duration_minutes = parse_reserved_duration_minutes(self.reserved_duration)
         self.per_compute_time_limit = _validate_time_limit(self.per_compute_time_limit)
+        if tuple(map(int, self.per_compute_time_limit.split(":"))) > (168, 0, 0):
+            raise ValueError("per_compute_time_limit cannot exceed 168:00:00.")
         if self.idle_auto_release_minutes < 0 or self.idle_auto_release_minutes > MAX_RESERVED_MINUTES:
             raise ValueError("idle_auto_release_minutes must be between 0 and 10080 (7 days).")
 
@@ -560,7 +575,9 @@ class MicroLabRemoteEngine:
                 ),
             },
         }
-        return dict(
+        if self.routing.stage_overrides and self.workspace_project_id:
+            payload["stage_override_session_id"] = self.workspace_project_id
+        response = dict(
             self._require_transport().request(
                 "PUT",
                 "/v2/platform/microlab/remote-engine/policy",
@@ -569,12 +586,16 @@ class MicroLabRemoteEngine:
             )
         )
 
+        self._synced_policy = deepcopy(response["policy"])
+        return response
+
     def reserve(
         self,
         *,
         name: Optional[str] = None,
         duration: Optional[int | str] = None,
         project_id: Optional[int] = None,
+        request_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Allocate a persistent warm PCSS Reserved Engine (`30 min – 7 days`)."""
         pid = project_id if project_id is not None else self.project_id
@@ -586,6 +607,7 @@ class MicroLabRemoteEngine:
             else self.reserved_duration_minutes
         )
         body: dict[str, Any] = {
+            "request_id": str(uuid4() if request_id is None else UUID(request_id)),
             "name": name or self.reservation_name,
             "project_id": pid,
             "partition": self.partition,
@@ -672,6 +694,50 @@ class MicroLabRemoteEngine:
             )
         )
 
+    def run_current_study(
+        self,
+        name: str,
+        *,
+        session_id: str,
+        scene_revision: int,
+        request_id: Optional[str] = None,
+        reservation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Run the committed scene with the last acknowledged routing policy.
+
+        Reuse the same request_id when retrying an ambiguous response. Local
+        stages are exported by Fullmag from this specific scene revision.
+        """
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("A session_id is required.")
+        if type(scene_revision) is not int or scene_revision < 0:
+            raise ValueError("scene_revision must be a non-negative integer.")
+        if self._synced_policy is None:
+            raise MicroLabPoolError("Call sync_policy() before launching a study.")
+        body: dict[str, Any] = {
+            "name": name,
+            "workspace_project_id": session_id,
+            "current_study": {
+                "session_id": session_id,
+                "scene_revision": scene_revision,
+                "request_id": str(uuid4() if request_id is None else UUID(request_id)),
+            },
+            "expected_policy": deepcopy(self._synced_policy),
+        }
+        rid = reservation_id or (
+            self._active_reservation.get("reservation_id") if self._active_reservation else None
+        )
+        if rid:
+            body["reservation_id"] = rid
+        return dict(
+            self._require_transport().request(
+                "POST",
+                "/v2/platform/microlab/remote-engine/runs",
+                json_body=body,
+                extra_headers=self._headers(),
+            )
+        )
+
     def run_hybrid(
         self,
         name: str,
@@ -681,7 +747,9 @@ class MicroLabRemoteEngine:
         reservation_id: Optional[str] = None,
         transfer_mode: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Launch a multi-stage hybrid run across local and PCSS compute targets."""
+        """Submit explicit PCSS scripts. For mixed routing use run_current_study()."""
+        if transfer_mode is not None and transfer_mode not in VALID_TRANSFER_MODES:
+            raise ValueError("Temporary workers require a complete local result copy.")
         body: dict[str, Any] = {
             "name": name,
             "stages": [dict(s) for s in stages],
