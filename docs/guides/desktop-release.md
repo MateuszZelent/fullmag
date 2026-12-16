@@ -32,13 +32,27 @@ These packages omit libCEED, oneMKL and SLEPc.
 The Windows build runs the native C++ loops without OpenMP. Features that use
 a managed compute service require a separate service configuration.
 
-## Check the installation
+## Run a study in the window
 
-Copy `examples/fdm_cpu_relax_smoke.py` to an empty folder in your home directory.
-You can inspect the file in a text editor. Only run scripts you trust.
+Copy the whole `examples` directory to a writable folder in your home directory.
+Keep the `assets` folder next to the scripts. Open a script in a text editor
+before running it. Only run scripts you trust.
 
-From the extracted Fullmag directory, pass the path of the copy to the command
-below. Replace the example path with your own.
+1. Choose **Open script…** and select your copy of `fdm_cpu_relax_smoke.py`.
+2. Choose **Run in new window**. Keep **As written in the script**, select
+   **Build the model, then wait for COMPUTE** and **Next to the script**.
+3. Choose **Review and run…**. Check the file path and confirm **Run**.
+4. When the model is ready, choose **Compute**. The CPU example stops after
+   four steps. Close the study window to finish the run.
+
+For a fresh copy, results are in `fdm_cpu_relax_smoke.zarr` beside the script.
+Let the solver finish before closing the window if you want to keep the
+completed result.
+
+## Check the installation from a terminal
+
+From the extracted Fullmag directory, pass the path of a fresh copy to the
+command below. Replace the example path with your own.
 
 Windows PowerShell
 
@@ -57,14 +71,14 @@ The example runs four steps. The result is a directory named
 
 ## Try a CUDA edition
 
-Copy the whole `examples` directory to a writable location. Open
-`fdm_gpu_field_visualization_10_steps.py` in the desktop app and choose
-**Compute** to run a short GPU simulation.
+Use the same window steps with a fresh copy of the example for each run.
+Leave **As written in the script** selected so the study controls the device.
 
-For FEM, keep `assets` beside `fem_zhang_li_skew_tetra_runtime.py`. The
-example uses a small tetrahedral mesh and runs ten steps without a demag
-field. Choose CPU or GPU explicitly. For a command-line run, use
-`--headless --backend fem --device gpu` with the path to the script.
-The MPI edition also includes `fem_relax_gpu_smoke.py`, which builds a mesh
-and runs a short FEM relaxation with the demagnetizing field enabled.
-Use a fresh copy or a separate output directory for each run.
+| Script | What to expect |
+| --- | --- |
+| `fdm_gpu_field_visualization_10_steps.py` | Ten FDM steps on the GPU. |
+| `fem_zhang_li_skew_tetra_runtime.py` | Ten FEM steps on the supplied mesh without a demagnetizing field. Set the `DEVICE` line in your copy to `DEVICE = "cpu"` or `DEVICE = "gpu"` before opening it. |
+| `fem_relax_gpu_smoke.py` (MPI edition) | Fullmag builds a mesh and runs a short FEM relaxation with the demagnetizing field on the GPU. For CPU, change the `DEVICE` line in your copy to `DEVICE = "cpu"`. |
+
+For a command-line FEM run, use `--headless --backend fem --device gpu` or
+`--headless --backend fem --device cpu` with the path to the script.
