@@ -331,6 +331,9 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertIn("-DFULLMAG_ENABLE_CUDA=ON", flags)
         self.assertIn("-DFULLMAG_ENABLE_FEM_GPU=ON", flags)
         self.assertIn("-DFULLMAG_FEM_REQUIRE_GPU=ON", flags)
+        self.assertIn("-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared", flags)
+        if os.name != "nt":
+            self.assertIn("-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,defs", flags)
         self.assertIn("-DFULLMAG_CUDSS_ROOT=" + (self.work / "cudss").as_posix(), flags)
         self.assertIn("-DFULLMAG_FEM_HYPRE_ROOT=" + (self.work / "hypre").as_posix(), flags)
         action = yaml.safe_load((ROOT / ".github/actions/desktop-native/action.yml").read_text())

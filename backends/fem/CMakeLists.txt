@@ -574,26 +574,32 @@ if(NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
         PATHS "${FULLMAG_CUDSS_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
     target_sources(fullmag_fem PRIVATE
         gpu/cuda/demag_poisson/cudss_refinement.cu
-        gpu/frequency_domain/modal_cudss_shift.cpp
-        gpu/frequency_domain/modal_cudss_device_graph.cpp
-        gpu/frequency_domain/modal_augmented_ritz.cu
-        gpu/frequency_domain/modal_augmented_window.cpp
-        gpu/frequency_domain/modal_augmented_window_count.cpp
         gpu/frequency_domain/driven_response_cudss_kernels.cu
-        gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu
     )
+    # The augmented eigensolvers live in modal_petsc_slepc.cpp. The
+    # magnon-polaron adapter also needs the SLEPc stack's LAPACK symbols.
+    if(FULLMAG_FEM_WITH_SLEPC)
+        target_sources(fullmag_fem PRIVATE
+            gpu/frequency_domain/modal_cudss_shift.cpp
+            gpu/frequency_domain/modal_cudss_device_graph.cpp
+            gpu/frequency_domain/modal_augmented_ritz.cu
+            gpu/frequency_domain/modal_augmented_window.cpp
+            gpu/frequency_domain/modal_augmented_window_count.cpp
+            gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu
+        )
+        target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1)
+        set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED TRUE)
+    endif()
     target_include_directories(fullmag_fem PRIVATE "${FULLMAG_CUDSS_INCLUDE_DIR}")
     target_link_libraries(fullmag_fem PRIVATE
         "${FULLMAG_CUDSS_LIBRARY}" CUDA::cublas CUDA::cusparse CUDA::cusolver
     )
     target_compile_definitions(fullmag_fem PRIVATE
         FULLMAG_FEM_CUDSS_ENABLED=1
-        FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1
         FULLMAG_FEM_CUDSS_POISSON_ENABLED=1
         FULLMAG_FEM_CUDSS_DRIVEN_ENABLED=1
     )
     set(FULLMAG_FEM_CUDSS_SUPPORTED TRUE)
-    set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED TRUE)
 else()
     target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_ENABLED=0)
 endif()
@@ -912,7 +918,7 @@ if(FULLMAG_USE_MFEM_STACK)
     else()
         target_link_libraries(fem_sparse_linear_solver_contract PRIVATE mfem)
     endif()
-    if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+    if(FULLMAG_FEM_CUDSS_SUPPORTED)
         target_compile_definitions(fem_sparse_linear_solver_contract PRIVATE
             FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
         target_link_libraries(fem_sparse_linear_solver_contract PRIVATE CUDA::cudart)
@@ -1015,7 +1021,7 @@ if(FULLMAG_USE_MFEM_STACK)
     if(FULLMAG_ENABLE_CUDA)
         target_link_libraries(fem_steady_transport_contract PRIVATE CUDA::cusparse)
     endif()
-    if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+    if(FULLMAG_FEM_CUDSS_SUPPORTED)
         target_sources(fem_steady_transport_contract PRIVATE
             gpu/cuda/demag_poisson/cudss_direct_solver.cpp
             gpu/cuda/demag_poisson/cudss_refinement.cu)
@@ -1290,7 +1296,7 @@ if(FULLMAG_USE_MFEM_STACK)
         target_link_libraries(fem_cuda_rk_heun_rk4_fsal_predictor_contract PRIVATE CUDA::cudart)
     endif()
 endif()
-if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+if(FULLMAG_FEM_CUDSS_SUPPORTED)
     target_compile_definitions(fem_cuda_rk_heun_rk4_fsal_predictor_contract
         PRIVATE FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
 endif()
@@ -2079,7 +2085,7 @@ add_fem_source_facade_contract(
     fem_driven_response_cudss_contract
     tests/frequency_domain/driven_response_cudss_contract.cpp
 )
-if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+if(FULLMAG_FEM_CUDSS_SUPPORTED)
     target_compile_definitions(fem_driven_response_cudss_contract
         PRIVATE FULLMAG_FEM_CUDSS_DRIVEN_ENABLED=1)
     target_link_libraries(fem_driven_response_cudss_contract PRIVATE CUDA::cudart)
@@ -2432,7 +2438,7 @@ if(FULLMAG_USE_MFEM_STACK)
         target_link_libraries(fem_gpu_strict_execution_contract PRIVATE mfem)
     endif()
 endif()
-if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+if(FULLMAG_FEM_CUDSS_SUPPORTED)
     target_compile_definitions(fem_gpu_strict_execution_contract
         PRIVATE FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
 endif()

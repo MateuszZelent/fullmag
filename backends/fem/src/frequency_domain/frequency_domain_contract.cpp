@@ -362,8 +362,10 @@ FrequencyDomainAvailabilityResult frequency_domain_availability(
 #else
             if (request.strict_device) {
                 result.error_message =
-                    "native FEM modal dynamic-matrix GPU solver requires CUDA runtime and cuDSS support";
-                result.diagnostics_json = kModalEigenNoGpuDiagnosticsJson;
+                    "native FEM modal dynamic-matrix GPU solver requires CUDA, cuDSS and PETSc/SLEPc";
+                result.diagnostics_json = FULLMAG_FEM_WITH_SLEPC
+                    ? kModalEigenNoGpuDiagnosticsJson
+                    : kModalEigenNoSlepcDiagnosticsJson;
                 return result;
             }
 #endif
