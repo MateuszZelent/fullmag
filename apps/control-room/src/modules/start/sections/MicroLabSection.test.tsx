@@ -307,8 +307,18 @@ it("supports Pause sync, accessible sortable table headers, 8-slot exception ins
   await act(async () => inspectFailed.click());
   const inspector = host.querySelector('[data-slot="inspector-root"]')!;
   expect(inspector).not.toBeNull();
+  expect(inspector.querySelector('.fm-inspector__identity > .fm-inspector__identity-icon')).not.toBeNull();
+  expect(inspector.querySelector('.fm-inspector__identity > .fm-inspector-state-pill')?.getAttribute("data-tone")).toBe("err");
   expect(inspector.textContent).toContain("SIGKILL (137)");
   expect(inspector.textContent).toContain("Traceback: cudaMalloc failed");
+
+  // Also inspect active RUNNING workload and check ok state pill + timeline structure
+  await tab("All Workloads");
+  const inspectRunning = host.querySelector<HTMLButtonElement>('[aria-label="Inspect Magnetic disk #1"]')!;
+  await act(async () => inspectRunning.click());
+  const runningInspector = host.querySelector('[data-slot="inspector-root"]')!;
+  expect(runningInspector.querySelector('.fm-inspector__identity > .fm-inspector__identity-icon')).not.toBeNull();
+  expect(runningInspector.querySelector('.fm-inspector__identity > .fm-inspector-state-pill')?.getAttribute("data-tone")).toBe("ok");
 });
 
 it("polls once per interval across Home and the dialog and pauses while hidden", async () => {
@@ -487,6 +497,8 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
     (b) => b.textContent?.includes("0.5000 T"),
   )!;
   await act(async () => failedChip.click());
+  expect(host.querySelector('.fm-inspector__identity > .fm-inspector__identity-icon')).not.toBeNull();
+  expect(host.querySelector('.fm-inspector__identity > .fm-inspector-state-pill')?.getAttribute("data-tone")).toBe("err");
   expect(host.textContent).toContain("RelaxHandoffBudgetExhausted");
   expect(host.textContent).toContain("Equilibrium handoff certificate failed strict convergence gate");
 
@@ -564,6 +576,8 @@ it("shows a WebUI join action and failed PCSS submissions with distinct dates, d
   )!;
   expect(connectBtn).toBeTruthy();
   expect(sessions.querySelector('time[datetime="2026-12-15T12:19:00Z"]')).toBeTruthy();
+  expect(sessions.querySelector('.fm-ml-timeline > .fm-ml-timeline__icon')).not.toBeNull();
+  expect(sessions.querySelector('.fm-ml-timeline > .fm-ml-timeline__items')).not.toBeNull();
   expect(sessions.textContent).not.toContain("Batch");
   await act(async () => connectBtn.click());
   expect(sessions.textContent).toContain("Could not connect");

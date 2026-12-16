@@ -300,7 +300,7 @@ function ComputeHub({
     return () => window.clearInterval(id);
   }, [connectionHealth, nextRetryAtMs]);
 
-  // Observe container width so Inspector docks inline >= 920px and opens in Sheet < 920px
+  // Observe container width so Inspector docks inline >= 1040px and opens in Sheet < 1040px
   const hubRef = useRef<HTMLDivElement>(null);
   const tabStageRef = useRef<HTMLDivElement>(null);
   const [isCompactHub, setIsCompactHub] = useState(false);
@@ -310,7 +310,7 @@ function ComputeHub({
     const observer = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width ?? 0;
       if (width > 0) {
-        setIsCompactHub(width < 920);
+        setIsCompactHub(width < 1040);
       }
     });
     observer.observe(node);
@@ -701,7 +701,7 @@ function ComputeHub({
         }
       >
         <div className="fm-ml-master">
-          <Tabs onValueChange={handleTabChange} value={activeTab}>
+          <Tabs className="fm-ml-tabs" onValueChange={handleTabChange} value={activeTab}>
             <TabsList aria-label="MicroLab workloads" presentation="line">
               {tabs.map(({ id, label, icon: Icon, countLabel }) => (
                 <TabsTrigger key={id} value={id}>
@@ -799,7 +799,7 @@ function ComputeHub({
           )}
         </div>
 
-        {/* Inline Docked 8-Slot Workload & Shard Exception Inspector (>= 920px) */}
+        {/* Inline Docked 8-Slot Workload & Shard Exception Inspector (>= 1040px) */}
         {selectedShard && !isCompactHub && (
           <div className="fm-ml-detail">
             <MicroLabPoolShardInspector
@@ -825,7 +825,7 @@ function ComputeHub({
         )}
       </div>
 
-      {/* Responsive Inspector Sheet (< 920px) */}
+      {/* Responsive Inspector Sheet (< 1040px) */}
       {(selectedWorkload || selectedShard) && isCompactHub && (
         <Sheet
           onOpenChange={(open) => {

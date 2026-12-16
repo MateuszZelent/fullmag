@@ -741,6 +741,15 @@ describe("control-room design styles", () => {
     expect(startCss).toContain("scroll-snap-type: inline proximity;");
     expect(startCss).toMatch(/\.fm-start-status\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;/);
   });
+
+  it("prevents MicroLab compute hub master overflow and inspector scroll body collapse", () => {
+    const microlabCss = readAppFile("src/design/styles/microlab.css");
+
+    expect(microlabCss).toMatch(/\.fm-ml-master\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);[^}]*overflow-x:\s*clip;/);
+    expect(microlabCss).toMatch(/\.fm-ml-jobs\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+    expect(microlabCss).toMatch(/\.fm-ml-inspector \.fm-ml-inspector__scroll\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;/);
+    expect(microlabCss).toMatch(/\.fm-ml-timeline\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*13px minmax\(0,\s*1fr\);/);
+  });
 });
 
 function listCssFiles(directory: string): string[] {
