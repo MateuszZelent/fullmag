@@ -219,6 +219,7 @@ class AccountSession {
   #attempted = false;
   #pausedForModule = false;
   #deviceProbePromise: Promise<MicroLabDeviceStatusResource | null> | null = null;
+  #deviceProbeSignal?: AbortSignal;
   #profileMutationRevision = 0;
   #unsubscribe?: () => void;
   #state = signedOut;
@@ -561,7 +562,7 @@ class AccountSession {
     if (!this.client.resumeTarget?.() || typeof requestDeviceStatus !== "function") {
       return Promise.resolve(null);
     }
-    if (this.#deviceProbePromise) return this.#deviceProbePromise;
+    if (this.#deviceProbePromise && !this.#deviceProbeSignal?.aborted) return this.#deviceProbePromise;
     const requestRevision = this.#profileMutationRevision;
     const moduleRevision = microLabModule.profileMutationRevision();
     const promise = (async () => {
@@ -584,8 +585,12 @@ class AccountSession {
         return null;
       }
     })().finally(() => {
-      if (this.#deviceProbePromise === promise) this.#deviceProbePromise = null;
+      if (this.#deviceProbePromise === promise) {
+        this.#deviceProbePromise = null;
+        this.#deviceProbeSignal = undefined;
+      }
     });
+    this.#deviceProbeSignal = signal;
     this.#deviceProbePromise = promise;
     return promise;
   };

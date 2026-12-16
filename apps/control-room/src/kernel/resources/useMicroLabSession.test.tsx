@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -269,6 +269,12 @@ describe("useMicroLabSession resilience, pause, host token vault, and toast aler
       workloadKey: "task:21",
       tab: "diagnostics",
     });
+  });
+
+  it("resumes on a StrictMode remount without waiting for the next profile poll", async () => {
+    await act(async () => root.render(<StrictMode><Probe restore /></StrictMode>));
+    expect(latest.device?.host_token_saved).toBe(true);
+    expect(api.deviceLogin).toHaveBeenCalledTimes(1);
   });
 
   it("does not restore a saved local handle when shared auto sign-in is disabled", async () => {

@@ -627,11 +627,14 @@ impl MicroLabSessions {
     }
 
     fn auth_revision(&self, handle: &str) -> Result<Option<String>, ApiError> {
-        self.registry
-            .lock()
-            .map_err(|_| registry_unavailable())?
-            .session(handle)
-            .map(|session| session.auth_revision.clone())
+        let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
+        match registry.session(handle) {
+            Ok(session) => Ok(session.auth_revision.clone()),
+            // Only a missing or expired in-memory handle is a cache miss. The
+            // profile and upstream still have to authorize a fresh exchange.
+            Err(error) if error.status == StatusCode::UNAUTHORIZED => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn status(&self, handle: &str) -> Result<SessionStatusResponse, ApiError> {
@@ -1288,6 +1291,9 @@ mod tests {
                     user_id: 17,
                     expires_at_ms: unix_time_ms().saturating_sub(1),
                     expires_at: Instant::now() - Duration::from_secs(1),
+                    profile_revision: None,
+                    auth_revision: None,
+                    host_token_saved: false,
                 }),
             );
         }
@@ -1515,6 +1521,10 @@ mod tests {
         assert_eq!(payload["preferences"]["auto_sign_in"], true);
         assert_eq!(payload["preferences"]["profile_revision"], "a".repeat(32));
 
+        // A previous API process may have left a grant for a handle no longer in memory.
+        sessions.vault.write_shm_grant(3281, &Uuid::new_v4().to_string());
+        assert!(sessions.vault.read_shm_grant().is_some());
+
         let response = app.clone().oneshot(Request::post("/session")
             .header(header::ORIGIN, "http://localhost:3281")
             .header("sec-fetch-site", "same-origin")
@@ -1533,7 +1543,9 @@ mod tests {
         assert!(sessions.has_live_handle(handle));
         assert_eq!(sessions.status(handle).await.unwrap().user_id, 17);
 
-        let headers = HeaderMap::from([(header::ORIGIN, HeaderValue::from_static("http://localhost:3281"))]);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:3281"));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         profile::logout(&profile_path, &headers, false, None).await.unwrap();
         let invalidated = sessions.status(handle).await.unwrap_err();
         assert_eq!(invalidated.status, StatusCode::UNAUTHORIZED);

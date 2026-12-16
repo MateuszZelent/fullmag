@@ -90,7 +90,7 @@ impl HostVault {
     pub(super) fn for_profile_tests(profile_socket_path: PathBuf, local_mode: bool) -> Self {
         Self {
             vault_dir: None,
-            shm_grant_path: None,
+            shm_grant_path: Some(profile_socket_path.with_file_name("test-grant.json")),
             profile_socket_path: Some(profile_socket_path),
             local_mode_override: Some(local_mode),
         }
