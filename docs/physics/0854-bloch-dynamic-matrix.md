@@ -199,6 +199,20 @@ próbki magnetyzacji w kolejności x, potem z. Można w ten sam sposób podać
 stan z zewnętrznej relaksacji po sprawdzeniu okresu, osi, kolejności i siatki.
 Ustawienie `provided` sprawdza jego stacjonarność dla energii BDMM.
 
+W Control Room wybierz etap **Eigenmodes** i w polu **Linearized operator**
+ustaw **Bloch dynamic matrix (BDMM)**. Puste pola rzędu Fouriera i liczby
+profili oznaczają pełną bazę. Wartość zero w pierwszym polu pozostawia
+tylko stałą harmoniczną amplitudy stycznej. Dla domen paskowych warto
+zacząć od pełnej bazy i zmniejszać ją dopiero po porównaniu częstości,
+wag i residuów. Wykres pokazuje domyślnie trzy strefy. Kolory RGB
+oznaczają kolejno składowe x, y i z magnetyzacji.
+
+Zarządzane wykonanie wymaga samodzielnego etapu FDM CPU w trybie
+`strict` z precyzją `double`. Relaksacja `relax` odbywa się w tej samej
+komórce i przy tej samej energii co obliczenie modów. Stan początkowy
+można podać przez `SampledMagnetization`. Ten wariant nie korzysta
+z przekazania stanu od wcześniejszego etapu Relax FEM.
+
 | Python | Typ | Domyślnie | SI | Walidacja | Znaczenie | Realizacja | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `method` | `str lub None` | `None` | `1` | `bdmm dla konserwatywnych modów` | `Wybór metody` | `FDM CPU FP64` | `study.operator.kind.bdmm` |
@@ -294,6 +308,15 @@ potraktować jako jedną obserwację. `optimize_period` wymaga energii na
 jednostkę powierzchni po ponownej relaksacji. Zmiana okresu zmienia również
 wektor sieci odwrotnej i odwzorowanie $k$ na $q$.
 
+Po zapisie wyniku przez API wskaż w `load_bdmm_spectrum` katalog etapu
+z plikiem `frequency_domain/generation.v2.json`. Czytnik sprawdza sumy
+kontrolne widma i obwiedni. Dla starszego układu plików można przekazać
+bezpośrednio `eigen/spectrum.v2.json`. [Skrypt wykresu](../../examples/validation/plot_bdmm.py)
+przyjmuje ten sam argument i zapisuje obraz wskazany przez `--out`.
+Opcja `--mumax` dodaje porównanie z trajektorią Zarr. Wymaga porównywalnego
+stanu równowagi, tej samej osi propagacji i wyboru projekcji po grubości.
+Nie należy utożsamiać intensywności po wzbudzeniu z wagami modów.
+
 (validation)=
 ## Walidacja
 
@@ -345,6 +368,8 @@ Sama nota i testy operatora nie kwalifikują czasu skanu ani GPU.
 | `crates/fullmag-runner/src/eigen/tracking.rs` | `track_branches` | Ciągłość gałęzi |
 | `crates/fullmag-runner/src/fdm/bdmm_run.rs` | `harmonics` | Wagi i rozwinięcie stref |
 | `crates/fullmag-runner/src/fdm/bdmm_run.rs` | `solve_bdmm_spectrum_json` | Wykonanie próby w pamięci |
+| `crates/fullmag-api/src/accepted_bdmm_worker.rs` | `prepare_bdmm` | Powiązanie planu BDMM z wykonaniem i publikacją etapu |
+| `packages/fullmag-py/src/fullmag/analysis/bdmm.py` | `_committed_root` | Odczyt zapisanego widma i weryfikacja obwiedni |
 | `packages/fullmag-py/src/fullmag/analysis/bdmm.py` | `solve_bdmm` | Wywołanie z Pythona |
 | `packages/fullmag-py/src/fullmag/analysis/bdmm.py` | `project_mode_envelope` | Wybrana głębokość detekcji |
 | `packages/fullmag-py/src/fullmag/analysis/bdmm_fit.py` | `fit_frequencies` | Przypisanie obserwacji i koszt |

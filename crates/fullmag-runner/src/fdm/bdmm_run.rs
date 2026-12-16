@@ -403,15 +403,34 @@ fn publish(
     if !archive {
         return Ok(vec![artifact("eigen/spectrum.v2.json", bytes)]);
     }
+    let path_index = json!({"samples": samples.iter().map(|sample| json!({
+        "sample_index": sample.sample_index,
+        "k_vector": sample.k_rad_per_m,
+        "modes": sample.modes.iter().map(|mode| json!({
+            "raw_mode_index": mode.raw_mode_index, "frequency_hz": mode.frequency_hz,
+            "residual_relative_l2": mode.residual_relative_l2,
+        })).collect::<Vec<_>>(),
+    })).collect::<Vec<_>>()});
     let mut manifest = json!({
         "schema_version": "frequency_domain_manifest.v1", "solve_kind": "fdm_magnetic_bdmm_eigen",
+        "study_product": "modal_eigen", "stage_kind": "eigenmodes", "scope_id": "scope:modal-eigen",
+        "requested_execution": {"backend": "fdm", "device": "cpu", "precision": "double",
+                                "operator": plan.operator.kind},
+        "resolved_execution": {"backend": "fdm", "device": "cpu", "precision": "double",
+                               "backend_engine_id": engine, "used_gpu": false},
         "backend_engine_id": engine, "solver_model": SOLVER.as_str(),
         "artifacts": {
+            "path_path": "eigen/path.json", "solver_diagnostics_path": "eigen/diagnostics/solver.v1.json",
             "spectrum_v2_path": "eigen/spectrum.v2.json",
             "dispersion_csv_path": "eigen/dispersion.csv", "envelope_path": ENVELOPES,
         },
     });
     let mut artifacts = vec![
+        artifact("eigen/path.json", encode(&path_index)?),
+        artifact(
+            "eigen/diagnostics/solver.v1.json",
+            encode(&spectrum.metadata["diagnostics"])?,
+        ),
         artifact("eigen/spectrum.v2.json", bytes.clone()),
         artifact("eigen/spectrum.json", bytes),
         artifact("eigen/dispersion.csv", csv.into_bytes()),

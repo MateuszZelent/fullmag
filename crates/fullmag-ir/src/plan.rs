@@ -2672,6 +2672,16 @@ pub struct FemFrequencyResponsePlanIR {
     pub mechanical_damping_policy: Option<EigenDampingPolicyIR>,
 }
 
+impl BackendPlanIR {
+    /// Only the Bloch dynamic matrix uses the FDM modal publication contract.
+    pub fn bdmm_eigen(&self) -> Option<&FdmEigenPlanIR> {
+        match self {
+            Self::FdmEigen(plan) if matches!(plan.operator.kind, crate::EigenOperatorIR::Bdmm(_)) => Some(plan),
+            _ => None,
+        }
+    }
+}
+
 impl FdmEigenPlanIR {
     pub fn is_elastic_only(&self) -> bool {
         self.fdm_base.is_elastic_only()

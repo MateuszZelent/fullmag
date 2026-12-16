@@ -353,6 +353,18 @@
       "responsibility": "Wykonanie próby w pamięci"
     },
     {
+      "id": "worker",
+      "path": "crates/fullmag-api/src/accepted_bdmm_worker.rs",
+      "symbol": "prepare_bdmm",
+      "responsibility": "Powiązanie planu BDMM z wykonaniem i publikacją etapu"
+    },
+    {
+      "id": "generation",
+      "path": "packages/fullmag-py/src/fullmag/analysis/bdmm.py",
+      "symbol": "_committed_root",
+      "responsibility": "Odczyt zapisanego widma i weryfikacja obwiedni"
+    },
+    {
       "id": "client",
       "path": "packages/fullmag-py/src/fullmag/analysis/bdmm.py",
       "symbol": "solve_bdmm",
