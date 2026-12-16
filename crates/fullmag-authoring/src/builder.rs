@@ -1478,9 +1478,9 @@ pub struct ScriptBuilderState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_noise: Option<ScriptBuilderThermalNoiseState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dynamics: Option<crate::SceneStudyDynamicsState>,
+    pub dynamics: Option<Box<crate::SceneStudyDynamicsState>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thermodynamics: Option<crate::SceneStudyThermodynamicsState>,
+    pub thermodynamics: Option<Box<crate::SceneStudyThermodynamicsState>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated_interfacial_dmi: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

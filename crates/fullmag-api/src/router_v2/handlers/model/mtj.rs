@@ -113,7 +113,8 @@ where
     FGetMut: Fn(&mut SceneDocument) -> &mut Vec<T>,
 {
     let ctx = crate::capture_current_live_request_context(state).await?;
-    let mut scene = crate::get_or_load_current_live_scene_document_for_context(state, &ctx).await?;
+    let mut scene =
+        Box::pin(crate::get_or_load_current_live_scene_document_for_context(state, &ctx)).await?;
     check_base_scene_revision(&scene, Some(base_revision))?;
     push_created_item(
         items_mut(&mut scene),
@@ -124,7 +125,8 @@ where
     )?;
     items_mut(&mut scene).push(resource.clone());
     validate_scene_or_422(&scene)?;
-    let committed = crate::commit_current_live_scene_document_for_context(state, &ctx, scene).await?;
+    let committed =
+        Box::pin(crate::commit_current_live_scene_document_for_context(state, &ctx, scene)).await?;
     Ok((committed.revision, resource, to_scene_resource(committed)?))
 }
 
@@ -141,7 +143,8 @@ where
     FGetMut: Fn(&mut SceneDocument) -> &mut Vec<T>,
 {
     let ctx = crate::capture_current_live_request_context(state).await?;
-    let mut scene = crate::get_or_load_current_live_scene_document_for_context(state, &ctx).await?;
+    let mut scene =
+        Box::pin(crate::get_or_load_current_live_scene_document_for_context(state, &ctx)).await?;
     check_base_scene_revision(&scene, Some(base_revision))?;
     if !resource.is_known() {
         return Err(ApiError::bad_request(format!(
@@ -165,7 +168,8 @@ where
     }
     *slot = resource.clone();
     validate_scene_or_422(&scene)?;
-    let committed = crate::commit_current_live_scene_document_for_context(state, &ctx, scene).await?;
+    let committed =
+        Box::pin(crate::commit_current_live_scene_document_for_context(state, &ctx, scene)).await?;
     Ok((committed.revision, resource, to_scene_resource(committed)?))
 }
 
@@ -181,7 +185,8 @@ where
     FGetMut: Fn(&mut SceneDocument) -> &mut Vec<T>,
 {
     let ctx = crate::capture_current_live_request_context(state).await?;
-    let mut scene = crate::get_or_load_current_live_scene_document_for_context(state, &ctx).await?;
+    let mut scene =
+        Box::pin(crate::get_or_load_current_live_scene_document_for_context(state, &ctx)).await?;
     check_base_scene_revision(&scene, Some(base_revision))?;
     let items = items_mut(&mut scene);
     let idx = items
@@ -195,7 +200,8 @@ where
     }
     let removed = items.remove(idx);
     validate_scene_or_422(&scene)?;
-    let committed = crate::commit_current_live_scene_document_for_context(state, &ctx, scene).await?;
+    let committed =
+        Box::pin(crate::commit_current_live_scene_document_for_context(state, &ctx, scene)).await?;
     Ok((committed.revision, removed, to_scene_resource(committed)?))
 }
 
@@ -231,13 +237,13 @@ pub async fn create_tunnel_barrier(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TunnelBarrierMutationRequest>,
 ) -> Result<Json<TunnelBarrierCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = create_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(create_mtj_item(
         &state,
         req.base_revision,
         req.resource,
         "tunnel barrier",
         |s| &mut s.tunnel_barriers,
-    )
+    ))
     .await?;
     Ok(Json(TunnelBarrierCommitResource {
         scene_revision,
@@ -252,14 +258,14 @@ pub async fn patch_tunnel_barrier(
     Path(id): Path<String>,
     Json(req): Json<TunnelBarrierMutationRequest>,
 ) -> Result<Json<TunnelBarrierCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = patch_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(patch_mtj_item(
         &state,
         &id,
         req.base_revision,
         req.resource,
         "tunnel barrier",
         |s| &mut s.tunnel_barriers,
-    )
+    ))
     .await?;
     Ok(Json(TunnelBarrierCommitResource {
         scene_revision,
@@ -274,13 +280,13 @@ pub async fn delete_tunnel_barrier(
     Path(id): Path<String>,
     Json(req): Json<MtjAuthoringDeleteRequest>,
 ) -> Result<Json<TunnelBarrierCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = delete_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(delete_mtj_item(
         &state,
         &id,
         req.base_revision,
         "tunnel barrier",
         |s| &mut s.tunnel_barriers,
-    )
+    ))
     .await?;
     Ok(Json(TunnelBarrierCommitResource {
         scene_revision,
@@ -321,13 +327,13 @@ pub async fn create_exchange_bias_interface(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExchangeBiasMutationRequest>,
 ) -> Result<Json<ExchangeBiasCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = create_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(create_mtj_item(
         &state,
         req.base_revision,
         req.resource,
         "exchange bias interface",
         |s| &mut s.exchange_bias_interfaces,
-    )
+    ))
     .await?;
     Ok(Json(ExchangeBiasCommitResource {
         scene_revision,
@@ -342,14 +348,14 @@ pub async fn patch_exchange_bias_interface(
     Path(id): Path<String>,
     Json(req): Json<ExchangeBiasMutationRequest>,
 ) -> Result<Json<ExchangeBiasCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = patch_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(patch_mtj_item(
         &state,
         &id,
         req.base_revision,
         req.resource,
         "exchange bias interface",
         |s| &mut s.exchange_bias_interfaces,
-    )
+    ))
     .await?;
     Ok(Json(ExchangeBiasCommitResource {
         scene_revision,
@@ -364,13 +370,13 @@ pub async fn delete_exchange_bias_interface(
     Path(id): Path<String>,
     Json(req): Json<MtjAuthoringDeleteRequest>,
 ) -> Result<Json<ExchangeBiasCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = delete_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(delete_mtj_item(
         &state,
         &id,
         req.base_revision,
         "exchange bias interface",
         |s| &mut s.exchange_bias_interfaces,
-    )
+    ))
     .await?;
     Ok(Json(ExchangeBiasCommitResource {
         scene_revision,
@@ -411,13 +417,13 @@ pub async fn create_interfacial_anisotropy(
     State(state): State<Arc<AppState>>,
     Json(req): Json<InterfacialAnisotropyMutationRequest>,
 ) -> Result<Json<InterfacialAnisotropyCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = create_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(create_mtj_item(
         &state,
         req.base_revision,
         req.resource,
         "interfacial anisotropy",
         |s| &mut s.interfacial_anisotropies,
-    )
+    ))
     .await?;
     Ok(Json(InterfacialAnisotropyCommitResource {
         scene_revision,
@@ -432,14 +438,14 @@ pub async fn patch_interfacial_anisotropy(
     Path(id): Path<String>,
     Json(req): Json<InterfacialAnisotropyMutationRequest>,
 ) -> Result<Json<InterfacialAnisotropyCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = patch_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(patch_mtj_item(
         &state,
         &id,
         req.base_revision,
         req.resource,
         "interfacial anisotropy",
         |s| &mut s.interfacial_anisotropies,
-    )
+    ))
     .await?;
     Ok(Json(InterfacialAnisotropyCommitResource {
         scene_revision,
@@ -454,13 +460,13 @@ pub async fn delete_interfacial_anisotropy(
     Path(id): Path<String>,
     Json(req): Json<MtjAuthoringDeleteRequest>,
 ) -> Result<Json<InterfacialAnisotropyCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = delete_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(delete_mtj_item(
         &state,
         &id,
         req.base_revision,
         "interfacial anisotropy",
         |s| &mut s.interfacial_anisotropies,
-    )
+    ))
     .await?;
     Ok(Json(InterfacialAnisotropyCommitResource {
         scene_revision,
@@ -501,13 +507,13 @@ pub async fn create_external_circuit(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExternalCircuitMutationRequest>,
 ) -> Result<Json<ExternalCircuitCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = create_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(create_mtj_item(
         &state,
         req.base_revision,
         req.resource,
         "external circuit",
         |s| &mut s.external_circuits,
-    )
+    ))
     .await?;
     Ok(Json(ExternalCircuitCommitResource {
         scene_revision,
@@ -522,14 +528,14 @@ pub async fn patch_external_circuit(
     Path(id): Path<String>,
     Json(req): Json<ExternalCircuitMutationRequest>,
 ) -> Result<Json<ExternalCircuitCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = patch_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(patch_mtj_item(
         &state,
         &id,
         req.base_revision,
         req.resource,
         "external circuit",
         |s| &mut s.external_circuits,
-    )
+    ))
     .await?;
     Ok(Json(ExternalCircuitCommitResource {
         scene_revision,
@@ -544,13 +550,13 @@ pub async fn delete_external_circuit(
     Path(id): Path<String>,
     Json(req): Json<MtjAuthoringDeleteRequest>,
 ) -> Result<Json<ExternalCircuitCommitResource>, ApiError> {
-    let (scene_revision, resource, committed_scene) = delete_mtj_item(
+    let (scene_revision, resource, committed_scene) = Box::pin(delete_mtj_item(
         &state,
         &id,
         req.base_revision,
         "external circuit",
         |s| &mut s.external_circuits,
-    )
+    ))
     .await?;
     Ok(Json(ExternalCircuitCommitResource {
         scene_revision,

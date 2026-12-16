@@ -1047,20 +1047,20 @@ impl SceneStudyThermodynamicsState {
 
 fn deserialize_scene_dynamics_presence<'de, D>(
     deserializer: D,
-) -> Result<Option<Option<SceneStudyDynamicsState>>, D::Error>
+) -> Result<Option<Option<Box<SceneStudyDynamicsState>>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Option::<SceneStudyDynamicsState>::deserialize(deserializer).map(Some)
+    Option::<Box<SceneStudyDynamicsState>>::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_scene_thermodynamics_presence<'de, D>(
     deserializer: D,
-) -> Result<Option<Option<SceneStudyThermodynamicsState>>, D::Error>
+) -> Result<Option<Option<Box<SceneStudyThermodynamicsState>>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Option::<SceneStudyThermodynamicsState>::deserialize(deserializer).map(Some)
+    Option::<Box<SceneStudyThermodynamicsState>>::deserialize(deserializer).map(Some)
 }
 
 /// A stage scalar that is numeric in the canonical scene representation.
@@ -1562,14 +1562,14 @@ pub struct SceneStudyState {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_scene_dynamics_presence"
     )]
-    pub dynamics: Option<Option<SceneStudyDynamicsState>>,
+    pub dynamics: Option<Option<Box<SceneStudyDynamicsState>>>,
     // Missing preserves script intent; null explicitly clears thermodynamic scaling.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_scene_thermodynamics_presence"
     )]
-    pub thermodynamics: Option<Option<SceneStudyThermodynamicsState>>,
+    pub thermodynamics: Option<Option<Box<SceneStudyThermodynamicsState>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated_interfacial_dmi: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
