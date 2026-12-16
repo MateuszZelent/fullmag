@@ -58,6 +58,10 @@ def check_api(root, api):
     engines = json.loads(body)["engines"]
     expected = [("fdm", "cpu", "cpu-reference")]
     if (root / "runtimes/fdm-cuda").is_dir():
+        _, inventory = fetch("/v2/platform/gpus")
+        targets = json.loads(inventory)["compiled_cuda_architectures"]
+        if targets != ["80-real", "80-virtual"]:
+            raise RuntimeError(f"Incorrect compiled CUDA targets in the desktop API: {targets}")
         expected.extend([("fdm", "gpu", "fdm-cuda"), ("fem", "cpu", "fem-cpu-native"),
                          ("fem", "gpu", "fem-gpu")])
     for backend, device, family in expected:

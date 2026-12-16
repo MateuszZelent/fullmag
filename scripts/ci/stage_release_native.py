@@ -31,6 +31,16 @@ def product(build, name):
     return hits[0]
 
 
+def desktop_cuda_targets(cache):
+    # A bare numeric CMake target emits both real code and forward-compatible PTX.
+    text = cache.read_text(encoding="utf-8")
+    keys = ("CMAKE_CUDA_ARCHITECTURES", "FULLMAG_FDM_CUDA_ARCHITECTURES")
+    fem, fdm = (re.findall(rf"^{key}:[A-Z_]+=(.*)$", text, re.MULTILINE) for key in keys)
+    if len(fem) != 1 or fem != fdm or not re.fullmatch(r"[1-9][0-9]+", fem[0]):
+        raise ValueError(f"Expected matching numeric desktop CUDA architectures: FEM={fem}, FDM={fdm}")
+    return f"{fem[0]}-real;{fem[0]}-virtual"
+
+
 def link_directories(build, windows):
     return {
         f"FULLMAG_{module.upper()}_LIB_DIR": product(
@@ -179,7 +189,9 @@ def main():
         links = link_directories(work / "build", windows)
         library = product(work / "build", "fullmag_fem.dll" if windows else "libfullmag_fem.so")
         verify_fem_exports(library, windows)
+        targets = desktop_cuda_targets(work / "build/CMakeCache.txt")
         with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
+            print(f"FULLMAG_DESKTOP_CUDA_TARGETS={targets}", file=env)
             for name, path in links.items():
                 print(f"{name}={path}", file=env)
         return

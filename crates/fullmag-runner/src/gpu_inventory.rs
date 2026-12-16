@@ -225,8 +225,11 @@ pub fn discover_host_gpus(
     }
 }
 
-/// Parse compiled CUDA targets from DEV/release environment variables.
+/// A desktop release has fixed CUDA targets, independent of the user's environment.
 pub fn detect_compiled_cuda_architectures() -> Vec<String> {
+    if let Some(targets) = option_env!("FULLMAG_DESKTOP_CUDA_TARGETS") {
+        return parse_compiled_arch_list(targets);
+    }
     for key in [
         "FULLMAG_DEV_CUDA_ARCHITECTURES",
         "FULLMAG_CUDA_ARCHITECTURES",

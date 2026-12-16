@@ -158,6 +158,20 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertIn("fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)", tests)
         self.assertNotIn("target_sources(fullmag_fem PRIVATE", tests)
 
+    def test_desktop_inventory_requires_matching_compiled_sass_and_ptx_targets(self):
+        packager = runpy.run_path(str(ROOT / "scripts/ci/stage_release_native.py"))
+        targets = packager["desktop_cuda_targets"]
+        cache = self.work / "CMakeCache.txt"
+        fem = "CMAKE_CUDA_ARCHITECTURES:UNINITIALIZED=80\n"
+        fdm = "FULLMAG_FDM_CUDA_ARCHITECTURES:STRING=80\n"
+        cache.write_text(fem + fdm)
+        self.assertEqual(targets(cache), "80-real;80-virtual")
+        for value in (fem, fdm, fem + fdm.replace("80", "86"), fem + fdm + fdm,
+                      (fem + fdm).replace("80", "86-real")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "CUDA architectures"):
+                cache.write_text(value)
+                targets(cache)
+
     def test_native_link_uses_unique_products_without_bundling_sdk_or_driver(self):
         packager = runpy.run_path(str(ROOT / "scripts/ci/stage_release_native.py"))
         for windows in (True, False):
