@@ -344,6 +344,15 @@ class NativeDesktopReleaseTests(unittest.TestCase):
             with self.subTest(readings=readings), self.assertRaisesRegex(ValueError, "Compute blocked"):
                 check(*readings)
 
+    def test_idle_desktop_performance_cannot_carry_measurements_or_another_run(self):
+        check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_waiting_performance"]
+        idle = dict(run_id="r", state="unavailable", sample_sequence=0, points=[])
+        check(idle, "r")
+        for changed in (dict(state="running"), dict(run_id="stale"), dict(sample_sequence=1),
+                        dict(points=[{}]), dict(attempt_id="stale"), dict(ownership_epoch=0), dict(task_id="task")):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "performance"):
+                check(dict(idle, **changed), "r")
+
     def test_prepared_fem_mesh_gates_compute_even_when_solver_is_waiting(self):
         check = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))["check_waiting_fem_mesh"]
         ready = dict(ready_to_run=True, blockers=[])

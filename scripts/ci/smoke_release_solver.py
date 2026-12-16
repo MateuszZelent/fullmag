@@ -30,6 +30,15 @@ def check_waiting_controls(status, solver, queue):
                          f"solver={solver['runtime_state']}, solve={solve}")
 
 
+def check_waiting_performance(performance, run_id):
+    # A standalone script has no accepted attempt. Reading its diagnostics
+    # must work before the first Compute, even on a fresh Windows install.
+    if (performance["state"] != "unavailable" or performance["run_id"] != run_id
+            or performance["points"] or performance["sample_sequence"] != 0
+            or any(performance.get(key) is not None for key in ("task_id", "attempt_id", "ownership_epoch"))):
+        raise ValueError(f"Unexpected desktop performance before Compute for {run_id}")
+
+
 def check_waiting_fem_mesh(build, readiness):
     # The script may be waiting even while the GUI still sees a stale mesh job.
     phases = build["mesh_pipeline_status"]
@@ -103,8 +112,10 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, 
                 with client.open(api + "/v2/sessions/current/" + path, timeout=10) as response:
                     return json.load(response)
 
-            check_waiting_controls(read_resource("status"), read_resource("simulation/solver/status"),
-                                   read_resource("simulation/commands"))
+            status = read_resource("status")
+            check_waiting_controls(status, read_resource("simulation/solver/status"), read_resource("simulation/commands"))
+            check_waiting_performance(read_resource("diagnostics/performance"), status["run"]["run_id"])
+            print("Verified idle desktop performance diagnostics before Compute")
             if fem:
                 # The desktop hydrates the scene before requesting readiness.
                 read_resource("model/scene")

@@ -229,6 +229,7 @@ fn has_observation(resource: &RunPerformanceResource) -> bool {
 }
 
 pub(crate) enum AttemptRevalidation {
+    UninitializedStore,
     Current(fullmag_session::ReadTransaction),
     Changed,
 }
@@ -242,9 +243,39 @@ pub(crate) fn revalidate_attempt(
     allow_terminal_fallback: bool,
     resource: &RunPerformanceResource,
 ) -> Result<AttemptRevalidation> {
-    let store = SessionStore::open_existing(root)?;
-    let transaction = store.read_transaction().context("revalidate accepted performance fence")?;
-    let catalog = store.read_run_catalog(run_id)?.context("performance run catalog missing")?;
+    fullmag_session::repository_path::validate_store_id(run_id)?;
+    // A standalone desktop script can have a reserved store path before
+    // any accepted run creates it. Only an empty response for this run
+    // can be served without an accepted attempt. Never create it on GET.
+    let unobserved = resource.run_id.as_deref() == Some(run_id)
+        && !has_observation(resource)
+        && resource.task_id.is_none()
+        && resource.step_id.is_none()
+        && resource.stage_index.is_none()
+        && resource.attempt_id.is_none()
+        && resource.ownership_epoch.is_none();
+    let fenced = SessionStore::open_existing(root).and_then(|store| {
+        let transaction = store
+            .read_transaction()
+            .context("revalidate accepted performance fence")?;
+        Ok((store, transaction))
+    });
+    let (store, transaction) = match fenced {
+        Err(error)
+            if unobserved
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(AttemptRevalidation::UninitializedStore);
+        }
+        result => result?,
+    };
+    let catalog = store.read_run_catalog(run_id)?;
+    if unobserved && catalog.is_none() {
+        return Ok(AttemptRevalidation::Current(transaction));
+    }
+    let catalog = catalog.context("performance run catalog missing")?;
     let current = select_attempt(run_id, stages, &catalog, allow_terminal_fallback)?;
     let expected = resource_attempt(resource);
     if (has_observation(resource) && expected.is_none())
@@ -960,6 +991,41 @@ mod tests {
             assert!(validate_active_lease(&task, &claim, &invalid).is_err());
         }
         drop(reader);
+    }
+
+    #[test]
+    fn desktop_performance_does_not_create_a_missing_store_or_publish_unfenced_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("runs").join("session-store");
+        let empty = load(&root, "run", &[], false).unwrap();
+        assert_eq!(empty.state, "unavailable");
+        assert!(matches!(
+            revalidate_attempt(&root, "run", &[], false, &empty).unwrap(),
+            AttemptRevalidation::UninitializedStore
+        ));
+        assert!(!root.exists());
+        let mut sample = empty.clone();
+        sample.sample_sequence = 1;
+        let mut identified = empty.clone();
+        identified.attempt_id = Some("attempt".into());
+        for body in [&sample, &identified] {
+            assert!(revalidate_attempt(&root, "run", &[], false, body).is_err());
+        }
+
+        // A pre-existing store can belong to a different run. Keep its
+        // read lease through the response, even for an empty observation.
+        let store = SessionStore::open(&root).unwrap();
+        let checked = revalidate_attempt(&root, "run", &[], false, &empty).unwrap();
+        assert!(matches!(&checked, AttemptRevalidation::Current(_)));
+        assert!(store.write_transaction().is_err());
+        drop(checked);
+        assert!(revalidate_attempt(&root, "run", &[], false, &sample).is_err());
+        let writer = store.write_transaction().unwrap();
+        let Err(error) = revalidate_attempt(&root, "run", &[], false, &empty) else {
+            panic!("a busy store must stay retryable");
+        };
+        assert!(is_observation_busy(&error));
+        drop(writer);
     }
 
     #[test]
