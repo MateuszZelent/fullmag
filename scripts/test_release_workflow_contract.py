@@ -3,10 +3,12 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -93,7 +95,7 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
     def test_workflow_has_linux_and_windows_matrix_jobs(self) -> None:
         content = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("build-linux:", content)
-        self.assertIn("runs-on: ubuntu-latest", content)
+        self.assertEqual(yaml.safe_load(content)["jobs"]["build-linux"]["runs-on"], "ubuntu-22.04")
         self.assertIn("build-windows:", content)
         self.assertIn("runs-on: windows-latest", content)
         self.assertIn("publish-release:", content)
@@ -112,8 +114,33 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         for job in ("build-linux", "build-windows"):
             with self.subTest(job=job):
                 commands = "\n".join(step.get("run", "") for step in jobs[job]["steps"])
-                self.assertLess(commands.index("stage_release_python.py"), commands.index("--target"))
-                self.assertIn("--only-binary=:all:", commands)
+                self.assertLess(commands.index("stage_release_python.py"), commands.index("files_sha256"))
+                self.assertEqual(commands.count("stage_release_python.py"), 1)
+
+    def test_release_uses_only_hashed_desktop_wheels(self) -> None:
+        stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_python.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "python").mkdir()
+            wheel = root / "fullmag-0.1.0-py3-none-any.whl"
+            wheel.write_bytes(b"first-party wheel")
+
+            def inspect_install(args, *, check):
+                self.assertTrue(check)
+                self.assertIn("--require-hashes", args)
+                self.assertIn("--only-binary=:all:", args)
+                self.assertNotIn("--no-deps", args)
+                self.assertEqual(Path(args[args.index("--target") + 1]), root / "python/site-packages")
+                locked = Path(args[args.index("-r") + 1]).read_text(encoding="utf-8")
+                for name in ("numpy", "h5py", "zarr"):
+                    self.assertRegex(locked, rf"(?m)^{name}==[\d.]+ --hash=sha256:[0-9a-f]{{64}}")
+                digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+                self.assertIn(f"{wheel.as_uri()} --hash=sha256:{digest}", locked)
+
+            with patch.object(subprocess, "run", side_effect=inspect_install) as install:
+                stage["install_packages"](root, wheel)
+                install.assert_called_once()
+            self.assertEqual((root / "python" / wheel.name).read_bytes(), wheel.read_bytes())
 
     def test_release_registers_only_the_shipped_cpu_engine(self) -> None:
         stage = ROOT / "scripts/ci/stage_release_runtime.py"
@@ -127,6 +154,12 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
             self.assertIn("Missing packaged Fullmag CLI", missing.stderr)
             cli.write_bytes(b"cli")
             subprocess.run(command, check=True)
+            example = "examples/fdm_cpu_relax_smoke.py"
+            self.assertEqual((root / example).read_bytes(), (ROOT / example).read_bytes())
+            guide = (root / "readme.md").read_text(encoding="utf-8")
+            self.assertIn("fullmag-ui.exe", guide)
+            self.assertIn("FDM", guide)
+            self.assertNotIn("fullmagvalid", guide.lower())
             manifest = root / "runtimes/cpu-reference/manifest.json"
             pack = json.loads(manifest.read_text())
             self.assertEqual((pack["family"], pack["version"]), ("cpu-reference", "v1.2.3"))

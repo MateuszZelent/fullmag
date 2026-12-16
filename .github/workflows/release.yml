@@ -172,13 +172,9 @@ jobs:
           cp -a apps/control-room/out/. "${WEB_DIR}/"
           python scripts/stage_control_room_static_runtime.py --source apps/control-room --destination "${WEB_DIR}"
           test -f "${WEB_DIR}/index.html"
-          compgen -G "packages/fullmag-py/dist/*.whl" >/dev/null
           python -B scripts/ci/stage_release_python.py "$DIST_DIR"
-          cp packages/fullmag-py/dist/*.whl "${DIST_DIR}/python/"
-          python -m pip install --disable-pip-version-check --only-binary=:all: --no-compile --target "${DIST_DIR}/python/site-packages" packages/fullmag-py/dist/*.whl
-          python -c "import sys; sys.path.insert(0, '${DIST_DIR}/python/site-packages'); import fullmag; print('fullmag import ok')"
           python -B scripts/ci/stage_release_runtime.py "$DIST_DIR" "$TAG"
-          cp LICENSE NOTICE CITATION.cff CITATION.bib readme.md "${DIST_DIR}/"
+          cp LICENSE NOTICE CITATION.cff CITATION.bib "${DIST_DIR}/"
           python - "$DIST_DIR" "$TAG" "$GIT_SHA" <<'PY'
           import hashlib, json, os, pathlib, sys
           dist = pathlib.Path(sys.argv[1])
@@ -311,15 +307,9 @@ jobs:
           Copy-Item -Recurse apps\control-room\out\* "$WEB\"
           python scripts/stage_control_room_static_runtime.py --source apps/control-room --destination $WEB
           if ($LASTEXITCODE -ne 0) { throw "Static UI runtime staging failed" }
-          $wheel = Get-ChildItem packages\fullmag-py\dist\*.whl | Select-Object -First 1
-          if (-not $wheel) { throw "Python wheel was not produced" }
           python -B scripts/ci/stage_release_python.py $DIST
           if ($LASTEXITCODE -ne 0) { throw "Windows embedded Python staging failed" }
-          Copy-Item $wheel.FullName "$DIST\python\"
-          python -m pip install --disable-pip-version-check --only-binary=:all: --no-compile --target "$DIST\python\site-packages" $wheel.FullName
-          if ($LASTEXITCODE -ne 0) { throw "Windows Python package installation failed" }
-          python -c "import sys; sys.path.insert(0, r'$DIST\python\site-packages'); import fullmag; print(fullmag.__version__ if hasattr(fullmag, '__version__') else 'fullmag import ok')"
-          Copy-Item -LiteralPath LICENSE, NOTICE, CITATION.cff, CITATION.bib, readme.md -Destination $DIST
+          Copy-Item -LiteralPath LICENSE, NOTICE, CITATION.cff, CITATION.bib -Destination $DIST
           $identity = Get-Content source-identity.json -Raw | ConvertFrom-Json
           python -B scripts/ci/stage_release_runtime.py $DIST $TAG
           if ($LASTEXITCODE -ne 0) { throw "Desktop runtime staging failed" }

@@ -1,4 +1,4 @@
-"""Stage the CPython 3.12 runtime used by the desktop release, before installing wheels."""
+"""Stage the private CPython 3.12 runtime and locked desktop wheels."""
 import hashlib
 import io
 import os
@@ -56,13 +56,36 @@ def stage_linux(root: Path) -> None:
         raise ValueError("CPython license is missing from the release")
 
 
+def install_packages(root: Path, wheel: Path) -> None:
+    lock = Path(__file__).resolve().parents[2] / "apps/desktop/requirements-cp312.txt"
+    # The first-party wheel is built from this commit. Resolve its declared
+    # dependencies and their pins together, so a new dependency fails closed.
+    with tempfile.TemporaryDirectory() as directory:
+        requirements = Path(directory) / "requirements.txt"
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        requirements.write_text(
+            lock.read_text(encoding="utf-8") + f"\n{wheel.as_uri()} --hash=sha256:{digest}\n",
+            encoding="utf-8",
+        )
+        subprocess.run([
+            sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+            "--require-hashes", "--only-binary=:all:", "--no-compile",
+            "--target", str(root / "python/site-packages"), "-r", str(requirements),
+        ], check=True)
+    shutil.copyfile(wheel, root / "python" / wheel.name)
+
+
 if __name__ == "__main__":
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
         raise SystemExit("Fullmag desktop release packaging requires CPython 3.12")
     destination = Path(sys.argv[1]).resolve(strict=True)
+    wheels = list((Path(__file__).resolve().parents[2] / "packages/fullmag-py/dist").glob("fullmag-*.whl"))
+    if len(wheels) != 1:
+        raise SystemExit(f"Expected one locally built Fullmag wheel, found {len(wheels)}")
     if sys.platform == "win32":
         stage_windows(destination)
     elif sys.platform == "linux":
         stage_linux(destination)
     else:
         raise SystemExit(f"Unsupported desktop platform: {sys.platform}")
+    install_packages(destination, wheels[0])

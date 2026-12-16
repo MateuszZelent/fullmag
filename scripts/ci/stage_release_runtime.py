@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 
 
@@ -21,6 +22,10 @@ def stage(root: Path, version: str) -> None:
         }],
     }
     (pack / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    repo = Path(__file__).resolve().parents[2]
+    shutil.copyfile(repo / "docs/guides/desktop-release.md", root / "readme.md")
+    (root / "examples").mkdir()
+    shutil.copyfile(repo / "examples/fdm_cpu_relax_smoke.py", root / "examples/fdm_cpu_relax_smoke.py")
 
 
 if __name__ == "__main__":

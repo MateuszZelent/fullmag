@@ -12,12 +12,15 @@ import tempfile
 
 def smoke(root: Path, example: Path) -> None:
     root = root.resolve(strict=True)
+    bundled = root / "examples" / example.name
+    if bundled.read_bytes() != example.read_bytes():
+        raise ValueError("The packaged example differs from the release source")
     windows = os.name == "nt"
     cli = root / "bin" / ("fullmag.exe" if windows else "fullmag")
     with tempfile.TemporaryDirectory(prefix="fm-cpu-") as directory:
         work = Path(directory).resolve()
         script = work / example.name
-        shutil.copyfile(example, script)
+        shutil.copyfile(bundled, script)
         receipt = work / "receipt.json"
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("FULLMAG_", "PYTHON"))}
         env.pop("LD_LIBRARY_PATH", None)
