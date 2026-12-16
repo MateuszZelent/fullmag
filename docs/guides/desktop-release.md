@@ -9,13 +9,14 @@ local API, web files, Python interpreter and solver in this directory.
   is required.
 - **Linux x86_64** — Run `./bin/fullmag-ui` from the extracted directory.
   On Ubuntu 22.04, install the GTK 3 and WebKitGTK 4.1 runtime packages
-  (`libgtk-3-0` and `libwebkit2gtk-4.1-0`) if they are missing.
+  (`libgtk-3-0` and `libwebkit2gtk-4.1-0`) if they are missing. Gmsh also
+  needs `libglu1-mesa` on this system.
 
 Both editions include the **FDM CPU reference solver** in double precision and
 a private Python interpreter for local studies. The CUDA edition adds FDM GPU
-and experimental native FEM CPU and GPU solvers. It bundles CUDA runtime
-libraries. GPU execution requires a compatible NVIDIA driver and a GPU with
-compute capability 8.0 or later. Run `bin/fullmag runtime doctor` to check
+and experimental native FEM CPU and GPU solvers. It includes Gmsh, the
+Python meshing dependencies and CUDA runtime libraries. GPU execution requires
+a compatible NVIDIA driver and a GPU with compute capability 8.0 or later. Run `bin/fullmag runtime doctor` to check
 the engines on this computer. On Windows use `bin\fullmag.exe runtime doctor`.
 
 The desktop FEM build uses serial MFEM and hypre, with cuDSS for supported

@@ -142,6 +142,28 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 install.assert_called_once()
             self.assertEqual((root / "python" / wheel.name).read_bytes(), wheel.read_bytes())
 
+    def test_native_python_resolves_meshing_with_pinned_wheels(self) -> None:
+        stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_python.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "python").mkdir()
+            wheel = root / "fullmag-0.1.0-py3-none-any.whl"
+            wheel.write_bytes(b"first-party wheel")
+
+            def inspect_install(args, *, check):
+                self.assertTrue(check)
+                self.assertIn("--require-hashes", args)
+                locked = Path(args[args.index("-r") + 1]).read_text(encoding="utf-8")
+                self.assertIn(f"fullmag[meshing] @ {wheel.as_uri()} --hash=", locked)
+                for name in ("gmsh", "manifold3d", "meshio", "scipy", "trimesh", "numpy"):
+                    line = next(line for line in locked.splitlines() if line.startswith(name + "=="))
+                    count = 1 if name in {"meshio", "trimesh"} else 2
+                    self.assertRegex(line, rf"^{name}==[\d.]+( --hash=sha256:[0-9a-f]{{64}}){{{count}}}$")
+
+            with patch.object(subprocess, "run", side_effect=inspect_install) as install:
+                stage["install_packages"](root, wheel, native=True)
+                install.assert_called_once()
+
     def test_release_registers_only_the_shipped_cpu_engine(self) -> None:
         stage = ROOT / "scripts/ci/stage_release_runtime.py"
         with tempfile.TemporaryDirectory() as directory:

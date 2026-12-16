@@ -169,6 +169,23 @@ def smoke(root: Path, examples: Path, work: Path, native: bool, gpu: bool) -> No
         "assert all(Path(m.__file__).resolve().is_relative_to(base) for m in (fullmag, h5py, numpy, zarr)); "
         "print(sys.executable, sys.version)"
     )
+    if native:
+        imports += """
+import gmsh, manifold3d, meshio, scipy, trimesh
+assert all(Path(m.__file__).resolve().is_relative_to(base) for m in (gmsh, manifold3d, meshio, scipy, trimesh))
+assert Path(gmsh.lib._name).resolve(strict=True).is_relative_to(base)
+gmsh.initialize(readConfigFiles=False)
+try:
+    gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.model.add("desktop")
+    gmsh.model.occ.addBox(0, 0, 0, 1, 1, 1)
+    gmsh.model.occ.synchronize()
+    gmsh.model.mesh.generate(3)
+    assert len(gmsh.model.mesh.getElementsByType(4)[0]) > 0
+    print("Verified 3D meshing in the packaged Python runtime")
+finally:
+    gmsh.finalize()
+"""
     subprocess.run([python, "-B", "-I", "-c", imports, root], check=True, cwd=work, timeout=60,
                    env=dict(env, PATH="", PYTHONPATH="invalid-path", PYTHONHOME="invalid-home"))
     doctor = subprocess.check_output([cli, "runtime", "doctor"], cwd=work, env=env, text=True, timeout=45)

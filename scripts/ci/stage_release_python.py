@@ -56,15 +56,20 @@ def stage_linux(root: Path) -> None:
         raise ValueError("CPython license is missing from the release")
 
 
-def install_packages(root: Path, wheel: Path) -> None:
+def install_packages(root: Path, wheel: Path, *, native: bool = False) -> None:
     lock = Path(__file__).resolve().parents[2] / "apps/desktop/requirements-cp312.txt"
+    pins = lock.read_text(encoding="utf-8")
+    project = wheel.as_uri()
+    if native:
+        pins += "\n" + lock.with_name("requirements-meshing-cp312.txt").read_text(encoding="utf-8")
+        project = "fullmag[meshing] @ " + project
     # The first-party wheel is built from this commit. Resolve its declared
     # dependencies and their pins together, so a new dependency fails closed.
     with tempfile.TemporaryDirectory() as directory:
         requirements = Path(directory) / "requirements.txt"
         digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
         requirements.write_text(
-            lock.read_text(encoding="utf-8") + f"\n{wheel.as_uri()} --hash=sha256:{digest}\n",
+            pins + f"\n{project} --hash=sha256:{digest}\n",
             encoding="utf-8",
         )
         subprocess.run([
@@ -88,4 +93,4 @@ if __name__ == "__main__":
         stage_linux(destination)
     else:
         raise SystemExit(f"Unsupported desktop platform: {sys.platform}")
-    install_packages(destination, wheels[0])
+    install_packages(destination, wheels[0], native=os.environ.get("DESKTOP_PROFILE") == "native")
