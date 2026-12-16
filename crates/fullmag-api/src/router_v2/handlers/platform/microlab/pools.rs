@@ -582,6 +582,96 @@ fn worker_enqueue_body(
     })
 }
 
+fn format_upstream_http_error(action: &str, status: StatusCode, body: &[u8]) -> String {
+    let prefix = format!("MicroLab {action} returned HTTP {status}.");
+    let detail = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|json| extract_upstream_error_detail(&json))
+        .or_else(|| {
+            let text = String::from_utf8_lossy(body);
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.starts_with('<') {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+    match detail.and_then(|raw| workspace::redact_and_truncate(Some(raw), 240)) {
+        Some(reason) if !reason.is_empty() => format!("{prefix} {reason}"),
+        _ => prefix,
+    }
+}
+
+fn extract_upstream_error_detail(payload: &serde_json::Value) -> Option<String> {
+    if let Some(detail) = payload.get("detail") {
+        if let Some(text) = detail.as_str() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(items) = detail.as_array() {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| {
+                    if let Some(s) = item.as_str() {
+                        let t = s.trim();
+                        return (!t.is_empty()).then(|| t.to_string());
+                    }
+                    let obj = item.as_object()?;
+                    let msg = obj.get("msg").and_then(|v| v.as_str())?.trim();
+                    if msg.is_empty() {
+                        return None;
+                    }
+                    let loc = obj
+                        .get("loc")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|part| {
+                                    part.as_str()
+                                        .map(str::to_string)
+                                        .or_else(|| part.as_u64().map(|n| n.to_string()))
+                                })
+                                .filter(|part| part != "body")
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        })
+                        .filter(|s| !s.is_empty());
+                    Some(match loc {
+                        Some(field) => format!("{field}: {msg}"),
+                        None => msg.to_string(),
+                    })
+                })
+                .take(4)
+                .collect();
+            if !parts.is_empty() {
+                return Some(parts.join("; "));
+            }
+        }
+    }
+    for key in ["message", "error"] {
+        if let Some(text) = payload.get(key).and_then(|v| v.as_str()) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn read_bounded_error_body(resp: reqwest::Response) -> Vec<u8> {
+    const MAX_ERR_BYTES: usize = 4096;
+    match resp.bytes().await {
+        Ok(bytes) => {
+            let len = bytes.len().min(MAX_ERR_BYTES);
+            bytes[..len].to_vec()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 impl PoolControlDriver for ReqwestPoolControlDriver {
     fn enqueue_worker<'a>(
         &'a self,
@@ -608,7 +698,9 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
                 .await
                 .map_err(|_| "Failed to contact MicroLab queue endpoint.".to_string())?;
             if !resp.status().is_success() {
-                return Err(format!("MicroLab enqueue returned HTTP {}.", resp.status()));
+                let status = resp.status();
+                let err_body = read_bounded_error_body(resp).await;
+                return Err(format_upstream_http_error("enqueue", status, &err_body));
             }
             let payload: serde_json::Value = resp
                 .json()
@@ -643,7 +735,9 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
                 .await
                 .map_err(|_| "Failed to poll MicroLab worker tunnel readiness.".to_string())?;
             if !resp.status().is_success() {
-                return Err(format!("MicroLab connect returned HTTP {}.", resp.status()));
+                let status = resp.status();
+                let err_body = read_bounded_error_body(resp).await;
+                return Err(format_upstream_http_error("connect", status, &err_body));
             }
             let payload: serde_json::Value = resp
                 .json()
@@ -3640,5 +3734,15 @@ mod tests {
         assert!(driver.cancelled_tasks.lock().unwrap().contains(&1001));
 
         h.abort();
+    }
+
+    #[test]
+    fn format_upstream_http_error_extracts_fastapi_422_detail_and_redacts_tokens() {
+        let body = br#"{"detail":[{"loc":["body","scripts"],"msg":"remote-controlled tasks must not pass scripts"},{"loc":["body","request_id"],"msg":"invalid uuid Bearer secret_token_1234567890"}]}"#;
+        let msg = format_upstream_http_error("enqueue", StatusCode::UNPROCESSABLE_ENTITY, body);
+        assert!(msg.contains("HTTP 422 Unprocessable Entity"));
+        assert!(msg.contains("scripts: remote-controlled tasks must not pass scripts"));
+        assert!(msg.contains("request_id:"));
+        assert!(!msg.contains("secret_token_1234567890"));
     }
 }
