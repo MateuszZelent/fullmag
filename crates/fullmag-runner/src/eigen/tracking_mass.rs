@@ -213,6 +213,12 @@ impl ConsistentP1TrackingMetric {
         &self.physical_node_indices
     }
 
+    /// Magnetic tetrahedra with V/(20 Vmax), in the same local numbering
+    /// and scaling as the consistent-mass embedding.
+    pub(crate) fn scaled_tetrahedra(&self) -> impl Iterator<Item = ([usize; 4], f64)> + '_ {
+        self.tetra.iter().copied().zip(self.sqrt_factors.iter().map(|x| x * x))
+    }
+
     pub fn embed(&self, vector: &[Complex64]) -> Option<Vec<Complex64>> {
         if self.physical_node_indices.len().checked_mul(3)? != vector.len()
             || vector

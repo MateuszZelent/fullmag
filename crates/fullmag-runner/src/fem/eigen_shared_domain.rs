@@ -1362,7 +1362,7 @@ pub(super) fn build_native_shared_domain_modal_problem<'a>(
     linearization_state: Option<&SharedDomainLinearizationState>,
     bias_field_sample_index: usize,
 ) -> Result<native_fem::NativeModalEigenSharedDomainProblem<'a>, RunError> {
-    if !plan.enable_demag || !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+    if !plan.enable_demag || !plan.operator.kind.is_fem_full_tangent() {
         return Err(RunError {
             message: "shared-domain modal payload requires full2x2 dynamic demag".to_string(),
         });

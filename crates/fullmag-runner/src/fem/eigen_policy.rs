@@ -187,7 +187,7 @@ pub(super) fn shared_domain_k0_modal_requested(plan: &FemEigenPlanIR) -> bool {
     }
     plan.enable_demag
         && plan.operator.include_demag
-        && (matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+        && (plan.operator.kind.is_fem_full_tangent()
             || k0_kittel_periodic_airbox_validation_requested(plan))
         && (matches!(plan.spin_wave_bc.kind(), SpinWaveBoundaryKindIR::Periodic)
             || k0_kittel_periodic_airbox_validation_requested(plan))
@@ -230,7 +230,10 @@ pub(super) fn native_cpu_modal_window_has_bloch_floquet_payload_path(
     {
         return false;
     }
-    let requested_pair_ids = plan.spin_wave_bc.boundary_pair_ids();
+    let mut requested_pair_ids = plan.spin_wave_bc.boundary_pair_ids();
+    if requested_pair_ids.is_empty() && matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        requested_pair_ids.extend(plan.mesh.periodic_boundary_pairs.iter().map(|p| p.pair_id.as_str()));
+    }
     selected_floquet_pairs_have_finite_payload(
         requested_pair_ids.iter().copied(),
         |pair_id| {
@@ -327,7 +330,7 @@ pub(super) fn native_cpu_modal_window_has_periodic_k0_runner_operator_path(
     matches!(
         plan.target,
         fullmag_ir::EigenTargetIR::FrequencyWindow { .. }
-    ) && matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+    ) && plan.operator.kind.is_fem_full_tangent()
         && matches!(plan.damping_policy, EigenDampingPolicyIR::Ignore)
         && !plan.enable_demag
         && !plan.operator.include_demag

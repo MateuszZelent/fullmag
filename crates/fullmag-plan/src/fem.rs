@@ -1879,7 +1879,7 @@ fn eigen_policy_floquet_pair_sets_match(plan: &FemEigenPlanIR) -> bool {
         && (requested_set.is_empty() || requested_set == node_set)
 }
 
-fn eigen_policy_floquet_pair_translation(
+pub(super) fn eigen_policy_floquet_pair_translation(
     plan: &FemEigenPlanIR,
     pair: &fullmag_ir::MeshPeriodicBoundaryPairIR,
 ) -> Option<[f64; 3]> {
@@ -1960,7 +1960,7 @@ fn eigen_policy_floquet_dynamic_demag_path(plan: &FemEigenPlanIR, planned_path: 
     planned_path
         && plan.enable_demag
         && plan.operator.include_demag
-        && matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+        && plan.operator.kind.is_fem_full_tangent()
         && matches!(
             plan.spin_wave_bc.kind(),
             fullmag_ir::SpinWaveBoundaryKindIR::Floquet
@@ -2001,7 +2001,7 @@ fn fem_eigen_solver_policy_has_native_path(
     floquet_airbox_dynamic_demag_cpu_path: bool,
     floquet_airbox_dynamic_demag_gpu_path: bool,
 ) -> bool {
-    let full_2x2 = matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2);
+    let full_2x2 = plan.operator.kind.is_fem_full_tangent();
     let damping_ignored = matches!(
         plan.damping_policy,
         fullmag_ir::EigenDampingPolicyIR::Ignore
@@ -2510,7 +2510,7 @@ fn floquet_airbox_dynamic_demag_cpu_plan_supported(
 
     operator.include_demag
         && enable_demag
-        && matches!(operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+        && operator.kind.is_fem_full_tangent()
         && floquet_airbox_dynamic_demag_target_supported(target)
         && spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Floquet
         && magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
@@ -8579,6 +8579,18 @@ fn plan_fem_eigen_with_mechanics_proxy(
         Some(resolve_floquet_airbox_dynamic_demag_execution(problem, true)?)
     } else if floquet_airbox_dynamic_demag_cpu_path {
         Some(resolve_floquet_airbox_dynamic_demag_execution(problem, false)?)
+    } else if matches!(operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) && !operator.include_demag {
+        Some(FemEigenExecutionResolutionIR {
+            requested_device: fullmag_ir::ExecutionDevice::Cpu,
+            resolved_device: fullmag_ir::ExecutionDevice::Cpu,
+            requested_precision: problem.backend_policy.execution_precision,
+            resolved_precision: ExecutionPrecision::Double,
+            requested_engine: FemEigenEngineIR::Auto,
+            resolved_engine: FemEigenEngineIR::FloquetCpuSlepc,
+            fallback_used: false,
+            fallback_reason: None,
+            selection_reason: "fem_eigen.bdmm_floquet.explicit_cpu".into(),
+        })
     } else {
         None
     };
@@ -8680,6 +8692,12 @@ fn plan_fem_eigen_with_mechanics_proxy(
         equilibrium_mechanics: certified_equilibrium_mechanics,
         mechanical_damping_policy: *mechanical_damping_policy,
     };
+
+    if matches!(fem_plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        crate::fem_bdmm::lattice(&fem_plan).map_err(|message| PlanError {
+            reasons: vec![message],
+        })?;
+    }
 
     if (floquet_airbox_dynamic_demag_cpu_path || floquet_airbox_dynamic_demag_gpu_path)
         && !eigen_policy_floquet_pair_sets_match(&fem_plan)

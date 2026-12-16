@@ -1253,7 +1253,7 @@ pub(super) fn native_modal_artifacts_with_typed_bundle(
             "surface_anisotropy": plan.spin_wave_bc.surface_anisotropy_ks().is_some(),
         },
         "operator": {
-            "kind": format!("{:?}", plan.operator.kind).to_lowercase(),
+            "kind": plan.operator.kind.fem_diagnostic_name(),
             "include_demag": plan.operator.include_demag,
         },
         "solver_diagnostics": solver_diagnostics,

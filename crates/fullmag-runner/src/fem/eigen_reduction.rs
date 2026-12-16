@@ -120,6 +120,9 @@ pub(super) fn validate_tangent_frame_transport_support(
     topology: &MeshTopology,
     equilibrium: &[Vector3],
 ) -> Result<(), RunError> {
+    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) && !plan.enable_demag {
+        return validate_shared_domain_tangent_frame_transport(plan, topology, equilibrium);
+    }
     let kind = plan.spin_wave_bc.kind();
     if !matches!(
         kind,
@@ -143,14 +146,30 @@ pub(super) fn validate_tangent_frame_transport_support(
     if selected_pairs.is_empty() {
         return Ok(());
     }
-    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+    if plan.operator.kind.is_fem_full_tangent() {
         return Ok(());
     }
     reject_nonidentity_tangent_frame_transport(topology, &selected_pairs, equilibrium)
 }
 
-/// Validate physical equilibrium continuity for the native shared-domain
-/// Full2x2 payload. Local tangent coordinates may rotate across a periodic
+#[cfg(test)]
+#[test]
+fn bdmm_without_demag_requires_matching_physical_spins_at_periodic_seams() {
+    let mut plan = super::eigen_tests::minimal_native_modal_plan();
+    plan.operator.kind = fullmag_ir::EigenOperatorIR::Bdmm(Default::default());
+    plan.enable_demag = false;
+    plan.spin_wave_bc = SpinWaveBoundaryConditionIR::Legacy(SpinWaveBoundaryKindIR::Floquet);
+    let mut topology = MeshTopology::from_ir(&plan.mesh).unwrap();
+    topology.periodic_node_pairs = vec![("x".into(), 0, 1)];
+    let mut equilibrium = plan.equilibrium_magnetization.clone();
+    validate_tangent_frame_transport_support(&plan, &topology, &equilibrium).unwrap();
+    equilibrium[1] = [0., 1., 0.];
+    let err = validate_tangent_frame_transport_support(&plan, &topology, &equilibrium).unwrap_err();
+    assert!(err.message.contains("matching physical equilibrium"));
+}
+
+/// Validate physical equilibrium continuity for a complete tangent
+/// payload. Local tangent coordinates may rotate across a periodic
 /// pair; the native constraint transports them with `T_dst^T T_src` before
 /// applying the Bloch phase. The physical equilibrium itself must still match
 /// because this route supports pure translations (`Q = I`) only.
@@ -159,7 +178,7 @@ pub(super) fn validate_shared_domain_tangent_frame_transport(
     topology: &MeshTopology,
     equilibrium: &[Vector3],
 ) -> Result<(), RunError> {
-    if !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+    if !plan.operator.kind.is_fem_full_tangent() {
         return Ok(());
     }
     let kind = plan.spin_wave_bc.kind();

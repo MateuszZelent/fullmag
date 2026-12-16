@@ -14159,6 +14159,13 @@ fn fem_eigen_periodic_bc_with_pairs_plans_successfully() {
 
 #[test]
 fn fem_eigen_floquet_bc_with_pairs_and_k_sampling_plans_successfully() {
+    let ir = fem_floquet_magnetic_fixture();
+    let plan =
+        plan(&ir).expect("floquet FEM eigen with pairing metadata and k_sampling should plan");
+    assert!(matches!(plan.backend_plan, BackendPlanIR::FemEigen(_)));
+}
+
+fn fem_floquet_magnetic_fixture() -> ProblemIR {
     let mut ir = ProblemIR::bootstrap_example();
     ir.backend_policy.requested_backend = BackendTarget::Fem;
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
@@ -14253,13 +14260,89 @@ fn fem_eigen_floquet_bc_with_pairs_and_k_sampling_plans_successfully() {
         mechanical_damping_policy: None,
     };
 
-    let plan =
-        plan(&ir).expect("floquet FEM eigen with pairing metadata and k_sampling should plan");
-    assert!(matches!(plan.backend_plan, BackendPlanIR::FemEigen(_)));
+    ir
 }
 
 #[test]
-fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
+fn fem_bdmm_without_demag_binds_the_selected_floquet_engine_and_rejects_transverse_k() {
+    let mut ir = fem_floquet_magnetic_fixture();
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    let mesh = ir.geometry_assets.as_mut().unwrap().fem_mesh_assets[0].mesh.as_mut().unwrap();
+    mesh.periodic_boundary_pairs[0].translation = Some([1.,0.,0.]);
+    let StudyIR::Eigenmodes {
+        operator, target, k_sampling, equilibrium, ..
+    } = &mut ir.study else { unreachable!() };
+    operator.kind = EigenOperatorIR::Bdmm(BlochBasisIR::default());
+    operator.include_demag = false;
+    *equilibrium = EquilibriumSourceIR::RelaxedInitialState;
+    *target = EigenTargetIR::FrequencyWindow {
+        frequency_min_hz: 0.1e9, frequency_max_hz: 25.0e9,
+    };
+    *k_sampling = Some(KSamplingIR::Path {
+        points: [-1., 1.].map(|x| KPointIR { label: None, k_vector: [x, 0., 0.] }).into(),
+        samples_per_segment: vec![2], closed: false,
+    });
+    let execution = plan(&ir).expect("exchange-only BDMM");
+    let eigen = accepted_fem_eigen_preparation_plan(BackendTarget::Fem, &execution).unwrap();
+    assert!(!eigen.enable_demag);
+    assert_eq!(execution.provenance.fem_eigen_execution_resolution.as_ref().unwrap().resolved_engine,
+        FemEigenEngineIR::FloquetCpuSlepc);
+    let mut transverse = eigen.clone();
+    let Some(KSamplingIR::Path { points, .. }) = &mut transverse.k_sampling else { unreachable!() };
+    points[0].k_vector[1] = 0.5;
+    assert!(crate::fem_bdmm::lattice(&transverse).unwrap_err().contains("outside"));
+    let mut surface = eigen.clone();
+    surface.spin_wave_bc = fullmag_ir::SpinWaveBoundaryConditionIR::Config(
+        fullmag_ir::SpinWaveBoundaryConfigIR {
+            kind: fullmag_ir::SpinWaveBoundaryKindIR::Floquet,
+            boundary_pair_id: None,
+            pair_ids: vec![],
+            phase_convention: Default::default(),
+            surface_anisotropy_ks: Some(1.0e-3),
+            surface_anisotropy_axis: Some([0., 0., 1.]),
+        },
+    );
+    assert!(crate::fem_bdmm::lattice(&surface).unwrap_err().contains("surface anisotropy"));
+}
+
+#[test]
+fn fem_bdmm_plans_physical_signed_path_and_rejects_grid_basis_and_gpu() {
+    let mut ir = fem_floquet_airbox_fixture();
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device": "cpu"}),
+    );
+    let StudyIR::Eigenmodes {
+        operator, target, k_sampling, magnetostatic_bc, ..
+    } = &mut ir.study else { unreachable!() };
+    operator.kind = EigenOperatorIR::Bdmm(BlochBasisIR::default());
+    *target = EigenTargetIR::FrequencyWindow {
+        frequency_min_hz: 0.1e9, frequency_max_hz: 25.0e9,
+    };
+    *magnetostatic_bc = MagnetostaticBoundaryConditionIR::FloquetAirbox;
+    *k_sampling = Some(KSamplingIR::Path {
+        points: [-1., 1.].map(|x| KPointIR { label: None, k_vector: [x, 0., 0.] }).into(),
+        samples_per_segment: vec![2], closed: false,
+    });
+    let execution = plan(&ir).expect("FEM BDMM must retain the CPU Schur solver");
+    let BackendPlanIR::FemEigen(fem) = &execution.backend_plan else { panic!("FEM expected") };
+    assert_eq!(fem.operator.kind, EigenOperatorIR::Bdmm(BlochBasisIR::default()));
+    assert_eq!(crate::fem_bdmm::lattice(fem).unwrap().translations_m, vec![[1.,0.,0.]]);
+    let resolved = execution.provenance.fem_eigen_execution_resolution.unwrap();
+    assert_eq!(resolved.resolved_engine, FemEigenEngineIR::FloquetAirboxCpuSchurSlepc);
+    assert!(!resolved.fallback_used);
+    let mut gpu = ir.clone();
+    gpu.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"gpu"}),
+    );
+    assert!(plan(&gpu).unwrap_err().reasons.join(" ").contains("fem_bdmm"));
+    let StudyIR::Eigenmodes { operator, .. } = &mut ir.study else { unreachable!() };
+    operator.kind = EigenOperatorIR::Bdmm(BlochBasisIR { harmonics: Some(1), thickness_modes: None });
+    assert!(plan(&ir).unwrap_err().reasons.join(" ").contains("bdmm"));
+}
+
+fn fem_floquet_airbox_fixture() -> ProblemIR {
     let mut ir = ProblemIR::bootstrap_example();
     ir.backend_policy.requested_backend = BackendTarget::Fem;
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
@@ -14379,6 +14462,12 @@ fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
         mechanical_damping_policy: None,
     };
 
+    ir
+}
+
+#[test]
+fn fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path() {
+    let mut ir = fem_floquet_airbox_fixture();
     let err = plan(&ir).expect_err("Floquet FEM eigen with dynamic demag is unsupported");
     assert!(err.reasons.iter().any(|reason| {
         reason.contains("dynamic demag for Floquet periodic FEM requires magnetostatic_bc")

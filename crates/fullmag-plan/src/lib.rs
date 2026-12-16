@@ -31,6 +31,7 @@ mod error;
 mod execution_profile_guard;
 mod fdm;
 mod fem;
+pub mod fem_bdmm;
 mod geometry;
 mod magnetization_textures;
 mod mask_field;
@@ -496,9 +497,11 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             ..
         }
     );
-    if is_bdmm && resolved_backend != BackendTarget::Fdm {
+    if is_bdmm && resolved_backend == BackendTarget::Fem {
+        fem_bdmm::validate_request(problem)?;
+    } else if is_bdmm && resolved_backend != BackendTarget::Fdm {
         return Err(PlanError {
-            reasons: vec!["bdmm requires the FDM CPU double backend; fallback=none".into()],
+            reasons: vec!["bdmm requires FDM or FEM CPU double; fallback=none".into()],
         });
     }
     if matches!(

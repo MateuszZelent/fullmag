@@ -641,10 +641,14 @@ pub fn accepted_fem_eigen_preparation_plan(
     let is_periodic_airbox_k0_lane = eigen.magnetostatic_bc
         == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
         && eigen.spin_wave_bc.kind() == fullmag_ir::SpinWaveBoundaryKindIR::Periodic;
-    if !eigen.enable_demag
-        || !eigen.operator.include_demag
-        || eigen.operator.kind != fullmag_ir::EigenOperatorIR::Full2x2
-        || (!is_floquet_lane && !is_open_airbox_k0_lane && !is_periodic_airbox_k0_lane)
+    let bdmm = matches!(eigen.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_));
+    if bdmm {
+        crate::fem_bdmm::lattice(eigen).map_err(PreparationPlanError::Contract)?;
+    }
+    let magnetic_only = bdmm && !eigen.enable_demag;
+    if (!magnetic_only && (!eigen.enable_demag || !eigen.operator.include_demag
+        || (!is_floquet_lane && !is_open_airbox_k0_lane && !is_periodic_airbox_k0_lane)))
+        || !eigen.operator.kind.is_fem_full_tangent()
         || !eigen.bias_field_samples.is_empty()
         || eigen.include_mechanics
         || eigen.mechanical_plan.is_some()
@@ -722,6 +726,9 @@ pub fn accepted_fem_eigen_preparation_plan(
         ));
     }
     let valid_engine = match (resolution.resolved_device, is_floquet_lane) {
+        (fullmag_ir::ExecutionDevice::Cpu, false) if magnetic_only => {
+            resolution.resolved_engine == fullmag_ir::FemEigenEngineIR::FloquetCpuSlepc
+        }
         (fullmag_ir::ExecutionDevice::Cpu, true) => {
             resolution.resolved_engine == fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc
         }
@@ -733,9 +740,10 @@ pub fn accepted_fem_eigen_preparation_plan(
         }
         _ => false,
     };
-    if !valid_engine {
+    if !valid_engine || (bdmm && (resolution.requested_device != fullmag_ir::ExecutionDevice::Cpu
+        || resolution.resolved_device != fullmag_ir::ExecutionDevice::Cpu)) {
         return Err(PreparationPlanError::Contract(
-            "accepted FEM eigen preparation requires the native FEM airbox modal engine for its resolved device".into(),
+            "accepted FEM eigen preparation requires the native FEM modal engine for its resolved device and magnetostatic boundary".into(),
         ));
     }
     if resolution.fallback_used || resolution.fallback_reason.is_some() {

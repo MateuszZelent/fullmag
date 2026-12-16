@@ -17,6 +17,8 @@ use super::eigen_path::EigenPathPotentialPublication;
 use super::eigen_mass_metric::{
     canonical_shared_domain_phases, validate_shared_domain_phase_anchors, SharedDomainSparseMass,
 };
+use super::eigen_operator::assemble_bdmm_gyrotropic;
+use super::eigen_solve::native_bdmm_bloch_floquet_dense_payload;
 use super::eigen_native_artifacts::{
     native_gpu_modal_shared_domain_execution_provenance,
     native_modal_artifacts_with_typed_bundle, native_modal_execution_provenance,
@@ -87,6 +89,27 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+
+fn bdmm_gyrotropic_row_major(
+    topology: &MeshTopology,
+    reduction: &ReductionMap,
+    equilibrium: &[Vector3],
+    bases: &[(Vector3, Vector3)],
+) -> Result<Vec<f64>, RunError> {
+    let gyro = assemble_bdmm_gyrotropic(topology, reduction, equilibrium, bases)?;
+    let mut result = Vec::with_capacity(gyro.len() * gyro.len());
+    for value in gyro.into_iter().flatten() {
+        if !value.re.is_finite() || !value.im.is_finite()
+            || value.im.abs() > 1.0e-12 * value.norm().max(1.0e-30)
+        {
+            return Err(RunError {
+                message: "FEM BDMM real pencil requires finite real gyrotropic entries".into(),
+            });
+        }
+        result.push(value.re);
+    }
+    Ok(result)
+}
 
 const NATIVE_MODAL_COMPLETENESS_BEST_EFFORT: i32 = 0;
 const NATIVE_MODAL_COMPLETENESS_CERTIFIED_COUNT: i32 = 1;
@@ -1258,6 +1281,13 @@ pub(super) fn execute_native_modal_window(
     // record is intentionally scoped to the actual Floquet boundary kind;
     // otherwise those lanes would publish a false Floquet identity while
     // their solver path remains valid.
+    let bdmm_gyro = if runner_operator.is_some()
+        && matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_))
+    {
+        Some(bdmm_gyrotropic_row_major(topology, reduction, &equilibrium, bases)?)
+    } else {
+        None
+    };
     let mut nonshared_floquet_provenance = runner_operator
         .filter(|_| {
             matches!(
@@ -1275,7 +1305,10 @@ pub(super) fn execute_native_modal_window(
                 &observables,
                 stiffness_field,
                 mass,
-                &gyrotropic_matrix_row_major_from_tangent_mass(mass, active_nodes)?,
+                &match &bdmm_gyro {
+                    Some(gyro) => gyro.clone(),
+                    None => gyrotropic_matrix_row_major_from_tangent_mass(mass, active_nodes)?,
+                },
                 active_nodes,
                 artifact_sample_index,
                 &operator_diagnostics_value,
@@ -1439,10 +1472,13 @@ pub(super) fn execute_native_modal_window(
         .as_ref()
         .map(dmatrix_to_row_major)
         .unwrap_or_default();
-    let runner_gyrotropic_row_major = runner_operator
-        .map(|(_, mass)| gyrotropic_matrix_row_major_from_tangent_mass(mass, active_nodes))
-        .transpose()?
-        .unwrap_or_default();
+    let runner_gyrotropic_row_major = match bdmm_gyro {
+        Some(gyro) => gyro,
+        None => runner_operator
+            .map(|(_, mass)| gyrotropic_matrix_row_major_from_tangent_mass(mass, active_nodes))
+            .transpose()?
+            .unwrap_or_default(),
+    };
     let runner_tangent_mass_row_major = runner_operator
         .map(|(_, mass)| dmatrix_to_row_major(mass))
         .unwrap_or_default();
@@ -2387,7 +2423,15 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex(
     )
 }
 
-fn complex_bloch_floquet_operator_diagnostics() -> serde_json::Value {
+fn magnetic_gyrotropic_form(plan: &FemEigenPlanIR, legacy: &'static str) -> &'static str {
+    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        "pencil_B=consistent_P1_m0_dot_tangent_cross"
+    } else {
+        legacy
+    }
+}
+
+fn complex_bloch_floquet_operator_diagnostics(plan: &FemEigenPlanIR) -> serde_json::Value {
     serde_json::json!({
         "schema_version": "frequency_domain_operator_diagnostics.v1",
         "payload_kind": "bloch_floquet_tangent_operator",
@@ -2395,7 +2439,7 @@ fn complex_bloch_floquet_operator_diagnostics() -> serde_json::Value {
         "stiffness_omega_units": "rad_s_inv",
         "native_stiffness_input_units": "rad_s_inv",
         "stiffness_units": "rad_s_inv",
-        "gyrotropic_form": "pencil_B=-G=[[0,-M],[M,0]]",
+        "gyrotropic_form": magnetic_gyrotropic_form(plan, "pencil_B=-G=[[0,-M],[M,0]]"),
         "operator_embedding": "complex_bloch_floquet_to_real_gyrotropic_pencil",
     })
 }
@@ -2424,14 +2468,23 @@ pub(super) fn build_nonshared_floquet_provenance_from_complex(
             message: "nonshared_floquet_provenance_requires_floquet_boundary".to_string(),
         });
     }
-    let payload = native_bloch_floquet_dense_payload_from_complex_pair(stiffness, mass)?;
+    let payload = if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        let reduction = super::eigen_reduction::build_reduction_map(
+            topology, &plan.spin_wave_bc, plan.k_sampling.as_ref(),
+        )?;
+        let bases = super::eigen_projection::tangent_bases(equilibrium);
+        let gyro = assemble_bdmm_gyrotropic(topology, &reduction, equilibrium, &bases)?;
+        native_bdmm_bloch_floquet_dense_payload(stiffness, mass, &gyro)?
+    } else {
+        native_bloch_floquet_dense_payload_from_complex_pair(stiffness, mass)?
+    };
     // `build_nonshared_floquet_provenance` records the field-unit stiffness
     // and applies gamma exactly once when it creates `stiffness_omega`.  The
     // native execution path performs that same conversion only when it builds
     // the MFEM payload below; passing an already scaled matrix here would make
     // the provenance matrix pencil carry gamma^2.
     let stiffness = payload.stiffness;
-    let diagnostics = complex_bloch_floquet_operator_diagnostics();
+    let diagnostics = complex_bloch_floquet_operator_diagnostics(plan);
     build_nonshared_floquet_provenance(
         plan,
         topology,
@@ -2506,7 +2559,16 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
         );
     }
 
-    let payload = native_bloch_floquet_dense_payload_from_complex_pair(stiffness, mass)?;
+    let is_bdmm = matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_));
+    let native_modal_topology = MeshTopology::from_ir(&plan.mesh).map_err(|error| RunError {
+        message: format!("failed to build native modal Bloch/Floquet pair topology: {error}"),
+    })?;
+    let payload = if is_bdmm {
+        let gyro = assemble_bdmm_gyrotropic(&native_modal_topology, reduction, &equilibrium, bases)?;
+        native_bdmm_bloch_floquet_dense_payload(stiffness, mass, &gyro)?
+    } else {
+        native_bloch_floquet_dense_payload_from_complex_pair(stiffness, mass)?
+    };
     let payload = NativeBlochFloquetDensePayload {
         physical_complex_dof: payload.physical_complex_dof,
         stiffness: payload.stiffness * plan.gyromagnetic_ratio,
@@ -2516,9 +2578,6 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
     };
     let stiffness_row_major = dmatrix_to_row_major(&payload.stiffness);
     let tangent_mass_row_major = dmatrix_to_row_major(&payload.tangent_mass);
-    let native_modal_topology = MeshTopology::from_ir(&plan.mesh).map_err(|error| RunError {
-        message: format!("failed to build native modal Bloch/Floquet pair topology: {error}"),
-    })?;
     let native_floquet_periodic_pairs =
         native_modal_floquet_periodic_pairs(plan, &native_modal_topology)?;
     let magnetic_pencil = native_modal_magnetic_pencil_payload(
@@ -2528,7 +2587,7 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
         &tangent_mass_row_major,
         &native_floquet_periodic_pairs,
     );
-    let mut operator_diagnostics_value = complex_bloch_floquet_operator_diagnostics();
+    let mut operator_diagnostics_value = complex_bloch_floquet_operator_diagnostics(plan);
     if let Some(provenance) = nonshared_floquet_provenance.as_ref() {
         if let Some(fields) = provenance.native_input_diagnostics().as_object() {
             if let Some(object) = operator_diagnostics_value.as_object_mut() {
@@ -2588,7 +2647,12 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
         spin_wave_bc_kind: native_modal_spin_wave_bc_kind(&plan.spin_wave_bc),
         k_vector_rad_m: native_modal_k_vector(plan.k_sampling.as_ref()),
         operator_diagnostics_json: Some(operator_diagnostics_json.as_str()),
-        requested_mode_count: plan.count as i32,
+        // The real split also contains the conjugate Bloch sector. Request
+        // extra candidates before projecting onto the requested sector.
+        requested_mode_count: if is_bdmm {
+            (plan.count as usize).saturating_mul(2)
+                .min(payload.physical_complex_dof).min(i32::MAX as usize) as i32
+        } else { plan.count as i32 },
         target_kind: native_modal_target_kind(&plan.target),
         target_frequency_hz: native_modal_target_frequency_hz(&plan.target),
         frequency_min_hz: native_modal_frequency_min_hz(&plan.target),
@@ -2598,7 +2662,11 @@ pub(super) fn execute_native_cpu_modal_window_from_bloch_floquet_complex_with_pr
         max_linear_iterations: solver_policy.max_linear_iterations,
         output_directory: None,
         write_partial_artifacts: false,
-        completeness_policy: 1,
+        completeness_policy: if is_bdmm {
+            NATIVE_MODAL_COMPLETENESS_BEST_EFFORT
+        } else {
+            NATIVE_MODAL_COMPLETENESS_CERTIFIED_COUNT
+        },
         eigensolver_family: 1,
         spectral_transform_kind: 1,
         execution_target: native_fem::NativeModalExecutionTarget::ProductionCpu,
@@ -3103,7 +3171,7 @@ pub(super) fn full_2x2_native_operator_diagnostics_json(
         "stiffness_units": "rad_s_inv",
         "stiffness_field_units": "A_per_m_mass_weighted",
         "native_stiffness_input_units": "rad_s_inv",
-        "gyrotropic_form": "pencil_B=-G=[[0,M],[-M,0]]",
+        "gyrotropic_form": magnetic_gyrotropic_form(plan, "pencil_B=-G=[[0,M],[-M,0]]"),
         "stiffness_field_abs_max": matrix_abs_max(stiffness_field),
         "tangent_mass_abs_max": matrix_abs_max(mass),
     });

@@ -3893,6 +3893,15 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         effective_request.operator_request.include_demag != 0 &&
         (effective_request.dynamic_demag_k_tangent_matrix_row_major != nullptr ||
          effective_request.dynamic_demag_k_tangent_matrix_value_count != 0u);
+    // The production dense adapter also solves a pure magnetic Bloch pencil.
+    // Gamma retains the Floquet pair map with unit phase in this case.
+    const bool solved_magnetic_floquet =
+        unavailable_target == ModalExecutionTarget::production_cpu &&
+        (result.status == FrequencyDomainStatus::ok ||
+         result.status == FrequencyDomainStatus::interrupted) &&
+        effective_request.operator_request.include_demag == 0 &&
+        effective_request.operator_request.spin_wave_bc_kind != nullptr &&
+        std::strcmp(effective_request.operator_request.spin_wave_bc_kind, "floquet") == 0;
     set_modal_execution(
         result,
         unavailable_target,
@@ -3901,7 +3910,8 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
             ? "production_gpu_modal_eigen_unavailable"
             : (native_nonzero_k_shared_domain_provider || supplied_nonzero_k_dynamic_demag
                    ? "floquet_airbox_cpu_schur_slepc"
-                   : "production_cpu_modal_eigen_unavailable"));
+                   : (solved_magnetic_floquet ? "floquet_cpu_slepc"
+                                              : "production_cpu_modal_eigen_unavailable")));
     return result;
     }
 }
