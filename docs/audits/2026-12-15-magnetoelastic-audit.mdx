@@ -2,6 +2,12 @@
 
 Stan wejściowy z 15 grudnia 2026 r. obejmuje commit `b2ff3839a2522ba3a1b2bde164db0c31e5aaa46d` z czystego `master`. Numery wierszy w diagnozie odnoszą się do tej wersji. Wyniki po zmianach podano osobno na końcu. Ten dokument jest wewnętrznym raportem. Wspólną definicję modelu zawiera [nota 0700](../physics/0700-shared-magnetoelastic-semantics.md).
 
+**Aktualizacja z 16 grudnia 2026 r.** Punkty 15.5 i 15.6 korygują
+wcześniejszą ocenę G1. Wśród 736 zapisów odnaleziono 220 z błędem czasu
+lub wyniku i dwie przerwane próby. Przeliczono wszystkie 240 różnych par
+wejścia i czasu końcowego. W punkcie 15.6 podano, które wyniki zastąpić
+i jak sprawdzić nowe archiwum.
+
 ## 1. Co może zmienić wynik eksperymentu
 
 1. **P1. Utrata danych mechanicznych w ścieżkach edycji.** Warunek utwierdzenia, źródło fali lub sprężystość interfejsu mogą zniknąć przy odtworzeniu sceny z reprezentacji pośredniej w Rust. Zmienia to problem brzegowy. Ścieżka Python ma osobne adaptery, więc jej pomyślny test nie wykrywa problemu w Rust.
@@ -315,6 +321,10 @@ Ten bardzo mały przykład jest niekorzystny dla GPU. Nie należy dobierać na j
 
 ## 13. Wyniki po poprawkach modelu
 
+Ta część odtwarza stan weryfikacji na podanych niżej rewizjach.
+Przy interpretacji historycznych wyników G1 należy uwzględnić korektę
+z punktu 15.5. Właściwy pomiar po pierwszym kroku zawiera punkt 15.6.
+
 Zestaw G1 obejmuje pięć wariantów różniczkowania na każdej z czterech realizacji. Sprawdzono postać kubiczną, wariant heksagonalny ze wszystkimi współczynnikami i oddzielnie z zaburzeniem B₄, wariant trygonalny z C₁₄ oraz obrót osi z wkładem rotacyjnym. Dodatkowe próby sprawdzają równowagę swobodnej bryły, mody bryły sztywnej i obciążenia obu znaków. W wersji `e503a64352c834af9a9981ab47b5c5d051a04967` przeszło 36 kontroli. Każde z ośmiu wymuszeń o niezerowym znaku dało właściwy kierunek i wartość odkształcenia. Odczytywane są archiwa i decyzje wykonania, w tym miejsce obliczeń GPU.
 
 W wersji `76f3afebab4afebddcbfb5d4b13bc64ca43c7c24` testy [G13.3](../../examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py) dały 22 pozytywne wyniki. Zarejestrowano 76 skrótów archiwów. Jedna z kontroli obejmuje 12 niezależnych prób odrzucenia. Obejmuje to cztery przypadki wymuszonego odwrócenia oraz osiem niedozwolonych konfiguracji planera. Nie należy dodawać tych dwunastu do dwudziestu dwóch jako kolejnych grup testów.
@@ -381,7 +391,8 @@ Sprawdzono powiązania binarium z obiema bibliotekami z `/opt/fullmag/package/li
 ### 15.2. Wynik obliczeń
 
 **Uwaga dotycząca G1.** Po sprawdzeniu liczby kroków wycofano część wniosku
-o pomiarze po pierwszym kroku FDM CPU. Szczegóły podano w punkcie 15.5.
+o pomiarze po pierwszym kroku FDM CPU. Przyczynę opisuje punkt 15.5.
+Poprawione wyniki G1 i kontrolę tłumienia zawiera punkt 15.6.
 
 | Próba | Zakres | Wynik |
 | --- | --- | --- |
@@ -476,3 +487,214 @@ próbka może legalnie poprzedzać stan końcowy. W etapie trwającym 2,5 kroku
 przy okresie zapisu wynoszącym dwa kroki oczekuje się ramek 0, 2 i 3 oraz
 próbek okresowych 0 i 2. Kryterium jednego kroku nie dotyczy minimalizacji
 statycznej już spełniającej warunki równowagi.
+
+### 15.6. Wynik przeliczenia po poprawce zegara
+
+Wyniki poniżej zastępują odrzuconą część G1 z punktu 15.2. Użyto źródeł
+`2e793619069e6a532d3a66bb08c67089619d9055`. Skrót SHA-256 migawki źródeł to
+`c4c96d1fd9cf5b8f1df4907ca757da85166dd077a7ebebefd9ef891b2ca67eb9`.
+Próby GPU wykonano na NVIDIA GeForce RTX 4080 SUPER (compute capability 8.9).
+Sprawdzono skróty programu i bibliotek obu solverów, wskazanie
+urządzenia oraz zgodność metadanych z pakietem. Oryginały zachowano.
+W końcowej serii każdą unikatową parę ProblemIR i czasu końcowego
+przeliczono raz. W 240 przypadkach uzyskano 116 zakończonych
+przebiegów czasowych, 116 statycznych i 8 wymaganych odrzuceń odwróconej
+deformacji. To 240 wyników przypisanych do 736 dawnych katalogów.
+Wyniki CPU i GPU porównano osobno dla FDM i FEM.
+
+W 220 archiwach odpowiadających 61 różnym wejściom potwierdzono
+błąd fizyczny lub czasowy. Podział obejmuje 100 brakujących kroków
+G1 na FDM CPU, 100 początkowych pól G1 na FDM CUDA, 12 statycznych
+pomiarów pola sześcianu, 3 pominięte kroki 0,5 fs, 2 utracone
+przesunięcia 40 fm, 1 przebieg ABL i 2 przypadki podziału kroku
+końcowego wskutek zaokrąglenia. Dwie kolejne, wcześniej przerwane
+próby mają teraz kompletne wyniki. W lokalnym katalogu przeliczeń
+`postimpact/priority.csv` przypisuje te 222 zapisy do 63 różnych
+wejść i zawiera ścieżki nowych wyników, skryptów i potwierdzeń wykonania.
+Wcześniejsza zerowa długość natywnych tablic Zarr dotyczyła 333 archiwów,
+w tym 112 z wymienionych 220. W 227 spośród 443 zakończonych archiwów
+dynamiki licznik akceptacji przewyższał o jeden numer ostatniego kroku,
+w tym w 206 z błędem czasu lub wyniku. Wszystkie przeliczone liczniki
+dynamiki zgadzają się z końcem tabeli i ostatnią ramką.
+Plik `postimpact/corrections.csv` zawiera 464 różne archiwa, w tym
+21 dodatkowych zapisów z błędnym licznikiem i 221 z błędem wymiaru
+tablicy. Wymiary i zgodność danych sprawdzono oddzielnie od porównania
+fizyki.
+
+**Dostęp do wyników.** Zbiór lokalny `magnetoelastic-recalc-20261215`
+zawiera `raport.mdx`, `raport.html`, wyszukiwarkę `wyniki.html`
+i skrypty analityczne. Z katalogu zbioru `python3 -B analysis/verify_archive.py`
+sprawdza integralność plików i cele dowiązań względem wykazu `SHA256SUMS`.
+Skrót SHA-256 samego wykazu wynosi
+`7566abf9d8c6dfe8d0ba0c1658eef1669315ddce774ec0fee4258d82c491a733`. Ponowne wyliczenie wskaźników wymaga też sąsiedniego
+archiwum odniesienia `magnetoelastic-audit-20261215`. Oba zbiory
+przechowywane są poza repozytorium.
+
+| Badanie | Wynik po przeliczeniu |
+| --- | --- |
+| [G1](../../examples/validation/magnetoelastic_g1_variational_fd.py) | Wszystkie 25 prób FDM CPU mają ramki 0 i 1, jedną akceptację i koniec w `10⁻²² s`. Porównano sześć pól po pierwszym kroku w 26 próbach kontrolnych z dłuższym horyzontem, wliczając jedno powtórzenie. Wszystkie 156 porównań dało zgodność bitową. |
+| Pole początkowe G1 | W 100 zapisach CUDA trzeba zastąpić początkowe `H_eff`, także gdy końcowe `m` pozostało takie samo. Po ustaleniu równowagi mechanicznej wymagane jest ponowne obliczenie pola. Maksymalna różnica względem CPU zmalała z około 3501 A/m do poniżej `4 × 10⁻⁹ A/m`. |
+| Pochodne energii | W 40 niezależnych porównaniach z różnicami skończonymi względne błędy pochodnych po `m` i `u` pozostały odpowiednio poniżej `1,5 × 10⁻¹⁰` i `5 × 10⁻¹³`. Porównanie pojedynczego przyrostu z prawą stroną LLG dało resztę poniżej `2 × 10⁻¹⁶` na składową. |
+| [Obciążenia](../../examples/validation/magnetoelastic_uniform_loads.py) | Dodatni znak naprężenia około 1,613 MPa daje 30 ppm, ujemny 10 ppm na wszystkich realizacjach. W dawnym FDM CUDA wartości były zamienione miejscami. |
+| Narzucone przesunięcie | Dla 40 fm na 40 nm FEM CPU i GPU dają `E_zz = 1,0000005 × 10⁻⁶` z miary Greena–Lagrange’a. Wcześniej oba solvery zwracały zero. |
+| [Fala w warstwie tłumiącej](../../examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py) | Iloraz energii po impulsie w FDM CPU zmienił się z `3,9047462 × 10⁻⁵` na `3,7141617 × 10⁻⁵`. Jest zgodny z CUDA z błędem względnym poniżej `2 × 10⁻¹¹`. Pomiar wykorzystuje ostatnią próbkę okresową. |
+| [Odbicie G3](../../examples/validation/magnetoelastic_g3_rayleigh_saw_and_thomsen.py) | Dla dwóch rodzajów warstwy absorbującej i trzech kątów maksimum amplitudy w paśmie 13,5–16,5 GHz nie przekroczyło `4,95 × 10⁻⁴`. Kryterium `10⁻³` dotyczy widma na 213 regularnych próbkach. Iloraz norm w dziedzinie czasu dla ABL pod kątem 0° wynosi `1,75 × 10⁻³` i ma charakter diagnostyczny. |
+
+**Siatka, praca i energia.** W [G2](../../examples/validation/magnetoelastic_g2_bilayer_ni_al_and_cantilever.py)
+profil przemieszczenia w Ni/Al sprawdzono w środkach komórek FDM
+i w węzłach planu FEM. W obu realizacjach FEM plan zawiera inną numerację
+niż siatka wejściowa. Po dopasowaniu współrzędnych zgadzały się wszystkie
+210 czworościanów oraz znaczniki i role 286 ścian. Maksymalny błąd
+przemieszczenia na czterech realizacjach wyniósł 7,149 × 10⁻²⁶ m.
+W [G10a](../../examples/validation/magnetoelastic_g10_shape_rotation.py)
+sprawdzono pracę przy dwóch orientacjach normalnej. Różnice względem
+zmian energii po zaburzeniu magnetyzacji i przemieszczenia wyniosły
+względnie najwyżej 5,4667 × 10⁻¹⁰ i 6,6724 × 10⁻¹³.
+W [G11c](../../examples/validation/magnetoelastic_g11_taylor_hood.py)
+maksymalny dryf sumy energii sprężystej, magnetoelastycznej i kinetycznej
+względem skali `B₁² V / (6 μ)` wyniósł 3,7334 × 10⁻⁷ w FDM (4,5 ps)
+i 8,6203 × 10⁻¹⁵ w FEM (100 ps). Czasy obserwacji były różne.
+
+**Statyczne pole sześcianu.** Dla jednorodnej magnetyzacji wzdłuż x,
+bez przyłożonego pola i anizotropii, w tych próbach niezerowy wkład
+do pola pochodzi od sprzężenia magnetoelastycznego. W 45 archiwach
+dla 12 wejść sprawdzono `max_h_eff` względem `abs(2 B₁ εₓₓ)/(μ₀ Mₛ)`.
+Wszystkie 12 dawnych zapisów CUDA w FDM miało zerową początkową wartość,
+a pięć również zerową wartość końcową. Cztery z tych samych zapisów
+miały odwróconą odpowiedź na zmianę znaku naprężenia. Po przeliczeniu
+maksymalna różnica początkowa względem wzoru była mniejsza niż
+`3 × 10⁻¹¹ A/m`.
+
+**Końcowy krok w próbie kosztu CUDA.** W próbach 4 i 8 kroków z punktu
+12.3 sprawdzono zmianę wyniku w dwukomórkowym modelu pręta. Dla
+jednoosiowego odkształcenia z wydłużeniem względnym `e` przyjęto
+`J = 1 + e`, naprężenie nominalne `P = [μe(2 + e) + λ ln J]/J`
+oraz połowę masy komórki na swobodnej powierzchni. Niezależny krok
+Verleta z dwoma półkrokami na końcu odtwarza stare wyniki. Różnica
+przemieszczeń względem żądanego kroku wynosiła odpowiednio 1,234%
+i 0,148% po podzieleniu maksymalnej różnicy przez większe maksimum
+modułu obu pól. Po poprawce dla 1, 2, 4 i 8 kroków błąd względem
+niepodzielonego schematu spadł poniżej `5 × 10⁻¹⁶` dla przemieszczeń
+i odkształceń. Jest to test wykonania ustalonego schematu.
+
+**Próby uzupełniające.** W 263 próbach granicznych otrzymano 238 stanów
+końcowych i 25 oczekiwanych odmów. We wszystkich 238 przebiegach
+czas ostatniej ramki odpowiada sumie chwili początkowej i czasu trwania
+w FP64. Zapis okresowy wypadał w 71 przypadkach przed końcem.
+W 54 przypadkach czas końcowy po odczycie z `scalars.csv`
+różnił się od czasu ramki najwyżej o dwie jednostki ostatniego miejsca.
+Format `{:.15e}` zachowuje 16 cyfr znaczących.
+We wszystkich 14 próbach rozdzielonych o jednostkę ostatniego miejsca przy
+1 ns dwa wpisy w CSV mają taki sam czas wyświetlany. Porównanie oparto na
+numerach kroków, `frames.json` i binarnej tabeli czasu. Potwierdzono też
+jeden krok `10⁻²⁹ s` w dwóch próbach oraz dodatnią resztę około `10⁻³² s`
+w siedmiu próbach. To kontrole zegara.
+
+W 11 przebiegach obejmujących 13 450 aktualizacji sprawdzono
+2499 próbek na regularnej siatce. Przed
+ustabilizowaniem zegara 983 próbki trafiały do innego kroku, po zmianie
+wszystkie trafiły do właściwego. Osobno sprawdzono granice impulsu,
+ostatni krok RK45 krótszy niż zwykłe minimum, odrzucenia prób adaptacyjnych,
+wznowienie z niezerowym początkiem i maski momentu spinowego.
+
+Szczególny przypadek obejmuje dwa przełączenia prądu w sąsiednich chwilach
+FP64. Wcześniej sześć par dawało połowę obrotu z obliczenia kontrolnego,
+a dwie próby CPU przerwano w trakcie nadrabiania terminów sprzed początku
+etapu. Wszystkie siedem par po zmianie zgadza się z rozwiązaniem dla prądu
+stałego. Oceniono `m_y` względnie, bo jego wartość bezwzględna jest bliska
+`3,42 × 10⁻¹⁶`. W takim teście porównuje się czasy binarne i indeks ramek.
+Ta próba sprawdza arytmetykę. Nie pozwala wyciągać wniosków o odpowiedzi
+materiału na tak krótki impuls. [Opis warunków na krawędzi](../physics/0960-spin-torque-sign-units-and-prescribed-sot.md)
+obejmuje też przypadki nierozstrzygalne.
+
+**Zakres potwierdzenia.** Zaliczono 228 kontroli w 12 seriach. Obejmują one
+G1, G2, G3, G4, G7, G8, G10, G11, G12.1 i G13.1–G13.3. Dla G1, G12.1
+i G13.3 porównano 220 odwołań z przeliczonymi danymi po sprawdzeniu
+wejścia i czasu. Dla pozostałych wymienionych serii uruchomiono 377 nowych
+obliczeń z wersjonowanych skryptów, w tym 193 na CPU i 184 na GPU.
+Są to nowe wykonania według definicji eksperymentów. Nie odnaleziono
+archiwów z historycznej kwalifikacji pozwalających porównać te serie
+próbka po próbce z tamtym raportem.
+W tej serii nie powtarzano G5, G6, G9, G12.2 ani G12.3.
+
+W G13 dla widm sprawdzano wykonanie właściwej
+metody i kompletność wyników. Odpowiedź harmoniczna nie ma akceptacji
+kroku czasowego. Obliczenie w dziedzinie czasu nadal wymaga potwierdzenia
+kroku i pracy wskazanego urządzenia.
+
+**Powiązanie widma z wejściem.** W pięciu parach G13.2 na tym samym
+urządzeniu z tą samą siatką częstotliwości poprzednia kontrola zaakceptowała
+każdą celową zamianę samych wyników lub całych par wejście–wynik. W końcowej
+serii rozpoznano 22 pary i odrzucono 44 takie zamiany.
+Skrót SHA-256 kanonicznego wejścia w metadanych obejmuje parametry materiału,
+geometrię, siatkę i warunki mechaniczne. Dla każdej pary sprawdza się też
+rolę górnej powierzchni. Przy odczycie widma modalnego FEM sprawdza się
+bieżącą generację, skróty jej plików oraz identyfikatory wykonania i etapu.
+
+W [G13](../../examples/validation/magnetoelastic_g13_v22_th_schoenberg_nl.py)
+sprawdzono bilans mocy i pasywność w 18 próbkach zespolonej podatności.
+Pełna kontrola relacji dyspersyjnych Kramersa–Kroniga wymaga szerszego widma.
+W niezależnym odczycie 48 par amplitud odbicia i transmisji z surowych
+przemieszczeń użyto rozkładu QR w bazie sinus i cosinus. Maksymalna różnica
+względem zapisu testu wyniosła 1,5721 × 10⁻¹⁵. Największy błąd względem modelu
+interfejsu Schoenberga wyniósł 0,0051576 przy limicie 0,02. Dla obu metod
+błąd zastąpienia warstwy o skończonej grubości takim interfejsem malał
+przy przejściu od 16 do 8 i 4 nm.
+
+W [G4](../../examples/validation/magnetoelastic_g4_turov_shavrov_gap.py)
+przesunięcie rezonansu wyznaczone z przyrostów fazy wyniosło około
+1,268222 MHz wobec 1,268224 MHz ze wzoru. W
+[G8](../../examples/validation/magnetoelastic_g8_four_lane_parity.py)
+sprawdzono 1, 2 i 4 procesy MPI. Wyniki dotyczą opisanych danych,
+wykonanych metod i jednego typu GPU. Nie kwalifikują wydania.
+
+**Tłumienie normalne G13.2d.** Sam warunek spadku energii o ponad
+5% nie wykrywał rozbieżności. W 1500 krokach CPU i CUDA oba przebiegi
+spełniały ten warunek, chociaż tłumienie prędkości względnej przypadało
+po różnych stronach pierwszego przyrostu od sił. Dwa kroki wstecznego
+Eulera o połowie długości pozostawiały błąd pierwszego rzędu. Wspólny
+[schemat](../physics/0710-fdm-magnetoelastic-small-strain.md) stosuje
+dokładny zanik prędkości względnej przez pół kroku przed całym krokiem
+Verleta i po nim, zachowując pęd pary w podkroku tłumienia. Test porównuje
+teraz energie i przemieszczenia na tej samej siatce czasu przy włączonym
+i wyłączonym tłumieniu.
+
+W kontroli niezależnej od implementacji porównano po 42 przebiegi z wersji
+`e236637e6ccdd59410846228d869eeb449825995` i z wersji wskazanej
+na początku punktu. Dla 24 par skróty wejść były identyczne.
+Dla pozostałych 18 DSL odtworzył metadane, kopie parametrów w grafie
+oraz nieużywaną wskazówkę siatki FEM. Zweryfikowano zgodność fizyki
+i pełnych planów elastodynamiki dla wszystkich 42 par.
+Dla interfejsu o `Dₙ = 3,987661 × 10⁶ Pa·s/m`
+przy kroku 81,25063 fs zmierzono maksimum różnicy energii CPU i CUDA
+podzielone przez maksimum przebiegu CPU. Wartość zmalała z `0,0042276`
+do `4,0029 × 10⁻¹³`. Na osiowym modelu dziewięciu stopni swobody użyto
+wykładnika macierzy dla odcinkami liniowego obciążenia. Z błędów
+przemieszczenia w 38 wspólnych chwilach dla czterech kroków czasu
+otrzymano rząd `0,97909–0,99885` przed zmianą i `1,9997–2,0016` po zmianie. Drugie
+całkowanie, metodą DOP853, objęło pracę obciążenia i straty na tłumiku.
+Największy względny błąd energii względem pracy pomniejszonej o straty zmalał
+z `0,00014921` do `2,3334 × 10⁻⁶` po ośmiokrotnym skróceniu kroku.
+To kontrola czasu na jednej siatce przestrzennej.
+
+**Poślizg styczny i siły powierzchniowe.** Lepkość Kelvina–Voigta
+wymaga zachowania poprzedniego skoku, nawet przy zerowym tłumieniu
+stycznym na samej granicy. Wyznaczenie pola w chwili zerowej nie może
+przesuwać tej historii. Dodatkowo referencyjny FDM CPU przy obciążeniu
+mieszanym dwukrotnie uwzględniał siłę styczną. Składowe x oraz y miały podwojoną
+amplitudę w pierwszej próbce, składowa normalna była prawidłowa. Po korekcie największy znormalizowany błąd względem
+odpowiedzi na osobne wymuszenia wyniósł `3,054 × 10⁻¹⁵`.
+W 33 dodatkowych kontrolach sprawdzono amplitudę po 14 krokach względem
+impulsu zadanego naprężeniem na odcinku liniowej rampy. Zsumowano
+przemieszczenia uśrednione w przekroju okresowym, gdy ruch przy
+zamocowaniu był jeszcze pomijalny. Największy błąd względny wyniósł `4,4409 × 10⁻¹⁶`. W próbach uwzględniono
+obie polaryzacje styczne oraz składową normalną. Użyto granicy zgodnej
+z osiami siatki i diagonalnych parametrów interfejsu. Lepki poślizg
+styczny nadal wykorzystuje krok niejawnego Eulera.
+
+Natywny FDM CPU HPC jawnie odmówił wykonania 11 prób bez magnesu.
+W osobnych próbach HPC zastosowano jednorodną magnetyzację w równowadze,
+`B₁ = B₂ = 0` i wyłączony obrót sieci. Sprawdzono niezmienność
+magnetyzacji w każdej zapisanej klatce oraz zgodność danych mechanicznych
+z próbami referencyjnymi i CUDA. Nie oznacza to obsługi modelu bez magnesu
+przez ścieżkę HPC.
