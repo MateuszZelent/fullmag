@@ -848,6 +848,11 @@ bool elasto_set_v22_c(
         h_ifaces.push_back(dst);
     }
 
+    if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC && ws->piezo.active &&
+        (any_gl || !h_ifaces.empty())) {
+        ctx.last_error = "fdm_gpu_quasistatic_piezo_v22_unsupported: CUDA quasistatic piezoelectricity requires small strain without slip interfaces";
+        return false;
+    }
     if (!any_gl && h_ifaces.empty()) {
         elasto_v22_free(ctx);
         return true;

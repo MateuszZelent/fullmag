@@ -3883,7 +3883,7 @@ impl NativeFdmBackend {
         })
     }
 
-    fn set_coupled_energy_stats(&self, stats: &mut StepStats) -> Result<(), RunError> {
+    pub(super) fn set_coupled_energy_stats(&self, stats: &mut StepStats) -> Result<(), RunError> {
         let (e_el, e_kin_el, e_mel, residual, _, _) = self.get_mech_scalars()?;
         let piezo = self.get_piezo_scalars()?;
         stats.e_el = e_el;
@@ -3919,6 +3919,29 @@ impl NativeFdmBackend {
             return Err(self.last_error_or("fullmag_fdm_backend_get_piezo_scalars_v1 failed"));
         }
         Ok(scalars)
+    }
+
+    /// Use the scalar sample for this trial, without another mechanical solve or transfer.
+    pub(crate) fn quasistatic_objective(&self, internal_j: f64) -> Result<f64, RunError> {
+        let mut potential_j = 0.0;
+        if self.has_elastodynamics {
+            let rc = unsafe {
+                ffi::fullmag_fdm_backend_last_quasistatic_load_potential_v1(
+                    self.handle,
+                    &mut potential_j,
+                )
+            };
+            if rc != ffi::FULLMAG_FDM_OK {
+                return Err(self.last_error_or("missing quasistatic load potential for CUDA trial"));
+            }
+        }
+        let objective_j = internal_j + potential_j;
+        if !objective_j.is_finite() {
+            return Err(RunError {
+                message: "nonfinite CUDA relaxation potential".to_string(),
+            });
+        }
+        Ok(objective_j)
     }
 
     pub(crate) fn get_mech_scalars(&self) -> Result<(f64, f64, f64, f64, f64, f64), RunError> {
@@ -7053,6 +7076,220 @@ mod tests {
                 assert_eq!((stats.step, stats.time), (0, 0.0));
             }
         }
+    }
+
+    fn quasistatic_cuda_cube(side: u32) -> FdmPlanIR {
+        use fullmag_ir::{
+            FdmMechanicalLayoutIR, FdmMechanicalModeIR, FdmMechanicalSolverKindIR,
+            MagnetostrictionLawIR,
+        };
+        let mut plan = make_masked_test_plan(false, ExecutionPrecision::Double);
+        plan.enable_exchange = true;
+        plan.external_field = None;
+        plan.active_mask = None;
+        plan.grid.cells = [side; 3];
+        let cells = (side as usize).pow(3);
+        plan.cell_size = [10e-9; 3];
+        plan.region_mask = vec![0; cells];
+        plan.initial_magnetization = vec![[1.0, 0.0, 0.0]; cells];
+        let mut mechanics =
+            crate::fdm::cpu::reference::coupled_clock_tests::coupled_test_elastodynamics();
+        mechanics.mode = FdmMechanicalModeIR::Quasistatic;
+        mechanics.layout = FdmMechanicalLayoutIR::Virieux3d;
+        mechanics.requested_linear_solver = FdmMechanicalSolverKindIR::DirectCudssMkl;
+        mechanics.resolved_linear_solver = FdmMechanicalSolverKindIR::DirectCudssMkl;
+        mechanics.mech_grid = plan.grid.clone();
+        mechanics.mech_cell_m = plan.cell_size;
+        mechanics.material_id_mask = vec![1; cells];
+        mechanics.materials_voigt_lab[0].magnetostriction_law = Some(MagnetostrictionLawIR::Cubic {
+            name: "test".into(),
+            b1: 0.0,
+            b2: 0.0,
+        });
+        plan.elastodynamics = Some(mechanics);
+        plan
+    }
+
+    #[test]
+    fn quasistatic_cuda_load_work_matches_twice_the_equilibrium_strain_energy() {
+        use fullmag_ir::{
+            AcousticDriveIR, MechanicalBoundaryConditionIR, MechanicalLoadIR,
+            ResolvedAcousticDrivePlanIR, ResolvedFdmMechanicalBcPlanIR,
+        };
+        if !single_layer_cuda_available() {
+            return;
+        }
+
+        // At Ku = f, f.u = 2 U_el. The traction on the four side walls
+        // exercises both shear closures, each sign and the shared corners.
+        for load in ["stress", "traction", "harmonic", "body"] {
+            // The body force case also exercises a multi-block work reduction.
+            let mut plan = quasistatic_cuda_cube(if load == "body" { 11 } else { 4 });
+            let mechanics = plan.elastodynamics.as_mut().unwrap();
+            let tau = 1.3e6;
+            let sigma = 0.5 * tau;
+            if load == "stress" {
+                mechanics.loads.push(MechanicalLoadIR::PrescribedStress {
+                    stress: [sigma, -sigma, 0.0, 0.0, 0.0, tau],
+                });
+            } else if load == "body" {
+                mechanics.loads.push(MechanicalLoadIR::BodyForce {
+                    f: [0.0, 0.0, 1e13],
+                });
+                mechanics
+                    .boundary_conditions
+                    .push(ResolvedFdmMechanicalBcPlanIR {
+                        object_id: Some("magnet".into()),
+                        surface: "z-".into(),
+                        bc: MechanicalBoundaryConditionIR::Clamped {
+                            surface: "z-".into(),
+                        },
+                    });
+                mechanics.free_component_count = 0;
+                mechanics.expected_rbm_nullspace_dim = 0;
+            } else {
+                for (wall, t) in [
+                    ("x-", [-sigma, -tau, 0.0]),
+                    ("x+", [sigma, tau, 0.0]),
+                    ("y-", [-tau, sigma, 0.0]),
+                    ("y+", [tau, -sigma, 0.0]),
+                ] {
+                    if load == "traction" {
+                        mechanics
+                            .boundary_conditions
+                            .push(ResolvedFdmMechanicalBcPlanIR {
+                                object_id: Some("magnet".into()),
+                                surface: wall.into(),
+                                bc: MechanicalBoundaryConditionIR::PrescribedTraction {
+                                    surface: wall.into(),
+                                    t,
+                                },
+                            });
+                    } else {
+                        mechanics.acoustic_drives.push(ResolvedAcousticDrivePlanIR {
+                            drive_id: wall.into(),
+                            object_id: "magnet".into(),
+                            geometry_name: "magnet".into(),
+                            drive: AcousticDriveIR::HarmonicSurfaceTraction {
+                                drive_id: wall.into(),
+                                object_id: "magnet".into(),
+                                surface: wall.into(),
+                                traction_phasor_pa: t.map(|value| [value, 0.0]),
+                            },
+                        });
+                    }
+                }
+            }
+
+            let mut backend = NativeFdmBackend::create(&plan).unwrap();
+            backend.solve_mech_quasistatic(0.0).unwrap();
+            let (stored, _, coupling, _, _, _) = backend.get_mech_scalars().unwrap();
+            let potential = backend.quasistatic_objective(stored).unwrap();
+            assert!(
+                stored > 0.0 && coupling.abs() < 1e-10 * stored,
+                "{load} {stored} {coupling}"
+            );
+            assert!(
+                (potential / stored + 1.0).abs() < 1e-7,
+                "{load} {potential} {stored}"
+            );
+            if load != "body" {
+                let exact = (40e-9_f64).powi(3) * (tau.powi(2) + sigma.powi(2)) / (2.0 * 0.65e9);
+                assert!(
+                    (stored / exact - 1.0).abs() < 1e-7,
+                    "{load} {stored} {exact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quasistatic_cuda_trial_uses_electric_enthalpy_and_separate_charge_work() {
+        use fullmag_ir::{
+            ElectricBoundaryConditionIR, ResolvedElectricBoundaryPlanIR,
+            ResolvedPiezoelectricMaterialPlanIR,
+        };
+        if !single_layer_cuda_available() {
+            return;
+        }
+        let mut plan = quasistatic_cuda_cube(4);
+        let mechanics = plan.elastodynamics.as_mut().unwrap();
+        mechanics.has_piezoelectricity = true;
+        let mut e = [[0.0; 6]; 3];
+        e[2][2] = 0.02;
+        mechanics.materials_voigt_lab[0].piezoelectric = Some(ResolvedPiezoelectricMaterialPlanIR {
+            e_voigt_lab_c_per_m2: e,
+            epsilon_s_lab_upper_f_per_m: [2e-10, 0.0, 0.0, 2e-10, 0.0, 2e-10],
+            epsilon_s_min_eigenvalue_f_per_m: 2e-10,
+            free_charge_density_c_per_m3: 0.0,
+        });
+        let electrode = |side: &str, bc| ResolvedElectricBoundaryPlanIR {
+            object_id: Some("magnet".into()),
+            material_id: Some(1),
+            electrode_index: None,
+            surface: side.into(),
+            bc,
+        };
+        mechanics.electric_bcs = vec![
+            electrode(
+                "z-",
+                ElectricBoundaryConditionIR::Grounded {
+                    surface: "z-".into(),
+                },
+            ),
+            electrode(
+                "z+",
+                ElectricBoundaryConditionIR::DirichletPotential {
+                    surface: "z+".into(),
+                    voltage_v: 0.04,
+                    voltage_phasor_v: None,
+                    envelope: None,
+                },
+            ),
+        ];
+        for rho in [0.0, 500.0, -500.0] {
+            plan.elastodynamics.as_mut().unwrap().materials_voigt_lab[0]
+                .piezoelectric
+                .as_mut()
+                .unwrap()
+                .free_charge_density_c_per_m3 = rho;
+            let mut backend = NativeFdmBackend::create(&plan).unwrap();
+            let mut packed = [0.0; SINGLE_LAYER_BB_SCALAR_COUNT];
+            backend
+                .single_layer_bb_op(SINGLE_LAYER_BB_OP_EVALUATE, 0.0, &mut packed)
+                .unwrap();
+            let objective = backend.quasistatic_objective(packed[6]).unwrap();
+            let (elastic, _, mel, _, _, _) = backend.get_mech_scalars().unwrap();
+            let piezo = backend.get_piezo_scalars().unwrap();
+            let phi = backend
+                .copy_mech_field_f64(ffi::FULLMAG_FDM_MECH_FIELD_PHI_E, 64)
+                .unwrap();
+            let scale = piezo.e_elec_j;
+            assert_eq!(piezo.piezo_active, 1);
+            assert!(scale > 0.0 && elastic > 0.0);
+            let coupling = piezo.h_piezo_j + scale - elastic;
+            assert!(
+                coupling.abs() > 1e-6 * scale,
+                "{coupling} {elastic} {scale}"
+            );
+            assert!((packed[6] - piezo.h_piezo_j - mel).abs() < 1e-8 * scale);
+            let source = rho * (10e-9_f64).powi(3) * phi.iter().sum::<f64>();
+            assert!((objective - packed[6] - source).abs() < 1e-8 * scale);
+            if rho != 0.0 {
+                assert!(source * rho > 0.0);
+            }
+        }
+        let mechanics = plan.elastodynamics.as_mut().unwrap();
+        mechanics.kinematics = fullmag_ir::ElasticKinematicsIR::GreenLagrange;
+        mechanics.materials_voigt_lab[0].kinematics = mechanics.kinematics;
+        let err = NativeFdmBackend::create(&plan)
+            .err()
+            .expect("unsupported joint solve");
+        assert!(
+            err.message.contains("quasistatic_piezo_v22_unsupported"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

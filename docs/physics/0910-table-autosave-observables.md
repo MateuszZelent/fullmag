@@ -713,6 +713,7 @@ kwalifikacji pełnego biegu na urządzeniu.
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_persists_averaged_components_from_accepted_direct_step` | Verify scalar magnetization values are taken from the accepted state. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_appends_on_simulation_time_cadence` | Verify initial sampling and coalesced physical-time cadence. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_appends_initial_periodic_and_final_accepted_steps` | Verify accepted-step initial, periodic, and terminal rows. |
+| `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `record_relaxation_state` | Emit the initial and accepted states and evaluate the loaded energy window in both CPU drivers. |
 | `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_coupled_single_grid_fdm_cpu` | Sample the coupled CPU equilibrium at step zero and the accepted iterates. |
 | `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs` | `execute_single_grid` | Sample mechanical and magnetic observables at the same accepted HPC step. |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `record_accepted_state` | Publish scalar data and due fields only after accepting the CUDA trial. |

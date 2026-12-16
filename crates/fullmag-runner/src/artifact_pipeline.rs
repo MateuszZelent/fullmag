@@ -422,7 +422,6 @@ pub(crate) struct ArtifactPipelineSender {
     diagnostics: Arc<ArtifactPipelineDiagnosticsState>,
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
     has_physical_time_stage_autosave_table: bool,
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
     accepted_step_fields: Arc<Vec<(String, u64)>>,
     #[cfg(feature = "fem-gpu")]
     accepted_step_table_every: Option<u64>,
@@ -449,16 +448,7 @@ impl ArtifactPipelineSender {
     }
 
     pub(crate) fn has_accepted_step_autosave_schedules(&self) -> bool {
-        let has_field_schedule = {
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
-            {
-                !self.accepted_step_fields.is_empty()
-            }
-            #[cfg(not(any(feature = "cuda", feature = "fem-native")))]
-            {
-                false
-            }
-        };
+        let has_field_schedule = !self.accepted_step_fields.is_empty();
         #[cfg(feature = "fem-gpu")]
         {
             has_field_schedule || self.accepted_step_table_every.is_some()
@@ -780,7 +770,6 @@ pub(crate) struct ArtifactPipeline {
     diagnostics: Arc<ArtifactPipelineDiagnosticsState>,
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
     has_physical_time_stage_autosave_table: bool,
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
     accepted_step_fields: Arc<Vec<(String, u64)>>,
     #[cfg(feature = "fem-gpu")]
     accepted_step_table_every: Option<u64>,
@@ -1007,7 +996,6 @@ impl ArtifactPipeline {
                 error
             ),
         })?;
-        #[cfg(any(feature = "cuda", feature = "fem-native"))]
         let accepted_step_fields = Arc::new(
             stage_autosave
                 .as_ref()
@@ -1066,7 +1054,6 @@ impl ArtifactPipeline {
             diagnostics,
             physics_execution_context,
             has_physical_time_stage_autosave_table,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_fields,
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every,
@@ -1089,7 +1076,6 @@ impl ArtifactPipeline {
             diagnostics: Arc::clone(&self.diagnostics),
             physics_execution_context: self.physics_execution_context.clone(),
             has_physical_time_stage_autosave_table: self.has_physical_time_stage_autosave_table,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_fields: Arc::clone(&self.accepted_step_fields),
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every: self.accepted_step_table_every,
@@ -1485,9 +1471,7 @@ pub(crate) struct ArtifactRecorder {
     pipeline: Option<ArtifactPipelineSender>,
     provenance: ExecutionProvenance,
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
     accepted_step_fields: Arc<Vec<(String, u64)>>,
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
     accepted_step_field_last_sample: std::collections::BTreeMap<String, u64>,
     #[cfg(feature = "fem-gpu")]
     accepted_step_table_every: Option<u64>,
@@ -1525,9 +1509,7 @@ impl ArtifactRecorder {
             pipeline: None,
             provenance,
             physics_execution_context: None,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_fields: Arc::new(Vec::new()),
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_field_last_sample: std::collections::BTreeMap::new(),
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every: None,
@@ -1538,7 +1520,6 @@ impl ArtifactRecorder {
         provenance: ExecutionProvenance,
         pipeline: ArtifactPipelineSender,
     ) -> Self {
-        #[cfg(any(feature = "cuda", feature = "fem-native"))]
         let accepted_step_fields = Arc::clone(&pipeline.accepted_step_fields);
         #[cfg(feature = "fem-gpu")]
         let accepted_step_table_every = pipeline.accepted_step_table_every;
@@ -1554,9 +1535,7 @@ impl ArtifactRecorder {
             pipeline: Some(pipeline),
             provenance,
             physics_execution_context,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_fields,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_field_last_sample: std::collections::BTreeMap::new(),
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every,
@@ -1568,7 +1547,6 @@ impl ArtifactRecorder {
         !self.accepted_step_fields.is_empty() && crate::fem::relax::llg_overdamped::uses_pure_damping(plan)
     }
 
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
     pub(crate) fn due_accepted_step_fields(
         &mut self,
         accepted_step: u64,
@@ -3577,7 +3555,83 @@ mod tests {
         assert_eq!(frames.frames[0].quantity_ids, ["m"]);
     }
 
-    #[cfg(any(feature = "cuda", feature = "fem-native"))]
+    #[test]
+    fn coupled_cpu_relaxation_samples_only_accepted_states_and_uses_loaded_plateau() {
+        use crate::fdm::cpu::elastodynamics_driver::record_relaxation_state;
+        use crate::relaxation::RelaxationEnergyPlateauWindow;
+        use fullmag_ir::{RelaxStopIR, RelaxationAlgorithmIR, RelaxationControlIR, StageStopReason};
+
+        let mut recorder = ArtifactRecorder::in_memory(ExecutionProvenance::default());
+        recorder.accepted_step_fields = Arc::new(vec![("m".into(), 2), ("u".into(), 3)]);
+        let control = RelaxationControlIR {
+            algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+            stop: RelaxStopIR {
+                torque_tolerance_apm: Some(1e-6),
+                energy_tolerance_j: Some(1e-26),
+                max_steps: Some(100),
+                max_relaxation_time_s: None,
+            },
+        };
+        let mut window = RelaxationEnergyPlateauWindow::default();
+        let mut steps = Vec::new();
+        for step in 0..=50 {
+            let stats = crate::types::StepStats {
+                step,
+                e_total: 1e-20 * step as f64,
+                max_torque_Apm: 10.0,
+                ..Default::default()
+            };
+            // Only the loaded energy plateaus. The initial observation is outside the window.
+            let (mut fields, completion) = record_relaxation_state(
+                &control,
+                &mut window,
+                &mut recorder,
+                &mut steps,
+                stats,
+                -1e-20,
+                ["m", "sigma"].into_iter(),
+            )
+            .unwrap();
+            let terminal = step == 50;
+            let mut expected = Vec::new();
+            if step % 2 == 0 || terminal {
+                expected.push("m");
+            }
+            if step == 0 || terminal {
+                expected.push("sigma");
+            }
+            if step % 3 == 0 || terminal {
+                expected.push("u");
+            }
+            fields.sort();
+            assert_eq!(fields, expected);
+            assert_eq!(steps.len(), step as usize + 1);
+            if terminal {
+                let reason = completion.expect("50 accepted samples");
+                assert!(reason.converged);
+                assert_eq!(reason.reason, Some(StageStopReason::Energy));
+                assert_eq!(reason.metric_value, Some(0.0));
+            } else {
+                assert!(completion.is_none());
+            }
+        }
+        let mut recorder = ArtifactRecorder::in_memory(ExecutionProvenance::default());
+        let mut steps = Vec::new();
+        let (fields, end) = record_relaxation_state(
+            &control,
+            &mut RelaxationEnergyPlateauWindow::default(),
+            &mut recorder,
+            &mut steps,
+            crate::types::StepStats::default(),
+            0.0,
+            ["m", "u"].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(fields, ["m", "u"]);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(end.unwrap().reason, Some(StageStopReason::Torque));
+    }
+
     #[test]
     fn accepted_step_field_policy_samples_step_zero_and_forces_one_terminal_sample() {
         let mut recorder = ArtifactRecorder::in_memory(ExecutionProvenance::default());
@@ -3996,7 +4050,6 @@ mod tests {
             diagnostics: Arc::new(ArtifactPipelineDiagnosticsState::default()),
             physics_execution_context: None,
             has_physical_time_stage_autosave_table: false,
-            #[cfg(any(feature = "cuda", feature = "fem-native"))]
             accepted_step_fields: Arc::new(Vec::new()),
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every: None,

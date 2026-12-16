@@ -876,6 +876,58 @@ fn record_coupled_field_snapshots(
     Ok(())
 }
 
+/// Publish an equilibrated initial or accepted state. Physical time is fixed
+/// here. Only the step schedules can request samples between the endpoints.
+pub(crate) fn record_relaxation_state<'a>(
+    control: &fullmag_ir::RelaxationControlIR,
+    window: &mut RelaxationEnergyPlateauWindow,
+    artifacts: &mut ArtifactRecorder,
+    steps: &mut Vec<StepStats>,
+    stats: StepStats,
+    objective_j: f64,
+    regular_fields: impl Iterator<Item = &'a str>,
+) -> Result<(Vec<String>, Option<StageCompletionIR>), RunError> {
+    let step = stats.step;
+    let torque = stats.max_torque_Apm;
+    if !objective_j.is_finite() || !torque.is_finite() {
+        return Err(RunError {
+            message: "nonfinite FDM relaxation potential or torque".into(),
+        });
+    }
+    let plateau = if step == 0 {
+        None
+    } else {
+        window.record(objective_j)
+    };
+    let converged = crate::relaxation::relaxation_stop_criteria_satisfied(control, plateau, torque);
+    let terminal = converged || step >= control.max_steps().unwrap_or(5_000);
+    let completion = terminal.then(|| {
+        resolve_stage_completion(
+            RunStatus::Completed,
+            Some(control),
+            RelaxationCompletionMetrics {
+                max_torque_apm: Some(torque),
+                torque_confirmed: converged,
+                accepted_energy_plateau_range_j: plateau,
+                steps: step,
+                relaxation_time_s: None,
+                numerical_stagnation: false,
+            },
+        )
+    });
+    let mut names = artifacts.due_accepted_step_fields(step, terminal);
+    if step == 0 || terminal {
+        for name in regular_fields {
+            if !names.iter().any(|entry| entry == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    artifacts.record_scalar(&stats)?;
+    steps.push(stats);
+    Ok((names, completion))
+}
+
 /// Execute a single-grid FDM CPU run with active bidirectional `FdmElastodynamicsPlanIR`
 /// (`Quasistatic`, `VerletSubcycled`, `ImexZHevi`, or `ImplicitHht`).
 #[allow(clippy::too_many_arguments)]
@@ -929,8 +981,8 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     let mut last_dt = 0.0_f64;
     let mut last_piezo_scalars: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0);
 
-    // Mandatory initial quasistatic equilibrium solve at t = start_time when mode == Quasistatic!
-    if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
+    // Direct minimization solves the initial equilibrium in its first evaluation.
+    if !is_direct_minimization && elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
         let mut m_mech = Vec::new();
         mapping.map_aos_to_mech(&mech_engine.grid, &m, &mut m_mech);
         mech_engine
@@ -943,11 +995,9 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     let completion: StageCompletionIR;
 
     if is_direct_minimization {
-        // Coupled Quasistatic Barzilai-Borwein / Nonlinear CG minimizing
-        // E_red(m) = E_mag(m) + U_el(u*(m)) + U_mel(m, u*(m)) via Danskin's theorem!
+        // Minimize the equilibrated potential (internal energy minus external
+        // work). The conjugate magnetic gradient uses the equilibrated strain.
         let control = plan.relaxation.as_ref().expect("checked direct minimization");
-        let max_steps = control.max_steps().unwrap_or(5_000);
-        let torque_threshold = control.torque_tolerance_apm().unwrap_or(1.0e-3);
         let wall_start = Instant::now();
 
         let eval_red = |m_eval: &[Vector3],
@@ -963,14 +1013,13 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 })?;
             let (obs, _, mech_e) =
                 eval_coupled_fields_and_energies(&problem, ws_in, eng, mst, &mapping, m_eval, start_time)?;
-            let e_red = obs.total_energy_joules
-                + if elasto_plan.has_piezoelectricity {
-                    mech_e.h_piezo
-                } else {
-                    mech_e.e_el
-                }
-                + mech_e.e_mel;
-            let h_eff = obs.effective_field.clone();
+            let e_red = super::quasistatic_objective::reduced_quasistatic_energy(
+                obs.total_energy_joules,
+                mech_e,
+                elasto_plan.has_piezoelectricity,
+                eng.scratch.static_load_potential_j,
+            );
+                        let h_eff = obs.effective_field.clone();
             Ok((e_red, h_eff, obs, mech_e))
         };
 
@@ -1001,9 +1050,47 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         // Initial descent direction d_0 = -g_0 (for both PG-BB and Riemannian Polak-Ribiere+ NCG).
         let mut d_cur: Vec<Vector3> = g_cur.iter().map(|g| [-g[0], -g[1], -g[2]]).collect();
         let mut step_size = 1.0 / (obs_cur.max_effective_field_amplitude.max(1.0));
-        let mut converged = obs_cur.max_torque_Apm <= torque_threshold;
+        let mut energy_window = RelaxationEnergyPlateauWindow::default();
+        loop {
+            let stats = build_coupled_step_stats(
+                step_count,
+                state.time_seconds,
+                0.0,
+                wall_start.elapsed().as_nanos() as u64,
+                &problem,
+                &m,
+                &obs_cur,
+                mech_cur,
+                elasto_plan.has_piezoelectricity,
+                0.0,
+            );
+            let (due, end) = record_relaxation_state(
+                control,
+                &mut energy_window,
+                &mut artifacts,
+                &mut steps,
+                stats,
+                e_cur,
+                field_schedules.iter().map(|s| s.name.as_str()),
+            )?;
+            record_coupled_field_snapshots(
+                &due,
+                &problem,
+                &mut ws,
+                &mut mech_engine,
+                &mech_state,
+                &mapping,
+                &m,
+                step_count,
+                state.time_seconds,
+                0.0,
+                &mut artifacts,
+            )?;
+            if let Some(done) = end {
+                completion = done;
+                break;
+            }
 
-        while !converged && step_count < max_steps {
             let mut accepted = false;
             let mut alpha = step_size;
             let mut m_trial = vec![[0.0; 3]; m.len()];
@@ -1029,9 +1116,12 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                     })
                     .sum();
             }
-            if dir_deriv.abs() <= 1.0e-300 {
-                converged = true;
-                break;
+            if !dir_deriv.is_finite() || dir_deriv >= -1.0e-300 {
+                return Err(RunError {
+                    message: format!(
+                        "coupled FDM relaxation has no descent direction at step {step_count} before meeting its stop criteria"
+                    ),
+                });
             }
             for _bt in 0..25 {
                 for i in 0..m.len() {
@@ -1054,7 +1144,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 let mut trial_mech = mech_state.clone();
                 let (e_trial, h_trial, obs_trial, mech_trial) =
                     eval_red(&m_trial, &mut ws, &mut mech_engine, &mut trial_mech)?;
-                if e_trial <= e_cur + 1.0e-4 * alpha * dir_deriv + 1.0e-14 * e_cur.abs().max(1.0e-30) {
+                if super::quasistatic_objective::armijo_accepts(e_cur, e_trial, alpha, dir_deriv) {
                     let g_trial = tangent_grad(&m_trial, &h_trial);
                     // Update step size & next search direction according to algorithm:
                     if use_nonlinear_cg {
@@ -1125,63 +1215,24 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 }
                 alpha *= 0.5;
             }
-            if !accepted || obs_cur.max_torque_Apm <= torque_threshold {
-                converged = obs_cur.max_torque_Apm <= torque_threshold;
-                break;
+            if !accepted {
+                return Err(RunError {
+                    message: format!(
+                        "coupled FDM {:?} failed Armijo line search after 25 trials at step {step_count}, potential {e_cur:e} J",
+                        control.algorithm
+                    ),
+                });
             }
         }
 
         state.set_magnetization(m.clone()).map_err(|e| RunError {
             message: format!("updating relaxed magnetization: {e}"),
         })?;
-        let wall_ns = wall_start.elapsed().as_nanos() as u64;
         last_piezo_scalars = (
             mech_cur.e_elec,
             mech_cur.h_piezo,
             mech_cur.gauss_residual_norm,
             mech_cur.max_abs_phi_e_v,
-        );
-        let final_stats = build_coupled_step_stats(
-            step_count,
-            state.time_seconds,
-            0.0,
-            wall_ns,
-            &problem,
-            &m,
-            &obs_cur,
-            mech_cur,
-            elasto_plan.has_piezoelectricity,
-            0.0,
-        );
-        artifacts.record_scalar(&final_stats)?;
-        steps.push(final_stats);
-
-        let all_requested: Vec<String> = field_schedules.iter().map(|s| s.name.clone()).collect();
-        record_coupled_field_snapshots(
-            &all_requested,
-            &problem,
-            &mut ws,
-            &mut mech_engine,
-            &mech_state,
-            &mapping,
-            &m,
-            step_count,
-            state.time_seconds,
-            0.0,
-            &mut artifacts,
-        )?;
-
-        completion = resolve_stage_completion(
-            RunStatus::Completed,
-            plan.relaxation.as_ref(),
-            RelaxationCompletionMetrics {
-                max_torque_apm: Some(obs_cur.max_torque_Apm),
-                torque_confirmed: converged,
-                accepted_energy_plateau_range_j: None,
-                steps: step_count,
-                relaxation_time_s: None,
-                numerical_stagnation: false,
-            },
         );
     } else {
         // Time-domain coupled execution (Heun, RK4, RK23, RK45/DP45+Hermite, ABM3)

@@ -1604,8 +1604,10 @@ bool run_single_layer_bb_typed(
         if (!elastodynamics::elasto_get_scalars(ctx, e_el, e_kin, e_mel, res, max_u, max_eps)) {
             return false;
         }
-        /* Danskin reduced functional energy contribution: U_el(u*(m)) + U_mel(m, u*(m))! */
-        out[6] = e_mel + e_el;
+        /* Stored energy only. The minimizer obtains -W_stat from the same scalar sample. */
+        const auto &ws = *ctx.elasto_ws;
+        const bool coupled = ws.piezo.active && ws.mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC;
+        out[6] = e_mel + (coupled ? ws.piezo.last_h_piezo_j : e_el);
     }
     fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_REDUCTION);
     fullmag_fdm_record_control_scalar_d2h(ctx, copy_bytes);

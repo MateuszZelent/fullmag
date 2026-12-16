@@ -97,6 +97,7 @@ extern int elasto_get_mech_checkpoint_v1_struct(
 extern int elasto_set_mech_checkpoint_v1_struct(
     Context &ctx,
     const fullmag_fdm_mech_checkpoint_v1 *ckpt);
+extern bool elasto_last_load_potential(const Context &ctx, double &potential_j);
 extern bool elasto_get_scalars(
     Context &ctx,
     double &e_el,
@@ -6549,6 +6550,24 @@ int fullmag_fdm_set_mech_checkpoint_v1(
 #endif
 }
 
+int fullmag_fdm_backend_last_quasistatic_load_potential_v1(
+    const fullmag_fdm_backend *handle,
+    double *out_load_potential_j)
+{
+    if (!handle || !out_load_potential_j) return FULLMAG_FDM_ERR_INVALID;
+#if FULLMAG_HAS_CUDA
+    const auto *ctx = reinterpret_cast<const Context *>(handle);
+    double value = 0.0;
+    if (!elastodynamics::elasto_last_load_potential(*ctx, value) || !std::isfinite(value)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    *out_load_potential_j = value;
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
 int fullmag_fdm_backend_get_mech_scalars_v1(
     const fullmag_fdm_backend *handle,
     double *out_e_el,
@@ -7121,6 +7140,16 @@ int fullmag_fdm_cpu_hpc_snapshot_restore_v1(
     if (handle == nullptr || !handle->ws.has_snapshot) return FULLMAG_FDM_ERR_INVALID;
     fullmag::fdm::cpu::cpu_hpc_snapshot_restore(handle->ws, handle->ws.snapshot_slot);
     return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_cpu_hpc_quasistatic_load_potential_j_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle, double *out_load_potential_j)
+{
+    if (!handle || !out_load_potential_j) return FULLMAG_FDM_ERR_INVALID;
+    return fullmag::fdm::cpu::cpu_hpc_quasistatic_load_potential_j(
+               handle->ws, *out_load_potential_j)
+        ? FULLMAG_FDM_OK
+        : FULLMAG_FDM_ERR_INVALID;
 }
 
 int fullmag_fdm_cpu_hpc_copy_mech_field_f64_v1(

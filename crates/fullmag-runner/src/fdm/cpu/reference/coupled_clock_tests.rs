@@ -647,6 +647,98 @@ fn coupled_fdm_cpu_steps_and_saves_when_horizon_equals_dt_below_old_tolerance() 
 }
 
 #[test]
+fn coupled_fdm_loaded_relaxation_publishes_initial_and_accepted_fields_on_cpu() {
+    use fullmag_ir::{MechanicalLoadIR, RelaxStopIR, RelaxationAlgorithmIR, RelaxationControlIR};
+    // This tilt makes the first descent step increase stored energy but
+    // decrease the reduced potential. See the 40 nm test case in note 0710.
+    let mut plan = coupled_test_plan(1e-14);
+    plan.cell_size = [10e-9; 3];
+    plan.grid.cells = [4; 3];
+    plan.region_mask = vec![0; 64];
+    plan.initial_magnetization = vec![[0.96, 0.28, 0.0]; 64];
+    plan.material.saturation_magnetisation = 140e3;
+    plan.material.exchange_stiffness = 3.7e-12;
+    plan.external_field = None;
+    let mechanics = plan.elastodynamics.as_mut().unwrap();
+    mechanics.mode = FdmMechanicalModeIR::Quasistatic;
+    mechanics.layout = FdmMechanicalLayoutIR::Virieux3d;
+    mechanics.requested_linear_solver = FdmMechanicalSolverKindIR::DirectCudssMkl;
+    mechanics.resolved_linear_solver = FdmMechanicalSolverKindIR::DirectCudssMkl;
+    mechanics.mech_grid = plan.grid.clone();
+    mechanics.mech_cell_m = plan.cell_size;
+    mechanics.material_id_mask = vec![1; 64];
+    mechanics.picard_tolerance = Some(1e-14);
+    let mat = &mut mechanics.materials_voigt_lab[0];
+    mat.density_kg_m3 = 5170.0;
+    mat.stiffness_voigt_lab_upper_pa = [
+        269e9, 107.7e9, 107.7e9, 0.0, 0.0, 0.0, 269e9, 107.7e9, 0.0, 0.0, 0.0, 269e9, 0.0, 0.0,
+        0.0, 76.4e9, 0.0, 0.0, 76.4e9, 0.0, 76.4e9,
+    ];
+    mat.stiffness_min_eigenvalue_pa = 76.4e9;
+    mat.kelvin_mandel_stiffness_norm_pa = 484.4e9;
+    mat.magnetostriction_law = Some(MagnetostrictionLawIR::Cubic {
+        name: "tilted".into(),
+        b1: -4.839e6,
+        b2: -3.438e6,
+    });
+    mechanics.loads = vec![MechanicalLoadIR::PrescribedStress {
+        stress: [-1.613e6, 0.8065e6, 0.8065e6, 0.0, 0.0, 0.0],
+    }];
+    let outputs = ["m", "u", "eps", "sigma"].map(|name| OutputIR::Field {
+        name: name.into(),
+        every_seconds: 1e-12,
+    });
+    for algorithm in [
+        RelaxationAlgorithmIR::ProjectedGradientBb,
+        RelaxationAlgorithmIR::NonlinearCg,
+    ] {
+        plan.relaxation = Some(RelaxationControlIR {
+            algorithm,
+            stop: RelaxStopIR {
+                torque_tolerance_apm: Some(1e-12),
+                energy_tolerance_j: None,
+                max_steps: Some(1),
+                max_relaxation_time_s: None,
+            },
+        });
+        let check = |run: crate::types::ExecutedRun| {
+            let steps = &run.result.steps;
+            assert_eq!(steps.iter().map(|s| s.step).collect::<Vec<_>>(), [0, 1]);
+            assert_eq!(steps[0].time, steps[1].time);
+            assert!((steps[0].max_torque_Apm - 47.06929876189744).abs() < 1e-5);
+            assert!((steps[1].mx - 0.9299115063759766).abs() < 1e-7);
+            let delta = (steps[1].e_total - steps[0].e_total) / (40e-9_f64).powi(3);
+            assert!(
+                (delta - 3.0323233738506623).abs() < 1e-5,
+                "stored energy change {delta} J/m^3"
+            );
+            for field in ["m", "u", "eps", "sigma"] {
+                let sampled = run
+                    .field_snapshots
+                    .iter()
+                    .filter(|s| s.name == field)
+                    .map(|s| s.step)
+                    .collect::<Vec<_>>();
+                assert_eq!(sampled, [0, 1], "{field}");
+            }
+        };
+        check(execute_reference_fdm(&plan, f64::INFINITY, &outputs, None, None).unwrap());
+        #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+        check(
+            crate::fdm::cpu::native_hpc::execute_native_hpc_fdm(
+                &plan,
+                f64::INFINITY,
+                &outputs,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+}
+
+#[test]
 fn coupled_fdm_cpu_unbounded_relaxation_respects_the_step_limit() {
     let mut plan = coupled_test_plan(1e-22);
     plan.relaxation = Some(fullmag_ir::RelaxationControlIR {

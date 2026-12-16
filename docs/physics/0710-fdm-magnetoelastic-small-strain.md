@@ -306,7 +306,7 @@ in the accepted-energy stopping window.
 ```{math}
 :label: eq-fdm-loaded-relaxation
 \begin{aligned}
- \Phi(m)&=E_{\mathrm{int}}(m,u^*)-W_{\mathrm{stat}}(u^*),\\
+ \Phi(m)&=E_{\mathrm{int}}(m,u^*)-W_{\mathrm{stat}}(u^*)+W_{\mathrm{charge}}(\phi^*),\\
  W_{\mathrm{stat}}(u)&=\sum_{c} V_c\,\mathbf{T}_c^{\mathsf T}\mathbf{e}_c(u)
              +\sum_{f}F_f\,u_f+\sum_{g}Q_g\,q_g.
 \end{aligned}
@@ -319,7 +319,7 @@ where $E_{\mathrm{coup}}=-\int E_i e_{ij}\epsilon_j\,dV$ and
 $E_{\mathrm{elec}}=\tfrac12\int E_i\kappa^S_{ij}E_j\,dV$. This is the
 [stress-charge convention, Eq. 24](https://batra.me.vt.edu/content/dam/batra_me_vt_edu/publications/ieee2005%281079-1093%29.pdf#page=4).
 For prescribed volume charge and floating-electrode charge add
-$\sum_c \rho_{f,c} V_c \phi_c + \sum_b Q_b \phi_b$ to the potential
+$W_{\mathrm{charge}}=\sum_c \rho_{f,c} V_c \phi_c + \sum_b Q_b \phi_b$ to the potential
 used for minimization, with the same positive source sign as the right
 hand side of the discrete Gauss equation. This follows by varying
 $H_{\mathrm{piezo}}$ with respect to the free potential degrees of freedom.
@@ -330,9 +330,10 @@ charge. Keep charge work separate from the reported enthalpy.
 Check the resident trial subtotal against $E_{\mathrm{mel}}+H_{\mathrm{piezo}}$
 with nonzero piezoelectric coupling and a prescribed voltage. In a charged
 case compare the additional potential against the sum over the actual
-electric degrees of freedom. The CUDA finite-strain and slip-interface
+electric degrees of freedom. The FDM finite-strain and slip-interface
 kernels do not solve the coupled Gauss equation. Reject simultaneous
-quasistatic piezoelectricity and those kernels explicitly.
+quasistatic piezoelectricity and those kernels before solving, on all
+three FDM paths.
 
 `E_total` keeps its energy-balance convention. It excludes the
 work of the static mechanical loading. The stress vector contains tensor
@@ -348,6 +349,14 @@ same edge areas and neighboring degrees of freedom as in the force
 operator. The face force on a split coordinate and the force on its
 partner are conjugate to the two displacements separately. If a force
 is distributed equally, it acts on their arithmetic mean.
+
+In the four-grid Lebedev discretization on the reference CPU, evaluate
+stress work on the same stress nodes as the internal energy. Use each
+node's volume, the recovered strain after free-surface elimination and
+the mean signed drive stress of its incident cells. A uniform prescribed
+stress is subtracted at each node. Contract the assembled body forces
+with the free displacements on all four grids. Check the derivative of
+the resulting potential against the nodal force in a perturbed state.
 
 For an interior face on a Schoenberg interface, let $f$ be the normal
 component of the body force density in N/m³. The two half cells have
@@ -538,6 +547,7 @@ e_{\text{el},c} = \frac{1}{2}\boldsymbol{\varepsilon}_{V,c}^{\mathsf{T}}\mathbf{
 | $\Delta t_{\text{IMEX-}z}^{\text{hyp}}$ | horizontal hyperbolic CFL limit for IMEX-$z$ | $\mathrm{s}$ |
 | $\Phi$ | Reduced potential for a trial at fixed external loads | $\mathrm{J}$ |
 | $W_{\mathrm{stat}}$ | Work of prescribed stress and static forces | $\mathrm{J}$ |
+| $W_{\mathrm{charge}}$ | Prescribed charge times equilibrium electric potential | $\mathrm{J}$ |
 | $\mathbf{T}_c$ | Prescribed tensor stress in Voigt order | $\mathrm{Pa}$ |
 | $\mathbf{e}_c$ | Work-conjugate strain with engineering shears | $1$ |
 | $q_g$ | Eliminated boundary shear or displacement gradient | $1$ |
@@ -1234,6 +1244,15 @@ A requested multigrid quasistatic solve on this CPU implementation is rejected.
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `AdeCfsPmlEngine` | Displacement-form `ADE-CFS-PML`, per-object `SpongeAbl`, IDT/Thomsen/Harmonic acoustic drives, and FDT Langevin thermal bath (FDM CPU). | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/mod.rs` | `FdmCpuElastodynamicsEngine` | Reference Rust FDM CPU elastodynamics engine facade supporting single-grid and `VolumeWeightedTransfer` multilayer execution. | `implemented` |
 | `backends/fdm/gpu/cuda/elastodynamics/workspace.cu` | `elasto_bind_workspace` | Setup-only CUDA `ElastodynamicsDeviceWorkspace` allocation with 128-byte guard bands, exact partial-fill multilayer Push/Pull maps, `H_mel`/energy kernels, non-mutating observable readback, and checkpoint serialization (FDM GPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs` | `static_load_potential_j` | Contract the signed stress, free face forces and ghost tractions with their work coordinates. | `source` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/lebedev4.rs` | `evaluate_with_load_potential` | Evaluate the work of stress and body force on all four grids. | `source` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/piezo.rs` | `solve_for_strain` | Accumulate charge work using the Gauss degrees of freedom. | `source` |
+| `backends/fdm/cpu/elastodynamics/cpu_hpc_workspace.cpp` | `cpu_hpc_quasistatic_load_potential_j` | Evaluate signed mechanical and charge loading for the current HPC equilibrium. | `source` |
+| `backends/fdm/gpu/cuda/elastodynamics/workspace.cu` | `reduce_quasistatic_load_potential` | Reduce force, stress and charge work directly on the GPU. | `source` |
+| `backends/fdm/api/c_api.cpp` | `fullmag_fdm_backend_last_quasistatic_load_potential_v1` | Read the matching CUDA trial potential without another device transfer. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `quasistatic_objective` | Form the loaded objective separately from stored energy. | `source` |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/native.rs` | `quasistatic_cuda_trial_uses_electric_enthalpy_and_separate_charge_work` | Compare the resident subtotal with the measured enthalpy and charge work. | `source` |
+| `crates/fullmag-runner/src/fdm/cpu/reference/coupled_clock_tests.rs` | `coupled_fdm_loaded_relaxation_publishes_initial_and_accepted_fields_on_cpu` | Exercise both CPU line searches when the internal energy rises. | `source` |
 | `backends/fdm/gpu/cuda/elastodynamics/workspace.cu` | `elasto_get_scalars` | Signed static virtual work on CUDA with the same strains and face loads as the residual. |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `evaluate_resident_bb` | Loaded trial and accepted energies for PG-BB and nonlinear CG, preserving internal energy in the output. |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/multilayer_bb_resident.rs` | `evaluate` | One global load potential for multilayer PG-BB. |

@@ -4303,6 +4303,7 @@ pub fn eval_v22_h_mel_and_energies(
     scratch: &mut ForceEvalScratch,
     mut h_mel_mech_out: Option<&mut Vec<[f64; 3]>>,
     mut layer_h_out: Option<&mut [&mut [[f64; 3]]]>,
+    compute_load_potential: bool,
 ) -> Result<MechanicalEnergySummary, EngineError> {
     let nc = grid.cell_count();
     let ng = grid.ghost_edges.len();
@@ -4345,6 +4346,20 @@ pub fn eval_v22_h_mel_and_energies(
     state.v22.last_interface_energy_j = ev.e_if;
     state.v22.min_deformation_jacobian = ev.min_jacobian;
     state.v22.max_green_lagrange_strain = ev.max_gl_strain;
+    scratch.static_load_potential_j = if compute_load_potential {
+        let dynamic_ghost = dyn_tr_opt.map(|g| (g.t_p_on_q.as_slice(), g.t_q_on_p.as_slice()));
+        grid.static_load_potential_j(
+            state,
+            &cache.e_voigt,
+            mag_src,
+            cell_drv_opt,
+            dynamic_ghost,
+            drives.face_load_potential_j(grid, t_s, &state.ux, &state.uy, &state.uz)?,
+            true,
+        )
+    } else {
+        0.0
+    };
     let e_kin_el = compute_v22_kinetic_energy(grid, state);
 
     Ok(MechanicalEnergySummary {

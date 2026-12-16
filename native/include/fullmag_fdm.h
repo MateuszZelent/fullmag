@@ -2363,6 +2363,8 @@ int fullmag_fdm_multilayer_snapshot_scalars_v2(
 /** Resident single-layer PG-BB scalar/vector operation (FP64 and FP32).
  * Packed output holds FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR_COUNT_V1 (22) doubles:
  *   [0..6]   e_ex, e_demag, e_ext, e_ani_uniaxial, e_ani_cubic, e_dmi, e_mel
+ *            With mechanics, [6] includes elastic energy (electric enthalpy
+ *            for quasistatic piezoelectricity) but excludes external loads.
  *   [7..10]  max_torque, max_h_eff, max_h_demag, max_grad
  *   [11..14] m_sum_x, m_sum_y, m_sum_z, m_weight_sum
  *   [15..19] weighted_g_norm_sq, chord_increment, s_dot_s, s_dot_y, y_dot_y
@@ -3460,6 +3462,13 @@ int fullmag_fdm_context_bind_elastodynamics_ext_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_elastodynamics_desc_v1 *desc,
     const fullmag_fdm_elastodynamics_ext_desc_v1 *ext);
+/* Signed load potential (-W_stat plus prescribed charge work, J) from the last successful mechanical
+ * scalar evaluation, including a resident single-layer BB evaluation.
+ * Returns zero outside quasistatic mechanics. This getter does not evaluate
+ * a new state. The scalar vector and reported internal energies are unchanged. */
+int fullmag_fdm_backend_last_quasistatic_load_potential_v1(
+    const fullmag_fdm_backend *handle,
+    double *out_load_potential_j);
 int fullmag_fdm_backend_get_mech_scalars_v1(
     const fullmag_fdm_backend *handle,
     double *out_e_el,
@@ -3542,6 +3551,8 @@ int fullmag_fdm_cpu_hpc_snapshot_save_v1(
     fullmag_fdm_cpu_hpc_backend *handle);
 int fullmag_fdm_cpu_hpc_snapshot_restore_v1(
     fullmag_fdm_cpu_hpc_backend *handle);
+int fullmag_fdm_cpu_hpc_quasistatic_load_potential_j_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle, double *out_load_potential_j);
 int fullmag_fdm_cpu_hpc_copy_mech_field_f64_v1(
     const fullmag_fdm_cpu_hpc_backend *handle,
     uint32_t field_id,

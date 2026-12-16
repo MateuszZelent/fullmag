@@ -95,6 +95,7 @@ struct ResidentSingleLayerBbEval {
     e_ani_cubic: f64,
     e_dmi_aggregate: f64,
     e_total: f64,
+    objective_j: f64,
     max_torque_apm: f64,
     max_h_eff: f64,
     max_h_demag: f64,
@@ -226,8 +227,9 @@ fn evaluate_resident_bb(
     let e_ani_uniaxial = packed[3];
     let e_ani_cubic = packed[4];
     let e_dmi_aggregate = packed[5];
-    let e_mel = packed[6];
-    let e_total = e_ex + e_demag + e_ext + e_ani_uniaxial + e_ani_cubic + e_dmi_aggregate + e_mel;
+    let coupled_energy = packed[6];
+    let e_total =
+        e_ex + e_demag + e_ext + e_ani_uniaxial + e_ani_cubic + e_dmi_aggregate + coupled_energy;
     let weight_sum = packed[14];
     let (mx, my, mz) = if weight_sum.is_finite() && weight_sum > 0.0 {
         (
@@ -246,6 +248,7 @@ fn evaluate_resident_bb(
         e_ani_cubic,
         e_dmi_aggregate,
         e_total,
+        objective_j: backend.quasistatic_objective(e_total)?,
         max_torque_apm: packed[7],
         max_h_eff: packed[8],
         max_h_demag: packed[9],
@@ -296,7 +299,7 @@ fn build_resident_step_stats(
     energy_evaluations: u32,
     scalar_d2h_bytes: u64,
     scalar_host_syncs: u64,
-) -> StepStats {
+) -> Result<StepStats, RunError> {
     let (e_dmi, e_rotated_dmi) = backend.split_dmi_energy_components(eval.e_dmi_aggregate);
     let mut stats = StepStats {
         step: accepted_step,
@@ -329,19 +332,7 @@ fn build_resident_step_stats(
         ..StepStats::default()
     };
     if backend.has_elastodynamics() {
-        if let Ok((e_el, e_kin_el, e_mel, res, _, _)) = backend.get_mech_scalars() {
-            stats.e_el = e_el;
-            stats.e_kin_el = e_kin_el;
-            stats.e_mel = e_mel;
-            stats.elastic_residual_norm = res;
-        }
-        if let Ok(pz) = backend.get_piezo_scalars() {
-            if pz.piezo_active != 0 {
-                stats.e_elec = pz.e_elec_j;
-                stats.h_piezo = pz.h_piezo_j;
-                stats.gauss_residual_norm = pz.gauss_residual_norm;
-            }
-        }
+        backend.set_coupled_energy_stats(&mut stats)?;
     }
     ensure_single_object_scalars(&mut stats, "free");
     let evaluation_counts = snapshot_trial_evaluation_counts(energy_evaluations);
@@ -367,7 +358,7 @@ fn build_resident_step_stats(
         f64::from(evaluation_counts.rhs),
     );
     scalar_metrics.insert("accepted_steps".to_string(), accepted_step as f64);
-    stats
+    Ok(stats)
 }
 
 fn execute_resident_projected_gradient_bb(
@@ -570,7 +561,7 @@ fn execute_resident_projected_gradient_bb(
         let direction_dot_gradient_j_per_step = -weighted_gradient_norm_sq;
         let initial_trial_step_size = step_size;
         let energy_tolerance_j =
-            direct_minimizer_energy_tolerance_j(plan.precision, current_eval.e_total);
+            direct_minimizer_energy_tolerance_j(plan.precision, current_eval.objective_j);
         let mut trial_lambda = initial_trial_step_size;
         let mut backtracks = 0u32;
         let mut trial_evaluations = 0u32;
@@ -640,7 +631,7 @@ fn execute_resident_projected_gradient_bb(
             step_scalar_bytes = step_scalar_bytes.saturating_add(EVAL_SCALAR_D2H_BYTES);
             step_scalar_syncs = step_scalar_syncs.saturating_add(1);
             trial_evaluations = trial_evaluations.saturating_add(1);
-            last_trial_energy_j = trial_eval.e_total;
+            last_trial_energy_j = trial_eval.objective_j;
             last_trial_step_size = trial_lambda;
 
             if trial_eval.changed_count == 0.0 {
@@ -652,27 +643,27 @@ fn execute_resident_projected_gradient_bb(
                 && direction_dot_gradient_j_per_step < 0.0
             {
                 let strict_accepts = projected_gradient_armijo_accepts_with_tolerance(
-                    current_eval.e_total,
-                    trial_eval.e_total,
+                    current_eval.objective_j,
+                    trial_eval.objective_j,
                     trial_eval.chord_increment_j,
                     0.0,
                 );
                 let soft_accepts = energy_tolerance_j > 0.0
                     && projected_gradient_armijo_accepts_with_tolerance(
-                        current_eval.e_total,
-                        trial_eval.e_total,
+                        current_eval.objective_j,
+                        trial_eval.objective_j,
                         trial_eval.chord_increment_j,
                         energy_tolerance_j,
                     );
-                if strict_accepts || (soft_accepts && trial_eval.e_total == current_eval.e_total) {
+                if strict_accepts || (soft_accepts && trial_eval.objective_j == current_eval.objective_j) {
                     accepted_trial = Some(trial_eval);
                     break;
                 }
                 if soft_accepts
                     && best_soft_trial
-                        .is_none_or(|(_, _, best_energy)| trial_eval.e_total < best_energy)
+                        .is_none_or(|(_, _, best_energy)| trial_eval.objective_j < best_energy)
                 {
-                    best_soft_trial = Some((trial_lambda, backtracks, trial_eval.e_total));
+                    best_soft_trial = Some((trial_lambda, backtracks, trial_eval.objective_j));
                 }
             }
             if direct_minimizer_backtrack_exhausted(
@@ -758,7 +749,7 @@ fn execute_resident_projected_gradient_bb(
                         "projected-gradient BB",
                         PROJECTED_GRADIENT_MAX_BACKTRACK,
                         DirectMinimizerLineSearchFailure {
-                            previous_energy_j: current_eval.e_total,
+                            previous_energy_j: current_eval.objective_j,
                             last_trial_energy_j,
                             initial_step_size_m_per_a: initial_trial_step_size,
                             last_trial_step_size_m_per_a: last_trial_step_size,
@@ -802,7 +793,7 @@ fn execute_resident_projected_gradient_bb(
             backtracks.saturating_add(1),
             step_scalar_bytes,
             step_scalar_syncs,
-        );
+        )?;
         if track_vortex {
             accepted_stats.vortex_core = backend.snapshot_mtj_observables_v1(false, true)?.1;
         }
@@ -811,7 +802,7 @@ fn execute_resident_projected_gradient_bb(
         latest_stats = Some(accepted_stats.clone());
         current_stats = accepted_stats;
 
-        let energy_plateau_range = energy_plateau.record(current_eval.e_total);
+        let energy_plateau_range = energy_plateau.record(current_eval.objective_j);
         if torque_confirmation.observe_at_accepted_step(
             control,
             energy_plateau_range,
@@ -1043,7 +1034,7 @@ fn execute_resident_nonlinear_cg(
             DEFAULT_STEP_SIZE
         };
         let energy_tolerance_j =
-            direct_minimizer_energy_tolerance_j(plan.precision, current_eval.e_total);
+            direct_minimizer_energy_tolerance_j(plan.precision, current_eval.objective_j);
         let mut trial_lambda = initial_trial_step_size;
         let mut backtracks = 0u32;
         let mut trial_evaluations = 0u32;
@@ -1115,7 +1106,7 @@ fn execute_resident_nonlinear_cg(
             step_scalar_bytes = step_scalar_bytes.saturating_add(EVAL_SCALAR_D2H_BYTES);
             step_scalar_syncs = step_scalar_syncs.saturating_add(1);
             trial_evaluations = trial_evaluations.saturating_add(1);
-            last_trial_energy_j = trial_eval.e_total;
+            last_trial_energy_j = trial_eval.objective_j;
             last_trial_step_size = trial_lambda;
 
             if trial_eval.changed_count == 0.0 {
@@ -1127,27 +1118,27 @@ fn execute_resident_nonlinear_cg(
                 && direction_dot_gradient_j_per_step < 0.0
             {
                 let strict_accepts = nonlinear_cg_armijo_accepts_with_tolerance(
-                    current_eval.e_total,
-                    trial_eval.e_total,
+                    current_eval.objective_j,
+                    trial_eval.objective_j,
                     trial_eval.chord_increment_j,
                     0.0,
                 );
                 let soft_accepts = energy_tolerance_j > 0.0
                     && nonlinear_cg_armijo_accepts_with_tolerance(
-                        current_eval.e_total,
-                        trial_eval.e_total,
+                        current_eval.objective_j,
+                        trial_eval.objective_j,
                         trial_eval.chord_increment_j,
                         energy_tolerance_j,
                     );
-                if strict_accepts || (soft_accepts && trial_eval.e_total == current_eval.e_total) {
+                if strict_accepts || (soft_accepts && trial_eval.objective_j == current_eval.objective_j) {
                     accepted_trial = Some(trial_eval);
                     break;
                 }
                 if soft_accepts
                     && best_soft_trial
-                        .is_none_or(|(_, _, best_energy)| trial_eval.e_total < best_energy)
+                        .is_none_or(|(_, _, best_energy)| trial_eval.objective_j < best_energy)
                 {
-                    best_soft_trial = Some((trial_lambda, backtracks, trial_eval.e_total));
+                    best_soft_trial = Some((trial_lambda, backtracks, trial_eval.objective_j));
                 }
             }
             if direct_minimizer_backtrack_exhausted(
@@ -1231,7 +1222,7 @@ fn execute_resident_nonlinear_cg(
                         "nonlinear-CG",
                         NONLINEAR_CG_MAX_BACKTRACK,
                         DirectMinimizerLineSearchFailure {
-                            previous_energy_j: current_eval.e_total,
+                            previous_energy_j: current_eval.objective_j,
                             last_trial_energy_j,
                             initial_step_size_m_per_a: initial_trial_step_size,
                             last_trial_step_size_m_per_a: last_trial_step_size,
@@ -1274,13 +1265,13 @@ fn execute_resident_nonlinear_cg(
             backtracks.saturating_add(1),
             step_scalar_bytes,
             step_scalar_syncs,
-        );
+        )?;
 
         outputs.record_accepted_state(backend, plan, cell_count, &accepted_stats)?;
         latest_stats = Some(accepted_stats.clone());
         current_stats = accepted_stats;
 
-        let energy_plateau_range = energy_plateau.record(current_eval.e_total);
+        let energy_plateau_range = energy_plateau.record(current_eval.objective_j);
         if torque_confirmation.observe_at_accepted_step(
             control,
             energy_plateau_range,

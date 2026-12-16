@@ -3473,6 +3473,10 @@ extern "C" {
         desc: *const fullmag_fdm_elastodynamics_desc_v1,
         ext: *const fullmag_fdm_elastodynamics_ext_desc_v1,
     ) -> i32;
+    pub fn fullmag_fdm_backend_last_quasistatic_load_potential_v1(
+        handle: *const fullmag_fdm_backend,
+        out_load_potential_j: *mut f64,
+    ) -> i32;
     pub fn fullmag_fdm_backend_get_mech_scalars_v1(
         handle: *const fullmag_fdm_backend,
         out_e_el: *mut f64,
@@ -3516,6 +3520,10 @@ extern "C" {
         m_mech_aos: *const f64,
         time_s: f64,
         out_rel_residual: *mut f64,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_quasistatic_load_potential_j_v1(
+        handle: *const fullmag_fdm_cpu_hpc_backend,
+        out_load_potential_j: *mut f64,
     ) -> i32;
     pub fn fullmag_fdm_cpu_hpc_solve_quasistatic_at_v2(
         handle: *mut fullmag_fdm_cpu_hpc_backend,

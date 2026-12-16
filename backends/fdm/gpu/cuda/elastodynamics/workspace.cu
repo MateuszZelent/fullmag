@@ -619,6 +619,9 @@ void build_virieux_topology_host(
                     }
                     if (abl_arr != nullptr) info.abl_damping = abl_arr[f];
                     if (static_force_arr != nullptr) info.static_force_n += static_force_arr[f];
+                    if (info.active && !info.is_dirichlet && info.static_force_n != 0.0) {
+                        ws.has_static_face_forces = true;
+                    }
                     faces_out[f] = info;
                 }
             }
@@ -850,6 +853,9 @@ void build_virieux_topology_host(
                         gref.primary_mat = static_cast<int32_t>(ws.h_material_id_mask[e.cells[0]]);
                         gref.static_t_p_on_q = e.static_t_p_on_q;
                         gref.static_t_q_on_p = e.static_t_q_on_p;
+                        if (gref.static_t_p_on_q != 0.0 || gref.static_t_q_on_p != 0.0) {
+                            ws.has_static_tangential_loads = true;
+                        }
                         ws.h_ghost_edges.push_back(gref);
                     }
 
@@ -1304,7 +1310,8 @@ __global__ void reduce_mech_energies_deterministic_kernel(
     const double *__restrict__ cell_eden_mel,
     uint64_t n_cells,
     double vc,
-    double *__restrict__ energy_reduce)
+    double *__restrict__ energy_reduce,
+    const double *__restrict__ piezo_reduce)
 {
     __shared__ double s_el[256];
     __shared__ double s_kin[256];
@@ -1364,7 +1371,148 @@ __global__ void reduce_mech_energies_deterministic_kernel(
         energy_reduce[2] = s_mel[0] * vc;
         energy_reduce[3] = s_max_u[0];
         energy_reduce[4] = s_max_e[0];
+        if (piezo_reduce != nullptr) {
+            // Same Gauss solution and sign convention as elasto_get_piezo_scalars.
+            energy_reduce[7] = energy_reduce[0] + piezo_reduce[1] - piezo_reduce[0];
+        }
     }
+}
+
+__device__ inline void store_load_sum(double value, double *out)
+{
+    const unsigned tid = threadIdx.x;
+    __shared__ double block[256];
+    block[tid] = value;
+    __syncthreads();
+    for (unsigned stride = 128; stride; stride >>= 1) {
+        if (tid < stride) block[tid] += block[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) out[blockIdx.x] = block[0];
+}
+
+struct StaticLoadCoordinates {
+    const uint32_t *face_to_split[3];
+    const uint32_t *edge_to_slip[3];
+    const DeviceSchoenbergEdgeSlip *slips;
+    const double *u_plus;
+    const double *ghost;
+    const DeviceDriveFaceEntry *drive_faces;
+    uint32_t drive_face_count;
+    const double *drive_factors;
+    const double *drive_stress;
+    const double *drive_traction;
+    const DevicePiezoCellData *electric_cells;
+    const DevicePiezoMaterial *electric_materials;
+    const double *phi;
+    const double *floating_charges;
+    uint32_t electric_cell_count;
+    uint32_t electrode_count;
+    bool v22;
+    bool plane_stress;
+};
+
+// Use the same free face coordinates and ghost-edge areas as the force
+// operator. Stress entries are already -T and the strain uses engineering
+// shears. The acoustic drive is held at the solve time. Impedance and
+// damping are not conservative loads.
+__global__ void reduce_quasistatic_load_potential(
+    PaddedGridDims dims, PaddedFaceFieldFp64 u,
+    uint64_t n_cells, const uint16_t *mat_mask, const double *static_stress, const double *strain,
+    const DeviceFaceInfo *fx, const DeviceFaceInfo *fy, const DeviceFaceInfo *fz,
+    uint64_t n_fx, uint64_t n_fy, uint64_t n_fz,
+    const DeviceEdgeInfo *yz, const DeviceEdgeInfo *xz, const DeviceEdgeInfo *xy,
+    const DeviceGhostEdgeRef *ghost, uint32_t n_ghost, StaticLoadCoordinates coords, double *out)
+{
+    const unsigned tid = threadIdx.x;
+    const uint64_t first = blockIdx.x * blockDim.x + tid;
+    const uint64_t stride = blockDim.x * gridDim.x;
+    double value = 0.0;
+    if (static_stress || coords.drive_stress) {
+        double density_sum = 0.0;
+        for (uint64_t c = first; c < n_cells; c += stride) {
+            if (mat_mask[c] == 0u) continue;
+            for (unsigned j = 0; j < 6; ++j) {
+                const uint64_t i = 6u * c + j;
+                const double applied = (static_stress ? static_stress[i] : 0.0)
+                    + (coords.drive_stress ? coords.drive_stress[i] : 0.0);
+                density_sum += applied * strain[i];
+            }
+        }
+        value = dims.vc * density_sum;
+    }
+    // In the electric enthalpy convention, a prescribed free charge
+    // enters the stationary functional with the sign of the Gauss RHS.
+    for (uint64_t i = first; i < coords.electric_cell_count; i += stride) {
+        const auto &cell = coords.electric_cells[i];
+        const double rho = coords.electric_materials[cell.mat_id].free_charge_density;
+        value += dims.vc * rho * coords.phi[cell.phi_dof];
+    }
+    for (uint64_t i = first; i < coords.electrode_count; i += stride) {
+        value += coords.floating_charges[i] * coords.phi[coords.electric_cell_count + i];
+    }
+    auto subtract_work = [&](unsigned axis, int32_t i, double force, bool allow_split) {
+        if (force == 0.0 || i < 0 || (coords.plane_stress && axis == 2)) return;
+        const auto &face = (axis == 0 ? fx : (axis == 1 ? fy : fz))[i];
+        if (!face.active || face.is_dirichlet) return;
+        double displacement = dims.read_u(axis, i, u.x, u.y, u.z);
+        const auto *map = coords.face_to_split[axis];
+        if (allow_split && map && map[i] != UINT32_MAX) {
+            displacement = 0.5 * (displacement + coords.u_plus[map[i]]);
+        }
+        value -= force * displacement;
+    };
+    for (uint64_t i = first; i < n_fx; i += stride) subtract_work(0, i, fx[i].static_force_n, true);
+    for (uint64_t i = first; i < n_fy; i += stride) subtract_work(1, i, fy[i].static_force_n, true);
+    for (uint64_t i = first; i < n_fz; i += stride) subtract_work(2, i, fz[i].static_force_n, true);
+    // The drive kernel adds sparse boundary forces only to the base faces.
+    for (uint64_t i = first; i < coords.drive_face_count; i += stride) {
+        const auto &entry = coords.drive_faces[i];
+        const auto *factor = coords.drive_factors + 2u * entry.drive_idx;
+        subtract_work(entry.axis, entry.face_idx,
+                      factor[0] * entry.re_force_n + factor[1] * entry.im_force_n, false);
+    }
+    for (uint64_t i = first; i < n_ghost; i += stride) {
+        const auto &g = ghost[i];
+        const auto &e = (g.family == kEdgeYz ? yz : (g.family == kEdgeXy ? xy : xz))[g.edge_idx];
+        const unsigned p = (g.family == kEdgeYz) ? 1u : 0u;
+        const unsigned q = (g.family == kEdgeXy) ? 1u : 2u;
+        const double tp = e.static_t_p_on_q + (coords.drive_traction ? coords.drive_traction[2 * i] : 0.0);
+        const double tq = e.static_t_q_on_p + (coords.drive_traction ? coords.drive_traction[2 * i + 1] : 0.0);
+        if (tp == 0.0 && tq == 0.0) continue;
+        const auto *map = coords.edge_to_slip[g.family];
+        const uint32_t slip = map ? map[g.edge_idx] : UINT32_MAX;
+        const bool split_p = slip == UINT32_MAX || coords.slips[slip].normal_is_q == 0u;
+        const bool split_q = slip == UINT32_MAX || coords.slips[slip].normal_is_q != 0u;
+        // Linear single-wall closures store tensor shear. Reconstruct the
+        // actual wall gradient, including the derivative along the wall.
+        // V22 and two-free-wall corners already store a common wall gradient.
+        double wall_gradient = coords.ghost[i];
+        if (!coords.v22 && e.kind != kEdgeCornerBothFree) {
+            double g1 = 0.0, g2 = 0.0;
+            edge_known_gammas_device(e, dims, u.x, u.y, u.z, false, g1, g2);
+            wall_gradient = 2.0 * wall_gradient - (e.kind == kEdgeGhostQ ? g2 : g1);
+        }
+        const double ghost_work = e.volume * wall_gradient;
+        if (e.kind == kEdgeGhostQ || e.kind == kEdgeCornerBothFree) {
+            const double area = 2.0 * e.volume * (q == 1 ? dims.inv_dy : dims.inv_dz);
+            subtract_work(p, e.f_p_m >= 0 ? e.f_p_m : e.f_p_p, area * tp, split_p);
+            value -= ghost_work * e.sign_q * tp;
+        }
+        if (e.kind == kEdgeGhostP || e.kind == kEdgeCornerBothFree) {
+            const double area = 2.0 * e.volume * (p == 0 ? dims.inv_dx : dims.inv_dy);
+            subtract_work(q, e.f_q_m >= 0 ? e.f_q_m : e.f_q_p, area * tq, split_q);
+            value -= ghost_work * e.sign_p * tq;
+        }
+    }
+    store_load_sum(value, out);
+}
+
+__global__ void finish_quasistatic_load_potential(const double *partial, unsigned count, double *out)
+{
+    double value = 0.0;
+    for (unsigned i = threadIdx.x; i < count; i += blockDim.x) value += partial[i];
+    store_load_sum(value, out);
 }
 
 /* Pull H_mel from mech grid -> single magnetic grid */
@@ -2789,7 +2937,9 @@ bool elasto_compute_h_mel_and_energies(
         dims, ws->d_material_id_mask, ws->u.x, ws->u.y, ws->u.z,
         ws->d_cell_eps_voigt, ws->plane_stress_2d,
         ws->d_cell_eden_el, ws->d_cell_eden_kin, ws->d_cell_eden_mel,
-        ws->n_cells, dims.vc, ws->d_energy_reduce);
+        ws->n_cells, dims.vc, ws->d_energy_reduce,
+        (ws->piezo.active && ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC)
+            ? ws->piezo.d_piezo_reduce : nullptr);
 
     if (write_mag_h_mel && (ctx.has_multilayer_plan_v2 || (ctx.cell_count > 0u && ws->d_mag_h_mel_x != nullptr))) {
         if (!ctx.has_multilayer_plan_v2) {
@@ -2844,6 +2994,18 @@ bool elasto_compute_h_mel_and_energies(
     return true;
 }
 
+bool elasto_last_load_potential(const Context &ctx, double &potential_j)
+{
+    const auto *ws = ctx.elasto_ws;
+    if (ws == nullptr || ws->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+        potential_j = 0.0;
+        return true;
+    }
+    if (!ws->has_load_potential_sample) return false;
+    potential_j = ws->last_load_potential_j;
+    return true;
+}
+
 bool elasto_get_scalars(
     Context &ctx,
     double &e_el,
@@ -2858,6 +3020,7 @@ bool elasto_get_scalars(
         e_el = e_kin_el = e_mel = residual_norm = max_disp_m = max_strain = 0.0;
         return true;
     }
+    ws->has_load_potential_sample = false;
     /* Synchronize both compute & orchestration streams so cudaStreamNonBlocking work
      * (multilayer_effective_field / multilayer_bb / single_layer_bb) never races with scalar readback! */
     cudaStream_t cs = context_compute_stream(ctx);
@@ -2870,6 +3033,66 @@ bool elasto_get_scalars(
         if (!elasto_sync_fp64_from_fp32(ctx, stream)) return false;
     }
     if (!elasto_compute_h_mel_and_energies(ctx, ctx.current_time, false, stream)) return false;
+    const bool loaded = ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC &&
+        (ws->d_static_cell_stress_voigt || ws->has_static_face_forces || ws->has_static_tangential_loads ||
+         ws->drives.has_any || (ws->piezo.active && ws->piezo.has_prescribed_charge));
+    if (loaded) {
+        const bool faces = ws->has_static_face_forces;
+        StaticLoadCoordinates coords{};
+        const auto &v = ws->v22;
+        const auto &drive = ws->drives;
+        coords.drive_stress = drive.has_cell_stresses ? ws->d_cell_drive_stress : nullptr;
+        coords.drive_traction = drive.has_ghost_tractions ? ws->d_bdy_dyn_traction : nullptr;
+        if (drive.has_face_forces) {
+            // A face-only drive on a grid with no ghosts may skip the strain path.
+            if (!v.has_v22 && !ws->n_ghost && !drive.has_cell_stresses &&
+                !elasto_eval_drives_at_time(ctx, ctx.current_time, stream)) return false;
+            coords.drive_faces = drive.d_face_entries;
+            coords.drive_face_count = drive.face_entry_count;
+            coords.drive_factors = drive.d_drive_factors;
+        }
+        if (ws->piezo.active && ws->piezo.has_prescribed_charge) {
+            const auto &pz = ws->piezo;
+            coords.electric_cells = pz.d_cells;
+            coords.electric_materials = pz.d_materials;
+            coords.phi = pz.d_phi_dofs;
+            coords.floating_charges = pz.d_floating_charges;
+            coords.electric_cell_count = pz.n_pcell;
+            coords.electrode_count = pz.n_float;
+        }
+        coords.v22 = v.has_v22;
+        coords.plane_stress = ws->plane_stress_2d;
+        coords.ghost = v.has_v22 ? v.d_gl_ghost_g : ws->d_bdy_ghost_gamma_buf;
+        if (v.has_schoenberg) {
+            for (int axis = 0; axis < 3; ++axis) {
+                coords.face_to_split[axis] = v.d_face_to_split[axis];
+                coords.edge_to_slip[axis] = v.d_edge_to_slip[axis];
+            }
+            coords.slips = v.d_slip_edges;
+            coords.u_plus = v.d_u_split_plus;
+        }
+        // Reuse the idle reconstruction scratch (3 * n_cells). One partial per
+        // 1024 cells, in a fixed order independent of the block schedule.
+        const unsigned blocks = static_cast<unsigned>(std::min<uint64_t>(1024, (ws->n_cells + 1023) / 1024));
+        double *result = ws->d_energy_reduce + 6;
+        double *partial = blocks == 1 ? result : ws->d_cell_vector_scratch;
+        reduce_quasistatic_load_potential<<<blocks, 256, 0, stream>>>(
+            make_padded_dims(*ws), ws->u, ws->n_cells, ws->d_material_id_mask,
+            ws->d_static_cell_stress_voigt, ws->d_cell_eps_voigt, ws->d_faces_x, ws->d_faces_y, ws->d_faces_z,
+            faces ? ws->n_fx : 0, faces ? ws->n_fy : 0, faces ? ws->n_fz : 0,
+            ws->d_edges[0], ws->d_edges[1], ws->d_edges[2], ws->d_ghost_edges,
+            (ws->has_static_tangential_loads || drive.has_ghost_tractions) ? ws->n_ghost : 0,
+            coords, partial);
+        auto launch = cudaGetLastError();
+        if (launch == cudaSuccess && blocks > 1) {
+            finish_quasistatic_load_potential<<<1, 256, 0, stream>>>(partial, blocks, result);
+            launch = cudaGetLastError();
+        }
+        if (launch != cudaSuccess) {
+            set_cuda_error(ctx, "reduce_quasistatic_load_potential", launch);
+            return false;
+        }
+    }
     double host_red[8]{};
     cudaError_t err = fullmag_fdm_receipt_cuda_memcpy_async(
         ctx, host_red, ws->d_energy_reduce, sizeof(host_red), cudaMemcpyDeviceToHost, stream);
@@ -2882,6 +3105,11 @@ bool elasto_get_scalars(
     }
     fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(host_red));
     fullmag_fdm_record_control_scalar_host_sync(ctx);
+    if (ws->piezo.active && ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+        ws->piezo.last_h_piezo_j = host_red[7];
+    }
+    ws->last_load_potential_j = loaded ? host_red[6] : 0.0;
+    ws->has_load_potential_sample = true;
     ws->last_e_el = host_red[0];
     ws->last_e_kin_el = host_red[1];
     ws->last_e_mel = host_red[2];

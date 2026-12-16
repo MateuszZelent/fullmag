@@ -118,6 +118,7 @@
       "sources": [
         "table-store",
         "table-final-step",
+        "fdm-accepted-relax-state",
         "fdm-cpu-relax-fields",
         "fdm-hpc-relax-fields",
         "cuda-minimizer-accepted-fields",
@@ -646,6 +647,12 @@
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "table_store_appends_initial_periodic_and_final_accepted_steps",
       "responsibility": "Verify accepted-step rows at the initial, periodic, and terminal states."
+    },
+    {
+      "id": "fdm-accepted-relax-state",
+      "path": "crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs",
+      "symbol": "record_relaxation_state",
+      "responsibility": "Emit the initial and accepted states and evaluate the loaded energy window in both CPU drivers."
     },
     {
       "id": "fdm-cpu-relax-fields",
