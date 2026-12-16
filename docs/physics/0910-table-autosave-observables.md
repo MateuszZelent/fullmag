@@ -119,7 +119,8 @@ rows. A relaxation table always includes the initial and final state; a final
 state already on cadence is not duplicated.
 
 Native FEM direct relaxation may confirm the torque at a state already
-observed. The completion records the stopping criterion. The separate
+observed. The completion records the stopping criterion. When the run
+streams its samples to disk, the separate
 `solver/terminal_observation.v1.json` artifact retains the native observation
 as `StepStats` with its original index and diagnostics. It does not add
 another scalar row, accepted step or table sample. If the initial
@@ -127,6 +128,10 @@ state satisfies the torque tolerance, the stage has one sample at step zero
 and zero accepted solver steps. For a run with accepted updates, the
 accepted trace takes precedence over the output sampling cadence. A
 standalone field probe still publishes its own observation at step zero.
+In-memory callers such as hysteresis retain the terminal observation at
+the end of their diagnostic history. They can read the confirmed torque
+and energy even when the outer study keeps no per-point artifact files.
+This observation still consumes no accepted step.
 
 For single-layer FDM relaxation the same rule applies independently to
 each field requested with `FieldAutosave.every_steps`. Direct minimization

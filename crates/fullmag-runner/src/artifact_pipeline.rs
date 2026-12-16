@@ -3676,6 +3676,15 @@ mod tests {
                 other => panic!("unexpected table coordinate {other:?}"),
             }).collect::<Vec<_>>();
             assert_eq!(steps, expected);
+
+            let memory = execute_fem(FemEngine::CpuNative, &plan, 1e-12, &[], None, None).unwrap();
+            assert_eq!(memory.result.steps.len(), 1);
+            let last = memory.result.steps.last().unwrap();
+            assert_eq!(last.step, *expected.last().unwrap());
+            if tolerance.is_some() {
+                let completion = memory.result.completion.as_ref().unwrap();
+                assert_eq!(completion.metric_value, Some(last.max_torque_Apm));
+            }
         }
     }
 

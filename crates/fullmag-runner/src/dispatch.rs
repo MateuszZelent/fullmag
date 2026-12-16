@@ -4646,7 +4646,9 @@ fn execute_native_fem(
     artifacts.track_fem_field_samples(field_schedules.iter().map(|schedule| schedule.name.as_str()));
     if native_relaxation_step.is_some() && current_stats.step == 0 {
         artifacts.record_scalar(&current_stats)?;
-        steps.push(current_stats.clone());
+        if artifacts.is_streaming() {
+            steps.push(current_stats.clone());
+        }
     }
     if stage_autosave_initial_table_requested
         && current_stats.step == 0
