@@ -351,6 +351,7 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
       import { EventEmitter } from "node:events";
       import { writeSync } from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
+      import { mock } from "node:test";
       let claimed = false;
       let stagedInput = null;
       let spawnedArgs = null;
@@ -375,10 +376,14 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
         child.stdout = new EventEmitter();
         child.stderr = new EventEmitter();
         child.kill = () => {};
-        setTimeout(() => {
+        // Observe the execution timer in the isolated child without waiting for the deadline.
+        const timers = mock.method(globalThis, "setTimeout");
+        setImmediate(() => {
+          spawnedArgs.timeoutsMs = timers.mock.calls.map(call => call.arguments[1]);
+          timers.mock.restore();
           child.stdout.emit("data", Buffer.from("container-exec-ok\\n"));
           child.emit("close", 0);
-        }, 30);
+        });
         return child;
       };
       syncBuiltinESMExports();
@@ -407,7 +412,7 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
                       FULLMAGVALID_DISCRETIZATION: "fem",
                       FORBIDDEN_SECRET: "must-not-pass"
                     },
-                    timeout_s: 120
+                    timeout_s: 43_200
                   }
                 }
               }),
@@ -439,6 +444,7 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
     const parsed = JSON.parse(stdout.trim().split("\n").at(-1) || "null");
     assert.equal(parsed.stagedCount, 2);
     assert.equal(parsed.spawnedArgs.cmd, "docker");
+    assert.ok(parsed.spawnedArgs.timeoutsMs.includes(43_200_000), `Expected 12h execution timer, got ${parsed.spawnedArgs.timeoutsMs} ms`);
     assert.ok(parsed.spawnedArgs.args.includes("CUDA_VISIBLE_DEVICES=GPU-1111-2222"));
     assert.ok(parsed.spawnedArgs.args.includes("FULLMAGVALID_DISCRETIZATION=fem"));
     assert.ok(!parsed.spawnedArgs.args.some((a: string) => a.includes("FORBIDDEN_SECRET")));

@@ -1840,6 +1840,7 @@ export function validateUiStagesManifest(
   return validateUiStagesFields(manifest, { skipHeaderChecks: false });
 }
 
+export const MAX_SCENARIO_TIMEOUT_S = 86_400;
 export const VALID_SCENARIO_MODES: readonly ScenarioMode[] = ["solver_headless", "ui"];
 export const VALID_UI_SCOPES: readonly UiScope[] = ["interface_only", "interface_and_solver"];
 export const VALID_TEST_LEVELS: readonly TestLevel[] = [
@@ -2246,14 +2247,14 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
 
   const timeoutRaw = input.timeout_s ?? 120;
   const timeout_s =
-    typeof timeoutRaw === "number" && Number.isInteger(timeoutRaw) && timeoutRaw >= 1 && timeoutRaw <= 86400
+    typeof timeoutRaw === "number" && Number.isInteger(timeoutRaw) && timeoutRaw >= 1 && timeoutRaw <= MAX_SCENARIO_TIMEOUT_S
       ? timeoutRaw
       : -1;
   if (timeout_s < 1) {
     errors.push({
       field: "timeout_s",
       code: "INVALID_TIMEOUT",
-      message: "Limit timeout_s musi być liczbą całkowitą z zakresu 1..86400.",
+      message: `Limit timeout_s musi być liczbą całkowitą z zakresu 1..${MAX_SCENARIO_TIMEOUT_S}.`,
     });
   }
 

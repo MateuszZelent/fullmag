@@ -538,6 +538,12 @@ test("mumag-sp4 pins UTF-8-safe OVF 2.0 Stage 1 S-state reference and normalizes
     store.syncDeclarativeCatalog([...catalog.scenarios]);
     const storedSp4 = store.getScenario("mumag-sp4");
     assert.ok(storedSp4);
+    const reference = store.readVersionPackageFile(storedSp4.latest_version_id, "reference.mx3");
+    assert.ok(reference);
+    const script = reference.content.replace(/\/\/.*$/gm, "");
+    // The FP32 reference must leave the torque floor to MuMax3's adaptive Relax().
+    assert.doesNotMatch(script, /\bRelaxTorqueThreshold\s*=/i);
+    assert.match(script, /\bRelax\(\)[\s\S]*B_ext\s*=[\s\S]*Run\(1e-9\)/i);
     const pkgOvf = store.readVersionPackageFile(
       storedSp4.latest_version_id,
       "references/sp4_s_state.ovf",
@@ -928,6 +934,10 @@ test("mumag-sp4 comparison campaign passes MuMax3 Oracle and Fullmag runs end-to
       environment_ids: ["env-mumax3-oracle"],
     });
     assert.ok(oracleClaim, "Expected MuMax3 Oracle attempt for mumag-sp4 campaign");
+    assert.equal(oracleClaim.timeout_s, 86_400);
+    assert.equal(parseScenarioManifestYaml(readFileSync(
+      path.join(catalog.scenarios_dir!, "mumag-sp4", "scenario.yaml"), "utf8",
+    )).timeout_s, oracleClaim.timeout_s);
     store.uploadAttemptArtifact(oracleClaim.attempt_id, {
       worker_id: "w-mumax3-sp4",
       lease_token: oracleClaim.lease_token,
@@ -1018,6 +1028,7 @@ test("mumag-sp4 comparison campaign passes MuMax3 Oracle and Fullmag runs end-to
       environment_ids: ["env-fullmag-solver", "env-fullmag-solver-gpu"],
     });
     assert.ok(fmClaim, "Expected Fullmag fdm-cpu-fp64 attempt for mumag-sp4 campaign");
+    assert.equal(fmClaim.timeout_s, oracleClaim.timeout_s);
     store.uploadAttemptArtifact(fmClaim.attempt_id, {
       worker_id: "w-fm-cpu-sp4",
       lease_token: fmClaim.lease_token,

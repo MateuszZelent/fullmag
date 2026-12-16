@@ -10,6 +10,8 @@ const ready = { job_id: "job", status: "ready", result: { backend_api_url: "http
 async function run(t: TestContext, options: {
   buildMs?: number;
   executeMs?: number;
+  timeoutSeconds?: number;
+  oracle?: "adapter" | "spec";
   noProvision?: boolean;
   unpinned?: boolean;
   needsFrontend?: boolean;
@@ -25,9 +27,12 @@ async function run(t: TestContext, options: {
   let context: AttemptExecutionContext;
   const client = {
     claimNext: async () => ({
-      attempt_id: "static-fields", mode: "solver_headless", timeout_s: 1200,
+      attempt_id: "static-fields", mode: "solver_headless", timeout_s: options.timeoutSeconds ?? 1200,
+      execution_adapter: options.oracle === "adapter" ? "mumax3_oracle" : "fullmag_solver",
+      requested_solver_spec: { engine: options.oracle === "spec" ? "mumax3" : "fullmag" },
       requested_commit_sha: options.unpinned ? null : commit,
-      target_checkout: options.noProvision ? null : "master", environment: { capabilities: [] },
+      target_checkout: options.noProvision && !options.oracle ? null : "master",
+      environment: { capabilities: options.oracle ? ["fullmag-checkout-provision"] : [] },
     }),
     heartbeat: async () => ({
       cancel_requested: options.cancelled || (options.cancelDuringBuild && polls > 0),
@@ -156,6 +161,24 @@ test("a second checkout cannot renew the managed build budget", async (t) => {
   const result = await run(t, { repeat: true, buildMs: 30 * minute });
   assert.equal(result.afterBuild, true);
   assert.equal(result.starts, 0);
+});
+
+for (const oracle of ["adapter", "spec"] as const) {
+  test(`pinned MuMax3 (${oracle}) gets twelve hours without the Fullmag checkout allowance`, async (t) => {
+    const result = await run(t, {
+      oracle, noProvision: true, timeoutSeconds: 43_200, executeMs: 12 * 60 * minute,
+    });
+    assert.equal(result.requests, 0);
+    assert.equal(result.verdict, "timed_out");
+    assert.equal(result.cause, "ATTEMPT_TIMED_OUT");
+  });
+}
+
+test("a day-long solver keeps its whole budget after cold provisioning", async (t) => {
+  const result = await run(t, {
+    buildMs: 135 * minute, timeoutSeconds: 86_400, executeMs: 24 * 60 * minute - 1,
+  });
+  assert.equal(result.verdict, "passed");
 });
 
 test("an ordinary solver without checkout retains its original timeout", async (t) => {
