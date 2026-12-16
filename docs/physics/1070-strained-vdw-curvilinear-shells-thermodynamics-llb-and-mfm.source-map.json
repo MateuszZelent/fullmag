@@ -1,0 +1,266 @@
+{
+  "document": {
+    "path": "docs/physics/1070-strained-vdw-curvilinear-shells-thermodynamics-llb-and-mfm.md",
+    "title": "Curvilinear strained 2D vdW shells: anisotropic layered exchange, inhomogeneous curvilinear DMI, Curie-transition thermodynamics (Callen-Callen and LLB), and dual-pass MFM with PBC",
+    "interaction": "vdW anisotropic layered exchange, strain-modulated Tc(r), singularity-free LLB, and terrain-following periodic MFM",
+    "audited_source_revision": "31e5305092288b51fa324521afd8de0fced47e16"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "planned",
+      "reason": "18-neighbor conservative vdW exchange operator, T0+ periodic cut-cell seams, spatial dind_field in Bond-Moriya, Callen-Callen PM mask, and Brillouin-Landau LLB specified in Task 1-5 and verified via Python reference prototype."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "planned",
+      "reason": "FP64 SoA 18-neighbor exchange, lifting dmi_variable_exchange gate on FP64 CUDA, Callen-Callen PM mask, and FP64 LLB kernels specified in Task 1-5; FP32 heterogeneous/PBC/LLB remains fail-closed."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "planned",
+      "reason": "P1 quadrature assembly of K_A for A(r) tensor, planner resolution of Dind function fields, 1D Robin / 2D Neumann+pin PBC, Ms>=0 validation update, and MFEM LLB integrator specified in Task 1-5 and verified via Python tet4 reference prototype."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "planned",
+      "reason": "Host-assembled P1 K_A and curvilinear CSR DMI (zero change to CUDA SpMV kernels), periodic cuDSS / hypre_krylov Poisson demag, and fused FP64 CUDA LLB RK integrator specified in Task 1-5."
+    }
+  ],
+  "sources": [
+    {
+      "id": "ref-shell-kinematics",
+      "path": "scripts/test_strained_vdw_wrinkle_physics_analytics.py",
+      "symbol": "normal_offset_shell_kinematics_and_strain",
+      "responsibility": "Symbolic and numerical proof of normal-offset shell Jacobian, Weingarten focal criterion, and Kirchhoff-Love bending strain.",
+      "evidence_status": "verified_analytical_and_numerical_test"
+    },
+    {
+      "id": "ref-fem-vdw-exchange",
+      "path": "scripts/test_strained_vdw_wrinkle_physics_analytics.py",
+      "symbol": "assemble_fem_tet4_vdw_anisotropic_exchange",
+      "responsibility": "Reference P1 tet4 stiffness assembly for locally rotated vdW exchange tensor A(r).",
+      "evidence_status": "verified_analytical_and_numerical_test"
+    },
+    {
+      "id": "ref-fdm-vdw-exchange",
+      "path": "scripts/test_strained_vdw_wrinkle_physics_analytics.py",
+      "symbol": "fdm_18neighbor_vdw_anisotropic_exchange",
+      "responsibility": "Conservative 18-neighbor divergence operator for A(r) with tilted-ridge validation and monotonicity bound.",
+      "evidence_status": "verified_analytical_and_numerical_test"
+    },
+    {
+      "id": "ref-inhomog-dmi",
+      "path": "scripts/test_strained_vdw_wrinkle_physics_analytics.py",
+      "symbol": "inhomogeneous_curvilinear_dmi_gradient_check",
+      "responsibility": "Variational verification of simultaneously inhomogeneous D(r) and n_hat(r) with Mulkers curl term.",
+      "evidence_status": "verified_analytical_and_numerical_test"
+    },
+    {
+      "id": "ref-callen-callen",
+      "path": "scripts/test_strained_vdw_wrinkle_physics_analytics.py",
+      "symbol": "callen_callen_scaling_and_paramagnetic_mask",
+      "responsibility": "Verification of Callen-Callen asymptotic effective-field limit at tau -> 1^- and Ms >= 0 paramagnetic masking.",
+      "evidence_status": "verified_analytical_and_numerical_test"
+    },
+    {
+      "id": "ref-llb-brillouin",
+      "path": "scripts/test_strained_vdw_wrinkle_physics_analytics.py",
+      "symbol": "brillouin_landau_llb_rhs_and_equilibrium",
+      "responsibility": "Singularity-free R^3 LLB verification across Tc(r) = T and Curie-Weiss susceptibility.",
+      "evidence_status": "verified_analytical_and_numerical_test"
+    },
+    {
+      "id": "ref-mfm-lift",
+      "path": "scripts/test_strained_vdw_wrinkle_physics_analytics.py",
+      "symbol": "compute_periodic_terrain_following_mfm_phase",
+      "responsibility": "Exact analytical stray-field z-derivatives on curved dual-pass surfaces with 1D/2D PBC.",
+      "evidence_status": "verified_analytical_and_numerical_test"
+    },
+    {
+      "id": "py-sin-waveguide",
+      "path": "packages/fullmag-py/src/fullmag/model/geometry.py",
+      "symbol": "class SinWaveguide",
+      "responsibility": "Existing sinusoidal waveguide geometry primitive extended by WrinkleShell.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-exchange",
+      "path": "packages/fullmag-py/src/fullmag/model/energy.py",
+      "symbol": "class Exchange",
+      "responsibility": "Existing isotropic scalar Exchange interaction in DSL and ProblemIR.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-thermal-noise",
+      "path": "packages/fullmag-py/src/fullmag/model/energy.py",
+      "symbol": "class ThermalNoise",
+      "responsibility": "Existing Brown sLLG thermal noise contract on fixed |m|=1.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-gmsh-periodic",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py",
+      "symbol": "_configure_axis_periodic_surfaces",
+      "responsibility": "Existing Gmsh OCC periodic surface pairing for tet4 FEM meshes.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fem-validate-fields",
+      "path": "backends/fem/core/fem_material_fields.cpp",
+      "symbol": "validate_material_fields",
+      "responsibility": "Current Ms > 0 validation gate to be relaxed to Ms >= 0 under PM mask / LLB.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fem-exchange-asm",
+      "path": "backends/fem/cpu/mfem/interactions/exchange_operator.cpp",
+      "symbol": "initialize_exchange_operator_mfem",
+      "responsibility": "MFEM P1 exchange stiffness assembly point for tensor A(r).",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fem-demag-phi-io",
+      "path": "backends/fem/cpu/mfem/runtime/state_io.cpp",
+      "symbol": "copy_demag_phi_observable_f64",
+      "responsibility": "Airbox stray-field and scalar-potential export feeding dual-pass MFM postprocessing.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "ir-fdm-hetero-gate",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "cuda_heterogeneous_material_error",
+      "responsibility": "Capability gate currently blocking dmi_variable_exchange on FDM CUDA.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-fdm-spatial-fields",
+      "path": "crates/fullmag-plan/src/fdm.rs",
+      "symbol": "fdm_spatial_material_field_names",
+      "responsibility": "Spatial material field capability list currently rejecting dind_field on FDM.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "planned-vdw-api-contract",
+      "path": "docs/physics/1070-strained-vdw-curvilinear-shells-thermodynamics-llb-and-mfm.md",
+      "symbol": "DOC-ANCHOR:python-api",
+      "responsibility": "Canonical planned DSL and ProblemIR extension specification.",
+      "evidence_status": "planned_contract"
+    }
+  ],
+  "symbols": [
+    {"id": "r_0", "latex": "$\\mathbf r_0(x, y)$", "meaning": "wektor położenia punktu powierzchni środkowej powłoki", "si_unit": "$\\mathrm{m}$"},
+    {"id": "xi_thick", "latex": "$\\xi$", "meaning": "współrzędna grubościowa normal-offset powłoki ($\\xi \\in [-h/2, +h/2]$)", "si_unit": "$\\mathrm{m}$"},
+    {"id": "h_shell", "latex": "$h$", "meaning": "stała grubość normalna powłoki vdW", "si_unit": "$\\mathrm{m}$"},
+    {"id": "metric_g", "latex": "$g_{\\alpha\\beta}, \\sqrt{g}$", "meaning": "tensor metryczny i pierwiastek wyznacznika metryki powierzchni środkowej", "si_unit": "$1$"},
+    {"id": "n_hat", "latex": "$\\hat{\\mathbf n}_0, \\hat{\\mathbf n}(\\mathbf r)$", "meaning": "jednostkowa normalna do powierzchni środkowej / warstw vdW", "si_unit": "$1$"},
+    {"id": "weingarten_b", "latex": "$b_{\\alpha\\beta}, S^\\alpha_\\beta$", "meaning": "druga forma podstawowa i tensor krzywizny Weingartena", "si_unit": "$\\mathrm{m^{-1}}$"},
+    {"id": "curv_HK", "latex": "$H, K, \\kappa_1, \\kappa_2$", "meaning": "krzywizna średnia, krzywizna Gaussa oraz krzywizny główne", "si_unit": "$\\mathrm{m^{-1}}, \\mathrm{m^{-2}}$"},
+    {"id": "jac_J", "latex": "$\\mathbf J$", "meaning": "macierz Jacobiego odwzorowania normal-offset powłoki 3D", "si_unit": "$1$"},
+    {"id": "strain_kl", "latex": "$\\varepsilon_{\\alpha\\beta}^{\\mathrm{shell}}, \\varepsilon_{\\mathrm{eff}}$", "meaning": "składowe tensora odkształcenia Kirchhoffa–Love’a i odkształcenie efektywne", "si_unit": "$1$"},
+    {"id": "C_hex", "latex": "$C_{13}, C_{33}$", "meaning": "składowe heksagonalnego tensora sztywności sprężystej", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "A_tensor", "latex": "$\\mathbf A(\\mathbf r), A_\\parallel, A_\\perp$", "meaning": "tensor wymiany vdW oraz sztywności w płaszczyźnie i między warstwami", "si_unit": "$\\mathrm{J\\,m^{-1}}$"},
+    {"id": "m_vec", "latex": "$\\mathbf m(\\mathbf r, t)$", "meaning": "wektor zredukowanej magnetyzacji (w LLG na $S^2$, w LLB w $\\mathbb R^3$)", "si_unit": "$1$"},
+    {"id": "E_H_ex_vdw", "latex": "$E_{\\mathrm{ex}}^{\\mathrm{vdW}}, \\mathbf H_{\\mathrm{ex}}^{\\mathrm{vdW}}$", "meaning": "energia i pole efektywne anizotropowej wymiany warstwowej vdW", "si_unit": "$\\mathrm{J}, \\mathrm{A\\,m^{-1}}$"},
+    {"id": "mu_0", "latex": "$\\mu_0$", "meaning": "przenikalność magnetyczna próżni", "si_unit": "$\\mathrm{N\\,A^{-2}}$"},
+    {"id": "M_s", "latex": "$M_s^0, M_s(\\mathbf r, T)$", "meaning": "namagnesowanie nasycenia w $0\\,\\mathrm{K}$ oraz lokalne w temperaturze $T$", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "T_Tc", "latex": "$T, T_c(\\mathbf r), \\tau$", "meaning": "temperatura bezwzględna, lokalna temperatura Curie i stosunek $T/T_c$", "si_unit": "$\\mathrm{K}, \\mathrm{K}, 1$"},
+    {"id": "d_D_dmi", "latex": "$\\mathbf d(\\mathbf r), D(\\mathbf r)$", "meaning": "wektor interfejsowego DMI $D(\\mathbf r)\\hat{\\mathbf n}(\\mathbf r)$ i stała DMI", "si_unit": "$\\mathrm{J\\,m^{-2}}$"},
+    {"id": "callen_exp", "latex": "$m_e(\\tau), \\nu_A, \\nu_K, \\nu_D$", "meaning": "zredukowana magnetyzacja równowagowa i wykładniki Callena–Callena", "si_unit": "$1$"},
+    {"id": "alpha_llb", "latex": "$\\alpha_\\parallel, \\alpha_\\perp, \\lambda$", "meaning": "podłużne, poprzeczne oraz mikroskopowe tłumienie Gilberta w LLB", "si_unit": "$1$"},
+    {"id": "gamma_0", "latex": "$\\gamma_0$", "meaning": "stała giromagnetyczna $\\mu_0 |\\gamma_e|$", "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"},
+    {"id": "kb_mu_S", "latex": "$k_{\\mathrm B}, \\mu_{\\mathrm{at}}, S$", "meaning": "stała Boltzmanna, moment atomowy i liczba spinowa jonu", "si_unit": "$\\mathrm{J\\,K^{-1}}, \\mathrm{J\\,T^{-1}}, 1$"},
+    {"id": "brillouin_B", "latex": "$B_S, B_S^{-1}$", "meaning": "funkcja Brillouina i funkcja odwrotna Brillouina", "si_unit": "$1$"},
+    {"id": "H_chi_par", "latex": "$\\mathbf H_\\parallel, \\chi_\\parallel$", "meaning": "podłużne pole molekularne LLB i bezwymiarowa podatność podłużna", "si_unit": "$\\mathrm{A\\,m^{-1}}, 1$"},
+    {"id": "mfm_phase", "latex": "$\\Delta\\phi_{\\mathrm{MFM}}, Q_{\\mathrm c}, k_{\\mathrm c}$", "meaning": "przesunięcie fazy MFM, dobroć i sztywność wspornika", "si_unit": "$\\mathrm{rad}, 1, \\mathrm{N\\,m^{-1}}$"},
+    {"id": "mfm_tip", "latex": "$q_{\\mathrm{tip}}, m_{\\mathrm{tip},z}, \\Delta z_{\\mathrm{lift}}$", "meaning": "efektywny ładunek monopolowy, moment dipolowy igły i wysokość skanu", "si_unit": "$\\mathrm{A\\,m}, \\mathrm{A\\,m^2}, \\mathrm{m}$"},
+    {"id": "llb_noise", "latex": "$\\boldsymbol\\zeta_\\parallel, \\mathbf H_{\\mathrm{th},\\perp}$", "meaning": "stochastyczny szum podłużny oraz poprzeczne pole FDT w równaniu LLB", "si_unit": "$\\mathrm{s^{-1}}, \\mathrm{A\\,m^{-1}}$"},
+    {"id": "cell_tip_h", "latex": "$V_i, \\mathbf H_{\\mathrm{tip}}$", "meaning": "objętość komórki lub węzła oraz pole rozproszone igły MFM w próbce", "si_unit": "$\\mathrm{m^3}, \\mathrm{A\\,m^{-1}}$"}
+  ],
+  "equations": [
+    {"id": "eq-vdw-shell-metric-normal", "symbols": ["r_0", "metric_g", "n_hat"], "sources": ["ref-shell-kinematics", "py-sin-waveguide"]},
+    {"id": "eq-vdw-shell-offset-map", "symbols": ["r_0", "xi_thick", "n_hat", "metric_g", "curv_HK", "jac_J"], "sources": ["ref-shell-kinematics"]},
+    {"id": "eq-vdw-kirchhoff-love-strain", "symbols": ["xi_thick", "weingarten_b", "strain_kl", "C_hex"], "sources": ["ref-shell-kinematics"]},
+    {"id": "eq-vdw-exchange-tensor-energy", "symbols": ["A_tensor", "n_hat", "m_vec", "E_H_ex_vdw"], "sources": ["ref-fem-vdw-exchange", "ref-fdm-vdw-exchange", "py-exchange", "fem-exchange-asm"]},
+    {"id": "eq-vdw-exchange-field-bc", "symbols": ["E_H_ex_vdw", "mu_0", "M_s", "A_tensor", "m_vec"], "sources": ["ref-fem-vdw-exchange", "ref-fdm-vdw-exchange", "fem-exchange-asm"]},
+    {"id": "eq-vdw-strain-tc-constitutive", "symbols": ["T_Tc", "strain_kl", "M_s", "A_tensor", "d_D_dmi"], "sources": ["planned-vdw-api-contract"]},
+    {"id": "eq-vdw-inhomogeneous-dmi-field", "symbols": ["mu_0", "M_s", "m_vec", "d_D_dmi"], "sources": ["ref-inhomog-dmi", "ir-fdm-hetero-gate", "plan-fdm-spatial-fields"]},
+    {"id": "eq-vdw-dmi-mulkers-curl", "symbols": ["d_D_dmi", "n_hat", "m_vec"], "sources": ["ref-inhomog-dmi"]},
+    {"id": "eq-vdw-callen-callen-scaling", "symbols": ["M_s", "A_tensor", "d_D_dmi", "T_Tc", "callen_exp"], "sources": ["ref-callen-callen", "fem-validate-fields"]},
+    {"id": "eq-vdw-llb-pde-decomposition", "symbols": ["m_vec", "gamma_0", "alpha_llb", "T_Tc"], "sources": ["ref-llb-brillouin", "py-thermal-noise"]},
+    {"id": "eq-vdw-llb-brillouin-field", "symbols": ["H_chi_par", "m_vec", "T_Tc", "kb_mu_S", "mu_0", "brillouin_B"], "sources": ["ref-llb-brillouin"]},
+    {"id": "eq-vdw-llb-stochastic-fdt", "symbols": ["llb_noise", "gamma_0", "alpha_llb", "kb_mu_S", "T_Tc", "mu_0", "M_s", "cell_tip_h"], "sources": ["ref-llb-brillouin", "py-thermal-noise"]},
+    {"id": "eq-vdw-mfm-phase-signal", "symbols": ["mfm_phase", "mfm_tip", "mu_0"], "sources": ["ref-mfm-lift", "fem-demag-phi-io"]},
+    {"id": "eq-vdw-mfm-kernel-and-tip", "symbols": ["mfm_tip", "cell_tip_h"], "sources": ["ref-mfm-lift", "fem-demag-phi-io"]},
+    {"id": "eq-vdw-fem-stiffness-assembly", "symbols": ["A_tensor", "m_vec"], "sources": ["ref-fem-vdw-exchange", "fem-exchange-asm", "py-gmsh-periodic"]},
+    {"id": "eq-vdw-fdm-18neighbor-stencil", "symbols": ["A_tensor"], "sources": ["ref-fdm-vdw-exchange"]}
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "fm.WrinkleShell.thickness",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "finite and > 0; h/2 * max(|kappa|) < 1",
+        "meaning": "stała grubość normalna powłoki",
+        "backend_support": "FEM CPU/GPU, FDM CPU/GPU (z T0+ PBC)",
+        "problem_ir": "geometry.entries[].thickness"
+      },
+      {
+        "python": "Material.A_perp",
+        "type": "float lub MaterialParameterField lub None",
+        "default": "None",
+        "si_unit": "$\\mathrm{J\\,m^{-1}}$",
+        "validation": "finite and >= 0; None oznacza izotropię A_perp = A",
+        "meaning": "składowa międzywarstwowa tensora $\\mathbf A(\\mathbf r)$ wzdłuż $\\hat{\\mathbf n}(\\mathbf r)$",
+        "backend_support": "FEM CPU/GPU (kwadratura P1 CSR), FDM CPU/GPU FP64 (18-sąs.)",
+        "problem_ir": "materials[].exchange_stiffness_perp"
+      },
+      {
+        "python": "Material.Tc_field",
+        "type": "float lub MaterialParameterField lub None",
+        "default": "None",
+        "si_unit": "$\\mathrm{K}$",
+        "validation": "finite and > 0",
+        "meaning": "lokalna temperatura Curie $T_c(\\mathbf r)$ (np. z mapy odkształcenia)",
+        "backend_support": "planowane: FEM/FDM CPU/GPU FP64",
+        "problem_ir": "materials[].curie_temperature_field"
+      },
+      {
+        "python": "study.thermodynamics.scaling",
+        "type": "StrainThermodynamicLaw lub None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "parametry $T_{c,0} > 0, \\nu_{A,K,D} > 1$, skończona temperatura kąpieli $T \\ge 0$",
+        "meaning": "przeskalowanie Callena–Callena + dopuszczenie $M_s(\\mathbf r, T) \\ge 0$ na poddomenie PM",
+        "backend_support": "planowane: FEM/FDM CPU/GPU FP64",
+        "problem_ir": "thermodynamics"
+      },
+      {
+        "python": "study.llb",
+        "type": "LLBDynamics",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "temperature >= 0, spin_s > 0, lambda_damp > 0",
+        "meaning": "bezosobliwościowe ciągłe równanie LLB w $\\mathbb R^3$ z polem Brillouina–Landaua",
+        "backend_support": "planowane: FEM/FDM CPU/GPU FP64",
+        "problem_ir": "study.dynamics"
+      },
+      {
+        "python": "fm.analysis.compute_mfm_lift_scan",
+        "type": "callable",
+        "default": "lift_m=40e-9",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "lift_m > 0, powierzchnia nad $z_{\\mathrm{top}}$",
+        "meaning": "postprocesor dual-pass fazy MFM po zakrzywionej powierzchni z 1D/2D PBC",
+        "backend_support": "postprocessing FEM/FDM",
+        "problem_ir": "poza IR (postprocessing)"
+      }
+    ]
+  }
+}
