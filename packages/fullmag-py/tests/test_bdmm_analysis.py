@@ -1,6 +1,7 @@
 """Contracts for BDMM unfolding, trajectory spectra, fitting and scans."""
 
 import copy
+import hashlib
 import json
 import math
 
@@ -127,6 +128,33 @@ def _envelope_run(tmp_path):
     (tmp_path / "eigen" / "spectrum.v2.json").write_text(json.dumps(payload), encoding="utf-8")
     (tmp_path / "eigen" / "bdmm" / "envelopes.c128").write_bytes(envelope.astype("<c16").tobytes())
     return payload, envelope
+
+
+def test_load_immutable_generation_and_verify_both_members(tmp_path):
+    def digest(raw):
+        return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+    staged = tmp_path / "staged"
+    _, envelope = _envelope_run(staged)
+    members = {}
+    for member in sorted(p for p in staged.rglob("*") if p.is_file()):
+        raw = member.read_bytes()
+        members[member.relative_to(staged).as_posix()] = {"byte_length": len(raw), "sha256": digest(raw)}
+    body = {"schema_version": "frequency_domain_artifact_generation.v2", "producer": None, "members": members}
+    generation = digest(json.dumps(body, separators=(",", ":")).encode())
+    directory = tmp_path / "frequency_domain" / "generations" / generation[7:]
+    directory.parent.mkdir(parents=True)
+    staged.rename(directory)
+    marker = tmp_path / "frequency_domain" / "generation.v2.json"
+    marker.write_text(json.dumps({"generation_id": generation, "content": body}))
+    (tmp_path / "eigen").mkdir()
+    (tmp_path / "eigen" / "spectrum.v2.json").write_text("{}")
+    data = load_bdmm_spectrum(tmp_path)
+    np.testing.assert_array_equal(load_mode_envelope(data, sample_index=3, raw_mode_index=5), envelope)
+    member = directory / "eigen" / "bdmm" / "envelopes.c128"
+    member.write_bytes(bytes(member.stat().st_size))
+    with pytest.raises(ValueError, match="digest"):
+        load_bdmm_spectrum(tmp_path)
 
 
 def test_read_real_run_layout_and_project_selected_layers(tmp_path):

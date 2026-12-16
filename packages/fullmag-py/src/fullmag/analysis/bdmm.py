@@ -8,6 +8,7 @@ eigenvector shape and do not predict the response of a particular detector.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -268,6 +269,38 @@ def solve_bdmm(
     return parse_bdmm_spectrum(solve_bdmm_json(ir, lo, hi))
 
 
+def _committed_root(root: Path) -> Path:
+    """Prefer a committed modal generation over any stale legacy spectrum."""
+    selector = root / "frequency_domain" / "generation.v2.json"
+    if not selector.is_file():
+        return root
+    with selector.open(encoding="utf-8") as stream:
+        commit = json.load(stream)
+    body = commit.get("content") if isinstance(commit, dict) else None
+    if not isinstance(body, dict) or body.get("schema_version") != "frequency_domain_artifact_generation.v2":
+        raise ValueError("invalid BDMM generation selector")
+    encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    if commit.get("generation_id") != "sha256:" + digest:
+        raise ValueError("BDMM generation digest mismatch")
+    directory = root / "frequency_domain" / "generations" / digest
+    members = body.get("members")
+    if not isinstance(members, dict) or not directory.resolve().is_relative_to(root.resolve()):
+        raise ValueError("invalid BDMM generation directory")
+    for name in ("eigen/spectrum.v2.json", "eigen/bdmm/envelopes.c128"):
+        member = members.get(name)
+        path = (directory / name).resolve()
+        if not isinstance(member, dict) or not path.is_relative_to(directory.resolve()) or not path.is_file():
+            raise ValueError(f"missing BDMM generation member {name}")
+        checksum = hashlib.sha256()
+        with path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                checksum.update(chunk)
+        if member.get("sha256") != "sha256:" + checksum.hexdigest() or member.get("byte_length") != path.stat().st_size:
+            raise ValueError(f"BDMM generation member digest mismatch for {name}")
+    return directory
+
+
 def load_bdmm_spectrum(path: str | Path | Mapping[str, Any] | BdmmSpectrum) -> BdmmSpectrum:
     """Read JSON, a run directory, or a Zarr group with the JSON payload in its attributes.
 
@@ -282,6 +315,7 @@ def load_bdmm_spectrum(path: str | Path | Mapping[str, Any] | BdmmSpectrum) -> B
     if not source.exists():
         raise FileNotFoundError(source)
     if source.is_dir():
+        source = _committed_root(source)
         candidates = [source / "eigen/spectrum.v2.json", source / "spectrum.v2.json"]
         if source.name == "mode_fields.zarr" and source.parent.name == "eigen":
             candidates.append(source.parent / "spectrum.v2.json")
