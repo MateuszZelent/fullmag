@@ -19,8 +19,6 @@ use sha2::{Digest, Sha256};
 
 /// At most this many script runs are active at once.
 pub const MAX_CONCURRENT_RUNS: usize = 2;
-/// A stop request is graceful for this long, then the process tree is killed.
-pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// Tickets kept in memory; the oldest is dropped first.
 pub const MAX_TICKETS: usize = 64;
 pub const RECEIPT_SCHEMA: &str = "fullmag.script_run_receipt.v1";
@@ -845,6 +843,20 @@ pub fn plan_reconcile(state: &RunDirState) -> ReconcileAction {
     }
 }
 
+/// The CLI allows 30 s for terminal publication. Leave time to close its API
+/// and release output storage, while keeping cancellation of active runs short.
+pub fn stop_grace(progress: Option<&Value>) -> Duration {
+    if progress
+        .and_then(|p| p.get("solve_completed"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        Duration::from_secs(45)
+    } else {
+        Duration::from_secs(10)
+    }
+}
+
 /// Live state shown to the renderer, from the CLI's `progress.json`.
 pub fn state_from_progress(progress: Option<&Value>) -> &'static str {
     match progress
@@ -1211,6 +1223,19 @@ mod tests {
         assert_eq!(last["at"], "2026-10-05T10:00:12.500Z");
         assert_eq!(last_run_status("cancelled"), "cancelled");
         assert_eq!(last_run_status("not_started"), "failed");
+    }
+
+    #[test]
+    fn script_mode_terminal_ack_outlives_the_normal_stop_grace() {
+        let finishing = json!({"state": "running", "solve_completed": true});
+        assert!(stop_grace(Some(&finishing)) > Duration::from_secs(30));
+        for progress in [
+            None,
+            Some(json!({"state": "running", "solve_completed": false})),
+            Some(json!({"state": "waiting_for_solve"})),
+        ] {
+            assert_eq!(stop_grace(progress.as_ref()), Duration::from_secs(10));
+        }
     }
 
     #[test]

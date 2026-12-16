@@ -12708,6 +12708,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     return Err(error);
                 }
             };
+            solve_completed = is_final_stage;
+            if solve_completed {
+                crate::script_launch::note_solve_completed();
+            }
             if args.checkpoint_only
                 && matches!(&action, ResolvedScriptStageAction::SaveState { .. })
             {
@@ -12901,7 +12905,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             ) {
                 continuation_source = restored_saved_state_source;
             }
-            solve_completed = is_final_stage;
             live_workspace.push_log("success", synthetic_outcome.message);
             eprintln!(
                 "[fullmag] stage {}/{} ({}) completed (synthetic/mesh)",
@@ -13292,6 +13295,17 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             &mut current_fem_hmax_override,
             &mut current_adaptive_runtime_state,
         )?;
+        let stage_failed = stage_result.status == fullmag_runner::RunStatus::Failed
+            || stage_result
+                .completion
+                .as_ref()
+                .is_some_and(|completion| completion.status == "failed");
+        solve_completed = is_final_stage
+            && !stage_failed
+            && stage_result.status == fullmag_runner::RunStatus::Completed;
+        if solve_completed {
+            crate::script_launch::note_solve_completed();
+        }
         if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. }) {
             // Capture the plan that ran before rebuilding the post-stage mesh summary.
             // Every new relaxation supersedes the older state even when its evidence is absent.
@@ -13393,11 +13407,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
         }
 
-        let stage_failed = stage_result.status == fullmag_runner::RunStatus::Failed
-            || stage_result
-                .completion
-                .as_ref()
-                .is_some_and(|completion| completion.status == "failed");
         if let Some((source_id, source_method)) =
             completed_authored_orbit_source_id(&stage, &stage_result, stage_failed)
         {
@@ -13796,9 +13805,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             break;
         }
 
-        solve_completed = is_final_stage
-            && !stage_failed
-            && stage_result.status == fullmag_runner::RunStatus::Completed;
         let stage_status = if stage_failed { "failed" } else { "completed" };
         if let StudyIR::NonlinearDispersion { orbit, .. } = &stage.ir.study {
             let output_phase_count = if stage_failed { 0 } else { orbit.output_phase_count };
@@ -15193,8 +15199,17 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     continue;
                 }
             };
-            if let Some(mut heartbeat) = stage_heartbeat.take() {
-                heartbeat.finish();
+            solve_completed = stage_result.status == fullmag_runner::RunStatus::Completed
+                && !stage_result
+                    .completion
+                    .as_ref()
+                    .is_some_and(|completion| completion.status == "failed");
+            if solve_completed
+                && active_sequence
+                    .as_ref()
+                    .is_none_or(|sequence| sequence.remaining_stages.is_empty())
+            {
+                crate::script_launch::note_solve_completed();
             }
             if let Some(mut heartbeat) = stage_heartbeat.take() {
                 heartbeat.finish();
@@ -15206,11 +15221,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 runner_time_offset,
             );
 
-            solve_completed = stage_result.status == fullmag_runner::RunStatus::Completed
-                && !stage_result
-                    .completion
-                    .as_ref()
-                    .is_some_and(|completion| completion.status == "failed");
             // Handle mid-stage pause (first-class RunStatus::Paused from runner)
             if stage_result.status == fullmag_runner::RunStatus::Paused {
                 let offset_steps = offset_step_stats(&stage_result.steps, step_offset, runner_time_offset);

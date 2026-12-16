@@ -189,7 +189,7 @@ jobs:
         if: inputs.solver_profile == 'reference'
         run: |
           cargo test --locked -p fullmag-build-info -p fullmag-cli --lib
-          cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests private_variables_are_removed
+          cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests private_variables_are_removed script_mode_terminal_ack_outlives_the_normal_stop_grace
           cargo test --locked --release -p fullmag-cli --bin fullmag -- script_mode_ terminal_publication::tests live_delta_routing_tests asynchronous_initial_snapshot_keeps_its_capture_coordinates idle_preview_refresh_cannot_replace_newer_terminal_preview_provenance packaged_static_control_room_ non_current_session_matches_targets_explicit_session_status_with_scope_and_auth
           python scripts/ci/smoke_release_binaries.py target/release "$GITHUB_SHA"
 

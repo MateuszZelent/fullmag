@@ -16,6 +16,15 @@ import urllib.request
 import uuid
 
 
+def check_result_close(results: Path, *, solve: bool) -> None:
+    if (results / ".fullmag-active.lock").exists():
+        raise RuntimeError("The closed desktop script left its output directory locked")
+    if solve:
+        storage = json.loads((results / "output-storage.json").read_text(encoding="utf-8"))
+        if storage["state"] != "succeeded":
+            raise RuntimeError(f"Unfinished desktop output storage: {storage['state']}")
+
+
 def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, solve=False) -> None:
     """Close the interactive workspace before Compute or after a completed solve."""
     directory.mkdir()
@@ -70,7 +79,7 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, 
         if process.poll() is None:
             (directory / "stop-request").touch()
             try:
-                process.wait(timeout=30)
+                process.wait(timeout=50 if solve else 30)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
@@ -79,6 +88,7 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, 
     expected = (0, "completed") if solve else (130, "cancelled")
     if (process.returncode, outcome["status"]) != expected:
         raise RuntimeError(f"Desktop script did not acknowledge Stop: {outcome}")
+    check_result_close(directory / "results", solve=solve)
     with socket.socket() as check:
         check.settimeout(3)
         if check.connect_ex(("127.0.0.1", port)) == 0:

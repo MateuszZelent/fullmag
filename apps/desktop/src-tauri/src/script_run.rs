@@ -970,7 +970,7 @@ impl Supervisor {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .stop_requested_at
-                .is_some_and(|at| at.elapsed() >= STOP_GRACE);
+                .is_some_and(|at| at.elapsed() >= stop_grace(progress.as_ref()));
             if escalate && !killed {
                 killed = true;
                 tree.kill();
@@ -1220,7 +1220,7 @@ pub async fn script_run_status(
         .ok_or_else(|| format!("unknown script run: {run_handle}"))
 }
 
-/// Ask a run to stop: gracefully first, the process tree is ended after 10 s.
+/// Ask a run to stop. The supervisor gives completed runs time to flush results.
 #[tauri::command]
 pub async fn script_run_stop(
     host: State<'_, ScriptRunHost>,

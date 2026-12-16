@@ -386,7 +386,7 @@ script_open_recent(item_id: number): Promise<ScriptHandle>   // host re-reads pa
 script_preflight(ticket): Promise<ScriptPreflight>       // no execution (6.2)
 script_run(req: ScriptRunRequest): Promise<ScriptRunResult>
 script_run_status(run_handle): Promise<ScriptRunStatus>
-script_run_stop(run_handle): Promise<void>               // graceful, then tree kill after 10 s
+script_run_stop(run_handle): Promise<void>               // 10 s grace for active runs, 45 s after the final solve
 script_trust_forget(item_id): Promise<void>
 python_interpreter_status(): Promise<ResolvedInterpreter | InterpreterError>
 python_interpreter_set(path: string | null): Promise<ResolvedInterpreter | InterpreterError>

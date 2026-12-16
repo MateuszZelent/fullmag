@@ -150,24 +150,46 @@ struct Report {
     next_to_script: bool,
     api_port: Option<u16>,
     ui_ready: bool,
-    awaiting_command_after_solve: bool,
+    solve_phase: SolvePhase,
     finish_requested: bool,
     failure: Option<ExitKind>,
     finalized: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SolvePhase {
+    #[default]
+    Active,
+    Finalizing,
+    AwaitingCommand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopAction {
+    Terminate,
+    CancelWaiting,
+    Finish,
+}
+
 impl Report {
-    /// An idle window can unwind normally. An active solve still needs to stop.
-    fn request_stop(&mut self) -> bool {
+    fn request_stop(&mut self) -> StopAction {
         if self.stage == Some(Stage::WaitingForSolve) {
             self.failure.get_or_insert(ExitKind::Stopped);
-            return true;
+            return StopAction::CancelWaiting;
         }
-        if self.awaiting_command_after_solve && self.failure.is_none() {
+        if self.solve_phase != SolvePhase::Active && self.failure.is_none() {
             self.finish_requested = true;
-            return true;
+            return StopAction::Finish;
         }
-        false
+        StopAction::Terminate
+    }
+
+    fn set_solve_phase(&mut self, phase: SolvePhase) -> bool {
+        if self.finish_requested || self.solve_phase == phase {
+            return false;
+        }
+        self.solve_phase = phase;
+        true
     }
 }
 
@@ -206,17 +228,28 @@ pub(crate) fn note_stage(stage: Stage) {
     }
 }
 
-/// Record the idle interval under the same lock as the stop watcher. A close
-/// takes priority over dequeuing another solve from that interval.
+/// Protect the last successful solver result while its artifacts and live
+/// observations are still being committed. Errors still follow normal exit.
+pub(crate) fn note_solve_completed() {
+    set_solve_phase(SolvePhase::Finalizing);
+}
+
+/// A close takes priority over dequeuing another solve from the idle interval.
 pub(crate) fn set_awaiting_command_after_solve(waiting: bool) -> bool {
-    let Some((changed, finish_requested)) = with_report(|report| {
-        let changed = report.awaiting_command_after_solve != waiting;
-        report.awaiting_command_after_solve = waiting;
-        (changed, report.finish_requested)
-    }) else {
+    set_solve_phase(if waiting {
+        SolvePhase::AwaitingCommand
+    } else {
+        SolvePhase::Active
+    })
+}
+
+fn set_solve_phase(phase: SolvePhase) -> bool {
+    let Some((changed, finish_requested)) =
+        with_report(|report| (report.set_solve_phase(phase), report.finish_requested))
+    else {
         return false;
     };
-    if changed && !finish_requested {
+    if changed {
         write_progress();
     }
     finish_requested
@@ -457,7 +490,8 @@ fn progress_document(report: &Report) -> Value {
         "state": report.stage.unwrap_or(Stage::Starting).as_str(),
         "api_port": report.api_port,
         "ui_ready": report.ui_ready,
-        "awaiting_command_after_solve": report.awaiting_command_after_solve,
+        "solve_completed": report.solve_phase != SolvePhase::Active,
+        "awaiting_command_after_solve": report.solve_phase == SolvePhase::AwaitingCommand,
         "session_id": report.session_id,
         "at": now_rfc3339(),
     })
@@ -541,16 +575,21 @@ fn spawn_stop_watcher(stop_file: PathBuf) {
                 continue;
             }
             eprintln!("[fullmag] stop requested by the launching application");
-            if with_report(Report::request_stop) == Some(true) {
-                // process::exit skips destructors. In particular, Windows would
-                // keep the API child alive when the CLI is run without a job.
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < deadline {
-                    if FINALIZED.load(Ordering::SeqCst) {
-                        return;
+            match with_report(Report::request_stop) {
+                // The orchestrator owns the terminal ACK, output lease and
+                // receipt. A forced exit here would skip all three.
+                Some(StopAction::Finish) => return,
+                Some(StopAction::CancelWaiting) => {
+                    // Let the waiting loop unwind its API guard first.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        if FINALIZED.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(STOP_WATCH_INTERVAL);
                     }
-                    std::thread::sleep(STOP_WATCH_INTERVAL);
                 }
+                Some(StopAction::Terminate) | None => {}
             }
             if FINALIZED.load(Ordering::SeqCst) {
                 return;
@@ -915,16 +954,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_completed_idle_solve_can_close_successfully() {
+    fn script_mode_stop_only_finishes_a_completed_final_stage() {
         let mut report = Report {
             stage: Some(Stage::Running),
             ..Report::default()
         };
-        assert!(!report.request_stop());
+        assert_eq!(report.request_stop(), StopAction::Terminate);
         assert!(!report.finish_requested);
 
-        report.awaiting_command_after_solve = true;
-        assert!(report.request_stop());
+        report.solve_phase = SolvePhase::AwaitingCommand;
+        assert_eq!(report.request_stop(), StopAction::Finish);
         assert!(report.finish_requested);
         assert!(report.failure.is_none());
         assert_eq!(
@@ -936,9 +975,52 @@ mod tests {
             stage: Some(Stage::WaitingForSolve),
             ..Report::default()
         };
-        assert!(waiting.request_stop());
+        assert_eq!(waiting.request_stop(), StopAction::CancelWaiting);
         assert_eq!(waiting.failure, Some(ExitKind::Stopped));
         assert!(!waiting.finish_requested);
+    }
+
+    #[test]
+    fn script_mode_close_between_final_result_and_idle_preserves_finalization() {
+        let mut report = Report {
+            stage: Some(Stage::Running),
+            ..Report::default()
+        };
+        assert!(report.set_solve_phase(SolvePhase::Finalizing));
+        let progress = progress_document(&report);
+        assert_eq!(progress["solve_completed"], true);
+        assert_eq!(progress["awaiting_command_after_solve"], false);
+
+        // A close wins the race against returning to idle or accepting a new command.
+        assert_eq!(report.request_stop(), StopAction::Finish);
+        assert!(!report.set_solve_phase(SolvePhase::AwaitingCommand));
+        assert!(!report.set_solve_phase(SolvePhase::Active));
+        assert!(report.finish_requested);
+        assert_eq!(report.solve_phase, SolvePhase::Finalizing);
+        assert!(report.failure.is_none());
+
+        // The normal exit still reports errors from storage or publication.
+        let outcome = classify_outcome(
+            Some("terminal publication failed"),
+            report.failure,
+            Stage::Running,
+            None,
+            None,
+        );
+        assert_eq!(outcome.status, "failed");
+    }
+
+    #[test]
+    fn script_mode_next_solve_revokes_completed_close_handling() {
+        let mut report = Report {
+            stage: Some(Stage::Running),
+            solve_phase: SolvePhase::AwaitingCommand,
+            ..Report::default()
+        };
+        assert!(report.set_solve_phase(SolvePhase::Active));
+        assert_eq!(progress_document(&report)["solve_completed"], false);
+        assert_eq!(report.request_stop(), StopAction::Terminate);
+        assert!(!report.finish_requested);
     }
 
     #[test]
