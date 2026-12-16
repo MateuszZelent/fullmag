@@ -255,6 +255,7 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 self.assertIn("smoke_release_solver.py", commands)
                 self.assertLess(commands.index("stage_release_runtime.py"), commands.index("files_sha256"))
                 self.assertLess(commands.index("verify_release_bundle.py"), commands.index("smoke_release_solver.py"))
+                self.assertGreater(commands.rindex("verify_release_bundle.py"), commands.index("smoke_release_solver.py"))
                 self.assertTrue(steps[-1]["uses"].startswith("actions/upload-artifact@"))
 
     def test_workflow_rejects_unsafe_release_inputs(self) -> None:

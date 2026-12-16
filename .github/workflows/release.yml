@@ -272,6 +272,7 @@ jobs:
           python -B "$GITHUB_WORKSPACE/scripts/ci/smoke_release_solver.py" . "$GITHUB_WORKSPACE/examples/fdm_cpu_relax_smoke.py"
           xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" dbus-run-session -- \
             /usr/bin/python3 -B "$GITHUB_WORKSPACE/scripts/ci/smoke_release_gui.py" .
+          python "$GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . "$TAG" "$GITHUB_SHA" linux-x86_64
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v7
@@ -469,6 +470,8 @@ jobs:
           python "$env:GITHUB_WORKSPACE/scripts/ci/smoke_release_binaries.py" bin $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { throw "Windows CLI or API smoke failed" }
           python -B "$env:GITHUB_WORKSPACE/scripts/ci/smoke_release_solver.py" . "$env:GITHUB_WORKSPACE/examples/fdm_cpu_relax_smoke.py"
+          if ($LASTEXITCODE -ne 0) { throw "Windows solver smoke failed" }
+          python "$env:GITHUB_WORKSPACE/scripts/ci/verify_release_bundle.py" . $env:TAG $env:GITHUB_SHA windows-x86_64
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7

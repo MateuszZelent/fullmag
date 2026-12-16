@@ -115,7 +115,7 @@ def verify_runtime(inventory, destination):
     # can add the user's packages even with an isolated ._pth unless given -I.
     env = dict(os.environ, PATH="", PYTHONHOME="invalid-external-python",
                PYTHONPATH="invalid-external-modules", PYTHONNOUSERSITE="0")
-    result = subprocess.run([str(destination / "python/python.exe"), "-I", "-u", "-X", "utf8", "-c",
+    result = subprocess.run([str(destination / "python/python.exe"), "-I", "-u", "-B", "-X", "utf8", "-c",
         "import json,sys,sitecustomize; assert len(sitecustomize._dll_handles)==1; print(json.dumps(dict(version=list(sys.version_info[:3]), isolated=sys.flags.isolated, no_user_site=sys.flags.no_user_site, paths=sys.path, executable=sys.executable)))"],
         cwd=destination, env=env, capture_output=True, text=True, timeout=15, check=True)
     proof = json.loads(result.stdout)

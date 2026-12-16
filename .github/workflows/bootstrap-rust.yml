@@ -424,7 +424,9 @@ jobs:
           cargo test -p fullmag-api --bin fullmag-api isolated_snapshot --no-fail-fast
 
       - name: Run desktop script publication and close contracts
-        run: cargo test --locked -p fullmag-cli --bin fullmag -- script_mode_ terminal_publication::tests mark_closed_drops_provider_and_mutable_caches_but_retains_terminal_observations
+        run: |
+          cargo test --locked -p fullmag-runtime-control --lib -- desktop_release_disables_bytecode_for_probe_and_helper command_carries_utf8_flags packaged_command_is_isolated_and_rejects_changed_configuration
+          cargo test --locked -p fullmag-cli --bin fullmag -- script_mode_ terminal_publication::tests mark_closed_drops_provider_and_mutable_caches_but_retains_terminal_observations
 
       - name: Run native container recovery capability CLI contracts
         run: cargo test -p fullmag-cli --bin fullmag container_recovery_capabilities

@@ -129,8 +129,7 @@ pub fn configure_packaged_python(command: &mut Command, root: &Path) -> io::Resu
     let path = std::env::join_paths([root.join("bin"), root.join("python")])
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     command
-        .arg("-I")
-        .arg("-u")
+        .args(BUNDLE_FLAGS)
         .env_remove("PYTHONHOME")
         .env_remove("PYTHONPATH")
         .env_remove("PYTHONUSERBASE")
@@ -159,6 +158,7 @@ const PROBE_CODE: &str = "import sys,importlib.util as u;print(*sys.version_info
 /// UTF-8 switch passed to every helper child; unlike `PYTHONUTF8` it also
 /// works in isolated mode (`-I` implies `-E`).
 const UTF8_FLAGS: [&str; 2] = ["-X", "utf8"];
+const BUNDLE_FLAGS: [&str; 3] = ["-I", "-u", "-B"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterpreterSource {
@@ -472,15 +472,25 @@ fn probe(mut command: Command) -> Result<Probed, Rejection> {
 fn flags_for(isolated: bool) -> Vec<String> {
     let mut flags = Vec::new();
     if isolated {
-        flags.extend(["-I".to_string(), "-u".to_string()]);
+        flags.extend(BUNDLE_FLAGS.map(String::from));
     }
     flags.extend(UTF8_FLAGS.iter().map(|flag| flag.to_string()));
     flags
 }
 
-fn candidate_command(candidate: &Candidate) -> Command {
-    let mut command = Command::new(&candidate.program);
+fn interpreter_command(root: &Path, program: &Path) -> Command {
+    let mut command = Command::new(program);
     remove_local_compute_operator_token(&mut command);
+    // Keep the installed file inventory intact. The isolated Windows bundle
+    // ignores Python environment variables and uses -B in BUNDLE_FLAGS.
+    if cfg!(target_os = "linux") && root.join("release-manifest.json").is_file() {
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+    }
+    command
+}
+
+fn candidate_command(root: &Path, candidate: &Candidate) -> Command {
+    let mut command = interpreter_command(root, &candidate.program);
     command.args(&candidate.args);
     command
 }
@@ -537,8 +547,7 @@ impl ResolvedInterpreter {
     /// switch and (for the bundle) the isolation environment. Callers append
     /// their own arguments.
     pub fn command(&self, root: &Path) -> io::Result<Command> {
-        let mut command = Command::new(&self.path);
-        remove_local_compute_operator_token(&mut command);
+        let mut command = interpreter_command(root, &self.path);
         if self.isolated {
             configure_packaged_python(&mut command, root)?;
         } else {
@@ -602,8 +611,7 @@ fn resolve_with(
                 ignored.to_string_lossy()
             ));
         }
-        let mut command = Command::new(&bundle_python);
-        remove_local_compute_operator_token(&mut command);
+        let mut command = interpreter_command(root, &bundle_python);
         configure_packaged_python(&mut command, root).map_err(|error| {
             InterpreterError::BundleBroken {
                 reason: error.to_string(),
@@ -626,7 +634,7 @@ fn resolve_with(
     };
     if let Some(value) = chosen {
         let candidate = Candidate::new(&value.to_string_lossy(), PathBuf::from(&value), &[], source);
-        return match probe(candidate_command(&candidate)) {
+        return match probe(candidate_command(root, &candidate)) {
             Ok(probed) => Ok(resolved_from(
                 &candidate,
                 probed,
@@ -643,7 +651,7 @@ fn resolve_with(
     }
     let mut tried = Vec::new();
     for candidate in fallbacks {
-        match probe(candidate_command(&candidate)) {
+        match probe(candidate_command(root, &candidate)) {
             Ok(probed) if !probed.missing_packages.is_empty() => tried.push(Tried {
                 candidate: candidate.label.clone(),
                 source: candidate.source,
@@ -1032,6 +1040,30 @@ echo {missing}
         assert_eq!(json["tried"][0]["candidate"], "python3");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_release_disables_bytecode_for_probe_and_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let candidate = cand(
+            "python",
+            fake(root, "python", "3.12.2", 0),
+            InterpreterSource::Local,
+        );
+        let disables_cache = |cmd: &Command| {
+            cmd.get_envs().any(|(key, value)| {
+                key == "PYTHONDONTWRITEBYTECODE" && value.and_then(|v| v.to_str()) == Some("1")
+            })
+        };
+        assert!(!disables_cache(&candidate_command(root, &candidate)));
+        std::fs::write(root.join("release-manifest.json"), "{}").unwrap();
+        assert!(disables_cache(&candidate_command(root, &candidate)));
+        let resolved = resolve_with(root, None, None, None, vec![candidate]).unwrap();
+        assert!(disables_cache(&resolved.command(root).unwrap()));
+        assert_eq!(resolved.source, InterpreterSource::Local);
+        assert!(!resolved.isolated);
+    }
+
     #[test]
     fn command_carries_utf8_flags() {
         let resolved = ResolvedInterpreter {
@@ -1052,7 +1084,7 @@ echo {missing}
         assert!(command
             .get_envs()
             .any(|(key, value)| key == "PYTHONUTF8" && value.and_then(|v| v.to_str()) == Some("1")));
-        assert_eq!(flags_for(true), ["-I", "-u", "-X", "utf8"]);
+        assert_eq!(flags_for(true), ["-I", "-u", "-B", "-X", "utf8"]);
     }
 }
 
@@ -1162,7 +1194,7 @@ mod tests {
                 .get_args()
                 .map(|arg| arg.to_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["-I", "-u"]
+            ["-I", "-u", "-B"]
         );
         for name in ["PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE"] {
             assert!(command

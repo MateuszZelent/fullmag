@@ -116,7 +116,7 @@ def test_runtime_verification_poisoned_environment(tmp_path, distribution, monke
         assert kwargs["env"]["PYTHONPATH"] == "invalid-external-modules"
         assert kwargs["env"]["PYTHONNOUSERSITE"] == "0"
         assert args[0] == str(python_dir / "python.exe")
-        assert args[1:6] == ["-I", "-u", "-X", "utf8", "-c"]
+        assert args[1:7] == ["-I", "-u", "-B", "-X", "utf8", "-c"]
         return subprocess.CompletedProcess(args, 0, json.dumps(proof), "")
     monkeypatch.setattr(runtime.subprocess, "run", probe)
     if case == "valid":

@@ -103,7 +103,7 @@ Companions: `07-workspace-database.md` (items, events, `kv`, actors),
    those tests (suspended); the stub behaviour itself was probed in a shell.
 10. **Packaged Windows is different on purpose** (ADR 0047,
     `python_runtime.rs:82-134`): bundled CPython 3.12 under `python/`, run with
-    `-I -u`, `PYTHON*` removed, PATH limited to the app, and `FULLMAG_PYTHON` is
+    `-I -u -B`, `PYTHON*` removed, PATH limited to the app, and `FULLMAG_PYTHON` is
     *not* allowed to replace it. A user script there sees only the bundle's
     `site-packages` and cannot import its own sibling modules (isolated mode
     keeps the script directory off `sys.path`; the loader adds nothing,
