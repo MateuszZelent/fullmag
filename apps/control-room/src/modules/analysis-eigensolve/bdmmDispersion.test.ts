@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { buildBdmmPlotPoints, parseBdmmHarmonics } from "./bdmmDispersion";
+import { isFemBdmmSpectrum, parseFemBdmmHarmonics, readFemBdmmMode } from "@/shared/domain/analysis/femBdmm";
+import { buildBdmmPlotPoints, buildFemBdmmPlotPoints, parseBdmmHarmonics } from "./bdmmDispersion";
 import { loadNativeEigenModesForSource, parseNativeEigenModesPayload } from "./eigensolveModel";
 
 const harmonic = {
@@ -11,6 +12,55 @@ const harmonic = {
 };
 
 describe("BDMM unfolded dispersion", () => {
+  it.each(["eigen_spectrum.v2", "eigen_spectrum.v3"])(
+    "loads %s FEM Bloch weights on a 3D path with repeated raw indices", async (schema_version) => {
+      const harmonic3 = (orders: number[], k: number[], weights: number[]) =>
+        ({ orders, k_rad_per_m: k, weights_xyz: weights });
+      const harmonics = [
+        harmonic3([0, 0, 0], [1e6, 2e6, 3e6], [0.2, 0.3, 0.1]),
+        harmonic3([0, 1, 0], [1e6, 2e6, 9e6], [0.1, 0, 0.2]),
+      ];
+      const samples = [0, 1].map((sample_index) => ({
+        sample_index, k_vector: [1e6, 2e6, 3e6], path_s: sample_index * 5e6,
+        modes: [{ raw_mode_index: 8, frequency_real_hz: (5 + sample_index) * 1e9, bloch_harmonics: harmonics }],
+      }));
+      const payload = {
+        schema_version, solver_id: "fem_cpu_slepc", modes: samples[0]!.modes,
+        bdmm: { schema_version: "fem_bdmm.v1", translations_m: [[0, 0, 1e-7], [0, 1e-7, 0]],
+          reciprocal_rad_per_m: [[0, 0, 6e7], [0, 6e7, 0]], projection: "consistent_p1_envelope" },
+        samples,
+      };
+      expect(isFemBdmmSpectrum(payload)).toBe(true);
+      const result = await loadNativeEigenModesForSource(
+        { kind: "saved-run", runId: "run-A", discretization: "fem" } as never,
+        {
+          fetchDatasets: async () => ({ run_id: "run-A", items: [{
+            dataset_id: "ds", stage_id: "bands", product_kind: "modal_eigen", item_count: 2,
+          }] }) as never,
+          fetchDatasetItems: async () => ({
+            dataset_id: "ds", dataset_revision: "rev", total_count: 2,
+            items: [0, 1].map((i) => ({ item_id: `legacy-${i}`, sample_id: `legacy-${i}`,
+              item_kind: "eigen_mode", display_index: 8, frequency_hz: (5 + i) * 1e9 })),
+          }) as never,
+          fetchSpectrumV2: async () => ({ status: "ready", run_id: "run-A", stage_id: "bands", payload }) as never,
+        },
+      );
+      expect(result.modes.map((m) => [m.sampleIndex, m.modeIndex, m.pathS])).toEqual([[0, 8, 0], [1, 8, 5e6]]);
+      expect(result.modes.every((m) => m.datasetId === "ds" && m.femBdmmHarmonics?.length === 2)).toBe(true);
+      const zero = buildFemBdmmPlotPoints(result.modes, "0,0,0");
+      expect(zero.orders[0]).toEqual([0, 0, 0]);
+      expect(zero.points.map((p) => [p.pathRadPerUm, p.frequencyGHz])).toEqual([[0, 5], [5, 6]]);
+      expect(buildFemBdmmPlotPoints(result.modes, "0,1,0").points[0]?.harmonic.weights).toEqual([0.1, 0, 0.2]);
+      expect(readFemBdmmMode(payload, 1, 8)?.kVector).toEqual([1e6, 2e6, 3e6]);
+      expect(readFemBdmmMode(payload, 1, 0)).toBeNull();
+    },
+  );
+
+  it("rejects malformed FEM harmonics without affecting ordinary spectra", () => {
+    expect(isFemBdmmSpectrum({ schema_version: "eigen_spectrum.v2", samples: [] })).toBe(false);
+    expect(parseFemBdmmHarmonics([{ orders: [0, 0, 1.5], k_rad_per_m: [0, 0, 0], weights_xyz: [1, 0, 0] }])).toBeUndefined();
+    expect(parseFemBdmmHarmonics([{ orders: [0, 0, 0], k_rad_per_m: [0, 0, 0], weights_xyz: [-1, 0, 0] }])).toBeUndefined();
+  });
   it("preserves harmonics at repeated mode indices when the catalog has only legacy items", async () => {
     const samples = [0, 1].map((index) => ({
       sample_index: index,

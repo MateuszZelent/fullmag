@@ -1,3 +1,5 @@
+import type { BlochVector3, FemBdmmHarmonic } from "@/shared/domain/analysis/femBdmm";
+
 export type BdmmVector3 = readonly [number, number, number];
 export type BdmmWeight = "coherent" | "incoherent";
 export type BdmmZones = "three" | "all";
@@ -91,4 +93,62 @@ export function buildBdmmPlotPoints(
     }
   }
   return { points, total };
+}
+
+interface FemBdmmMode {
+  readonly id: string;
+  readonly frequencyGHz: number;
+  readonly pathS?: number | null;
+  readonly kVectorRadPerM?: BlochVector3;
+  readonly femBdmmHarmonics?: readonly FemBdmmHarmonic[];
+}
+
+export function blochOrderKey(orders: BlochVector3): string {
+  return orders.join(",");
+}
+
+/** Project one reciprocal order onto the authored path coordinate. */
+export function buildFemBdmmPlotPoints(modes: readonly FemBdmmMode[], order: string, limit = 20000) {
+  const orders = new Map<string, BlochVector3>();
+  let total = 0;
+  let maxStrength = 0;
+  for (const mode of modes) {
+    for (const harmonic of mode.femBdmmHarmonics ?? []) {
+      const key = blochOrderKey(harmonic.orders);
+      orders.set(key, harmonic.orders);
+      if (key !== order || mode.pathS == null || !Number.isFinite(mode.pathS) || !Number.isFinite(mode.frequencyGHz)) continue;
+      const strength = harmonic.weights[0] + harmonic.weights[1] + harmonic.weights[2];
+      if (!Number.isFinite(strength) || strength <= 0) continue;
+      total += 1;
+      maxStrength = Math.max(maxStrength, strength);
+    }
+  }
+  const stride = Math.max(1, Math.ceil(total / Math.max(1, limit)));
+  const points: {
+    modeId: string; pathRadPerUm: number; frequencyGHz: number; q?: BlochVector3;
+    harmonic: FemBdmmHarmonic; color: string;
+  }[] = [];
+  let index = 0;
+  for (const mode of modes) {
+    if (mode.pathS == null || !Number.isFinite(mode.pathS) || !Number.isFinite(mode.frequencyGHz)) continue;
+    for (const harmonic of mode.femBdmmHarmonics ?? []) {
+      if (blochOrderKey(harmonic.orders) !== order) continue;
+      const strength = harmonic.weights[0] + harmonic.weights[1] + harmonic.weights[2];
+      if (!Number.isFinite(strength) || strength <= 0 || index++ % stride !== 0) continue;
+      const maxComponent = Math.max(...harmonic.weights);
+      const [r, g, b] = harmonic.weights.map((v) => Math.round(255 * v / maxComponent));
+      const opacity = 0.25 + 0.75 * Math.sqrt(strength / maxStrength);
+      points.push({
+        modeId: mode.id, pathRadPerUm: mode.pathS * 1e-6,
+        frequencyGHz: mode.frequencyGHz, q: mode.kVectorRadPerM, harmonic,
+        color: `rgba(${r}, ${g}, ${b}, ${opacity})`,
+      });
+    }
+  }
+  const sortedOrders = [...orders.values()].sort((a, b) => {
+    const normA = a.reduce((sum, n) => sum + n * n, 0);
+    const normB = b.reduce((sum, n) => sum + n * n, 0);
+    return normA - normB || blochOrderKey(a).localeCompare(blochOrderKey(b));
+  });
+  return { orders: sortedOrders, points, total };
 }
