@@ -31,8 +31,9 @@ use fullmag_session::{
 
 const NVIDIA_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 const NVIDIA_NVML_SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
-// Docker initialization can collect three inventories within its 60 s parent timeout.
-// Each SMI + NVML scan may spend at most 2 + 12 s on discovery.
+// Cold Docker initialization can collect three inventories within its 60 s
+// parent timeout. Bound each scan to 5 s for SMI and 12 s for all NVML children.
+const NVIDIA_INITIAL_SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
 const NVIDIA_NVML_INITIAL_SCAN_TIMEOUT: Duration = Duration::from_secs(12);
 const NVIDIA_MEMORY_MIB: u64 = 1024 * 1024;
 
@@ -1194,9 +1195,9 @@ fn warm_gpu_probe_projection(
     EnforcementStatus,
 )> {
     nvidia_probe_unavailable(error).context("NVIDIA probe failure is not warm-recoverable")?;
-    let previous = previous.context(
-        "a transient NVIDIA probe failure requires a previous GPU inventory",
-    )?;
+    let previous = previous.with_context(|| {
+        format!("a transient NVIDIA probe failure requires a previous GPU inventory: {error:#}")
+    })?;
     let last_known = validate_warm_gpu_inventory(previous, readiness)?;
     Ok((
         Reported::Unavailable {
@@ -2332,6 +2333,14 @@ fn validate_memory(memory: MemoryObservation) -> Result<MemoryObservation> {
     Ok(memory)
 }
 
+fn nvidia_smi_timeout(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Duration {
+    if previous_devices.is_some() {
+        NVIDIA_SAMPLE_TIMEOUT
+    } else {
+        NVIDIA_INITIAL_SAMPLE_TIMEOUT
+    }
+}
+
 /// During discovery, earlier UUIDs must not consume the entire budget of later
 /// probes. Keep a single absolute deadline across all devices for live sampling.
 fn nvml_device_deadline(
@@ -2354,7 +2363,7 @@ fn discover_nvidia_gpus(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Resul
     const LEGACY_QUERY: &str =
         "uuid,pci.bus_id,name,memory.total,utilization.gpu,temperature.gpu";
 
-    let deadline = Instant::now() + NVIDIA_SAMPLE_TIMEOUT;
+    let deadline = Instant::now() + nvidia_smi_timeout(previous_devices);
     let (output, includes_mig_mode) = match query_nvidia_smi(QUERY_WITH_MIG_MODE, deadline) {
         Ok(output) => (output, true),
         Err(mig_query_error) if Instant::now() < deadline => {
@@ -3229,6 +3238,15 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_smi_only_extends_initial_discovery() {
+        assert_eq!(nvidia_smi_timeout(None), Duration::from_secs(5));
+        assert_eq!(nvidia_smi_timeout(Some(&[])), Duration::from_secs(2));
+        // Host initialization may run three independent scans before its 60 s deadline.
+        assert!((nvidia_smi_timeout(None) + NVIDIA_NVML_INITIAL_SCAN_TIMEOUT) * 3
+            < Duration::from_secs(60));
+    }
+
+    #[test]
     fn nvml_initial_inventory_does_not_starve_later_gpus() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -3563,5 +3581,12 @@ mod tests {
             format!("{error:#}").contains("requires a previous GPU inventory"),
             "cold-start transient GPU failure must remain an admission error: {error:#}"
         );
+        assert!(error.to_string().contains("exceeded its bounded sampling timeout"));
+
+        let missing = anyhow::Error::new(NvidiaProbeUnavailable::launch(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing executable"),
+        ));
+        let error = warm_gpu_probe_projection(&missing, None, &readiness).unwrap_err();
+        assert!(error.to_string().contains("launch nvidia-smi: missing executable"));
     }
 }
