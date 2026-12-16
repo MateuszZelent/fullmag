@@ -56,6 +56,8 @@ const ALLOWED_BACKEND_CONTAINER_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)-
 const ALLOWED_COMPOSE_NETWORK_RE = /^fullmag-(?:master|worktree-[a-z0-9._-]+)_default$/i;
 const EXEC_SOLVER_SAFE_ENV_RE =
   /^(?:FULLMAGVALID_[A-Z0-9_]+|TESTLAB_[A-Z0-9_]+|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|PYTHONUNBUFFERED)$/;
+// Standalone agent, no compiled @testlab/contracts dependency on the host.
+const MAX_SCENARIO_TIMEOUT_S = 86_400;
 const EXEC_SOLVER_MAX_STDOUT_CHARS = 512 * 1024;
 const REPO_SUITE_TIMEOUT_MS = 180_000;
 const REPO_SUITE_MAX_OUTPUT_CHARS = 512 * 1024;
@@ -1605,7 +1607,10 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         `${ephemeralDir}/_rusage.json`,
       );
 
-      const timeoutMs = Math.min(7200, Math.max(10, Number(execPayload?.timeout_s || 600))) * 1000;
+      const rawTimeout = Number(execPayload?.timeout_s ?? 600);
+      const timeoutMs = (Number.isFinite(rawTimeout)
+        ? Math.min(MAX_SCENARIO_TIMEOUT_S, Math.max(1, Math.round(rawTimeout)))
+        : 600) * 1000;
       const startedAt = Date.now();
       let stdoutAll = "";
       let stderrAll = "";
