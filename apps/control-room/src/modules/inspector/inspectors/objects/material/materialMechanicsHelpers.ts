@@ -588,8 +588,8 @@ export function resolveMaterialPropertiesFromDraft(
     return {
       Ms: null,
       Aex: null,
-      A_perp: null,
-      Tc: null,
+      ...(prev?.aPerpSet ? { A_perp: null } : {}),
+      ...(prev?.tcSet ? { Tc: null } : {}),
       Dind: null,
       Dbulk: null,
       ...buildElasticPropertiesFromDraft({

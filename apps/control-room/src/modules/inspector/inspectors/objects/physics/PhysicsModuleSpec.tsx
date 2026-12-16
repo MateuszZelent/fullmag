@@ -17,10 +17,7 @@ import type {
   ObjectInteractionKind,
   PhysicsGraphModuleResource,
 } from "@/kernel/api/apiTypes";
-import {
-  authoringWriteOptions,
-  runAuthoringMutationWithHistory,
-} from "@/kernel/authoring/authoringHistoryMutation";
+import { runAuthoringMutationWithHistory } from "@/kernel/authoring/authoringHistoryMutation";
 import {
   acknowledgedAuthoringSceneRevision,
   invalidateAuthoringMutationDependents,
@@ -28,7 +25,6 @@ import {
 import { useKernel } from "@/kernel/KernelContext";
 import {
   publishCommittedSceneResource,
-  resolveMaterialResourceKey,
   resolveSceneResourceRevision,
   useObjectInteractionResource,
   useSceneResource,
@@ -75,15 +71,13 @@ import {
 import {
   applyExchangeOrDmiStudyPatch,
   buildExchangeAndDmiRows,
-  buildExchangeObjectParams,
   buildExchangeOrDmiObjectParams,
 } from "./ExchangeAndDmiSpecs";
-import {
-  curvilinearScalarDraftEquals,
-  serializeCurvilinearScalarFieldToSceneField,
-  upsertObjectMaterialParameterField,
-} from "../curvilinearScalarField";
 import { PhysicsInteractionHelpDialog } from "./PhysicsInteractionHelpDialog";
+import {
+  commitObjectThermodynamicsMutation,
+  commitObjectVdwExchangeMutation,
+} from "./physicsModuleCommitHelpers";
 import {
   effectiveFieldMath,
   evaluatePhysicsModuleConflictOrLaneError,
@@ -92,7 +86,6 @@ import {
 import {
   asJsonRecord,
   buildModuleHelpContent,
-  commitObjectExchangeMutation,
   errorMessage,
   isRequiredModuleKind,
   isRestFetchableInteractionKind,
@@ -719,121 +712,18 @@ export function PhysicsModuleInspectorPanel({
                   }
 
                   if (draft.moduleKind === "thermodynamics") {
-                    const studyPatch: JsonObject = {};
-                    applyThermalOrPbcStudyPatch(draft, studyPatch);
-                    const tcFieldPayload = serializeCurvilinearScalarFieldToSceneField({
-                      mode: draft.tcMode,
-                      uniform: draft.tcScalar,
-                      expr: draft.tcExpr,
-                      frame: draft.tcFrame,
-                      unit: "K",
-                      preservedFunctionMeta: draft.tcFunctionMeta,
-                      preservedSampledField: draft.tcSampledField,
+                    await commitObjectThermodynamicsMutation({
+                      draft,
+                      base,
+                      targetObjId,
+                      mat,
+                      sceneData: scene.data,
+                      sceneBaseRevision,
+                      api: kernel.api,
+                      authoringHistory: kernel.authoringHistory,
+                      resources: kernel.resources,
+                      sessionScopeKey,
                     });
-                    const tcChanged = !curvilinearScalarDraftEquals(
-                      {
-                        mode: draft.tcMode,
-                        uniform: draft.tcScalar,
-                        expr: draft.tcExpr,
-                        frame: draft.tcFrame,
-                        unit: "K",
-                        preservedFunctionMeta: draft.tcFunctionMeta,
-                        preservedSampledField: draft.tcSampledField,
-                      },
-                      {
-                        mode: base.tcMode,
-                        uniform: base.tcScalar,
-                        expr: base.tcExpr,
-                        frame: base.tcFrame,
-                        unit: "K",
-                        preservedFunctionMeta: base.tcFunctionMeta,
-                        preservedSampledField: base.tcSampledField,
-                      },
-                    );
-                    await runAuthoringMutationWithHistory(
-                      {
-                        api: kernel.api,
-                        authoringHistory: kernel.authoringHistory,
-                        sessionScopeKey,
-                      },
-                      "Strain thermodynamics & Tc(r)",
-                      async ({ baseRevision }) => {
-                        let currentRev = baseRevision ?? sceneBaseRevision ?? 0;
-                        if (
-                          mat?.id &&
-                          draft.tcMode === "uniform" &&
-                          (draft.tcScalar !== base.tcScalar || base.tcMode !== "uniform")
-                        ) {
-                          const matResp = await kernel.api.model.patchMaterialAsset(
-                            mat.id,
-                            {
-                              properties: {
-                                ...(asJsonRecord(mat.properties) ?? {}),
-                                Tc: draft.tcScalar,
-                              },
-                            },
-                            authoringWriteOptions(currentRev, sessionScopeKey),
-                          );
-                          currentRev = acknowledgedAuthoringSceneRevision(matResp);
-                          publishCommittedSceneResource(
-                            kernel.resources,
-                            matResp.committed_scene,
-                            currentRev,
-                            undefined,
-                            true,
-                            sessionScopeKey,
-                            kernel.api.resourceCacheScope,
-                          );
-                          kernel.resources.invalidate(
-                            resolveMaterialResourceKey(mat.id),
-                            currentRev,
-                          );
-                        }
-                        const mergePatch: JsonObject = { study: studyPatch };
-                        if (tcChanged && scene.data?.objects) {
-                          const nextObjects = scene.data.objects.map((obj) =>
-                            obj.id === targetObjId
-                              ? {
-                                  ...obj,
-                                  material_parameter_fields: upsertObjectMaterialParameterField(
-                                    obj.material_parameter_fields,
-                                    targetObjId,
-                                    "tc",
-                                    tcFieldPayload,
-                                  ),
-                                }
-                              : obj,
-                          );
-                          mergePatch.objects = structuredClone(nextObjects) as JsonObject[];
-                        }
-                        const tx = await kernel.api.model.commitTransaction(
-                          {
-                            kind: "merge_patch",
-                            base_revision: currentRev,
-                            merge_patch: mergePatch,
-                          },
-                          sessionScopeKey ? { sessionScopeKey } : undefined,
-                        );
-                        const rev = acknowledgedAuthoringSceneRevision(tx);
-                        publishCommittedSceneResource(
-                          kernel.resources,
-                          tx.committed_scene,
-                          rev,
-                          undefined,
-                          true,
-                          sessionScopeKey,
-                          kernel.api.resourceCacheScope,
-                        );
-                        invalidateAuthoringMutationDependents(
-                          kernel.resources,
-                          "interaction",
-                          rev,
-                        );
-                        kernel.resources.invalidate(MODEL_PHYSICS_GRAPH_PATH, rev);
-                        kernel.resources.invalidate(PHYSICS_GRAPH_RESOURCE_KEY, rev);
-                        return tx;
-                      },
-                    );
                     return true;
                   }
 
@@ -881,147 +771,19 @@ export function PhysicsModuleInspectorPanel({
                   }
 
                   if (draft.moduleKind === "exchange") {
-                    const exchangeParams = buildExchangeObjectParams(draft);
-                    const aPerpFieldPayload = draft.vdwAnisotropicExchange
-                      ? serializeCurvilinearScalarFieldToSceneField({
-                          mode: draft.aPerpMode,
-                          uniform: draft.aPerp,
-                          expr: draft.aPerpExpr,
-                          frame: draft.aPerpFrame,
-                          unit: "J/m",
-                          preservedFunctionMeta: draft.aPerpFunctionMeta,
-                          preservedSampledField: draft.aPerpSampledField,
-                        })
-                      : null;
-                    const aPerpFieldChanged =
-                      draft.vdwAnisotropicExchange !== base.vdwAnisotropicExchange ||
-                      !curvilinearScalarDraftEquals(
-                        {
-                          mode: draft.aPerpMode,
-                          uniform: draft.aPerp,
-                          expr: draft.aPerpExpr,
-                          frame: draft.aPerpFrame,
-                          unit: "J/m",
-                          preservedFunctionMeta: draft.aPerpFunctionMeta,
-                          preservedSampledField: draft.aPerpSampledField,
-                        },
-                        {
-                          mode: base.aPerpMode,
-                          uniform: base.aPerp,
-                          expr: base.aPerpExpr,
-                          frame: base.aPerpFrame,
-                          unit: "J/m",
-                          preservedFunctionMeta: base.aPerpFunctionMeta,
-                          preservedSampledField: base.aPerpSampledField,
-                        },
-                      );
-                    const scalarAPerpChanged =
-                      draft.vdwAnisotropicExchange !== base.vdwAnisotropicExchange ||
-                      draft.aPerpMode !== base.aPerpMode ||
-                      draft.aPerp !== base.aPerp;
-                    await runAuthoringMutationWithHistory(
-                      {
-                        api: kernel.api,
-                        authoringHistory: kernel.authoringHistory,
-                        sessionScopeKey,
-                      },
-                      "Exchange interaction",
-                      async ({ baseRevision }) => {
-                        let currentRev =
-                          baseRevision ??
-                          objectInteraction.data?.scene_revision ??
-                          sceneBaseRevision;
-                        if (mat?.id && (draft.aex !== base.aex || scalarAPerpChanged)) {
-                          const matOptions = authoringWriteOptions(
-                            currentRev,
-                            sessionScopeKey,
-                          );
-                          const nextAPerpScalar =
-                            draft.vdwAnisotropicExchange && draft.aPerpMode === "uniform"
-                              ? draft.aPerp
-                              : null;
-                          const matResp =
-                            await kernel.api.model.patchMaterialAsset(
-                              mat.id,
-                              {
-                                properties: {
-                                  ...(asJsonRecord(mat.properties) ?? {}),
-                                  Aex: draft.aex,
-                                  A_perp: nextAPerpScalar,
-                                },
-                              },
-                              matOptions,
-                            );
-                          currentRev =
-                            acknowledgedAuthoringSceneRevision(matResp);
-                          publishCommittedSceneResource(
-                            kernel.resources,
-                            matResp.committed_scene,
-                            currentRev,
-                            undefined,
-                            true,
-                            sessionScopeKey,
-                            kernel.api.resourceCacheScope,
-                          );
-                          kernel.resources.invalidate(
-                            resolveMaterialResourceKey(mat.id),
-                            currentRev,
-                          );
-                          invalidateAuthoringMutationDependents(
-                            kernel.resources,
-                            "material",
-                            currentRev,
-                          );
-                        }
-                        if (aPerpFieldChanged && scene.data?.objects) {
-                          const nextObjects = scene.data.objects.map((obj) =>
-                            obj.id === targetObjId
-                              ? {
-                                  ...obj,
-                                  material_parameter_fields: upsertObjectMaterialParameterField(
-                                    obj.material_parameter_fields,
-                                    targetObjId,
-                                    "aex_perp",
-                                    aPerpFieldPayload,
-                                  ),
-                                }
-                              : obj,
-                          );
-                          const fieldTx = await kernel.api.model.commitTransaction(
-                            {
-                              kind: "merge_patch",
-                              base_revision: currentRev ?? 0,
-                              merge_patch: {
-                                objects: structuredClone(nextObjects) as JsonObject[],
-                              },
-                            },
-                            sessionScopeKey ? { sessionScopeKey } : undefined,
-                          );
-                          currentRev = acknowledgedAuthoringSceneRevision(fieldTx);
-                          publishCommittedSceneResource(
-                            kernel.resources,
-                            fieldTx.committed_scene,
-                            currentRev,
-                            undefined,
-                            true,
-                            sessionScopeKey,
-                            kernel.api.resourceCacheScope,
-                          );
-                        }
-                        return commitObjectExchangeMutation({
-                          objectId: targetObjId,
-                          enabled: draft.enabled,
-                          params: exchangeParams,
-                          baseRevision: currentRev,
-                          studyRec: asJsonRecord(scene.data?.study),
-                          sceneObjects: scene.data?.objects,
-                          sceneMaterials: scene.data?.materials,
-                          sessionScopeKey,
-                          api: kernel.api,
-                          resources: kernel.resources,
-                        });
-                      },
-                    );
+                    await commitObjectVdwExchangeMutation({
+                      draft,
+                      base,
+                      targetObjId,
+                      mat,
+                      sceneData: scene.data,
+                      sceneBaseRevision,
+                      interactionSceneRevision: objectInteraction.data?.scene_revision,
+                      api: kernel.api,
+                      authoringHistory: kernel.authoringHistory,
+                      resources: kernel.resources,
+                      sessionScopeKey,
+                    });
                     return true;
                   }
 
