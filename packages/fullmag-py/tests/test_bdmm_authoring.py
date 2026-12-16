@@ -113,6 +113,68 @@ def test_default_and_classic_operator():
     }
 
 
+@pytest.mark.parametrize("dirs", ["x", "xyz"])
+def test_fem_bdmm_magnetic_cell_has_aligned_periodic_faces(dirs):
+    pytest.importorskip("gmsh")
+    from fullmag.meshing import MeshOptions, generate_mesh
+
+    length = 32e-9
+    names = [f"{axis}_faces" for axis in dirs]
+    mesh = generate_mesh(
+        fm.Box(length, length, length), maximum_element_size=8e-9, order=1,
+        options=MeshOptions(periodic_pair_ids=names),
+    )
+    parts = mesh.to_ir("cell")
+    assert [p["pair_id"] for p in parts["periodic_boundary_pairs"]] == names
+    for axis, pair_id in enumerate(names):
+        pairs = [p for p in parts["periodic_node_pairs"] if p["pair_id"] == pair_id]
+        assert len(pairs) > 4
+        for pair in pairs:
+            a, b = (parts["nodes"][pair[key]] for key in ("node_a", "node_b"))
+            assert [v - u for u, v in zip(a, b)] == pytest.approx(
+                [length * (i == axis) for i in range(3)], abs=1.0e-14,
+            )
+
+
+@pytest.mark.parametrize("demag", [False, True])
+def test_fem_bdmm_keeps_signed_3d_path_and_selected_seams(tmp_path, demag):
+    source = SCRIPT[:SCRIPT.index("study.engine")] + f"""
+study.engine("fem")
+study.device("cpu", precision="double")
+study.mode("strict")
+study.pbc(x=True, z=True)
+study.objects.mesh.defaults(order=1, periodic_pair_ids=["x_faces", "z_faces"])
+bar = study.geometry(fm.Box(80e-9, 20e-9, 60e-9), name="bar")
+bar.Ms = 800e3
+bar.Aex = 13e-12
+bar.m = fm.texture.uniform(1, 0, 0)
+bar.mesh(maximum_element_size=6e-9, order=1)
+study.exchange()
+{"study.demag(model='airbox', variant='dirichlet')" if demag else "study.disable_demag()"}
+study.save("spectrum")
+study.stages.add_eigenmodes(
+    method="bdmm", operator="full_2x2", bc=fm.FloquetBC(["x_faces", "z_faces"]),
+    include_demag={demag}, magnetostatic_bc="{'floquet_airbox' if demag else 'open'}",
+    count=3, target="frequency_window", frequency_min=1e9, frequency_max=15e9,
+    k_sampling=fm.KPath([fm.KPoint("A", (-1e6, 0, 2e6)),
+                         fm.KPoint("B", (1e6, 0, -2e6))], [2]),
+)
+"""
+    loaded, stage = load_stage(tmp_path / "input.py", source)
+    assert stage["operator"]["kind"] == {"bdmm": {"harmonics": None, "thickness_modes": None}}
+    assert stage["spin_wave_bc"]["pair_ids"] == ["x_faces", "z_faces"]
+    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+    for i, script in enumerate((
+        render_scene_document_as_script(scene),
+        rewrite_loaded_problem_script(
+            loaded, overrides=builder_overrides_from_scene_document(scene)
+        )["rendered_source"],
+    )):
+        _, after = load_stage(tmp_path / f"export{i}.py", script)
+        for key in ("operator", "spin_wave_bc", "magnetostatic_bc", "k_sampling", "target"):
+            assert after[key] == stage[key]
+
+
 def test_zero_frequency_is_an_explicit_bdmm_target():
     stage = fm.Eigenmodes(
         outputs=[fm.SaveSpectrum()], operator="full_2x2", method="bdmm",

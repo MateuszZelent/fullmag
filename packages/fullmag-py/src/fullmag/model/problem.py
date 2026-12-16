@@ -799,6 +799,13 @@ def _fem_mesh_cache_key(
         },
         "cache_identity": _fem_cache_contract_identity(),
     }
+    # Older primitive mesh generators silently dropped periodic face pairs.
+    # Invalidate affected per-object entries, retaining unrelated cached meshes.
+    if any(
+        isinstance(options, Mapping) and options.get("periodic_pair_ids")
+        for options in ((mesh_workflow or {}).get("mesh_options"), (mesh_workflow or {}).get("default_mesh"))
+    ):
+        payload["periodic_mesh_dispatch"] = "occ_pairs.v1"
     if _coincident_closure is not None:
         payload["coincident_closure"] = _coincident_closure.to_ir()
     return sha256(
