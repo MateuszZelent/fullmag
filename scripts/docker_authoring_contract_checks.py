@@ -51,6 +51,8 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
     if bdmm:
         paths.extend(selected / 'examples' / 'validation' / name for name in (
             'bdmm_uniform.py', 'bdmm_stripes.py', 'check_bdmm_native.py', 'check_fdm_bloch_slab_eigen.py',
+            'bdmm_fem_exchange.py', 'bdmm_fem_bulk.py', 'bdmm_fem_antidot.py',
+            'check_bdmm_fem.py', 'check_bdmm_fem_contract.py',
         ))
     if static_probes:
         paths.extend(selected / name for name in (
@@ -155,6 +157,10 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
              'PYTHONDONTWRITEBYTECODE=1', '/usr/local/bin/python3', '-B', '-m', 'unittest', 'discover',
              '-s', '/opt/fullmag/source/examples/validation', '-p', 'check_bdmm_native.py', '-v'),
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
+             'PYTHONDONTWRITEBYTECODE=1', '/usr/local/bin/python3', '-B', '-m', 'unittest', 'discover',
+             '-s', '/opt/fullmag/source/examples/validation', '-p', 'check_bdmm_fem_contract.py', '-v'),
             ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-ir', '--test', 'bdmm_contract', '--', '--test-threads=1'),

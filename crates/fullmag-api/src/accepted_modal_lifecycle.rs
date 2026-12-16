@@ -974,6 +974,7 @@ mod tests {
         .unwrap();
         let context = adapter::ModalManifestPublishContext {
             bdmm_basis: None,
+            fem_bdmm_header: None,
             identity: artifact_identity,
             task_id: claim.task_id.as_str().to_owned(),
             attempt_id: claim.attempt_id.as_str().to_owned(),

@@ -2,7 +2,7 @@
 
 #[path = "accepted_bdmm_worker.rs"]
 mod bdmm;
-pub(crate) use bdmm::{bdmm_generation_budget, prepare_bdmm};
+pub(crate) use bdmm::{bdmm_generation_budget, fem_bdmm_header, prepare_bdmm};
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -256,6 +256,7 @@ pub(crate) struct FemEquilibriumCertificateV1 {
 #[derive(Clone, Debug)]
 pub(crate) struct ModalManifestPublishContext {
     pub(crate) bdmm_basis: Option<fullmag_ir::BlochBasisIR>,
+    pub(crate) fem_bdmm_header: Option<Value>,
     pub(crate) identity: FrequencyDomainArtifactIdentity,
     pub(crate) task_id: String,
     pub(crate) attempt_id: String,
@@ -276,6 +277,7 @@ enum ModalInput {
 pub(crate) struct PreparedModalExecution {
     pub(crate) problem: fullmag_ir::ProblemIR,
     plan: fullmag_ir::ExecutionPlanIR,
+    fem_bdmm_header: Option<Value>,
     input: ModalInput,
     pub(crate) identity: FrequencyDomainArtifactIdentity,
     hydration_provenance: Option<HydratedEquilibriumProvenance>,
@@ -319,6 +321,7 @@ impl PreparedModalExecution {
 
     pub(crate) fn publish_context(&self) -> ModalManifestPublishContext {
         ModalManifestPublishContext {
+            fem_bdmm_header: self.fem_bdmm_header.clone(),
             bdmm_basis: match &self.input {
                 ModalInput::Bdmm(basis) => Some(*basis),
                 ModalInput::Fem { .. } => None,
@@ -402,6 +405,7 @@ pub(crate) fn prepare(
     let gate_plan = normalized_for_plan_gate.as_ref().unwrap_or(declared_plan);
     let eigen = fullmag_plan::accepted_fem_eigen_preparation_plan(BackendTarget::Fem, gate_plan)
         .context("validate the accepted FEM modal plan")?;
+    let fem_bdmm_header = fem_bdmm_header(eigen)?;
     let consumer_execution =
         validate_consumer_modal_execution_provenance(request, runtime, gate_plan)?;
     let model = &step.problem;
@@ -431,6 +435,7 @@ pub(crate) fn prepare(
     {
         bail!("accepted modal path exceeds its bounded sample count");
     }
+    bdmm::check_fem_bdmm_memory(eigen, model, sample_count, step.claim.lease.budget.memory_bytes)?;
     let samples: Vec<[f64; 3]> = expand_k_sampling(eigen.k_sampling.as_ref())
         .map_err(anyhow::Error::msg)?
         .into_iter()
@@ -506,6 +511,7 @@ pub(crate) fn prepare(
     Ok(PreparedModalExecution {
         problem,
         plan,
+        fem_bdmm_header,
         input: ModalInput::Fem { mesh, relax_handoff },
         identity,
         hydration_provenance,
@@ -2984,10 +2990,11 @@ pub(crate) fn validate_modal_control_json_members(
     identity: &FrequencyDomainArtifactIdentity,
     expected_samples: &[[f64; 3]],
     expected_resolved_device: Option<&str>,
+    fem_bdmm_header: Option<&Value>,
     has_member: impl Fn(&str) -> bool,
     read_member: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<()> {
-    validate_modal_members_for_plan(identity, expected_samples, expected_resolved_device, None, has_member, read_member)
+    validate_modal_members_for_plan(identity, expected_samples, expected_resolved_device, None, fem_bdmm_header, has_member, read_member)
 }
 
 fn validate_modal_members_for_plan(
@@ -2995,14 +3002,23 @@ fn validate_modal_members_for_plan(
     expected_samples: &[[f64; 3]],
     expected_resolved_device: Option<&str>,
     bdmm_basis: Option<fullmag_ir::BlochBasisIR>,
+    fem_bdmm_header: Option<&Value>,
     has_member: impl Fn(&str) -> bool,
     mut read_member: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<()> {
     let manifest_bytes = read_member("frequency_domain/manifest.v1.json")?;
     let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
     let requested = &manifest["requested_execution"];
-    let method_matches = match bdmm_basis {
-        Some(basis) => requested["backend"] == "fdm"
+    let method_matches = match (bdmm_basis, fem_bdmm_header) {
+        (None, Some(header)) => requested["backend"] == "fem"
+            && requested["method"] == "bdmm"
+            && requested["operator"] == serde_json::to_value(fullmag_ir::EigenOperatorIR::Bdmm(Default::default()))?
+            && requested["device"] == "cpu" && expected_resolved_device == Some("cpu")
+            && manifest["resolved_execution"]["device"] == "cpu"
+            && manifest["resolved_execution"]["bdmm"] == *header
+            && has_member("eigen/path.json") && has_member("eigen/spectrum.v2.json"),
+        (Some(_), Some(_)) => false,
+        (Some(basis), None) => requested["backend"] == "fdm"
             && requested["operator"] == serde_json::to_value(fullmag_ir::EigenOperatorIR::Bdmm(basis))?
             && requested["device"] == "cpu" && expected_resolved_device == Some("cpu")
             && manifest["resolved_execution"]["device"] == "cpu"
@@ -3010,7 +3026,8 @@ fn validate_modal_members_for_plan(
             && manifest["solver_model"] == "fdm_bdmm"
             && has_member("eigen/bdmm/envelopes.c128") && has_member("eigen/spectrum.v2.json")
             && has_member("eigen/path.json") && has_member("eigen/dispersion.csv"),
-        None => requested["backend"] == "fem" && requested["operator"] == "full_2x2",
+        (None, None) => requested["backend"] == "fem" && requested["operator"] == "full_2x2"
+            && requested.get("method").is_none_or(|method| method != "bdmm"),
     };
     if manifest["session_id"].as_str() != Some(identity.session_id.as_str())
         || manifest["run_id"].as_str() != Some(identity.run_id.as_str())
@@ -3057,6 +3074,14 @@ fn validate_modal_members_for_plan(
     };
     let samples_valid = if let Some(path_bytes) = path_bytes.as_deref() {
         let path: Value = serde_json::from_slice(path_bytes)?;
+        if let Some(header) = fem_bdmm_header {
+            bdmm::validate_fem_bdmm_spectrum(&path, header, expected_samples, false)?;
+            let spectrum: Value = serde_json::from_slice(&read_member("eigen/spectrum.v2.json")?)?;
+            bdmm::validate_fem_bdmm_spectrum(&spectrum, header, expected_samples, true)?;
+            if path["solver_model"] != spectrum["solver_id"] || path["samples"] != spectrum["samples"] {
+                bail!("FEM BDMM path and spectrum identity or modal data differs");
+            }
+        }
         let published = path["samples"]
             .as_array()
             .context("missing modal samples")?;
@@ -3329,6 +3354,7 @@ pub(crate) fn publish_streaming_manifest_v2_in_scope(
         &context.samples,
         context.resolved_device.as_deref(),
         context.bdmm_basis,
+        context.fem_bdmm_header.as_ref(),
         |relative| capture.commit.content.members.contains_key(relative),
         |relative| {
             capture
@@ -3459,6 +3485,7 @@ pub(crate) fn validate_manifest_v2_output(
         &context.samples,
         context.resolved_device.as_deref(),
         context.bdmm_basis,
+        context.fem_bdmm_header.as_ref(),
         |relative| manifest.members.contains_key(relative),
         |relative| {
             let member = manifest
@@ -3503,10 +3530,13 @@ fn validate_output(
     if bundle.run_id != identity.run_id || bundle.stage_id != identity.stage_id {
         bail!("modal result belongs to another run or stage");
     }
-    validate_modal_control_json_members(
+    let context = prepared.publish_context();
+    validate_modal_members_for_plan(
         identity,
         &prepared.samples,
         Some(prepared.resolved_device.as_str()),
+        context.bdmm_basis,
+        prepared.fem_bdmm_header.as_ref(),
         |relative| bundle.payloads.contains_key(relative),
         |relative| {
             bundle
@@ -3693,6 +3723,7 @@ mod tests {
         let runtime_id = "runtime:modal:attempt-1:epoch-1";
         let context = ModalManifestPublishContext {
             bdmm_basis: None,
+            fem_bdmm_header: None,
             identity: FrequencyDomainArtifactIdentity::try_new(
                 session_id,
                 run_id,
