@@ -72,11 +72,27 @@ def install_packages(root: Path, wheel: Path, *, native: bool = False) -> None:
             pins + f"\n{project} --hash=sha256:{digest}\n",
             encoding="utf-8",
         )
+        site = root / "python/site-packages"
+        # --target loses wheel data installed under lib/ when pip relocates
+        # site-packages. Gmsh ships its shared library there on both platforms.
+        prefix = Path(directory).resolve() / "installed"
+        destination = ["--prefix", str(prefix), "--ignore-installed"] if native else ["--target", str(site)]
         subprocess.run([
             sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
             "--require-hashes", "--only-binary=:all:", "--no-compile",
-            "--target", str(root / "python/site-packages"), "-r", str(requirements),
+            *destination, "-r", str(requirements),
         ], check=True)
+        if native:
+            paths = sysconfig.get_paths(vars={"base": str(prefix), "platbase": str(prefix)})
+            for source in {Path(paths["purelib"]), Path(paths["platlib"])}:
+                source.relative_to(prefix)
+                if source.is_dir():
+                    shutil.copytree(source, site, dirs_exist_ok=True)
+            library = "gmsh-4.15.dll" if sys.platform == "win32" else "libgmsh.so.4.15"
+            (root / "python/lib").mkdir(exist_ok=True)
+            shutil.copyfile(prefix / "lib" / library, root / "python/lib" / library)
+            (root / "licenses").mkdir(exist_ok=True)
+            shutil.copyfile(prefix / "share/doc/gmsh/LICENSE.txt", root / "licenses/Gmsh.txt")
     shutil.copyfile(wheel, root / "python" / wheel.name)
 
 

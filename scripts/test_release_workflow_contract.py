@@ -6,6 +6,7 @@ import re
 import runpy
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -155,14 +156,32 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 self.assertIn("--require-hashes", args)
                 locked = Path(args[args.index("-r") + 1]).read_text(encoding="utf-8")
                 self.assertIn(f"fullmag[meshing] @ {wheel.as_uri()} --hash=", locked)
+                self.assertIn("--ignore-installed", args)
+                prefix = Path(args[args.index("--prefix") + 1])
+                site = Path(sysconfig.get_path("purelib", vars={"base": str(prefix)}))
+                site.relative_to(prefix)
+                site.mkdir(parents=True)
+                (site / "gmsh.py").write_text("binding")
+                (prefix / "lib").mkdir(exist_ok=True)
+                (prefix / "lib" / library).write_bytes(b"native")
+                (prefix / "lib/gmsh.dll.lib").write_bytes(b"unused import library")
+                notices = prefix / "share/doc/gmsh"
+                notices.mkdir(parents=True)
+                (notices / "LICENSE.txt").write_text("notice")
                 for name in ("gmsh", "manifold3d", "meshio", "scipy", "trimesh", "numpy"):
                     line = next(line for line in locked.splitlines() if line.startswith(name + "=="))
                     count = 1 if name in {"meshio", "trimesh"} else 2
                     self.assertRegex(line, rf"^{name}==[\d.]+( --hash=sha256:[0-9a-f]{{64}}){{{count}}}$")
 
+            library = "gmsh-4.15.dll" if sys.platform == "win32" else "libgmsh.so.4.15"
+            (root / "python/site-packages").mkdir()
             with patch.object(subprocess, "run", side_effect=inspect_install) as install:
                 stage["install_packages"](root, wheel, native=True)
                 install.assert_called_once()
+            self.assertEqual((root / "python/site-packages/gmsh.py").read_text(), "binding")
+            self.assertEqual((root / "python/lib" / library).read_bytes(), b"native")
+            self.assertEqual((root / "licenses/Gmsh.txt").read_text(), "notice")
+            self.assertFalse((root / "python/lib/gmsh.dll.lib").exists())
 
     def test_release_registers_only_the_shipped_cpu_engine(self) -> None:
         stage = ROOT / "scripts/ci/stage_release_runtime.py"
