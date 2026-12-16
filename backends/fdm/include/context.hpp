@@ -267,6 +267,12 @@ struct DeviceMultilayerLayer {
     double *anisotropy_axis_x = nullptr;
     double *anisotropy_axis_y = nullptr;
     double *anisotropy_axis_z = nullptr;
+    bool has_curvilinear_dmi = false;
+    double dmi_interface_normal[3] = {0.0, 0.0, 1.0};
+    double *dmi_vec_x = nullptr;
+    double *dmi_vec_y = nullptr;
+    double *dmi_vec_z = nullptr;
+    std::vector<double> dmi_vec_host;
     double *exchange_face_xp = nullptr;
     double *exchange_face_yp = nullptr;
     double *exchange_face_zp = nullptr;
@@ -596,6 +602,12 @@ struct Context {
     // DMI
     bool has_interfacial_dmi = false;
     double D_interfacial = 0.0;
+    bool has_curvilinear_dmi = false;
+    double dmi_interface_normal[3] = {0.0, 0.0, 1.0};
+    double *dmi_vec_x = nullptr;
+    double *dmi_vec_y = nullptr;
+    double *dmi_vec_z = nullptr;
+    std::vector<double> dmi_vec_host;
     bool has_rotated_interfacial_dmi = false;
     double D_rotated_interfacial = 0.0;
     bool has_bulk_dmi = false;
@@ -3512,6 +3524,16 @@ bool context_upload_single_grid_anisotropy_axis_field(
     Context &ctx,
     const double *axis_xyz,
     uint64_t cell_count);
+bool context_upload_single_grid_curvilinear_dmi(
+    Context &ctx,
+    bool has_uniform_normal,
+    const double uniform_normal_xyz[3],
+    const double *dmi_vector_xyz,
+    uint64_t cell_count);
+bool context_upload_layer_curvilinear_dmi(
+    Context &ctx,
+    DeviceMultilayerLayer &layer,
+    const fullmag_fdm_layer_curvilinear_dmi_v1 &spec);
 
 /// Validate and upload per-layer spatial material fields and exchange face coefficients (host f64 -> device f64).
 bool context_upload_layer_spatial_material_fields(

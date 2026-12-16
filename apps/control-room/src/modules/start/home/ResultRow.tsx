@@ -12,6 +12,7 @@ import type { ApiWorkspaceItem } from "../model/workspaceApiTypes";
 import { thumbnailSource } from "../model/workspaceApiAdapters";
 import { ProjectThumb } from "../ui/ProjectThumb";
 import { StatusPill } from "../ui/StatusPill";
+import { FilenameLabel } from "./filenameParts";
 import { resultRowDomId } from "./ResultRow.model";
 
 export interface ResultRowProps {
@@ -58,11 +59,11 @@ function ResultRowImpl({ item, selected, position, thumbnailUrl, onSelect, onAct
       )}
       <span className="fm-start-row__main">
         <span className="fm-start-row__name">
-          <span className="fm-start-row__name-text">{item.name}</span>
+          <FilenameLabel className="fm-start-row__name-text" value={item.name} />
           {item.pinned ? <span className="fm-start-visually-hidden">, pinned</span> : null}
         </span>
         <span className="fm-start-row__path" title={path}>
-          {source ? `from ${source}` : shortenPath(folderOf(path), 4)}
+          {source ? `from ${source}` : <FilenameLabel value={shortenPath(folderOf(path), 4)} />}
         </span>
       </span>
       <span className="fm-start-badge fm-start-badge--script" title="Result folder">

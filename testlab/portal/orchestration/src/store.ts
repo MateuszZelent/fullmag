@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 import {
   expectedEntrypointForMode,
@@ -1415,7 +1416,45 @@ function parsePlainJsonObjectOrNull(raw: unknown): Record<string, unknown> | nul
   }
 }
 
+// The original JSON values are arrays (paths) or objects (RPC results). A
+// versioned JSON string is unambiguous and leaves old rows readable in place.
+const GIT_JSON_PREFIX = '"fmv-git-gzip-v1:';
+const MAX_GIT_JSON_BYTES = 4 * 1024 * 1024;
+
+function encodeGitJson(json: string): string {
+  const size = Buffer.byteLength(json);
+  if (size < 4096 || size > MAX_GIT_JSON_BYTES) return json;
+  const compressed = gzipSync(json, { level: 1 }).toString("base64");
+  const encoded = GIT_JSON_PREFIX + compressed + '"';
+  return encoded.length < size ? encoded : json;
+}
+
+function decodeGitJson(raw: string): string {
+  if (!raw.startsWith('"')) return raw;
+  if (!raw.startsWith(GIT_JSON_PREFIX) || !raw.endsWith('"') || raw.length > MAX_GIT_JSON_BYTES) {
+    throw new Error("Invalid Git comparison encoding");
+  }
+  const bytes = Buffer.from(raw.slice(GIT_JSON_PREFIX.length, -1), "base64");
+  return gunzipSync(bytes, { maxOutputLength: MAX_GIT_JSON_BYTES }).toString("utf8");
+}
+
+function isGitDiffJob(lane: unknown, payload: Record<string, unknown>): boolean {
+  return lane === "fast_rpc" && payload.rpc_kind === "git_diff_files";
+}
+
+function encodeProvisionResult(
+  job: Pick<ProvisionJobRecord, "lane" | "payload">,
+  result: Record<string, unknown>,
+): string {
+  const json = JSON.stringify(result);
+  return isGitDiffJob(job.lane, job.payload) ? encodeGitJson(json) : json;
+}
+
 function mapProvisionJobRow(row: Record<string, unknown>): ProvisionJobRecord {
+  const payload = parsePlainJsonObject(row.payload_json);
+  const result = isGitDiffJob(row.lane, payload) && typeof row.result_json === "string"
+    ? decodeGitJson(row.result_json)
+    : row.result_json;
   return {
     job_id: String(row.job_id),
     attempt_id: row.attempt_id === null || row.attempt_id === undefined ? null : String(row.attempt_id),
@@ -1428,8 +1467,8 @@ function mapProvisionJobRow(row: Record<string, unknown>): ProvisionJobRecord {
       row.requested_commit_sha === null || row.requested_commit_sha === undefined
         ? null
         : String(row.requested_commit_sha),
-    payload: parsePlainJsonObject(row.payload_json),
-    result: parsePlainJsonObjectOrNull(row.result_json),
+    payload,
+    result: parsePlainJsonObjectOrNull(result),
     error_code: row.error_code === null || row.error_code === undefined ? null : String(row.error_code),
     error_detail: row.error_detail === null || row.error_detail === undefined ? null : String(row.error_detail),
     claimed_by: row.claimed_by === null || row.claimed_by === undefined ? null : String(row.claimed_by),
@@ -14217,7 +14256,7 @@ export class TestLabStore {
         input.status,
         Math.max(0, Math.floor(input.ahead_by)),
         Math.max(0, Math.floor(input.behind_by)),
-        JSON.stringify(files),
+        encodeGitJson(JSON.stringify(files)),
         input.source,
         now,
       );
@@ -14249,7 +14288,7 @@ export class TestLabStore {
       status: row.status as CommitDiffRecord["status"],
       ahead_by: Number(row.ahead_by ?? 0),
       behind_by: Number(row.behind_by ?? 0),
-      changed_files: JSON.parse(String(row.changed_files_json ?? "[]")) as string[],
+      changed_files: JSON.parse(decodeGitJson(String(row.changed_files_json ?? "[]"))) as string[],
       source: row.source === "github_api" ? "github_api" : "provisioner_git",
       synced_at: String(row.synced_at),
     };
@@ -20831,7 +20870,7 @@ export class TestLabStore {
     const jobId = `prov_${Date.now().toString(36)}_${randomBytes(6).toString("hex")}`;
     const now = nowIso();
     const payloadJson = JSON.stringify(input.payload);
-    const resultJson = JSON.stringify(input.result);
+    const resultJson = encodeProvisionResult(input, input.result);
 
     return this.runInTransaction(() => {
       this.db
@@ -21069,7 +21108,7 @@ export class TestLabStore {
       }
 
       const now = nowIso();
-      const resultJson = input.result ? JSON.stringify(input.result) : null;
+      const resultJson = input.result ? encodeProvisionResult(current, input.result) : null;
       const errorCode =
         input.status === "failed"
           ? typeof input.error_code === "string" && input.error_code.trim().length > 0
@@ -21856,9 +21895,11 @@ export class TestLabStore {
   private detectAttemptHardwareFaultInternal(attemptId: string): string | null {
     const events = this.db
       .prepare(
-        `SELECT message FROM attempt_events
-          WHERE attempt_id = ?
-          ORDER BY seq DESC
+        `SELECT e.message
+           FROM run_attempts a
+           JOIN attempt_events e ON e.lab_run_id = a.lab_run_id AND e.attempt_id = a.attempt_id
+          WHERE a.attempt_id = ?
+          ORDER BY e.seq DESC
           LIMIT 20`,
       )
       .all(attemptId) as Array<{ message: string }>;

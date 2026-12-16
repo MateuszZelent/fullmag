@@ -43,6 +43,10 @@ pub enum FunctionKind {
     /// parameter. A material parameter field `fm.fields.function` (section 9);
     /// the functions of a mask.
     Field,
+    /// `(x, y, z) -> (vx, vy, vz)`; three outputs for a vector material
+    /// parameter field `fm.fields.vector_function` (for example curvilinear
+    /// anisotropy axes or interfacial DMI normals).
+    VectorField,
 }
 
 impl FunctionKind {
@@ -54,13 +58,14 @@ impl FunctionKind {
             Self::Profile => "profile",
             Self::Distance => "distance",
             Self::Field => "field",
+            Self::VectorField => "vector_field",
         }
     }
 
     /// Number of outputs a function of this kind returns.
     pub(crate) fn output_count(self) -> usize {
         match self {
-            Self::Mask => 3,
+            Self::Mask | Self::VectorField => 3,
             Self::Time | Self::Profile | Self::Distance | Self::Field => 1,
         }
     }

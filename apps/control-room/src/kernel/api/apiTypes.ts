@@ -4,14 +4,58 @@ export type AbsorbingBoundaryConfig = components["schemas"]["AbsorbingBoundaryIR
 export type SpatialAbsorbingLayer = components["schemas"]["SpatialAbsorbingLayerIR"];
 export type AbsorbingBoundaryGeometry = components["schemas"]["SpatialAbsorbingGeometryIR"];
 
+export interface MicroLabDeviceStatusResource {
+  readonly available: boolean;
+  readonly host_token_saved: boolean;
+  readonly can_resume: boolean;
+}
+
 type MicroLabSessionPath = paths["/v2/platform/microlab/session"];
 export type MicroLabLoginResource =
-  MicroLabSessionPath["post"]["responses"][200]["content"]["application/json"];
+  MicroLabSessionPath["post"]["responses"][200]["content"]["application/json"] & {
+    host_token_saved?: boolean;
+  };
 export type MicroLabIdentityResource =
-  MicroLabSessionPath["get"]["responses"][200]["content"]["application/json"];
+  MicroLabSessionPath["get"]["responses"][200]["content"]["application/json"] & {
+    host_token_saved?: boolean;
+  };
 
-export type MicroLabWorkspaceResource =
+type GeneratedMicroLabWorkspace =
   paths["/v2/platform/microlab/workspace"]["get"]["responses"][200]["content"]["application/json"];
+
+export type MicroLabWorkspaceSession = GeneratedMicroLabWorkspace["sessions"][number] & {
+  template_name?: string | null;
+  access_url?: string | null;
+  created_at_ms?: number | null;
+  started_at_ms?: number | null;
+  ended_at_ms?: number | null;
+  state_reason?: string | null;
+  error_summary?: string | null;
+};
+
+export type MicroLabWorkspaceTask = GeneratedMicroLabWorkspace["tasks"][number] & {
+  partition?: string | null;
+  num_cpus?: number | null;
+  memory_gb?: number | null;
+  time_limit?: string | null;
+  created_at_ms?: number | null;
+  started_at_ms?: number | null;
+  ended_at_ms?: number | null;
+  exit_code?: number | null;
+  state_reason?: string | null;
+  error_summary?: string | null;
+  error_details?: string | null;
+  script_path?: string | null;
+};
+
+export interface MicroLabWorkspaceResource {
+  sessions: MicroLabWorkspaceSession[];
+  tasks: MicroLabWorkspaceTask[];
+  tasks_available: boolean;
+  history_sessions?: MicroLabWorkspaceSession[];
+  history_tasks?: MicroLabWorkspaceTask[];
+  fetched_at_ms?: number;
+}
 
 export type ResourceRevision = string | number;
 type JsonPrimitive = boolean | null | number | string;
@@ -1851,6 +1895,205 @@ export interface DeleteSessionOptions extends RequestOptions {
 }
 
 type QueueOperation = paths["/v2/platform/microlab/queue"]["post"];
-export type MicroLabCommand = QueueOperation["requestBody"]["content"]["application/json"];
-export type MicroLabQueueReply = QueueOperation["responses"][200]["content"]["application/json"];
+type GeneratedMicroLabCommand = QueueOperation["requestBody"]["content"]["application/json"];
+type GeneratedMicroLabQueueReply = QueueOperation["responses"][200]["content"]["application/json"];
+
+export interface MicroLabCancelReply {
+  operation: "cancel";
+  cancelled?: boolean;
+  task_id?: number;
+  status?: string;
+  message?: string | null;
+}
+
+export interface MicroLabCancelJobReply {
+  operation: "cancel_job";
+  cancelled?: boolean;
+  job_id?: number;
+  status?: string;
+  message?: string | null;
+}
+
+export interface MicroLabTaskDetailsReply {
+  operation: "details";
+  task_id: number;
+  status: string;
+  state_reason?: string | null;
+  exit_code?: number | null;
+  error_summary?: string | null;
+  error_details?: string | null;
+  stdout_tail?: string | null;
+  stderr_tail?: string | null;
+  started_at_ms?: number | null;
+  ended_at_ms?: number | null;
+}
+
+export interface MicroLabConnectSessionReply {
+  operation: "connect_session";
+  slurm_job_id: string;
+  base_url: string;
+  token: string;
+}
+
+export interface MicroLabLogReply {
+  operation: "log";
+  target: "session" | "task";
+  id: number;
+  slurm_job_id: string | null;
+  diagnostic: string;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+}
+
+export interface MicroLabCatalogActivity {
+  id: number;
+  mode: "remote" | "remote-controlled" | "headless";
+  name: string;
+  status: string;
+  project_id: number;
+  partition: string;
+  slurm_job_id: string | null;
+  created_at: string | null;
+  submitted_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  expires_at: string | null;
+  time_limit: string;
+  retry_count: number;
+  next_retry_at: string | null;
+  error_code: string | null;
+  exit_code: number | null;
+}
+
+export type MicroLabCommand =
+  | GeneratedMicroLabCommand
+  | { operation: "connect_session"; job_id: number; slurm_job_id: string }
+  | { operation: "log"; target: "session" | "task"; id: number; slurm_job_id: string | null }
+  | { operation: "cancel"; task_id: number }
+  | { operation: "cancel_job"; job_id: number }
+  | { operation: "details"; task_id: number };
+
+export type MicroLabQueueReply =
+  | (GeneratedMicroLabQueueReply extends infer R
+      ? R extends { operation: "catalog" }
+        ? R & { activity?: readonly MicroLabCatalogActivity[] }
+        : R
+      : never)
+  | MicroLabConnectSessionReply
+  | MicroLabLogReply
+  | MicroLabCancelReply
+  | MicroLabCancelJobReply
+  | MicroLabTaskDetailsReply;
+
 export type MicroLabChunkRequest = paths["/v2/platform/microlab/chunk"]["post"]["requestBody"]["content"]["application/json"];
+
+export type MicroLabPoolPartition = "proxima" | "proxima-cpu" | "standard";
+export type MicroLabRequestedDevice = "auto" | "gpu" | "cpu";
+export type MicroLabPoolFailurePolicy = "continue_independent" | "stop_on_first_error";
+export type MicroLabPoolStatus =
+  | "provisioning"
+  | "running"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "cancelled";
+export type MicroLabPoolShardStatusKind =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+export type MicroLabPoolControlAction = "pause" | "resume" | "cancel";
+
+export interface MicroLabPoolInputFile {
+  readonly remote_name: string;
+  readonly local_path?: string;
+  readonly content_utf8?: string;
+  readonly content_base64?: string;
+  readonly expected_sha256?: string;
+}
+
+export interface MicroLabPoolTaskSpec {
+  readonly shard_id: string;
+  readonly label: string;
+  readonly script_source: string;
+  readonly input_files?: readonly MicroLabPoolInputFile[];
+  readonly parameters?: Record<string, unknown>;
+}
+
+export interface MicroLabCreatePoolRequest {
+  readonly name: string;
+  readonly project_id: number;
+  readonly partition: MicroLabPoolPartition;
+  readonly max_workers: number;
+  readonly num_cpus: number;
+  readonly memory_gb: number;
+  readonly time_limit: string;
+  readonly requested_device: MicroLabRequestedDevice;
+  readonly failure_policy?: MicroLabPoolFailurePolicy;
+  readonly output_directory?: string;
+  readonly shared_files?: readonly MicroLabPoolInputFile[];
+  readonly tasks: readonly MicroLabPoolTaskSpec[];
+}
+
+export interface MicroLabPoolOutputFile {
+  readonly path: string;
+  readonly size: number;
+  readonly sha256?: string;
+}
+
+export interface MicroLabPoolWorkerStatus {
+  readonly slot: number;
+  readonly task_id?: number;
+  readonly status: string;
+  readonly current_shard_id?: string;
+  readonly last_error?: string;
+}
+
+export interface MicroLabPoolShardStatus {
+  readonly shard_id: string;
+  readonly label: string;
+  readonly status: MicroLabPoolShardStatusKind;
+  readonly worker_task_id?: number;
+  readonly attempts: number;
+  readonly started_at_ms?: number;
+  readonly ended_at_ms?: number;
+  readonly elapsed_ms?: number;
+  readonly resolved_execution?: unknown;
+  readonly output_files: readonly MicroLabPoolOutputFile[];
+  readonly error_summary?: string;
+  readonly error_details?: string;
+}
+
+export interface MicroLabPoolSummary {
+  readonly pool_id: string;
+  readonly name: string;
+  readonly status: MicroLabPoolStatus;
+  readonly project_id: number;
+  readonly partition: MicroLabPoolPartition;
+  readonly requested_device: MicroLabRequestedDevice;
+  readonly failure_policy?: MicroLabPoolFailurePolicy;
+  readonly max_workers: number;
+  readonly num_cpus: number;
+  readonly memory_gb: number;
+  readonly time_limit: string;
+  readonly total_tasks: number;
+  readonly completed_tasks: number;
+  readonly running_tasks: number;
+  readonly failed_tasks: number;
+  readonly queued_tasks: number;
+  readonly output_directory: string;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+  readonly ended_at_ms?: number;
+}
+
+export interface MicroLabListPoolsResource {
+  readonly pools: readonly MicroLabPoolSummary[];
+}
+
+export interface MicroLabPoolDetail extends MicroLabPoolSummary {
+  readonly workers: readonly MicroLabPoolWorkerStatus[];
+  readonly shards: readonly MicroLabPoolShardStatus[];
+}

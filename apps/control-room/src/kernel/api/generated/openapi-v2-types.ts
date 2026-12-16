@@ -1212,6 +1212,76 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/microlab/device": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Check whether encrypted MicroLab host token persistence and 1-click resume are available for this local loopback UI */
+        get: operations["platform_get_platform_microlab_device"];
+        put?: never;
+        post?: never;
+        /** Delete any encrypted MicroLab CLI token and /dev/shm grant saved on this local host */
+        delete: operations["platform_delete_platform_microlab_device"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/pools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List autonomous MicroLab parallel headless pools owned by the signed-in user */
+        get: operations["platform_get_platform_microlab_pools"];
+        put?: never;
+        /** Create and launch an autonomous MicroLab parallel headless worker pool */
+        post: operations["platform_post_platform_microlab_pools"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/pools/{pool_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect live shard progress, worker slots, provenance, and output files for a MicroLab parallel pool */
+        get: operations["platform_get_platform_microlab_pools_pool_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/pools/{pool_id}/control": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Pause, resume, or cancel an autonomous MicroLab parallel headless pool */
+        post: operations["platform_post_platform_microlab_pools_pool_id_control"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/microlab/queue": {
         parameters: {
             query?: never;
@@ -1239,9 +1309,9 @@ export interface paths {
         /** Check the current MicroLab identity and access */
         get: operations["platform_get_platform_microlab_session"];
         put?: never;
-        /** Sign in to MicroLab with a CLI token */
+        /** Sign in to MicroLab with a CLI token or resume a saved local host login */
         post: operations["platform_post_platform_microlab_session"];
-        /** Discard the Fullmag session without revoking the MicroLab CLI token */
+        /** Discard the Fullmag session and optionally remove any saved encrypted host CLI token */
         delete: operations["platform_delete_platform_microlab_session"];
         options?: never;
         head?: never;
@@ -1255,7 +1325,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List the current MicroLab user's active Fullmag sessions and tasks */
+        /** List the current MicroLab user's active and recent historical Fullmag sessions and tasks */
         get: operations["platform_get_platform_microlab_workspace"];
         put?: never;
         post?: never;
@@ -23153,9 +23223,21 @@ export interface components {
             /** @enum {string} */
             kind: "function";
             unit?: string | null;
+        } | {
+            /** @enum {string} */
+            kind: "surface_normal";
+            polarity?: components["schemas"]["SceneSurfaceNormalPolarity"];
+            source?: components["schemas"]["SceneSurfaceNormalSource"];
+            unit?: string | null;
+        } | {
+            frame?: components["schemas"]["SceneRegionFrame"];
+            function: Record<string, unknown>;
+            /** @enum {string} */
+            kind: "vector_function";
+            unit?: string | null;
         };
         /** @enum {string} */
-        SceneMaterialParameterName: "ms" | "aex" | "alpha" | "ku1" | "ku2" | "anisotropy_axis" | "kc1" | "kc2" | "kc3" | "dind" | "dbulk";
+        SceneMaterialParameterName: "ms" | "aex" | "alpha" | "ku1" | "ku2" | "anisotropy_axis" | "kc1" | "kc2" | "kc3" | "dind" | "dbulk" | "dmi_interface_normal";
         SceneMaterialParameterValue: number | number[];
         SceneMaterialReference: {
             citation?: string | null;
@@ -23744,6 +23826,10 @@ export interface components {
             /** Format: double */
             offset_m: number;
         };
+        /** @enum {string} */
+        SceneSurfaceNormalPolarity: "outward" | "inward";
+        /** @enum {string} */
+        SceneSurfaceNormalSource: "auto" | "analytic_sdf" | "cad_brep" | "mesh_harmonic";
         SceneSurfaceRef: {
             object_id: string;
             orientation: number[];
@@ -32275,6 +32361,396 @@ export interface operations {
             };
         };
     };
+    platform_get_platform_microlab_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Local loopback host vault capability and saved-token status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        available: boolean;
+                        can_resume: boolean;
+                        host_token_saved: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_delete_platform_microlab_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Saved host token and container session grant cleared */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Host token persistence is restricted to local loopback Fullmag sessions */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_pools: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Autonomous parallel pool summaries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        pools: {
+                            completed_tasks: number;
+                            /** Format: int64 */
+                            created_at_ms: number;
+                            /** Format: int64 */
+                            ended_at_ms?: number;
+                            failed_tasks: number;
+                            /** @enum {string} */
+                            failure_policy: "continue_independent" | "stop_on_first_error";
+                            max_workers: number;
+                            memory_gb: number;
+                            name: string;
+                            num_cpus: number;
+                            output_directory: string;
+                            /** @enum {string} */
+                            partition: "proxima" | "proxima-cpu" | "standard";
+                            /** Format: uuid */
+                            pool_id: string;
+                            project_id: number;
+                            queued_tasks: number;
+                            /** @enum {string} */
+                            requested_device: "auto" | "gpu" | "cpu";
+                            running_tasks: number;
+                            /** @enum {string} */
+                            status: "provisioning" | "running" | "paused" | "completed" | "failed" | "cancelled";
+                            time_limit: string;
+                            total_tasks: number;
+                            /** Format: int64 */
+                            updated_at_ms: number;
+                        }[];
+                    };
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    platform_post_platform_microlab_pools: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    failure_policy?: "continue_independent" | "stop_on_first_error";
+                    max_workers: number;
+                    memory_gb: number;
+                    name: string;
+                    num_cpus: number;
+                    output_directory?: string;
+                    /** @enum {string} */
+                    partition: "proxima" | "proxima-cpu" | "standard";
+                    project_id: number;
+                    /** @enum {string} */
+                    requested_device: "auto" | "gpu" | "cpu";
+                    shared_files?: {
+                        content_base64?: string;
+                        content_utf8?: string;
+                        expected_sha256?: string;
+                        local_path?: string;
+                        remote_name: string;
+                    }[];
+                    tasks: {
+                        input_files?: {
+                            content_base64?: string;
+                            content_utf8?: string;
+                            expected_sha256?: string;
+                            local_path?: string;
+                            remote_name: string;
+                        }[];
+                        label: string;
+                        parameters?: unknown;
+                        script_source: string;
+                        shard_id: string;
+                    }[];
+                    time_limit: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Created autonomous MicroLab parallel pool */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, unknown>;
+                };
+            };
+            /** @description Invalid pool configuration or GPU partition mismatch */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Local deployment required or unconfined storage path */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_pools_pool_id: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                pool_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Detailed MicroLab pool status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        completed_tasks: number;
+                        /** Format: int64 */
+                        created_at_ms: number;
+                        /** Format: int64 */
+                        ended_at_ms?: number;
+                        failed_tasks: number;
+                        /** @enum {string} */
+                        failure_policy: "continue_independent" | "stop_on_first_error";
+                        max_workers: number;
+                        memory_gb: number;
+                        name: string;
+                        num_cpus: number;
+                        output_directory: string;
+                        /** @enum {string} */
+                        partition: "proxima" | "proxima-cpu" | "standard";
+                        /** Format: uuid */
+                        pool_id: string;
+                        project_id: number;
+                        queued_tasks: number;
+                        /** @enum {string} */
+                        requested_device: "auto" | "gpu" | "cpu";
+                        running_tasks: number;
+                        shards: {
+                            attempts: number;
+                            /** Format: int64 */
+                            elapsed_ms?: number;
+                            /** Format: int64 */
+                            ended_at_ms?: number;
+                            error_details?: string;
+                            error_summary?: string;
+                            label: string;
+                            output_files: {
+                                path: string;
+                                sha256?: string;
+                                size: number;
+                            }[];
+                            resolved_execution?: unknown;
+                            shard_id: string;
+                            /** Format: int64 */
+                            started_at_ms?: number;
+                            /** @enum {string} */
+                            status: "queued" | "running" | "completed" | "failed" | "cancelled";
+                            worker_task_id?: number;
+                        }[];
+                        /** @enum {string} */
+                        status: "provisioning" | "running" | "paused" | "completed" | "failed" | "cancelled";
+                        time_limit: string;
+                        total_tasks: number;
+                        /** Format: int64 */
+                        updated_at_ms: number;
+                        workers: {
+                            current_shard_id?: string;
+                            last_error?: string;
+                            slot: number;
+                            status: string;
+                            task_id?: number;
+                        }[];
+                    };
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Pool not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_pools_pool_id_control: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                pool_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    action: "pause" | "resume" | "cancel";
+                };
+            };
+        };
+        responses: {
+            /** @description Updated MicroLab pool status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, unknown>;
+                };
+            };
+            /** @description Missing or rejected credentials */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Pool not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     platform_post_platform_microlab_queue: {
         parameters: {
             query?: never;
@@ -32314,6 +32790,30 @@ export interface operations {
                     /** @enum {string} */
                     operation: "results";
                     task_id: number;
+                } | {
+                    job_id: number;
+                    /** @enum {string} */
+                    operation: "connect_session";
+                    slurm_job_id: string;
+                } | {
+                    id: number;
+                    /** @enum {string} */
+                    operation: "log";
+                    slurm_job_id: string | null;
+                    /** @enum {string} */
+                    target: "session" | "task";
+                } | {
+                    /** @enum {string} */
+                    operation: "cancel";
+                    task_id: number;
+                } | {
+                    job_id: number;
+                    /** @enum {string} */
+                    operation: "cancel_job";
+                } | {
+                    /** @enum {string} */
+                    operation: "details";
+                    task_id: number;
                 };
             };
         };
@@ -32325,6 +32825,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        activity?: {
+                            created_at: string | null;
+                            error_code: string | null;
+                            exit_code: number | null;
+                            expires_at: string | null;
+                            finished_at: string | null;
+                            id: number;
+                            /** @enum {string} */
+                            mode: "remote" | "remote-controlled" | "headless";
+                            name: string;
+                            next_retry_at: string | null;
+                            partition: string;
+                            project_id: number;
+                            retry_count: number;
+                            slurm_job_id: string | null;
+                            started_at: string | null;
+                            status: string;
+                            submitted_at: string | null;
+                            time_limit: string;
+                        }[];
                         enabled: boolean;
                         /** @enum {string} */
                         operation: "catalog";
@@ -32358,6 +32878,50 @@ export interface operations {
                         next_cursor: number | null;
                         /** @enum {string} */
                         operation: "results";
+                    } | {
+                        base_url: string;
+                        /** @enum {string} */
+                        operation: "connect_session";
+                        slurm_job_id: string;
+                        token: string;
+                    } | {
+                        diagnostic: string;
+                        id: number;
+                        /** @enum {string} */
+                        operation: "log";
+                        slurm_job_id: string | null;
+                        stderr: string;
+                        stdout: string;
+                        /** @enum {string} */
+                        target: "session" | "task";
+                        truncated: boolean;
+                    } | {
+                        cancelled: boolean;
+                        message?: string;
+                        /** @enum {string} */
+                        operation: "cancel";
+                        status: string;
+                    } | {
+                        cancelled: boolean;
+                        message?: string;
+                        /** @enum {string} */
+                        operation: "cancel_job";
+                        status: string;
+                    } | {
+                        /** Format: int64 */
+                        ended_at_ms?: number;
+                        error_details?: string;
+                        error_summary?: string;
+                        exit_code?: number;
+                        /** @enum {string} */
+                        operation: "details";
+                        /** Format: int64 */
+                        started_at_ms?: number;
+                        state_reason?: string;
+                        status: string;
+                        stderr_tail?: string;
+                        stdout_tail?: string;
+                        task_id: number;
                     };
                 };
             };
@@ -32395,6 +32959,7 @@ export interface operations {
                     "application/json": {
                         /** Format: int64 */
                         expires_at_ms: number;
+                        host_token_saved: boolean;
                         /** Format: int64 */
                         user_id: number;
                         username: string;
@@ -32404,6 +32969,8 @@ export interface operations {
             /** @description Missing or rejected credentials */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -32459,6 +33026,13 @@ export interface operations {
                 "application/json": {
                     /** Format: password */
                     cli_token: string;
+                    /** @description Encrypt and store the CLI token in the local host vault for 1-click and automatic local resumption. */
+                    remember_on_host?: boolean;
+                } | {
+                    /** @enum {boolean} */
+                    device_login: true;
+                    /** @description When true, overrides the current runtime sign-out tombstone for explicit 1-click resume. */
+                    explicit?: boolean;
                 };
             };
         };
@@ -32472,6 +33046,7 @@ export interface operations {
                     "application/json": {
                         /** Format: int64 */
                         expires_at_ms: number;
+                        host_token_saved: boolean;
                         /** Format: uuid */
                         session_handle: string;
                         /** Format: int64 */
@@ -32480,7 +33055,14 @@ export interface operations {
                     };
                 };
             };
-            /** @description Invalid CLI token format */
+            /** @description No current device login for this local loopback origin */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid login request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -32490,13 +33072,15 @@ export interface operations {
             /** @description Missing or rejected credentials */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Account inactive or two-factor setup required */
+            /** @description Account inactive, two-factor setup required, or host vault unavailable */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -32535,10 +33119,13 @@ export interface operations {
     };
     platform_delete_platform_microlab_session: {
         parameters: {
-            query?: never;
-            header: {
-                /** @description Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here. */
-                "x-fullmag-microlab-session": string;
+            query?: {
+                /** @description When true on a local loopback origin, also deletes cli-token-v1.enc and the /dev/shm grant. */
+                forget_host?: boolean;
+            };
+            header?: {
+                /** @description Opaque, per-login Fullmag handle. Required when signing out an active session; optional when forget_host=true on a verified local loopback origin. */
+                "x-fullmag-microlab-session"?: string;
             };
             path?: never;
             cookie?: never;
@@ -32546,24 +33133,29 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Session discarded */
-            200: {
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content: {
-                    "application/json": {
-                        signed_out: boolean;
-                    };
-                };
+                content?: never;
             };
             /** @description Missing or rejected credentials */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description Host token operations require a local loopback Fullmag session */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -32579,14 +33171,22 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Active Fullmag workloads for the verified MicroLab account */
+            /** @description Active and recent historical Fullmag workloads for the verified MicroLab account */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": {
-                        sessions: {
+                        /** Format: int64 */
+                        fetched_at_ms: number;
+                        history_sessions: {
+                            access_url?: string;
+                            /** Format: int64 */
+                            created_at_ms?: number;
+                            /** Format: int64 */
+                            ended_at_ms?: number;
+                            error_summary?: string;
                             /** Format: int64 */
                             id: number;
                             memory_gb: number;
@@ -32598,20 +33198,91 @@ export interface operations {
                             project_id: number | null;
                             project_name: string | null;
                             slurm_job_id: string | null;
+                            /** Format: int64 */
+                            started_at_ms?: number;
+                            state_reason?: string;
                             status: string;
+                            template_name: string;
+                            time_limit: string;
+                        }[];
+                        history_tasks: {
+                            /** Format: int64 */
+                            created_at_ms?: number;
+                            /** Format: int64 */
+                            ended_at_ms?: number;
+                            error_details?: string;
+                            error_summary?: string;
+                            exit_code?: number;
+                            /** Format: int64 */
+                            id: number;
+                            memory_gb?: number;
+                            /** @enum {string} */
+                            mode: "headless" | "ui" | "remote-controlled";
+                            name: string;
+                            num_cpus?: number;
+                            partition?: string;
+                            progress: number | null;
+                            /** Format: int64 */
+                            project_id: number | null;
+                            script_path?: string;
+                            slurm_job_id: string | null;
+                            /** Format: int64 */
+                            started_at_ms?: number;
+                            state_reason?: string;
+                            status: string;
+                            time_limit?: string;
+                        }[];
+                        sessions: {
+                            access_url?: string;
+                            /** Format: int64 */
+                            created_at_ms?: number;
+                            /** Format: int64 */
+                            ended_at_ms?: number;
+                            error_summary?: string;
+                            /** Format: int64 */
+                            id: number;
+                            memory_gb: number;
+                            name: string;
+                            num_cpus: number;
+                            num_gpus: number;
+                            partition: string;
+                            /** Format: int64 */
+                            project_id: number | null;
+                            project_name: string | null;
+                            slurm_job_id: string | null;
+                            /** Format: int64 */
+                            started_at_ms?: number;
+                            state_reason?: string;
+                            status: string;
+                            template_name: string;
                             time_limit: string;
                         }[];
                         tasks: {
                             /** Format: int64 */
+                            created_at_ms?: number;
+                            /** Format: int64 */
+                            ended_at_ms?: number;
+                            error_details?: string;
+                            error_summary?: string;
+                            exit_code?: number;
+                            /** Format: int64 */
                             id: number;
+                            memory_gb?: number;
                             /** @enum {string} */
                             mode: "headless" | "ui" | "remote-controlled";
                             name: string;
+                            num_cpus?: number;
+                            partition?: string;
                             progress: number | null;
                             /** Format: int64 */
                             project_id: number | null;
+                            script_path?: string;
                             slurm_job_id: string | null;
+                            /** Format: int64 */
+                            started_at_ms?: number;
+                            state_reason?: string;
                             status: string;
+                            time_limit?: string;
                         }[];
                         /** @description False when the upstream queue cannot identify Fullmag tasks reliably. */
                         tasks_available: boolean;
@@ -32621,6 +33292,8 @@ export interface operations {
             /** @description Missing or rejected credentials */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -32839,9 +33512,13 @@ export interface operations {
             /** @description Missing or invalid Bearer token */
             401: {
                 headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
         };
     };

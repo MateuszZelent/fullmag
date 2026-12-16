@@ -76,7 +76,9 @@ export function unitForMaterialParameter(
   if (parameter === "alpha") return "";
   if (parameter === "ku1" || parameter === "ku2") return "J/m^3";
   if (parameter === "dind" || parameter === "dbulk") return "J/m^2";
-  if (parameter === "anisotropy_axis") return "";
+  if (parameter === "anisotropy_axis" || parameter === "dmi_interface_normal") {
+    return "";
+  }
   return "A/m";
 }
 

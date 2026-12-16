@@ -52,11 +52,14 @@ export function resolveRemoteBackendViewMode(
   return "lobby";
 }
 
+export type RemoteLaunchTarget = "headless" | "remote-controlled" | number;
+
 export interface RemoteBackendsSnapshot {
   readonly connections: readonly RemoteBackendConnection[];
   readonly activeRemoteId: string | null;
   readonly activationGeneration: number;
   readonly dialogOpen: boolean;
+  readonly launchTarget?: RemoteLaunchTarget;
 }
 
 export interface RemoteBackendTestResult {
@@ -281,24 +284,24 @@ export const remoteBackends = {
     return SERVER_SNAPSHOT;
   },
 
-  openDialog(): void {
+  openDialog(launchTarget?: RemoteLaunchTarget): void {
     ensureHydrated();
     if (snapshot.dialogOpen) return;
-    snapshot = { ...snapshot, dialogOpen: true };
+    snapshot = { ...snapshot, dialogOpen: true, launchTarget };
     emit();
   },
 
   closeDialog(): void {
     ensureHydrated();
     if (!snapshot.dialogOpen) return;
-    snapshot = { ...snapshot, dialogOpen: false };
+    snapshot = { ...snapshot, dialogOpen: false, launchTarget: undefined };
     emit();
   },
 
   setDialogOpen(open: boolean): void {
     ensureHydrated();
     if (snapshot.dialogOpen === open) return;
-    snapshot = { ...snapshot, dialogOpen: open };
+    snapshot = { ...snapshot, dialogOpen: open, launchTarget: undefined };
     emit();
   },
 
@@ -482,11 +485,17 @@ export const remoteBackends = {
 };
 
 function handleMicroLabSettingChange(): void {
-  if (!microLabModule.getSnapshot() && snapshot.activeRemoteId !== null) {
+  if (!microLabModule.getSnapshot()) {
+    // Drop ephemeral grants even when another tab has focus. Manual connections
+    // are still hidden until the module is enabled again.
+    snapshot = {
+      ...snapshot,
+      connections: snapshot.connections.filter((connection) => !connection.microLabWorker),
+    };
     const active = snapshot.connections.find(
       (connection) => connection.id === snapshot.activeRemoteId,
     );
-    if (active?.kind === "microlab") {
+    if (snapshot.activeRemoteId !== null && (!active || active.kind === "microlab")) {
       snapshot = {
         ...snapshot,
         activeRemoteId: null,

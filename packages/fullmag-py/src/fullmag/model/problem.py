@@ -4083,6 +4083,7 @@ class Problem:
           _accepted_preparation: dict[str, object] | None = None,
           _airbox_estimate_only: bool = False,
           _airbox_mesh_proposal: bool = False,
+          _domain_mesh_build_only: bool = False,
     ) -> dict[str, object]:
         if (
             isinstance(self.study, NonlinearDispersion) and self.study.waveguide is not None
@@ -4336,8 +4337,11 @@ class Problem:
                     "Aex": float(magnet.material.A),
                     "alpha": float(magnet.material.alpha),
                     "Ku1": float(magnet.material.Ku1 or 0.0),
-                    "anisotropy_axis": list(
-                        magnet.material.anisU or (0.0, 0.0, 1.0)
+                    "anisotropy_axis": (
+                        list(magnet.material.anisU)
+                        if magnet.material.anisU is not None
+                        and not isinstance(magnet.material.anisU, MaterialParameterField)
+                        else [0.0, 0.0, 1.0]
                     ),
                 }
                 for magnet in self.magnets
@@ -4364,6 +4368,9 @@ class Problem:
                 payload["owner_geometry_name"] = owner_geometry_name
                 object_region_mesh_specs.append(payload)
             spacer_kinds_by_pair, vcma_interface_hints = self._coaxial_spacer_metadata()
+            realized_domain_sink: list[tuple[object, list[dict[str, object]], object | None]] | None = (
+                [] if _domain_mesh_build_only else None
+            )
             geometry_assets = build_geometry_assets_for_request(
                 requested_backend=runtime.backend_target,
                 geometries=geometries,
@@ -4378,8 +4385,10 @@ class Problem:
                 auxiliary_geometry_roles=dict(self.auxiliary_geometry_roles),
                 spacer_kinds_by_pair=spacer_kinds_by_pair,
                 vcma_interface_hints=vcma_interface_hints,
-                asset_cache=effective_asset_cache,
+                asset_cache=None if _domain_mesh_build_only else effective_asset_cache,
                 _copy_cached_assets=_copy_cached_geometry_assets,
+                _include_domain_mesh_ir=not _domain_mesh_build_only,
+                _realized_domain_mesh_sink=realized_domain_sink,
                 _frozen_source_meshes={name: item["document"]["source_mesh"] for name, item in source_preparations.items()},
                 _automatic_mesh_inputs=automatic_inputs,
                 _airbox_estimate_only=_airbox_estimate_only,
@@ -4391,6 +4400,22 @@ class Problem:
                 ):
                     raise ValueError("airbox estimate did not produce dimension bounds")
                 return geometry_assets["airbox_estimate"]
+            if _domain_mesh_build_only:
+                if (
+                    realized_domain_sink is None
+                    or len(realized_domain_sink) != 1
+                    or discretization is None
+                    or discretization.fem is None
+                ):
+                    raise ValueError("shared-domain FEM mesh build did not produce a domain mesh")
+                domain_mesh, region_markers, report_payload = realized_domain_sink[0]
+                return {
+                    "domain_mesh": domain_mesh,
+                    "region_markers": region_markers,
+                    "build_report": report_payload,
+                    "hmax": float(discretization.fem.hmax),
+                    "order": int(discretization.fem.order),
+                }
             if automatic_inputs is not None and geometry_assets is not None:
                 operations = geometry_assets["fem_domain_mesh_asset"]["build_report"]["operation_statuses"]
                 report = next(operation["details"] for operation in operations
@@ -4872,13 +4897,35 @@ class Problem:
         assignments: list[MaterialParameterAssignment] = []
         seen: set[str] = set()
         for magnet in self.magnets:
+            has_whole_object_axis = False
             for assignment in magnet.material_parameter_fields:
                 if assignment.assignment_id in seen:
                     raise ValueError(
                         f"material parameter assignment_id '{assignment.assignment_id}' is defined multiple times"
                     )
+                if (
+                    assignment.region_id is None
+                    and assignment.parameter in {"anisotropy_axis", "AnisotropyAxis"}
+                ):
+                    has_whole_object_axis = True
                 assignments.append(assignment)
                 seen.add(assignment.assignment_id)
+            if (
+                not has_whole_object_axis
+                and isinstance(magnet.material.anisU, MaterialParameterField)
+            ):
+                owner_id = magnet.object_id or magnet.name
+                assignment_id = f"{owner_id}:object:anisotropy_axis"
+                if assignment_id not in seen:
+                    assignments.append(
+                        MaterialParameterAssignment(
+                            assignment_id=assignment_id,
+                            owner_object=owner_id,
+                            parameter="AnisotropyAxis",
+                            value=magnet.material.anisU,
+                        )
+                    )
+                    seen.add(assignment_id)
         return assignments
 
     def _collect_voronoi_fields(self) -> list[dict[str, object]]:
@@ -4920,6 +4967,49 @@ class Problem:
                     "parameter": _parameter_name_to_ir(parameter),
                     "owner_object_id": owner_object_id,
                     **({"source_region_id": source_region_id} if source_region_id is not None else {}),
+                    "mesh_id": "inline",
+                    "mesh_generation_id": "inline",
+                    "location": str(payload["location"]),
+                    "component_count": int(payload["component_count"]),
+                    "unit": str(payload["unit"]),
+                    "values": vals,
+                    "min": min(vals),
+                    "max": max(vals),
+                    "mean": sum(vals) / len(vals),
+                    "provenance": {
+                        "source_kind": "override",
+                        "algorithm": "authored_sampled_inline",
+                        "timing_ms": 0.0,
+                    },
+                }
+                if asset_id in seen:
+                    if seen[asset_id] != asset:
+                        raise ValueError(
+                            f"material field asset_id {asset_id!r} has conflicting inline definitions"
+                        )
+                    continue
+                seen[asset_id] = asset
+                assets.append(asset)
+        # Also collect inline sampled assets attached directly to InterfacialDMI terms.
+        default_owner_id = (
+            (self.magnets[0].object_id or self.magnets[0].name) if self.magnets else "study"
+        )
+        for term in self.energy:
+            if isinstance(term, InterfacialDMI) and isinstance(
+                term.interface_normal, MaterialParameterField
+            ):
+                field_value = term.interface_normal
+                if field_value.values is None:
+                    continue
+                payload = field_value.to_ir()
+                if payload.get("kind") != "sampled":
+                    continue
+                asset_id = str(payload["asset_id"])
+                vals = [float(v) for v in field_value.values]
+                asset = {
+                    "asset_id": asset_id,
+                    "parameter": "dmi_interface_normal",
+                    "owner_object_id": default_owner_id,
                     "mesh_id": "inline",
                     "mesh_generation_id": "inline",
                     "location": str(payload["location"]),
@@ -5021,8 +5111,11 @@ class Problem:
                     "Aex": float(magnet.material.A),
                     "alpha": float(magnet.material.alpha),
                     "Ku1": float(magnet.material.Ku1 or 0.0),
-                    "anisotropy_axis": list(
-                        magnet.material.anisU or (0.0, 0.0, 1.0)
+                    "anisotropy_axis": (
+                        list(magnet.material.anisU)
+                        if magnet.material.anisU is not None
+                        and not isinstance(magnet.material.anisU, MaterialParameterField)
+                        else [0.0, 0.0, 1.0]
                     ),
                 }
                 for magnet in self.magnets

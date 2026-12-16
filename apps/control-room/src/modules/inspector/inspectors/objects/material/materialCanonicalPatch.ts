@@ -20,6 +20,7 @@ import {
   orthogonalizeAxisGramSchmidt,
   type UnifiedObjectMaterialDraft,
 } from "./materialShared";
+import { curvilinearVectorDraftEquals } from "../curvilinearNormalField";
 
 export function asJsonObject(value: unknown): JsonObject | null {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value)
@@ -141,7 +142,32 @@ export function computeAnisotropySyncPlan(
         committedStackState.get("uniaxial_anisotropy") !== true) ||
       draft.ku1 !== prev.ku1 ||
       draft.ku2 !== prev.ku2 ||
-      JSON.stringify(draft.uniaxialAxis) !== JSON.stringify(prev.uniaxialAxis));
+      !curvilinearVectorDraftEquals(
+        {
+          mode: draft.uniaxialAxisMode,
+          uniform: draft.uniaxialAxis,
+          polarity: draft.uniaxialAxisPolarity,
+          source: draft.uniaxialAxisSource,
+          exprX: draft.uniaxialAxisExprX,
+          exprY: draft.uniaxialAxisExprY,
+          exprZ: draft.uniaxialAxisExprZ,
+          frame: draft.uniaxialAxisFrame,
+          preservedFunctionMeta: draft.uniaxialAxisFunctionMeta,
+          preservedSampledField: draft.uniaxialAxisSampledField,
+        },
+        {
+          mode: prev.uniaxialAxisMode,
+          uniform: prev.uniaxialAxis,
+          polarity: prev.uniaxialAxisPolarity,
+          source: prev.uniaxialAxisSource,
+          exprX: prev.uniaxialAxisExprX,
+          exprY: prev.uniaxialAxisExprY,
+          exprZ: prev.uniaxialAxisExprZ,
+          frame: prev.uniaxialAxisFrame,
+          preservedFunctionMeta: prev.uniaxialAxisFunctionMeta,
+          preservedSampledField: prev.uniaxialAxisSampledField,
+        },
+      ));
 
   const effectiveCubicEnabled = draft.activateRequiredPhysics
     ? draft.cubicEnabled ||
@@ -502,9 +528,13 @@ export function buildAtomicMaterialCommitMergePatch(
       if (isTarget && optInObjectInteractions.length > 0) {
         for (const kind of optInObjectInteractions) {
           const existingParams = readExistingInteractionParams(nextStack, kind);
+          const hasExistingNormalField =
+            existingParams.interface_normal_field != null;
           const params =
             kind === "interfacial_dmi"
-              ? { interface_normal: [0, 0, 1], ...existingParams, dind: draft.dind }
+              ? hasExistingNormalField
+                ? { ...existingParams, dind: draft.dind }
+                : { interface_normal: [0, 0, 1], ...existingParams, dind: draft.dind }
               : kind === "bulk_dmi"
                 ? { ...existingParams, dbulk: draft.dbulk }
                 : existingParams;
@@ -530,7 +560,21 @@ export function buildAtomicMaterialCommitMergePatch(
 
       if (stackChanged) {
         objectsMutated = true;
-        return { ...obj, material_ref: nextMaterialRef, physics_stack: nextStack };
+        const nextFields =
+          isTarget && uniaxialChanged && Array.isArray(obj.material_parameter_fields)
+            ? obj.material_parameter_fields.filter(
+                (entry) =>
+                  !(!entry.region_id && entry.parameter === "anisotropy_axis"),
+              )
+            : obj.material_parameter_fields;
+        return {
+          ...obj,
+          material_ref: nextMaterialRef,
+          physics_stack: nextStack,
+          ...(nextFields !== obj.material_parameter_fields
+            ? { material_parameter_fields: nextFields }
+            : {}),
+        };
       }
       return isTarget ? { ...obj, material_ref: nextMaterialRef } : obj;
     });

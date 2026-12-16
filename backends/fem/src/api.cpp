@@ -17,6 +17,8 @@
 #include "cpu/mfem/interactions/demag.hpp"
 #include "cpu/mfem/interactions/demag_poisson_sparse_export.hpp"
 #include "cpu/mfem/interactions/dmi.hpp"
+#include "cpu/mfem/interactions/dmi_workspace.hpp"
+#include "cpu/mfem/interactions/exchange_runtime.hpp"
 #include "cpu/mfem/interactions/magnetoelastic.hpp"
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/interactions/transport_stage.hpp"
@@ -59,7 +61,9 @@
 #include "gpu/cuda/demag_poisson/stage_compute.hpp"
 #include "gpu/cuda/fields/vector_field_kernels.hpp"
 #include "gpu/cuda/integrators/rk/rk.hpp"
+#include "gpu/cuda/interactions/dmi/dmi_csr_operator.hpp"
 #include "gpu/cuda/relaxation/bb_exchange_mass.hpp"
+#include "gpu/cuda/relaxation/relaxation_state.hpp"
 #include "gpu/cuda/runtime/execution_receipt.hpp"
 #include "gpu/cuda/runtime/gpu_state_runtime.hpp"
 #include "gpu/cuda/runtime/performance_counters.hpp"
@@ -342,8 +346,7 @@ void apply_demag_solver_policy_to_step_stats(
     // No AMG profile when no AMG ran: the cuDSS direct solve builds none.
     if (!ctx.demag.enabled ||
         ctx.demag.solver.preconditioner != FULLMAG_FEM_PRECONDITIONER_AMG ||
-        fullmag::fem::gpu_demag_poisson_linear_solver(ctx) ==
-            fullmag::fem::GpuDemagPoissonLinearSolver::CudssDirect) {
+        fullmag::fem::gpu_demag_is_direct(fullmag::fem::gpu_demag_poisson_linear_solver(ctx))) {
         stats.demag_amg_relax_type = 0;
         stats.demag_amg_coarsening = 0;
         stats.demag_amg_interpolation = 0;
@@ -6093,6 +6096,15 @@ static fullmag_fem_backend *create_versioned_plan_backend(
         fullmag_fem_set_global_error("fullmag_fem_backend_create_v4 base plan ABI version/size mismatch");
         return nullptr;
     }
+    if (gpu_demag_solver_strategy == fullmag::fem::GpuDemagSolverStrategy::CudssFp32 &&
+        (!base.base.enable_demag || base.base.precision != FULLMAG_FEM_PRECISION_DOUBLE ||
+         base.base.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
+         (base.base.demag_realization != FULLMAG_FEM_DEMAG_AIRBOX_ROBIN &&
+          base.base.demag_realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET))) {
+        fullmag_fem_set_global_error(
+            "cudss_fp32 requires device Poisson demag and double precision state");
+        return nullptr;
+    }
     if (base.has_rotated_interfacial_dmi != 0 &&
         base.has_rotated_interfacial_dmi != 1) {
         fullmag_fem_set_global_error(
@@ -6166,8 +6178,6 @@ static fullmag_fem_backend *create_versioned_plan_backend(
     // gpu_demag_poisson_initialize inside create.
 #if FULLMAG_HAS_MFEM_STACK
     handle->context.poisson_demag.gpu_solver_strategy = gpu_demag_solver_strategy;
-#else
-    (void)gpu_demag_solver_strategy;
 #endif
     fullmag_fem_plan_desc native_plan = base.base;
     if (adaptive_config != nullptr) {
@@ -6182,6 +6192,14 @@ static fullmag_fem_backend *create_versioned_plan_backend(
         fullmag_fem_set_global_error(error);
         fullmag_fem_set_handle_error(handle, error);
         delete handle;
+        return nullptr;
+    }
+
+    if (gpu_demag_solver_strategy == fullmag::fem::GpuDemagSolverStrategy::CudssFp32 &&
+        fullmag::fem::gpu_demag_poisson_linear_solver(handle->context) !=
+            fullmag::fem::GpuDemagPoissonLinearSolver::CudssFp32Refined) {
+        fullmag_fem_backend_destroy(handle);
+        fullmag_fem_set_global_error("cudss_fp32 requires an initialized GPU Poisson FP32 factor");
         return nullptr;
     }
 
@@ -6266,6 +6284,9 @@ fullmag_fem_backend *fullmag_fem_backend_create_v6(
     case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS:
         strategy = fullmag::fem::GpuDemagSolverStrategy::Cudss;
         break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::CudssFp32;
+        break;
     default:
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_create_v6 received unsupported gpu_demag_solver_strategy");
@@ -6309,6 +6330,9 @@ fullmag_fem_backend *fullmag_fem_backend_create_v6_with_nm_markers_v1(
         break;
     case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS:
         strategy = fullmag::fem::GpuDemagSolverStrategy::Cudss;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::CudssFp32;
         break;
     default:
         fullmag_fem_set_global_error(
@@ -6365,6 +6389,9 @@ fullmag_fem_backend *fullmag_fem_backend_create_v6_with_mtj_ties_v1(
         break;
     case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS:
         strategy = fullmag::fem::GpuDemagSolverStrategy::Cudss;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::CudssFp32;
         break;
     default:
         fullmag_fem_set_global_error(
@@ -6855,6 +6882,90 @@ int fullmag_fem_backend_invalidate_fsal(fullmag_fem_backend *handle)
     ctx.adaptive_dt.prev_error_norm = 1.0;
     ctx.adaptive_dt.has_prev_error_norm = false;
     handle->last_error.clear();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_set_dmi_normal_field_v1(
+    fullmag_fem_backend *handle,
+    const double *nx,
+    const double *ny,
+    const double *nz,
+    uint64_t len)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_set_dmi_normal_field_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    auto &ctx = handle->context;
+    const auto prev_nx = ctx.dmi.interface_normal_x_field;
+    const auto prev_ny = ctx.dmi.interface_normal_y_field;
+    const auto prev_nz = ctx.dmi.interface_normal_z_field;
+    std::string error;
+    if (!fullmag::fem::set_dmi_interface_normal_field(ctx, nx, ny, nz, len, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_MFEM_STACK
+    if (ctx.dmi.workspace != nullptr) {
+        ctx.dmi.workspace->interfacial_csr_cache.valid = false;
+    }
+#endif
+    if (ctx.gpu_state.device.lifecycle.allocated) {
+        if (!fullmag::fem::context_upload_mfem_dmi_to_gpu_state(ctx, error)) {
+            ctx.dmi.interface_normal_x_field = prev_nx;
+            ctx.dmi.interface_normal_y_field = prev_ny;
+            ctx.dmi.interface_normal_z_field = prev_nz;
+            std::string rollback_err;
+            (void)fullmag::fem::context_upload_mfem_dmi_to_gpu_state(ctx, rollback_err);
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+    }
+    fullmag::fem::gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
+    ctx.stepper.workspace.fsal_valid = false;
+    ctx.gpu_state.device.rk.fsal_valid = false;
+#if FULLMAG_HAS_MFEM_STACK
+    const bool skip_eager_host_refresh =
+        ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
+        ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM;
+    if (!skip_eager_host_refresh && ctx.mfem_context.ready) {
+        if (!fullmag::fem::context_refresh_exchange_field_mfem(ctx, error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        if (ctx.gpu_state.device.lifecycle.allocated &&
+            ctx.effective_field.h_xyz.size() == ctx.mesh.n_nodes * 3u) {
+            if (!fullmag::fem::gpu_state_upload_effective_fields_aos(
+                    ctx.gpu_state.device,
+                    ctx.exchange.h_xyz.data(),
+                    ctx.demag.h_xyz.data(),
+                    ctx.zeeman.h_ext_xyz.data(),
+                    ctx.effective_field.h_xyz.data(),
+                    static_cast<uint64_t>(ctx.effective_field.h_xyz.size()),
+                    ctx.transfer_audit.audit,
+                    error) ||
+                !fullmag::fem::gpu_state_upload_local_vector_fields_aos(
+                    ctx.gpu_state.device,
+                    ctx.anisotropy.h_uniaxial_xyz.data(),
+                    ctx.anisotropy.h_cubic_xyz.data(),
+                    ctx.dmi.h_interfacial_xyz.data(),
+                    ctx.dmi.h_bulk_xyz.data(),
+                    ctx.oersted.h_basis_per_ampere_xyz.data(),
+                    ctx.oersted.h_xyz.data(),
+                    ctx.thermal_brown.h_xyz.data(),
+                    ctx.magnetoelastic.h_xyz.data(),
+                    static_cast<uint64_t>(ctx.effective_field.h_xyz.size()),
+                    ctx.transfer_audit.audit,
+                    error)) {
+                fullmag_fem_set_handle_error(handle, error);
+                return FULLMAG_FEM_ERR_INTERNAL;
+            }
+        }
+    }
+#endif
     return FULLMAG_FEM_OK;
 }
 
@@ -8568,6 +8679,9 @@ int fullmag_fem_backend_get_gpu_demag_linear_solver_v1(
     case fullmag::fem::GpuDemagPoissonLinearSolver::CudssDirect:
         *out_linear_solver = FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_DIRECT;
         break;
+    case fullmag::fem::GpuDemagPoissonLinearSolver::CudssFp32Refined:
+        *out_linear_solver = FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_FP32_REFINED;
+        break;
     case fullmag::fem::GpuDemagPoissonLinearSolver::Unavailable:
     default:
         *out_linear_solver = FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE;
@@ -8600,6 +8714,10 @@ int fullmag_fem_backend_get_gpu_demag_linear_solver_provenance_v1(
     case fullmag::fem::GpuDemagPoissonLinearSolver::CudssDirect:
         out_provenance->resolved_linear_solver =
             FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_DIRECT;
+        break;
+    case fullmag::fem::GpuDemagPoissonLinearSolver::CudssFp32Refined:
+        out_provenance->resolved_linear_solver =
+            FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_FP32_REFINED;
         break;
     case fullmag::fem::GpuDemagPoissonLinearSolver::Unavailable:
     default:

@@ -464,6 +464,9 @@ pub(crate) fn gpu_demag_linear_solver_name(value: u32) -> Result<Option<&'static
         ffi::FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE => Ok(None),
         ffi::FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_HYPRE_KRYLOV => Ok(Some("hypre_krylov")),
         ffi::FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_DIRECT => Ok(Some("cudss_direct")),
+        ffi::FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_FP32_REFINED => {
+            Ok(Some("cudss_fp32_refined"))
+        }
         other => Err(RunError {
             message: format!("FEM GPU demag linear-solver query returned unknown value {other}"),
         }),
@@ -475,6 +478,7 @@ pub(crate) fn gpu_demag_solver_strategy_name(value: u32) -> Result<&'static str,
         ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO => Ok("auto"),
         ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG => Ok("cg_amg"),
         ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS => Ok("cudss"),
+        ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32 => Ok("cudss_fp32"),
         other => Err(RunError {
             message: format!("FEM GPU demag solver strategy query returned unknown value {other}"),
         }),
@@ -1295,7 +1299,12 @@ mod tests {
                 .unwrap(),
             Some("cudss_direct")
         );
-        assert!(gpu_demag_linear_solver_name(3).is_err());
+        assert_eq!(
+            gpu_demag_linear_solver_name(ffi::FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_FP32_REFINED)
+                .unwrap(),
+            Some("cudss_fp32_refined")
+        );
+        assert!(gpu_demag_linear_solver_name(4).is_err());
 
         assert_eq!(
             gpu_demag_solver_strategy_name(ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO)
@@ -1312,7 +1321,12 @@ mod tests {
                 .unwrap(),
             "cudss"
         );
-        assert!(gpu_demag_solver_strategy_name(3).is_err());
+        assert_eq!(
+            gpu_demag_solver_strategy_name(ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32)
+                .unwrap(),
+            "cudss_fp32"
+        );
+        assert!(gpu_demag_solver_strategy_name(4).is_err());
 
         assert_eq!(
             gpu_demag_fallback_reason_name(ffi::FULLMAG_FEM_GPU_DEMAG_FALLBACK_NONE).unwrap(),
@@ -1438,6 +1452,10 @@ mod tests {
                 ffi::FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_DIRECT,
             ),
             (
+                "FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_FP32_REFINED",
+                ffi::FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_FP32_REFINED,
+            ),
+            (
                 "FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO",
                 ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO,
             ),
@@ -1448,6 +1466,10 @@ mod tests {
             (
                 "FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS",
                 ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS,
+            ),
+            (
+                "FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32",
+                ffi::FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32,
             ),
             (
                 "FULLMAG_FEM_GPU_DEMAG_FALLBACK_NONE",

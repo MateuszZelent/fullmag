@@ -1132,6 +1132,9 @@ pub struct FdmPlanIR {
     /// Interfacial DMI constant D [J/m²]. None = disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interfacial_dmi: Option<f64>,
+    /// Uniform interface normal for interfacial DMI (defaults to [0, 0, 1] when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmi_interface_normal: Option<[f64; 3]>,
     /// Rotated interfacial DMI constant D [J/m²]. None = disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated_interfacial_dmi: Option<f64>,
@@ -1541,10 +1544,24 @@ impl FdmPlanIR {
         let variable_exchange = self.material.a_field.is_some();
         let has_dmi = self.interfacial_dmi.is_some()
             || self.bulk_dmi.is_some()
-            || self.rotated_interfacial_dmi.is_some();
+            || self.rotated_interfacial_dmi.is_some()
+            || self.material.dmi_vector_field.is_some();
+        let non_z_dmi_normal = self.dmi_interface_normal.is_some_and(|n| {
+            let norm = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if norm <= 1e-12 {
+                true
+            } else {
+                let ux = n[0] / norm;
+                let uy = n[1] / norm;
+                let uz = n[2] / norm;
+                ((ux * ux) + (uy * uy) + (uz - 1.0) * (uz - 1.0)).sqrt() > 1e-12
+            }
+        });
         let spatial_anisotropy_or_faces = self.material.ku1_field.is_some()
             || self.material.ku2_field.is_some()
             || self.material.anisotropy_axis_field.is_some()
+            || self.material.dmi_vector_field.is_some()
+            || non_z_dmi_normal
             || self.material.exchange_face_x_plus.is_some()
             || self.material.exchange_face_y_plus.is_some()
             || self.material.exchange_face_z_plus.is_some();
@@ -1630,6 +1647,10 @@ pub struct FdmMaterialIR {
     pub ku2_field: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anisotropy_axis_field: Option<Vec<[f64; 3]>>,
+    /// Per-cell interfacial DMI vector field `d_i = D_i * n_hat_i` [J/m²] for
+    /// curvilinear or non-uniform interfacial DMI in the Bond-Moriya operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmi_vector_field: Option<Vec<[f64; 3]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange_face_x_plus: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2023,9 +2044,13 @@ pub struct FemPlanIR {
     pub interfacial_dmi: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated_interfacial_dmi: Option<f64>,
-    /// Interface normal direction for interfacial DMI.
+    /// Interface normal direction for interfacial DMI (uniform case).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dmi_interface_normal: Option<[f64; 3]>,
+    /// Per-node unit interface normal field for curvilinear interfacial DMI in FEM.
+    /// Empty/None means use uniform `dmi_interface_normal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmi_normal_field: Option<Vec<[f64; 3]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bulk_dmi: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2183,6 +2208,7 @@ impl Default for FemPlanIR {
             interfacial_dmi: None,
             rotated_interfacial_dmi: None,
             dmi_interface_normal: None,
+            dmi_normal_field: None,
             bulk_dmi: None,
             dind_field: None,
             dbulk_field: None,

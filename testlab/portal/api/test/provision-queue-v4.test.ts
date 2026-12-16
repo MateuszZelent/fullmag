@@ -389,6 +389,7 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
     };
 
     try {
+      const files = Array.from({ length: 420 }, (_, i) => `crates/fullmag-fdm/src/field_${i}.rs`);
       // Simulate outbound-pull provisioner claiming fast_rpc via long-poll
       const workerLoop = (async () => {
         for (let i = 0; i < 2; i += 1) {
@@ -414,7 +415,8 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
                   translator_source: "fullmag_importer",
                 }
               : {
-                  changed_files: ["crates/fullmag-fdm/src/lib.rs"],
+                  changed_files: files,
+                  files,
                 };
           const compRes = await fetch(`${base}/api/provisioner/jobs/${job.job_id}/complete`, {
             method: "POST",
@@ -443,7 +445,8 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
         payload: { base_sha: "a".repeat(40), head_sha: "b".repeat(40) },
         timeoutMs: 3000,
       });
-      assert.deepEqual(diffOut.changed_files, ["crates/fullmag-fdm/src/lib.rs"]);
+      assert.deepEqual(diffOut.changed_files, files);
+      assert.deepEqual(diffOut.files, files);
 
       await workerLoop;
 

@@ -303,6 +303,8 @@ export class ProcessTelemetryCollector {
   >();
   private lastGpuUnavailableReason: string | null = null;
   private sampling = false;
+  private lastSample: Promise<void> | null = null;
+  private stoppedAtMs: number | null = null;
 
   constructor(options: TelemetryCollectorOptions) {
     this.options = options;
@@ -319,10 +321,12 @@ export class ProcessTelemetryCollector {
     this.startedHrNs = process.hrtime.bigint();
     this.prevSampleMs = 0;
     this.prevTicks = 0;
-    void this.takeSample();
-    this.timer = setInterval(() => {
-      void this.takeSample();
-    }, this.samplePeriodMs);
+    this.stoppedAtMs = null;
+    const poll = () => {
+      if (!this.sampling) this.lastSample = this.takeSample();
+    };
+    poll();
+    this.timer = setInterval(poll, this.samplePeriodMs);
     this.timer.unref();
   }
 
@@ -490,19 +494,27 @@ export class ProcessTelemetryCollector {
     }
   }
 
+  // Freeze the sampling window before releasing a remote device. Its final
+  // native execution ID may only become available when artifacts are parsed.
+  stopSampling(): void {
+    if (this.stoppedAtMs !== null) return;
+    this.stoppedAtMs = this.elapsedMs();
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.targetPid = null;
+  }
+
   async stop(
     solverDurationMs: number,
     fallbackResourceUsage?: { cpuTimeS: number; ramPeakBytes: number } | null,
     outputJsonlPath?: string,
     overrideTargetExecutionId?: string | null,
   ): Promise<CollectedTelemetry> {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    await this.takeSample();
+    if (this.stoppedAtMs === null && !this.sampling) this.lastSample = this.takeSample();
+    this.stopSampling();
+    await this.lastSample;
 
-    const tMs = Math.max(this.elapsedMs(), Math.round(solverDurationMs));
+    const tMs = Math.max(this.stoppedAtMs ?? 0, Math.round(solverDurationMs));
     this.rows.push({
       attempt_id: this.options.attemptId,
       target_execution_id: this.options.targetExecutionId,

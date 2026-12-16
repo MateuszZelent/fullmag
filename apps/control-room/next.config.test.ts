@@ -424,7 +424,7 @@ describe("control-room Next dev proxy config", () => {
 
   it("serves every tab address with the workspace page", async () => {
     const rewrites = await nextConfig.rewrites?.();
-    for (const source of ["/home", "/session/:slug", "/instance/:port", "/model-preview/:id"]) {
+    for (const source of ["/home", "/home/:path*", "/analyze/:id", "/session/:slug", "/instance/:port", "/model-preview/:id"]) {
       expect(rewrites).toContainEqual({ source, destination: "/workspace" });
     }
   });

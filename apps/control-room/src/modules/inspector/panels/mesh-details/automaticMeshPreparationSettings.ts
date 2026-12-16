@@ -256,7 +256,11 @@ function resolvedAirboxPolicyPatch(prepared: FreshAutomaticMeshSettings, config:
     airbox_narrow_region_resolution: ["narrow_region_resolution"],
   };
   for (const [key, otherKeys] of Object.entries(aliases)) {
-    const value = airbox[key];
+    const rawValue = airbox[key];
+    const value =
+      key === "airbox_narrow_region_resolution" && rawValue == null && !forced
+        ? airbox.gap_cells
+        : rawValue;
     if (typeof value === "number" && Number.isFinite(value)) patch[key] = value;
     else if (key === "airbox_grading" && ["auto", "geometric", "linear"].includes(String(value))) {
       patch[key] = value;
@@ -334,13 +338,112 @@ export function sameUniverseExtent(current: UniverseExtent | null, proposed: Uni
   });
 }
 
+function resolvedBodyObjectMeshPatch(
+  prepared: FreshAutomaticMeshSettings,
+  bodyId: string,
+  existingObjectMesh: unknown,
+): JsonRecord | null {
+  const allSettings = prepared.settings;
+  const bodies = asRecord(allSettings.bodies);
+  const body = asRecord(bodies?.[bodyId]);
+  if (!body) return null;
+
+  const base = asRecord(existingObjectMesh) ?? {};
+  const next: JsonRecord = {
+    ...base,
+    mode: "custom",
+    // Clear legacy duplicate string aliases so subsequent edits to
+    // maximum_element_size / minimum_element_size / maximum_element_growth_rate
+    // are never shadowed by stale hmax / hmin / growth_rate keys.
+    hmax: "",
+    hmin: "",
+    growth_rate: "",
+  };
+
+  const forcedIds = asRecord(prepared.automaticMesh.force)?.body_object_ids;
+  const isForced = Array.isArray(forcedIds) && forcedIds.includes(bodyId);
+  if (isForced) {
+    if (body.minimum_element_size === null) {
+      next.minimum_element_size = null;
+    }
+    next.curvature_factor = null;
+    next.size_from_curvature = null;
+    next.narrow_regions = null;
+    next.narrow_region_resolution = null;
+  }
+
+  const hmax = finiteNumber(body.maximum_element_size);
+  if (hmax !== null && hmax > 0) {
+    next.maximum_element_size = String(hmax);
+  }
+
+  const hmin = finiteNumber(body.minimum_element_size);
+  if (hmin !== null && hmin > 0) {
+    next.minimum_element_size = String(hmin);
+  }
+
+  const growth = finiteNumber(body.maximum_element_growth_rate);
+  if (growth !== null && growth > 0) {
+    next.maximum_element_growth_rate = String(growth);
+  }
+
+  const algorithm3d = finiteNumber(allSettings.algorithm_3d);
+  if (algorithm3d !== null) {
+    next.algorithm_3d = Math.trunc(algorithm3d);
+  }
+
+  if (typeof allSettings.optimize === "string" && allSettings.optimize.trim()) {
+    next.optimize = allSettings.optimize.trim();
+  } else if (allSettings.optimize === null) {
+    next.optimize = null;
+  }
+
+  const optimizeIterations = finiteNumber(allSettings.optimize_iterations);
+  if (optimizeIterations !== null) {
+    next.optimize_iterations = Math.trunc(optimizeIterations);
+  }
+
+  return next;
+}
+
+function patchObjectsWithPreparedManualMesh(
+  sceneRecord: JsonRecord,
+  prepared: FreshAutomaticMeshSettings | null,
+  targetBodyIds: ReadonlySet<string>,
+): unknown[] | null {
+  if (!prepared || targetBodyIds.size === 0 || !Array.isArray(sceneRecord.objects)) {
+    return null;
+  }
+  let matched = false;
+  const nextObjects = sceneRecord.objects.map((entry) => {
+    const obj = asRecord(entry);
+    const id = typeof obj?.id === "string" ? obj.id : null;
+    if (!obj || !id || !targetBodyIds.has(id)) return entry;
+    const resolvedMesh = resolvedBodyObjectMeshPatch(
+      prepared,
+      id,
+      obj.object_mesh ?? obj.mesh_override,
+    );
+    if (!resolvedMesh) return entry;
+    matched = true;
+    return {
+      ...obj,
+      object_mesh: resolvedMesh,
+      mesh_override: resolvedMesh,
+    };
+  });
+  return matched ? nextObjects : null;
+}
+
 export function buildAutomaticMeshToggleMergePatch({
+  allToManual = false,
   approvedExtent,
   bodyId,
   enabled,
   scene,
   prepared,
 }: {
+  allToManual?: boolean;
   approvedExtent?: UniverseExtent;
   bodyId?: string;
   enabled: boolean;
@@ -349,10 +452,56 @@ export function buildAutomaticMeshToggleMergePatch({
 }): JsonRecord {
   const sceneRecord = asRecord(scene) ?? {};
   const study = asRecord(sceneRecord.study) ?? {};
+
+  if (allToManual && !enabled) {
+    const existingAuto = asRecord(study.automatic_mesh) ?? {};
+    const existingBodyIds = Array.isArray(existingAuto.body_object_ids)
+      ? existingAuto.body_object_ids.filter((id): id is string => typeof id === "string")
+      : [];
+    const studyPatch: JsonRecord = { automatic_mesh: null };
+    const patch: JsonRecord = { study: studyPatch };
+    const nextObjects = patchObjectsWithPreparedManualMesh(
+      sceneRecord,
+      prepared,
+      new Set(existingBodyIds),
+    );
+    if (nextObjects) {
+      patch.objects = nextObjects;
+    }
+    if (asRecord(existingAuto.airbox) !== null && prepared) {
+      const extent = extentFromBounds(prepared.automaticMesh.bounds_m);
+      if (extent) {
+        const config = universeMeshBase(sceneRecord, study);
+        const mirrorPatch: JsonRecord = {
+          ...config,
+          mode: "manual",
+          size: extent.size,
+          center: extent.center,
+          ...resolvedAirboxPolicyPatch(prepared, config),
+        };
+        patch.universe = mirrorPatch;
+        studyPatch.universe_mesh = mirrorPatch;
+      }
+    }
+    return patch;
+  }
+
   const automaticMesh = automaticMeshIntentPatch(study.automatic_mesh, bodyId, enabled);
   const studyPatch: JsonRecord = { automatic_mesh: automaticMesh };
   const patch: JsonRecord = { study: studyPatch };
-  if (bodyId) return patch;
+  if (bodyId) {
+    if (!enabled) {
+      const nextObjects = patchObjectsWithPreparedManualMesh(
+        sceneRecord,
+        prepared,
+        new Set([bodyId]),
+      );
+      if (nextObjects) {
+        patch.objects = nextObjects;
+      }
+    }
+    return patch;
+  }
 
   const config = universeMeshBase(sceneRecord, study);
   if (enabled) {
@@ -382,7 +531,6 @@ export function buildAutomaticMeshToggleMergePatch({
     return patch;
   }
 
-  if (!automaticMeshTargetsMet(prepared)) return patch;
   const extent = extentFromBounds(prepared?.automaticMesh.bounds_m);
   if (!extent || !prepared) return patch;
   const mirrorPatch: JsonRecord = {

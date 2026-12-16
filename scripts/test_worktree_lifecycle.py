@@ -168,6 +168,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         for invalid in (
             command + " --allow-unmerged",
             command + " --no-cleanup-ephemera",
+            command + " --remove-retired-control-volume",
             command + " && touch marker",
             command.replace(f'--repo-root "{wt}"', f'--repo-root "{self.main}"'),
         ):
@@ -567,6 +568,274 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(applied["applied"]["errors"], [])
         self.assertFalse(wt_merged.exists())
         self.assertTrue((wt_dirty / "target" / "debug" / "keep.rlib").exists())
+
+    def _canonical_control_volume_doc(self, control_vol: str, compose_project: str, **overrides) -> dict:
+        doc = {
+            "Name": control_vol,
+            "Driver": "local",
+            "Scope": "local",
+            "Mountpoint": f"/var/lib/docker/volumes/{control_vol}/_data",
+            "Options": None,
+            "Labels": {
+                "com.fullmag.compose.project": compose_project,
+                "com.fullmag.toolchain.control.project": compose_project,
+                "com.fullmag.toolchain.control.schema": "fullmag.docker-toolchain-control.v1",
+                "com.fullmag.toolchain.control.mount": "/opt/fullmag/control",
+            },
+        }
+        doc.update(overrides)
+        return doc
+
+    def test_close_remove_retired_control_volume_removes_only_verified_retired_volume(self):
+        from bootstrap_docker_toolchain import control_volume_name
+
+        wt = self._add_worktree("valid-slot-1")
+        wt_layout = storage.resolve_layout(wt)
+        storage.register(wt_layout, "valid-slot-1", "fullmagvalid", "fullmagvalid-valid-slot-1")
+        compose_project = f"fullmag-worktree-{wt_layout['worktree_id']}"
+        control_vol = control_volume_name(compose_project)
+        docker_calls: list[tuple[str, ...]] = []
+        ps_count = 0
+
+        def fake_docker(*args: str, allow_failure: bool = False, timeout: int = 120):
+            nonlocal ps_count
+            docker_calls.append(args)
+            if args == ("ps", "-a", "-q"):
+                ps_count += 1
+                return subprocess.CompletedProcess(["docker", *args], 0, "vanished1\n" if ps_count == 1 else "", "")
+            if args == ("inspect", "vanished1"):
+                return subprocess.CompletedProcess(
+                    ["docker", *args], 1, "", "Error response from daemon: No such container: vanished1\n"
+                )
+            if args[:2] == ("volume", "inspect") and args[2:] == (control_vol,):
+                doc = [self._canonical_control_volume_doc(control_vol, compose_project)]
+                return subprocess.CompletedProcess(["docker", *args], 0, json.dumps(doc), "")
+            if args[:2] == ("volume", "rm"):
+                return subprocess.CompletedProcess(["docker", *args], 0, f"{control_vol}\n", "")
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+        with patch.object(lifecycle, "_docker", side_effect=fake_docker), \
+                patch("docker_result_archive.stop_workspace_archive"), \
+                patch("docker_worktree_finish.finish", return_value={
+                    "state": "succeeded",
+                    "compose_project": compose_project,
+                    "receipt": f"docker-volume://{control_vol}/cache-retirement/result.json",
+                }):
+            result = lifecycle.close_worktree(
+                wt,
+                "valid-slot-1",
+                "fullmagvalid",
+                "fullmagvalid-valid-slot-1",
+                remove_containers=True,
+                remove_worktree=True,
+                allow_unmerged=True,
+                remove_retired_control_volume=True,
+            )
+
+        self.assertTrue(result["worktree_removed"])
+        self.assertFalse(wt.exists())
+        self.assertTrue(result["retired_control_volume_removed"])
+        self.assertEqual(result["removed_control_volume"], control_vol)
+        self.assertIn(("ps", "-a", "-q"), docker_calls)
+        self.assertIn(("volume", "rm", control_vol), docker_calls)
+        self.assertFalse(any("-f" in call or "--force" in call for call in docker_calls if call[:2] == ("volume", "rm")))
+
+    def test_close_remove_retired_control_volume_fails_closed_on_invalid_preconditions_or_mismatch(self):
+        from bootstrap_docker_toolchain import control_volume_name
+
+        wt = self._add_worktree("valid-slot-guard")
+        wt_layout = storage.resolve_layout(wt)
+        storage.register(wt_layout, "valid-slot-guard", "fullmagvalid", "guard")
+        compose_project = f"fullmag-worktree-{wt_layout['worktree_id']}"
+        control_vol = control_volume_name(compose_project)
+        valid_retirement = {
+            "state": "succeeded",
+            "compose_project": compose_project,
+            "receipt": f"docker-volume://{control_vol}/ns-1/cache-retirement/result.json",
+        }
+
+        with patch.object(lifecycle, "_stop_and_remove_group_containers") as stop:
+            with self.assertRaisesRegex(lifecycle.LifecycleError, "--remove-worktree"):
+                lifecycle.close_worktree(
+                    wt, "valid-slot-guard", "fullmagvalid", "guard",
+                    remove_containers=True, remove_worktree=False,
+                    remove_retired_control_volume=True,
+                )
+            with self.assertRaisesRegex(lifecycle.LifecycleError, "container removal"):
+                lifecycle.close_worktree(
+                    wt, "valid-slot-guard", "fullmagvalid", "guard",
+                    remove_containers=False, remove_worktree=True,
+                    remove_retired_control_volume=True,
+                )
+            stop.assert_not_called()
+
+        # Mismatched volume labels must refuse deletion and MUST keep worktree intact for retry.
+        docker_calls: list[tuple[str, ...]] = []
+
+        def mismatched_docker(*args: str, allow_failure: bool = False, timeout: int = 120):
+            docker_calls.append(args)
+            if args[:2] == ("volume", "inspect") and args[2:] == (control_vol,):
+                doc = [self._canonical_control_volume_doc(
+                    control_vol,
+                    compose_project,
+                    Labels={
+                        "com.fullmag.compose.project": "fullmag-worktree-other",
+                        "com.fullmag.toolchain.control.project": "fullmag-worktree-other",
+                        "com.fullmag.toolchain.control.schema": "fullmag.docker-toolchain-control.v1",
+                        "com.fullmag.toolchain.control.mount": "/opt/fullmag/control",
+                    },
+                )]
+                return subprocess.CompletedProcess(["docker", *args], 0, json.dumps(doc), "")
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+        with patch.object(lifecycle, "_docker", side_effect=mismatched_docker), \
+                patch("docker_result_archive.stop_workspace_archive"), \
+                patch("docker_worktree_finish.finish", return_value=valid_retirement):
+            with self.assertRaisesRegex(lifecycle.LifecycleError, "ownership|labels|project"):
+                lifecycle.close_worktree(
+                    wt, "valid-slot-guard", "fullmagvalid", "guard",
+                    remove_containers=True, remove_worktree=True, allow_unmerged=True,
+                    remove_retired_control_volume=True,
+                )
+        self.assertFalse(any(call[:2] == ("volume", "rm") for call in docker_calls))
+        self.assertTrue(wt.exists(), "Worktree must stay intact when control volume removal fails")
+
+        # Missing schema/mount labels or unsafe Mountpoint must fail closed.
+        for bad_name, bad_doc in (
+            ("missing-schema", self._canonical_control_volume_doc(
+                control_vol, compose_project,
+                Labels={
+                    "com.fullmag.compose.project": compose_project,
+                    "com.fullmag.toolchain.control.project": compose_project,
+                    "com.fullmag.toolchain.control.mount": "/opt/fullmag/control",
+                },
+            )),
+            ("unsafe-mountpoint", self._canonical_control_volume_doc(
+                control_vol, compose_project, Mountpoint="/mnt/c/escape"
+            )),
+        ):
+            bad_calls: list[tuple[str, ...]] = []
+
+            def bad_doc_docker(*args: str, allow_failure: bool = False, timeout: int = 120, _doc=bad_doc):
+                bad_calls.append(args)
+                if args[:2] == ("volume", "inspect") and args[2:] == (control_vol,):
+                    return subprocess.CompletedProcess(["docker", *args], 0, json.dumps([_doc]), "")
+                return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+            with self.subTest(bad_name):
+                with patch.object(lifecycle, "_docker", side_effect=bad_doc_docker), \
+                        patch("docker_result_archive.stop_workspace_archive"), \
+                        patch("docker_worktree_finish.finish", return_value=valid_retirement):
+                    with self.assertRaises(lifecycle.LifecycleError):
+                        lifecycle.close_worktree(
+                            wt, "valid-slot-guard", "fullmagvalid", "guard",
+                            remove_containers=True, remove_worktree=True, allow_unmerged=True,
+                            remove_retired_control_volume=True,
+                        )
+                self.assertFalse(any(call[:2] == ("volume", "rm") for call in bad_calls))
+                self.assertTrue(wt.exists())
+
+        # no-docker-state contradiction: if control volume unexpectedly exists without a retirement receipt, fail closed.
+        no_state_calls: list[tuple[str, ...]] = []
+
+        def unexpected_existing_docker(*args: str, allow_failure: bool = False, timeout: int = 120):
+            no_state_calls.append(args)
+            if args[:2] == ("volume", "inspect") and args[2:] == (control_vol,):
+                return subprocess.CompletedProcess(
+                    ["docker", *args], 0, json.dumps([self._canonical_control_volume_doc(control_vol, compose_project)]), ""
+                )
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+        with patch.object(lifecycle, "_docker", side_effect=unexpected_existing_docker), \
+                patch("docker_result_archive.stop_workspace_archive"), \
+                patch("docker_worktree_finish.finish", return_value={
+                    "state": "succeeded",
+                    "mode": "no-docker-state",
+                    "compose_project": compose_project,
+                    "receipt": None,
+                }):
+            with self.assertRaisesRegex(lifecycle.LifecycleError, "no-docker-state|receipt"):
+                lifecycle.close_worktree(
+                    wt, "valid-slot-guard", "fullmagvalid", "guard",
+                    remove_containers=True, remove_worktree=True, allow_unmerged=True,
+                    remove_retired_control_volume=True,
+                )
+        self.assertFalse(any(call[:2] == ("volume", "rm") for call in no_state_calls))
+        self.assertTrue(wt.exists())
+
+        # Stopped container mounting control_vol OR Docker inspect error must fail closed (never fail open!).
+        for case_name, inspect_result in (
+            (
+                "stopped-container-mounts-control-vol",
+                subprocess.CompletedProcess(
+                    ["docker", "inspect", "stopped1"], 0,
+                    json.dumps([{"Id": "stopped1", "Mounts": [{"Type": "volume", "Name": control_vol}]}]), "",
+                ),
+            ),
+            (
+                "inspect-daemon-error-fails-closed",
+                subprocess.CompletedProcess(
+                    ["docker", "inspect", "stopped1"], 1, "", "Cannot connect to the Docker daemon\n",
+                ),
+            ),
+        ):
+            mount_calls: list[tuple[str, ...]] = []
+
+            def mount_docker(*args: str, allow_failure: bool = False, timeout: int = 120, _res=inspect_result):
+                mount_calls.append(args)
+                if args[:2] == ("volume", "inspect") and args[2:] == (control_vol,):
+                    return subprocess.CompletedProcess(
+                        ["docker", *args], 0, json.dumps([self._canonical_control_volume_doc(control_vol, compose_project)]), ""
+                    )
+                if args == ("ps", "-a", "-q"):
+                    return subprocess.CompletedProcess(["docker", *args], 0, "stopped1\n", "")
+                if args == ("inspect", "stopped1"):
+                    return _res
+                return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+            with self.subTest(case_name):
+                with patch.object(lifecycle, "_docker", side_effect=mount_docker), \
+                        patch("docker_result_archive.stop_workspace_archive"), \
+                        patch("docker_worktree_finish.finish", return_value=valid_retirement):
+                    with self.assertRaises(lifecycle.LifecycleError):
+                        lifecycle.close_worktree(
+                            wt, "valid-slot-guard", "fullmagvalid", "guard",
+                            remove_containers=True, remove_worktree=True, allow_unmerged=True,
+                            remove_retired_control_volume=True,
+                        )
+                self.assertFalse(any(call[:2] == ("volume", "rm") for call in mount_calls))
+                self.assertTrue(wt.exists())
+
+        # Absent control volume (no-docker-state) succeeds cleanly without calling volume rm.
+        wt_absent = self._add_worktree("valid-slot-absent")
+        wt_absent_layout = storage.resolve_layout(wt_absent)
+        storage.register(wt_absent_layout, "valid-slot-absent", "fullmagvalid", "absent")
+        absent_project = f"fullmag-worktree-{wt_absent_layout['worktree_id']}"
+        absent_calls: list[tuple[str, ...]] = []
+
+        def absent_docker(*args: str, allow_failure: bool = False, timeout: int = 120):
+            absent_calls.append(args)
+            if args[:2] == ("volume", "inspect"):
+                return subprocess.CompletedProcess(["docker", *args], 1, "", "Error: No such volume")
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+        with patch.object(lifecycle, "_docker", side_effect=absent_docker), \
+                patch("docker_result_archive.stop_workspace_archive"), \
+                patch("docker_worktree_finish.finish", return_value={
+                    "state": "succeeded",
+                    "mode": "no-docker-state",
+                    "compose_project": absent_project,
+                    "receipt": None,
+                }):
+            res = lifecycle.close_worktree(
+                wt_absent, "valid-slot-absent", "fullmagvalid", "absent",
+                remove_containers=True, remove_worktree=True, allow_unmerged=True,
+                remove_retired_control_volume=True,
+            )
+        self.assertFalse(res["retired_control_volume_removed"])
+        self.assertIsNone(res["removed_control_volume"])
+        self.assertFalse(wt_absent.exists())
+        self.assertFalse(any(call[:2] == ("volume", "rm") for call in absent_calls))
 
 
 if __name__ == "__main__":

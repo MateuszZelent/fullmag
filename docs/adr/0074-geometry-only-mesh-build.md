@@ -33,15 +33,27 @@ Przed commitem 916e2c3d8 istniała ścieżka przygotowania bez RunIntent
 `mesh_build` w trybie Docker API-only jest operacją authoringu geometrii, a nie
 przygotowaniem runu.
 
-1. **Wejście** to wyłącznie dokument sceny: obiekty siatkowane z geometrią
-   i transformacją (`GeometryEntryIR`), universe (`study.universe_mesh`),
-   polityka shared-domain (`study.shared_domain_mesh`) i polityki per-obiekt.
-   Materiały, magnetyzacja, interakcje i etapy study nie są czytane ani
-   wymagane. Geometria nie jest identyfikowana nazwą: `geometry_name = object_id`.
-2. **Realizacja** idzie przez `fullmag.meshing.remesh_cli` w trybie
-   `shared_domain_manual_remesh`, uruchamiane w kontenerze `backend`.
-   Polityka shared-domain jest przekazywana jako top-level `mesh_options`
-   (rozmiary jako liczby), a polityki obiektów jako `per_geometry`.
+1. **Wejście** to dokument sceny:
+   - dla zwykłego siatkowania wyłącznie obiekty siatkowane z geometrią
+     i transformacją (`GeometryEntryIR`), universe (`study.universe_mesh`),
+     polityka shared-domain (`study.shared_domain_mesh`) i polityki per-obiekt
+     (materiały, magnetyzacja, interakcje i etapy study nie są czytane ani
+     wymagane; `geometry_name = object_id`);
+   - gdy scena ma włączone `study.automatic_mesh` (`study.airbox.auto(True)`
+     lub `study.objects.mesh.by_id(...).auto(True)`), `mesh_build` nadal nie
+     tworzy `RunIntent`, nie wymaga etapów study i nie blokuje edycji sceny,
+     ale przekazuje do `fullmag.meshing.geometry_mesh_build` kanoniczny podzbiór
+     wejść fizycznych wymaganych przez `realize_automatic_mesh` (materiały,
+     magnetyzację początkową, `physics_stack`, `demag`, `pbc` oraz polityki
+     domeny) i publikuje `automatic_mesh` w raporcie shared-domain.
+2. **Realizacja** idzie przez `fullmag.meshing.geometry_mesh_build` uruchamiane
+   w kontenerze `backend` (dane wejściowe przekazywane plikiem JSON
+   `--payload-json` w prywatnym `tempdir` bez limitu `argv`). Dla scen zwykłych
+   polityka shared-domain jest przekazywana jako top-level `mesh_options`
+   (rozmiary jako liczby), a polityki obiektów jako `per_geometry`; dla scen z
+   aktywnym `study.automatic_mesh` budowa wykonuje `realize_automatic_mesh`
+   przez `Problem.to_ir(..., _domain_mesh_build_only=True)` i mapuje właścicieli
+   markerów z powrotem na niezmienne `object_id`.
 3. **Publikacja**: API pakuje siatkę przez planerowe
    `reorder_shared_domain_mesh` (segmenty obiektów i części siatki bez
    materiałów), buduje `FemMeshPayload` i publikuje go z `mesh_workspace`

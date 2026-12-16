@@ -1118,3 +1118,33 @@ it("clears dirty after an authored deletion is acknowledged even when inherited 
   expect(objectMeshPolicyDraftDirty(removed, acknowledged)).toBe(false);
   expect(acknowledged.maximumElementSize).toBe("");
 });
+
+it("drops legacy hmax, hmin, and growth_rate aliases when replacing maximum_element_size from the form", () => {
+  const initial = draftFromObjectMeshPolicyResource({
+    object_id: "sphere",
+    config: {
+      hmax: "5.6858e-9",
+      hmin: "1e-9",
+      growth_rate: "1.3",
+      maximum_element_size: 5.6858e-9,
+      minimum_element_size: 1e-9,
+      maximum_element_growth_rate: 1.3,
+    },
+    revision: 1,
+  });
+  const edited = updateObjectMeshPolicyDraft(initial, { maximumElementSize: "4.5e-9" });
+  const built = buildObjectMeshPolicyReplaceRequest(edited);
+  expect(built).toMatchObject({
+    request: {
+      config: {
+        maximum_element_size: 4.5e-9,
+        minimum_element_size: 1e-9,
+        maximum_element_growth_rate: 1.3,
+      },
+    },
+  });
+  const cfg = "request" in built ? built.request.config : null;
+  expect(cfg).not.toHaveProperty("hmax");
+  expect(cfg).not.toHaveProperty("hmin");
+  expect(cfg).not.toHaveProperty("growth_rate");
+});

@@ -211,6 +211,9 @@ bool gpu_relax_pgbb_field_reuse_key(
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Kc3_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Dind_field);
     material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Dbulk_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.dmi.interface_normal_x_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.dmi.interface_normal_y_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.dmi.interface_normal_z_field);
 
     // Aggregate initialization provides a compile-time bound on the key size.
     key.values = {

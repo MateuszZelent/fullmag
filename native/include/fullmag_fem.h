@@ -849,6 +849,7 @@ typedef enum {
     FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO = 0,
     FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG = 1,
     FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS = 2,
+    FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32 = 3,
 } fullmag_fem_gpu_demag_solver_strategy_v1;
 
 /* Explicit fallback reason when AUTO falls back from cuDSS to HYPRE Krylov. */
@@ -4447,6 +4448,18 @@ FULLMAG_FEM_API int fullmag_fem_backend_reconfigure_regional_field_drives(
 
 FULLMAG_FEM_API int fullmag_fem_backend_invalidate_fsal(fullmag_fem_backend *handle);
 
+/* Install or clear a per-node curvilinear interface normal field for
+ * conventional interfacial DMI. Passing all NULL pointers with len == 0 clears
+ * the spatial field and restores the uniform plan normal. When len > 0, len
+ * must match the mesh node count and every vector must be finite with
+ * norm > 1e-8 (normalized on upload). Rebuilds GPU CSR state when allocated. */
+FULLMAG_FEM_API int fullmag_fem_backend_set_dmi_normal_field_v1(
+    fullmag_fem_backend *handle,
+    const double *nx,
+    const double *ny,
+    const double *nz,
+    uint64_t len);
+
 /* Install or clear the append-only CPU stage Oersted callback. Passing NULL
  * clears the hook and invalidates FSAL. The callback is never used by the
  * GPU RK path. */
@@ -4905,6 +4918,7 @@ typedef enum {
     FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE = 0,
     FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_HYPRE_KRYLOV = 1,
     FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_DIRECT = 2,
+    FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_FP32_REFINED = 3,
 } fullmag_fem_gpu_demag_linear_solver_v1;
 
 FULLMAG_FEM_API int fullmag_fem_backend_get_gpu_demag_linear_solver_v1(

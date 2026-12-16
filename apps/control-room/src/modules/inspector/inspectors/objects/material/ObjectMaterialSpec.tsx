@@ -63,6 +63,7 @@ import {
   type PhysicsActivationError,
 } from "./materialPhysicsAutoActivation";
 import { buildMaterialSpecSections } from "./materialSections";
+import { validateCurvilinearVectorField } from "../curvilinearNormalField";
 import {
   buildBaselineMaterialDraft,
   buildConstitutiveMergePatch,
@@ -765,7 +766,28 @@ export function ObjectMaterialInspectorPanel({ selection }: InspectorPanelProps)
         allowCleanApply: (d, base) =>
           (!base.materialId && !d.materialId) || d.pendingNewMaterial,
         cleanMessage: () => "Material constants & anisotropy match committed SceneDocument",
-        lockReason: (d) => (!d.exists ? "Select an existing scene object." : null),
+        lockReason: (d) => {
+          if (!d.exists) return "Select an existing scene object.";
+          if (d.isMagneticBody && d.uniaxialEnabled) {
+            const axisError = validateCurvilinearVectorField(
+              {
+                mode: d.uniaxialAxisMode,
+                uniform: d.uniaxialAxis,
+                polarity: d.uniaxialAxisPolarity,
+                source: d.uniaxialAxisSource,
+                exprX: d.uniaxialAxisExprX,
+                exprY: d.uniaxialAxisExprY,
+                exprZ: d.uniaxialAxisExprZ,
+                frame: d.uniaxialAxisFrame,
+                preservedFunctionMeta: d.uniaxialAxisFunctionMeta,
+                preservedSampledField: d.uniaxialAxisSampledField,
+              },
+              "Uniaxial symmetry axis",
+            );
+            if (axisError) return axisError;
+          }
+          return null;
+        },
         onApply: async (draft, prev) => {
           if (!objectId) return false;
           const historyContext = makeHistoryContext();

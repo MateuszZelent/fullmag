@@ -2625,12 +2625,19 @@ fn canonical_mesh_policy_snapshot(scene: &SceneDocument) -> serde_json::Value {
         .iter()
         .flat_map(|object| object.regions.iter())
         .collect::<Vec<_>>();
-    serde_json::json!({
+    let mut snapshot = serde_json::json!({
         "objects": objects,
         "universe": scene.study.universe_mesh.as_ref().or(scene.universe.as_ref()),
         "shared_domain": scene.study.shared_domain_mesh,
         "regions": regions,
-    })
+    });
+    if let (Some(automatic), Some(obj)) = (
+        scene.study.automatic_mesh.as_ref(),
+        snapshot.as_object_mut(),
+    ) {
+        obj.insert("automatic_mesh".to_string(), serde_json::json!(automatic));
+    }
+    snapshot
 }
 
 pub(crate) fn scene_per_geometry_mesh_options(

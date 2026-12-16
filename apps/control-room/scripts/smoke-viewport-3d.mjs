@@ -1219,7 +1219,10 @@ async function installComputePerformanceProbe(page) {
           ?.textContent ?? "";
       return {
         cacheBytes: parseDiagnosticBytes(readDiagnosticToken(raw, "cache")),
-        frames: parseDiagnosticNumber(readDiagnosticToken(raw, "frames")),
+        // A collapsed or hidden HUD must not zero out the frame counter.
+        // Count completed frames, not every request to redraw the scene.
+        frames: window.__FULLMAG_VISUALIZATION_DEBUG_PERFORMANCE__
+          ?.viewportFrameReasons?.["frame-commit"] ?? 0,
         geo: parseDiagnosticNumber(readDiagnosticToken(raw, "geo")),
         raw,
       };

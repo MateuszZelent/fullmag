@@ -39,7 +39,14 @@ function handleStorage(event: StorageEvent): void {
 }
 
 function synchronizeBrowserState(): void {
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined") {
+    if (storageWindow !== null) {
+      storageWindow.removeEventListener?.("storage", handleStorage);
+      storageWindow = null;
+      hydratedWindow = null;
+    }
+    return;
+  }
   const currentWindow = window;
 
   if (storageWindow !== currentWindow) {

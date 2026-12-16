@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from fullmag._validation import as_vector3, require_finite, require_non_empty, require_positive
 
@@ -259,21 +259,35 @@ class Demag:
 @dataclass(frozen=True, slots=True)
 class InterfacialDMI:
     D: float
-    interface_normal: tuple[float, float, float] | None = None
+    interface_normal: tuple[float, float, float] | Any | None = None
 
-    def __init__(self, D: float, interface_normal: Sequence[float] | None = None) -> None:
-        object.__setattr__(self, "D", require_finite(D, "D"))
-        object.__setattr__(
-            self,
-            "interface_normal",
-            as_vector3(interface_normal, "interface_normal")
-            if interface_normal is not None
-            else None,
+    def __init__(
+        self,
+        D: float,
+        interface_normal: Sequence[float] | Any | None = None,
+    ) -> None:
+        from fullmag.model.structure import (
+            MaterialParameterField,
+            _validate_material_parameter_field,
         )
 
+        object.__setattr__(self, "D", require_finite(D, "D"))
+        if interface_normal is None:
+            resolved: object = None
+        elif isinstance(interface_normal, MaterialParameterField):
+            _validate_material_parameter_field("DmiInterfaceNormal", interface_normal)
+            resolved = interface_normal
+        else:
+            resolved = as_vector3(interface_normal, "interface_normal")
+        object.__setattr__(self, "interface_normal", resolved)
+
     def to_ir(self) -> dict[str, object]:
+        from fullmag.model.structure import MaterialParameterField
+
         ir: dict[str, object] = {"kind": "interfacial_dmi", "D": self.D}
-        if self.interface_normal is not None:
+        if isinstance(self.interface_normal, MaterialParameterField):
+            ir["interface_normal_field"] = self.interface_normal.to_ir()
+        elif self.interface_normal is not None:
             ir["interface_normal"] = list(self.interface_normal)
         return ir
 

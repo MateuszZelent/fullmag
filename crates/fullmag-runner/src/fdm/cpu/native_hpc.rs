@@ -4147,6 +4147,12 @@ mod native_impl {
                         layer.material.anisotropy_axis_field.clone(),
                     )
                 })
+                .and_then(|prob| {
+                    prob.with_dmi_fields(
+                        plan.dmi_interface_normal,
+                        layer.material.dmi_vector_field.clone(),
+                    )
+                })
                 .and_then(|prob| prob.with_exchange_operator(exchange_operator))
                 .map_err(|e| RunError {
                     message: format!(

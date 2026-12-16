@@ -225,6 +225,12 @@ export function InstanceTabStrip() {
           <TabsTrigger
             className="fm-instance-tabs__tab"
             data-tab-kind="home"
+            onClick={() => {
+              if (value === HOME_TAB && homeView.getSection() !== "home") {
+                workspaceViewGeneration.bump();
+                homeView.setSection("home");
+              }
+            }}
             value={HOME_TAB}
           >
             <House aria-hidden="true" size={13} />
@@ -411,7 +417,7 @@ export function InstanceTabStrip() {
           data-action="connect-remote"
           onClick={() => remoteBackends.openDialog()}
           size="sm"
-          title="Connect to a remote Fullmag API backend (Direct HTTP/HTTPS)"
+          title="Open a Remote session or connect to a Fullmag server"
           type="button"
           variant="ghost"
         >

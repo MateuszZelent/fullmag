@@ -1,33 +1,51 @@
 "use client";
 
-import { CircleCheck, ExternalLink, KeyRound, LogOut, RefreshCw } from "lucide-react";
-import { useLayoutEffect, useRef, type FormEvent } from "react";
+import { CircleCheck, LogOut, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { useId } from "react";
 
 import { microLabModule, useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import { useMicroLabSession, type MicroLabClient } from "@/kernel/resources/useMicroLabSession";
+import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
-import { Input } from "@/shared/ui/Input";
 import { Switch } from "@/shared/ui/Switch";
 
-const CLI_TOKENS_URL = "https://amucontainers.orion.zfns.eu.org/dashboard/settings/cli-tokens";
+import { MicroLabTokenForm } from "./MicroLabAuthCard";
 
 export function MicroLabAccountSettings({ client }: { readonly client?: MicroLabClient }) {
   const enabled = useMicroLabEnabled();
+  const sectionId = useId();
+  const titleId = `${sectionId}-title`;
+  const switchId = `${sectionId}-enabled`;
+  const labelId = `${sectionId}-enabled-label`;
+  const hintId = `${sectionId}-enabled-hint`;
+
   return (
-    <section aria-labelledby="fm-microlab-title" className="fm-start-section fm-start-account">
-      <div className="fm-start-section__head">
-        <h2 className="fm-start-section__title" id="fm-microlab-title">Integrations</h2>
+    <section aria-labelledby={titleId} className="fm-start-section fm-start-account">
+      <div className="fm-start-section__head fm-start-account__head">
+        <h2 className="fm-start-section__title" id={titleId}>Integrations</h2>
+        {enabled && client?.available() ? (
+          <AccountStatusBadge client={client} />
+        ) : (
+          <Badge variant="secondary">{enabled ? "Local only" : "Disabled"}</Badge>
+        )}
       </div>
-      <div className="fm-start-setting">
-        <label htmlFor="fm-microlab-enabled">Enable MicroLab</label>
+      <div className="fm-start-setting fm-start-account__toggle-row">
+        <div className="fm-start-account__toggle-copy">
+          <label htmlFor={switchId} id={labelId}>Enable MicroLab</label>
+          <span className="fm-start-account__toggle-hint" id={hintId}>
+            Expose the MicroLab Compute Hub, remote GPU sessions, and headless Slurm sweeps.
+          </span>
+        </div>
         <Switch
+          aria-describedby={hintId}
+          aria-labelledby={labelId}
           checked={enabled}
-          id="fm-microlab-enabled"
+          id={switchId}
           onCheckedChange={microLabModule.setEnabled}
         />
       </div>
       {enabled && (client?.available() ? (
-        <AccountPanel client={client} />
+        <MicroLabAccountPanel client={client} />
       ) : (
         <p className="fm-start-account__note">Open the local Fullmag workspace to sign in to MicroLab.</p>
       ))}
@@ -35,86 +53,92 @@ export function MicroLabAccountSettings({ client }: { readonly client?: MicroLab
   );
 }
 
-function AccountPanel({ client }: { readonly client: MicroLabClient }) {
-  const { account, pending, error, signIn, check, signOut } = useMicroLabSession(client);
-  const input = useRef<HTMLInputElement>(null);
-
-  // React can reuse the password field across two different API clients.
-  useLayoutEffect(() => {
-    if (input.current) input.current.value = "";
-  }, [client]);
-
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!input.current || pending) return;
-    const value = input.current.value;
-    input.current.value = "";
-    void signIn(value);
+function AccountStatusBadge({ client }: { readonly client: MicroLabClient }) {
+  const { account, paused, connectionHealth, hostTokenSaved, device } = useMicroLabSession(client);
+  if (account) {
+    if (paused) return <Badge variant="warning">Sync paused</Badge>;
+    if (connectionHealth === "degraded") return <Badge variant="warning">Degraded</Badge>;
+    return <Badge variant="success">Connected</Badge>;
   }
+  if (hostTokenSaved || device?.host_token_saved) {
+    return <Badge variant="accent">Host token saved</Badge>;
+  }
+  return <Badge variant="default">Signed out</Badge>;
+}
+
+export function MicroLabAccountPanel({ client }: { readonly client: MicroLabClient }) {
+  const {
+    account,
+    pending,
+    error,
+    hostTokenSaved,
+    device,
+    check,
+    signOut,
+    forgetHostToken,
+  } = useMicroLabSession(client);
+
+  if (!account) {
+    return (
+      <div className="fm-start-account__panel">
+        <MicroLabTokenForm client={client} compact />
+      </div>
+    );
+  }
+
+  const savedOnHost = Boolean(hostTokenSaved || device?.host_token_saved);
 
   return (
     <div className="fm-start-account__panel">
-      {account ? (
-        <ConnectedAccount
-          account={account}
-          checking={pending === "check" || pending === "workspace"}
-          error={error}
-          check={check}
-          signOut={signOut}
-        />
-      ) : (
-        <form autoComplete="off" className="fm-start-account__form" onSubmit={submit}>
-          <div className="fm-start-account__row">
-            <label className="fm-start-account__label" htmlFor="fm-microlab-token">
-              <KeyRound aria-hidden="true" />
-              MicroLab CLI token
-            </label>
-            <a className="fm-start-link" href={CLI_TOKENS_URL} rel="noopener noreferrer" target="_blank">
-              Generate token in MicroLab <ExternalLink aria-hidden="true" />
-            </a>
-          </div>
-          <div className="fm-start-account__fields">
-            <Input
-              aria-describedby={error ? "fm-microlab-help fm-microlab-error" : "fm-microlab-help"}
-              autoCapitalize="none"
-              autoComplete="off"
-              disabled={pending !== null}
-              id="fm-microlab-token"
-              placeholder="Paste your CLI token"
-              ref={input}
-              required
-              spellCheck={false}
-              type="password"
-            />
-            <Button disabled={pending !== null} type="submit" variant="primary">
-              {pending === "login" ? "Signing in…" : pending === "logout" ? "Signing out…" : "Sign in"}
-            </Button>
-          </div>
-          <p className="fm-start-account__note" id="fm-microlab-help">
-            Use a token from amucontainers.orion.zfns.eu.org. Reloading this tab signs you out.
-          </p>
-        </form>
+      <ConnectedAccount
+        account={account}
+        checking={pending === "check" || pending === "workspace"}
+        error={error}
+        savedOnHost={savedOnHost}
+        check={check}
+        forgetHostToken={forgetHostToken}
+        signOut={signOut}
+      />
+      {error && (
+        <p className="fm-ml-auth-form__error" role="alert">
+          {error}
+        </p>
       )}
-      {error && <p id="fm-microlab-error" role="alert">{error}</p>}
     </div>
   );
 }
 
 type Session = ReturnType<typeof useMicroLabSession>;
 
-function ConnectedAccount({ account, checking, error, check, signOut }: {
+function ConnectedAccount({
+  account,
+  checking,
+  error,
+  savedOnHost,
+  check,
+  forgetHostToken,
+  signOut,
+}: {
   readonly account: NonNullable<Session["account"]>;
   readonly checking: boolean;
   readonly error: string | null;
+  readonly savedOnHost: boolean;
   readonly check: Session["check"];
+  readonly forgetHostToken: Session["forgetHostToken"];
   readonly signOut: Session["signOut"];
 }) {
   return (
-    <div className="fm-start-account__row">
+    <div className="fm-start-account__row fm-start-account__connected">
       <div className="fm-start-account__identity" role="status">
         <div className="fm-start-account__label">
-          {!error && !checking && <CircleCheck aria-hidden="true" />}
+          {!error && !checking && <CircleCheck aria-hidden="true" size={15} />}
           <strong>{account.username}</strong>
+          {savedOnHost && (
+            <Badge variant="accent">
+              <ShieldCheck aria-hidden="true" size={11} />
+              Host token saved
+            </Badge>
+          )}
         </div>
         <p className="fm-start-account__note">
           {checking ? "Checking access…" : error ? "Access unconfirmed" : "Signed in"} · Expires{" "}
@@ -128,6 +152,18 @@ function ConnectedAccount({ account, checking, error, check, signOut }: {
           <RefreshCw aria-hidden="true" data-icon="inline-start" />
           {checking ? "Checking…" : "Check access"}
         </Button>
+        {savedOnHost && (
+          <Button
+            disabled={checking}
+            onClick={() => void forgetHostToken()}
+            size="sm"
+            type="button"
+            variant="ghost"
+          >
+            <Trash2 aria-hidden="true" data-icon="inline-start" />
+            Forget saved host token
+          </Button>
+        )}
         <Button onClick={() => void signOut()} size="sm" type="button" variant="ghost">
           <LogOut aria-hidden="true" data-icon="inline-start" />
           Sign out

@@ -69,6 +69,10 @@ class DockerVolumeDevRuntimeStateTests(unittest.TestCase):
             docker_volume_dev._native_contracts(["fem-cuda-bb-exchange-mass"]),
             ("fem-cuda-bb-exchange-mass",),
         )
+        self.assertEqual(
+            docker_volume_dev._native_contracts(["fem-cudss-poisson-budget"]),
+            ("fem-cudss-poisson-budget",),
+        )
         self.assertEqual(docker_volume_dev._native_contracts(None), ())
         self.assertEqual(docker_volume_dev._native_contracts([]), ())
         self.assertEqual(

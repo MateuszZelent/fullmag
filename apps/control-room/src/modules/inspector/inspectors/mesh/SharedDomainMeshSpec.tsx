@@ -22,6 +22,7 @@ import {
   type InspectorSpec,
 } from "@/modules/inspector/shared";
 import { resolveMeshEditorCapabilities } from "@/shared/domain/mesh/meshEditorCapabilityModel";
+import { extractSceneAutomaticMesh } from "@/shared/domain/mesh/meshPreflightChecks";
 import { normalizeMeshQualityStatistics } from "@/shared/domain/mesh/qualityStatistics";
 import { Button } from "@/shared/ui/Button";
 
@@ -179,6 +180,10 @@ export function MeshSharedDomainInspectorSpecPanel({
 
   const spec = useMemo<InspectorSpec<SharedDomainSpecDraft>>(() => {
     const manifestRec = manifest.data;
+    const automaticMesh = extractSceneAutomaticMesh(scene.data);
+    const summaryHmax = asNumber(
+      asRecord(asRecord(summary.data)?.mesh_summary)?.hmax,
+    );
     return {
       id: "mesh.shared-domain",
       header: {
@@ -213,7 +218,14 @@ export function MeshSharedDomainInspectorSpecPanel({
         {
           id: "hmax",
           label: "Global h_max",
-          value: d.hMax === "auto" ? "Auto" : formatLengthSmart(asNumber(d.hMax)),
+          value:
+            d.hMax === "auto" || (automaticMesh.active && !formatLengthSmart(asNumber(d.hMax)))
+              ? summaryHmax !== null
+                ? `Auto (${formatLengthSmart(summaryHmax)})`
+                : d.hMax === "auto"
+                  ? "Auto"
+                  : "Automatic"
+              : formatLengthSmart(asNumber(d.hMax)),
         },
         {
           id: "nodes",
@@ -589,17 +601,18 @@ export function MeshSharedDomainInspectorSpecPanel({
             geometryLifecycleResources.MESH_SHARED_DOMAIN_POLICY_RESOURCE_KEY,
             nextRev,
           );
+          const sharedPolicyMutationToken = `mesh-policy:shared-domain:${String(nextRev)}:${Date.now()}`;
           kernel.resources.invalidate(
             geometryLifecycleResources.MESH_SEMANTICS_RESOURCE_KEY,
-            nextRev,
+            sharedPolicyMutationToken,
           );
           kernel.resources.invalidate(
             geometryLifecycleResources.SCENE_RESOURCE_KEY,
-            `mesh-policy:shared-domain:${String(nextRev)}`,
+            sharedPolicyMutationToken,
           );
           kernel.resources.invalidate(
             SESSION_STATUS_KEY,
-            `mesh-policy:shared-domain:${String(nextRev)}`,
+            sharedPolicyMutationToken,
           );
           return true;
         },
@@ -616,6 +629,7 @@ export function MeshSharedDomainInspectorSpecPanel({
     mixedTopology,
     policy.data,
     qualityStats,
+    scene.data,
     sessionScopeKey,
     summary.data,
   ]);

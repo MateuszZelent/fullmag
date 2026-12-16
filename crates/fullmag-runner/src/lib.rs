@@ -11004,6 +11004,7 @@ mod tests {
                 fullmag_ir::EnergyTermIR::InterfacialDmi {
                     d: 2.0e-3,
                     interface_normal: None,
+                    interface_normal_field: None,
                 },
                 fullmag_ir::EnergyTermIR::RotatedInterfacialDmi {
                     d: 1.5e-3,
@@ -11368,6 +11369,7 @@ mod tests {
                     fullmag_ir::EnergyTermIR::InterfacialDmi {
                         d: 2.0e-3,
                         interface_normal: None,
+                        interface_normal_field: None,
                     },
                     fullmag_ir::EnergyTermIR::RotatedInterfacialDmi {
                     d: 1.5e-3,
@@ -15176,6 +15178,7 @@ mod tests {
             fullmag_ir::EnergyTermIR::InterfacialDmi {
                 d: 1.5e-3,
                 interface_normal: Some([0.0, 0.0, 2.0]),
+                interface_normal_field: None,
             },
         ];
         if let fullmag_ir::StudyIR::FrequencyResponse {

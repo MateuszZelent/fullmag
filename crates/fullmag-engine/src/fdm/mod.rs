@@ -28,7 +28,7 @@ pub use shared::exchange_operator::{
     build_exchange_operator, first_decoupled_connection, harmonic_exchange, ExchangeFaces,
     ExchangeOperator, ExchangeOperatorInputs, ExchangePairMode, ExchangePairRule,
 };
-pub use shared::problem::ExchangeLlgProblem;
+pub use shared::problem::{DmiCutCellGeometry, ExchangeLlgProblem};
 
 /// Maximum RK23 RHS evaluations for the canonical adaptive CPU oracle workload.
 ///

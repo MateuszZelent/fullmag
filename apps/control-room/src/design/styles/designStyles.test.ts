@@ -13,6 +13,7 @@ const locallyScopedCssVars = new Set([
   "--pct",
   "--radix-accordion-content-height",
   "--radix-popover-content-available-height",
+  "--radix-popover-trigger-width",
   "--radix-select-content-available-height",
   "--radix-select-trigger-width",
   "--scroll-width",
@@ -710,6 +711,31 @@ describe("control-room design styles", () => {
       ".fm-panel-frame > .fm-workspace-left-slot-layer > .fm-slot",
     );
     expect(resultsCss).toContain(".fm-panel-frame .fm-results-dataset-browser");
+  });
+
+  it("defines shared 2026-11 Start surfaces, responsive mobile rail strip, and zero-overflow shell grid constraints", () => {
+    const globalsCss = readAppFile("app/globals.css");
+    const layoutCss = readAppFile("src/design/styles/layout.css");
+    const instanceTabsCss = readAppFile("src/design/styles/instance-tabs.css");
+    const headerCss = readAppFile("src/design/styles/header.css");
+    const tabsCss = readAppFile("src/design/styles/tabs.css");
+    const startCss = readAppFile("src/design/styles/start-screen.css");
+
+    expect(globalsCss).toContain('start-authoring.css" layer(fm-modules)');
+    expect(globalsCss).toContain('start-reference.css" layer(fm-modules)');
+    expect(layoutCss).toMatch(/\.fm-workspace-shell\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+    expect(layoutCss).toMatch(/\.fm-start-host\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+    expect(layoutCss).toMatch(/\.fm-home-overlay\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+    expect(instanceTabsCss).toMatch(/\.fm-instance-stage\s*\{[^}]*min-width:\s*0;/);
+    expect(headerCss).toContain("@media (width <= 768px)");
+    expect(headerCss).toContain(".fm-header__theme-toggle");
+    expect(tabsCss).not.toContain("font-weight: 650;");
+    expect(startCss).toContain(".fm-start-surface");
+    expect(startCss).toContain(".fm-start-well");
+    expect(startCss).toContain(".fm-start-filename");
+    expect(startCss).toContain("@media (max-width: 599px)");
+    expect(startCss).toContain("scroll-snap-type: inline proximity;");
+    expect(startCss).toMatch(/\.fm-start-status\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;/);
   });
 });
 

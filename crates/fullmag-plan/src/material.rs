@@ -17,6 +17,28 @@ fn geometry_translation(entry: &GeometryEntryIR) -> [f64; 3] {
     }
 }
 
+pub(crate) fn owner_geometry_entry<'a>(
+    problem: &'a ProblemIR,
+    owner_names: &[&str],
+) -> Option<&'a GeometryEntryIR> {
+    let magnet = problem.magnets.iter().find(|magnet| {
+        owner_names.contains(&magnet.name.as_str())
+            || magnet
+                .object_id
+                .as_deref()
+                .is_some_and(|oid| owner_names.contains(&oid))
+    })?;
+    let region = problem
+        .regions
+        .iter()
+        .find(|region| region.name == magnet.region)?;
+    problem
+        .geometry
+        .entries
+        .iter()
+        .find(|entry| entry.name() == region.geometry)
+}
+
 pub(crate) fn object_translation(problem: &ProblemIR, magnet_name: &str) -> [f64; 3] {
     let Some(magnet) = problem
         .magnets
@@ -356,6 +378,11 @@ pub(crate) fn evaluate_parameter_field(
             })?;
             Ok(compiled.eval_field(frame_coordinates(*frame, world_point, object_translation)))
         }
+        MaterialParameterFieldIR::SurfaceNormal { .. }
+        | MaterialParameterFieldIR::VectorFunction { .. } => Err(
+            "surface_normal and vector_function are 3-component vector fields and cannot be evaluated as scalar parameters"
+                .to_string(),
+        ),
     }
 }
 
@@ -714,8 +741,120 @@ fn normalize_unit_vec3(v: [f64; 3], context: &str) -> Result<[f64; 3], String> {
     Ok([v[0] * inv, v[1] * inv, v[2] * inv])
 }
 
-/// Resolve spatial `AnisotropyAxis` (`Constant` 3-vector or `Sampled` 3-component
-/// asset) across an object's regions and object-level assignments.
+/// Evaluate a single 3-vector `MaterialParameterFieldIR` (`Constant`, `Sampled`,
+/// `SurfaceNormal`, or `VectorFunction`) over `points` for `owner_names`.
+pub(crate) fn resolve_single_vector_field_for_owners(
+    problem: &ProblemIR,
+    owner_names: &[&str],
+    parameter: MaterialParameterNameIR,
+    field: &MaterialParameterFieldIR,
+    points: &[[f64; 3]],
+    object_translation: [f64; 3],
+    normal_context: crate::surface_normal::SurfaceNormalContext<'_>,
+) -> Result<Vec<[f64; 3]>, String> {
+    let active_mask = match normal_context {
+        crate::surface_normal::SurfaceNormalContext::FdmGrid { active_mask, .. } => active_mask,
+        _ => None,
+    };
+    match field {
+        MaterialParameterFieldIR::Constant { value, .. } => {
+            let Some(arr) = value.as_array() else {
+                return Err(format!("{parameter:?} constant must be a 3-vector"));
+            };
+            if arr.len() != 3 {
+                return Err(format!("{parameter:?} constant must have 3 elements"));
+            }
+            let raw = [
+                arr[0]
+                    .as_f64()
+                    .ok_or_else(|| format!("{parameter:?}: non-numeric vector[0]"))?,
+                arr[1]
+                    .as_f64()
+                    .ok_or_else(|| format!("{parameter:?}: non-numeric vector[1]"))?,
+                arr[2]
+                    .as_f64()
+                    .ok_or_else(|| format!("{parameter:?}: non-numeric vector[2]"))?,
+            ];
+            let unit = crate::surface_normal::normalize_nondegenerate_normal(
+                raw,
+                1.0,
+                &format!("{parameter:?} constant"),
+            )?;
+            Ok(vec![unit; points.len()])
+        }
+        MaterialParameterFieldIR::Sampled {
+            asset_id,
+            component_count,
+            ..
+        } => {
+            if *component_count != 3 {
+                return Err(format!(
+                    "{parameter:?} sampled field requires component_count=3, got {component_count}"
+                ));
+            }
+            let asset = lookup_sampled_asset(
+                problem,
+                owner_names,
+                parameter,
+                asset_id,
+                3,
+                points.len(),
+            )?;
+            let mut out = Vec::with_capacity(points.len());
+            for (idx, chunk) in asset.values.chunks_exact(3).enumerate() {
+                if active_mask.is_some_and(|m| !m.get(idx).copied().unwrap_or(false)) {
+                    out.push([0.0, 0.0, 1.0]);
+                    continue;
+                }
+                out.push(crate::surface_normal::normalize_nondegenerate_normal(
+                    [chunk[0], chunk[1], chunk[2]],
+                    1.0,
+                    &format!("{parameter:?} sampled[{idx}]"),
+                )?);
+            }
+            Ok(out)
+        }
+        MaterialParameterFieldIR::SurfaceNormal {
+            polarity, source, ..
+        } => {
+            let geom = owner_geometry_entry(problem, owner_names);
+            crate::surface_normal::resolve_surface_normal_points(
+                geom,
+                points,
+                *polarity,
+                *source,
+                normal_context,
+            )
+        }
+        MaterialParameterFieldIR::VectorFunction { frame, .. } => {
+            let compiled = field
+                .compile_function(parameter)
+                .ok_or_else(|| format!("{parameter:?} vector_function missing"))??;
+            let mut out = Vec::with_capacity(points.len());
+            for (idx, &p) in points.iter().enumerate() {
+                if active_mask.is_some_and(|m| !m.get(idx).copied().unwrap_or(false)) {
+                    out.push([0.0, 0.0, 1.0]);
+                    continue;
+                }
+                let coords = frame_coordinates(*frame, p, object_translation);
+                let raw = compiled.eval_vector_field(coords);
+                out.push(crate::surface_normal::normalize_nondegenerate_normal(
+                    raw,
+                    1.0,
+                    &format!("{parameter:?} vector_function[{idx}]"),
+                )?);
+            }
+            Ok(out)
+        }
+        _ => Err(format!(
+            "{parameter:?} only supports Constant, Sampled, SurfaceNormal, and VectorFunction vector fields"
+        )),
+    }
+}
+
+/// Resolve spatial `AnisotropyAxis` (`Constant`, `Sampled`, `SurfaceNormal`, or
+/// `VectorFunction`) across an object's regions and object-level assignments.
+#[allow(dead_code)]
 pub(crate) fn resolve_spatial_vector_parameter_for_owners(
     problem: &ProblemIR,
     owner_names: &[&str],
@@ -725,13 +864,36 @@ pub(crate) fn resolve_spatial_vector_parameter_for_owners(
     object_translation: [f64; 3],
     excluded_region_ids: &BTreeSet<String>,
 ) -> Result<Vec<[f64; 3]>, String> {
-    let base_unit = normalize_unit_vec3(base_axis, "base anisotropy_axis")?;
+    resolve_spatial_vector_parameter_for_owners_with_context(
+        problem,
+        owner_names,
+        MaterialParameterNameIR::AnisotropyAxis,
+        base_axis,
+        points,
+        sampling,
+        object_translation,
+        excluded_region_ids,
+        crate::surface_normal::SurfaceNormalContext::None,
+    )
+}
+
+pub(crate) fn resolve_spatial_vector_parameter_for_owners_with_context(
+    problem: &ProblemIR,
+    owner_names: &[&str],
+    parameter: MaterialParameterNameIR,
+    base_axis: [f64; 3],
+    points: &[[f64; 3]],
+    sampling: MaterialSampling<'_>,
+    object_translation: [f64; 3],
+    excluded_region_ids: &BTreeSet<String>,
+    normal_context: crate::surface_normal::SurfaceNormalContext<'_>,
+) -> Result<Vec<[f64; 3]>, String> {
+    let base_unit = normalize_unit_vec3(base_axis, &format!("base {parameter:?}"))?;
     if let MaterialSampling::Nodes { spacings } = sampling {
         if spacings.len() != points.len() {
             return Err("material sampling spacing count must match sample points".to_string());
         }
     }
-    let parameter = MaterialParameterNameIR::AnisotropyAxis;
     let enabled_regions = problem
         .object_regions
         .iter()
@@ -795,6 +957,7 @@ pub(crate) fn resolve_spatial_vector_parameter_for_owners(
     enum PreparedAxisSource<'a> {
         Constant([f64; 3]),
         Sampled(&'a [f64]),
+        Resolved(Vec<[f64; 3]>),
     }
 
     let prepared = overrides
@@ -802,10 +965,10 @@ pub(crate) fn resolve_spatial_vector_parameter_for_owners(
         .map(|(_, _, value, _, _, _, source_id)| match value {
             MaterialParameterFieldIR::Constant { value, .. } => {
                 let Some(arr) = value.as_array() else {
-                    return Err(format!("{source_id}: AnisotropyAxis constant must be a 3-vector"));
+                    return Err(format!("{source_id}: {parameter:?} constant must be a 3-vector"));
                 };
                 if arr.len() != 3 {
-                    return Err(format!("{source_id}: AnisotropyAxis constant must have 3 elements"));
+                    return Err(format!("{source_id}: {parameter:?} constant must have 3 elements"));
                 }
                 let raw = [
                     arr[0].as_f64().ok_or_else(|| format!("{source_id}: non-numeric axis[0]"))?,
@@ -814,7 +977,7 @@ pub(crate) fn resolve_spatial_vector_parameter_for_owners(
                 ];
                 Ok(PreparedAxisSource::Constant(normalize_unit_vec3(
                     raw,
-                    "AnisotropyAxis",
+                    &format!("{parameter:?}"),
                 )?))
             }
             MaterialParameterFieldIR::Sampled {
@@ -824,21 +987,35 @@ pub(crate) fn resolve_spatial_vector_parameter_for_owners(
             } => {
                 if *component_count != 3 {
                     return Err(format!(
-                        "{source_id}: AnisotropyAxis sampled field requires component_count=3, got {component_count}"
+                        "{source_id}: {parameter:?} sampled field requires component_count=3, got {component_count}"
                     ));
                 }
                 let asset = lookup_sampled_asset(
                     problem,
                     owner_names,
-                    MaterialParameterNameIR::AnisotropyAxis,
+                    parameter,
                     asset_id,
                     3,
                     points.len(),
                 )?;
                 Ok(PreparedAxisSource::Sampled(asset.values.as_slice()))
             }
+            MaterialParameterFieldIR::SurfaceNormal { .. }
+            | MaterialParameterFieldIR::VectorFunction { .. } => {
+                let resolved = resolve_single_vector_field_for_owners(
+                    problem,
+                    owner_names,
+                    parameter,
+                    value,
+                    points,
+                    object_translation,
+                    normal_context,
+                )
+                .map_err(|err| format!("{source_id}: {err}"))?;
+                Ok(PreparedAxisSource::Resolved(resolved))
+            }
             _ => Err(format!(
-                "{source_id}: AnisotropyAxis only supports Constant and Sampled vector fields"
+                "{source_id}: {parameter:?} only supports Constant, Sampled, SurfaceNormal, and VectorFunction vector fields"
             )),
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -916,7 +1093,7 @@ pub(crate) fn resolve_spatial_vector_parameter_for_owners(
                 .collect::<Vec<_>>();
             let resolution = resolve_region_conflict(&candidates).map_err(|reason| {
                 format!(
-                    "region-owned material parameter conflict: overlapping regions assign different values for AnisotropyAxis; {reason}"
+                    "region-owned material parameter conflict: overlapping regions assign different values for {parameter:?}; {reason}"
                 )
             })?;
             if resolution.policy == fullmag_ir::RegionConflictPolicyIR::MinMeshSizeWins {
@@ -934,9 +1111,10 @@ pub(crate) fn resolve_spatial_vector_parameter_for_owners(
                     let base = point_index * 3;
                     normalize_unit_vec3(
                         [vals[base], vals[base + 1], vals[base + 2]],
-                        "AnisotropyAxis sampled vector",
+                        &format!("{parameter:?} sampled vector"),
                     )?
                 }
+                PreparedAxisSource::Resolved(vals) => vals[point_index],
             };
             let w = selected.1;
             let final_axis = if w >= 1.0 {
@@ -948,7 +1126,7 @@ pub(crate) fn resolve_spatial_vector_parameter_for_owners(
                         (1.0 - w) * base_unit[1] + w * target[1],
                         (1.0 - w) * base_unit[2] + w * target[2],
                     ],
-                    "blended AnisotropyAxis",
+                    &format!("blended {parameter:?}"),
                 )?
             };
             resolved_axes.push(final_axis);

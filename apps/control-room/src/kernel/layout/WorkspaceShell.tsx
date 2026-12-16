@@ -13,6 +13,7 @@ import { ConnectRemoteBackendDialog } from "./ConnectRemoteBackendDialog";
 import { KernelContext } from "../KernelContext";
 import { useSetLocalActivitySuspended } from "../KernelProvider";
 import { remoteBackends, useRemoteBackends } from "../remote/remoteBackends";
+import { useRestoreMicroLab } from "../resources/useMicroLabSession";
 import { useHomeViewOpen } from "./homeView";
 import { InstanceTabFrames } from "./InstanceTabFrames";
 import { InstanceTabStrip } from "./InstanceTabStrip";
@@ -42,6 +43,8 @@ export function WorkspaceShell() {
 
   // Inside another instance's tab the host page owns Home and the tab strip.
   const embedded = useEmbeddedInstanceTab();
+  const microLab = embedded ? undefined : kernel?.api?.microLab;
+  useRestoreMicroLab(microLab);
   const { activePort } = useInstanceTabs();
   const remoteState = useRemoteBackends();
   const homeOpen = useHomeViewOpen();
@@ -125,6 +128,7 @@ export function WorkspaceShell() {
       </div>
       {embedded ? null : (
         <ConnectRemoteBackendDialog
+          microLab={microLab}
           open={remoteState.dialogOpen}
           onOpenChange={remoteBackends.setDialogOpen}
         />

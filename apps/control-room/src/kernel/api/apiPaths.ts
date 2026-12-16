@@ -52,11 +52,27 @@ export const PLATFORM_MICROLAB_SESSION_PATH = openApiV2Path(
   "/v2/platform/microlab/session",
 );
 
+export const PLATFORM_MICROLAB_DEVICE_PATH = openApiV2Path(
+  "/v2/platform/microlab/device",
+);
+
 export const PLATFORM_MICROLAB_QUEUE_PATH = openApiV2Path("/v2/platform/microlab/queue");
 export const PLATFORM_MICROLAB_CHUNK_PATH = openApiV2Path("/v2/platform/microlab/chunk");
 
 export const PLATFORM_MICROLAB_WORKSPACE_PATH = openApiV2Path(
   "/v2/platform/microlab/workspace",
+);
+
+export const PLATFORM_MICROLAB_POOLS_PATH = openApiV2Path(
+  "/v2/platform/microlab/pools",
+);
+
+export const PLATFORM_MICROLAB_POOL_DETAIL_PATH = openApiV2Path(
+  "/v2/platform/microlab/pools/{pool_id}",
+);
+
+export const PLATFORM_MICROLAB_POOL_CONTROL_PATH = openApiV2Path(
+  "/v2/platform/microlab/pools/{pool_id}/control",
 );
 
 export const PLATFORM_OPENAPI_PATH = openApiV2Path(

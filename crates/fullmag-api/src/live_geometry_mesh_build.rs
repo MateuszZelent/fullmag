@@ -1,9 +1,12 @@
-//! Geometry-only FEM mesh build for the Docker live workspace (ADR 0074).
+//! Shared-domain FEM mesh build for the Docker live workspace (ADR 0074).
 //!
-//! The solver mesh is realized from the scene geometry, universe and mesh
-//! policies. Materials, initial state, interactions and study stages are not
-//! read, and no RunIntent is created. The published mesh records the inputs
-//! needed to revalidate its topology after later edits.
+//! For ordinary scenes, the solver mesh is realized from the scene geometry,
+//! universe and mesh policies alone (materials, initial state, interactions and
+//! study stages are not read). When `study.automatic_mesh` is active, the
+//! canonical physics inputs required for field-guided sizing are passed to
+//! `realize_automatic_mesh` without creating a RunIntent or requiring study
+//! stages. The published mesh records the inputs needed to revalidate its
+//! topology after later edits.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -200,7 +203,11 @@ pub(crate) fn phase_id_for_gmsh_progress(label: &str, message: &str) -> &'static
         "quality_analysis"
     } else if combined.contains("extract") || combined.contains("cached shared-domain") {
         "mesh_extraction"
-    } else if combined.contains("size field") || combined.contains("size_field") {
+    } else if combined.contains("size field")
+        || combined.contains("size_field")
+        || combined.contains("automatic_mesh")
+        || combined.contains("automatic fem mesh")
+    {
         "size_field_planning"
     } else if combined.contains("mesh option") || combined.contains("policy") {
         "policy_resolution"
@@ -309,12 +316,117 @@ fn body_hmax(
     let object_targets = per_geometry
         .iter()
         .filter_map(|entry| {
-            positive_number(entry.get("hmax"))
-                .or_else(|| positive_number(entry.get("maximum_element_size")))
+            positive_number(entry.get("maximum_element_size"))
+                .or_else(|| positive_number(entry.get("hmax")))
         })
         .collect::<Vec<_>>();
     (object_count > 0 && object_targets.len() == object_count)
         .then(|| object_targets.into_iter().fold(0.0_f64, f64::max))
+}
+
+pub(crate) fn scene_has_automatic_mesh(scene: &SceneDocument) -> bool {
+    scene
+        .study
+        .automatic_mesh
+        .as_ref()
+        .is_some_and(|automatic| {
+            automatic.airbox.is_some() || !automatic.body_object_ids.is_empty()
+        })
+}
+
+const AUTOMATIC_MESH_STUDY_KEYS: &[&str] = &[
+    "automatic_mesh",
+    "shared_domain_mesh_source",
+    "pbc",
+    "exchange_enabled",
+    "demag_enabled",
+    "demag_realization",
+    "rotated_interfacial_dmi",
+    "rotated_interfacial_dmi_object_ids",
+    "universe_mesh",
+    "shared_domain_mesh",
+    "fem_domain_mesh",
+    "mesh_defaults",
+    "mesh_interfaces",
+    "initial_state",
+];
+
+fn automatic_mesh_scene_input(scene: &SceneDocument) -> Result<Value, ApiError> {
+    let requested_backend = scene.study.requested_backend.trim();
+    if !requested_backend.is_empty()
+        && !requested_backend.eq_ignore_ascii_case("fem")
+        && !requested_backend.eq_ignore_ascii_case("auto")
+    {
+        return Err(ApiError::bad_request(
+            "Automatic FEM mesh preparation requires the FEM backend.",
+        ));
+    }
+    let serialized = serde_json::to_value(scene).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to serialize scene for automatic FEM mesh preparation: {error}"
+        ))
+    })?;
+    let Some(root) = serialized.as_object() else {
+        return Err(ApiError::internal(
+            "serialized scene document is not a JSON object",
+        ));
+    };
+
+    let mut out = Map::new();
+    out.insert(
+        "version".to_string(),
+        root.get("version")
+            .cloned()
+            .unwrap_or_else(|| json!(scene.version)),
+    );
+    out.insert("revision".to_string(), json!(0));
+    if let Some(universe) = root.get("universe") {
+        out.insert("universe".to_string(), universe.clone());
+    }
+    if let Some(Value::Array(objects)) = root.get("objects") {
+        let filtered_objects: Vec<Value> = objects
+            .iter()
+            .map(|entry| {
+                let Some(obj) = entry.as_object() else {
+                    return entry.clone();
+                };
+                let mut clean_obj = obj.clone();
+                for presentation_key in [
+                    "tags",
+                    "visible",
+                    "locked",
+                    "notes",
+                    "visualization_hint",
+                ] {
+                    clean_obj.remove(presentation_key);
+                }
+                Value::Object(clean_obj)
+            })
+            .collect();
+        out.insert("objects".to_string(), Value::Array(filtered_objects));
+    }
+    if let Some(materials) = root.get("materials") {
+        out.insert("materials".to_string(), materials.clone());
+    }
+    if let Some(magnetization_assets) = root.get("magnetization_assets") {
+        out.insert(
+            "magnetization_assets".to_string(),
+            magnetization_assets.clone(),
+        );
+    }
+
+    let mut clean_study = Map::new();
+    clean_study.insert("backend".to_string(), json!("fem"));
+    clean_study.insert("requested_backend".to_string(), json!("fem"));
+    if let Some(Value::Object(study_obj)) = root.get("study") {
+        for key in AUTOMATIC_MESH_STUDY_KEYS {
+            if let Some(val) = study_obj.get(*key) {
+                clean_study.insert((*key).to_string(), val.clone());
+            }
+        }
+    }
+    out.insert("study".to_string(), Value::Object(clean_study));
+    Ok(Value::Object(out))
 }
 
 /// Scene lowering for the mesher; geometry names are the immutable object ids.
@@ -332,7 +444,7 @@ pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value,
     };
     let hmax = body_hmax(&options, &per_geometry, geometries.len());
     options.insert("per_geometry".to_string(), Value::Array(per_geometry));
-    Ok(json!({
+    let mut payload = json!({
         "geometries": geometries,
         "geometry_object_ids": geometry_object_ids,
         "declared_universe": study_universe_for_problem_patch(scene)?,
@@ -340,7 +452,14 @@ pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value,
         "order": scene.study.shared_domain_mesh.order.unwrap_or(1),
         "mesh_name": MESH_NAME,
         "mesh_options": options,
-    }))
+    });
+    if scene_has_automatic_mesh(scene) {
+        let automatic_scene = automatic_mesh_scene_input(scene)?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("automatic_scene".to_string(), automatic_scene);
+        }
+    }
+    Ok(payload)
 }
 
 fn mesh_input_sha256(scene: &SceneDocument, payload: &Value) -> String {
@@ -727,24 +846,36 @@ fn helper_error_message(stderr: &[u8]) -> String {
 
 fn run_geometry_mesh_build_with_progress(
     repo_root: &Path,
+    source_root: Option<&Path>,
     payload: &Value,
     progress_sender: &tokio::sync::mpsc::Sender<crate::script::PythonHelperProgress>,
     cancel: &PythonHelperCancelHandle,
 ) -> Result<GeometryMeshBuildOutput, ApiError> {
-    let payload_text = serde_json::to_string(payload).map_err(|error| {
+    let mut execution_payload = payload.clone();
+    if let (Some(root), Some(obj)) = (source_root, execution_payload.as_object_mut()) {
+        if obj.contains_key("automatic_scene") {
+            obj.insert("source_root".to_string(), json!(root.to_string_lossy()));
+        }
+    }
+    let payload_bytes = serde_json::to_vec(&execution_payload).map_err(|error| {
         ApiError::internal(format!("failed to encode mesh build input: {error}"))
     })?;
-    // A JSON string literal is a valid Python string literal.
-    let payload_literal = serde_json::to_string(&payload_text).map_err(|error| {
-        ApiError::internal(format!("failed to quote mesh build input: {error}"))
+    let directory = tempfile::Builder::new()
+        .prefix("fullmag-mesh-build-")
+        .tempdir()
+        .map_err(|error| ApiError::internal(format!("failed to prepare mesh build tempdir: {error}")))?;
+    let payload_path = directory.path().join("payload.json");
+    std::fs::write(&payload_path, payload_bytes).map_err(|error| {
+        ApiError::internal(format!("failed to stage mesh build input: {error}"))
     })?;
-    let script = format!(
-        "import io, sys; sys.stdin = io.StringIO({payload_literal}); \
-         from fullmag.meshing.geometry_mesh_build import main; main()"
-    );
     let output = crate::script::run_python_helper_with_progress_cancellable(
         repo_root,
-        &["-c".to_string(), script],
+        &[
+            "-m".to_string(),
+            "fullmag.meshing.geometry_mesh_build".to_string(),
+            "--payload-json".to_string(),
+            payload_path.display().to_string(),
+        ],
         progress_sender,
         cancel,
     )?;
@@ -825,7 +956,17 @@ fn geometry_mesh_publication(
     let build_report = provenance
         .get("shared_domain_build_report")
         .cloned()
-        .and_then(|report| serde_json::from_value::<FemSharedDomainBuildReportIR>(report).ok());
+        .and_then(|report| match serde_json::from_value::<FemSharedDomainBuildReportIR>(report) {
+            Ok(parsed) => Some(parsed),
+            Err(error) => {
+                tracing::warn!(
+                    command_id,
+                    %error,
+                    "failed to deserialize shared_domain_build_report from mesh build provenance"
+                );
+                None
+            }
+        });
     let fem_mesh = fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(
         &mesh,
         &object_segments,
@@ -1345,11 +1486,17 @@ pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
     };
     let payload = geometry_only_mesh_payload(&scene)?;
     let input_sha256 = mesh_input_sha256(&scene, &payload);
-    let canonical_policy_snapshot = json!({
+    let mut canonical_policy_snapshot = json!({
         "universe": scene.study.universe_mesh.as_ref().or(scene.universe.as_ref()),
         "shared_domain": scene.study.shared_domain_mesh,
         "objects": payload["mesh_options"]["per_geometry"],
     });
+    if let (Some(automatic), Some(snapshot_obj)) = (
+        scene.study.automatic_mesh.as_ref(),
+        canonical_policy_snapshot.as_object_mut(),
+    ) {
+        snapshot_obj.insert("automatic_mesh".to_string(), json!(automatic));
+    }
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::channel::<crate::script::PythonHelperProgress>(128);
     let progress_state = Arc::clone(state);
@@ -1405,6 +1552,7 @@ pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
         });
         let output = run_geometry_mesh_build_with_progress(
             &repo_root,
+            Some(&source_asset_root),
             &frozen_payload,
             &progress_tx,
             &blocking_cancel,
@@ -1885,6 +2033,116 @@ mod tests {
         let mut shared = Map::new();
         shared.insert("hmax".to_string(), json!(1e-8));
         assert_eq!(body_hmax(&shared, &[], 2), Some(1e-8));
+    }
+
+    #[test]
+    fn automatic_mesh_payload_tracks_physics_inputs_and_ignores_presentation_or_stage_edits() {
+        let mut scene: SceneDocument = serde_json::from_value(json!({
+            "version": "scene.v2",
+            "revision": 3,
+            "universe": {
+                "mode": "manual",
+                "size": [3e-7, 3e-7, 7.4e-7],
+                "center": [0.0, 0.0, 0.0],
+                "padding": [2.5e-8, 2.5e-8, 8e-8]
+            },
+            "objects": [{
+                "id": "new-sphere-mxos2ioz",
+                "name": "New sphere",
+                "role": "magnet",
+                "geometry": {"geometry_kind": "Sphere", "geometry_params": {"radius": 5e-8}},
+                "material_ref": "mat:permalloy",
+                "magnetization_ref": "mag:uniform",
+                "tags": ["mesh:dirty"]
+            }],
+            "materials": [{
+                "id": "mat:permalloy",
+                "name": "Permalloy",
+                "properties": {"Ms": 800000.0, "Aex": 1.3e-11, "alpha": 0.01}
+            }],
+            "magnetization_assets": [{
+                "id": "mag:uniform",
+                "kind": "preset_texture",
+                "preset_version": 2,
+                "preset_kind": "uniform",
+                "preset_params": {"direction": [1.0, 0.0, 0.0]}
+            }],
+            "study": {
+                "requested_backend": "fem",
+                "automatic_mesh": {
+                    "airbox": {},
+                    "body_object_ids": ["new-sphere-mxos2ioz"]
+                },
+                "universe_mesh": {
+                    "mode": "manual",
+                    "size": [3e-7, 3e-7, 7.4e-7],
+                    "center": [0.0, 0.0, 0.0],
+                    "padding": [2.5e-8, 2.5e-8, 8e-8]
+                }
+            }
+        }))
+        .unwrap();
+
+        let payload = geometry_only_mesh_payload(&scene).unwrap();
+        assert!(payload["hmax"].is_null());
+        let automatic_scene = payload.get("automatic_scene").expect("automatic_scene");
+        let auto_study = automatic_scene["study"].as_object().expect("study object");
+        assert!(!auto_study.contains_key("shared_domain_mesh_source"));
+        assert!(!auto_study.contains_key("fem_domain_mesh"));
+        let auto_obj = automatic_scene["objects"][0]
+            .as_object()
+            .expect("scene object");
+        assert!(!auto_obj.contains_key("tags"));
+        assert!(!auto_obj.contains_key("object_mesh"));
+        let input_sha = mesh_input_sha256(&scene, &payload);
+
+        let request = serde_json::from_value(json!({"session_id": "auto-mesh-binding"})).unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let mut mesh = MeshIR::default();
+        mesh.mesh_name = MESH_NAME.into();
+        mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1e-8, 0.0, 0.0],
+            [0.0, 1e-8, 0.0],
+            [0.0, 0.0, 1e-8],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        mesh.element_markers = vec![1];
+        let fem_payload =
+            fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(&mesh, &[], &[], None);
+        snapshot.mesh_workspace = Some(
+            json!({
+                "geometry_input_binding": geometry_input_binding(&fem_payload, &input_sha),
+                "mesh_summary": {"source_kind": "geometry_only_shared_domain"},
+                "last_build_summary": {"source_scene_revision": 3}
+            })
+            .into(),
+        );
+        snapshot.fem_mesh = Some(fem_payload.into());
+
+        // Clearing mesh:dirty tags, toggling visibility, or editing solver dt must keep the built mesh current.
+        scene.revision = 4;
+        scene.objects[0].tags.clear();
+        scene.objects[0].visible = false;
+        scene.study.solver.fixed_timestep = "5e-14".into();
+        snapshot.scene_document = Some(scene.clone());
+        assert_eq!(bound_geometry_mesh_is_current(&snapshot, &scene), Some(true));
+
+        // Changing Ms invalidates field-guided automatic mesh currentness.
+        let mut changed_material = scene.clone();
+        changed_material.revision = 5;
+        changed_material.materials[0].properties.ms = Some(500000.0);
+        assert_eq!(
+            bound_geometry_mesh_is_current(&snapshot, &changed_material),
+            Some(false)
+        );
+
+        // Explicit non-FEM backend requests must fail closed rather than silently coercing to FEM.
+        let mut fdm_scene = scene.clone();
+        fdm_scene.study.requested_backend = "fdm".into();
+        let err = geometry_only_mesh_payload(&fdm_scene)
+            .expect_err("explicit non-FEM backend must be rejected for automatic FEM mesh");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[test]

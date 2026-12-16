@@ -684,12 +684,17 @@ pub enum EnergyTermIR {
     InterfacialDmi {
         #[serde(rename = "D")]
         d: f64,
-        /// Interface normal for interfacial DMI.
+        /// Uniform interface normal for interfacial DMI.
         ///
-        /// Strict FEM planners may require this to be provided explicitly
-        /// instead of relying on backend defaults.
+        /// Strict FEM planners may require this (or `interface_normal_field`)
+        /// to be provided explicitly instead of relying on backend defaults.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interface_normal: Option<[f64; 3]>,
+        /// Spatially varying / curvilinear interface normal field descriptor
+        /// (`surface_normal`, `vector_function`, `sampled`, or `constant` 3-vector).
+        /// Mutually exclusive with `interface_normal`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interface_normal_field: Option<crate::MaterialParameterFieldIR>,
     },
     RotatedInterfacialDmi {
         #[serde(rename = "D")]
@@ -3391,7 +3396,7 @@ mod fem_linear_solver_policy_tests {
 
     #[test]
     fn fem_linear_solver_policy_roundtrips_explicit_gpu_strategies() {
-        for strategy in ["auto", "cg_amg", "cudss"] {
+        for strategy in ["auto", "cg_amg", "cudss", "cudss_fp32"] {
             let policy = FemLinearSolverPolicy {
                 gpu_strategy: strategy.to_string(),
                 ..Default::default()

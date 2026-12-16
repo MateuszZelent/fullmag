@@ -58,6 +58,14 @@ docker-dev-recreate-readonly-results attempt config_sha256 source_root archive_r
 docker-dev source_root="" port="" script="" gpu_access="auto" native_contract="" network_subnet="":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" up {{if port == "" { "" } else { "--port " + quote(port) } }} --gpu-access {{quote(gpu_access)}} {{if source_root == "" { "" } else { "--source-root " + quote(source_root) } }} {{if script == "" { "" } else { "--script " + quote(script) } }} {{if native_contract == "" { "" } else { "--native-contract " + quote(native_contract) } }} {{if network_subnet == "" { "" } else { "--network-subnet " + quote(network_subnet) } }}
 
+# Remember an account for trusted local Docker DEV checkouts on Windows or WSL.
+microlab-login:
+    @{{storage_python}} -B "{{repo_root}}/scripts/microlab_device.py" login
+
+# Remove the current Windows user's saved credential for future DEV launches.
+microlab-forget:
+    @{{storage_python}} -B "{{repo_root}}/scripts/microlab_device.py" forget
+
 # Run a managed console session in the selected Docker DEV group.
 # Two arguments use GUI mode; prefix gui or headless to choose explicitly.
 fullmag mode_or_source source_or_script script="" port="" gpu_access="auto":

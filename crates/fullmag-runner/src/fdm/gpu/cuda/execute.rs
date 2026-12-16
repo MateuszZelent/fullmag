@@ -1766,6 +1766,9 @@ struct CudaFdmSessionKey {
     d_interfacial_bits: Option<u64>,
     d_rotated_bits: Option<u64>,
     d_bulk_bits: Option<u64>,
+    dmi_interface_normal_bits: Option<[u64; 3]>,
+    dmi_vector_field_hash: u64,
+    anisotropy_axis_field_hash: u64,
     active_mask_len: Option<usize>,
     region_mask_len: usize,
     has_static_external_field_profile: bool,
@@ -1811,6 +1814,37 @@ impl CudaFdmSessionKey {
             d_interfacial_bits: plan.interfacial_dmi.map(f64::to_bits),
             d_rotated_bits: plan.rotated_interfacial_dmi.map(f64::to_bits),
             d_bulk_bits: plan.bulk_dmi.map(f64::to_bits),
+            dmi_interface_normal_bits: plan
+                .dmi_interface_normal
+                .map(|n| [n[0].to_bits(), n[1].to_bits(), n[2].to_bits()]),
+            dmi_vector_field_hash: {
+                let mut h: u64 = 0xcbf29ce484222325;
+                if let Some(field) = plan.material.dmi_vector_field.as_ref() {
+                    h ^= field.len() as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                    for v in field {
+                        for c in v {
+                            h ^= c.to_bits();
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                }
+                h
+            },
+            anisotropy_axis_field_hash: {
+                let mut h: u64 = 0xcbf29ce484222325;
+                if let Some(field) = plan.material.anisotropy_axis_field.as_ref() {
+                    h ^= field.len() as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                    for v in field {
+                        for c in v {
+                            h ^= c.to_bits();
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                }
+                h
+            },
             active_mask_len: plan.active_mask.as_ref().map(Vec::len),
             region_mask_len: plan.region_mask.len(),
             has_static_external_field_profile: plan.static_external_field_xyz.is_some(),

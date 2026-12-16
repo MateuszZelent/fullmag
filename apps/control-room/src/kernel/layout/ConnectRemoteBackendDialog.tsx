@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useSyncExternalStore } from "react";
-import { CheckCircle2, Eye, EyeOff, Globe, Loader2, Server, ShieldAlert } from "lucide-react";
+import { CheckCircle2, Eye, EyeOff, Globe, Loader2, Server, ShieldAlert, X } from "lucide-react";
 
 import {
   getBridgedDesktopOrigin,
@@ -12,6 +12,8 @@ import {
 import { homeView } from "@/kernel/layout/homeView";
 import { instanceTabs } from "@/kernel/layout/instanceTabs";
 import { sessionPreviewSelection } from "@/kernel/layout/sessionPreviewSelection";
+import type { MicroLabClient } from "@/kernel/resources/useMicroLabSession";
+import { MicroLabRemoteLauncher } from "@/modules/start/public";
 import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import {
   deriveRemoteBackendLabel,
@@ -35,18 +37,52 @@ import { Input } from "@/shared/ui/Input";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
 
 export interface ConnectRemoteBackendDialogProps {
+  readonly microLab?: MicroLabClient;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }
 
 export function ConnectRemoteBackendDialog(props: ConnectRemoteBackendDialogProps) {
   const microLabEnabled = useMicroLabEnabled();
+  if (props.open && microLabEnabled && props.microLab?.available()) {
+    return <RemoteLauncher client={props.microLab} onOpenChange={props.onOpenChange} />;
+  }
   return (
     <ConnectRemoteBackendDialogForm
       key={microLabEnabled ? "enabled" : "disabled"}
       {...props}
       microLabEnabled={microLabEnabled}
     />
+  );
+}
+
+function RemoteLauncher({ client, onOpenChange }: {
+  client: MicroLabClient;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [manual, setManual] = useState(false);
+  if (manual) return <ConnectRemoteBackendDialogForm open microLabEnabled onOpenChange={onOpenChange} />;
+  return (
+    <Dialog open onOpenChange={onOpenChange}>
+      <DialogContent className="fm-remote-launcher">
+        <DialogHeader>
+          <span className="fm-ml-logo"><Server size={19} aria-hidden="true" /></span>
+          <div>
+            <DialogTitle>Remote · MicroLab</DialogTitle>
+            <DialogDescription>Run Fullmag on PCSS</DialogDescription>
+          </div>
+          <Button type="button" variant="ghost" size="sm" onClick={() => setManual(true)}>
+            Connect to an existing server
+          </Button>
+          <DialogClose asChild><Button type="button" variant="ghost" size="icon" aria-label="Close">
+            <X size={17} aria-hidden="true" />
+          </Button></DialogClose>
+        </DialogHeader>
+        <div className="fm-dialog__body">
+          <MicroLabRemoteLauncher client={client} onBackground={() => onOpenChange(false)} />
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -233,7 +269,7 @@ function ConnectRemoteBackendDialogForm({
           </div>
           <DialogDescription>
             {effectiveKind === "microlab"
-              ? "Connect to an existing Fullmag server in MicroLab. Use your MicroLab CLI token only in Settings."
+              ? "Connect to an existing Fullmag server in MicroLab. Use a Fullmag API token here. Sign in to MicroLab separately."
               : "Connect to a Fullmag API server over HTTP or HTTPS and WebSocket."}
           </DialogDescription>
         </DialogHeader>

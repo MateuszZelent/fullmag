@@ -54,9 +54,11 @@ it("opens a single ephemeral tab only when the running worker has a tunnel and d
     .mockResolvedValueOnce(access)
     .mockResolvedValueOnce(catalog("RUNNING"));
   expect(await queue.enqueue(command, null)).toBe(true);
+  expect(queue.snapshot().waiting).toEqual([42]);
   await vi.advanceTimersByTimeAsync(6000);
   expect(remoteBackends.getSnapshot().activeRemoteId).toBeNull();
   await vi.advanceTimersByTimeAsync(6000);
+  expect(queue.snapshot().waiting).toEqual([]);
   const { connections, activeRemoteId } = remoteBackends.getSnapshot();
   expect(connections).toHaveLength(1);
   expect(connections[0]).toMatchObject({
@@ -132,4 +134,202 @@ it("mirrors each completed run once and keeps polling while a previous copy is b
     [folder, 42, second],
   ]);
   expect(queue.snapshot().copying).toContain("2 files verified");
+});
+
+// Reopening an allocation is not a second submission. The locally selected
+// model belongs to that worker, not to the local Fullmag API.
+it("rejoins a waiting worker with a fresh grant and restores the selected model exactly once", async () => {
+  const save = vi.fn();
+  queue.close();
+  queue = new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  request.mockResolvedValueOnce(catalog("PENDING")).mockResolvedValueOnce(catalog("RUNNING"))
+    .mockResolvedValueOnce({ ...access, ready: false, token: "" })
+    .mockResolvedValueOnce(catalog("RUNNING")).mockResolvedValueOnce(access);
+  queue.restore([{ taskId: 42, sessionId: "session-7" }]);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+  await vi.advanceTimersByTimeAsync(6000);
+  const [tab] = remoteBackends.getSnapshot().connections;
+  expect(tab).toMatchObject({ activeSessionId: "session-7", authToken: access.token, viewMode: "live-session" });
+  expect(request.mock.calls.map((call) => call[1].operation)).toEqual([
+    "catalog", "catalog", "connect", "catalog", "connect",
+  ]);
+  remoteBackends.setActiveSessionId(tab!.id, "session-8");
+  expect(save).toHaveBeenLastCalledWith([{ taskId: 42, sessionId: "session-8" }]);
+  remoteBackends.remove(tab!.id);
+  expect(save).toHaveBeenLastCalledWith([]);
+  expect(JSON.stringify(save.mock.calls)).not.toContain(access.token);
+});
+
+it.each(["CANCELLED", "TIMEOUT", "COMPLETED", "MISSING"])("drops a restored %s worker without submitting", async (status) => {
+  const save = vi.fn();
+  queue.close();
+  queue = new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  request.mockResolvedValueOnce(status === "MISSING" ? { ...catalog(status), workers: [] } : catalog(status));
+  queue.restore([{ taskId: 42, sessionId: null }]);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(save).toHaveBeenLastCalledWith([]);
+  expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+});
+
+it("remembers a submitted worker before it has a running allocation", async () => {
+  const save = vi.fn();
+  queue.close();
+  queue = new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  request.mockResolvedValueOnce({ operation: "enqueue", ids: [42] }).mockResolvedValueOnce(catalog("PENDING"));
+  await queue.enqueue(command, null);
+  expect(save).toHaveBeenLastCalledWith([{ taskId: 42, sessionId: null }]);
+  queue.close();
+  expect(save).toHaveBeenLastCalledWith([{ taskId: 42, sessionId: null }]);
+});
+
+it("drops unavailable tabs in one update and preserves a pending worker", async () => {
+  const save = vi.fn();
+  queue.close();
+  queue = new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  request.mockResolvedValueOnce({
+    ...catalog("PENDING"),
+    workers: [
+      ...catalog("PENDING").workers,
+      { id: 43, name: "Other", status: "COMPLETED", project_id: 7 },
+    ],
+  });
+  const pending = { taskId: 42, sessionId: null };
+  queue.restore([pending, { taskId: 43, sessionId: null }, { taskId: 44, sessionId: null }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(save).toHaveBeenCalledExactlyOnceWith([pending]);
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it("pauses background polling on demand and resumes immediately when unpaused", async () => {
+  request.mockResolvedValue(catalog("PENDING"));
+  queue.attach(42, null);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(request).toHaveBeenCalledTimes(1);
+
+  queue.setPaused(true);
+  expect(queue.snapshot().paused).toBe(true);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(request).toHaveBeenCalledTimes(1);
+
+  queue.setPaused(false);
+  expect(queue.snapshot().paused).toBe(false);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("supports cancel, cancel_job, and untagged or tagged details replies", async () => {
+  request
+    .mockResolvedValueOnce({ status: "CANCELLED", cancelled: true })
+    .mockResolvedValueOnce(catalog("CANCELLED"))
+    .mockResolvedValueOnce({ operation: "cancel_job", status: "CANCELLED", cancelled: true })
+    .mockResolvedValueOnce(catalog("CANCELLED"))
+    .mockResolvedValueOnce({
+      task_id: 42,
+      status: "FAILED",
+      exit_code: 137,
+      state_reason: "OutOfMemory",
+      error_summary: "CUDA out of memory",
+      stderr_tail: "RuntimeError: CUDA out of memory",
+    });
+
+  expect(await queue.cancelTask(42)).toBe(true);
+  expect(request.mock.calls[0]?.[1]).toEqual({ operation: "cancel", task_id: 42 });
+
+  expect(await queue.cancelJob(99)).toBe(true);
+  expect(request.mock.calls[2]?.[1]).toEqual({ operation: "cancel_job", job_id: 99 });
+
+  const details = await queue.fetchTaskDetails(42);
+  expect(details).toMatchObject({
+    operation: "details",
+    task_id: 42,
+    status: "FAILED",
+    exit_code: 137,
+    error_summary: "CUDA out of memory",
+  });
+  expect(queue.snapshot().detailsByTaskId[42]?.stderr_tail).toContain("CUDA out of memory");
+});
+
+const webui = { id: 42, mode: "remote", name: "Web simulation", status: "RUNNING", slurm_job_id: "8100" };
+const webGrant = {
+  ...access,
+  operation: "connect_session",
+  slurm_job_id: "8100",
+  base_url: access.base_url.replace("worker", "session"),
+};
+
+it("joins an existing WebUI only once, reopens its tab, and restores the same model without enqueue", async () => {
+  queue.close();
+  const save = vi.fn();
+  const start = () => new MicroLabQueue({ queue: request } as unknown as MicroLabClient, "verified", save);
+  queue = start();
+  request.mockImplementation(async (_handle, cmd) =>
+    cmd.operation === "catalog" ? { ...catalog("ERROR"), activity: [webui] } : webGrant,
+  );
+  const target = { jobId: 42, slurmJobId: "8100", name: "Web simulation" };
+  await Promise.all([queue.join(target), queue.join(target)]);
+  const [tab] = remoteBackends.getSnapshot().connections;
+  expect(tab).toMatchObject({ authToken: webGrant.token, viewMode: "lobby", microLabWorker: true });
+  remoteBackends.setActiveSessionId(tab!.id, "session-37");
+  remoteBackends.activate(null);
+  await queue.join(target);
+  expect(remoteBackends.getSnapshot().activeRemoteId).toBe(tab!.id);
+  expect(request.mock.calls.map((call) => call[1])).toEqual([
+    { operation: "connect_session", job_id: 42, slurm_job_id: "8100" },
+  ]);
+  const tabs = [{ jobId: 42, slurmJobId: "8100", sessionId: "session-37" }];
+  expect(save).toHaveBeenLastCalledWith(tabs);
+  expect(JSON.stringify(save.mock.calls)).not.toContain(webGrant.token);
+  queue.close();
+  queue = start();
+  queue.restore(tabs);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(remoteBackends.getSnapshot().connections).toMatchObject([
+    { activeSessionId: "session-37", viewMode: "live-session" },
+  ]);
+  request.mockResolvedValueOnce({
+    ...catalog("RUNNING"),
+    activity: [{ ...webui, slurm_job_id: "9000" }],
+  });
+  await queue.refresh();
+  expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+  expect(save).toHaveBeenLastCalledWith([]);
+  expect(request.mock.calls.map((call) => call[1].operation)).toEqual([
+    "connect_session",
+    "catalog",
+    "connect_session",
+    "catalog",
+  ]);
+});
+
+it("never opens a WebUI after logout or after a mismatched allocation grant", async () => {
+  const target = { jobId: 42, slurmJobId: "8100", name: "Web simulation" };
+  request.mockResolvedValueOnce({ ...webGrant, slurm_job_id: "7777" }).mockResolvedValueOnce(webGrant);
+  await queue.join(target);
+  expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+  const connecting = queue.join(target);
+  queue.close();
+  await connecting;
+  expect(remoteBackends.getSnapshot().connections).toHaveLength(0);
+});
+
+it("admits a single enqueue when two submit events arrive before acknowledgement", async () => {
+  request.mockResolvedValueOnce({ operation: "enqueue", ids: [42] }).mockResolvedValueOnce(catalog("PENDING"));
+  await Promise.all([queue.enqueue(command, null), queue.enqueue(command, null)]);
+  expect(request.mock.calls.filter((call) => call[1].operation === "enqueue")).toHaveLength(1);
+});
+
+it("keeps checking a WebUI joined after an earlier task finished", async () => {
+  request.mockResolvedValueOnce(catalog("PENDING")).mockResolvedValueOnce(catalog("COMPLETED"));
+  await queue.attach(42, null);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(queue.snapshot().waiting).toHaveLength(0);
+  request
+    .mockResolvedValueOnce(webGrant)
+    .mockResolvedValueOnce({ ...catalog("COMPLETED"), activity: [] });
+  await queue.join({ jobId: 42, slurmJobId: "8100", name: "Web simulation" });
+  expect(queue.snapshot().joined).toEqual([42]);
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(queue.snapshot().joined).toHaveLength(0);
 });

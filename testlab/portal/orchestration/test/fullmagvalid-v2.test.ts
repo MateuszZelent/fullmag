@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { gzipSync } from "node:zlib";
 
 import {
   evaluateScenarioFreshness,
@@ -23,6 +24,132 @@ function withStore<T>(fn: (store: TestLabStore) => T): T {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+describe("Git comparison storage", () => {
+  const base_sha = "3".repeat(40);
+  const head_sha = "4".repeat(40);
+  const files = Array.from({ length: 2400 }, (_, i) => `testlab/cases/zażółć/"${i}"/reference.mx3`);
+  const diff = { base_sha, head_sha, status: "ahead", ahead_by: 3, behind_by: 0,
+    changed_files: files, source: "provisioner_git" } as const;
+  const job = { node_id: "eos", lane: "fast_rpc", payload: { rpc_kind: "git_diff_files", base_sha, head_sha } } as const;
+  const result = { changed_files: files, files, ahead_by: 3, truncated: false };
+
+  it("keeps complete Git paths and RPC results across restarts without storing large repeated lists verbatim", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-git-"));
+    const options = { dbPath: path.join(dir, "hub.sqlite"), artifactsDir: path.join(dir, "artifacts") };
+    try {
+      const store = new TestLabStore(options);
+      let jobId: string;
+      try {
+        const saved = store.upsertCommitDiff({ ...diff, changed_files: [...files, "  ", files[0]!] });
+        assert.deepEqual(saved.changed_files, files);
+        jobId = store.enqueueProvisionJob(job).job_id;
+        const claim = store.claimNextProvisionJob({ node_id: "eos", lanes: ["fast_rpc"], claimed_by: "worker" });
+        assert.equal(claim?.job_id, jobId);
+        const done = store.completeProvisionJob({ job_id: jobId, claimed_by: "worker", status: "completed", result });
+        assert.deepEqual(done.result, result);
+      } finally {
+        store.close();
+      }
+      const reopened = new TestLabStore(options);
+      try {
+        assert.deepEqual(reopened.getCommitDiff(base_sha, head_sha)?.changed_files, files);
+        assert.deepEqual(reopened.getProvisionJob(jobId)?.result, result);
+        const db = reopened["db"];
+        const stored = db.prepare(`SELECT octet_length(changed_files_json) AS paths, octet_length(result_json) AS rpc,
+            json_valid(changed_files_json) AND json_valid(result_json) AS valid
+          FROM commit_diffs CROSS JOIN provision_jobs`).get()!;
+        assert.equal(stored.valid, 1);
+        assert.ok(Number(stored.paths) < Buffer.byteLength(JSON.stringify(files)) / 3);
+        assert.ok(Number(stored.rpc) < Buffer.byteLength(JSON.stringify(result)) / 3);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads legacy JSON, keeps small diffs and unrelated jobs plain, and rejects damaged comparisons", () => {
+    withStore((store) => {
+      const db = store["db"];
+      const readPaths = () => String(db.prepare("SELECT changed_files_json FROM commit_diffs").get()!.changed_files_json);
+      const readResult = (id: string) => String(db.prepare("SELECT result_json FROM provision_jobs WHERE job_id = ?").get(id)!.result_json);
+      const changePaths = db.prepare("UPDATE commit_diffs SET changed_files_json = ?");
+      store.upsertCommitDiff(diff);
+      const packed = JSON.parse(readPaths());
+      assert.equal(typeof packed, "string");
+      changePaths.run(JSON.stringify(packed.slice(0, -16)));
+      assert.throws(() => store.getCommitDiff(base_sha, head_sha));
+      const overLimit = JSON.stringify(["a".repeat(4 * 1024 * 1024)]);
+      changePaths.run(JSON.stringify("fmv-git-gzip-v1:" + gzipSync(overLimit).toString("base64")));
+      assert.throws(() => store.getCommitDiff(base_sha, head_sha), { code: "ERR_BUFFER_TOO_LARGE" });
+      changePaths.run(JSON.stringify(files));
+      assert.deepEqual(store.getCommitDiff(base_sha, head_sha)?.changed_files, files);
+      store.upsertCommitDiff({ ...diff, changed_files: ["testlab/README.md"] });
+      assert.equal(readPaths(), '["testlab/README.md"]');
+      const noop = store.createCompletedNoopProvisionJob({ ...job, result });
+      assert.deepEqual(noop.result, result);
+      assert.equal(typeof JSON.parse(readResult(noop.job_id)), "string");
+      db.prepare("UPDATE provision_jobs SET result_json = ? WHERE job_id = ?").run(JSON.stringify(result), noop.job_id);
+      assert.deepEqual(store.getProvisionJob(noop.job_id)?.result, result);
+      const translation = store.createCompletedNoopProvisionJob({
+        ...job, payload: { rpc_kind: "translate_mx3" }, result: { python_script: packed, files },
+      });
+      assert.equal(readResult(translation.job_id), JSON.stringify({ python_script: packed, files }));
+    });
+  });
+});
+
+describe("Hub lease supervisor history queries", () => {
+  it("uses the time cursor for master outcomes and the run index for GPU events", (t) => {
+    withStore((store) => {
+      const scenario_id = "supervisor-history";
+      store.syncDeclarativeCatalog([{
+        scenario_id, title: "Supervisor history", goal: "Keep lease supervision responsive",
+        mode: "solver_headless", target: "fullmag-repo-unit", profile: "repo-unit-isolated",
+        test_level: "unit", purposes: ["pr_gate"], product_area: "storage_build",
+        evidence_tier: "source_unit", execution_adapter: "repo_command", repo_suite_key: "supervisor-history",
+        steps: [{ step_id: "s1", action: "Run" }],
+        assertions: [{ assertion_id: "a1", step_id: "s1", kind: "solver.completed" }],
+      }]);
+      const runs = ["master", "refs/heads/master", "origin/master", "unrelated"].map((ref_name, index) =>
+        store.ingestExternalReport({
+          scenario_id, provider: "github_actions", external_run_id: String(1000 + index),
+          ref_name, commit_sha: String(index + 1).repeat(40), verdict: "passed",
+          cases: [{ name: "history", status: "passed" }],
+        }).run,
+      );
+      const db = store["db"];
+      // Equal timestamps must still use insertion order, not the randomly assigned run ID.
+      db.exec("UPDATE lab_runs SET created_at = '2026-01-01T00:00:00.000Z'");
+      const fault = runs[0]!.attempts[0]!.attempt_id;
+      const clean = runs[1]!.attempts[0]!.attempt_id;
+      db.prepare(`UPDATE run_attempts SET status = 'failed', verdict = 'infra_error',
+                  allocated_gpu_uuid = 'GPU-test', allocated_node_id = 'eos' WHERE attempt_id IN (?, ?)`)
+        .run(fault, clean);
+      db.prepare(`INSERT INTO attempt_events (event_id, lab_run_id, attempt_id, seq, event_type, message, created_at)
+                  VALUES ('fault', ?, ?, 999, 'warning', 'Xid 79', '2026-01-01T00:00:01.000Z')`)
+        .run(runs[0]!.lab_run_id, fault);
+      const prepare = t.mock.method(db, "prepare");
+      const outcomes = store.listRecentMasterRunOutcomes(2);
+      const faults = store.listRecentGpuHardwareFaultAttempts();
+      const queries = prepare.mock.calls.map(call => call.arguments[0]);
+      prepare.mock.restore();
+      assert.deepEqual(outcomes.map(row => row.lab_run_id), [runs[2]!.lab_run_id, runs[1]!.lab_run_id]);
+      assert.deepEqual(faults.map(row => row.attempt_id), [fault]);
+      const recentSql = queries.find(sql => /FROM lab_runs\b/i.test(sql));
+      const eventsSql = queries.find(sql => /(?:FROM|JOIN) attempt_events\b/i.test(sql));
+      assert.ok(recentSql && eventsSql);
+      const explain = (sql: string, value: string | number) =>
+        db.prepare("EXPLAIN QUERY PLAN " + sql).all(value).map(row => row.detail).join("\n");
+      assert.match(explain(recentSql, 2), /USING INDEX idx_lab_runs_cursor/);
+      const plan = explain(eventsSql, fault);
+      assert.match(plan, /SEARCH .*USING INDEX idx_events_run_seq/);
+      assert.doesNotMatch(plan, /USE TEMP B-TREE/);
+    });
+  });
+});
 
 describe("FullMagValid v2: Continuous Remote Freshness & Path-Impact Analysis", () => {
   it("matches repository globs accurately and classifies current / stale_unrelated / needs_rerun", () => {

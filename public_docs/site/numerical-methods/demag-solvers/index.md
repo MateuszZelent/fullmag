@@ -173,13 +173,15 @@ A production result therefore requires **two** independent limits:
 On non-periodic all-tetrahedral (`tet4`) and pure-prism (`pure_prism_p2`, `H1_WedgeElement(2)`)
 shared domains without pyramids, the scalar potential resolves automatically to conforming P2 while
 magnetization remains nodal P1, achieving sub-percent thin-film demagnetization accuracy at a
-fraction of the tetrahedral P2 DOF count. On FEM GPU (`device_hypre_poisson`), the three-state
-policy `FemLinearSolverPolicy.gpu_strategy` (`"auto"|"cg_amg"|"cudss"`, delivered at backend
+fraction of the tetrahedral P2 DOF count. On FEM GPU (`device_hypre_poisson`), the solver
+policy `FemLinearSolverPolicy.gpu_strategy` (`"auto"|"cg_amg"|"cudss"|"cudss_fp32"`, delivered at backend
 creation time through [`fullmag_fem_backend_create_v6`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/backends/fem/src/api.cpp#L5921)) selects
 VRAM-budget-guarded factor-once `cuDSS` Cholesky when the estimated peak fits device memory, falling
 back cleanly under `"auto"` to device HYPRE `CG/AMG` (`coarse_relax_type = 18`) accelerated by the
-two-step linear potential predictor $\phi^{(0)}$ and multi-block CUB residual certification. See
-{ref}`numerical-methods-performance-fem-gpu-demag` for RTX 4080 SUPER A/B benchmarks.
+two-step linear potential predictor $\phi^{(0)}$ and multi-block CUB residual certification.
+The experimental `"cudss_fp32"` strategy uses FP32 factors with FP64 residual checks for
+strict GPU Poisson time evolution and relaxation. It requires a double precision state.
+See {ref}`numerical-methods-performance-fem-gpu-demag` for RTX 4080 SUPER A/B benchmarks.
 
 The CPU implementation separates RHS assembly, boundary construction, Hypre/MFEM solution, field
 recovery, and energy reduction (with fixed-mesh sparse transfer caching):
@@ -295,7 +297,7 @@ study.stages.add_relax(stage_id="equilibrium", dt=5.0e-13, tolT=1.0e-6)
 | FDM cell-size policy | Newell cell geometry and FFT grid | object extents and grid compatibility are validated |
 | `FemLinearSolverPolicy.solver` | `CG` or `GMRES` | Krylov method on FEM CPU and GPU HYPRE fallback |
 | `FemLinearSolverPolicy.preconditioner` | `AMG`, `JACOBI`, or `NONE` | Krylov preconditioner (default `AMG` on CPU and GPU fallback; unused under `cudss_direct`) |
-| `FemLinearSolverPolicy.gpu_strategy` | `"auto"`, `"cg_amg"`, or `"cudss"` (default `"auto"`) | creation-time GPU direct-vs-Krylov policy (`fullmag_fem_backend_create_v6`) with VRAM budget guard |
+| `FemLinearSolverPolicy.gpu_strategy` | `"auto"`, `"cg_amg"`, `"cudss"`, or `"cudss_fp32"` for Poisson only (default `"auto"`) | creation-time GPU direct-vs-Krylov policy (`fullmag_fem_backend_create_v6`) with VRAM budget guard |
 | `FemLinearSolverPolicy.rtol` | relative algebraic tolerance, default $10^{-8}$ | positive; every solve is independently certified against `rtol` |
 | `FemLinearSolverPolicy.max_iterations` | iteration ceiling, default 500 | budget exhaustion is a failed/unconverged solve |
 | `FdmPbc.demag` | `open`, `truncated_images`, or `periodic_airbox_k0` | selects a different boundary operator; unsupported solver combinations fail |

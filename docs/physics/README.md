@@ -66,5 +66,6 @@ Recommended filenames:
 - `1000-fem-gpu-driven-response-cudss.md` — jednorazowa analiza symboliczna i bezpośredni solver rzadki `cuDSS` (`CUDSS_MTYPE_GENERAL`, `CUDSS_C_64F`) dla przemiatań RF w dziedzinie częstotliwości (open-airbox $k=0$ oraz `periodic_airbox_k0`), geometryczne preskalowanie blokowe 2×2 + ekwilibracja Ruiza, preflight VRAM i niezależna certyfikacja rezyduów $(r_q, r_\phi)$.
 - `1001-fem-gpu-pure-prism-p2-and-csr-dmi.md` — czysto-pryzmatyczna dyskretyzacja `pure_prism_p2` (P1 $\mathbf m$ + P2 $\phi$) na FEM CPU/GPU, zunifikowany operator CSR GPU DMI (`tet4`/`prism6`/`mixed`) oraz naprawa konforemności `layers >= 2`.
 - `1005-fem-multiphysics-sparse-and-parallel-solvers.md` — modernizacja rzadkich i równoległych solverów multifizycznych FEM (OE-F2, OE-F1, transport ładunku/spinu, OE-T0 KKT).
+- `1060-curvilinear-geometries-surface-normal-anisotropy-and-dmi.md` — kanoniczna specyfikacja fizyczna i numeryczna dla geometrii krzywoliniowych: anizotropia normalna do powierzchni, krzywoliniowe interfejsowe DMI ($C_{nv}$ z lokalną normalną $\hat{\mathbf n}(\mathbf r)$ i członem $\nabla\times\mathbf d$), rozdział od geometrycznych efektów wymiany Darboux, operator FDM Bond-Moriya ze średnią arytmetyczną oraz kwadraturowy montaż antysymetrycznego operatora CSR w FEM CPU/GPU.
 
 The numbering is semantic, not bureaucratic.

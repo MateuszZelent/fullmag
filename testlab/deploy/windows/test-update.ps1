@@ -60,6 +60,7 @@ require("node:http").createServer((req, res) => {
 $script:HttpsUri = [uri]"https://hub.example.org:8443/api/health"
 $script:proxyRequests = 0
 $script:realProbe = ${function:Invoke-HubHealthRequest}
+$script:writeStatus = ${function:Save-UpdateStatus}
 function Invoke-HubHealthRequest([uri]$Uri, [int]$TimeoutMs) {
     $loopback = [uri]"http://127.0.0.1:$port/api/health"
     if ($Uri -eq $script:HttpsUri) {
@@ -134,6 +135,41 @@ try {
     $queued.triggered_by = "admin"
     Set-HubUpdateTarget $queued $other
     Assert-True ($script:TargetSha -ceq $other) "Manual update did not select the remote commit"
+
+    # A bad package requires a changed release. A slow backup can recover on
+    # another commit without a change to the package. Exercise the real status writer.
+    & {
+        $statusPath = Join-Path $stagingDir "package-status.json"
+        $triggeredBy = "auto-updater"
+        $startedAtIso = [DateTime]::UtcNow.ToString("o")
+        $script:FailedTargetSha = $other
+        $script:BackupPath = $null
+        $package = Join-Path $stagingDir "package"
+        foreach ($file in @("portal\api\dist\main.js", "portal\web\dist\index.html")) {
+            $output = Join-Path $package $file
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $output))
+            [IO.File]::WriteAllText($output, "fixture")
+        }
+        function Invoke-NativeChecked { if ($failCompile) { throw "fixture compile failure" } }
+        foreach ($failCompile in @($true, $false)) {
+            $script:BuildRejected = $false
+            try {
+                Invoke-HubPackageBuild -Path $package
+                throw "Accepted an incomplete Hub package"
+            } catch {
+                $expected = if ($failCompile) { "fixture compile failure" } else { "non-portable npm workspace" }
+                if ($_.Exception.Message -notmatch $expected) { throw }
+                & $script:writeStatus -State "failed" -Finished $true
+                Assert-True ((Read-JsonSafe $statusPath).build_rejected -eq $true) "Missing build failure marker"
+            }
+        }
+        $entry = Join-Path $package "node_modules\@testlab\orchestration\dist\index.js"
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $entry))
+        [IO.File]::WriteAllText($entry, "fixture")
+        Invoke-HubPackageBuild -Path $package
+        & $script:writeStatus -State "failed" -ErrorText "Insufficient time to swap" -Finished $true
+        Assert-True (-not (Read-JsonSafe $statusPath).build_rejected) "A good package inherited an older failure"
+    }
 
     try {
         Invoke-NativeChecked { & $nodeExe -e "process.exit(-1)" } "Failed helper"
@@ -380,6 +416,7 @@ Start-Sleep -Seconds 60
         & $nodeExe -e "require('node:fs').cpSync(process.argv[1],process.argv[2],{recursive:true})" $PreparedBuild $appNextDir
         if ($LASTEXITCODE) { throw "Copy of the test build failed" }
         Confirm-StagedHub -Path $appNextDir
+        Reset-HubStagingPermissions -Path $appNextDir
         [IO.File]::WriteAllText((Join-Path $appNextDir ".hub-build.json"), (@{commit_sha=$new} | ConvertTo-Json))
     } else {
         New-TestRelease $appNextDir $new
@@ -535,6 +572,40 @@ Start-Sleep -Seconds 60
     New-HubBackup -Source $queueDb -Destination $snapshot -Staging $stagingDir
     Write-Utf8NoBom $restoreDb "partial migration"
     foreach ($suffix in @("-wal", "-shm", ".server.lock")) { Write-Utf8NoBom "$restoreDb$suffix" "stale" }
+    # An interrupted process can leave files behind when its PID is reused.
+    foreach ($suffix in @("", "-wal", "-shm", "-journal")) {
+        $otherFile = "$restoreDb.rollback-tmp-$PID$suffix"
+        Write-Utf8NoBom $otherFile "previous restore"
+        try {
+            Restore-PreUpdateSqliteDatabase -BackupPath $snapshot -DbPath $restoreDb
+            throw "Reused a rollback file"
+        } catch {
+            if ($_.Exception.Message -notmatch "occupied rollback path") { throw }
+        }
+        Assert-True ([IO.File]::ReadAllText($otherFile) -eq "previous restore") "Overwrote previous recovery data"
+        Assert-True ([IO.File]::ReadAllText($restoreDb) -eq "partial migration") "Moved a stale rollback file"
+        [IO.File]::Delete($otherFile)
+    }
+
+    # Reject a readable database with a CHECK violation before removing the
+    # installed database or any of its sidecars. Do not edit the recovery source.
+    $badCopy = Join-Path $dataDir "bad-copy.sqlite"
+    & $nodeExe --no-warnings -e "const d=new (require('node:sqlite').DatabaseSync)(process.argv[1]); d.exec('CREATE TABLE sample (n INTEGER CHECK (n > 0)); PRAGMA ignore_check_constraints=ON; INSERT INTO sample VALUES (0)'); d.close()" $badCopy
+    Assert-True ($LASTEXITCODE -eq 0) "Invalid database fixture failed"
+    $badHash = (Get-FileHash $badCopy).Hash
+    try {
+        Restore-PreUpdateSqliteDatabase -BackupPath $badCopy -DbPath $restoreDb
+        throw "Accepted an invalid CHECK in the rollback copy"
+    } catch {
+        if ($_.Exception.Message -notmatch "integrity_check failed.*CHECK constraint failed") { throw }
+    }
+    Assert-True ((Get-FileHash $badCopy).Hash -eq $badHash) "Modified the recovery source"
+    Assert-True ([IO.File]::ReadAllText($restoreDb) -eq "partial migration") "Overwrote the installed database"
+    foreach ($suffix in @("-wal", "-shm", ".server.lock")) {
+        Assert-True ([IO.File]::ReadAllText("$restoreDb$suffix") -eq "stale") "Removed a sidecar before validation"
+    }
+    Assert-True (-not (Test-Path -LiteralPath "$restoreDb.rollback-tmp-$PID")) "Retained an invalid staging file"
+
     & {
         function Save-UpdateStatus { throw "Overwrote recovery information before verifying the restored Hub" }
         foreach ($attempt in 1, 2) {

@@ -22,6 +22,7 @@ import type {
 } from "../model/workspaceSource";
 
 import { RecentProjects, UNAVAILABLE_NOTE, type RecentProjectsProps } from "./RecentProjects";
+import { splitFilenameExtension } from "./filenameParts";
 
 const recent = (state: RecentIndexController["state"]): RecentIndexController => ({
   state,
@@ -359,5 +360,46 @@ describe("Add file by path form", () => {
     await act(async () => cancel.click());
     expect(findElements(container, (e) => e.tagName === "FORM")).toHaveLength(0);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+});
+
+describe("RecentProjects MWG search, grid view, and filename overflow", () => {
+  it("wraps the filter bar in a semantic <search> landmark and enables Grid view across mixed kinds", async () => {
+    const dom = installSimulationPreparationTestDom();
+    restoreDom = dom.restore;
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    mounted.push(root);
+
+    await act(async () => root.render(<RecentProjects {...props()} />));
+    expect(findElements(container, (e) => e.tagName === "SEARCH")).toHaveLength(1);
+
+    const gridBtn = findElement(
+      container,
+      (e) => e.getAttribute("aria-label") === "Grid view",
+      "Grid view toggle",
+    );
+    expect(gridBtn.hasAttribute("disabled")).toBe(false);
+
+    await act(async () => gridBtn.click());
+    expect(gridBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(container.innerHTML).toContain("fm-start-list--grid");
+    expect(findElements(container, (e) => e.getAttribute("role") === "option")).toHaveLength(3);
+  });
+
+  it("splits scientific file extensions cleanly without altering plain names", () => {
+    expect(splitFilenameExtension("dispersion_run_0042.zarr.zip")).toEqual({
+      stem: "dispersion_run_0042",
+      ext: ".zarr.zip",
+    });
+    expect(splitFilenameExtension("sp4_study.fms")).toEqual({
+      stem: "sp4_study",
+      ext: ".fms",
+    });
+    expect(splitFilenameExtension("YIG waveguide")).toEqual({
+      stem: "YIG waveguide",
+      ext: null,
+    });
   });
 });

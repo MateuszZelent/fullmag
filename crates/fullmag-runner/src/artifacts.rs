@@ -1356,14 +1356,18 @@ fn demag_runtime_metadata(
                 .or_else(|| {
                     bem_policy.and_then(|entry| entry.linear_solver_fallback_reason.clone())
                 });
-            let direct_solve = resolved_linear_solver.as_deref() == Some("cudss_direct");
-            let amg_profile = if direct_solve {
+            let direct_solver = match resolved_linear_solver.as_deref() {
+                Some("cudss_direct") => Some("CudssDirect"),
+                Some("cudss_fp32_refined") => Some("CudssFp32Refined"),
+                _ => None,
+            };
+            let amg_profile = if direct_solver.is_some() {
                 serde_json::Value::Null
             } else {
                 demag_amg_profile_metadata(&preconditioner, last)
             };
-            let (runtime_solver, runtime_preconditioner) = if direct_solve {
-                (Some("CudssDirect"), None)
+            let (runtime_solver, runtime_preconditioner) = if direct_solver.is_some() {
+                (direct_solver, None)
             } else if matches!(
                 provenance.fem_demag_operator_mode.as_deref(),
                 Some("device_hypre_poisson") | Some("device_hypre_fem_bem")
@@ -4603,6 +4607,7 @@ fn material_field_parameter_id(parameter: fullmag_ir::MaterialParameterNameIR) -
         fullmag_ir::MaterialParameterNameIR::Kc3 => "kc3",
         fullmag_ir::MaterialParameterNameIR::Dind => "dind",
         fullmag_ir::MaterialParameterNameIR::Dbulk => "dbulk",
+        fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal => "dmi_interface_normal",
     }
 }
 
@@ -4648,7 +4653,8 @@ fn material_field_unit(parameter: fullmag_ir::MaterialParameterNameIR) -> &'stat
         | fullmag_ir::MaterialParameterNameIR::Kc1
         | fullmag_ir::MaterialParameterNameIR::Kc2
         | fullmag_ir::MaterialParameterNameIR::Kc3 => "J/m^3",
-        fullmag_ir::MaterialParameterNameIR::AnisotropyAxis => "1",
+        fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
+        | fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal => "1",
         fullmag_ir::MaterialParameterNameIR::Dind | fullmag_ir::MaterialParameterNameIR::Dbulk => {
             "J/m^2"
         }
@@ -8307,6 +8313,21 @@ mod tests {
         assert_eq!(krylov["runtime_preconditioner"], "HypreBoomerAMG");
         assert!(krylov["amg_profile"].is_object());
 
+        let mut mixed = provenance("hypre_krylov");
+        crate::dispatch::apply_native_fem_gpu_demag_linear_solver_provenance(
+            &mut mixed,
+            Some("cudss_fp32"),
+            Some("cudss_fp32_refined"),
+            None,
+        );
+        let refined = demag_runtime_metadata(&plan, &mixed, &[stats.clone()]);
+        assert_eq!(refined["requested_linear_solver_strategy"], "cudss_fp32");
+        assert_eq!(refined["resolved_linear_solver"], "cudss_fp32_refined");
+        assert_eq!(refined["runtime_solver"], "CudssFp32Refined");
+        assert!(refined["runtime_preconditioner"].is_null());
+        assert!(refined["amg_profile"].is_null());
+        assert!(refined["linear_solver_fallback_reason"].is_null());
+
         let direct = demag_runtime_metadata(&plan, &provenance("cudss_direct"), &[stats]);
         assert_eq!(direct["resolved_linear_solver"], "cudss_direct");
         assert_eq!(direct["linear_solver"], "CG", "requested policy stays visible");
@@ -9049,6 +9070,7 @@ mod tests {
                 fft: None,
                 external_field: None,
                 interfacial_dmi: None,
+                dmi_interface_normal: None,
                 rotated_interfacial_dmi: None,
                 bulk_dmi: None,
                 gyromagnetic_ratio: 2.211e5,
@@ -9797,6 +9819,7 @@ mod tests {
                 interfacial_dmi: None,
                 rotated_interfacial_dmi: None,
                 dmi_interface_normal: None,
+                dmi_normal_field: None,
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,

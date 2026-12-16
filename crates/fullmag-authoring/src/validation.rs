@@ -713,12 +713,49 @@ fn validate_dmi_scope_exclusivity(
                 ScriptBuilderMagneticInteractionKind::InterfacialDmi => {
                     interfacial_present = true;
                     interfacial_enabled = interaction.enabled;
-                    if let Some(normal) = interaction
+                    if let Some(params) = interaction.params.as_ref() {
+                        if let Some(normal) = params.get("interface_normal") {
+                            validate_unit_axis_value(normal, "interfacial_dmi.interface_normal")?;
+                        }
+                        if let Some(normal_field_value) =
+                            params.get("interface_normal_field").filter(|v| !v.is_null())
+                        {
+                            let scene_field: crate::SceneMaterialParameterField =
+                                serde_json::from_value(normal_field_value.clone()).map_err(
+                                    |err| {
+                                        SceneDocumentValidationError::new(format!(
+                                            "interfacial_dmi.interface_normal_field is invalid: {err}"
+                                        ))
+                                    },
+                                )?;
+                            let ir_field: MaterialParameterFieldIR = scene_field.into();
+                            validate_material_parameter_field(
+                                "interfacial_dmi.interface_normal_field",
+                                MaterialParameterNameIR::DmiInterfaceNormal,
+                                &ir_field,
+                            )?;
+                        }
+                    }
+                }
+                ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy => {
+                    if let Some(axis_field_value) = interaction
                         .params
                         .as_ref()
-                        .and_then(|params| params.get("interface_normal"))
+                        .and_then(|params| params.get("axis_field"))
+                        .filter(|v| !v.is_null())
                     {
-                        validate_unit_axis_value(normal, "interfacial_dmi.interface_normal")?;
+                        let scene_field: crate::SceneMaterialParameterField =
+                            serde_json::from_value(axis_field_value.clone()).map_err(|err| {
+                                SceneDocumentValidationError::new(format!(
+                                    "uniaxial_anisotropy.axis_field is invalid: {err}"
+                                ))
+                            })?;
+                        let ir_field: MaterialParameterFieldIR = scene_field.into();
+                        validate_material_parameter_field(
+                            "uniaxial_anisotropy.axis_field",
+                            MaterialParameterNameIR::AnisotropyAxis,
+                            &ir_field,
+                        )?;
                     }
                 }
                 ScriptBuilderMagneticInteractionKind::BulkDmi => {
@@ -7144,14 +7181,45 @@ fn validate_material_parameter_field(
     match field {
         MaterialParameterFieldIR::Constant { value, .. } => {
             if let Some(number) = value.as_f64() {
+                if parameter.is_vector_parameter() {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "{path} constant value for {parameter:?} must be a 3-vector"
+                    )));
+                }
                 validate_material_parameter_number(path, parameter, number)?;
-            } else if parameter != MaterialParameterNameIR::AnisotropyAxis {
+            } else if parameter.is_vector_parameter() {
+                let Some(arr) = value.as_array().filter(|a| a.len() == 3) else {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "{path} constant value for {parameter:?} must be a finite non-zero 3-vector"
+                    )));
+                };
+                let mut vec = [0.0; 3];
+                for (i, v) in arr.iter().enumerate() {
+                    let Some(num) = v.as_f64().filter(|x| x.is_finite()) else {
+                        return Err(SceneDocumentValidationError::new(format!(
+                            "{path} constant value[{i}] for {parameter:?} must be finite numeric"
+                        )));
+                    };
+                    vec[i] = num;
+                }
+                let norm_sq = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2];
+                if norm_sq <= 1e-24 {
+                    return Err(SceneDocumentValidationError::new(format!(
+                        "{path} constant vector for {parameter:?} must have norm > 1e-12"
+                    )));
+                }
+            } else {
                 return Err(SceneDocumentValidationError::new(format!(
                     "{path} constant value must be numeric"
                 )));
             }
         }
         MaterialParameterFieldIR::Linear { base, gradient, .. } => {
+            if parameter.is_vector_parameter() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{path} linear field is scalar and cannot be used for {parameter:?}"
+                )));
+            }
             validate_material_parameter_number(path, parameter, *base)?;
             validate_finite_vec3(&format!("{path}.gradient"), gradient)?;
         }
@@ -7162,6 +7230,11 @@ fn validate_material_parameter_field(
             outside,
             ..
         } => {
+            if parameter.is_vector_parameter() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{path} radial field is scalar and cannot be used for {parameter:?}"
+                )));
+            }
             validate_finite_vec3(&format!("{path}.center"), center)?;
             if !radius.is_finite() || *radius <= 0.0 {
                 return Err(SceneDocumentValidationError::new(format!(
@@ -7182,9 +7255,10 @@ fn validate_material_parameter_field(
                     "{path}.asset_id must not be empty"
                 )));
             }
-            if *component_count == 0 {
+            let expected_components = if parameter.is_vector_parameter() { 3 } else { 1 };
+            if *component_count != expected_components {
                 return Err(SceneDocumentValidationError::new(format!(
-                    "{path}.component_count must be > 0"
+                    "{path}.component_count must be {expected_components} for {parameter:?}, got {component_count}"
                 )));
             }
             if unit.trim().is_empty() {
@@ -7195,6 +7269,18 @@ fn validate_material_parameter_field(
         }
         MaterialParameterFieldIR::Function { .. } => {
             // The planner checks the sampled values against the parameter's range.
+            if let Some(Err(error)) = field.compile_function(parameter) {
+                return Err(SceneDocumentValidationError::new(format!("{path}: {error}")));
+            }
+        }
+        MaterialParameterFieldIR::SurfaceNormal { .. } => {
+            if !parameter.is_vector_parameter() {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "{path}: surface_normal is a 3-vector field and can only be assigned to a vector parameter (AnisotropyAxis or DmiInterfaceNormal), got {parameter:?}"
+                )));
+            }
+        }
+        MaterialParameterFieldIR::VectorFunction { .. } => {
             if let Some(Err(error)) = field.compile_function(parameter) {
                 return Err(SceneDocumentValidationError::new(format!("{path}: {error}")));
             }

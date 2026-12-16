@@ -207,6 +207,11 @@ class BackendNativeContractsTests(unittest.TestCase):
             "fem-k0-modal-gpu-adapter-scale", "fem_gpu_k0_modal_petsc_slepc_contract",
             "FULLMAG_GPU_PRODUCTION_SCALE_FOCUSED")
 
+    def test_cudss_poisson_budget_requires_real_cuda_and_cudss(self):
+        self._assert_required_gpu_contract(
+            "fem-cudss-poisson-budget", "fem_cudss_poisson_budget_contract",
+            "FULLMAG_CUDSS_POISSON_REQUIRE_CUDA")
+
     def test_oersted_gpu_contract_requires_real_cuda_and_cudss(self):
         self._assert_required_gpu_contract(
             "fem-cuda-oersted-vector-potential", "fem_oersted_vector_potential_contract",

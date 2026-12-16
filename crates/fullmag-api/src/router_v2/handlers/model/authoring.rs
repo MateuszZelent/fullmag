@@ -2403,6 +2403,8 @@ fn material_field_resource(
         fullmag_authoring::SceneMaterialParameterField::Radial { unit, .. } => unit.clone(),
         fullmag_authoring::SceneMaterialParameterField::Sampled { unit, .. } => Some(unit.clone()),
         fullmag_authoring::SceneMaterialParameterField::Function { unit, .. } => unit.clone(),
+        fullmag_authoring::SceneMaterialParameterField::SurfaceNormal { unit, .. } => unit.clone(),
+        fullmag_authoring::SceneMaterialParameterField::VectorFunction { unit, .. } => unit.clone(),
     };
     let frame = match &field.value {
         fullmag_authoring::SceneMaterialParameterField::Linear { frame, .. } => Some(
@@ -2413,7 +2415,8 @@ fn material_field_resource(
                 .to_string(),
         ),
         fullmag_authoring::SceneMaterialParameterField::Radial { frame, .. }
-        | fullmag_authoring::SceneMaterialParameterField::Function { frame, .. } => Some(
+        | fullmag_authoring::SceneMaterialParameterField::Function { frame, .. }
+        | fullmag_authoring::SceneMaterialParameterField::VectorFunction { frame, .. } => Some(
             serde_json::to_value(frame)
                 .unwrap()
                 .as_str()
@@ -8864,19 +8867,46 @@ fn apply_interaction_patch(
         }
         if let Some(params) = req.params {
             existing.params = Some(Value::Object(expect_object_params(params, kind)?));
+            if matches!(kind, ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy) {
+                object.material_parameter_fields.retain(|entry| {
+                    !(entry.region_id.is_none()
+                        && entry.parameter
+                            == fullmag_authoring::SceneMaterialParameterName::AnisotropyAxis)
+                });
+            } else if matches!(kind, ScriptBuilderMagneticInteractionKind::InterfacialDmi) {
+                object.material_parameter_fields.retain(|entry| {
+                    !(entry.region_id.is_none()
+                        && entry.parameter
+                            == fullmag_authoring::SceneMaterialParameterName::DmiInterfaceNormal)
+                });
+            }
         }
         return Ok(());
     }
 
+    let params_supplied = req.params.is_some();
+    let next_params = expect_object_params(req.params.unwrap_or(default_params), kind)?;
+    if params_supplied {
+        if matches!(kind, ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy) {
+            object.material_parameter_fields.retain(|entry| {
+                !(entry.region_id.is_none()
+                    && entry.parameter
+                        == fullmag_authoring::SceneMaterialParameterName::AnisotropyAxis)
+            });
+        } else if matches!(kind, ScriptBuilderMagneticInteractionKind::InterfacialDmi) {
+            object.material_parameter_fields.retain(|entry| {
+                !(entry.region_id.is_none()
+                    && entry.parameter
+                        == fullmag_authoring::SceneMaterialParameterName::DmiInterfaceNormal)
+            });
+        }
+    }
     object
         .physics_stack
         .push(ScriptBuilderMagneticInteractionEntry {
             kind,
             enabled: req.enabled.unwrap_or(true),
-            params: Some(Value::Object(expect_object_params(
-                req.params.unwrap_or(default_params),
-                kind,
-            )?)),
+            params: Some(Value::Object(next_params)),
         });
     Ok(())
 }
@@ -8935,15 +8965,58 @@ fn expect_object_params(
     };
     match kind {
         ScriptBuilderMagneticInteractionKind::InterfacialDmi => {
-            let normal = parse_unit_axis3_param(&map, "interface_normal", [0.0, 0.0, 1.0])?;
-            map.insert(
-                "interface_normal".to_string(),
-                Value::Array(normal.into_iter().map(Value::from).collect()),
-            );
+            if let Some(raw_field) = map.get("interface_normal_field").cloned() {
+                if raw_field.is_null() {
+                    map.remove("interface_normal_field");
+                    let normal = parse_unit_axis3_param(&map, "interface_normal", [0.0, 0.0, 1.0])?;
+                    map.insert(
+                        "interface_normal".to_string(),
+                        Value::Array(normal.into_iter().map(Value::from).collect()),
+                    );
+                } else {
+                    let parsed: fullmag_authoring::SceneMaterialParameterField =
+                        serde_json::from_value(raw_field).map_err(|err| {
+                            ApiError::bad_request(format!(
+                                "invalid interfacial_dmi.interface_normal_field: {err}"
+                            ))
+                        })?;
+                    let normalized = serde_json::to_value(&parsed).map_err(|err| {
+                        ApiError::bad_request(format!(
+                            "failed to serialize interfacial_dmi.interface_normal_field: {err}"
+                        ))
+                    })?;
+                    map.insert("interface_normal_field".to_string(), normalized);
+                    map.remove("interface_normal");
+                }
+            } else {
+                let normal = parse_unit_axis3_param(&map, "interface_normal", [0.0, 0.0, 1.0])?;
+                map.insert(
+                    "interface_normal".to_string(),
+                    Value::Array(normal.into_iter().map(Value::from).collect()),
+                );
+            }
         }
         ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy => {
             if !map.contains_key("ku2") {
                 map.insert("ku2".to_string(), Value::from(0.0));
+            }
+            if let Some(raw_field) = map.get("axis_field").cloned() {
+                if raw_field.is_null() {
+                    map.remove("axis_field");
+                } else {
+                    let parsed: fullmag_authoring::SceneMaterialParameterField =
+                        serde_json::from_value(raw_field).map_err(|err| {
+                            ApiError::bad_request(format!(
+                                "invalid uniaxial_anisotropy.axis_field: {err}"
+                            ))
+                        })?;
+                    let normalized = serde_json::to_value(&parsed).map_err(|err| {
+                        ApiError::bad_request(format!(
+                            "failed to serialize uniaxial_anisotropy.axis_field: {err}"
+                        ))
+                    })?;
+                    map.insert("axis_field".to_string(), normalized);
+                }
             }
         }
         ScriptBuilderMagneticInteractionKind::CubicAnisotropy => {

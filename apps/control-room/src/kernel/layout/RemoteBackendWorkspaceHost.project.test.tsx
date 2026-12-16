@@ -311,6 +311,8 @@ describe("RemoteBackendWorkspaceHost 3-state sessionless project workspace", () 
       '[data-testid="mock-active-workspace-shell"]',
     );
     expect(shell?.getAttribute("data-mock-shell-mode")).toBe("project-readonly");
+    expect(shell?.parentElement?.classList.contains("fm-workspace-shell")).toBe(true);
+    expect(shell?.parentElement?.classList.contains("flex")).toBe(false);
     // ADR 0033 / 0039: Opening a project NEVER creates a session!
     expect(hoisted.sessionsCreate).not.toHaveBeenCalled();
   });

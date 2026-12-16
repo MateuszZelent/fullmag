@@ -2538,6 +2538,14 @@ static void free_layer_spatial_material_fields(Context &ctx, DeviceMultilayerLay
     free_f64(layer.anisotropy_axis_x);
     free_f64(layer.anisotropy_axis_y);
     free_f64(layer.anisotropy_axis_z);
+    free_f64(layer.dmi_vec_x);
+    free_f64(layer.dmi_vec_y);
+    free_f64(layer.dmi_vec_z);
+    layer.dmi_vec_host.clear();
+    layer.has_curvilinear_dmi = false;
+    layer.dmi_interface_normal[0] = 0.0;
+    layer.dmi_interface_normal[1] = 0.0;
+    layer.dmi_interface_normal[2] = 1.0;
     free_f64(layer.exchange_face_xp);
     free_f64(layer.exchange_face_yp);
     free_f64(layer.exchange_face_zp);
@@ -5725,6 +5733,14 @@ static void free_anisotropy_fields(Context &ctx) {
     free_f64(ctx.anisotropy_axis_y);
     free_f64(ctx.anisotropy_axis_z);
     ctx.anisotropy_axis_host.clear();
+    free_f64(ctx.dmi_vec_x);
+    free_f64(ctx.dmi_vec_y);
+    free_f64(ctx.dmi_vec_z);
+    ctx.dmi_vec_host.clear();
+    ctx.has_curvilinear_dmi = false;
+    ctx.dmi_interface_normal[0] = 0.0;
+    ctx.dmi_interface_normal[1] = 0.0;
+    ctx.dmi_interface_normal[2] = 1.0;
 }
 
 bool context_upload_anisotropy_fields(Context &ctx, const double *ku1, const double *ku2, uint64_t len) {
@@ -5869,6 +5885,221 @@ bool context_upload_single_grid_anisotropy_axis_field(
     ctx.anisotropy_axis_z = next_z;
     ctx.anisotropy_axis_host = std::move(host_xyz);
     ctx.has_uniaxial_anisotropy = true;
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
+    }
+    return true;
+}
+
+static bool validate_and_split_dmi_vector_field(
+    Context &ctx,
+    const double *dmi_vector_xyz,
+    uint64_t cell_count,
+    const char *label,
+    std::vector<double> &dx,
+    std::vector<double> &dy,
+    std::vector<double> &dz,
+    std::vector<double> &host_xyz)
+{
+    try {
+        dx.resize(static_cast<size_t>(cell_count));
+        dy.resize(static_cast<size_t>(cell_count));
+        dz.resize(static_cast<size_t>(cell_count));
+        host_xyz.resize(static_cast<size_t>(cell_count * 3u));
+    } catch (const std::exception &ex) {
+        ctx.last_error = std::string(label) + " host allocation failed: " + ex.what();
+        return false;
+    }
+    for (uint64_t i = 0; i < cell_count; ++i) {
+        const double vx = dmi_vector_xyz[3u * i + 0u];
+        const double vy = dmi_vector_xyz[3u * i + 1u];
+        const double vz = dmi_vector_xyz[3u * i + 2u];
+        if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) {
+            ctx.last_error = std::string(label) + "_non_finite_component";
+            return false;
+        }
+        dx[static_cast<size_t>(i)] = vx;
+        dy[static_cast<size_t>(i)] = vy;
+        dz[static_cast<size_t>(i)] = vz;
+        host_xyz[static_cast<size_t>(3u * i + 0u)] = vx;
+        host_xyz[static_cast<size_t>(3u * i + 1u)] = vy;
+        host_xyz[static_cast<size_t>(3u * i + 2u)] = vz;
+    }
+    return true;
+}
+
+bool context_upload_single_grid_curvilinear_dmi(
+    Context &ctx,
+    bool has_uniform_normal,
+    const double uniform_normal_xyz[3],
+    const double *dmi_vector_xyz,
+    uint64_t cell_count)
+{
+    double resolved_normal[3] = {0.0, 0.0, 1.0};
+    if (has_uniform_normal) {
+        if (!std::isfinite(uniform_normal_xyz[0]) ||
+            !std::isfinite(uniform_normal_xyz[1]) ||
+            !std::isfinite(uniform_normal_xyz[2])) {
+            ctx.last_error = "degenerate_normal_field: single_grid_curvilinear_dmi non-finite normal";
+            return false;
+        }
+        const double nrm = std::sqrt(
+            uniform_normal_xyz[0] * uniform_normal_xyz[0] +
+            uniform_normal_xyz[1] * uniform_normal_xyz[1] +
+            uniform_normal_xyz[2] * uniform_normal_xyz[2]);
+        if (!std::isfinite(nrm) || nrm <= 1e-8) {
+            ctx.last_error = "degenerate_normal_field: single_grid_curvilinear_dmi zero-norm normal";
+            return false;
+        }
+        resolved_normal[0] = uniform_normal_xyz[0] / nrm;
+        resolved_normal[1] = uniform_normal_xyz[1] / nrm;
+        resolved_normal[2] = uniform_normal_xyz[2] / nrm;
+    }
+
+    const bool setup_extension =
+        ctx.gpu_workspace_setup_complete &&
+        !ctx.gpu_workspace_step_active &&
+        ctx.gpu_workspace_observed_step_count == 0;
+    double *next_x = nullptr;
+    double *next_y = nullptr;
+    double *next_z = nullptr;
+    std::vector<double> host_xyz;
+    auto cleanup_next = [&]() {
+        if (next_x) { cudaFree(next_x); next_x = nullptr; }
+        if (next_y) { cudaFree(next_y); next_y = nullptr; }
+        if (next_z) { cudaFree(next_z); next_z = nullptr; }
+        if (setup_extension) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+    };
+    if (dmi_vector_xyz != nullptr) {
+        if (cell_count == 0 || cell_count != ctx.cell_count) {
+            ctx.last_error = "single_grid_curvilinear_dmi cell count mismatch";
+            return false;
+        }
+        std::vector<double> dx, dy, dz;
+        if (!validate_and_split_dmi_vector_field(
+                ctx, dmi_vector_xyz, cell_count, "single_grid_curvilinear_dmi",
+                dx, dy, dz, host_xyz)) {
+            return false;
+        }
+        if (!upload_f64_array(ctx, next_x, dx.data(), cell_count, "cudaMalloc(dmi_vec_x)") ||
+            !upload_f64_array(ctx, next_y, dy.data(), cell_count, "cudaMalloc(dmi_vec_y)") ||
+            !upload_f64_array(ctx, next_z, dz.data(), cell_count, "cudaMalloc(dmi_vec_z)")) {
+            cleanup_next();
+            return false;
+        }
+    }
+
+    if (ctx.dmi_vec_x) cudaFree(ctx.dmi_vec_x);
+    if (ctx.dmi_vec_y) cudaFree(ctx.dmi_vec_y);
+    if (ctx.dmi_vec_z) cudaFree(ctx.dmi_vec_z);
+    ctx.dmi_vec_x = next_x;
+    ctx.dmi_vec_y = next_y;
+    ctx.dmi_vec_z = next_z;
+    ctx.dmi_vec_host = std::move(host_xyz);
+    ctx.dmi_interface_normal[0] = resolved_normal[0];
+    ctx.dmi_interface_normal[1] = resolved_normal[1];
+    ctx.dmi_interface_normal[2] = resolved_normal[2];
+    const bool non_z_normal = has_uniform_normal && (
+        std::abs(resolved_normal[0]) > 1e-12 ||
+        std::abs(resolved_normal[1]) > 1e-12 ||
+        std::abs(resolved_normal[2] - 1.0) > 1e-12);
+    ctx.has_curvilinear_dmi = (next_x != nullptr) || non_z_normal;
+    if (next_x != nullptr) {
+        ctx.has_interfacial_dmi = true;
+    }
+    if (setup_extension) {
+        context_mark_gpu_workspace_setup_complete(ctx);
+    }
+    return true;
+}
+
+bool context_upload_layer_curvilinear_dmi(
+    Context &ctx,
+    DeviceMultilayerLayer &layer,
+    const fullmag_fdm_layer_curvilinear_dmi_v1 &spec)
+{
+    const uint64_t n = layer.cell_count;
+    if (n == 0 || spec.cell_count != n) {
+        ctx.last_error = "multilayer_curvilinear_dmi_cell_count_mismatch";
+        return false;
+    }
+    double resolved_normal[3] = {0.0, 0.0, 1.0};
+    const bool has_uniform = spec.has_uniform_normal != 0;
+    if (has_uniform) {
+        if (!std::isfinite(spec.uniform_normal_xyz[0]) ||
+            !std::isfinite(spec.uniform_normal_xyz[1]) ||
+            !std::isfinite(spec.uniform_normal_xyz[2])) {
+            ctx.last_error = "degenerate_normal_field: multilayer_curvilinear_dmi non-finite normal";
+            return false;
+        }
+        const double nrm = std::sqrt(
+            spec.uniform_normal_xyz[0] * spec.uniform_normal_xyz[0] +
+            spec.uniform_normal_xyz[1] * spec.uniform_normal_xyz[1] +
+            spec.uniform_normal_xyz[2] * spec.uniform_normal_xyz[2]);
+        if (!std::isfinite(nrm) || nrm <= 1e-8) {
+            ctx.last_error = "degenerate_normal_field: multilayer_curvilinear_dmi zero-norm normal";
+            return false;
+        }
+        resolved_normal[0] = spec.uniform_normal_xyz[0] / nrm;
+        resolved_normal[1] = spec.uniform_normal_xyz[1] / nrm;
+        resolved_normal[2] = spec.uniform_normal_xyz[2] / nrm;
+    }
+
+    const bool setup_extension =
+        ctx.gpu_workspace_setup_complete &&
+        !ctx.gpu_workspace_step_active &&
+        ctx.gpu_workspace_observed_step_count == 0;
+    double *next_x = nullptr;
+    double *next_y = nullptr;
+    double *next_z = nullptr;
+    std::vector<double> host_xyz;
+    auto cleanup_next = [&]() {
+        if (next_x) { cudaFree(next_x); next_x = nullptr; }
+        if (next_y) { cudaFree(next_y); next_y = nullptr; }
+        if (next_z) { cudaFree(next_z); next_z = nullptr; }
+        if (setup_extension) {
+            context_mark_gpu_workspace_setup_complete(ctx);
+        }
+    };
+    if (spec.dmi_vector_xyz != nullptr) {
+        if (spec.dmi_vector_len != n * 3u) {
+            ctx.last_error = "multilayer_curvilinear_dmi_vector_length_mismatch";
+            return false;
+        }
+        std::vector<double> dx, dy, dz;
+        if (!validate_and_split_dmi_vector_field(
+                ctx, spec.dmi_vector_xyz, n, "multilayer_curvilinear_dmi",
+                dx, dy, dz, host_xyz)) {
+            return false;
+        }
+        if (!upload_f64_array(ctx, next_x, dx.data(), n, "cudaMalloc(layer_dmi_vec_x)") ||
+            !upload_f64_array(ctx, next_y, dy.data(), n, "cudaMalloc(layer_dmi_vec_y)") ||
+            !upload_f64_array(ctx, next_z, dz.data(), n, "cudaMalloc(layer_dmi_vec_z)")) {
+            cleanup_next();
+            return false;
+        }
+    }
+
+    if (layer.dmi_vec_x) cudaFree(layer.dmi_vec_x);
+    if (layer.dmi_vec_y) cudaFree(layer.dmi_vec_y);
+    if (layer.dmi_vec_z) cudaFree(layer.dmi_vec_z);
+    layer.dmi_vec_x = next_x;
+    layer.dmi_vec_y = next_y;
+    layer.dmi_vec_z = next_z;
+    layer.dmi_vec_host = std::move(host_xyz);
+    layer.dmi_interface_normal[0] = resolved_normal[0];
+    layer.dmi_interface_normal[1] = resolved_normal[1];
+    layer.dmi_interface_normal[2] = resolved_normal[2];
+    const bool non_z_normal = has_uniform && (
+        std::abs(resolved_normal[0]) > 1e-12 ||
+        std::abs(resolved_normal[1]) > 1e-12 ||
+        std::abs(resolved_normal[2] - 1.0) > 1e-12);
+    layer.has_curvilinear_dmi = (next_x != nullptr) || non_z_normal;
+    if (next_x != nullptr) {
+        ctx.has_interfacial_dmi = true;
+    }
     if (setup_extension) {
         context_mark_gpu_workspace_setup_complete(ctx);
     }

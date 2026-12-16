@@ -124,6 +124,7 @@ export function fdmGridExtentMismatch(
 }
 
 export {
+  extractSceneAutomaticMesh,
   fdmPhysicsBlockReason,
   femMeshAirboxBlockReason,
 } from "@/shared/domain/mesh/meshPreflightChecks";

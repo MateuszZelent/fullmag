@@ -91,6 +91,7 @@ pub(crate) fn validate_region_owned_planning(
                     | fullmag_ir::MaterialParameterNameIR::Ku1
                     | fullmag_ir::MaterialParameterNameIR::Ku2
                     | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
+                    | fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
             )
     });
     if has_unsupported_fields {
@@ -133,6 +134,7 @@ pub(crate) fn validate_region_owned_planning(
                         | fullmag_ir::MaterialParameterNameIR::Ku1
                         | fullmag_ir::MaterialParameterNameIR::Ku2
                         | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
+                        | fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
                 )
             })
     });
@@ -161,6 +163,7 @@ pub(crate) fn validate_region_owned_planning(
                         | fullmag_ir::MaterialParameterNameIR::Ku1
                         | fullmag_ir::MaterialParameterNameIR::Ku2
                         | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
+                        | fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
                 )
         }) || problem.object_regions.iter().any(|region| {
             region.enabled
@@ -173,6 +176,7 @@ pub(crate) fn validate_region_owned_planning(
                             | fullmag_ir::MaterialParameterNameIR::Ku1
                             | fullmag_ir::MaterialParameterNameIR::Ku2
                             | fullmag_ir::MaterialParameterNameIR::AnisotropyAxis
+                            | fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
                     )
                 })
         });
@@ -202,6 +206,9 @@ pub(crate) fn validate_region_owned_planning(
                         fullmag_ir::MaterialParameterNameIR::AnisotropyAxis => {
                             Some("anisotropy_axis_field")
                         }
+                        fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal => {
+                            Some("dmi_vector_field")
+                        }
                         _ => None,
                     };
                     if let Some(field) = field {
@@ -225,6 +232,9 @@ pub(crate) fn validate_region_owned_planning(
                             fullmag_ir::MaterialParameterNameIR::Ku2 => Some("ku2_field"),
                             fullmag_ir::MaterialParameterNameIR::AnisotropyAxis => {
                                 Some("anisotropy_axis_field")
+                            }
+                            fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal => {
+                                Some("dmi_vector_field")
                             }
                             _ => None,
                         };

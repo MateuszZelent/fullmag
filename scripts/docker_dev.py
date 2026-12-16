@@ -2977,7 +2977,8 @@ def _parser() -> argparse.ArgumentParser:
                                           "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                           "fem-cpu-nonlinear", "fem-gpu-nonlinear",
-                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential"),
+                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                          "fem-cudss-poisson-budget"),
                                  help="require an allowlisted native contract before publishing the replacement backend package")
     recreate_volume.add_argument(
         "--helper-source-root", type=Path,
@@ -3161,7 +3162,8 @@ def _parser() -> argparse.ArgumentParser:
                                           "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                           "fem-cpu-nonlinear", "fem-gpu-nonlinear",
-                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential"),
+                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                          "fem-cudss-poisson-budget"),
                              help="qualify the package with this native contract before API startup")
         command.add_argument(
             "--profile", choices=sorted(BUILD_PROFILE_TO_CARGO_PROFILE),
@@ -3294,6 +3296,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.port = selected.port
             launch = build if args.action == "build" else up
             launch(args)
+            if not getattr(args, "headless", False):
+                from microlab_device import activate_if_enrolled
+                activate_if_enrolled(args)
             _refresh_workspace_archive(args.repo_root, args.source_root)
         elif args.action == "refresh-frontend-volume":
             from docker_volume_dev import refresh_frontend

@@ -5,9 +5,14 @@ import type { CommandContext } from "@/kernel/commands/commandTypes";
 import { findShortcutCommand } from "@/kernel/commands/commandShortcuts";
 import { isProjectWorkspaceCommand } from "@/kernel/commands/projectWorkspaceCommandPolicy";
 import { homeView } from "@/kernel/layout/homeView";
+import { microLabModule } from "@/kernel/remote/microLabModule";
 import { SHELL_COMMANDS } from "@/kernel/layout/shellCommands";
 
-import { START_COMMANDS, startActionDisabledReason } from "./startCommands";
+import {
+  START_COMMANDS,
+  registerMicroLabNavigation,
+  startActionDisabledReason,
+} from "./startCommands";
 import { startScreenStore, type StartScreenHost } from "./startScreenState";
 
 // Present but idle: every capability query (canSave, canClose, …) answers false.
@@ -38,6 +43,8 @@ function hostFor(
 }
 
 afterEach(() => {
+  microLabModule.setEnabled(false);
+  homeView.resetForTests();
   startScreenStore.resetForTests();
 });
 
@@ -215,8 +222,14 @@ describe("start commands", () => {
     expect(pick({ key: "3" })).toBe("start.section.import");
     expect(pick({ key: "4" })).toBe("start.section.analyze");
     expect(pick({ key: "5" })).toBe("start.section.learn");
+    expect(pick({ key: "6" })).toBeUndefined();
     expect(pick({ key: "A", shiftKey: true })).toBe("start.analyze");
     expect(pick({ key: "," })).toBe("start.section.settings");
+
+    const unregisterMicroLab = registerMicroLabNavigation(registry);
+    microLabModule.setEnabled(true);
+    expect(pick({ key: "6" })).toBe("start.section.microlab");
+    unregisterMicroLab();
 
     detach();
     expect(pick({ key: "N", shiftKey: true })).toBe("workspace.new-project");

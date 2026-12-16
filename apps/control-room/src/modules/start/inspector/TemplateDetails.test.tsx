@@ -19,6 +19,8 @@ describe("TemplateDetails", () => {
     const html = render();
     expect(createButton(html)).toContain(' disabled=""');
     expect(html).toContain(SCRIPT_SAVE_NEEDS_DESKTOP);
+    expect(html).toContain('data-disabled-reason=""');
+    expect(html).toContain(`data-template-artwork="${template.id}"`);
     // The script itself is still available to the user.
     expect(html).toContain(`Download ${template.id}.py`);
     expect(html).toContain("Copy script");

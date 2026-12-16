@@ -746,6 +746,10 @@ void public_create_v6_strategy_vram_and_pbc_cudss_contract()
         bad.reserved = 1u;
         check(fullmag_fem_backend_create_v6(&bad, nullptr) == nullptr,
               "create_v6 must reject nonzero reserved");
+        bad = open_mesh.make_plan_v5(FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32);
+        bad.base.base.base.base.gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_HYBRID_CPU_POISSON;
+        check(fullmag_fem_backend_create_v6(&bad, nullptr) == nullptr,
+              "mixed precision must reject hybrid CPU Poisson before setup");
         bad = open_mesh.make_plan_v5(99u);
         check(fullmag_fem_backend_create_v6(&bad, nullptr) == nullptr,
               "create_v6 must reject unsupported gpu_demag_solver_strategy");
@@ -817,6 +821,10 @@ void public_create_v6_strategy_vram_and_pbc_cudss_contract()
         check(fullmag_fem_backend_create_v6(&forced, nullptr) == nullptr,
               "create_v6 with forced CUDSS over budget must fail hard during create");
 
+        const auto mixed = open_mesh.make_plan_v5(FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32);
+        check(fullmag_fem_backend_create_v6(&mixed, nullptr) == nullptr,
+              "mixed precision must reject a factor over budget without fallback");
+
         const auto auto_plan = open_mesh.make_plan_v5(FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO);
         Handle handle(fullmag_fem_backend_create_v6(&auto_plan, nullptr),
                       fullmag_fem_backend_destroy);
@@ -853,6 +861,24 @@ void public_create_v6_strategy_vram_and_pbc_cudss_contract()
     clear_env();
 
 #if FULLMAG_FEM_CUDSS_POISSON_ENABLED
+    {
+        auto plan = open_mesh.make_plan_v5(FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32);
+        plan.base.base.base.base.demag_solver.relative_tolerance = 1.0e-12;
+        Handle handle(fullmag_fem_backend_create_v6(&plan, nullptr), fullmag_fem_backend_destroy);
+        check(handle != nullptr, "create_v6 must accept explicit FP32 Poisson factors");
+        fullmag_fem_gpu_demag_linear_solver_provenance_v1 prov{};
+        check(fullmag_fem_backend_get_gpu_demag_linear_solver_provenance_v1(handle.get(), &prov) ==
+                  FULLMAG_FEM_OK &&
+                  prov.requested_strategy == FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32 &&
+                  prov.resolved_linear_solver == FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_FP32_REFINED &&
+                  prov.fallback_reason == FULLMAG_FEM_GPU_DEMAG_FALLBACK_NONE &&
+                  prov.factor_nnz > 0 && prov.estimated_device_peak_bytes > 0 &&
+                  prov.estimated_device_peak_bytes <= prov.device_budget_bytes,
+              "mixed precision must report the FP32 factor and memory preflight");
+        run_strict_step_and_check_bit(
+            handle.get(), FEM_GPU_OPERATOR_DIRECT_SOLVE, FEM_GPU_OPERATOR_PRECONDITIONER);
+    }
+
     // 5. Open, 1D-periodic Robin, and 2D-periodic film (singleton pin) under AUTO
     //    all resolve cleanly to CUDSS_DIRECT and commit strict GPU receipts.
     for (const auto &[px, py, label] : std::array<std::tuple<bool, bool, const char *>, 3>{

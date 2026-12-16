@@ -49,6 +49,7 @@ from fullmag.runtime.script_builder.extractors.extract_physics import (
     _finite_number,
     _magnet_dmi,
     _magnet_interfacial_dmi_normal,
+    _magnet_interfacial_dmi_normal_field,
     _material_dmi_mirror_matches,
     _normalize_mapping,
     _normalize_unit_vec3,

@@ -1406,7 +1406,8 @@ uint64_t fullmag_fdm_capability_bits_v1(void) {
 #if FULLMAG_HAS_CUDA
     bits |= FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 |
             FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1 |
-            FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1;
+            FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1 |
+            FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1;
 #if defined(FULLMAG_FDM_CUDSS_ENABLED) && FULLMAG_FDM_CUDSS_ENABLED
     bits |= FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1;
 #endif
@@ -3564,6 +3565,173 @@ int fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
     for (uint32_t i = 0; i < descriptor->entry_count; ++i) {
         const auto &entry = descriptor->layers[i];
         if (!context_upload_layer_spatial_material_fields(
+                *ctx, ctx->multilayer_layers[entry.layer_index], entry)) {
+            const bool cuda_fail =
+                ctx->last_error.rfind("cudaMalloc", 0) == 0 ||
+                ctx->last_error.rfind("cudaMemcpy", 0) == 0 ||
+                ctx->last_error.rfind("fdm_gpu_workspace", 0) == 0;
+            return cuda_fail ? FULLMAG_FDM_ERR_CUDA : FULLMAG_FDM_ERR_INVALID;
+        }
+    }
+
+    context_invalidate_observables(*ctx);
+    if (!refresh_multilayer_transaction_observables(*ctx, false)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    fullmag_fdm_commit_operator_residency(*ctx);
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_curvilinear_dmi_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_curvilinear_dmi_desc_v1 *descriptor)
+{
+    if (!handle || !descriptor) return FULLMAG_FDM_ERR_INVALID;
+    if (descriptor->abi_version != FULLMAG_FDM_CURVILINEAR_DMI_ABI_V1 ||
+        descriptor->struct_size != sizeof(*descriptor) ||
+        descriptor->reserved0 != 0) {
+#if FULLMAG_HAS_CUDA
+        reinterpret_cast<Context *>(handle)->last_error =
+            "curvilinear_dmi_v1_abi_mismatch";
+#endif
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if ((descriptor->dmi_vector_xyz == nullptr && descriptor->dmi_vector_len != 0) ||
+        (descriptor->dmi_vector_xyz != nullptr && descriptor->dmi_vector_len == 0)) {
+#if FULLMAG_HAS_CUDA
+        reinterpret_cast<Context *>(handle)->last_error =
+            "curvilinear_dmi_v1_vector_pointer_length_mismatch";
+#endif
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+        ctx->last_error =
+            "curvilinear_dmi_v1_requires_prepared_single_grid_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending || ctx->gpu_workspace_step_active ||
+        ctx->step_count != 0 || ctx->current_time != 0.0 ||
+        ctx->gpu_workspace_observed_step_count != 0) {
+        ctx->last_error =
+            "curvilinear_dmi_v1_must_be_set_before_first_step";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx->last_error =
+            "spatial_material_requires_fp64: curvilinear_dmi_v1 requires FP64 double precision";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (descriptor->dmi_vector_xyz != nullptr) {
+        if (ctx->cell_count == 0 ||
+            ctx->cell_count > std::numeric_limits<uint64_t>::max() / 3u ||
+            descriptor->dmi_vector_len != ctx->cell_count * 3u) {
+            ctx->last_error = "curvilinear_dmi_v1_vector_length_mismatch";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+    }
+    if (!context_upload_single_grid_curvilinear_dmi(
+            *ctx,
+            descriptor->has_uniform_normal != 0,
+            descriptor->uniform_normal_xyz,
+            descriptor->dmi_vector_xyz,
+            ctx->cell_count)) {
+        const bool cuda_fail =
+            ctx->last_error.rfind("cudaMalloc", 0) == 0 ||
+            ctx->last_error.rfind("cudaMemcpy", 0) == 0 ||
+            ctx->last_error.rfind("fdm_gpu_workspace", 0) == 0;
+        return cuda_fail ? FULLMAG_FDM_ERR_CUDA : FULLMAG_FDM_ERR_INVALID;
+    }
+    context_invalidate_observables(*ctx);
+    if (!context_refresh_observables(*ctx)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    fullmag_fdm_commit_operator_residency(*ctx);
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_multilayer_curvilinear_dmi_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_multilayer_curvilinear_dmi_desc_v1 *descriptor)
+{
+    if (!handle || !descriptor) return FULLMAG_FDM_ERR_INVALID;
+    if (descriptor->abi_version != FULLMAG_FDM_MULTILAYER_CURVILINEAR_DMI_ABI_V1 ||
+        descriptor->struct_size != sizeof(*descriptor) ||
+        descriptor->reserved0 != 0 ||
+        (descriptor->entry_count != 0 && descriptor->layers == nullptr)) {
+#if FULLMAG_HAS_CUDA
+        reinterpret_cast<Context *>(handle)->last_error =
+            "multilayer_curvilinear_dmi_v1_abi_mismatch";
+#endif
+        return FULLMAG_FDM_ERR_ABI;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+        ctx->last_error =
+            "multilayer_curvilinear_dmi_v1_requires_prepared_multilayer_v2_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending || ctx->gpu_workspace_step_active ||
+        ctx->step_count != 0 || ctx->current_time != 0.0 ||
+        ctx->gpu_workspace_observed_step_count != 0) {
+        ctx->last_error =
+            "multilayer_curvilinear_dmi_v1_must_be_set_before_first_step";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx->last_error =
+            "spatial_material_requires_fp64: multilayer_curvilinear_dmi_v1 requires FP64 double precision";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (descriptor->entry_count > ctx->multilayer_layers.size()) {
+        ctx->last_error =
+            "multilayer_curvilinear_dmi_v1_entry_count_exceeds_layer_count";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+
+    std::vector<uint8_t> seen;
+    try {
+        seen.assign(ctx->multilayer_layers.size(), 0);
+    } catch (const std::exception &ex) {
+        ctx->last_error =
+            std::string("multilayer_curvilinear_dmi_v1 alloc failed: ") + ex.what();
+        return FULLMAG_FDM_ERR_INTERNAL;
+    }
+    for (uint32_t i = 0; i < descriptor->entry_count; ++i) {
+        const auto &entry = descriptor->layers[i];
+        if (entry.layer_index >= ctx->multilayer_layers.size()) {
+            ctx->last_error = "multilayer_curvilinear_dmi_v1_unknown_layer_index";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (seen[entry.layer_index] != 0) {
+            ctx->last_error = "multilayer_curvilinear_dmi_v1_duplicate_layer_index";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        seen[entry.layer_index] = 1;
+        if (entry.cell_count != ctx->multilayer_layers[entry.layer_index].cell_count) {
+            ctx->last_error = "multilayer_curvilinear_dmi_v1_cell_count_mismatch";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if ((entry.dmi_vector_xyz == nullptr && entry.dmi_vector_len != 0) ||
+            (entry.dmi_vector_xyz != nullptr && entry.dmi_vector_len != entry.cell_count * 3u)) {
+            ctx->last_error = "multilayer_curvilinear_dmi_v1_vector_length_mismatch";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+    }
+
+    for (uint32_t i = 0; i < descriptor->entry_count; ++i) {
+        const auto &entry = descriptor->layers[i];
+        if (!context_upload_layer_curvilinear_dmi(
                 *ctx, ctx->multilayer_layers[entry.layer_index], entry)) {
             const bool cuda_fail =
                 ctx->last_error.rfind("cudaMalloc", 0) == 0 ||

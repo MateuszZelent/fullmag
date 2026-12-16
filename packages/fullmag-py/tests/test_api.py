@@ -11646,6 +11646,21 @@ class ProblemApiTests(unittest.TestCase):
         self.assertEqual(eigen["sampling"]["outputs"][1]["kind"], "eigen_mode")
         self.assertEqual(eigen["sampling"]["outputs"][1]["indices"], list(range(8)))
 
+    def test_cudss_fp32_cannot_be_dropped_when_no_fem_hint_exists(self) -> None:
+        fm.reset()
+        self.addCleanup(fm.reset)
+        study = fm.study("invalid_mixed")
+        study.engine("fdm")
+        study.device("gpu", precision="double")
+        body = study.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="body")
+        body.Ms = 800e3
+        body.Aex = 13e-12
+        body.m = fm.texture.uniform(1.0, 0.0, 0.0)
+        study.cell(2e-9, 2e-9, 2e-9)
+        study.fem_demag_solver(gpu_strategy="cudss_fp32")
+        with self.assertRaisesRegex(ValueError, "cudss_fp32"):
+            flat_world._build_problem()
+
     def test_fem_linear_solver_policy_gpu_strategy_roundtrip_and_validation(self) -> None:
         from fullmag import world as flat_world
         from fullmag.runtime.script_builder.domains.runtime_solver import (
@@ -11660,7 +11675,7 @@ class ProblemApiTests(unittest.TestCase):
         self.assertEqual(default_policy.gpu_strategy, "auto")
         self.assertEqual(default_policy.to_ir()["gpu_strategy"], "auto")
 
-        for strategy in ("auto", "cg_amg", "cudss"):
+        for strategy in ("auto", "cg_amg", "cudss", "cudss_fp32"):
             policy = fm.FemLinearSolverPolicy(
                 solver="CG",
                 preconditioner="AMG",
@@ -11696,6 +11711,11 @@ class ProblemApiTests(unittest.TestCase):
             problem_ir = problem.to_ir(
                 requested_backend=fm.BackendTarget.FEM,
                 include_geometry_assets=False,
+            )
+            self.assertEqual(problem_ir["backend_policy"]["execution_precision"], "double")
+            self.assertEqual(
+                problem_ir["problem_meta"]["runtime_metadata"]["runtime_selection"]["device"],
+                "gpu",
             )
             self.assertEqual(
                 problem_ir["backend_policy"]["discretization_hints"]["fem"][

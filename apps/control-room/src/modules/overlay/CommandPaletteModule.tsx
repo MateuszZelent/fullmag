@@ -102,38 +102,44 @@ export function CommandPaletteView({
             <CommandEmpty>No commands found.</CommandEmpty>
             {groupCommands(commandItems).map(([group, groupItems]) => (
               <CommandGroup key={group} heading={group}>
-                {groupItems.map(({ active, activeResource, command, disabled, disabledReason }) => (
-                  <CommandItem
-                    key={command.id}
-                    data-active={active}
-                    disabled={disabled}
-                    title={disabledReason ?? (active ? "Command active" : undefined)}
-                    value={`${command.title} ${command.id}`}
-                    onSelect={() => {
-                      if (!disabled) onExecute(command.id);
-                    }}
-                  >
-                    <span className="fm-command-palette__item-title">
-                      {command.title}
-                    </span>
-                    <span className="fm-command-palette__item-meta">
-                      {disabledReason ?? (active ? "active" : command.shortcut ?? command.id)}
-                    </span>
-                    {activeResource?.kind === "command" ? (
-                      <button
-                        className="fm-command-palette__item-detail"
-                        type="button"
-                        onClick={(event) => {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          onOpenCommandDetail?.(activeResource.commandId);
-                        }}
-                      >
-                        Detail
-                      </button>
-                    ) : null}
-                  </CommandItem>
-                ))}
+                {groupItems.map(({ active, activeResource, command, disabled, disabledReason }) => {
+                  const metaLabel =
+                    disabledReason ?? (active ? "active" : command.shortcut ?? null);
+                  return (
+                    <CommandItem
+                      key={command.id}
+                      data-active={active}
+                      disabled={disabled}
+                      title={disabledReason ?? (active ? "Command active" : undefined)}
+                      value={`${command.title} ${command.id}`}
+                      onSelect={() => {
+                        if (!disabled) onExecute(command.id);
+                      }}
+                    >
+                      <span className="fm-command-palette__item-title">
+                        {command.title}
+                      </span>
+                      {metaLabel ? (
+                        <span className="fm-command-palette__item-meta">
+                          {metaLabel}
+                        </span>
+                      ) : null}
+                      {activeResource?.kind === "command" ? (
+                        <button
+                          className="fm-command-palette__item-detail"
+                          type="button"
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            onOpenCommandDetail?.(activeResource.commandId);
+                          }}
+                        >
+                          Detail
+                        </button>
+                      ) : null}
+                    </CommandItem>
+                  );
+                })}
               </CommandGroup>
             ))}
           </CommandList>

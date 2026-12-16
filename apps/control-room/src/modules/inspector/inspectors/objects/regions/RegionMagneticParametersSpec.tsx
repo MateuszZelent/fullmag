@@ -31,7 +31,6 @@ import {
   LENGTH_UNITS,
   normalizeVector3,
   SpecInspectorHost,
-  vectorNorm,
 } from "../../../panels/model-roots/SpecInspectorHost";
 import type { MaterialFunctionFieldSummary, SceneRegionConflictPolicy } from "../../../panels/region/ObjectRegionMaterialFieldsModel";
 import {
@@ -55,9 +54,15 @@ import {
   type SceneMaterialParameterAssignment,
   type SceneMaterialParameterName,
 } from "../../../panels/region/regionInspectorHelpers";
+import {
+  parseCurvilinearVectorField,
+  serializeCurvilinearMaterialParameterField,
+  validateCurvilinearVectorField,
+} from "../curvilinearNormalField";
 import { toJsonValue } from "./regionShared";
 import {
   ANISOTROPY_DMI_DESCRIPTORS,
+  buildRegionAxisOverrideRows,
   buildScalarParamRows,
   CONSTITUTIVE_PARAM_OPTIONS,
   EXCHANGE_DAMPING_DESCRIPTORS,
@@ -180,19 +185,11 @@ export function ObjectRegionMagneticParametersInspectorPanel({
     const axisField = assignments.find(
       (f) => f.region_id === regionId && f.parameter === "anisotropy_axis",
     );
-    const axisFieldVal = (axisField?.value ?? null) as Record<string, unknown> | null;
-    const rawAxisVec = Array.isArray(axisFieldVal?.value)
-      ? axisFieldVal.value
-      : axisFieldVal?.direction;
-    const parsedAxis: [number, number, number] =
-      Array.isArray(rawAxisVec) && rawAxisVec.length >= 3
-        ? [
-            Number(rawAxisVec[0]) || 0,
-            Number(rawAxisVec[1]) || 0,
-            Number(rawAxisVec[2]) || 0,
-          ]
-        : [0, 0, 1];
-    const safeAxis = vectorNorm(parsedAxis) > 1e-12 ? parsedAxis : ([0, 0, 1] as const);
+    const parsedAxisField = parseCurvilinearVectorField(
+      axisField?.value,
+      undefined,
+      [0, 0, 1],
+    );
 
     const handledParams = new Set<string>([
       ...REGION_SCALAR_PARAM_KEYS,
@@ -225,7 +222,16 @@ export function ObjectRegionMagneticParametersInspectorPanel({
       axisOverridden: Boolean(axisField),
       axisAssignmentId:
         axisField?.assignment_id || `field-${regionId}-anisotropy-axis`,
-      anisotropyAxis: safeAxis,
+      axisMode: parsedAxisField.mode,
+      anisotropyAxis: parsedAxisField.uniform,
+      axisPolarity: parsedAxisField.polarity,
+      axisSource: parsedAxisField.source,
+      axisExprX: parsedAxisField.exprX,
+      axisExprY: parsedAxisField.exprY,
+      axisExprZ: parsedAxisField.exprZ,
+      axisFrame: parsedAxisField.frame,
+      axisFunctionMeta: parsedAxisField.preservedFunctionMeta,
+      axisSampledField: parsedAxisField.preservedSampledField,
       axisPriority:
         typeof axisField?.priority === "number" && Number.isFinite(axisField.priority)
           ? Math.trunc(axisField.priority)
@@ -627,44 +633,7 @@ export function ObjectRegionMagneticParametersInspectorPanel({
             ...ANISOTROPY_DMI_DESCRIPTORS.slice(0, 2).flatMap((desc) =>
               buildScalarParamRows(desc, baseline, femLane, materialFieldsResource.data),
             ),
-            {
-              key: "axisOverridden",
-              type: "switch",
-              label: "Override uniaxial axis in region",
-              structural: true,
-            },
-            {
-              key: "anisotropyAxis",
-              type: "vector3",
-              label: "Regional uniaxial axis",
-              symbol: <>{"u\u0302"}</>,
-              axisPresets: true,
-              normalizeAction: true,
-              showWhen: (d) => d.axisOverridden,
-              validate: (vec) =>
-                vectorNorm(vec) < 1e-12 ? "Uniaxial axis must be non-zero." : null,
-            },
-            {
-              key: "axisPriority",
-              type: "number",
-              label: "Uniaxial axis priority",
-              integer: true,
-              step: 1,
-              showWhen: (d) => d.axisOverridden,
-            },
-            {
-              key: "axisConflictPolicy",
-              type: "select",
-              label: "Uniaxial axis conflict policy",
-              options: [
-                { value: "higher_priority_wins", label: "Higher priority wins" },
-                { value: "error", label: "Report conflict error" },
-                ...(femLane
-                  ? [{ value: "min_mesh_size_wins", label: "Finest mesh wins" }]
-                  : []),
-              ],
-              showWhen: (d) => d.axisOverridden,
-            },
+            ...buildRegionAxisOverrideRows(femLane),
             ...ANISOTROPY_DMI_DESCRIPTORS.slice(2).flatMap((desc) =>
               buildScalarParamRows(desc, baseline, femLane, materialFieldsResource.data),
             ),
@@ -728,7 +697,28 @@ export function ObjectRegionMagneticParametersInspectorPanel({
       commitBar: {
         mode: "staged",
         cleanMessage: () => "Regional material assignments match SceneDocument",
-        lockReason: (d) => (!d.exists ? "Select an existing authored region." : null),
+        lockReason: (d) => {
+          if (!d.exists) return "Select an existing authored region.";
+          if (d.axisOverridden) {
+            const axisErr = validateCurvilinearVectorField(
+              {
+                mode: d.axisMode,
+                uniform: d.anisotropyAxis,
+                polarity: d.axisPolarity,
+                source: d.axisSource,
+                exprX: d.axisExprX,
+                exprY: d.axisExprY,
+                exprZ: d.axisExprZ,
+                frame: d.axisFrame,
+                preservedFunctionMeta: d.axisFunctionMeta,
+                preservedSampledField: d.axisSampledField,
+              },
+              "Regional uniaxial axis",
+            );
+            if (axisErr) return axisErr;
+          }
+          return null;
+        },
         onApply: async (draft, base) => {
           const nextRegionFields: SceneMaterialParameterAssignment[] = [
             ...draft.preservedExtraRegionFields.map((f) => structuredClone(f)),
@@ -763,6 +753,21 @@ export function ObjectRegionMagneticParametersInspectorPanel({
               !femLane && draft.axisConflictPolicy === "min_mesh_size_wins"
                 ? undefined
                 : draft.axisConflictPolicy;
+            const axisValue = serializeCurvilinearMaterialParameterField(
+              {
+                mode: draft.axisMode,
+                uniform: draft.anisotropyAxis,
+                polarity: draft.axisPolarity,
+                source: draft.axisSource,
+                exprX: draft.axisExprX,
+                exprY: draft.axisExprY,
+                exprZ: draft.axisExprZ,
+                frame: draft.axisFrame,
+                preservedFunctionMeta: draft.axisFunctionMeta,
+                preservedSampledField: draft.axisSampledField,
+              },
+              [0, 0, 1],
+            ) as SceneMaterialParameterAssignment["value"];
             nextRegionFields.push({
               assignment_id: draft.axisAssignmentId || `field-${regionId}-anisotropy-axis`,
               owner_object: objectId,
@@ -770,11 +775,7 @@ export function ObjectRegionMagneticParametersInspectorPanel({
               parameter: "anisotropy_axis",
               priority: Math.trunc(draft.axisPriority),
               ...(resolvedAxisConflict ? { conflict_policy: resolvedAxisConflict } : {}),
-              value: {
-                kind: "constant",
-                unit: null,
-                value: normalizeVector3(draft.anisotropyAxis, [0, 0, 1]),
-              },
+              value: axisValue,
             });
           }
 

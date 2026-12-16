@@ -2868,6 +2868,54 @@ mod fem_demag_accuracy_contract_tests {
     }
 }
 
+// Check this explicit strategy before routing studies that do not consume the Poisson policy.
+pub(crate) fn validate_cudss_fp32_request(problem: &ProblemIR) -> Result<(), PlanError> {
+    let Some(policy) = problem
+        .backend_policy
+        .discretization_hints
+        .as_ref()
+        .and_then(|hints| hints.fem.as_ref())
+        .and_then(|fem| fem.demag_solver_policy.as_ref())
+        .filter(|policy| policy.gpu_strategy.trim().eq_ignore_ascii_case("cudss_fp32"))
+    else {
+        return Ok(());
+    };
+
+    // A launcher override or a narrowed auto profile is not an explicit GPU request.
+    let metadata = &problem.problem_meta.runtime_metadata;
+    let explicit_gpu = metadata.get("runtime_selection").is_some_and(|selection| {
+        matches!(selection["device"].as_str(), Some("gpu" | "cuda"))
+            && selection.get("backend").is_none_or(|value| value == "fem")
+            && selection.get("execution_mode").is_none_or(|value| value == "strict")
+            && selection.get("execution_precision").is_none_or(|value| value == "double")
+            && selection.get("precision").is_none_or(|value| value == "double")
+    });
+    let bound_gpu = metadata.get("execution_materialization").is_none_or(|binding| {
+        binding["requested"]["device"] == "gpu" && binding["requested"]["backend"] == "fem"
+    });
+    if problem.backend_policy.requested_backend != BackendTarget::Fem
+        || !explicit_gpu
+        || !bound_gpu
+        || problem.backend_policy.execution_precision != ExecutionPrecision::Double
+        || problem.validation_profile.execution_mode != fullmag_ir::ExecutionMode::Strict
+        || !matches!(
+            problem.study,
+            fullmag_ir::StudyIR::TimeEvolution { .. } | fullmag_ir::StudyIR::Relaxation { .. }
+        )
+        || !problem.energy_terms.iter().any(|term| {
+            matches!(term, EnergyTermIR::Demag { realization } if realization.requires_airbox())
+        })
+    {
+        return Err(PlanError {
+            reasons: vec![format!(
+                "gpu_strategy='{}' requires explicit FEM GPU, strict mode, precision='double' and Poisson airbox demag for time evolution or relaxation. No fallback is allowed.",
+                policy.gpu_strategy
+            )],
+        });
+    }
+    Ok(())
+}
+
 fn fem_single_precision_rejection(requested_cuda: bool, context: &str) -> String {
     if requested_cuda {
         format!(
@@ -4043,7 +4091,16 @@ pub fn damping_on_geometry_mesh(
         return Err(invalid("FEM magnet has no mesh segment"));
     }
     let base = base.ok_or_else(|| invalid("missing FEM base material"))?;
-    let resolved = build_region_material_fields(problem, base, mesh, &segments, &materials)?.material;
+    let resolved = build_region_material_fields(
+        problem,
+        base,
+        mesh,
+        &segments,
+        &materials,
+        None,
+        None,
+    )?
+    .material;
     Ok(resolved.alpha_field.unwrap_or_else(|| vec![resolved.damping; mesh.nodes.len()]))
 }
 
@@ -4182,6 +4239,7 @@ pub(super) fn pack_fem_nodal_anisotropy(
 struct RegionMaterialBuildOutput {
     material: fullmag_ir::MaterialIR,
     anisotropy_axis_field: Option<Vec<[f64; 3]>>,
+    dmi_normal_field: Option<Vec<[f64; 3]>>,
     voronoi_realizations: Vec<fullmag_ir::VoronoiRealizationProvenanceIR>,
     voronoi_grain_ids_by_object: BTreeMap<String, Vec<Option<u32>>>,
     a_values: Vec<f64>,
@@ -4193,12 +4251,15 @@ fn build_region_material_fields(
     mesh: &fullmag_ir::MeshIR,
     object_segments: &[fullmag_ir::FemObjectSegmentIR],
     magnet_materials: &BTreeMap<String, fullmag_ir::MaterialIR>,
+    interfacial_dmi_normal: Option<[f64; 3]>,
+    interfacial_dmi_normal_field: Option<&fullmag_ir::MaterialParameterFieldIR>,
 ) -> Result<RegionMaterialBuildOutput, PlanError> {
     let node_count = mesh.nodes.len();
     if node_count == 0 {
         return Ok(RegionMaterialBuildOutput {
             material: base_material.clone(),
             anisotropy_axis_field: None,
+            dmi_normal_field: None,
             voronoi_realizations: Vec::new(),
             voronoi_grain_ids_by_object: BTreeMap::new(),
             a_values: Vec::new(),
@@ -4212,10 +4273,17 @@ fn build_region_material_fields(
         "anisotropy_axis",
     )
     .map_err(|e| PlanError { reasons: vec![e] })?;
+    let base_dmi_normal = normalize_nonzero_vector3(
+        interfacial_dmi_normal.unwrap_or([0.0, 0.0, 1.0]),
+        "dmi_interface_normal",
+    )
+    .map_err(|e| PlanError { reasons: vec![e] })?;
     let mut ms_values = vec![base_material.saturation_magnetisation; node_count];
     let mut a_values = vec![base_material.exchange_stiffness; node_count];
     let mut alpha_values = vec![base_material.damping; node_count];
     let mut anisotropy_axis_values = vec![base_axis; node_count];
+    let mut dmi_normal_values = vec![base_dmi_normal; node_count];
+    let mut dmi_normal_field_authored = interfacial_dmi_normal_field.is_some();
     let mut dind_values = vec![base_material.interfacial_dmi.unwrap_or(0.0); node_count];
     let mut dbulk_values = vec![base_material.bulk_dmi.unwrap_or(0.0); node_count];
 
@@ -4225,6 +4293,7 @@ fn build_region_material_fields(
         sharp_conformal_parameter_regions(problem, fullmag_ir::MaterialParameterNameIR::Ms)?;
 
     let mut node_indices_by_object = BTreeMap::<String, BTreeSet<usize>>::new();
+    let mut element_ranges_by_object = BTreeMap::<String, (usize, usize)>::new();
     for segment in object_segments {
         if segment.object_id == AIR_OBJECT_SEGMENT_ID {
             continue;
@@ -4243,6 +4312,16 @@ fn build_region_material_fields(
             .entry(segment.object_id.clone())
             .or_default()
             .extend(node_indices);
+        element_ranges_by_object
+            .entry(segment.object_id.clone())
+            .and_modify(|(start, end)| {
+                *start = (*start).min(segment.element_start as usize);
+                *end = (*end).max(segment.element_start as usize + segment.element_count as usize);
+            })
+            .or_insert((
+                segment.element_start as usize,
+                segment.element_start as usize + segment.element_count as usize,
+            ));
     }
 
     if node_indices_by_object.is_empty() && problem.magnets.len() == 1 {
@@ -4257,7 +4336,8 @@ fn build_region_material_fields(
                 .cloned()
         };
         if let Some(key) = key {
-            node_indices_by_object.insert(key, (0..node_count).collect());
+            node_indices_by_object.insert(key.clone(), (0..node_count).collect());
+            element_ranges_by_object.insert(key, (0, mesh.cells.len()));
         }
     }
 
@@ -4384,16 +4464,70 @@ fn build_region_material_fields(
         } else {
             vec![region_material.uniaxial_anisotropy_k2.unwrap_or(0.0); node_indices.len()]
         };
-        let mut axis_resolved = crate::material::resolve_spatial_vector_parameter_for_owners(
-            problem,
-            &owner_names,
-            region_axis,
-            &points,
-            crate::material::MaterialSampling::Nodes { spacings: &point_spacings },
-            object_translation,
-            &std::collections::BTreeSet::new(),
-        )
-        .map_err(|e| PlanError { reasons: vec![e] })?;
+        let (elem_start, elem_end) = element_ranges_by_object
+            .get(&object_id)
+            .copied()
+            .unwrap_or((0, mesh.cells.len()));
+        let fem_normal_context = crate::surface_normal::SurfaceNormalContext::FemMesh {
+            mesh,
+            node_indices: &node_indices,
+            element_start: elem_start,
+            element_count: elem_end.saturating_sub(elem_start),
+        };
+        let mut axis_resolved =
+            crate::material::resolve_spatial_vector_parameter_for_owners_with_context(
+                problem,
+                &owner_names,
+                fullmag_ir::MaterialParameterNameIR::AnisotropyAxis,
+                region_axis,
+                &points,
+                crate::material::MaterialSampling::Nodes {
+                    spacings: &point_spacings,
+                },
+                object_translation,
+                &std::collections::BTreeSet::new(),
+                fem_normal_context,
+            )
+            .map_err(|e| PlanError { reasons: vec![e] })?;
+
+        let obj_has_dmi_normal_override =
+            has_param_override(fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal);
+        let dmi_normals_resolved: Option<Vec<[f64; 3]>> =
+            if let Some(field) = interfacial_dmi_normal_field {
+                dmi_normal_field_authored = true;
+                Some(
+                    crate::material::resolve_single_vector_field_for_owners(
+                        problem,
+                        &owner_names,
+                        fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal,
+                        field,
+                        &points,
+                        object_translation,
+                        fem_normal_context,
+                    )
+                    .map_err(|e| PlanError { reasons: vec![e] })?,
+                )
+            } else if obj_has_dmi_normal_override {
+                dmi_normal_field_authored = true;
+                Some(
+                    crate::material::resolve_spatial_vector_parameter_for_owners_with_context(
+                        problem,
+                        &owner_names,
+                        fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal,
+                        base_dmi_normal,
+                        &points,
+                        crate::material::MaterialSampling::Nodes {
+                            spacings: &point_spacings,
+                        },
+                        object_translation,
+                        &std::collections::BTreeSet::new(),
+                        fem_normal_context,
+                    )
+                    .map_err(|e| PlanError { reasons: vec![e] })?,
+                )
+            } else {
+                None
+            };
 
         let mut voronoi_applied = false;
         if let Some(spec) = problem
@@ -4426,6 +4560,9 @@ fn build_region_material_fields(
             a_values[index] = aex_resolved[i];
             alpha_values[index] = alpha_resolved[i];
             anisotropy_axis_values[index] = axis_resolved[i];
+            if let Some(ref dmi_norms) = dmi_normals_resolved {
+                dmi_normal_values[index] = dmi_norms[i];
+            }
             dind_values[index] = region_material.interfacial_dmi.unwrap_or(0.0);
             dbulk_values[index] = region_material.bulk_dmi.unwrap_or(0.0);
             if ku1_has_override || voronoi_applied {
@@ -4489,6 +4626,9 @@ fn build_region_material_fields(
         values_differ(&dbulk_values, base_material.bulk_dmi.unwrap_or(0.0)).then_some(dbulk_values);
     let anisotropy_axis_field =
         axes_differ(&anisotropy_axis_values, base_axis).then_some(anisotropy_axis_values);
+    let dmi_normal_field = (dmi_normal_field_authored
+        && axes_differ(&dmi_normal_values, base_dmi_normal))
+    .then_some(dmi_normal_values);
     if material.ku_field.is_some()
         || material.ku2_field.is_some()
         || anisotropy_axis_field.is_some()
@@ -4498,6 +4638,7 @@ fn build_region_material_fields(
     Ok(RegionMaterialBuildOutput {
         material,
         anisotropy_axis_field,
+        dmi_normal_field,
         voronoi_realizations,
         voronoi_grain_ids_by_object,
         a_values: a_values_snapshot,
@@ -5215,6 +5356,7 @@ pub(crate) fn plan_fem(
     let mut demag_realization = fullmag_ir::RequestedFemDemagIR::Auto;
     let mut interfacial_dmi: Option<f64> = None;
     let mut interfacial_dmi_normal: Option<[f64; 3]> = None;
+    let mut interfacial_dmi_normal_field: Option<&fullmag_ir::MaterialParameterFieldIR> = None;
     let mut rotated_interfacial_dmi: Option<f64> = None;
     let mut bulk_dmi: Option<f64> = None;
     let mut has_magnetoelastic = false;
@@ -5272,12 +5414,14 @@ pub(crate) fn plan_fem(
             fullmag_ir::EnergyTermIR::InterfacialDmi {
                 d,
                 interface_normal,
+                interface_normal_field,
             } => {
                 if interfacial_dmi.is_some() {
                     errors.push("InterfacialDmi is declared more than once".to_string());
                 }
                 interfacial_dmi = Some(*d);
                 interfacial_dmi_normal = *interface_normal;
+                interfacial_dmi_normal_field = interface_normal_field.as_ref();
             }
             fullmag_ir::EnergyTermIR::BulkDmi { d } => {
                 if bulk_dmi.is_some() {
@@ -5490,9 +5634,9 @@ pub(crate) fn plan_fem(
 
     if let Some(policy) = fem_hints.demag_solver_policy.as_ref() {
         let strategy = policy.gpu_strategy.trim().to_ascii_lowercase();
-        if !matches!(strategy.as_str(), "auto" | "cg_amg" | "cudss") {
+        if !matches!(strategy.as_str(), "auto" | "cg_amg" | "cudss" | "cudss_fp32") {
             errors.push(format!(
-                "fem.demag_solver_policy.gpu_strategy must be one of 'auto', 'cg_amg', or 'cudss'; got '{}'",
+                "fem.demag_solver_policy.gpu_strategy must be one of 'auto', 'cg_amg', 'cudss', or 'cudss_fp32'; got '{}'",
                 policy.gpu_strategy
             ));
         }
@@ -5796,9 +5940,12 @@ pub(crate) fn plan_fem(
         &mesh,
         &object_segments,
         &magnet_materials,
+        interfacial_dmi_normal,
+        interfacial_dmi_normal_field,
     )?;
     let mut material = region_build.material;
     let anisotropy_axis_field = region_build.anisotropy_axis_field;
+    let dmi_normal_field = region_build.dmi_normal_field;
     let voronoi_realizations = region_build.voronoi_realizations;
     let voronoi_grain_ids_by_object = region_build.voronoi_grain_ids_by_object;
     let region_a_values = region_build.a_values;
@@ -6363,6 +6510,7 @@ pub(crate) fn plan_fem(
         interfacial_dmi,
         rotated_interfacial_dmi,
         dmi_interface_normal: interfacial_dmi_normal,
+        dmi_normal_field,
         bulk_dmi,
         dind_field,
         dbulk_field,
@@ -7731,9 +7879,16 @@ fn plan_fem_eigen_with_mechanics_proxy(
             fullmag_ir::EnergyTermIR::InterfacialDmi {
                 d,
                 interface_normal,
+                interface_normal_field,
             } => {
                 if interfacial_dmi.is_some() {
                     errors.push("InterfacialDmi is declared more than once".to_string());
+                }
+                if interface_normal_field.is_some() {
+                    errors.push(
+                        "curvilinear InterfacialDmi interface_normal_field is not yet executable in the FEM eigen baseline; use time_evolution or relaxation"
+                            .to_string(),
+                    );
                 }
                 interfacial_dmi = Some(*d);
                 interfacial_dmi_normal = *interface_normal;
@@ -8201,6 +8356,8 @@ fn plan_fem_eigen_with_mechanics_proxy(
         &mesh,
         &object_segments,
         &magnet_materials,
+        interfacial_dmi_normal,
+        None,
     )?
     .material;
     // Preserve non-uniform nodal fields explicitly pre-attached on MaterialIR

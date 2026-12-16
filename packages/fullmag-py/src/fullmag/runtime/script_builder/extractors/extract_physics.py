@@ -274,13 +274,33 @@ def _magnet_dmi(
 
 
 def _magnet_interfacial_dmi_normal(problem: Problem) -> list[float] | None:
+    from fullmag.model.structure import MaterialParameterField
+
     for term in problem.energy:
-        if isinstance(term, InterfacialDMI) and term.interface_normal is not None:
+        if (
+            isinstance(term, InterfacialDMI)
+            and term.interface_normal is not None
+            and not isinstance(term.interface_normal, MaterialParameterField)
+        ):
             return _normalize_unit_vec3(
                 list(term.interface_normal),
                 field="interfacial_dmi.interface_normal",
                 fallback=(0.0, 0.0, 1.0),
             )
+    return None
+
+
+def _magnet_interfacial_dmi_normal_field(problem: Problem) -> dict[str, object] | None:
+    from fullmag.model.structure import MaterialParameterField
+
+    for term in problem.energy:
+        if isinstance(term, InterfacialDMI) and isinstance(
+            term.interface_normal, MaterialParameterField
+        ):
+            payload = dict(term.interface_normal.to_ir())
+            if term.interface_normal.values is not None:
+                payload["values"] = list(term.interface_normal.values)
+            return payload
     return None
 
 

@@ -1,16 +1,43 @@
 {
   "post": {
     "tags": ["platform"],
-    "summary": "Sign in to MicroLab with a CLI token",
+    "summary": "Sign in to MicroLab with a CLI token or resume a saved local host login",
     "requestBody": {
       "required": true,
       "content": {
         "application/json": {
           "schema": {
-            "type": "object", "additionalProperties": false, "required": ["cli_token"],
-            "properties": {
-              "cli_token": { "type": "string", "format": "password", "writeOnly": true, "pattern": "^[A-Za-z0-9_-]{16,512}$" }
-            }
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["cli_token"],
+                "properties": {
+                  "cli_token": {
+                    "type": "string",
+                    "format": "password",
+                    "writeOnly": true,
+                    "pattern": "^[A-Za-z0-9_-]{16,512}$"
+                  },
+                  "remember_on_host": {
+                    "type": "boolean",
+                    "description": "Encrypt and store the CLI token in the local host vault for 1-click and automatic local resumption."
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["device_login"],
+                "properties": {
+                  "device_login": { "type": "boolean", "enum": [true] },
+                  "explicit": {
+                    "type": "boolean",
+                    "description": "When true, overrides the current runtime sign-out tombstone for explicit 1-click resume."
+                  }
+                }
+              }
+            ]
           }
         }
       }
@@ -21,20 +48,23 @@
         "content": {
           "application/json": {
             "schema": {
-              "type": "object", "required": ["user_id", "username", "expires_at_ms", "session_handle"],
+              "type": "object",
+              "required": ["user_id", "username", "expires_at_ms", "session_handle", "host_token_saved"],
               "properties": {
                 "user_id": { "type": "integer", "format": "int64" },
                 "username": { "type": "string" },
                 "expires_at_ms": { "type": "integer", "format": "int64" },
-                "session_handle": { "type": "string", "format": "uuid" }
+                "session_handle": { "type": "string", "format": "uuid" },
+                "host_token_saved": { "type": "boolean" }
               }
             }
           }
         }
       },
-      "400": { "description": "Invalid CLI token format" },
+      "204": { "description": "No current device login for this local loopback origin" },
+      "400": { "description": "Invalid login request" },
       "401": { "description": "Missing or rejected credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
-      "403": { "description": "Account inactive or two-factor setup required" },
+      "403": { "description": "Account inactive, two-factor setup required, or host vault unavailable" },
       "429": { "description": "Rate limit reached" },
       "502": { "description": "Invalid MicroLab response" },
       "503": { "description": "Service unavailable" },
@@ -46,7 +76,9 @@
     "summary": "Check the current MicroLab identity and access",
     "parameters": [
       {
-        "name": "x-fullmag-microlab-session", "in": "header", "required": true,
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
         "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
         "schema": { "type": "string", "format": "uuid" }
       }
@@ -57,11 +89,13 @@
         "content": {
           "application/json": {
             "schema": {
-              "type": "object", "required": ["user_id", "username", "expires_at_ms"],
+              "type": "object",
+              "required": ["user_id", "username", "expires_at_ms", "host_token_saved"],
               "properties": {
                 "user_id": { "type": "integer", "format": "int64" },
                 "username": { "type": "string" },
-                "expires_at_ms": { "type": "integer", "format": "int64" }
+                "expires_at_ms": { "type": "integer", "format": "int64" },
+                "host_token_saved": { "type": "boolean" }
               }
             }
           }
@@ -77,27 +111,27 @@
   },
   "delete": {
     "tags": ["platform"],
-    "summary": "Discard the Fullmag session without revoking the MicroLab CLI token",
+    "summary": "Discard the Fullmag session and optionally remove any saved encrypted host CLI token",
     "parameters": [
       {
-        "name": "x-fullmag-microlab-session", "in": "header", "required": true,
-        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": false,
+        "description": "Opaque, per-login Fullmag handle. Required when signing out an active session; optional when forget_host=true on a verified local loopback origin.",
         "schema": { "type": "string", "format": "uuid" }
+      },
+      {
+        "name": "forget_host",
+        "in": "query",
+        "required": false,
+        "description": "When true on a local loopback origin, also deletes cli-token-v1.enc and the /dev/shm grant.",
+        "schema": { "type": "boolean" }
       }
     ],
     "responses": {
-      "200": {
-        "description": "Session discarded",
-        "content": {
-          "application/json": {
-            "schema": {
-              "type": "object", "required": ["signed_out"],
-              "properties": { "signed_out": { "type": "boolean" } }
-            }
-          }
-        }
-      },
-      "401": { "description": "Missing or rejected credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } }
+      "204": { "description": "Session discarded" },
+      "401": { "description": "Missing or rejected credentials", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
+      "403": { "description": "Host token operations require a local loopback Fullmag session" }
     }
   }
 }

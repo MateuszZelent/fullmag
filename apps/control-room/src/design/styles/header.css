@@ -1,5 +1,14 @@
+.fm-header-shell {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  align-items: center;
+}
+
 .fm-header {
   display: flex;
+  flex: 1 1 auto;
   height: 100%;
   min-height: calc(var(--fm-menu-height) + var(--fm-space-1));
   align-items: center;
@@ -11,6 +20,10 @@
   min-width: 0;
   user-select: none;
   -webkit-app-region: drag;
+}
+
+.fm-header-shell[data-home-header="true"] > .fm-header {
+  padding-inline-end: var(--fm-space-1);
 }
 
 .fm-header :is(button, input, [role="button"]) {
@@ -691,9 +704,9 @@
   font-size: var(--fm-font-size-sm);
 }
 
-/* Collapse search pill cleanly to an icon button only on very narrow screens;
+/* Collapse search pill cleanly to an icon button on tablet and narrow screens;
    mid-width labels are already managed by @container fm-command-search. */
-@media (width < 760px) {
+@media (width <= 768px) {
   .fm-header__search {
     width: var(--fm-control-height-regular);
     justify-content: center;
@@ -853,5 +866,91 @@
     border-color: Highlight;
     background: Highlight;
     color: HighlightText;
+  }
+}
+
+/* 1-click Catppuccin Mocha / Latte theme toggle exposed directly in the /home top bar. */
+.fm-header__theme-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: var(--fm-space-1);
+  min-inline-size: var(--fm-control-height-compact);
+  min-block-size: var(--fm-control-height-compact);
+  margin-inline-end: var(--fm-space-3);
+  padding-inline: var(--fm-space-2);
+  border: 1px solid var(--fm-border-subtle);
+  border-radius: var(--fm-radius-pill);
+  background: var(--fm-field-bg);
+  color: var(--fm-text-secondary);
+  cursor: pointer;
+  font-family: var(--fm-font-ui);
+  font-size: var(--fm-font-size-xs);
+  font-weight: var(--fm-font-weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+
+.fm-header__theme-toggle-label {
+  color: inherit;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .fm-header__theme-toggle {
+    transition:
+      background-color var(--fm-duration-micro) var(--fm-ease-out-soft),
+      border-color var(--fm-duration-micro) var(--fm-ease-out-soft),
+      box-shadow var(--fm-duration-micro) var(--fm-ease-out-soft),
+      color var(--fm-duration-micro) var(--fm-ease-out-soft),
+      transform var(--fm-duration-fast) ease-out;
+  }
+}
+
+@media (hover: hover) {
+  .fm-header__theme-toggle:hover {
+    border-color: var(--fm-border-default);
+    background: var(--fm-raised-bg);
+    color: var(--fm-text-primary);
+  }
+}
+
+.fm-header__theme-toggle:active {
+  transform: scale(0.96);
+}
+
+.fm-header__theme-toggle:focus-visible {
+  outline: 2px solid var(--fm-accent);
+  outline-offset: 2px;
+}
+
+@media (width < 1024px) {
+  .fm-header__theme-toggle {
+    padding-inline: 0;
+  }
+
+  .fm-header__theme-toggle-label {
+    display: none;
+  }
+}
+
+@media (width < 600px) {
+  .fm-header__theme-toggle {
+    margin-inline-end: var(--fm-space-1);
+  }
+}
+
+@media (pointer: coarse) {
+  .fm-header__theme-toggle {
+    min-inline-size: 36px;
+    min-block-size: 36px;
+  }
+}
+
+@media (forced-colors: active) {
+  .fm-header__theme-toggle {
+    border-color: ButtonText;
+    color: ButtonText;
   }
 }

@@ -48,6 +48,7 @@ from fullmag.runtime.script_builder.extractors.extract_physics import (
     _finite_number,
     _magnet_dmi,
     _magnet_interfacial_dmi_normal,
+    _magnet_interfacial_dmi_normal_field,
     _normalize_mapping,
     _normalize_unit_vec3,
     _number_or_none,
@@ -642,16 +643,20 @@ def _export_geometry_entry(
     ]
     if dmi_val is not None:
         dmi_normal = _magnet_interfacial_dmi_normal(problem)
+        dmi_normal_field = _magnet_interfacial_dmi_normal_field(problem)
+        dmi_params: dict[str, object] = {
+            "dind": dmi_val,
+            "interface_normal": (
+                list(dmi_normal) if dmi_normal is not None else [0.0, 0.0, 1.0]
+            ),
+        }
+        if dmi_normal_field is not None:
+            dmi_params["interface_normal_field"] = dmi_normal_field
         physics_stack.append(
             {
                 "kind": "interfacial_dmi",
                 "enabled": True,
-                "params": {
-                    "dind": dmi_val,
-                    "interface_normal": (
-                        list(dmi_normal) if dmi_normal is not None else [0.0, 0.0, 1.0]
-                    ),
-                },
+                "params": dmi_params,
             }
         )
     if bulk_dmi_val is not None:
@@ -662,20 +667,39 @@ def _export_geometry_entry(
                 "params": {"dbulk": bulk_dmi_val},
             }
         )
-    if mat.Ku1 is not None or mat.Ku2 is not None or mat.anisU is not None:
+    whole_object_axis_field: dict[str, object] | None = None
+    for assignment in magnet.material_parameter_fields:
+        if (
+            assignment.parameter == "AnisotropyAxis"
+            and assignment.region_id is None
+        ):
+            payload = dict(assignment.value.to_ir())
+            if assignment.value.values is not None:
+                payload["values"] = list(assignment.value.values)
+            whole_object_axis_field = payload
+            break
+    if (
+        mat.Ku1 is not None
+        or mat.Ku2 is not None
+        or mat.anisU is not None
+        or whole_object_axis_field is not None
+    ):
+        uniaxial_params: dict[str, object] = {
+            "ku1": mat.Ku1 if mat.Ku1 is not None else 0.0,
+            "ku2": mat.Ku2 if mat.Ku2 is not None else 0.0,
+            "axis": (
+                [float(mat.anisU[0]), float(mat.anisU[1]), float(mat.anisU[2])]
+                if mat.anisU is not None
+                else [0.0, 0.0, 1.0]
+            ),
+        }
+        if whole_object_axis_field is not None:
+            uniaxial_params["axis_field"] = whole_object_axis_field
         physics_stack.append(
             {
                 "kind": "uniaxial_anisotropy",
                 "enabled": True,
-                "params": {
-                    "ku1": mat.Ku1 if mat.Ku1 is not None else 0.0,
-                    "ku2": mat.Ku2 if mat.Ku2 is not None else 0.0,
-                    "axis": (
-                        [float(mat.anisU[0]), float(mat.anisU[1]), float(mat.anisU[2])]
-                        if mat.anisU is not None
-                        else [0.0, 0.0, 1.0]
-                    ),
-                },
+                "params": uniaxial_params,
             }
         )
     if any(

@@ -149,6 +149,61 @@ pub fn compute_boundary_geometry(
         }
     }
 
+    // ── Inactive-neighbor face-aperture masking (vacuum isolation invariant) ──
+    // If either cell across a Cartesian face is empty (volume_fraction <= 0),
+    // zero both sides of the face aperture so active boundary spins can never
+    // couple to vacuum m = 0 in cut-cell T0 exchange or Bond-Moriya DMI.
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let nz_u = nz as usize;
+    for iz in 0..nz_u {
+        for iy in 0..ny_u {
+            for ix in 0..nx_u {
+                let idx = ix + nx_u * (iy + ny_u * iz);
+                let active_i = volume_fraction[idx] > 0.0;
+                if !active_i {
+                    face_link_xp[idx] = 0.0;
+                    face_link_xm[idx] = 0.0;
+                    face_link_yp[idx] = 0.0;
+                    face_link_ym[idx] = 0.0;
+                    face_link_zp[idx] = 0.0;
+                    face_link_zm[idx] = 0.0;
+                    continue;
+                }
+                if ix == 0 || volume_fraction[idx - 1] <= 0.0 {
+                    face_link_xm[idx] = 0.0;
+                }
+                if ix + 1 >= nx_u || volume_fraction[idx + 1] <= 0.0 {
+                    face_link_xp[idx] = 0.0;
+                } else {
+                    let sym = face_link_xp[idx].min(face_link_xm[idx + 1]);
+                    face_link_xp[idx] = sym;
+                    face_link_xm[idx + 1] = sym;
+                }
+                if iy == 0 || volume_fraction[idx - nx_u] <= 0.0 {
+                    face_link_ym[idx] = 0.0;
+                }
+                if iy + 1 >= ny_u || volume_fraction[idx + nx_u] <= 0.0 {
+                    face_link_yp[idx] = 0.0;
+                } else {
+                    let sym = face_link_yp[idx].min(face_link_ym[idx + nx_u]);
+                    face_link_yp[idx] = sym;
+                    face_link_ym[idx + nx_u] = sym;
+                }
+                if iz == 0 || volume_fraction[idx - nx_u * ny_u] <= 0.0 {
+                    face_link_zm[idx] = 0.0;
+                }
+                if iz + 1 >= nz_u || volume_fraction[idx + nx_u * ny_u] <= 0.0 {
+                    face_link_zp[idx] = 0.0;
+                } else {
+                    let sym = face_link_zp[idx].min(face_link_zm[idx + nx_u * ny_u]);
+                    face_link_zp[idx] = sym;
+                    face_link_zm[idx + nx_u * ny_u] = sym;
+                }
+            }
+        }
+    }
+
     // ── Sparse demag correction (ΔN precomputation) ──
     let (demag_corr_target_idx, demag_corr_source_idx, demag_corr_tensor, demag_corr_stencil_size) =
         compute_sparse_demag_correction(

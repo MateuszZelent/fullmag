@@ -25,6 +25,29 @@ describe("MicroLab through the Fullmag API", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it("probes only an enabled same-origin loopback client for a device grant", async () => {
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(null, { status: 204, headers: { "x-api-contract-version": "1.0.0" } }));
+    const baseUrl = "http://127.0.0.1:3281";
+    vi.stubGlobal("window", { location: new URL(baseUrl) });
+    try {
+      const current = new ControlRoomApi({ baseUrl, fetchImpl });
+      const foreign = new ControlRoomApi({ baseUrl: "http://127.0.0.1:3282", fetchImpl, allowLocalAuthoringPin: true });
+      await expect(foreign.microLab.deviceLogin()).resolves.toBeNull();
+      microLabModule.setEnabled(false);
+      await expect(current.microLab.deviceLogin()).rejects.toMatchObject({ status: 403 });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      microLabModule.setEnabled(true);
+      await expect(current.microLab.deviceLogin()).resolves.toBeNull();
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      const [, init] = fetchImpl.mock.calls[0]!;
+      expect(init?.method).toBe("POST");
+      expect(await new Response(init?.body).json()).toEqual({ device_login: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps Fullmag auth separate and sends only the handle after login", async () => {
     const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
       const result = init?.method === "POST"
@@ -116,4 +139,145 @@ it("sends a queue command and a binary read through the local handle without exp
     microLabModule.setEnabled(false);
     await expect(api.microLab.queue(handle,{operation:"catalog"})).rejects.toMatchObject({status:403});
   } finally { microLabModule.setEnabled(false); }
+});
+
+it("supports device status, remember_on_host sign-in, explicit device resume, and signed-out forget_host cleanup", async () => {
+  microLabModule.setEnabled(true);
+  const baseUrl = "http://127.0.0.1:3241";
+  vi.stubGlobal("window", { location: new URL(baseUrl) });
+  try {
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(url);
+      const headers = { "x-api-contract-version": "1.0.0" };
+      if (target.endsWith("/v2/platform/microlab/device")) {
+        return Response.json(
+          { available: true, host_token_saved: true, can_resume: true },
+          { headers },
+        );
+      }
+      if (init?.method === "DELETE") {
+        return new Response(null, { status: 204, headers });
+      }
+      return Response.json(
+        { ...identity, session_handle: handle, host_token_saved: true },
+        { headers },
+      );
+    });
+    const api = new ControlRoomApi({ baseUrl, fetchImpl });
+
+    expect(await api.microLab.device()).toEqual({
+      available: true,
+      host_token_saved: true,
+      can_resume: true,
+    });
+
+    const signedIn = await api.microLab.signIn(cliToken, { rememberOnHost: true });
+    expect(signedIn.host_token_saved).toBe(true);
+    expect(await new Response(fetchImpl.mock.calls[1]![1]?.body).json()).toEqual({
+      cli_token: cliToken,
+      remember_on_host: true,
+    });
+
+    await api.microLab.deviceLogin({ explicit: true });
+    expect(await new Response(fetchImpl.mock.calls[2]![1]?.body).json()).toEqual({
+      device_login: true,
+      explicit: true,
+    });
+
+    await api.microLab.signOut(null, { forgetHost: true });
+    const [deleteUrl, deleteInit] = fetchImpl.mock.calls[3]!;
+    expect(String(deleteUrl)).toBe(`${baseUrl}/v2/platform/microlab/session?forget_host=true`);
+    expect(new Headers(deleteInit?.headers).has("x-fullmag-microlab-session")).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+    microLabModule.setEnabled(false);
+  }
+});
+
+it("manages parallel headless sweep pools with strict opt-in and GPU partition fail-closed enforcement", async () => {
+  microLabModule.setEnabled(true);
+  try {
+    const headers = { "x-api-contract-version": "1.0.0" };
+    const poolDetail = {
+      pool_id: "pool-01",
+      name: "B_ext Eigenmodes",
+      status: "running" as const,
+      project_id: 4,
+      partition: "proxima" as const,
+      requested_device: "gpu" as const,
+      max_workers: 4,
+      num_cpus: 8,
+      memory_gb: 32,
+      time_limit: "02:00:00",
+      total_tasks: 2,
+      completed_tasks: 1,
+      running_tasks: 1,
+      failed_tasks: 0,
+      queued_tasks: 0,
+      output_directory: "/user-data/pools/pool-01",
+      workers: [{ slot: 0, task_id: 501, status: "running", current_shard_id: "b_01" }],
+      shards: [
+        { shard_id: "b_00", label: "B=0.10 T", status: "completed" as const, attempts: 1, output_files: [] },
+        { shard_id: "b_01", label: "B=0.20 T", status: "running" as const, attempts: 1, output_files: [] },
+      ],
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_005_000,
+    };
+
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(url);
+      expect(new Headers(init?.headers).get("x-fullmag-microlab-session")).toBe(handle);
+      if (target.endsWith("/v2/platform/microlab/pools") && init?.method === "GET") {
+        return Response.json({ pools: [poolDetail] }, { headers });
+      }
+      return Response.json(poolDetail, { status: init?.method === "POST" && target.endsWith("/pools") ? 201 : 200, headers });
+    });
+    const api = new ControlRoomApi({ baseUrl: "http://localhost:3217", fetchImpl });
+
+    // Fail-closed before network if requested_device === "gpu" on CPU-only partition
+    await expect(
+      api.microLab.createPool(handle, {
+        name: "Invalid GPU on CPU",
+        project_id: 4,
+        partition: "proxima-cpu",
+        max_workers: 2,
+        num_cpus: 4,
+        memory_gb: 16,
+        time_limit: "01:00:00",
+        requested_device: "gpu",
+        tasks: [{ shard_id: "s0", label: "s0", script_source: "print(1)" }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "microlab_gpu_partition_required" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    const created = await api.microLab.createPool(handle, {
+      name: "B_ext Eigenmodes",
+      project_id: 4,
+      partition: "proxima",
+      max_workers: 4,
+      num_cpus: 8,
+      memory_gb: 32,
+      time_limit: "02:00:00",
+      requested_device: "gpu",
+      tasks: [{ shard_id: "b_00", label: "B=0.10 T", script_source: "print(1)" }],
+    });
+    expect(created.pool_id).toBe("pool-01");
+
+    const listed = await api.microLab.listPools(handle);
+    expect(listed.pools).toHaveLength(1);
+
+    const detail = await api.microLab.getPool(handle, "pool-01");
+    expect(detail.shards).toHaveLength(2);
+
+    const controlled = await api.microLab.controlPool(handle, "pool-01", "pause");
+    expect(controlled.pool_id).toBe("pool-01");
+    expect(String(fetchImpl.mock.calls[3]?.[0])).toBe(
+      "http://localhost:3217/v2/platform/microlab/pools/pool-01/control",
+    );
+
+    microLabModule.setEnabled(false);
+    await expect(api.microLab.listPools(handle)).rejects.toMatchObject({ status: 403 });
+  } finally {
+    microLabModule.setEnabled(false);
+  }
 });

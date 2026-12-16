@@ -142,26 +142,29 @@ export class RefcountedNetworkRegistry {
       const inspectRes = await this.dockerExec(["network", "inspect", networkName]);
       const liveContainers = new Set();
 
-      if (inspectRes.exitCode === 0) {
+      // A timeout, unavailable daemon or partial JSON says nothing about an
+      // active runner. Only remove owners after Docker confirms their absence.
+      if (inspectRes.exitCode !== 0) {
+        const error = String(inspectRes.stderr ?? "").trim();
+        if (error !== `Error response from daemon: network ${networkName} not found` &&
+            error !== `Error: No such network: ${networkName}`) continue;
+      } else {
         try {
-          const parsed = JSON.parse(inspectRes.stdout || "[]");
+          const parsed = JSON.parse(inspectRes.stdout);
           const entries = Array.isArray(parsed) ? parsed : [parsed];
-          for (const netObj of entries) {
-            const containersObj = netObj && typeof netObj === "object" ? netObj.Containers : null;
-            if (containersObj && typeof containersObj === "object") {
-              for (const info of Object.values(containersObj)) {
-                const rawName = typeof info?.Name === "string" ? info.Name.replace(/^\/+/, "").trim() : "";
-                if (rawName) {
-                  liveContainers.add(rawName);
-                }
-              }
-            }
-          }
+          const network = entries[0];
+          if (entries.length !== 1 || (network?.Name !== undefined && network.Name !== networkName)) continue;
+          const members = network?.Containers;
+          if (!members || typeof members !== "object" || Array.isArray(members)) continue;
+          const names = Object.values(members).map((info) =>
+            typeof info?.Name === "string" ? info.Name.replace(/^\/+/, "").trim() : "",
+          );
+          if (names.some((name) => !SAFE_CONTAINER_NAME_RE.test(name))) continue;
+          for (const name of names) liveContainers.add(name);
         } catch {
-          // Malformed inspect output treats liveContainers as empty (fail-closed prune of unverified state).
+          continue;
         }
       }
-
       const matchingPairs = Array.from(this.#attachments.entries()).filter(
         ([, rec]) => rec.networkName === networkName,
       );

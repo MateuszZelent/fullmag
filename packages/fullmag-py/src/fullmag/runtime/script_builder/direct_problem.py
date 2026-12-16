@@ -1065,7 +1065,10 @@ def _build_magnetization(
 
 
 def _build_material_parameter_field(raw: Mapping[str, object]) -> object:
-    from fullmag.model.field_function import compile_field_function
+    from fullmag.model.field_function import (
+        compile_field_function,
+        compile_vector_field_function,
+    )
     from fullmag.model.structure import MaterialParameterField
 
     kind = str(raw.get("kind") or "constant")
@@ -1112,6 +1115,25 @@ def _build_material_parameter_field(raw: Mapping[str, object]) -> object:
         compile_field_function(fn_ir)
         payload: dict[str, object] = {
             "kind": "function",
+            "function": copy.deepcopy(dict(fn_ir)),
+            "frame": str(raw.get("frame") or "object"),
+        }
+        if isinstance(raw.get("unit"), str) and raw["unit"]:
+            payload["unit"] = str(raw["unit"])
+        return MaterialParameterField(payload)
+    if kind == "surface_normal":
+        return MaterialParameterField.surface_normal(
+            polarity=str(raw.get("polarity") or "outward"),
+            source=str(raw.get("source") or "auto"),
+            unit=str(raw["unit"]) if isinstance(raw.get("unit"), str) else None,
+        )
+    if kind == "vector_function":
+        fn_ir = raw.get("function")
+        if not isinstance(fn_ir, Mapping):
+            raise ValueError("vector_function material parameter field requires function IR")
+        compile_vector_field_function(fn_ir)
+        payload = {
+            "kind": "vector_function",
             "function": copy.deepcopy(dict(fn_ir)),
             "frame": str(raw.get("frame") or "object"),
         }
@@ -4359,6 +4381,7 @@ def materialize_loaded_problem(
     )
     from .domains.geometry_materials import (
         _is_object_alpha_function,
+        _is_object_anisotropy_axis_field,
         _physics_stack_cubic_params,
         _physics_stack_uniaxial_params,
         _resolve_geometry_dmi_selection,
@@ -4690,9 +4713,15 @@ def materialize_loaded_problem(
             dmi_val = dmi_selection["dind"]
             if dmi_val is not None:
                 handle.Dind = float(dmi_val)  # type: ignore[arg-type]
-                dmi_normal = dmi_selection["dmi_interface_normal"]
-                if dmi_normal is not None:
-                    handle.dmi_interface_normal = tuple(dmi_normal)  # type: ignore[arg-type]
+                dmi_normal_field = dmi_selection.get("dmi_interface_normal_field")
+                if isinstance(dmi_normal_field, Mapping):
+                    handle.dmi_interface_normal = _build_material_parameter_field(  # type: ignore[assignment]
+                        dmi_normal_field
+                    )
+                else:
+                    dmi_normal = dmi_selection["dmi_interface_normal"]
+                    if dmi_normal is not None:
+                        handle.dmi_interface_normal = tuple(dmi_normal)  # type: ignore[arg-type]
             bulk_dmi_val = dmi_selection["dbulk"]
             if bulk_dmi_val is not None:
                 handle.Dbulk = float(bulk_dmi_val)  # type: ignore[arg-type]
@@ -4701,7 +4730,11 @@ def materialize_loaded_problem(
                 handle.Ku1 = uniaxial["ku1"]
                 if uniaxial["ku2"] != 0.0:
                     handle.Ku2 = uniaxial["ku2"]
-                handle.anisU = tuple(uniaxial["axis"])
+                axis_field = uniaxial.get("axis_field")
+                if isinstance(axis_field, Mapping):
+                    handle.anisU = _build_material_parameter_field(axis_field)  # type: ignore[assignment]
+                else:
+                    handle.anisU = tuple(uniaxial["axis"])
             cubic = _physics_stack_cubic_params(normalized_stack)
             if cubic is not None:
                 handle.Kc1 = cubic["kc1"]
@@ -4863,6 +4896,9 @@ def materialize_loaded_problem(
                 )
                 if _is_object_alpha_function(dict(field_entry), magnet_name=obj_name):
                     handle.alpha = field_val
+                    continue
+                if _is_object_anisotropy_axis_field(dict(field_entry), magnet_name=obj_name):
+                    handle.anisU = field_val
                     continue
                 target_region = None
                 if field_entry.get("region_id"):

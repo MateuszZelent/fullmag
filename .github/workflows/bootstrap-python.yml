@@ -131,6 +131,11 @@ jobs:
       - name: Verify canonical source snapshot identity
         run: python -m pytest -q scripts/test_capture_source_snapshot_identity.py
 
+      - name: Check local MicroLab enrollment and DEV frontend recovery
+        run: |
+          python -B -m unittest discover -s scripts -p 'test_microlab_device.py'
+          python -B -m unittest discover -s scripts -p 'test_docker_volume_frontend_recovery.py'
+
       - name: Verify managed Make native contract ordering
         run: python -B -m pytest -q scripts/test_backend_dev_build_policy.py
 

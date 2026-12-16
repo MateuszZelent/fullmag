@@ -30,6 +30,9 @@ struct DmiRuntimeState {
     bool rotated_interfacial_enabled = false;
     double rotated_interfacial_D = 0.0;
     std::array<double, 3> interface_normal{0.0, 0.0, 1.0};
+    std::vector<double> interface_normal_x_field;
+    std::vector<double> interface_normal_y_field;
+    std::vector<double> interface_normal_z_field;
     bool bulk_enabled = false;
     double bulk_D = 0.0;
     std::vector<double> h_interfacial_xyz;
@@ -52,6 +55,20 @@ void initialize_rotated_dmi_plan_fields(
     Context &ctx,
     int has_rotated_interfacial_dmi,
     double rotated_interfacial_dmi_constant);
+
+/*
+ * Install or clear a per-node curvilinear interface normal field for
+ * conventional interfacial DMI. Passing all null pointers with len == 0 clears
+ * the spatial field and restores the uniform plan normal. When len > 0, len
+ * must match ctx.mesh.n_nodes and every vector must be finite with norm > 1e-8.
+ */
+bool set_dmi_interface_normal_field(
+    Context &ctx,
+    const double *nx,
+    const double *ny,
+    const double *nz,
+    uint64_t len,
+    std::string &error);
 
 /*
  * Release DMI element-loop scratch stored in the DMI runtime state.

@@ -1,375 +1,155 @@
 "use client";
 
-import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
-import { ExternalLink, FolderDown, Monitor, Play } from "lucide-react";
-import { localCopyAvailable, selectCopyFolder } from "@/kernel/resources/microLabCopy";
-import type { Enqueue, MicroLabQueue } from "@/kernel/resources/microLabQueue";
+import { useState, useSyncExternalStore } from "react";
+import { Check, CircuitBoard, RefreshCw, Server } from "lucide-react";
+
+import type { MicroLabWorkspaceResource } from "@/kernel/api/apiTypes";
+import { remoteBackends } from "@/kernel/remote/remoteBackends";
+import type { MicroLabQueue } from "@/kernel/resources/microLabQueue";
+import { useMicroLabWorkspace, type MicroLabClient } from "@/kernel/resources/useMicroLabSession";
 import { Button } from "@/shared/ui/Button";
-import { Input } from "@/shared/ui/Input";
-import { Textarea } from "@/shared/ui/Textarea";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 
-type Props = { queue: MicroLabQueue; refresh: () => Promise<void> };
+import { MicroLabAccountPanel } from "./MicroLabAccountSettings";
+import { activity, type Workload } from "./microLabActivity";
+import { JobTimeline } from "./MicroLabJobDetails";
+import { MicroLabJobs } from "./MicroLabJobs";
+import { MicroLabLaunchForm } from "./MicroLabLaunchForm";
+import type { Mode } from "./microLabPreferences";
 
-type Partition = NonNullable<Enqueue["partition"]>;
-const partitionLabels: Record<Partition, string> = {
-  "proxima": "Proxima · 1 × H100",
-  "proxima-cpu": "Proxima CPU",
-  "standard": "Standard CPU",
-};
-
-// The browser exposes this capability for the document's lifetime.
-const subscribeToFolderSupport = () => () => {};
-const noFolderAccess = () => false;
-
-function validScripts(paths: string[]) {
-  return (
-    paths.length > 0 &&
-    paths.length <= 100 &&
-    paths.every(
-      (path) =>
-        path.endsWith(".py") &&
-        path.length <= 460 &&
-        path.split("/").every((part) => /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}$/.test(part)),
-    )
-  );
-}
-
-export function MicroLabQueuePanel({ queue, refresh }: Props) {
-  const { catalog, pending, status, copying } = useSyncExternalStore(
-    queue.subscribe,
-    queue.snapshot,
-    queue.snapshot,
-  );
-  const { canCopy, folder, setFolder, pickerError, pick } = useCopyFolder(queue);
-  const [mode, setMode] = useState<Enqueue["mode"]>("remote-controlled");
-  const [project, setProject] = useState("");
-  const [selection, setSelection] = useState<Partition | null>(null);
-  const partitions: Partition[] = catalog?.partitions ?? ["proxima"];
-  const partition = selection ?? partitions[0];
-  const [scripts, setScripts] = useState("");
-  const retry = useRef<{ fingerprint: string; id: string } | null>(null);
-  useEffect(() => {
-    void queue.refresh();
-  }, [queue]);
-  const remote = mode === "remote-controlled";
-  const paths = remote
-    ? []
-    : scripts
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
-  const projectId = project || (catalog?.projects.length === 1 ? String(catalog.projects[0]!.id) : "");
-  const valid =
-    validPartition(partition, partitions) &&
-    Boolean(catalog?.projects.some((p) => String(p.id) === projectId)) && (remote || validScripts(paths));
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!valid || pending) return;
-    const fields = new FormData(event.currentTarget);
-    const command = {
-      operation: "enqueue" as const,
-      mode,
-      project_id: Number(projectId),
-      ...(catalog?.partitions ? { partition } : {}),
-      scripts: paths,
-      name: String(fields.get("name")),
-      num_cpus: Number(fields.get("num_cpus")),
-      memory_gb: Number(fields.get("memory_gb")),
-      time_limit: String(fields.get("time_limit")),
-    };
-    const fingerprint = JSON.stringify(command);
-    if (retry.current?.fingerprint !== fingerprint) retry.current = { fingerprint, id: crypto.randomUUID() };
-    if (await queue.enqueue({ ...command, request_id: retry.current.id }, remote ? folder : null)) {
-      retry.current = null;
-      void refresh();
-      void queue.refresh();
-    }
-  }
-  if (!catalog) return status ? <p role="status">{status}</p> : null;
-  const recent = catalog.workers;
-  return (
-    <section className="fm-start-section fm-start-microlab" aria-label="Fullmag queue">
-      {catalog.enabled && partitions.length > 0 ? (
-        <form className="fm-queue-form" onSubmit={submit}>
-          <LaunchMode remote={remote} projectId={projectId} setMode={setMode}
-            partition={catalog.partitions && validPartition(partition, partitions) ? partition : undefined} />
-          <label>
-            PCSS partition
-            <Select value={validPartition(partition, partitions) ? partition : ""}
-              onValueChange={(value) => {
-                const next = partitions.find((item) => item === value);
-                if (next) setSelection(next);
-              }}>
-              <SelectTrigger aria-label="PCSS partition">
-                <SelectValue placeholder="Choose an available partition" />
-              </SelectTrigger>
-              <SelectContent>
-                {partitions.map((item) => (
-                  <SelectItem key={item} value={item}>{partitionLabels[item]}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </label>
-          <div className="fm-queue-fields">
-            <label>
-              Project
-              <Select value={projectId} onValueChange={setProject}>
-                <SelectTrigger aria-label="Project">
-                  <SelectValue placeholder="Choose a project" />
-                </SelectTrigger>
-                <SelectContent>
-                  {catalog.projects.map((p) => (
-                    <SelectItem key={p.id} value={String(p.id)}>
-                      {p.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </label>
-            <label>
-              Name
-              <Input name="name" defaultValue="Fullmag" required maxLength={100} />
-            </label>
-            <label>
-              CPUs
-              <Input name="num_cpus" type="number" defaultValue={5} min={remote ? 4 : 1} max={32} required />
-            </label>
-            <label>
-              RAM (GB)
-              <Input name="memory_gb" type="number" defaultValue={24} min={1} required />
-            </label>
-            <label>
-              Time limit
-              <Input
-                name="time_limit"
-                defaultValue="01:00:00"
-                required
-                pattern="[0-9]{2,3}:[0-5][0-9]:[0-5][0-9]"
-              />
-            </label>
-          </div>
-          {remote ? (
-            <CopyChoice
-              folder={folder}
-              canCopy={canCopy}
-              clear={() => setFolder(null)}
-              choose={() => pick()}
-            />
-          ) : (
-            <label>
-              Scripts under workspace/scratch/fullmag_scratch · {paths.length}/100
-              <Textarea
-                value={scripts}
-                onChange={(event) => setScripts(event.target.value)}
-                required
-                rows={4}
-                placeholder={"experiment.py\nseries/run_02.py"}
-              />
-            </label>
-          )}
-          <SubmitJob remote={remote} valid={valid} pending={pending} />
-        </form>
-      ) : (
-        <p className="fm-start-list-empty">
-          The PCSS queue is waiting for a verified Fullmag release with Remote support.
-        </p>
-      )}
-      <QueueMessages pickerError={pickerError} status={status} copying={copying} />
-      <RemoteWorkers queue={queue} recent={recent} canCopy={canCopy} pick={pick} />
-    </section>
-  );
-}
-
-function RemoteWorkers({
-  queue,
-  recent,
-  canCopy,
-  pick,
-}: {
-  queue: MicroLabQueue;
-  recent: NonNullable<ReturnType<MicroLabQueue["snapshot"]>["catalog"]>["workers"];
-  canCopy: boolean;
-  pick: (id: number) => Promise<void>;
-}) {
-  return (
-    <>
-      {" "}
-      {recent.length > 0 && (
-        <>
-          <h2 className="fm-start-section__title">Remote sessions</h2>
-          <ul className="fm-queue-workers">
-            {recent.map((worker) => (
-              <li className="fm-start-microlab__row" key={worker.id}>
-                <strong>
-                  {worker.name} · #{worker.id}
-                </strong>
-                <span>{worker.status}</span>
-                <div className="fm-queue-actions">
-                  {["RUNNING", "PENDING", "CONFIGURING", "WAITING", "ASSIGNED", "SUBMITTED"].includes(
-                    worker.status,
-                  ) && (
-                    <Button size="sm" onClick={() => queue.attach(worker.id, null)} type="button">
-                      {worker.status === "RUNNING" ? "Open Remote" : "Open when ready"}
-                    </Button>
-                  )}
-                  {canCopy && (
-                    <Button size="sm" onClick={() => void pick(worker.id)} type="button">
-                      Copy or resume…
-                    </Button>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </>
-  );
-}
-
-function CopyChoice({
-  folder,
-  canCopy,
-  clear,
-  choose,
-}: {
-  folder: FileSystemDirectoryHandle | null;
-  canCopy: boolean;
-  clear: () => void;
-  choose: () => Promise<void>;
-}) {
-  return (
-    <>
-      <div className="fm-queue-actions">
-        <span>Results</span>
-        <Button type="button" size="sm" aria-pressed={!folder} onClick={() => clear()}>
-          PCSS only
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          aria-pressed={!!folder}
-          disabled={!canCopy}
-          onClick={() => void choose()}
-        >
-          <FolderDown size={14} aria-hidden="true" />{" "}
-          {folder ? "PCSS + " + folder.name : "PCSS + local folder…"}
-        </Button>
+export function MicroLabRemoteLauncher({ client, onBackground }: { client: MicroLabClient; onBackground: () => void }) {
+  const { account, pending, queue, workspace, refresh, error } = useMicroLabWorkspace(client);
+  if (!account || !queue) {
+    return (
+      <div className="fm-ml-login">
+        {pending === "check" ? <p role="status">Checking MicroLab access…</p> : <MicroLabAccountPanel client={client} />}
       </div>
-      <p>
-        {!canCopy
-          ? "Automatic copies require a browser with local folder access, such as Chrome or Edge on localhost."
-          : folder
-            ? "Keep Fullmag signed in. Completed results in the worker output folder are copied automatically. Select the same folder to resume."
-            : "Results stay in this project’s scratch space. You can enable local copies later."}
-      </p>
-    </>
-  );
-}
-
-function validPartition(value: Partition | undefined, options: Partition[]): value is Partition {
-  return value !== undefined && options.includes(value);
-}
-
-function LaunchMode({
-  remote,
-  projectId,
-  partition,
-  setMode,
-}: {
-  remote: boolean;
-  projectId: string;
-  partition: Partition | undefined;
-  setMode: (mode: Enqueue["mode"]) => void;
-}) {
-  const webUi = new URL("https://amucontainers.orion.zfns.eu.org/dashboard/jobs/create");
-  webUi.searchParams.set("template", "fullmag.template");
-  if (projectId) webUi.searchParams.set("project", projectId);
-  if (partition) webUi.searchParams.set("partition", partition);
-  return (
-    <>
-      {" "}
-      <div className="fm-queue-actions">
-        <Button
-          type="button"
-          aria-pressed={remote}
-          onClick={() => setMode("remote-controlled")}
-          variant={remote ? "primary" : "secondary"}
-        >
-          <Monitor aria-hidden="true" size={15} /> Remote session
-        </Button>
-        <Button
-          type="button"
-          aria-pressed={!remote}
-          onClick={() => setMode("headless")}
-          variant={!remote ? "primary" : "secondary"}
-        >
-          <Play aria-hidden="true" size={15} /> Headless tasks
-        </Button>
-        <a className="fm-start-link" href={webUi.href} target="_blank" rel="noopener noreferrer">
-          WebUI on PCSS <ExternalLink size={14} aria-hidden="true" />
-        </a>
-      </div>
-      <p>
-        {remote
-          ? "A Remote tab will open here when the session is ready. Stop the worker in MicroLab to release it early."
-          : "One Python script per task. The allocation ends with the calculation, even when the script requests Wait for Compute."}
-      </p>
-    </>
-  );
-}
-
-function useCopyFolder(queue: MicroLabQueue) {
-  const canCopy = useSyncExternalStore(subscribeToFolderSupport, localCopyAvailable, noFolderAccess);
-  const [folder, setFolder] = useState<FileSystemDirectoryHandle | null>(null);
-  const [pickerError, setPickerError] = useState(false);
-  async function pick(taskId?: number) {
-    try {
-      const chosen = await selectCopyFolder();
-      if (taskId) queue.attach(taskId, chosen, true);
-      else setFolder(chosen);
-      setPickerError(false);
-    } catch (error) {
-      if ((error as Error).name !== "AbortError") setPickerError(true);
-    }
+    );
   }
-  return { canCopy, folder, setFolder, pickerError, pick };
-}
-
-function QueueMessages({
-  pickerError,
-  status,
-  copying,
-}: {
-  pickerError: boolean;
-  status: string | null;
-  copying: string | null;
-}) {
   return (
-    <>
-      {" "}
-      {pickerError && <p role="alert">Folder access was denied. Select a writable local folder.</p>}
-      {status && (
-        <p className="fm-queue-status" role="status">
-          {status}
-        </p>
-      )}
-      {copying && (
-        <p className="fm-queue-status" role="status">
-          {copying}
-        </p>
-      )}
-    </>
-  );
-}
-
-function SubmitJob({ remote, valid, pending }: { remote: boolean; valid: boolean; pending: boolean }) {
-  return (
-    <div>
-      <Button variant="primary" type="submit" disabled={!valid || pending}>
-        {pending ? "Submitting…" : remote ? "Queue Remote session" : "Queue tasks"}
-      </Button>
+    <div className="fm-ml">
+      {error && <p className="fm-ml-note" role="alert">{error}</p>}
+      <Panel key={account.user_id} user={account.user_id} queue={queue} workspace={workspace}
+        refresh={refresh} busy={pending === "workspace"} onBackground={onBackground} />
     </div>
+  );
+}
+
+function Panel({ queue, user, workspace, refresh, busy, onBackground }: {
+  queue: MicroLabQueue;
+  user: number;
+  workspace?: MicroLabWorkspaceResource;
+  refresh: () => Promise<void>;
+  busy: boolean;
+  onBackground: () => void;
+}) {
+  const { catalog, status, pending, waiting, copying } = useSyncExternalStore(queue.subscribe, queue.snapshot, queue.snapshot);
+  const [target, setTarget] = useState(() => remoteBackends.getSnapshot().launchTarget ?? waiting.at(-1));
+  const [submitted, setSubmitted] = useState(false);
+  const [mode, setMode] = useState<Mode>(target === "headless" ? "headless" : "remote-controlled");
+  const { active, history } = activity(workspace, catalog);
+  const ended = typeof target === "number" && history.find(row => row.kind === "Remote" && row.id === target);
+  const focus = typeof target === "number" && waiting.includes(target) ? target : null;
+  const job = active.find(row => row.kind === "Remote" && row.id === focus);
+  function open(id: number) {
+    setTarget(id);
+    if (!waiting.includes(id)) void queue.attach(id, null);
+  }
+  return (
+    <div className="fm-ml-split">
+      <div className="fm-ml-config">
+        {ended ? (
+          <section className="fm-ml-ended">
+            <h2>Remote #{ended.id} · {ended.status}</h2>
+            <MicroLabJobs jobs={[ended]} queue={queue} waiting={waiting} view={open} compact empty={null} />
+            <Button type="button" onClick={() => setTarget(undefined)}>New request</Button>
+          </section>
+        ) : focus ? (
+          <Waiting job={job} id={focus} onBackground={onBackground} newRequest={() => setTarget(undefined)} />
+        ) : !catalog ? (
+          <p className="fm-ml-note" role="status">{status || "Loading projects and partitions…"}</p>
+        ) : catalog.enabled && catalog.partitions?.length !== 0 ? (
+          <MicroLabLaunchForm queue={queue} catalog={catalog} user={user} mode={mode} onMode={setMode}
+            pending={pending} submitted={id => { setSubmitted(true); setTarget(id); void refresh(); }} />
+        ) : (
+          <p className="fm-ml-note">A verified Fullmag release is required to queue jobs on PCSS.</p>
+        )}
+        {status && (catalog || focus) && (submitted || !status.startsWith("Queued ")) && !status.startsWith("Queued Remote #") && !status.endsWith("Waiting for the connection…") &&
+          <p className="fm-ml-note" role="status">{status}</p>}
+        {copying && <p className="fm-ml-note" role="status">{copying}</p>}
+      </div>
+      <section className="fm-ml-aside" aria-label="My queue">
+        <div className="fm-ml-aside__head">
+          <h2>My queue <span>{active.length || (workspace?.tasks_available ? 0 : "–")}</span></h2>
+          <Button type="button" size="icon" variant="ghost" aria-label="Refresh jobs" title="Refresh jobs"
+            disabled={busy} onClick={() => void refresh()}>
+            <RefreshCw size={15} aria-hidden="true" />
+          </Button>
+        </div>
+        <MicroLabJobs jobs={active} queue={queue} waiting={waiting} view={open} compact
+          empty={workspace?.tasks_available ? "No active Fullmag jobs." : !workspace && busy ? "Loading your jobs…" : null} />
+        {workspace?.tasks_available === false && <p className="fm-ml-note">No task data reported by MicroLab.</p>}
+        {history.length > 0 && (
+          <details className="fm-ml-history">
+            <summary>Recent activity ({history.length})</summary>
+            <MicroLabJobs jobs={history} queue={queue} waiting={waiting} view={open} compact empty={null} />
+          </details>
+        )}
+        <p className="fm-ml-footnote">{mode === "headless" && !focus
+          ? "Each task ends with its calculation. No interactive tab is required."
+          : "Closing Fullmag keeps your session running. Stop it in MicroLab to release resources early."}</p>
+      </section>
+    </div>
+  );
+}
+
+function Waiting({ id, job, onBackground, newRequest }: {
+  id: number;
+  job?: Workload;
+  onBackground: () => void;
+  newRequest: () => void;
+}) {
+  const connecting = job?.phase === "Running";
+  const starting = job?.phase === "Starting";
+  const paused = job?.phase === "Paused";
+  const step = connecting ? 2 : starting ? 1 : 0;
+  return (
+    <section className="fm-ml-wait" aria-label="Remote session status">
+      <div className="fm-ml-illustration" aria-hidden="true">
+        <svg viewBox="0 0 300 102" fill="none" stroke="currentColor" strokeWidth="1.5">
+          <path opacity=".36" d="M12 48h60l15-15h37M24 64h52l14 14h35M288 48h-60l-15-15h-37M276 64h-52l-14 14h-35" />
+          <path className="fm-ml-pulse" strokeWidth="2.5" d="M12 48h60l15-15h37M176 78h34l14-14h52" />
+          {[0, 1, 2].map(n => (
+            <g key={n} transform={`translate(150 ${69 - 16 * n})`} strokeLinejoin="round">
+              <path className="fm-ml-board" d="M-39 0v9l39 16 39-16V0L0-16Z" />
+              <path d="M-39 0 0 16 39 0M0 16v9m8-8 9-4m3-1 3-1" />
+              <circle fill="currentColor" cx="-29" cy="8" r="1" />
+              <circle fill="currentColor" cx="-23" cy="10.5" r="1" />
+            </g>
+          ))}
+        </svg>
+        <CircuitBoard size={19} />
+      </div>
+      <div role="status" aria-atomic="true">
+        <h2>{job?.record?.next_retry_at ? "Retry scheduled" : paused ? "Session paused" : connecting ? "Connecting to Fullmag" : starting ? "Starting your session" : "Waiting for PCSS"}</h2>
+        <p>{job?.name ?? "Remote session"} · #{id}</p>
+        <p>{[job?.project, job?.resources, job?.slurm && `Slurm ${job.slurm}`].filter(Boolean).join(" · ")}</p>
+      </div>
+      {job && <JobTimeline job={job} />}
+      <ol>
+        {["Queued", "Starting", "Connecting"].map((stage, index) => (
+          <li key={stage} aria-current={index === step ? "step" : undefined} data-done={index < step}>
+            <span>{index < step ? <Check size={12} /> : index + 1}</span>{stage}
+          </li>
+        ))}
+      </ol>
+      <p>{paused ? "Check this job in MicroLab. Fullmag will keep watching it." :
+        "The Remote tab opens automatically when the server is ready. You can keep working here."}</p>
+      <div>
+        <Button type="button" variant="primary" onClick={onBackground}>Continue in background</Button>
+        <Button type="button" variant="ghost" onClick={newRequest}>
+          <Server size={14} aria-hidden="true" /> New request
+        </Button>
+      </div>
+    </section>
   );
 }

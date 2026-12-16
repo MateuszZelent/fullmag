@@ -150,10 +150,12 @@ pub const FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION: u32 = 1;
 pub const FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE: u32 = 0;
 pub const FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_HYPRE_KRYLOV: u32 = 1;
 pub const FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_DIRECT: u32 = 2;
+pub const FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_FP32_REFINED: u32 = 3;
 /// `fullmag_fem_gpu_demag_solver_strategy_v1` values.
 pub const FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO: u32 = 0;
 pub const FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG: u32 = 1;
 pub const FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS: u32 = 2;
+pub const FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS_FP32: u32 = 3;
 /// `fullmag_fem_gpu_demag_fallback_reason_v1` values.
 pub const FULLMAG_FEM_GPU_DEMAG_FALLBACK_NONE: u32 = 0;
 pub const FULLMAG_FEM_GPU_DEMAG_FALLBACK_CUDSS_UNAVAILABLE: u32 = 1;
@@ -4114,6 +4116,13 @@ extern "C" {
         stage_start_time_s: f64,
     ) -> i32;
     pub fn fullmag_fem_backend_invalidate_fsal(handle: *mut fullmag_fem_backend) -> i32;
+    pub fn fullmag_fem_backend_set_dmi_normal_field_v1(
+        handle: *mut fullmag_fem_backend,
+        nx: *const f64,
+        ny: *const f64,
+        nz: *const f64,
+        len: u64,
+    ) -> i32;
     pub fn fullmag_fem_backend_set_stage_oersted_callback_v1(
         handle: *mut fullmag_fem_backend,
         callback: *const fullmag_fem_stage_oersted_callback_v1,

@@ -142,7 +142,8 @@ describe("SlotPoolManager valid-slot-1..K lifecycle, frozen CLI flags, PROMOTING
             c.includes("scripts/worktree_lifecycle.py") &&
             c.includes("close") &&
             c.includes("--remove-worktree") &&
-            c.includes("--allow-unmerged"),
+            c.includes("--allow-unmerged") &&
+            c.includes("--remove-retired-control-volume"),
         ),
       );
       assert.equal(

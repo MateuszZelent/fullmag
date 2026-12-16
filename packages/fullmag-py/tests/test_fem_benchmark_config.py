@@ -8658,7 +8658,7 @@ def test_legacy_sparse_exchange_csr_upload_is_wired_before_gpu_exchange_plan_can
     assert "context_upload_mfem_exchange_to_gpu_state(" in context_source
     assert "ctx.gpu_state.device.legacy_exchange.uploaded" in exchange_source
     assert "ctx.gpu_state.device.exchange_legacy_sparse_uploaded" not in exchange_source
-    assert "gpu.mesh_metrics.lumped_mass" in demag_stage_source
+    assert "gpu.mesh_metrics.node_volumes" in demag_stage_source
     assert "gpu.mesh_metrics.lumped_mass" in anisotropy_field_source
     assert "gpu.mesh_metrics.inv_lumped_mass" in exchange_dispatch_source
     for source in (

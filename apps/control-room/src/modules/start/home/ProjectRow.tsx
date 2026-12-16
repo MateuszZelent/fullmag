@@ -10,6 +10,7 @@ import type { RecentEntry } from "../model/types";
 import { ProjectThumb } from "../ui/ProjectThumb";
 import { SolverBadge } from "../ui/SolverBadge";
 import { StatusPill } from "../ui/StatusPill";
+import { FilenameLabel } from "./filenameParts";
 import { rowDomId } from "./ProjectRow.model";
 
 export interface ProjectRowProps {
@@ -48,15 +49,15 @@ function ProjectRowImpl({
       <ProjectThumb size="row" src={entry.thumbnail} status={entry.status} />
       <span className="fm-start-row__main">
         <span className="fm-start-row__name">
-          <span className="fm-start-row__name-text">{entry.name}</span>
+          <FilenameLabel className="fm-start-row__name-text" value={entry.name} />
           {entry.mode === "read_only" ? (
             <Link2 aria-label="Read-only" className="fm-start-row__ro" size={12} />
           ) : null}
         </span>
         {/* Shortened in code rather than with direction: rtl, which reorders the
-            backslashes of a Windows path. The full path stays in the tooltip. */}
+            backslashes of a Windows path. The full path is shown in the inspector. */}
         <span className="fm-start-row__path" title={entry.path}>
-          {shortenPath(entry.path, 4)}
+          <FilenameLabel value={shortenPath(entry.path, 4)} />
         </span>
       </span>
       <SolverBadge solver={entry.solver} />

@@ -41,6 +41,8 @@ import type {
 
 import type { WorkerProtocolClient } from "./index.js";
 
+const CLEANUP_TIMEOUT_MS = 20_000;
+const CLEANUP_READ_TIMEOUT_MS = 3_000;
 const HOUR_MS = 60 * 60 * 1000;
 const CHECKOUT_CLAIM_TIMEOUT_MS = 8 * HOUR_MS;
 // Cold CUDA dependencies can take over nine hours before the launcher's two
@@ -81,7 +83,7 @@ export interface RepoSuiteExecutionResult {
 
 export interface BackendPythonExecResult {
   readonly exitCode: number;
-  readonly durationMs: number;
+  readonly durationMs: number | null;
   readonly stdout: string;
   readonly stderr: string;
   readonly targetConfirmedStopped?: boolean;
@@ -947,7 +949,8 @@ export class WorkerRunnerLoop {
             }
             return {
               exitCode: Number(evt.exit_code ?? 1),
-              durationMs: Math.max(1, Number(evt.duration_ms ?? 1)),
+              durationMs: typeof evt.duration_ms === "number" &&
+                Number.isSafeInteger(evt.duration_ms) && evt.duration_ms > 0 ? evt.duration_ms : null,
               stdout: typeof evt.stdout === "string" ? evt.stdout : "",
               stderr: typeof evt.stderr === "string" ? evt.stderr : "",
               targetConfirmedStopped:
@@ -1004,30 +1007,45 @@ export class WorkerRunnerLoop {
       // Unconditional cleanup runs even when the attempt aborted/timed out/failed.
       const cleanupFullmagEphemeralDir: AttemptExecutionContext["cleanupFullmagEphemeralDir"] =
         async (options) => {
-          const job = await this.options.client.requestProvision(assignment.attempt_id, {
-            worker_id: this.options.workerId,
-            checkout_id: options.checkoutId,
-            mode: "cleanup",
-            backend_container: options.backendContainer ?? null,
-            ephemeral_dir: options.ephemeralDir ?? null,
-            attached_network: options.attachedNetwork ?? null,
-            attached_container: options.attachedContainer ?? null,
-          });
-          const deadline = Date.now() + 20_000;
-          while (Date.now() < deadline) {
-            const state = await this.options.client.getProvisionJob(
-              assignment.attempt_id,
-              job.job_id,
-            );
-            if (state.status === "ready") {
-              return;
+          // Cleanup is independent of cancellation. Bound the HTTP calls themselves,
+          // including a status read interrupted by disconnection from the slot network.
+          const deadline = Date.now() + CLEANUP_TIMEOUT_MS;
+          const budget = AbortSignal.timeout(CLEANUP_TIMEOUT_MS);
+          try {
+            // A lost submission may already have taken effect. Never resubmit it.
+            const job = await this.options.client.requestProvision(assignment.attempt_id, {
+              worker_id: this.options.workerId,
+              checkout_id: options.checkoutId,
+              mode: "cleanup",
+              backend_container: options.backendContainer ?? null,
+              ephemeral_dir: options.ephemeralDir ?? null,
+              attached_network: options.attachedNetwork ?? null,
+              attached_container: options.attachedContainer ?? null,
+            }, budget);
+            while (!budget.aborted && Date.now() < deadline) {
+              const signal = AbortSignal.any([budget, AbortSignal.timeout(CLEANUP_READ_TIMEOUT_MS)]);
+              const state = await this.options.client.getProvisionJob(assignment.attempt_id, job.job_id, signal)
+                .catch((error: unknown) => {
+                  const disconnected = error instanceof TypeError &&
+                    (error.message === "fetch failed" || error.message === "terminated");
+                  if (signal.aborted || disconnected) return null;
+                  throw error;
+                });
+              if (state && state.job_id !== job.job_id) {
+                throw new Error("Nieprawidłowy identyfikator zadania czyszczenia.");
+              }
+              if (state?.status === "ready") return;
+              if (state?.status === "failed") {
+                throw new Error(state.error || "Czyszczenie katalogu izolowanego nie powiodło się.");
+              }
+              const remaining = deadline - Date.now();
+              if (budget.aborted || remaining <= 0) break;
+              await new Promise((r) => setTimeout(r, Math.min(250, remaining)));
             }
-            if (state.status === "failed") {
-              throw new Error(state.error || "Czyszczenie katalogu izolowanego nie powiodło się.");
-            }
-            await new Promise((r) => setTimeout(r, 250));
+          } catch (error) {
+            if (!budget.aborted) throw error;
           }
-          throw new Error("Przekroczono czas oczekiwania na czyszczenie katalogu izolowanego.");
+          throw new Error("Przekroczono czas oczekiwania na potwierdzenie zwolnienia zasobów.");
         };
 
       const ctx: AttemptExecutionContext = {

@@ -73,6 +73,8 @@ extern "C" {
 #define FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1 (UINT64_C(1) << 5)
 /* Cellwise FP64 spatial material fields & anisotropy axes (single-grid + multilayer) v1. */
 #define FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1 (UINT64_C(1) << 6)
+/* FP64 curvilinear Bond-Moriya interfacial DMI (uniform non-+z normal or per-cell d_i vector). */
+#define FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1 (UINT64_C(1) << 7)
 #define FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1 UINT32_C(1)
@@ -598,6 +600,41 @@ typedef struct {
     uint32_t reserved0;    /* Reserved; must be 0 */
 } fullmag_fdm_multilayer_thermal_desc_v1;
 
+#define FULLMAG_FDM_CURVILINEAR_DMI_ABI_V1 1u
+#define FULLMAG_FDM_MULTILAYER_CURVILINEAR_DMI_ABI_V1 1u
+
+/*
+ * Versioned FP64 curvilinear Bond-Moriya interfacial DMI extensions
+ * (single-grid & multilayer). Keeps frozen v2 descriptors unchanged.
+ * Callers must check FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1 before use.
+ */
+typedef struct {
+    uint32_t      abi_version;           /* FULLMAG_FDM_CURVILINEAR_DMI_ABI_V1 */
+    uint32_t      struct_size;           /* sizeof(fullmag_fdm_curvilinear_dmi_desc_v1) */
+    uint32_t      has_uniform_normal;    /* 1 => uniform_normal_xyz overrides +z */
+    uint32_t      reserved0;             /* must be 0 */
+    double        uniform_normal_xyz[3]; /* unit interface normal when has_uniform_normal != 0 */
+    const double *dmi_vector_xyz;        /* optional; 3 * cell_count interleaved [dx,dy,dz] [J/m^2] */
+    uint64_t      dmi_vector_len;        /* 0 or 3 * cell_count */
+} fullmag_fdm_curvilinear_dmi_desc_v1;
+
+typedef struct {
+    uint32_t      layer_index;
+    uint32_t      has_uniform_normal;    /* 1 => uniform_normal_xyz overrides +z */
+    uint64_t      cell_count;            /* must match layer native cell_count */
+    double        uniform_normal_xyz[3]; /* unit interface normal when has_uniform_normal != 0 */
+    const double *dmi_vector_xyz;        /* optional; 3 * cell_count interleaved [dx,dy,dz] [J/m^2] */
+    uint64_t      dmi_vector_len;        /* 0 or 3 * cell_count */
+} fullmag_fdm_layer_curvilinear_dmi_v1;
+
+typedef struct {
+    uint32_t                                    abi_version; /* FULLMAG_FDM_MULTILAYER_CURVILINEAR_DMI_ABI_V1 */
+    uint32_t                                    struct_size; /* sizeof(fullmag_fdm_multilayer_curvilinear_dmi_desc_v1) */
+    const fullmag_fdm_layer_curvilinear_dmi_v1 *layers;
+    uint32_t                                    entry_count;
+    uint32_t                                    reserved0;   /* must be 0 */
+} fullmag_fdm_multilayer_curvilinear_dmi_desc_v1;
+
 #if defined(__cplusplus)
 static_assert(sizeof(fullmag_fdm_spatial_material_fields_desc_v1) == 32,
               "spatial material fields v1 ABI size changed");
@@ -607,6 +644,12 @@ static_assert(sizeof(fullmag_fdm_multilayer_spatial_material_fields_desc_v1) == 
               "multilayer spatial material fields v1 ABI size changed");
 static_assert(sizeof(fullmag_fdm_multilayer_thermal_desc_v1) == 32,
               "multilayer thermal v1 ABI size changed");
+static_assert(sizeof(fullmag_fdm_curvilinear_dmi_desc_v1) == 56,
+              "curvilinear DMI v1 ABI size changed");
+static_assert(sizeof(fullmag_fdm_layer_curvilinear_dmi_v1) == 56,
+              "layer curvilinear DMI v1 ABI size changed");
+static_assert(sizeof(fullmag_fdm_multilayer_curvilinear_dmi_desc_v1) == 24,
+              "multilayer curvilinear DMI v1 ABI size changed");
 #endif
 
 typedef struct {
@@ -1636,6 +1679,23 @@ int fullmag_fdm_backend_set_spatial_material_fields_v1(
 int fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_multilayer_spatial_material_fields_desc_v1 *descriptor);
+
+/**
+ * Configure single-grid FP64 curvilinear Bond-Moriya interfacial DMI
+ * (uniform arbitrary interface normal and/or per-cell d_i vector field)
+ * before step 0. Rejects FP32 fail-closed.
+ */
+int fullmag_fdm_backend_set_curvilinear_dmi_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_curvilinear_dmi_desc_v1 *descriptor);
+
+/**
+ * Configure per-layer FP64 curvilinear Bond-Moriya interfacial DMI on a
+ * staged v2 multilayer handle before step 0. Rejects FP32 fail-closed.
+ */
+int fullmag_fdm_backend_set_multilayer_curvilinear_dmi_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_multilayer_curvilinear_dmi_desc_v1 *descriptor);
 
 /**
  * Configure Brown stochastic thermal sLLG (temperature and resolved seed) on a

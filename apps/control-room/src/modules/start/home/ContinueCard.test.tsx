@@ -54,6 +54,9 @@ describe("ContinueCard", () => {
     expect(html).toMatch(/<button[^>]*disabled[^>]*>[\s\S]*Restore checkpoint/);
     expect(html).toContain(REASON_PROJECT_CLOSED);
     expect(html).toContain('data-continue-status="project-closed"');
+    expect(html).toContain('data-disabled-reason=""');
+    expect(html).toContain('<progress');
+    expect(html).toContain('value="50"');
   });
 
   it("removes Resume entirely when this machine cannot resume", () => {

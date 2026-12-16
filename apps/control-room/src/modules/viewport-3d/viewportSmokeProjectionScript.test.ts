@@ -235,6 +235,8 @@ describe("viewport smoke projection round-trip", () => {
     expect(smokeScript).toContain("cameraSnapshotTolerance");
     expect(smokeScript).toContain("assertSmoothCameraWheelZoomPhase");
     expect(smokeScript).toContain("viewportFrameDelta < 2");
+    expect(smokeScript).toContain('viewportFrameReasons?.["frame-commit"]');
+    expect(smokeScript).not.toContain('readDiagnosticToken(raw, "frames")');
     expect(smokeScript).toContain("assertResponsiveCameraRightPanPhase");
     expect(smokeScript).toContain(
       "cameraPhaseHasBlockingLongAnimationFrames(phase)",

@@ -147,6 +147,93 @@
                     "minimum": 0
                   }
                 }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "operation",
+                  "job_id",
+                  "slurm_job_id"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "connect_session"
+                    ]
+                  },
+                  "job_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "slurm_job_id": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]{0,18}$"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "operation",
+                  "target",
+                  "id",
+                  "slurm_job_id"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "log"
+                    ]
+                  },
+                  "target": {
+                    "type": "string",
+                    "enum": [
+                      "session",
+                      "task"
+                    ]
+                  },
+                  "id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "slurm_job_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["operation", "task_id"],
+                "properties": {
+                  "operation": { "type": "string", "enum": ["cancel"] },
+                  "task_id": { "type": "integer", "minimum": 1 }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["operation", "job_id"],
+                "properties": {
+                  "operation": { "type": "string", "enum": ["cancel_job"] },
+                  "job_id": { "type": "integer", "minimum": 1 }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["operation", "task_id"],
+                "properties": {
+                  "operation": { "type": "string", "enum": ["details"] },
+                  "task_id": { "type": "integer", "minimum": 1 }
+                }
               }
             ]
           }
@@ -237,6 +324,120 @@
                           "proxima-cpu",
                           "standard"
                         ]
+                      }
+                    },
+                    "activity": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "mode",
+                          "name",
+                          "status",
+                          "project_id",
+                          "partition",
+                          "slurm_job_id",
+                          "created_at",
+                          "submitted_at",
+                          "started_at",
+                          "finished_at",
+                          "expires_at",
+                          "time_limit",
+                          "retry_count",
+                          "next_retry_at",
+                          "error_code",
+                          "exit_code"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "mode": {
+                            "type": "string",
+                            "enum": [
+                              "remote",
+                              "remote-controlled",
+                              "headless"
+                            ]
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "project_id": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "partition": {
+                            "type": "string"
+                          },
+                          "slurm_job_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "created_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "submitted_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "started_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "finished_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "expires_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "time_limit": {
+                            "type": "string"
+                          },
+                          "retry_count": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "next_retry_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "error_code": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "exit_code": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          }
+                        }
                       }
                     }
                   }
@@ -336,6 +537,125 @@
                         "null"
                       ]
                     }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "operation",
+                    "slurm_job_id",
+                    "base_url",
+                    "token"
+                  ],
+                  "properties": {
+                    "operation": {
+                      "type": "string",
+                      "enum": [
+                        "connect_session"
+                      ]
+                    },
+                    "slurm_job_id": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,18}$"
+                    },
+                    "base_url": {
+                      "type": "string"
+                    },
+                    "token": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "operation",
+                    "target",
+                    "id",
+                    "slurm_job_id",
+                    "diagnostic",
+                    "stdout",
+                    "stderr",
+                    "truncated"
+                  ],
+                  "properties": {
+                    "operation": {
+                      "type": "string",
+                      "enum": [
+                        "log"
+                      ]
+                    },
+                    "target": {
+                      "type": "string",
+                      "enum": [
+                        "session",
+                        "task"
+                      ]
+                    },
+                    "id": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "slurm_job_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "diagnostic": {
+                      "type": "string"
+                    },
+                    "stdout": {
+                      "type": "string"
+                    },
+                    "stderr": {
+                      "type": "string"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["operation", "cancelled", "status"],
+                  "properties": {
+                    "operation": { "type": "string", "enum": ["cancel"] },
+                    "cancelled": { "type": "boolean" },
+                    "status": { "type": "string" },
+                    "message": { "type": "string" }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["operation", "cancelled", "status"],
+                  "properties": {
+                    "operation": { "type": "string", "enum": ["cancel_job"] },
+                    "cancelled": { "type": "boolean" },
+                    "status": { "type": "string" },
+                    "message": { "type": "string" }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["operation", "task_id", "status"],
+                  "properties": {
+                    "operation": { "type": "string", "enum": ["details"] },
+                    "task_id": { "type": "integer", "minimum": 1 },
+                    "status": { "type": "string" },
+                    "state_reason": { "type": "string" },
+                    "exit_code": { "type": "integer" },
+                    "error_summary": { "type": "string" },
+                    "error_details": { "type": "string" },
+                    "stdout_tail": { "type": "string" },
+                    "stderr_tail": { "type": "string" },
+                    "started_at_ms": { "type": "integer", "format": "int64" },
+                    "ended_at_ms": { "type": "integer", "format": "int64" }
                   }
                 }
               ]

@@ -1265,6 +1265,26 @@ fn materialize_reference_problem(
                 plan.material.anisotropy_axis_field.clone(),
             )
         })
+        .and_then(|problem| {
+            problem.with_dmi_fields(
+                plan.dmi_interface_normal,
+                plan.material.dmi_vector_field.clone(),
+            )
+        })
+        .and_then(|problem| {
+            let cut_cell = plan.boundary_geometry.as_ref().map(|bg| {
+                fullmag_engine::DmiCutCellGeometry {
+                    volume_fraction: bg.volume_fraction.clone(),
+                    face_link_xp: bg.face_link_xp.clone(),
+                    face_link_xm: bg.face_link_xm.clone(),
+                    face_link_yp: bg.face_link_yp.clone(),
+                    face_link_ym: bg.face_link_ym.clone(),
+                    face_link_zp: bg.face_link_zp.clone(),
+                    face_link_zm: bg.face_link_zm.clone(),
+                }
+            });
+            problem.with_dmi_cut_cell_geometry(cut_cell)
+        })
         .and_then(|problem| problem.with_exchange_operator(exchange_operator))
         .map_err(|e| RunError {
             message: format!("Spatial fields: {}", e),

@@ -15,6 +15,7 @@
 #include "context.hpp"
 #include "adaptive_controller.cuh"
 #include "../interactions/regional_field_drive.cuh"
+#include "../interactions/dmi_bond_moriya.cuh"
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cmath>
@@ -1943,6 +1944,7 @@ __global__ void dmi_energy_blocks_kernel(
     double *block_out, uint64_t n, double coeff,
     int has_interfacial, int has_rotated_interfacial, int has_bulk,
     double D_int, double D_rotated_int, double D_bulk,
+    CurvilinearDmiDeviceParams curvilinear_dmi,
     int nx, int ny, int nz,
     int periodic_x, int periodic_y, int periodic_z,
     double inv_2dx, double inv_2dy, double inv_2dz,
@@ -1992,13 +1994,33 @@ __global__ void dmi_energy_blocks_kernel(
         (void)mxyP;
 
         if (has_interfacial) {
-            // Clamped central difference matches the exact face-based DMI energy
-            // functional from fullmag-engine (dmi.rs) and energy_density_fp64.cu.
-            double dmx_dx = (mxp - mxm) * inv_2dx;
-            double dmy_dy = (myyP - myym) * inv_2dy;
-            double dmz_dx = (mzp - mzm) * inv_2dx;
-            double dmz_dy = (mzyP - mzym) * inv_2dy;
-            energy += coeff * D_int * (mmz * (dmx_dx + dmy_dy) - mmx * dmz_dx - mmy * dmz_dy);
+            if (sizeof(Scalar) == sizeof(double) && curvilinear_dmi.enabled) {
+                double rx = 0.0, ry = 0.0, rz = 0.0, phi_i = 1.0;
+                bond_moriya_dmi_residual_fp64(
+                    curvilinear_dmi,
+                    gidx,
+                    static_cast<uint32_t>(ix),
+                    static_cast<uint32_t>(iy),
+                    static_cast<uint32_t>(iz),
+                    static_cast<uint32_t>(nx),
+                    static_cast<uint32_t>(ny),
+                    static_cast<uint32_t>(nz),
+                    periodic_x, periodic_y, periodic_z,
+                    2.0 * inv_2dx, 2.0 * inv_2dy, 2.0 * inv_2dz,
+                    mx, my, mz,
+                    active_mask, has_active_mask,
+                    nullptr, 0u,
+                    rx, ry, rz, phi_i);
+                energy += coeff * 0.5 * (mmx * rx + mmy * ry + mmz * rz);
+            } else {
+                // Clamped central difference matches the exact face-based DMI energy
+                // functional from fullmag-engine (dmi.rs) and energy_density_fp64.cu.
+                double dmx_dx = (mxp - mxm) * inv_2dx;
+                double dmy_dy = (myyP - myym) * inv_2dy;
+                double dmz_dx = (mzp - mzm) * inv_2dx;
+                double dmz_dy = (mzyP - mzym) * inv_2dy;
+                energy += coeff * D_int * (mmz * (dmx_dx + dmy_dy) - mmx * dmz_dx - mmy * dmz_dy);
+            }
         }
 
         if (has_rotated_interfacial) {
@@ -2097,6 +2119,7 @@ double reduce_dmi_energy_fp64(Context &ctx) {
         ctx.has_rotated_interfacial_dmi ? 1 : 0,
         ctx.has_bulk_dmi ? 1 : 0,
         ctx.D_interfacial, ctx.D_rotated_interfacial, ctx.D_bulk,
+        make_single_grid_curvilinear_dmi_params(ctx),
         static_cast<int>(ctx.nx), static_cast<int>(ctx.ny), static_cast<int>(ctx.nz),
         ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
         0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,
@@ -2120,6 +2143,7 @@ double reduce_dmi_energy_fp32(Context &ctx) {
         ctx.has_rotated_interfacial_dmi ? 1 : 0,
         ctx.has_bulk_dmi ? 1 : 0,
         ctx.D_interfacial, ctx.D_rotated_interfacial, ctx.D_bulk,
+        make_disabled_curvilinear_dmi_params(),
         static_cast<int>(ctx.nx), static_cast<int>(ctx.ny), static_cast<int>(ctx.nz),
         ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
         0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,
@@ -2680,6 +2704,9 @@ static void reduce_step_stats_impl(
             ctx.has_rotated_interfacial_dmi ? 1 : 0,
             ctx.has_bulk_dmi ? 1 : 0,
             ctx.D_interfacial, ctx.D_rotated_interfacial, ctx.D_bulk,
+            sizeof(Scalar) == sizeof(double)
+                ? make_single_grid_curvilinear_dmi_params(ctx)
+                : make_disabled_curvilinear_dmi_params(),
             static_cast<int>(ctx.nx), static_cast<int>(ctx.ny), static_cast<int>(ctx.nz),
             ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
             0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,

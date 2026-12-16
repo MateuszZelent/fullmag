@@ -174,7 +174,7 @@ for body_id, z, direction in (("lower", -4, 1), ("upper", 4, -1)):
     body.Aex = 13e-12
     body.alpha = 1.0
     body.m = fm.texture.uniform(direction, 0, 0)
-    body.mesh(hmax=4 * nm, algorithm_3d=10, optimize="Netgen")
+    body.mesh(hmax=4 * nm, algorithm_3d=10, optimize="Relocate3D")
     body.mesh.auto(True)
 
 # %% Register physics and the ordered solve stage
@@ -443,8 +443,10 @@ The interpolation and exchange indicators request local size reductions.
 `realize_automatic_mesh` combines those requests with authored floors.
 `_select_grading` compares complete candidates and `air_neighbor_growth`
 measures shared-face ratios. The existing shared-domain report returns
-the evidence under `automatic_mesh`. Geometry-only Build Mesh uses its own
-authoring path. [Mesh policy](../adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md) · [Geometry-only Mesh Build](../adr/0074-geometry-only-mesh-build.md)
+the evidence under `automatic_mesh`. When `study.automatic_mesh` is active,
+live Build Mesh executes `_build_automatic_scene_mesh` through the same
+`realize_automatic_mesh` pipeline without creating a `RunIntent`; scenes
+without `automatic_mesh` keep the geometry-only authoring path. [Mesh policy](../adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md) · [Geometry-only Mesh Build](../adr/0074-geometry-only-mesh-build.md)
 
 (fem-auto-thin-film)=
 ## A layered tetrahedral film
@@ -595,4 +597,5 @@ set and the selected box. It does not certify a global optimum.
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_effective_settings` | Read realized local fields and resolved settings from the selected mesh. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `estimate_mesh_airbox` | Estimate bounds for the current committed scene revision. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `get_mesh_shared_domain_report` | Publish automatic sizing evidence with the mesh revision. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/geometry_mesh_build.py` | `_build_automatic_scene_mesh` | Realize automatic FEM sizing during live shared-domain mesh builds without a RunIntent. | Source check |
 | `packages/fullmag-py/tests/test_fem_automatic_mesh_authoring.py` | `test_managed_scene_preserves_automatic_mesh_intent` | Check the managed SceneDocument round trip. | Source check |

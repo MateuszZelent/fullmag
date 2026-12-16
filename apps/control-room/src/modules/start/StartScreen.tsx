@@ -714,15 +714,34 @@ export function StartScreen({ kernel }: ModuleProps) {
     results.state.kind === "ready" && selectedResultId !== null
       ? (results.state.items.find((item) => item.id === selectedResultId) ?? null)
       : null;
-  const showInspector =
-    section !== "docs" &&
-    (section !== "home" || Boolean(selectedEntry || selectedScript || selectedResult));
   const isCompact = useSyncExternalStore(
     subscribeStartInspectorLayout,
     getStartInspectorLayout,
     () => false,
   );
+  const showInspector =
+    section === "home"
+      ? Boolean(selectedEntry || selectedScript || selectedResult)
+      : section === "templates"
+        ? true
+        : section === "about"
+          ? !isCompact
+          : false;
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const previousSelectedTemplateId = useRef(selectedTemplateId);
+
+  useEffect(() => {
+    const prevTemplateId = previousSelectedTemplateId.current;
+    previousSelectedTemplateId.current = selectedTemplateId;
+    if (
+      isCompact &&
+      section === "templates" &&
+      selectedTemplateId !== null &&
+      selectedTemplateId !== prevTemplateId
+    ) {
+      setDetailsOpen(true);
+    }
+  }, [isCompact, section, selectedTemplateId]);
 
   // The backend reads the selected item's file; only an API item has an id to ask for.
   const selectedApiId =
@@ -767,6 +786,10 @@ export function StartScreen({ kernel }: ModuleProps) {
   useEffect(() => {
     if (previousSection.current === section) return;
     previousSection.current = section;
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+    }
+    setDetailsOpen(false);
     const active = typeof document === "undefined" ? null : document.activeElement;
     if (active && railRef.current?.contains(active)) return;
     if (section === "docs") return;

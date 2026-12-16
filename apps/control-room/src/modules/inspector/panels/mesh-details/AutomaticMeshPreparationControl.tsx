@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import type { JsonObject, SceneResource } from "@/kernel/api/apiTypes";
 import {
   captureAuthoringMutationFence,
@@ -10,10 +10,12 @@ import { invalidateAuthoringMutationDependents } from "@/kernel/authoring/author
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import {
+  MESH_SEMANTICS_RESOURCE_KEY,
   MESH_SHARED_DOMAIN_REPORT_RESOURCE_KEY,
   MESH_UNIVERSE_POLICY_RESOURCE_KEY,
   SCENE_RESOURCE_KEY,
   publishCommittedSceneResource,
+  resolveObjectMeshPolicyResourceKey,
   useMeshSharedDomainReportResource,
 } from "@/kernel/resources/geometryLifecycleResources";
 import { Button } from "@/shared/ui/Button";
@@ -75,9 +77,10 @@ export function AutomaticMeshPreparationControl({
 }) {
   const kernel = useKernel();
   const id = useId();
+  const mutationCounterRef = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const report = useMeshSharedDomainReportResource({ enabled: !bodyId });
+  const report = useMeshSharedDomainReportResource({ enabled: true });
   const intent = asRecord(scene?.study?.automatic_mesh);
   const airbox = asRecord(intent?.airbox);
   const rawIds = intent?.body_object_ids;
@@ -89,10 +92,16 @@ export function AutomaticMeshPreparationControl({
   const prepared = resolveFreshAutomaticMeshSettings(report.data, revision);
   const previous = asRecord(asRecord(report.data?.report)?.automatic_mesh);
   const locked = busy || disabled || revision === null || !sessionScopeKey;
+  const hasMultipleAutomaticScopes = (airbox !== null ? 1 : 0) + bodyIds.length > 1;
 
-  async function update(enabled: boolean, approvedExtent?: UniverseExtent): Promise<boolean> {
+  async function update(
+    enabled: boolean,
+    approvedExtent?: UniverseExtent,
+    options?: { allToManual?: boolean },
+  ): Promise<boolean> {
+    const allToManual = options?.allToManual === true && !enabled;
     if (!scene || !sessionScopeKey || typeof revision !== "number" || busy || disabled) return false;
-    if (enabled === checked && !approvedExtent) return false;
+    if (!allToManual && enabled === checked && !approvedExtent) return false;
     setBusy(true);
     setError(null);
     const context = captureAuthoringMutationFence(createCommandContext("inspector", kernel, {
@@ -102,6 +111,7 @@ export function AutomaticMeshPreparationControl({
     }));
     try {
       const patch = buildAutomaticMeshToggleMergePatch({
+        allToManual,
         approvedExtent,
         bodyId,
         enabled,
@@ -127,14 +137,28 @@ export function AutomaticMeshPreparationControl({
         );
       }
       invalidateAuthoringMutationDependents(kernel.resources, "interaction", response.scene_revision);
-      kernel.resources.invalidate(SCENE_RESOURCE_KEY, `automatic-mesh:${response.scene_revision}`);
-      kernel.resources.invalidate(MESH_UNIVERSE_POLICY_RESOURCE_KEY, `automatic-mesh:${response.scene_revision}`);
+      mutationCounterRef.current += 1;
+      const token = `automatic-mesh:${response.scene_revision}:${mutationCounterRef.current}`;
+      kernel.resources.invalidate(SCENE_RESOURCE_KEY, token);
+      kernel.resources.invalidate(MESH_UNIVERSE_POLICY_RESOURCE_KEY, token);
       kernel.resources.invalidate(MESH_SHARED_DOMAIN_REPORT_RESOURCE_KEY, `scene:${response.scene_revision}`);
+      kernel.resources.invalidate(MESH_SEMANTICS_RESOURCE_KEY, token);
+      const invalidatedBodyIds = allToManual ? bodyIds : bodyId ? [bodyId] : [];
+      for (const targetBodyId of invalidatedBodyIds) {
+        kernel.resources.invalidate(
+          resolveObjectMeshPolicyResourceKey(targetBodyId),
+          token,
+        );
+      }
       return true;
     } catch (failure) {
       if (context.isCurrentSessionScope?.()) {
         setError(failure instanceof Error ? failure.message : String(failure));
-        kernel.resources.invalidate(SCENE_RESOURCE_KEY, `automatic-mesh:${revision}`);
+        mutationCounterRef.current += 1;
+        kernel.resources.invalidate(
+          SCENE_RESOURCE_KEY,
+          `automatic-mesh:error:${revision}:${mutationCounterRef.current}`,
+        );
       }
       return false;
     } finally {
@@ -145,14 +169,34 @@ export function AutomaticMeshPreparationControl({
   return (
     <div className="space-y-2">
       {bodyId ? (
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <label htmlFor={id}>Automatic body sizing</label>
-          <Switch
-            checked={checked}
-            disabled={locked}
-            id={id}
-            onCheckedChange={(enabled) => void update(enabled)}
-          />
+          <div className="flex items-center gap-2">
+            {checked && prepared && (
+              <>
+                <Button type="button" variant="ghost" size="sm" disabled={locked} onClick={() => void update(false)}>
+                  Edit manually
+                </Button>
+                {hasMultipleAutomaticScopes && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={locked}
+                    onClick={() => void update(false, undefined, { allToManual: true })}
+                  >
+                    Edit all manually
+                  </Button>
+                )}
+              </>
+            )}
+            <Switch
+              checked={checked}
+              disabled={locked}
+              id={id}
+              onCheckedChange={(enabled) => void update(enabled)}
+            />
+          </div>
         </div>
       ) : (
         <>
@@ -171,9 +215,22 @@ export function AutomaticMeshPreparationControl({
               onUseDimensions={checked ? undefined : onUseDimensions}
             />
             {checked && (
-              <Button type="button" variant="ghost" size="sm" disabled={locked} onClick={() => void update(false)}>
-                Edit manually
-              </Button>
+              <>
+                <Button type="button" variant="ghost" size="sm" disabled={locked} onClick={() => void update(false)}>
+                  Edit manually
+                </Button>
+                {prepared && hasMultipleAutomaticScopes && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={locked}
+                    onClick={() => void update(false, undefined, { allToManual: true })}
+                  >
+                    Edit all manually
+                  </Button>
+                )}
+              </>
             )}
           </div>
           {checked && <ResolvedAutomaticMeshSettings prepared={prepared} />}

@@ -1,11 +1,19 @@
 import type { DiscoveredInstance } from "../api/apiTypes";
+import {
+  HOME_SECTION_LABELS,
+  isHomeSection,
+  type HomeSection,
+} from "./homeView";
 
 /**
  * Addresses of the Control Room tabs. The tab in front is mirrored in the
  * page URL so a reload, a bookmark and the browser's Back/Forward reach the
  * same tab:
  *
- * - `/home` — Home;
+ * - `/home` — Home Overview (`/home/overview` normalizes to `/home`);
+ * - `/home/<section>` — canonical Home sections (`templates`, `import`,
+ *   `analyze`, `microlab`, `learn`, `docs` with optional `?page=<docPage>`,
+ *   `settings`, `about`);
  * - `/analyze/<id>` — an independent Analyze Studio session tab;
  * - `/session/<slug>` — this instance's session;
  * - `/session/<slug>?port=<port>` — the session of another instance's tab;
@@ -16,7 +24,12 @@ import type { DiscoveredInstance } from "../api/apiTypes";
  * Every address serves the same page; switching tabs never reloads it.
  */
 export type TabRoute =
-  | { readonly kind: "home" }
+  | {
+      readonly kind: "home";
+      readonly section?: HomeSection;
+      readonly docPage?: string | null;
+      readonly nonCanonical?: boolean;
+    }
   | { readonly kind: "analyze"; readonly id: string }
   | { readonly kind: "preview"; readonly id: string }
   | { readonly kind: "session"; readonly slug: string; readonly port: number | null; readonly sessionId?: string | null }
@@ -29,6 +42,12 @@ function parsePort(value: string | null): number | null {
   if (value === null || !/^\d{1,5}$/.test(value)) return null;
   const port = Number(value);
   return port > 0 && port <= 65_535 ? port : null;
+}
+
+function normalizeDocPage(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed || trimmed === "index.html") return null;
+  return trimmed;
 }
 
 /** The URL-safe form of a session name: lower case, `-` between words. */
@@ -45,9 +64,50 @@ export function sessionSlug(name: string): string {
   return slug || "untitled";
 }
 
+export function formatHomeDocumentTitle(
+  section: HomeSection | undefined,
+  appTitle = "Fullmag Control Room",
+): string {
+  const resolved = section ?? "home";
+  if (resolved === "home") {
+    return `Home | ${appTitle}`;
+  }
+  return `${HOME_SECTION_LABELS[resolved]} · Home | ${appTitle}`;
+}
+
 export function parseTabRoute(pathname: string, search: string): TabRoute {
   const segments = pathname.split("/").filter(Boolean);
-  if (segments.length === 1 && segments[0] === "home") return { kind: "home" };
+  if (segments[0] === "home") {
+    if (segments.length === 1) {
+      return { kind: "home" };
+    }
+    if (segments.length === 2) {
+      let rawSection = "";
+      try {
+        rawSection = decodeURIComponent(segments[1]).trim().toLowerCase();
+      } catch {
+        return { kind: "home", section: "home", nonCanonical: true };
+      }
+      if (rawSection === "overview") {
+        return { kind: "home", section: "home", nonCanonical: true };
+      }
+      if (rawSection !== "home" && isHomeSection(rawSection)) {
+        if (rawSection === "docs") {
+          const rawPage = new URLSearchParams(search).get("page")?.trim() ?? "";
+          const docPage = normalizeDocPage(rawPage);
+          return {
+            kind: "home",
+            section: "docs",
+            ...(docPage ? { docPage } : {}),
+            ...(rawPage === "index.html" ? { nonCanonical: true } : {}),
+          };
+        }
+        return { kind: "home", section: rawSection };
+      }
+      return { kind: "home", section: "home", nonCanonical: true };
+    }
+    return { kind: "home", section: "home", nonCanonical: true };
+  }
   if (segments.length === 2 && segments[0] === "analyze" && /^analyze-[a-z0-9-]+$/i.test(segments[1])) {
     return { kind: "analyze", id: segments[1] };
   }
@@ -80,8 +140,19 @@ export function parseTabRoute(pathname: string, search: string): TabRoute {
 
 export function formatTabRoute(route: Exclude<TabRoute, { kind: "default" }>): string {
   switch (route.kind) {
-    case "home":
-      return "/home";
+    case "home": {
+      const section = route.section ?? "home";
+      if (section === "home") return "/home";
+      if (section === "docs") {
+        const docPage = normalizeDocPage(route.docPage);
+        if (docPage) {
+          const params = new URLSearchParams({ page: docPage });
+          return `/home/docs?${params.toString()}`;
+        }
+        return "/home/docs";
+      }
+      return `/home/${section}`;
+    }
     case "analyze":
       return `/analyze/${encodeURIComponent(route.id)}`;
     case "preview":
@@ -95,25 +166,31 @@ export function formatTabRoute(route: Exclude<TabRoute, { kind: "default" }>): s
 
 /**
  * The address of `route` that keeps the query parameters a tab address does
- * not own, such as diagnostic flags read on load. Only `port` is replaced.
+ * not own, such as diagnostic flags read on load. Only `port` and `page` are
+ * owned by tab addresses and replaced when formatting `route`.
  */
 export function tabRouteHref(route: Exclude<TabRoute, { kind: "default" }>, search: string): string {
   const [pathname, ownQuery = ""] = formatTabRoute(route).split("?");
   const params = new URLSearchParams(search);
   params.delete("port");
+  params.delete("page");
   for (const [key, value] of new URLSearchParams(ownQuery)) params.set(key, value);
   const query = params.toString();
   return query ? `${pathname}?${query}` : pathname;
 }
 
 /**
- * Which tab an address names, regardless of the session it shows: a renamed
- * or replaced session stays in the same tab.
+ * Which tab or canonical `/home/<section>` view an address names:
+ * - section transitions (`home:home` <-> `home:templates` <-> `home:microlab`)
+ *   have distinct keys so `tabRouteChangePushes` adds browser history entries;
+ * - intra-doc `?page=` updates on `/home/docs` share `home:docs` so Sphinx
+ *   page updates use `replaceState`;
+ * - a renamed or replaced session stays in the same `session:<id>` tab.
  */
 export function tabRouteKey(route: TabRoute): string | null {
   switch (route.kind) {
     case "home":
-      return "home";
+      return `home:${route.section ?? "home"}`;
     case "analyze":
       return `analyze:${route.id}`;
     case "preview":
@@ -136,6 +213,8 @@ function instanceSession(instance: DiscoveredInstance | undefined) {
 
 export interface ActiveTabState {
   readonly homeOpen: boolean;
+  readonly homeSection?: HomeSection;
+  readonly homeDocPage?: string | null;
   readonly activePort: number | null;
   readonly activeAnalyzeTabId?: string | null;
   readonly previewId?: string | null;
@@ -193,12 +272,21 @@ export function activeTabRoute(state: ActiveTabState): Exclude<TabRoute, { kind:
       };
     }
   }
-  return { kind: "home" };
+  const section = state.homeSection ?? "home";
+  if (section === "home") {
+    return { kind: "home" };
+  }
+  const docPage = section === "docs" ? normalizeDocPage(state.homeDocPage) : null;
+  return {
+    kind: "home",
+    section,
+    ...(docPage ? { docPage } : {}),
+  };
 }
 
 /** What opening an address does to the tabs. */
 export type TabRouteAction =
-  | { readonly kind: "home" }
+  | { readonly kind: "home"; readonly section?: HomeSection; readonly docPage?: string | null }
   | { readonly kind: "analyze"; readonly id: string }
   | { readonly kind: "preview"; readonly id: string }
   | { readonly kind: "session"; readonly sessionId?: string }
@@ -232,8 +320,18 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
   switch (route.kind) {
     case "default":
       return { kind: "none" };
-    case "home":
-      return { kind: "home" };
+    case "home": {
+      const section = route.section ?? "home";
+      if (section === "home") {
+        return { kind: "home" };
+      }
+      const docPage = section === "docs" ? normalizeDocPage(route.docPage) : null;
+      return {
+        kind: "home",
+        section,
+        ...(docPage ? { docPage } : {}),
+      };
+    }
     case "analyze":
       return context.analyzeTabIds?.has(route.id) ? route : { kind: "home" };
     case "preview":
@@ -366,8 +464,10 @@ export function clearPendingTabSessionReplacement(): void {
 
 /**
  * Whether moving from the address in the bar to `next` adds a history entry.
- * Switching tabs does; resolving an alias, a session renamed or replaced in
- * place, or leaving a tab that was closed only corrects the address.
+ * Switching tabs or canonical `/home/<section>` views does; resolving a
+ * non-canonical `/home/*` alias, updating `?page=` inside `/home/docs`,
+ * renaming/replacing a session in place, or leaving a closed tab only
+ * corrects the address via `replaceState`.
  */
 export function tabRouteChangePushes(
   current: TabRoute,
@@ -378,6 +478,7 @@ export function tabRouteChangePushes(
   replacedSession = false,
 ): boolean {
   if (replacedSession) return false;
+  if (current.kind === "home" && current.nonCanonical) return false;
   if (current.kind === "preview" && current.id === closedPreview) return false;
   if (current.kind === "analyze" && current.id === closedAnalyzeTab) return false;
   const currentKey = tabRouteKey(current);
