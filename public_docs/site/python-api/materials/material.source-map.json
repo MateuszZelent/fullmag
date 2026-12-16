@@ -1,8 +1,8 @@
 {
   "document": {
     "path": "public_docs/site/python-api/materials/material.md",
-    "reviewed_revision": "fc0e4e97cd4a7d09a47068096b7ec81972d8bffd",
-    "reviewed_at": "2026-12-04"
+    "reviewed_revision": "19446343fca8be8ed3a5144fbb5f24b2c0e4df53",
+    "reviewed_at": "2026-12-16"
   },
   "backend_matrix": [
     {
@@ -105,12 +105,12 @@
       },
       {
         "python": "Material.anisU",
-        "type": "tuple or None",
+        "type": "tuple or MaterialParameterField or None",
         "default": "None",
         "si_unit": "$1$",
-        "validation": "typed when supplied",
-        "meaning": "uniaxial axes",
-        "backend_support": "FEM/FDM CPU/GPU: IR; resolver-specific",
+        "validation": "finite 3-tuple or 3-component vector field (`surface_normal`, `vector_function`, `sampled`)",
+        "meaning": "uniaxial easy axis (uniform or curvilinear)",
+        "backend_support": "FEM/FDM CPU/GPU (FP64); FDM GPU FP32 scalar/uniform only",
         "problem_ir": "anisotropy_axis"
       },
       {

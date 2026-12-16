@@ -4,8 +4,8 @@ status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
-last_updated: 2026-12-04
-reviewed_revision: fc0e4e97cd4a7d09a47068096b7ec81972d8bffd
+last_updated: 2026-12-16
+reviewed_revision: 19446343fca8be8ed3a5144fbb5f24b2c0e4df53
 ---
 
 # Magnetic material
@@ -128,7 +128,7 @@ assert "ms_field" in canonical_ir and "dind_field" in canonical_ir
 | `Material.alpha` | `float or field` | `required` | $1$ | finite and non-negative | Gilbert damping | FEM/FDM CPU/GPU: IR; resolver-specific | `damping` |
 | `Material.Ku1` | `float or field or None` | `None` | $\mathrm{J\,m^{-3}}$ | finite when supplied | first uniaxial constant | FEM/FDM CPU/GPU: IR; resolver-specific | `uniaxial_anisotropy` |
 | `Material.Ku2` | `float or field or None` | `None` | $\mathrm{J\,m^{-3}}$ | finite when supplied | second uniaxial constant | FEM/FDM CPU/GPU: IR; resolver-specific | `uniaxial_anisotropy_k2` |
-| `Material.anisU` | `tuple or None` | `None` | $1$ | typed when supplied | uniaxial axes | FEM/FDM CPU/GPU: IR; resolver-specific | `anisotropy_axis` |
+| `Material.anisU` | `tuple or MaterialParameterField or None` | `None` | $1$ | finite 3-tuple or 3-component vector field (`surface_normal`, `vector_function`, `sampled`) | uniaxial easy axis (uniform or curvilinear) | FEM/FDM CPU/GPU (FP64); FDM GPU FP32 scalar/uniform only | `anisotropy_axis` |
 | `Material.Kc1` | `float or field or None` | `None` | $\mathrm{J\,m^{-3}}$ | finite when supplied | first cubic constant | FEM/FDM CPU/GPU: IR; resolver-specific | `cubic_anisotropy_kc1` |
 | `Material.Kc2` | `float or field or None` | `None` | $\mathrm{J\,m^{-3}}$ | finite when supplied | second cubic constant | FEM/FDM CPU/GPU: IR; resolver-specific | `cubic_anisotropy_kc2` |
 | `Material.Kc3` | `float or field or None` | `None` | $\mathrm{J\,m^{-3}}$ | finite when supplied | third cubic constant | FEM/FDM CPU/GPU: IR; resolver-specific | `cubic_anisotropy_kc3` |

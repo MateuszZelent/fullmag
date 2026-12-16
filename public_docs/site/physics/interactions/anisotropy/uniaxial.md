@@ -217,9 +217,13 @@ study.stages.add_relax(
 ```
 
 The stage-first handle (`MagnetHandle` in `packages/fullmag-py/src/fullmag/world.py`) exposes
-`body.Ku1`, `body.Ku2`, and `body.anisU` directly; spatial `Ku_field` and `Ku2_field` arrays
-belong to `fm.Material(...)`. The compatibility constructor `fm.UniaxialAnisotropy` is migrated
-to canonical material fields before lowering.
+`body.Ku1`, `body.Ku2`, and `body.anisU` directly; `body.anisU` and `Material(anisU=...)` accept
+either a fixed 3-vector or a 3-component curvilinear `MaterialParameterField`
+(`fm.fields.surface_normal`, `fm.fields.vector_function`, `fm.fields.sampled`) for surface-normal
+PMA on curved 3D shells across all four FP64 execution lanes (see
+{doc}`/physics/curvilinear-geometries`). Spatial `Ku_field` and `Ku2_field` arrays belong to
+`fm.Material(...)`. The compatibility constructor `fm.UniaxialAnisotropy` is migrated to canonical
+material fields before lowering.
 
 The compatibility object is requested intent. The resolved IR is material-owned. Supplying both
 conflicting legacy values and existing `Material` values raises a validation error rather than
