@@ -108,6 +108,31 @@ async fn absorbing_boundary_build_mesh_and_patch_publish_fem_nodes_without_solve
     let reference = mesh_build::geometry_reuse_reference(&selected, &context).unwrap();
     assert_eq!(baseline["geometry_source"], reference.provenance());
     let asset = mesh_build::load_geometry_reuse_asset(&store, &scene, &reference).unwrap().unwrap();
+    // This is a real Live mesh-build output, not a caller-declared checksum.
+    let provenance = reference.provenance();
+    let identity = &provenance["native_mesh_identity"];
+    let stored_bytes = store.cas().get(provenance["asset_sha256"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(
+        fullmag_application::study_artifact_content_sha256(&stored_bytes),
+        provenance["asset_sha256"].as_str().unwrap(),
+    );
+    let ordered_mesh = asset.mesh.as_ref().unwrap();
+    assert_eq!(identity["schema_version"], "fullmag.native_geometry_mesh_identity.v1");
+    assert_eq!(
+        identity["topology_fingerprint_v3"].as_str().unwrap(),
+        ordered_mesh.mixed_topology_fingerprint_v3().unwrap(),
+    );
+    assert_eq!(identity["node_order_sha256"].as_str().unwrap().len(), 64);
+
+    let mut tampered = selected.clone();
+    tampered.mesh_workspace.as_mut().unwrap()[mesh_build::GEOMETRY_REUSE_KEY]
+        ["native_mesh_identity"]["node_order_sha256"] = json!("0".repeat(64));
+    let tampered_reference = mesh_build::geometry_reuse_reference(&tampered, &context).unwrap();
+    assert!(
+        mesh_build::load_geometry_reuse_asset(&store, &scene, &tampered_reference).is_err(),
+        "a valid CAS digest must not excuse a mismatched ordered mesh identity"
+    );
+
     assert!(asset.object_region_markers.is_empty());
     assert!(!mesh_build::can_qualify_live_geometry_reuse(&scene, &asset));
     let mut unbound = scene.clone();
