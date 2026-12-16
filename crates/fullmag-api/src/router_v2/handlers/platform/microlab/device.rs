@@ -818,7 +818,8 @@ pub(super) async fn resume(
     };
 
     match sessions.create(&saved_cli_token).await {
-        Ok(created) => {
+        Ok(mut created) => {
+            created.host_token_saved = sessions.vault.has_saved_token();
             sessions.set_device_signed_out(false);
             sessions
                 .vault

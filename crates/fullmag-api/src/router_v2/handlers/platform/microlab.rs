@@ -564,7 +564,8 @@ impl MicroLabSessions {
 
     async fn create(&self, cli_token: &str) -> Result<CreateSessionResponse, ApiError> {
         let (upstream_token, user) = self.authenticate(cli_token).await?;
-        self.register(upstream_token, user, None, None, self.vault.has_saved_token())
+        // A new CLI login must not inherit the previous account's saved state.
+        self.register(upstream_token, user, None, None, false)
     }
 
     async fn authenticate(&self, cli_token: &str) -> Result<(UpstreamToken, MicroLabUser), ApiError> {
@@ -643,7 +644,11 @@ impl MicroLabSessions {
             user_id: user.id,
             username: user.username,
             expires_at_ms: session.expires_at_ms,
-            host_token_saved: session.host_token_saved || self.vault.has_saved_token(),
+            host_token_saved: if session.auth_revision.is_some() {
+                session.host_token_saved
+            } else {
+                self.vault.has_saved_token()
+            },
         })
     }
 
@@ -1642,6 +1647,8 @@ mod tests {
                 "auth_revision": "c".repeat(32),
             }).to_string().as_bytes()).await.unwrap();
 
+            // The profile bridge frames a response by closing its socket.
+            drop(reader);
             let (stream, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(stream);
             line.clear();
@@ -1972,6 +1979,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(temporary_payload["host_token_saved"], false);
+        let temporary_handle = temporary_payload["session_handle"].as_str().unwrap();
+        assert!(!restarted_sessions.status(temporary_handle).await.unwrap().host_token_saved);
         assert!(!vault_dir.join("cli-token-v1.enc").exists());
         assert!(!shm_path.exists());
     }
