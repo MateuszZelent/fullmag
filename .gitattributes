@@ -24,4 +24,5 @@ patches/**/*.patch text eol=lf
 examples/fdm_cpu_relax_smoke.py text eol=lf
 examples/fdm_gpu_field_visualization_10_steps.py text eol=lf
 examples/fem_zhang_li_skew_tetra_runtime.py text eol=lf
+examples/fem_relax_gpu_smoke.py text eol=lf
 examples/assets/zhang_li_skew_tetra_r0.mesh.json text eol=lf

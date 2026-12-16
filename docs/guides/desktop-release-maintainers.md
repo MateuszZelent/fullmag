@@ -11,17 +11,23 @@ i wyłącza publikację. Wyniki znajdziesz w sekcji **Artifacts** danego
 przebiegu. GitHub nie utworzy tagu ani wydania.
 
 ```sh
-gh workflow run release.yml --ref master -f solver_profile=native -f platform=both -f publish=false
+gh workflow run release.yml --ref master -f solver_profile=native-mpi -f platform=both -f publish=false
 ```
 
 | `solver_profile` | Wynik |
 |---|---|
-| `native` | Tauri z FDM i FEM na CPU oraz GPU, bibliotekami CUDA i narzędziami do tworzenia siatki |
+| `native-mpi` | Tauri z FDM i FEM na CPU oraz GPU, CUDA, Gmsh i hypre na GPU do pola odmagnesowania w FEM |
+| `native` | Tauri z FDM i FEM na CPU oraz GPU, CUDA, Gmsh i szeregowym MFEM bez pola odmagnesowania w FEM na GPU |
 | `reference` | Tauri z referencyjnym FDM na CPU |
 | `native-check` | Próba kompilacji bibliotek C++ i CUDA z MPI oraz hypre na GPU, bez pakowania aplikacji |
 
 `platform=linux` i `platform=windows` skracają diagnostykę do jednego
 systemu. Wymagają `publish=false`, podobnie jak `native-check`.
+
+Dla `native-mpi` Linux zawiera biblioteki MPICH. W Windows także praca na
+CPU wymaga zainstalowanego Microsoft MPI. Jeśli go brakuje, uruchom
+`prerequisites\MSMpiSetup.exe` przed testami. Workflow weryfikuje sumę
+instalatora i używa go tylko na tymczasowym runnerze Windows.
 
 Zapisz identyfikator przebiegu, pełny SHA commita i sumy obu archiwów.
 Pobierając wynik z interfejsu Actions, rozpakuj najpierw zewnętrzny plik
@@ -31,7 +37,7 @@ i wypakuj go do osobnego katalogu. W każdym jest plik `release-manifest.json`.
 ## Weryfikacja na docelowym sprzęcie
 
 Runner kompiluje kod CUDA bez karty. Sprawdza pliki rozpakowanego archiwum,
-uruchamia CLI i API oraz krótki przykład na CPU. Dla `native` wykonuje też
+uruchamia CLI i API oraz krótki przykład na CPU. Dla obu profili z CUDA wykonuje też
 test siatki Gmsh i obliczenie FEM na CPU. W Linuksie otwiera okno Tauri
 pod Xvfb. Do potwierdzenia wykonania CUDA potrzebny jest jeszcze komputer
 z kompatybilną kartą i sterownikiem NVIDIA dla każdego systemu.
@@ -60,7 +66,9 @@ załadowanych bibliotek. Sam wynik `runtime doctor` opisuje dostępność.
 Próbki obejmują krótką relaksację FDM z polem odmagnesowania i dynamikę
 FEM bez tego pola na ustalonej siatce. [Warunki wyboru FEM na GPU](../specs/capability-matrix-v0.md#fem-gpu-selection-for-models-without-demagnetization)
 rozróżniają dostępność CUDA i dostępność solvera Poissona na urządzeniu.
-Szczegóły ograniczeń tej edycji opisuje instrukcja w paczce.
+Dla `native-mpi` dodatkowo sprawdź `examples/fem_relax_gpu_smoke.py`
+z polem odmagnesowania. Użyj świeżej kopii na każde urządzenie.
+Szczegóły ograniczeń każdej edycji opisuje instrukcja w paczce.
 
 ## Publikacja
 

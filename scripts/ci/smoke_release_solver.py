@@ -1,5 +1,6 @@
 """Verify the solvers in an extracted desktop archive."""
 import argparse
+import ctypes
 import hashlib
 import json
 import math
@@ -162,12 +163,42 @@ def run_case(root, examples, work, env, backend, device):
     return run
 
 
-def check_serial_fem(root: Path) -> None:
-    """The serial package must reject an MPI-only solve before touching a GPU."""
-    import ctypes
+class FemAvailability(ctypes.Structure):
+    """Prefix of fullmag_fem_availability_info with storage for the unused tail."""
+    _fields_ = [(name, ctypes.c_int) for name in (
+        "available", "built_with_mfem_stack", "built_with_cuda_runtime", "built_with_ceed",
+        "native_fem_cpu_available", "native_fem_gpu_available", "native_fem_gpu_full_demag_available",
+        "mfem_cuda_available", "hypre_gpu_available",
+    )] + [("_reserved", ctypes.c_uint64 * 128)]
 
-    path = root / ("bin/fullmag_fem.dll" if os.name == "nt" else "lib/libfullmag_fem.so.0")
+
+def check_fem_build(info: FemAvailability, *, mpi: bool, gpu: bool) -> None:
+    if not (info.built_with_mfem_stack and info.built_with_cuda_runtime and info.mfem_cuda_available):
+        raise ValueError("The packaged FEM build lacks CUDA-enabled MFEM")
+    if bool(info.hypre_gpu_available) != mpi:
+        raise ValueError(f"GPU hypre does not match the MPI setting ({mpi})")
+    if gpu and mpi and not info.native_fem_gpu_full_demag_available:
+        raise ValueError("FEM GPU demag unavailable on this device")
+
+
+def check_native_fem(root: Path, gpu: bool) -> None:
+    windows = os.name == "nt"
+    mpi = (root / ("prerequisites/MSMpiSetup.exe" if windows else "lib/libmpi.so.12")).is_file()
+    if "DESKTOP_MPI" in os.environ and mpi != (os.environ["DESKTOP_MPI"] == "1"):
+        raise ValueError("Packaged MPI runtime does not match the requested release")
+    path = root / ("bin/fullmag_fem.dll" if windows else "lib/libfullmag_fem.so.0")
     native = ctypes.CDLL(str(path))
+    query = native.fullmag_fem_get_availability_info
+    query.argtypes = [ctypes.POINTER(FemAvailability)]
+    query.restype = ctypes.c_int
+    info = FemAvailability()
+    if query(ctypes.byref(info)) != 0:
+        raise ValueError("The native FEM availability query failed")
+    check_fem_build(info, mpi=mpi, gpu=gpu)
+    if mpi:
+        print("Verified CUDA-enabled MFEM and GPU hypre in the MPI build", flush=True)
+        return
+    # Serial MFEM must reject an MPI-only solve before touching a GPU.
     probe = native.fullmag_fem_gpu_mechanics_probe_v1
     probe.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_char), ctypes.c_uint64]
     probe.restype = ctypes.c_int
@@ -217,7 +248,7 @@ finally:
     print(doctor, flush=True)
     (work / "doctor.txt").write_text(doctor, encoding="utf-8")
     if native:
-        check_serial_fem(root)
+        check_native_fem(root, gpu)
     for backend in ("fdm", "fem") if native else ("fdm",):
         for device in ("cpu", "gpu") if gpu else ("cpu",):
             family = ENGINES[backend, device][0]

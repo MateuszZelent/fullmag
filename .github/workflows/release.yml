@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       solver_profile:
-        description: 'native = FDM/FEM CPU + CUDA, reference = FDM CPU, native-check = libraries only'
+        description: 'native-mpi = CPU + CUDA + GPU demag, native = CPU + CUDA, reference = FDM CPU, native-check = libraries'
         required: true
         type: choice
         default: reference
-        options: [reference, native, native-check]
+        options: [reference, native, native-mpi, native-check]
       platform:
         description: 'Build one platform for testing or both for a release'
         required: true
@@ -84,6 +84,7 @@ jobs:
 
           case "$SOLVER_PROFILE" in
             native) EDITION="FDM and experimental FEM on CPU and CUDA 12.8. GPU runs need a compatible NVIDIA driver and compute capability 8.0 or later." ;;
+            native-mpi) EDITION="FDM and experimental FEM on CPU and CUDA 12.8 with GPU hypre. Windows requires Microsoft MPI (installer included). GPU runs need a compatible NVIDIA driver and compute capability 8.0 or later." ;;
             reference) EDITION="FDM CPU reference solver only." ;;
             native-check) EDITION="Compiler check only." ;;
             *) echo "Unknown solver profile" >&2; exit 2 ;;
@@ -103,11 +104,12 @@ jobs:
 
   build-linux:
     needs: prepare-release
-    if: (inputs.solver_profile == 'reference' || inputs.solver_profile == 'native') && (inputs.platform == 'both' || inputs.platform == 'linux')
+    if: (inputs.solver_profile == 'reference' || inputs.solver_profile == 'native' || inputs.solver_profile == 'native-mpi') && (inputs.platform == 'both' || inputs.platform == 'linux')
     runs-on: ubuntu-22.04
     timeout-minutes: 350
     env:
-      DESKTOP_PROFILE: ${{ inputs.solver_profile }}
+      DESKTOP_PROFILE: ${{ inputs.solver_profile == 'native-mpi' && 'native' || inputs.solver_profile }}
+      DESKTOP_MPI: ${{ inputs.solver_profile == 'native-mpi' && '1' || '0' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -171,12 +173,12 @@ jobs:
           pnpm --dir apps/control-room build
 
       - uses: ./.github/actions/desktop-native
-        if: inputs.solver_profile == 'native'
+        if: env.DESKTOP_PROFILE == 'native'
         with:
           platform: ubuntu-22.04
 
       - name: Build Rust binaries with both native backends
-        if: inputs.solver_profile == 'native'
+        if: env.DESKTOP_PROFILE == 'native'
         run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop --bin fullmag --bin fullmag-api --bin fullmag-ui --features fullmag-cli/cuda,fullmag-cli/fem-gpu,fullmag-api/cuda,fullmag-api/fem-gpu
 
       - name: Build Rust binaries (CLI, API & UI)
@@ -280,11 +282,12 @@ jobs:
 
   build-windows:
     needs: prepare-release
-    if: (inputs.solver_profile == 'reference' || inputs.solver_profile == 'native') && (inputs.platform == 'both' || inputs.platform == 'windows')
+    if: (inputs.solver_profile == 'reference' || inputs.solver_profile == 'native' || inputs.solver_profile == 'native-mpi') && (inputs.platform == 'both' || inputs.platform == 'windows')
     runs-on: windows-2022
     timeout-minutes: 350
     env:
-      DESKTOP_PROFILE: ${{ inputs.solver_profile }}
+      DESKTOP_PROFILE: ${{ inputs.solver_profile == 'native-mpi' && 'native' || inputs.solver_profile }}
+      DESKTOP_MPI: ${{ inputs.solver_profile == 'native-mpi' && '1' || '0' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -329,12 +332,12 @@ jobs:
           python -m build --wheel packages/fullmag-py
 
       - uses: ./.github/actions/desktop-native
-        if: inputs.solver_profile == 'native'
+        if: env.DESKTOP_PROFILE == 'native'
         with:
           platform: windows-2022
 
       - name: Build Rust binaries with both native backends
-        if: inputs.solver_profile == 'native'
+        if: env.DESKTOP_PROFILE == 'native'
         shell: pwsh
         run: cargo build --locked --release -p fullmag-cli -p fullmag-api -p fullmag-desktop --bin fullmag --bin fullmag-api --bin fullmag-ui --features fullmag-cli/cuda,fullmag-cli/fem-gpu,fullmag-api/cuda,fullmag-api/fem-gpu
 

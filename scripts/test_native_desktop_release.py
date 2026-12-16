@@ -229,7 +229,7 @@ class NativeDesktopReleaseTests(unittest.TestCase):
                         env = dict(os.environ, GITHUB_OUTPUT=str(self.work / "outputs"), SOLVER_PROFILE=profile,
                                    PLATFORM=platform, PUBLISH=publish, VERSION_PREFIX_INPUT="0.1.0", CUSTOM_TAG_INPUT="")
                         result = subprocess.run(["bash", "-c", script], env=env, capture_output=True)
-                        complete = profile in {"reference", "native"} and platform == "both"
+                        complete = profile in {"reference", "native", "native-mpi"} and platform == "both"
                         self.assertEqual(result.returncode == 0, publish == "false" or complete, result.stderr)
 
     def test_release_notes_identify_the_solver_edition_before_download(self):
@@ -242,7 +242,7 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         body = next(s for s in publish if s.get("name") == "Create GitHub Release")["with"]["body"]
         self.assertIn("${{ needs.prepare-release.outputs.edition }}", body)
         self.assertNotIn("fullmagvalid", body.lower())
-        for profile in ("reference", "native"):
+        for profile in ("reference", "native", "native-mpi"):
             output = self.work / profile
             env = dict(os.environ, GITHUB_OUTPUT=str(output), SOLVER_PROFILE=profile,
                        PLATFORM="both", PUBLISH="true", VERSION_PREFIX_INPUT="0.1.0", CUSTOM_TAG_INPUT="")
@@ -250,14 +250,19 @@ class NativeDesktopReleaseTests(unittest.TestCase):
             edition = dict(line.split("=", 1) for line in output.read_text().splitlines())["edition"]
             self.assertIn("FDM", edition)
             self.assertIn("CPU", edition)
-            self.assertEqual("CUDA" in edition, profile == "native")
-            self.assertEqual("FEM" in edition, profile == "native")
+            self.assertEqual("CUDA" in edition, profile != "reference")
+            self.assertEqual("FEM" in edition, profile != "reference")
+            self.assertEqual("Microsoft MPI" in edition, profile == "native-mpi")
 
     def test_native_release_builds_and_stages_both_backends_in_the_archive_job(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
         self.assertIn("native", workflow[True]["workflow_dispatch"]["inputs"]["solver_profile"]["options"])
+        self.assertIn("native-mpi", workflow[True]["workflow_dispatch"]["inputs"]["solver_profile"]["options"])
         for job in ("build-linux", "build-windows"):
-            steps = workflow["jobs"][job]["steps"]
+            build = workflow["jobs"][job]
+            self.assertIn("'native-mpi'", build["if"])
+            self.assertEqual(build["env"]["DESKTOP_MPI"], "${{ inputs.solver_profile == 'native-mpi' && '1' || '0' }}")
+            steps = build["steps"]
             actions = [step.get("uses") for step in steps]
             self.assertIn("./.github/actions/desktop-native", actions)
             commands = "\n".join(step.get("run", "") for step in steps)
@@ -317,6 +322,41 @@ class NativeDesktopReleaseTests(unittest.TestCase):
                 for file in ("fem_zhang_li_skew_tetra_runtime.py", "assets/zhang_li_skew_tetra_r0.mesh.json",
                              "fdm_gpu_field_visualization_10_steps.py"):
                     self.assertEqual((root / "examples" / file).read_bytes(), (ROOT / "examples" / file).read_bytes())
+
+    def test_mpi_runtime_requires_a_packaged_prerequisite_and_matching_gpu_hypre(self):
+        packager = runpy.run_path(str(ROOT / "scripts/ci/stage_release_runtime.py"))
+        smoke = runpy.run_path(str(ROOT / "scripts/ci/smoke_release_solver.py"))
+        for windows, prereq in ((True, "prerequisites/MSMpiSetup.exe"), (False, "lib/libmpi.so.12")):
+            root = self.work / ("windows" if windows else "linux")
+            (root / "bin").mkdir(parents=True)
+            (root / "bin" / ("fullmag.exe" if windows else "fullmag")).write_bytes(b"cli")
+            lib = root / ("bin" if windows else "lib")
+            lib.mkdir(exist_ok=True)
+            for name in ("fdm", "fem", "postprocess"):
+                suffix = ".so" if name == "postprocess" else ".so.0"
+                (lib / (f"fullmag_{name}.dll" if windows else f"libfullmag_{name}{suffix}")).write_bytes(b"lib")
+            with self.assertRaisesRegex(ValueError, "MPI"):
+                packager["stage"](root, "v1", native=True, windows=windows, mpi=True)
+            (root / prereq).parent.mkdir(exist_ok=True)
+            (root / prereq).write_bytes(b"mpi")
+            packager["stage"](root, "v1", native=True, windows=windows, mpi=True)
+            self.assertIn("MPI", (root / "readme.md").read_text(encoding="utf-8").splitlines()[2])
+            self.assertEqual((root / "examples/fem_relax_gpu_smoke.py").read_bytes(),
+                             (ROOT / "examples/fem_relax_gpu_smoke.py").read_bytes())
+        check = smoke["check_fem_build"]
+        info = smoke["FemAvailability"]()
+        info.built_with_mfem_stack = info.built_with_cuda_runtime = info.mfem_cuda_available = 1
+        check(info, mpi=False, gpu=False)
+        with self.assertRaisesRegex(ValueError, "hypre"):
+            check(info, mpi=True, gpu=False)
+        info.hypre_gpu_available = 1
+        check(info, mpi=True, gpu=False)
+        with self.assertRaisesRegex(ValueError, "demag"):
+            check(info, mpi=True, gpu=True)
+        info.native_fem_gpu_full_demag_available = 1
+        check(info, mpi=True, gpu=True)
+        with self.assertRaisesRegex(ValueError, "hypre"):
+            check(info, mpi=False, gpu=True)
 
     def test_enable_msvc_math_constants_for_host_and_cuda(self):
         for flag in self.native["msvc_compiler_flags"]():
