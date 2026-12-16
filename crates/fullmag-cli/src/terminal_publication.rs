@@ -1,13 +1,20 @@
-//! Bounded terminal command/ACK, consumed only by the normal publisher worker.
+//! Bounded preparation and terminal acknowledgements on the serial publisher worker.
 use super::CurrentLiveSnapshotPayload;
 use anyhow::{anyhow, bail, Context, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PublicationKind {
+    PreparedDomain,
+    Terminal,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PublicationIdentity {
     sequence: u64,
+    pub kind: PublicationKind,
     pub session_id: String,
     pub run_id: String,
 }
@@ -41,6 +48,16 @@ impl TerminalPublication {
 
     pub fn publish_and_wait(
         &self,
+        snapshot: CurrentLiveSnapshotPayload,
+        timeout: Duration,
+        wake: &mpsc::SyncSender<()>,
+    ) -> Result<()> {
+        self.enqueue_and_wait(PublicationKind::Terminal, snapshot, timeout, wake)
+    }
+
+    pub fn enqueue_and_wait(
+        &self,
+        kind: PublicationKind,
         snapshot: CurrentLiveSnapshotPayload,
         timeout: Duration,
         wake: &mpsc::SyncSender<()>,
@@ -87,6 +104,7 @@ impl TerminalPublication {
                 + 1;
             let identity = PublicationIdentity {
                 sequence,
+                kind,
                 session_id: session.session_id.clone(),
                 run_id: run.run_id.clone(),
             };
@@ -231,6 +249,7 @@ mod tests {
         *queue.pending.lock().unwrap() = Some(TerminalRequest {
             identity: PublicationIdentity {
                 sequence: 7,
+                kind: PublicationKind::Terminal,
                 session_id: "session".into(),
                 run_id: "run".into(),
             },

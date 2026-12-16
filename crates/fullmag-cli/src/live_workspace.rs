@@ -98,6 +98,25 @@ impl LocalLiveWorkspaceState {
         self.field_generation = None;
     }
 
+    /// A preview regenerated from the idle runtime can lack capture coordinates.
+    /// Keep the active copy in sync with its cache even after a delta drains the cache.
+    pub(crate) fn set_idle_preview(
+        &mut self,
+        mut preview: Option<fullmag_runner::LivePreviewField>,
+    ) {
+        let step = &mut self.live_state.latest_step;
+        if let Some(field) = preview.as_mut() {
+            if step.is_physical_observation()
+                && step.step > 0
+                && field.source_step == 0
+                && field.source_time_seconds.is_none()
+            {
+                align_preview_field_source_coordinates(field, step.step, Some(step.time));
+            }
+        }
+        step.preview_field = preview;
+    }
+
     pub fn build_publish_payload(
         &self,
         include_mesh: bool,
@@ -561,6 +580,35 @@ impl LocalLiveWorkspace {
 
     pub fn publish_snapshot(&self) {
         self.publisher.request_publish();
+    }
+
+    /// The normal deltas omit the plan after step zero. A short solve can otherwise
+    /// overwrite the prepared domain before the publisher sends its first sample.
+    pub fn publish_prepared_domain_and_wait(&self, timeout: std::time::Duration) -> Result<()> {
+        if !self.publisher.terminal.enabled() {
+            return Ok(());
+        }
+        let snapshot = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("prepared workspace lock poisoned"))?;
+            let mut snapshot = state.build_publish_payload(true, None, false);
+            if snapshot.metadata.is_none() {
+                snapshot.metadata = state.metadata.clone();
+            }
+            anyhow::ensure!(
+                snapshot.metadata.is_some(),
+                "prepared workspace lacks its execution plan"
+            );
+            snapshot
+        };
+        self.publisher.terminal.enqueue_and_wait(
+            terminal_publication::PublicationKind::PreparedDomain,
+            snapshot,
+            timeout,
+            &self.publisher.wake_tx,
+        )
     }
 
     /// Wait for this immutable terminal snapshot, not for a momentarily idle queue.
@@ -2458,6 +2506,58 @@ mod tests {
         assert_eq!(pending[0].config_revision, 2);
         assert_eq!(pending[0].vector_field_values, vec![0.0, 0.0, 2.0]);
         assert_eq!(state.preview_cache_revision, 2);
+    }
+
+    #[test]
+    fn script_mode_prepared_domain_is_acknowledged_before_solver_samples() {
+        let mut initial = workspace_with_domain_mesh().snapshot();
+        initial.metadata = Some(serde_json::json!({"backend": "fem"}));
+        let publisher = CurrentLivePublisher::spawn_with_test_sink("test-session", |_, payload| {
+            assert_eq!(payload.metadata.as_ref().unwrap()["backend"], "fem");
+            assert!(payload.fem_mesh.is_some());
+            assert!(payload.latest_scalar_row.is_none());
+            assert!(!payload.replace_latest_fields);
+            Err(anyhow::anyhow!("rejected prepared domain"))
+        });
+        let workspace = LocalLiveWorkspace::new(initial, publisher);
+        let error = workspace
+            .publish_prepared_domain_and_wait(std::time::Duration::from_secs(5))
+            .expect_err("a rejected plan cannot admit a running solver");
+        assert!(format!("{error:#}").contains("rejected prepared domain"));
+    }
+
+    #[test]
+    fn script_mode_idle_preview_keeps_the_same_source_after_the_pending_cache_drains() {
+        let mut state = workspace_with_domain_mesh().snapshot();
+        state.live_state.latest_step.step = 4;
+        state.live_state.latest_step.time = 4.0e-13;
+        let field = preview_field("m", 0, 1.0);
+        state.set_idle_preview(Some(field.clone()));
+        upsert_cached_preview_field(&mut state, &field);
+        for payload in [
+            state.publish_delta(),
+            state.publish_delta(),
+            state.snapshot(),
+        ] {
+            let active = payload
+                .live_state
+                .unwrap()
+                .latest_step
+                .preview_field
+                .unwrap();
+            assert_eq!(active.source_step, 4);
+            assert_eq!(active.source_time_seconds, Some(4.0e-13));
+            assert_eq!(active.source_revision, 4);
+            assert_eq!(active.vector_field_values, field.vector_field_values);
+        }
+        let mut captured_initial = field;
+        captured_initial.source_time_seconds = Some(0.0);
+        captured_initial.source_revision = 13;
+        state.set_idle_preview(Some(captured_initial));
+        let initial = state.live_state.latest_step.preview_field.unwrap();
+        assert_eq!(initial.source_step, 0);
+        assert_eq!(initial.source_time_seconds, Some(0.0));
+        assert_eq!(initial.source_revision, 13);
     }
 
     #[test]
@@ -6002,6 +6102,13 @@ fn publish_requested_terminal(
         terminal_workspace_owner(state_source, identity)?;
         Ok(())
     }, |identity, snapshot| {
+        if identity.kind == terminal_publication::PublicationKind::PreparedDomain {
+            // The same scope, worker and acknowledgement as the regular live API.
+            // No solver rows have been queued yet. Do not drain terminal fields.
+            full_sink(session_id, snapshot)?;
+            *has_published = true;
+            return Ok(());
+        }
         // Preserve queued scalar history and the existing generation-aware
         // field replacement before acknowledging the immutable terminal state.
         build_pending_payload_from_workspace(state_source, payload, scalar_gate, diagnostics);

@@ -8343,7 +8343,7 @@ fn refresh_problem_preview_state(
 
     live_workspace.update(|state| {
         state.live_state.updated_at_unix_ms = unix_time_millis().unwrap_or(0);
-        state.live_state.latest_step.preview_field = Some(preview_field.clone());
+        state.set_idle_preview(Some(preview_field.clone()));
         if let Some(cached_fields) = cached_fields.clone() {
             replace_cached_preview_fields(state, cached_fields);
         }
@@ -10882,6 +10882,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         solver_profile: fullmag_runner::SolverProfileState::default(),
         published_fem_mesh_generation_id: None,
     });
+    if !args.headless && !control_room_bootstrap_disabled() {
+        live_workspace
+            .publish_prepared_domain_and_wait(std::time::Duration::from_secs(180))
+            .context("Control Room did not accept the prepared solver domain")?;
+    }
     mark_preparation_ready(&live_workspace, "Simulation is ready")?;
     live_workspace.push_log(
         "system",

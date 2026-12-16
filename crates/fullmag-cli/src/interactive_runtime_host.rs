@@ -845,7 +845,7 @@ impl InteractiveRuntimeHost {
         live_workspace.replace_auxiliary_artifacts(&auxiliary_artifacts)?;
         live_workspace.update(|state| {
             state.live_state.updated_at_unix_ms = unix_time_millis().unwrap_or(0);
-            state.live_state.latest_step.preview_field = Some(preview_field.clone());
+            state.set_idle_preview(Some(preview_field.clone()));
             replace_cached_preview_fields(state, cached_fields.clone());
         });
         Ok(())
@@ -1109,7 +1109,7 @@ impl InteractiveRuntimeHost {
             })?;
         live_workspace.update(|state| {
             state.live_state.updated_at_unix_ms = unix_time_millis().unwrap_or(0);
-            state.live_state.latest_step.preview_field = Some(preview_field.clone());
+            state.set_idle_preview(Some(preview_field.clone()));
             replace_cached_preview_fields(state, cached_fields.clone());
         });
         Ok(())
@@ -1152,7 +1152,7 @@ fn refresh_interactive_preview_snapshot(
     let preview_field = fullmag_runner::snapshot_planned_problem_preview(&problem, &plan, request)?;
     live_workspace.update(|state| {
         state.live_state.updated_at_unix_ms = unix_time_millis().unwrap_or(0);
-        state.live_state.latest_step.preview_field = Some(preview_field.clone());
+        state.set_idle_preview(Some(preview_field.clone()));
         upsert_cached_preview_field(state, &preview_field);
     });
     Ok(())
@@ -1263,7 +1263,7 @@ fn refresh_interactive_preview_runtime_display(
     };
     live_workspace.update(|state| {
         apply_step_stats_to_idle_live_state(state, &step_stats);
-        state.live_state.latest_step.preview_field = preview_field.clone();
+        state.set_idle_preview(preview_field.clone());
         if let Some(preview_field) = preview_field.as_ref() {
             upsert_cached_preview_field(state, preview_field);
         }

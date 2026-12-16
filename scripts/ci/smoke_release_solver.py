@@ -26,6 +26,9 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, 
     receipt = directory / "receipt.json"
     child_env = dict(env, FULLMAG_API_INSTANCE_ID=instance, FULLMAG_API_BIND_IP="127.0.0.1",
                      FULLMAG_LAUNCHED_BY="desktop", FULLMAG_REPO_ROOT=str(cli.parent.parent))
+    if solve:
+        # A tiny solve can finish between two UI publications.
+        child_env["FULLMAG_LIVE_PUBLISH_INTERVAL_MS"] = "1800"
     process = subprocess.Popen([
         cli, "--interactive", *([] if solve else ["--wait-for-solve"]), "--ui", "desktop", "--launched-by", "desktop",
         "--api-port", str(port), "--expect-script-sha256", hashlib.sha256(script.read_bytes()).hexdigest(),
@@ -55,6 +58,13 @@ def check_script_window(cli: Path, script: Path, env: dict, directory: Path, *, 
             web = cli.parent.parent / ".fullmag/local/web/workspace/index.html"
             if response.read() != web.read_bytes():
                 raise RuntimeError("Desktop script API did not serve the packaged workspace")
+        if solve:
+            certificate = directory / "results/artifacts/mesh/fdm_grid_certificate.json"
+            expected_grid = json.loads(certificate.read_text(encoding="utf-8"))["certificate"]["grid_fingerprint"]
+            with client.open(api + "/v2/sessions/current/status", timeout=10) as response:
+                live = json.load(response)["resources"]
+            if not expected_grid or live.get("domain_generation_id") != expected_grid:
+                raise ValueError(f"Desktop workspace did not accept the solver grid: {live.get('domain_generation_id')}")
     finally:
         if process.poll() is None:
             (directory / "stop-request").touch()
