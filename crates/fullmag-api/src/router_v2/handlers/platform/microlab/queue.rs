@@ -204,6 +204,8 @@ enum Mode {
 struct Activity {
     id: u64,
     mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temporary_engine: Option<bool>,
     name: String,
     status: String,
     project_id: u64,

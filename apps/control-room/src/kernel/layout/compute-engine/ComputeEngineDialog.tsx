@@ -205,6 +205,9 @@ export function ComputeEngineDialog({ open, message, onOpenChange, onNavigateToH
                       ))}
                     </div>
                     {!split && <p>Hybrid needs a linear study with at least two Run or Relax stages.</p>}
+                    {mode === "hybrid" && split && (
+                      <p>Each switch transfers magnetization and starts a new solver clock.</p>
+                    )}
                   </fieldset>
                   {mode === "hybrid" && split && <StageAssignments stages={stages} local={local}
                     assign={(stageId, onLocal) => {

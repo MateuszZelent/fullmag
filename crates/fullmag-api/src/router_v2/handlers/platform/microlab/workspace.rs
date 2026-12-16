@@ -408,6 +408,8 @@ struct ActiveTaskRecord {
     #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
+    temporary_engine: bool,
+    #[serde(default)]
     simulation_file: SimulationFileInfo,
     #[serde(default)]
     script_path: FlexibleText,
@@ -511,6 +513,8 @@ pub(super) struct WorkspaceTask {
     slurm_job_id: Option<String>,
     project_id: Option<i64>,
     mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temporary_engine: Option<bool>,
     progress: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     partition: Option<String>,
@@ -1053,6 +1057,7 @@ fn map_task_record(task: ActiveTaskRecord) -> Option<WorkspaceTask> {
             .filter(|id| !id.is_empty() && id.len() <= 128),
         project_id: task.project_id,
         mode,
+        temporary_engine: task.temporary_engine.then_some(true),
         progress: task
             .progress
             .filter(|progress| (0..=100).contains(progress))
@@ -1293,6 +1298,15 @@ mod tests {
         assert_eq!(projected.tasks.len(), 2);
         assert_eq!(projected.tasks[0].mode, "headless");
         assert_eq!(projected.tasks[1].mode, "ui");
+    }
+
+    #[test]
+    fn temporary_worker_is_not_an_interactive_session() {
+        let mut record = task(1, Some(TEST_USER_ID), Some("fullmag"), Some("headless"), "RUNNING");
+        record.temporary_engine = true;
+        let projected = project_tasks(vec![record], TEST_USER_ID);
+        assert_eq!(projected.tasks[0].mode, "headless");
+        assert_eq!(projected.tasks[0].temporary_engine, Some(true));
     }
 
     #[test]

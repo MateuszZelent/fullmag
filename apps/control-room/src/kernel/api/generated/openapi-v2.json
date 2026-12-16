@@ -71241,6 +71241,9 @@
                                   "null"
                                 ]
                               },
+                              "temporary_engine": {
+                                "type": "boolean"
+                              },
                               "time_limit": {
                                 "type": "string"
                               }
@@ -74168,6 +74171,9 @@
                           "status": {
                             "type": "string"
                           },
+                          "temporary_engine": {
+                            "type": "boolean"
+                          },
                           "time_limit": {
                             "type": "string"
                           }
@@ -74352,6 +74358,9 @@
                           },
                           "status": {
                             "type": "string"
+                          },
+                          "temporary_engine": {
+                            "type": "boolean"
                           },
                           "time_limit": {
                             "type": "string"

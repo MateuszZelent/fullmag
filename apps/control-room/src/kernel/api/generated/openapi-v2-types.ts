@@ -33340,6 +33340,7 @@ export interface operations {
                             started_at: string | null;
                             status: string;
                             submitted_at: string | null;
+                            temporary_engine?: boolean;
                             time_limit: string;
                         }[];
                         enabled: boolean;
@@ -34487,6 +34488,7 @@ export interface operations {
                             started_at_ms?: number;
                             state_reason?: string;
                             status: string;
+                            temporary_engine?: boolean;
                             time_limit?: string;
                         }[];
                         sessions: {
@@ -34539,6 +34541,7 @@ export interface operations {
                             started_at_ms?: number;
                             state_reason?: string;
                             status: string;
+                            temporary_engine?: boolean;
                             time_limit?: string;
                         }[];
                         /** @description False when the upstream queue cannot identify Fullmag tasks reliably. */

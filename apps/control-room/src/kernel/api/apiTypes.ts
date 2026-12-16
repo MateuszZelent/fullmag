@@ -1990,6 +1990,7 @@ export interface MicroLabLogReply {
 
 export interface MicroLabCatalogActivity {
   id: number;
+  temporary_engine?: boolean;
   mode: "remote" | "remote-controlled" | "headless";
   name: string;
   status: string;

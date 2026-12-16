@@ -355,6 +355,7 @@
                             "type": "integer",
                             "minimum": 1
                           },
+                          "temporary_engine": { "type": "boolean" },
                           "mode": {
                             "type": "string",
                             "enum": [

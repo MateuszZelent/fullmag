@@ -488,7 +488,7 @@ export function MicroLabWorkloadInspector({
                     </div>
                     <div>
                       <dt>Execution mode</dt>
-                      <dd>{workload.kind}</dd>
+                      <dd>{workload.temporaryEngine ? "Compute Engine · temporary scratch" : workload.kind}</dd>
                     </div>
                     {workload.scriptPath && (
                       <div>
@@ -710,7 +710,7 @@ export function MicroLabWorkloadInspector({
               </Button>
             )}
 
-            {onCloneToLauncher && (
+            {onCloneToLauncher && !workload.temporaryEngine && (
               <Button
                 onClick={() => onCloneToLauncher(workload)}
                 size="sm"

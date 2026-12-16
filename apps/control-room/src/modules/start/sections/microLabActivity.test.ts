@@ -40,6 +40,16 @@ it("counts each active workload once, without merging container and task IDs or 
   expect(activity(undefined, catalog).active).toHaveLength(2);
 });
 
+it("keeps a temporary engine in tasks even when a stale catalog lists it as a Remote tab", () => {
+  const tasks = workspace.tasks.map(task => task.id === 3 ? { ...task, temporary_engine: true } : task);
+  const { active } = activity({ ...workspace, tasks }, { ...catalog, workers: [
+    { id: 3, name: "Old connection", status: "RUNNING", project_id: 8 },
+  ] });
+  expect(active.filter(item => item.key === "task:3")).toMatchObject([
+    { kind: "Headless", temporaryEngine: true, phase: "Queued", name: "Laptop" },
+  ]);
+});
+
 it("finds partial names without diacritics, multiple words and job IDs", () => {
   expect(matches("Próba Łódź #852", "lodz pro")).toBe(true);
   expect(matches("Próba Łódź #852", "852")).toBe(true);
