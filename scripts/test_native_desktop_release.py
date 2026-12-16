@@ -312,6 +312,12 @@ class NativeDesktopReleaseTests(unittest.TestCase):
                     self.assertEqual(manifest["family"], path.parent.name)
                     packs[manifest["family"]] = manifest["engines"]
                 self.assertEqual(set(packs), {"cpu-reference", "fdm-cuda", "fem-cpu-native", "fem-gpu"})
+                public_strict = {
+                    (e["backend"], e["device"], e["precision"])
+                    for entries in packs.values() for e in entries
+                    if e["public"] and e["mode"] == "strict" and e["stability"] == "production"
+                }
+                self.assertEqual(public_strict, {("fdm", "cpu", "double"), ("fdm", "gpu", "double")})
                 self.assertEqual({e["precision"] for e in packs["fdm-cuda"]}, {"double", "single"})
                 for device, family in (("cpu", "fem-cpu-native"), ("gpu", "fem-gpu")):
                     self.assertEqual(packs[family], [{

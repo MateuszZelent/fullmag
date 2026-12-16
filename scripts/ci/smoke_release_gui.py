@@ -55,10 +55,20 @@ def check_api(root, api):
     if workspace != (root / ".fullmag/local/web/workspace/index.html").read_bytes():
         raise RuntimeError("The desktop API did not serve the packaged workspace")
     _, body = fetch("/v2/platform/capabilities")
-    expected = dict(backend="fdm", device="cpu", precision="double", public=True,
-                    runtime_family="cpu-reference", status="available")
-    if not any(expected.items() <= entry.items() for entry in json.loads(body)["engines"]):
-        raise RuntimeError("The packaged FDM CPU engine is unavailable in Control Room")
+    engines = json.loads(body)["engines"]
+    expected = [("fdm", "cpu", "cpu-reference")]
+    if (root / "runtimes/fdm-cuda").is_dir():
+        expected.extend([("fdm", "gpu", "fdm-cuda"), ("fem", "cpu", "fem-cpu-native"),
+                         ("fem", "gpu", "fem-gpu")])
+    for backend, device, family in expected:
+        # The start screen lists public production engines and labels experimental ones separately.
+        fields = dict(backend=backend, device=device, mode="strict", precision="double",
+                      runtime_family=family, public=backend == "fdm",
+                      stability="production" if backend == "fdm" else "experimental")
+        statuses = [e["status"] for e in engines if fields.items() <= e.items()]
+        allowed = {"available", "missing_driver"} if device == "gpu" else {"available"}
+        if len(statuses) != 1 or statuses[0] not in allowed:
+            raise RuntimeError(f"Incorrect Control Room capability for {family}: {statuses}")
 
 
 def check_external_ui(root: Path, home: str, env: dict) -> None:

@@ -242,7 +242,7 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
             self.assertEqual((manifest.parent / pack["worker"]).resolve(strict=True), cli)
             self.assertEqual(pack["engines"], [{
                 "backend": "fdm", "device": "cpu", "mode": "strict",
-                "precision": "double", "public": True, "stability": "reference",
+                "precision": "double", "public": True, "stability": "production",
             }])
 
     def test_both_release_jobs_smoke_the_packaged_cpu_solver_before_upload(self) -> None:

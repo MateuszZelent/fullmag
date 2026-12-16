@@ -21,7 +21,7 @@ def stage(root: Path, version: str, *, native=False, mpi=False, windows=os.name 
         prerequisite = root / ("prerequisites/MSMpiSetup.exe" if windows else "lib/libmpi.so.12")
         if not native or not prerequisite.is_file() or not prerequisite.stat().st_size:
             raise ValueError(f"MPI requires a native archive with {prerequisite}")
-    packs = {"cpu-reference": [engine("fdm", "cpu", "reference", public=True)]}
+    packs = {"cpu-reference": [engine("fdm", "cpu", "production", public=True)]}
     if native:
         for component in ("fdm", "fem", "postprocess"):
             if windows:
