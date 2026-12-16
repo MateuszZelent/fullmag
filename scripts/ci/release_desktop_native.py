@@ -277,7 +277,21 @@ def external_cuda_functions(source):
     return source, len(names)
 
 
-def prepare_windows_mfem(src):
+def patch_mfem_mpi_communicator(path):
+    # MPI enables five extra host functions with extended device lambdas.
+    # Limit the linkage change to these declarations in the pinned MFEM tree.
+    raw = path.read_bytes()
+    for name in (b"ExtractSubArray", b"SetSubArray", b"BooleanAddMult", b"BooleanReduceApply"):
+        declaration = b"static void " + name + b"("
+        if raw.count(declaration) != (2 if name == b"SetSubArray" else 1):
+            raise ValueError(f"Unexpected MFEM source: {path.name}")
+        raw = raw.replace(declaration, b"inline void " + name + b"(")
+    path.write_bytes(raw)
+
+
+def prepare_windows_mfem(src, *, mpi):
+    if mpi:
+        patch_mfem_mpi_communicator(src / "general/communication.cpp")
     select_portable_mfem_reducer(src / "general/reducers.hpp")
     patch_header(src / "linalg/kernels.hpp", b"const real_t Epsilon =", b"constexpr real_t Epsilon =")
     # These are host-only lambdas. Retain the abort, avoiding device inline
@@ -322,7 +336,7 @@ def build_mfem(work, src):
     if subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip() != MFEM_REF:
         raise ValueError("Unexpected MFEM source revision")
     if WINDOWS:
-        prepare_windows_mfem(src)
+        prepare_windows_mfem(src, mpi=DEVICE_POISSON)
     build = work / "mfem-build"
     env = cmake_env(work)
     configure(work, src, build, mfem_flags(work, mpi=DEVICE_POISSON), env)

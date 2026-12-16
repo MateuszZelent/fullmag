@@ -389,6 +389,22 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(result, sample.replace("static", "inline", 1))
 
+    def test_windows_mpi_communicator_cuda_hosts_keep_their_overloads(self):
+        names = ("ExtractSubArray", "SetSubArray", "SetSubArray", "BooleanAddMult", "BooleanReduceApply")
+        source = self.work / "communication.cpp"
+        other = b"static void BuildNeighborDofTable() {}\r\n"
+        hosts = b"".join(
+            f"template <typename T>\r\nstatic void {name}(T &v, int (&a)[{i + 1}]) {{}}\r\n".encode()
+            for i, name in enumerate(names)
+        )
+        source.write_bytes(other + hosts)
+        patch = self.native["patch_mfem_mpi_communicator"]
+        patch(source)
+        self.assertEqual(source.read_bytes(), other + hosts.replace(b"static void ", b"inline void "))
+        source.write_bytes(other + hosts.replace(b"SetSubArray", b"UnexpectedOverload", 1))
+        with self.assertRaisesRegex(ValueError, "communication.cpp"):
+            patch(source)
+
     def test_windows_mfem_uses_the_portable_integer_log(self):
         header = self.work / "reducers.hpp"
         stub = "#elif defined(_MSC_VER)\n      return sizeof(unsigned) * 8 - __lzclz(N);\n#else\n"
