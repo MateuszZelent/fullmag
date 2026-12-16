@@ -138,6 +138,7 @@ jobs:
       - name: Run release binary smoke tests
         run: |
           cargo test --locked -p fullmag-build-info -p fullmag-cli --lib
+          cargo test --locked --release -p fullmag-desktop --bin fullmag-ui -- api_sidecar::tests desktop_acl::tests
           python scripts/ci/smoke_release_binaries.py target/release "$GITHUB_SHA"
 
       - name: Build Python wheel package

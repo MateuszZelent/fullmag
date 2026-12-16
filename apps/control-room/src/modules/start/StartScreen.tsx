@@ -132,12 +132,12 @@ export function StartScreen({ kernel }: ModuleProps) {
   // The HTTP workspace API is the source of every list when the backend serves
   // it; the desktop host's own data is the fallback, and still serves dialogs,
   // reading and running scripts and revealing files.
-  const workspaceApi = useWorkspaceItems();
+  const rawWorkspaceApi = useWorkspaceItems();
   const preferences = useStartPreferences();
   const desktopRecent = useRecentIndex();
   const desktopScripts = useWorkspaceScripts();
-  const source = useWorkspaceSource(workspaceApi, desktopRecent, desktopScripts);
-  const { recent, scripts, results } = source;
+  const source = useWorkspaceSource(rawWorkspaceApi, desktopRecent, desktopScripts);
+  const { recent, scripts, results, workspace: workspaceApi } = source;
   const runtimeContext = useRuntimeContext();
   const canUseDesktopFs = useCanUseLocalDesktopFs();
   const canBrowseServerFiles = Boolean(

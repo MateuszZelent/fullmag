@@ -1,10 +1,13 @@
 """Launch the extracted Tauri app under Xvfb and close its window normally."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -30,6 +33,11 @@ def check_api(root, api):
     env = api.environ()
     if env["FULLMAG_API_BIND_IP"] != "127.0.0.1":
         raise RuntimeError("The desktop API is not bound to loopback")
+    expected = Path(env["XDG_DATA_HOME"]) / "fullmag"
+    if Path(env["FULLMAG_STATE_ROOT"]) != expected:
+        raise RuntimeError("The packaged app is writing runtime state outside the user profile")
+    if Path(env["FULLMAG_WORKSPACE_STATE_DIR"]) != expected:
+        raise RuntimeError("The desktop and API disagree on the workspace database")
     base = "http://127.0.0.1:" + str(int(env["FULLMAG_API_PORT"]))
     instance = env["FULLMAG_API_INSTANCE_ID"]
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -53,14 +61,69 @@ def check_api(root, api):
         raise RuntimeError("The packaged FDM CPU engine is unavailable in Control Room")
 
 
+def check_external_ui(root: Path, home: str, env: dict) -> None:
+    """An arbitrary loopback server must have no access to the user's workspace."""
+    reports = queue.Queue()
+
+    class TestPage(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/workspace/":
+                self.send_error(404)
+                return
+            body = b"""<!DOCTYPE html><title>Fullmag</title>
+            <script>
+            (async () => {
+                let result = "granted";
+                try {
+                    await window.__TAURI__.core.invoke("workspace_list", {query: {kind: "script"}});
+                } catch (error) {
+                    result = String(error);
+                }
+                await fetch("/result", {method: "POST", body: result});
+            })();
+            </script>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path != "/result":
+                self.send_error(404)
+                return
+            size = int(self.headers["Content-Length"])
+            reports.put(self.rfile.read(min(size, 4096)).decode())
+            self.send_response(204)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), TestPage) as server:
+        url = f"http://127.0.0.1:{server.server_port}/workspace/"
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            ui = subprocess.Popen([root / "bin/fullmag-ui"], env=dict(env, FULLMAG_UI_URL=url), cwd=home)
+            try:
+                result = reports.get(timeout=40)
+                if "workspace_list not allowed by ACL" not in result:
+                    raise RuntimeError(f"Expected a Tauri ACL refusal for a foreign origin, got {result!r}")
+                print("Verified that an external loopback UI cannot read the workspace")
+            finally:
+                # The external test page has no owned API or work to save.
+                if ui.poll() is None:
+                    ui.terminate()
+                    ui.wait(timeout=10)
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
 def smoke(root: Path) -> None:
     root = root.resolve(strict=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FULLMAG_", "PYTHON"))}
     connection = display.Display()
     with tempfile.TemporaryDirectory(prefix="fm-desktop-") as home:
         env.update(HOME=home, XDG_DATA_HOME=home + "/data", XDG_CACHE_HOME=home + "/cache",
-                   XDG_CONFIG_HOME=home + "/config", FULLMAG_STATE_ROOT=home + "/state",
-                   FULLMAG_WORKSPACE_STATE_DIR=home + "/workspace", FULLMAG_STATE_DIR=home + "/user",
+                   XDG_CONFIG_HOME=home + "/config",
                    GDK_BACKEND="x11", LIBGL_ALWAYS_SOFTWARE="1")
         ui = subprocess.Popen([root / "bin/fullmag-ui"], env=env, cwd=home)
         api = None
@@ -103,6 +166,7 @@ def smoke(root: Path) -> None:
             if api and api.is_running():
                 api.kill()
                 api.wait(timeout=5)
+        check_external_ui(root, home, env)
 
 
 if __name__ == "__main__":

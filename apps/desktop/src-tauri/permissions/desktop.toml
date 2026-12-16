@@ -1,0 +1,26 @@
+[[permission]]
+identifier = "allow-owned-workspace"
+description = "Use the desktop workspace and consent-checked script commands of this Fullmag instance."
+commands.allow = [
+    "app_build_info",
+    "compute_probe",
+    "get_app_config",
+    "local_compute_operator_capability",
+    "local_window_bridge_capability",
+    "workspace_list",
+    "workspace_history",
+    "workspace_open_script_dialog",
+    "workspace_open_script",
+    "workspace_read_script_text",
+    "workspace_reveal",
+    "script_pick",
+    "script_open_recent",
+    "script_preflight",
+    "script_run",
+    "script_run_status",
+    "script_run_stop",
+    "script_trust_forget",
+    "python_interpreter_status",
+    "script_save_new",
+    "script_save_and_bind",
+]

@@ -237,6 +237,24 @@ describe("useWorkspaceSource", () => {
       expect(await browser().scripts.open("wi-s")).toBe(NEEDS_DESKTOP);
     });
 
+    it("refreshes native script IDs after the API adds a script without a window focus change", async () => {
+      const workspace = makeWorkspace(readyState());
+      const desktop = desktopScriptsReady();
+      const source = await mount(workspace, makeDesktopRecent(desktopUnavailable), desktop);
+      await source().workspace.addByPath("/work/new.py");
+      expect(desktop.refresh).toHaveBeenCalledTimes(1);
+
+      vi.mocked(workspace.addByPath).mockResolvedValueOnce({ failure: "Missing file" });
+      await source().workspace.addByPath("/work/missing.py", "script");
+      vi.mocked(workspace.addByPath).mockResolvedValueOnce({ item: apiItem({ id: "p", kind: "project" }) });
+      await source().workspace.addByPath("/work/new.fms", "project");
+      expect(desktop.refresh).toHaveBeenCalledTimes(1);
+
+      host.available = false;
+      await source().workspace.addByPath("/server/remote.py", "script");
+      expect(desktop.refresh).toHaveBeenCalledTimes(1);
+    });
+
     it("registers a script the desktop picker opened with the backend, so its row exists", async () => {
       const workspace = makeWorkspace(readyState());
       const desktop = desktopScriptsReady(4);
