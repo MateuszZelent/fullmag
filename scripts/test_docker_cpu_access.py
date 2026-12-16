@@ -83,6 +83,19 @@ class DockerCpuAccessContract(unittest.TestCase):
         self.assertIn("FULLMAG_HOST_LEDGER_PROFILE=group-ledger-v1", arguments)
         self.assertIn("entrypoint._probe_cuda_devices()", arguments[-1])
         compile(arguments[-1], "<cuda-probe>", "exec")
+        self.assertGreaterEqual(docker_dev.DOCKER_GPU_PROBE_TIMEOUT_SECONDS, 120)
+        self.assertEqual(run.call_args.kwargs.get("timeout"), docker_dev.DOCKER_GPU_PROBE_TIMEOUT_SECONDS)
+
+    def test_gpu_probe_timeout_remains_fail_closed_in_auto_and_required_modes(self):
+        image = "sha256:" + "a" * 64
+        for policy in ("auto", "required"):
+            with patch.object(
+                docker_dev,
+                "_docker_capture",
+                side_effect=docker_dev.DirectDockerOutcomeUnknown("timed out"),
+            ):
+                with self.assertRaises(docker_dev.DirectDockerOutcomeUnknown):
+                    docker_dev._verify_docker_gpu_access("gpu", policy, image, "fullmag-test")
 
     def test_compose_cpu_has_no_gpu_overlay_or_device_request(self):
         with tempfile.TemporaryDirectory() as directory:
