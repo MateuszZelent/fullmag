@@ -4669,14 +4669,21 @@ fn recover_accepted_fem_worker_attempt(
         bail!("accepted FEM worker receipt belongs to a stale task claim");
     }
     refuse_known_prelaunch_failure(&existing_path, receipt_identity)?;
+    let wire = read_completed_worker_receipt(&existing_path, receipt_identity)?;
+    let completion = match &wire {
+        WorkerExecutionCompletedReceiptWire::V4(receipt) => receipt.completion.as_ref(),
+        _ => None,
+    };
     let expected_accepted_state_ref =
         crate::accepted_fem_study_worker::accepted_state_ref_from_attempt_snapshot(
             &existing_path,
             accepted_step,
             runtime,
+            declared_outputs,
+            completion,
         )
         .context("load accepted FEM state identity for receipt recovery")?;
-    recover_completed_worker_execution(
+    recover_completed_worker_execution_from_receipt(
         store,
         &existing_path,
         receipt_identity,
@@ -4684,6 +4691,8 @@ fn recover_accepted_fem_worker_attempt(
         accepted_step.claim.lease.budget.storage_bytes,
         Some(&expected_accepted_state_ref),
         None,
+        WorkerOutputContract::Legacy,
+        wire,
     )
 }
 

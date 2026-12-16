@@ -173,7 +173,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker',
-             'accepted_fem_modal_worker::bdmm::tests', '--', '--test-threads=1'),
+             'bdmm', '--', '--test-threads=1'),
         ),
         "static-field-probes": _static_probe_tests(),
         "authoring-contracts": (
