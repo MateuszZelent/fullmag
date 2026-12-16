@@ -813,6 +813,40 @@ set_target_properties(fullmag_fem PROPERTIES
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/fullmag-fem-library-path.txt"
     CONTENT "$<TARGET_FILE:fullmag_fem>\n")
 
+# Transport is part of the shared library even in a package-only build.
+if(FULLMAG_USE_MFEM_STACK)
+    set(FULLMAG_OET0_PRODUCTION_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/conservative_constraint_rank.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/periodic_charge_potential.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/conservative_current_view.cpp
+    )
+    set(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT 0)
+    foreach(FULLMAG_OET0_SOURCE IN LISTS FULLMAG_OET0_PRODUCTION_SOURCES)
+        if(EXISTS "${FULLMAG_OET0_SOURCE}")
+            math(EXPR FULLMAG_OET0_PRODUCTION_SOURCE_COUNT
+                "${FULLMAG_OET0_PRODUCTION_SOURCE_COUNT} + 1")
+        endif()
+    endforeach()
+    list(LENGTH FULLMAG_OET0_PRODUCTION_SOURCES
+        FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
+    if(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT GREATER 0 AND
+            NOT FULLMAG_OET0_PRODUCTION_SOURCE_COUNT EQUAL
+                FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
+        message(FATAL_ERROR
+            "OE-T0 production source set is partial; rank, periodic potential, and current view must appear together")
+    endif()
+    if(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT EQUAL
+            FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
+        target_sources(fullmag_fem PRIVATE
+            ${FULLMAG_OET0_PRODUCTION_SOURCES})
+    endif()
+endif()
+
+option(FULLMAG_FEM_BUILD_TESTS "Build FEM contract tests and benchmarks" ON)
+if(NOT FULLMAG_FEM_BUILD_TESTS)
+    return()
+endif()
+
 # ── Tests ──
 enable_testing()
 
@@ -983,38 +1017,12 @@ if(FULLMAG_USE_MFEM_STACK)
     )
     add_test(NAME fem_steady_transport_contract COMMAND fem_steady_transport_contract)
 
-    # OE-T0 TDD target. The three production TUs (rank, periodic potential,
-    # and conservative current view) are added only in GREEN; keeping them out
-    # lets CMake configure and makes RED occur on the first missing rank/view
-    # public API rather than an unrelated existing target.
     add_executable(
         fem_conservative_current_view_contract
         tests/conservative_current_view_contract.cpp
     )
-    set(FULLMAG_OET0_PRODUCTION_SOURCES
-        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/conservative_constraint_rank.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/periodic_charge_potential.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/cpu/mfem/transport/conservative_current_view.cpp
-    )
-    set(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT 0)
-    foreach(FULLMAG_OET0_SOURCE IN LISTS FULLMAG_OET0_PRODUCTION_SOURCES)
-        if(EXISTS "${FULLMAG_OET0_SOURCE}")
-            math(EXPR FULLMAG_OET0_PRODUCTION_SOURCE_COUNT
-                "${FULLMAG_OET0_PRODUCTION_SOURCE_COUNT} + 1")
-        endif()
-    endforeach()
-    list(LENGTH FULLMAG_OET0_PRODUCTION_SOURCES
-        FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
-    if(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT GREATER 0 AND
-            NOT FULLMAG_OET0_PRODUCTION_SOURCE_COUNT EQUAL
-                FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
-        message(FATAL_ERROR
-            "OE-T0 production source set is partial; rank, periodic potential, and current view must appear together")
-    endif()
     if(FULLMAG_OET0_PRODUCTION_SOURCE_COUNT EQUAL
             FULLMAG_OET0_EXPECTED_SOURCE_COUNT)
-        target_sources(fullmag_fem PRIVATE
-            ${FULLMAG_OET0_PRODUCTION_SOURCES})
         target_sources(fem_conservative_current_view_contract PRIVATE
             ${FULLMAG_OET0_PRODUCTION_SOURCES}
             cpu/mfem/common/sparse_linear_solver.cpp

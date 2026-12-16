@@ -70,6 +70,16 @@ class NativeDesktopReleaseTests(unittest.TestCase):
         self.assertTrue((lib / "libcudart_static.a").is_file())
         self.assertFalse((lib / "libcublas_static.a").exists())
 
+    def test_driverless_build_keeps_production_transport_sources(self):
+        flags = self.native["fullmag_flags"](self.work)
+        self.assertIn("-DFULLMAG_FEM_BUILD_TESTS=OFF", flags)
+        cmake = (ROOT / "backends/fem/CMakeLists.txt").read_text()
+        libraries, tests = cmake.split("if(NOT FULLMAG_FEM_BUILD_TESTS)")
+        self.assertIn('option(FULLMAG_FEM_BUILD_TESTS "Build FEM contract tests and benchmarks" ON)', libraries)
+        self.assertIn("target_sources(fullmag_fem PRIVATE\n            ${FULLMAG_OET0_PRODUCTION_SOURCES})", libraries)
+        self.assertIn("fullmag_find_cuda_driver_library(FULLMAG_CUDA_DRIVER_LIBRARY)", tests)
+        self.assertNotIn("target_sources(fullmag_fem PRIVATE", tests)
+
     def test_native_link_uses_unique_products_without_bundling_sdk_or_driver(self):
         packager = runpy.run_path(str(ROOT / "scripts/ci/stage_release_native.py"))
         for windows in (True, False):
