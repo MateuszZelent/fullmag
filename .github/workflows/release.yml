@@ -195,6 +195,7 @@ jobs:
 
       - name: Build Python wheel package
         env:
+          FULLMAG_DESKTOP_WHEEL: '1'
           FULLMAG_BUILD_VERSION_FILE: ${{ runner.temp }}/fullmag-release-version.json
         run: |
           python -m pip install --upgrade pip build
@@ -324,6 +325,7 @@ jobs:
 
       - name: Build Python wheel package
         env:
+          FULLMAG_DESKTOP_WHEEL: '1'
           FULLMAG_BUILD_VERSION_FILE: ${{ runner.temp }}/fullmag-release-version.json
         shell: pwsh
         run: |

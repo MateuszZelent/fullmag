@@ -3,6 +3,22 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import zipfile
+
+
+def verify_desktop_importer(root: Path) -> None:
+    python = root / "python"
+    site = python / "site-packages"
+    wheels = list(python.glob("fullmag-*.whl"))
+    if len(wheels) != 1:
+        raise ValueError("Expected one Fullmag desktop wheel")
+    cli = "fullmag/importers/mx3/cli.py"
+    bridge = "fullmag/importers/mx3/valid_bridge.py"
+    with zipfile.ZipFile(wheels[0]) as wheel:
+        if bridge in wheel.namelist() or (site / bridge).exists():
+            raise ValueError("The developer module valid_bridge is present in the desktop release")
+        if cli not in wheel.namelist() or not (site / cli).is_file() or wheel.read(cli) != (site / cli).read_bytes():
+            raise ValueError("The desktop wheel and installed package must include the same MuMax3 importer")
 
 
 def verify(root: Path, tag: str, commit: str, platform: str) -> None:
@@ -29,6 +45,7 @@ def verify(root: Path, tag: str, commit: str, platform: str) -> None:
                 digest.update(chunk)
         if digest.hexdigest() != expected[name]:
             raise ValueError(f"SHA-256 mismatch: {name}")
+    verify_desktop_importer(root)
     print(f"Verified {len(files)} files for {tag} ({platform}, {commit})")
 
 

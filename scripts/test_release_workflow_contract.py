@@ -10,6 +10,7 @@ import sysconfig
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import yaml
 
@@ -68,6 +69,15 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 content = (ROOT / name).read_bytes()
                 (root / name).write_bytes(content)
                 manifest["files_sha256"][name] = hashlib.sha256(content).hexdigest()
+            importer = "fullmag/importers/mx3/cli.py"
+            target = root / "python/site-packages" / importer
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"importer")
+            wheel = root / "python/fullmag-0.1.0-py3-none-any.whl"
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr(importer, target.read_bytes())
+            for path in (target, wheel):
+                manifest["files_sha256"][path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
             manifest_path.write_text(json.dumps(manifest))
             subprocess.run([*command, "linux-x86_64"], check=True, capture_output=True)
             # An internally consistent inventory can still omit the attribution.
@@ -86,6 +96,29 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
             self.assertNotEqual(subprocess.run([*command, "linux-x86_64"], capture_output=True).returncode, 0)
             binary.unlink()
             self.assertNotEqual(subprocess.run([*command, "linux-x86_64"], capture_output=True).returncode, 0)
+
+    def test_desktop_rejects_the_developer_bridge_in_either_python_copy(self) -> None:
+        verify = runpy.run_path(str(ROOT / "scripts/ci/verify_release_bundle.py"))["verify_desktop_importer"]
+        importer = "fullmag/importers/mx3/cli.py"
+        bridge = "fullmag/importers/mx3/valid_bridge.py"
+        for section in ("site", "wheel", "neither"):
+            with self.subTest(section=section), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                python = root / "python"
+                site = python / "site-packages"
+                (site / importer).parent.mkdir(parents=True)
+                (site / importer).write_bytes(b"importer")
+                if section == "site":
+                    (site / bridge).write_bytes(b"developer")
+                with zipfile.ZipFile(python / "fullmag-0.1-py3-none-any.whl", "w") as wheel:
+                    wheel.writestr(importer, b"importer")
+                    if section == "wheel":
+                        wheel.writestr(bridge, b"developer")
+                if section == "neither":
+                    verify(root)
+                else:
+                    with self.assertRaisesRegex(ValueError, "valid_bridge"):
+                        verify(root)
 
     def test_workflow_defines_required_inputs(self) -> None:
         content = RELEASE_WORKFLOW.read_text(encoding="utf-8")
@@ -117,6 +150,8 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 commands = "\n".join(step.get("run", "") for step in jobs[job]["steps"])
                 self.assertLess(commands.index("stage_release_python.py"), commands.index("files_sha256"))
                 self.assertEqual(commands.count("stage_release_python.py"), 1)
+                wheel = next(step for step in jobs[job]["steps"] if step.get("name") == "Build Python wheel package")
+                self.assertEqual(wheel["env"]["FULLMAG_DESKTOP_WHEEL"], "1")
 
     def test_release_uses_only_hashed_desktop_wheels(self) -> None:
         stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_python.py"))
