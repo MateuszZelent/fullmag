@@ -524,6 +524,7 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
         title: "Worker Provision Restart Test",
         goal: "Verify worker provision job and server-owned container record survive Hub restart.",
         mode: "solver_headless",
+        timeout_s: 43_200,
         target: "fullmag-solver",
         profile: "fullmag-fdm-cpu",
         entrypoint_source: "print('hello')\n",
@@ -643,6 +644,40 @@ describe("SQLite-persisted 4-lane provision_jobs queue, Hub restart survival & l
       };
       assert.equal(polledBuild.job.status, "ready");
       assert.equal(polledBuild.job.result?.backend_container, "fullmag-worktree-valid-slot-1-backend-1");
+
+      // Exercise the real worker-to-provisioner handoff for a twelve-hour scenario.
+      assert.equal(claimAttempt.timeout_s, 43_200);
+      const execRes = await fetch(`${base}/api/workers/attempts/${claimAttempt.attempt_id}/provision`, {
+        method: "POST",
+        headers: workerHeaders,
+        body: JSON.stringify({
+          worker_id: "runner-solver-1",
+          node_id: "eos",
+          checkout_id: "master",
+          mode: "exec_solver",
+          exec_payload: {
+            script_rel_path: "scenario.py",
+            files: [{ path: "package/scenario.py", content_base64: Buffer.from("print('hello')").toString("base64") }],
+            timeout_s: claimAttempt.timeout_s,
+          },
+        }),
+      });
+      assert.equal(execRes.status, 202);
+      const execClaim = await fetch(`${base}/api/provisioner/claim`, {
+        method: "POST",
+        headers: provHeaders,
+        body: JSON.stringify({ node_id: "eos", claimed_by: "prov-eos", lanes: ["build_up"] }),
+      });
+      assert.equal(execClaim.status, 200);
+      const { job: execJob } = (await execClaim.json()) as {
+        job: { job_id: string; mode: string; backend_container: string; exec_payload: { timeout_s: number } };
+      };
+      assert.equal(execJob.mode, "exec_solver");
+      assert.equal(execJob.backend_container, polledBuild.job.result?.backend_container);
+      assert.equal(execJob.exec_payload.timeout_s, claimAttempt.timeout_s);
+      store.completeProvisionJob({
+        job_id: execJob.job_id, claimed_by: "prov-eos", status: "completed", result: { exit_code: 0 },
+      });
 
       // Worker requests cleanup after Hub restart -> server derives server-owned container/network from SQLite!
       const reqCleanupRes = await fetch(`${base}/api/workers/attempts/${claimAttempt.attempt_id}/provision`, {

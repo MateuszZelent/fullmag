@@ -1,10 +1,10 @@
 {
   "get": {
     "tags": ["platform"],
-    "summary": "Check whether encrypted MicroLab host token persistence and 1-click resume are available for this local loopback UI",
+    "summary": "Read safe shared MicroLab profile preferences and local resume status for this loopback UI",
     "responses": {
       "200": {
-        "description": "Local loopback host vault capability and saved-token status",
+        "description": "Safe local profile preferences and saved-token status; credential contents are never returned",
         "content": {
           "application/json": {
             "schema": {
@@ -14,7 +14,18 @@
               "properties": {
                 "available": { "type": "boolean" },
                 "host_token_saved": { "type": "boolean" },
-                "can_resume": { "type": "boolean" }
+                "can_resume": { "type": "boolean" },
+                "preferences": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["module_enabled", "remember_on_host", "auto_sign_in", "profile_revision"],
+                  "properties": {
+                    "module_enabled": { "type": "boolean" },
+                    "remember_on_host": { "type": "boolean" },
+                    "auto_sign_in": { "type": "boolean" },
+                    "profile_revision": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+                  }
+                }
               }
             }
           }
@@ -22,11 +33,67 @@
       }
     }
   },
+  "put": {
+    "tags": ["platform"],
+    "summary": "Update shared encrypted MicroLab preferences with compare-and-swap",
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["module_enabled", "remember_on_host", "auto_sign_in", "profile_revision"],
+            "properties": {
+              "module_enabled": { "type": "boolean" },
+              "remember_on_host": { "type": "boolean" },
+              "auto_sign_in": { "type": "boolean" },
+              "profile_revision": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "200": {
+        "description": "Updated safe profile preferences",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["available", "host_token_saved", "can_resume"],
+              "properties": {
+                "available": { "type": "boolean" },
+                "host_token_saved": { "type": "boolean" },
+                "can_resume": { "type": "boolean" },
+                "preferences": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["module_enabled", "remember_on_host", "auto_sign_in", "profile_revision"],
+                  "properties": {
+                    "module_enabled": { "type": "boolean" },
+                    "remember_on_host": { "type": "boolean" },
+                    "auto_sign_in": { "type": "boolean" },
+                    "profile_revision": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "400": { "description": "Invalid preference update", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
+      "403": { "description": "Preference updates require a same-origin local loopback Fullmag UI", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
+      "409": { "description": "The shared profile changed since it was read", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } },
+      "503": { "description": "The shared Windows-user profile helper is unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } } }
+    }
+  },
   "delete": {
     "tags": ["platform"],
-    "summary": "Delete any encrypted MicroLab CLI token and /dev/shm grant saved on this local host",
+    "summary": "Forget the shared encrypted MicroLab CLI token and invalidate saved sessions",
     "responses": {
-      "204": { "description": "Saved host token and container session grant cleared" },
+      "204": { "description": "Shared saved token removed and authentication generation invalidated across local builds" },
       "403": {
         "description": "Host token persistence is restricted to local loopback Fullmag sessions",
         "content": {

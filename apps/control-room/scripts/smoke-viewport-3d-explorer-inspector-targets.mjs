@@ -1,3 +1,4 @@
+import { installMicroLabDeviceFixture } from "./lib/microlab-device-fixture.mjs";
 import { createSessionErrorHistoryFixture } from "./lib/session-error-history-fixture.mjs";
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -673,6 +674,7 @@ async function installAirboxIndependentFixtureResources(page, fixture) {
   await page.route("**/v2/platform/health", (route) =>
     fulfillJson(route, { active_session: true, status: "ok" }),
   );
+  await installMicroLabDeviceFixture(page);
   await page.route("**/v2/platform/public-context", (route) =>
     fulfillJson(route, {
       schema_version: "1.0.0",

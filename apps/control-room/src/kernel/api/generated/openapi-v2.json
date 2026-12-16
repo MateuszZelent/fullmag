@@ -69176,7 +69176,7 @@
         "operationId": "platform_delete_platform_microlab_device",
         "responses": {
           "204": {
-            "description": "Saved host token and container session grant cleared"
+            "description": "Shared saved token removed and authentication generation invalidated across local builds"
           },
           "401": {
             "content": {
@@ -69208,7 +69208,7 @@
             "description": "Host token persistence is restricted to local loopback Fullmag sessions"
           }
         },
-        "summary": "Delete any encrypted MicroLab CLI token and /dev/shm grant saved on this local host",
+        "summary": "Forget the shared encrypted MicroLab CLI token and invalidate saved sessions",
         "tags": [
           "platform"
         ]
@@ -69230,6 +69230,31 @@
                     },
                     "host_token_saved": {
                       "type": "boolean"
+                    },
+                    "preferences": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "auto_sign_in": {
+                          "type": "boolean"
+                        },
+                        "module_enabled": {
+                          "type": "boolean"
+                        },
+                        "profile_revision": {
+                          "pattern": "^[0-9a-f]{32}$",
+                          "type": "string"
+                        },
+                        "remember_on_host": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "module_enabled",
+                        "remember_on_host",
+                        "auto_sign_in",
+                        "profile_revision"
+                      ],
+                      "type": "object"
                     }
                   },
                   "required": [
@@ -69241,7 +69266,7 @@
                 }
               }
             },
-            "description": "Local loopback host vault capability and saved-token status"
+            "description": "Safe local profile preferences and saved-token status; credential contents are never returned"
           },
           "401": {
             "content": {
@@ -69263,7 +69288,159 @@
             }
           }
         },
-        "summary": "Check whether encrypted MicroLab host token persistence and 1-click resume are available for this local loopback UI",
+        "summary": "Read safe shared MicroLab profile preferences and local resume status for this loopback UI",
+        "tags": [
+          "platform"
+        ]
+      },
+      "put": {
+        "operationId": "platform_put_platform_microlab_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "auto_sign_in": {
+                    "type": "boolean"
+                  },
+                  "module_enabled": {
+                    "type": "boolean"
+                  },
+                  "profile_revision": {
+                    "pattern": "^[0-9a-f]{32}$",
+                    "type": "string"
+                  },
+                  "remember_on_host": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "module_enabled",
+                  "remember_on_host",
+                  "auto_sign_in",
+                  "profile_revision"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "available": {
+                      "type": "boolean"
+                    },
+                    "can_resume": {
+                      "type": "boolean"
+                    },
+                    "host_token_saved": {
+                      "type": "boolean"
+                    },
+                    "preferences": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "auto_sign_in": {
+                          "type": "boolean"
+                        },
+                        "module_enabled": {
+                          "type": "boolean"
+                        },
+                        "profile_revision": {
+                          "pattern": "^[0-9a-f]{32}$",
+                          "type": "string"
+                        },
+                        "remember_on_host": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "module_enabled",
+                        "remember_on_host",
+                        "auto_sign_in",
+                        "profile_revision"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "available",
+                    "host_token_saved",
+                    "can_resume"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Updated safe profile preferences"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid preference update"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Preference updates require a same-origin local loopback Fullmag UI"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "The shared profile changed since it was read"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "The shared Windows-user profile helper is unavailable"
+          }
+        },
+        "summary": "Update shared encrypted MicroLab preferences with compare-and-swap",
         "tags": [
           "platform"
         ]
@@ -72866,7 +73043,7 @@
             }
           },
           {
-            "description": "When true on a local loopback origin, also deletes cli-token-v1.enc and the /dev/shm grant.",
+            "description": "When true on a local loopback origin, also removes the shared encrypted token. Sign-out invalidates sessions in other local builds.",
             "in": "query",
             "name": "forget_host",
             "required": false,
@@ -72877,7 +73054,7 @@
         ],
         "responses": {
           "204": {
-            "description": "Session discarded"
+            "description": "Session discarded and the shared authentication generation rotated when available"
           },
           "401": {
             "content": {
@@ -72902,7 +73079,7 @@
             "description": "Host token operations require a local loopback Fullmag session"
           }
         },
-        "summary": "Discard the Fullmag session and optionally remove any saved encrypted host CLI token",
+        "summary": "Sign out of the shared local MicroLab profile and optionally forget its saved token",
         "tags": [
           "platform"
         ]
@@ -73011,7 +73188,7 @@
                         "writeOnly": true
                       },
                       "remember_on_host": {
-                        "description": "Encrypt and store the CLI token in the local host vault for 1-click and automatic local resumption.",
+                        "description": "Encrypt and store the CLI token in the shared Windows-user profile for 1-click and automatic local resumption. False clears any older saved token.",
                         "type": "boolean"
                       }
                     },
@@ -73030,7 +73207,7 @@
                         "type": "boolean"
                       },
                       "explicit": {
-                        "description": "When true, overrides the current runtime sign-out tombstone for explicit 1-click resume.",
+                        "description": "When true, allows this local UI to explicitly resume the saved profile after sign-out.",
                         "type": "boolean"
                       }
                     },
@@ -73057,6 +73234,10 @@
                     },
                     "host_token_saved": {
                       "type": "boolean"
+                    },
+                    "profile_revision": {
+                      "pattern": "^[0-9a-f]{32}$",
+                      "type": "string"
                     },
                     "session_handle": {
                       "format": "uuid",
@@ -73124,7 +73305,7 @@
             "description": "MicroLab timed out"
           }
         },
-        "summary": "Sign in to MicroLab with a CLI token or resume a saved local host login",
+        "summary": "Sign in to MicroLab with a CLI token or resume the shared local Windows-user profile",
         "tags": [
           "platform"
         ]

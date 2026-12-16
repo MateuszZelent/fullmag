@@ -1,4 +1,4 @@
-import { normalizeUploadConflictPolicy } from "./apiTypes";
+import { isMicroLabDeviceStatusResource, normalizeUploadConflictPolicy } from "./apiTypes";
 import {
   downloadBinaryToDevice as performAuthenticatedBinaryDownload,
   fetchAuthenticatedBlob as performAuthenticatedBlobFetch,
@@ -409,6 +409,7 @@ import type {
   ExecutionProfileCatalogQuery, ExecutionProfileCatalogResource,
   ComputePreviewRequest, ComputePreviewResource,
   ComputeNodesResource,
+  MicroLabDeviceStatusResource, MicroLabProfileSettings,
   MicroLabLoginResource, MicroLabIdentityResource, MicroLabWorkspaceResource,
   MicroLabCommand, MicroLabQueueReply, MicroLabChunkRequest,
   MicroLabCreatePoolRequest, MicroLabListPoolsResource, MicroLabPoolControlAction, MicroLabPoolDetail,
@@ -2132,8 +2133,8 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     ),
     device: async (
       signal?: AbortSignal,
-    ): Promise<{ readonly available: boolean; readonly host_token_saved: boolean; readonly can_resume: boolean }> => {
-      this.requireMicroLabTarget();
+    ): Promise<MicroLabDeviceStatusResource> => {
+      this.requireMicroLabTarget(true);
       if (
         !this.allowLocalAuthoringPin ||
         !isLoopbackApiBase(this.baseUrl) ||
@@ -2152,11 +2153,34 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         } as never,
       );
       this.requireApiInstanceCurrent();
-      return readOpenApiResult<{
-        readonly available: boolean;
-        readonly host_token_saved: boolean;
-        readonly can_resume: boolean;
-      }>(result);
+      const status = readOpenApiResult<unknown>(result);
+      if (!isMicroLabDeviceStatusResource(status)) {
+        throw new ControlRoomApiError("MicroLab profile status is invalid.", 502, null, "microlab_device_response_invalid");
+      }
+      return status;
+    },
+    configureDevice: async (
+      settings: MicroLabProfileSettings,
+      signal?: AbortSignal,
+    ): Promise<MicroLabDeviceStatusResource> => {
+      this.requireMicroLabTarget(true);
+      if (!this.allowLocalAuthoringPin || !isLoopbackApiBase(this.baseUrl) ||
+          typeof window === "undefined" || !window.location?.origin ||
+          !sameApiOrigin(this.baseUrl, window.location.origin)) {
+        throw new ControlRoomApiError("Open this local Fullmag build to update MicroLab settings.", 403);
+      }
+      const result = await this.transport.PUT(PLATFORM_MICROLAB_DEVICE_PATH, {
+        body: settings,
+        cache: "no-store",
+        redirect: "error",
+        signal,
+      });
+      this.requireApiInstanceCurrent();
+      const status = readOpenApiResult<unknown>(result);
+      if (!isMicroLabDeviceStatusResource(status)) {
+        throw new ControlRoomApiError("MicroLab profile settings response is invalid.", 502, null, "microlab_device_response_invalid");
+      }
+      return status;
     },
     deviceLogin: async (
       options?: { readonly explicit?: boolean; readonly signal?: AbortSignal },

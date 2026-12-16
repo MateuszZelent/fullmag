@@ -8,14 +8,13 @@ SetCellsize(500e-9/128, 125e-9/32, 3e-9)
 Msat = 800e3
 Aex = 13e-12
 MaxDt = 5e-13
-RelaxTorqueThreshold = 1e-6
 m = Uniform(1, 0.1, 0)
 
 TableAdd(E_total)
 TableAdd(E_demag)
 TableAdd(E_exch)
 
-// Stage 1: Relax into equilibrium S-state at zero external field
+// Use standardproblem4.mx3 adaptive relaxation. A fixed torque floor can stall FP32.
 Relax()
 
 // Stage 2: Apply NIST SP4 Field 1 (-24.6 mT, +4.3 mT, 0.0 mT) and evolve for 1 ns

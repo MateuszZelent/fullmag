@@ -32,45 +32,36 @@ class DeviceLoginTest(unittest.TestCase):
             self.assertEqual(docker_dev.main([*base, "--script", "examples/demo.py"]), 0)
             self.assertEqual(activate.call_count, 2)
 
-    def test_powershell_uses_current_user_and_stdin_only(self):
-        with mock.patch.object(device, "_powershell", return_value="powershell.exe"), \
-             mock.patch.object(subprocess, "run", return_value=SimpleNamespace(stdout=b"encrypted\n", returncode=0)) as run:
-            self.assertEqual(device._vault("save", self.token), b"encrypted")
-            self.assertNotIn(self.token.decode(), str(run.call_args.args))
-            self.assertNotIn(self.token.decode(), str(run.call_args.kwargs.get("env")))
-            self.assertEqual(run.call_args.kwargs["input"], self.token)
+    def test_only_local_profile_forget_is_sent_to_the_host(self):
+        with mock.patch.object(subprocess, "run", return_value=SimpleNamespace(
+                stdout=b'{"saved":false}', returncode=0)) as run:
+            device._forget_profile("powershell.exe")
+            self.assertEqual(run.call_args.kwargs["input"], b'{"op":"forget"}\n')
             self.assertIn("CurrentUser", run.call_args.args[0][-1])
             self.assertIn("Protect", run.call_args.args[0][-1])
 
-    def test_explicit_enrollment_verifies_before_persisting(self):
-        with mock.patch.object(device, "_grant", side_effect=device.DeviceError), \
-             mock.patch.object(device, "_vault") as vault:
-            with self.assertRaises(device.DeviceError):
-                device.enroll(mock.Mock(), self.token)
-            vault.assert_not_called()
-        with mock.patch.object(device, "_grant") as grant, mock.patch.object(device, "_vault") as vault:
+    def test_explicit_enrollment_delegates_to_api_once(self):
+        with mock.patch.object(device, "_grant") as grant:
             device.enroll(mock.Mock(), self.token)
             grant.assert_called_once()
-            vault.assert_called_once_with("save", self.token)
 
     def test_malformed_token_never_touches_docker_or_vault(self):
-        with mock.patch.object(device, "_grant") as grant, mock.patch.object(device, "_vault") as vault:
+        with mock.patch.object(device, "_verified_group") as verify:
             for bad in (b"", b"short", b"?" * 20, b"x" * 513, self.token + b"\n"):
                 with self.assertRaises(device.DeviceError):
                     device.enroll(mock.Mock(), bad)
-            grant.assert_not_called()
-            vault.assert_not_called()
+            verify.assert_not_called()
 
-    def test_automatic_activation_is_optional_and_silent_without_enrollment(self):
-        with mock.patch.object(device, "_vault", return_value=b"") as vault, \
-             mock.patch.object(device, "_grant") as grant:
+    def test_automatic_activation_never_reads_the_token_itself(self):
+        with mock.patch.object(device, "_powershell", return_value=Path(sys.executable)), \
+             mock.patch.object(device, "_connect_profile") as connect, mock.patch.object(device, "_grant") as grant:
             device.activate_if_enrolled(SimpleNamespace())
-            vault.assert_called_once_with("load")
+            connect.assert_called_once()
             grant.assert_not_called()
 
     def test_errors_cannot_echo_token_or_break_dev(self):
-        with mock.patch.object(device, "_vault", return_value=self.token), \
-             mock.patch.object(device, "_grant", side_effect=ValueError(self.token)), \
+        with mock.patch.object(device, "_powershell", return_value=Path(sys.executable)), \
+             mock.patch.object(device, "_connect_profile", side_effect=ValueError(self.token)), \
              contextlib.redirect_stderr(io.StringIO()) as err:
             device.activate_if_enrolled(SimpleNamespace())
             self.assertNotIn(self.token.decode(), err.getvalue())
@@ -80,7 +71,8 @@ class DeviceLoginTest(unittest.TestCase):
         group = SimpleNamespace(backend_healthy=True, frontend_running=True, terminal={"state": "succeeded",
                                 "backend_container": "a" * 64, "frontend_container": "b" * 64}, frontend_id="b" * 64,
                                 backend_id="a" * 64, port=3281, source_root=Path.cwd())
-        with mock.patch.object(device, "_local_docker", return_value=True), \
+        with mock.patch("microlab_profile_bridge.connect"), \
+             mock.patch.object(device, "_local_docker", return_value=True), \
              mock.patch("docker_dev_up._discover_group", return_value=group), \
              mock.patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
             device._grant(SimpleNamespace(source_root=Path.cwd()), self.token)
@@ -102,7 +94,7 @@ class DeviceLoginTest(unittest.TestCase):
                 device._grant(SimpleNamespace(), self.token)
             run.assert_not_called()
 
-    def test_helper_retains_only_handle_in_memory_filesystem(self):
+    def test_helper_leaves_grant_storage_to_the_api(self):
         import http.client
         import json
 
@@ -116,7 +108,7 @@ class DeviceLoginTest(unittest.TestCase):
             response.read.return_value = json.dumps({"session_handle": handle, "access_token": "must-not-persist"}).encode()
             exec(device._INSTALL.replace("/dev/shm/", tmp + "/"), {})
             self.assertEqual(connect.call_args.args, ("127.0.0.1", 8081))
-            (receipt,) = Path(tmp).iterdir()
-            self.assertEqual(json.loads(receipt.read_bytes()), {"port": 3281, "handle": handle})
-            if os.name != "nt":
-                self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            body = json.loads(connect.return_value.request.call_args.args[2])
+            self.assertEqual(body["remember_on_host"], True)
+            self.assertNotEqual(body.get("cli_token"), "must-not-persist")

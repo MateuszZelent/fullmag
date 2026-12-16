@@ -6,6 +6,7 @@ import { PassThrough, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 import {
+  MAX_SCENARIO_TIMEOUT_S,
   isSafeRelativePath,
   isTargetRefKind,
   type ActorRole,
@@ -4418,7 +4419,9 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
                 }
               }
               const rawTimeout = Number(rawExec?.timeout_s ?? 600);
-              const timeoutS = Number.isFinite(rawTimeout) ? Math.min(7200, Math.max(10, Math.round(rawTimeout))) : 600;
+              const timeoutS = Number.isFinite(rawTimeout)
+                ? Math.min(MAX_SCENARIO_TIMEOUT_S, Math.max(1, Math.round(rawTimeout)))
+                : 600;
               execPayload = {
                 script_rel_path: scriptRel,
                 files: cleanFiles,

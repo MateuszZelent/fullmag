@@ -8,6 +8,31 @@ export interface MicroLabDeviceStatusResource {
   readonly available: boolean;
   readonly host_token_saved: boolean;
   readonly can_resume: boolean;
+  readonly preferences?: MicroLabProfilePreferences;
+}
+
+export interface MicroLabProfilePreferences {
+  readonly module_enabled: boolean;
+  readonly remember_on_host: boolean;
+  readonly auto_sign_in: boolean;
+  readonly profile_revision: string;
+}
+
+export type MicroLabProfileSettings = MicroLabProfilePreferences;
+
+export function isMicroLabDeviceStatusResource(value: unknown): value is MicroLabDeviceStatusResource {
+  if (!value || typeof value !== "object") return false;
+  const status = value as Record<string, unknown>;
+  if (typeof status.available !== "boolean" || typeof status.host_token_saved !== "boolean" ||
+      typeof status.can_resume !== "boolean") return false;
+  if (status.preferences === undefined) return true;
+  if (!status.preferences || typeof status.preferences !== "object") return false;
+  const preferences = status.preferences as Record<string, unknown>;
+  return typeof preferences.module_enabled === "boolean" &&
+    typeof preferences.remember_on_host === "boolean" &&
+    typeof preferences.auto_sign_in === "boolean" &&
+    typeof preferences.profile_revision === "string" &&
+    /^[0-9a-f]{32}$/i.test(preferences.profile_revision);
 }
 
 type MicroLabSessionPath = paths["/v2/platform/microlab/session"];
