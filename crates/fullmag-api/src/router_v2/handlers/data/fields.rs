@@ -5049,7 +5049,7 @@ fn node_indices_for_airbox_part(
     Ok(node_indices)
 }
 
-fn magnetic_node_index_set(mesh: &FemMeshPayload) -> BTreeSet<usize> {
+pub(crate) fn magnetic_node_index_set(mesh: &FemMeshPayload) -> BTreeSet<usize> {
     let mut node_indices = BTreeSet::new();
     for part in &mesh.mesh_parts {
         if part.role == "magnetic_object" {
@@ -6511,8 +6511,8 @@ fn response_field_payload_path_from_point_artifact(
         })
 }
 
-struct AnalysisFieldVectorBinary {
-    bytes: Vec<u8>,
+pub(crate) struct AnalysisFieldVectorBinary {
+    pub(crate) bytes: Vec<u8>,
     topology_hash: Option<String>,
     indexing: FieldVectorIndexing,
     node_index_count: Option<usize>,
@@ -7766,7 +7766,7 @@ fn validate_eigen_mode_source_mesh_identity_against_run_mesh(
     Ok(())
 }
 
-fn serialize_analysis_field_vector_binary_for_run_mesh(
+pub(crate) fn serialize_analysis_field_vector_binary_for_run_mesh(
     domain_generation_id: &str,
     run_mesh: Option<&RunScopedFemMesh>,
     field_id: &str,

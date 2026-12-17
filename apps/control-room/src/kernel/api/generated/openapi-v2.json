@@ -37302,6 +37302,123 @@
         "minimum": 1,
         "type": "integer"
       },
+      "PostprocessComputeTelemetry": {
+        "properties": {
+          "backend_label": {
+            "type": "string"
+          },
+          "elapsed_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_vram_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "executed_mode": {
+            "type": "string"
+          },
+          "fallback_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "free_vram_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requested_device": {
+            "type": "string"
+          },
+          "tile_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "usable_vram_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requested_device",
+          "executed_mode",
+          "backend_label",
+          "estimated_vram_bytes",
+          "free_vram_bytes",
+          "usable_vram_bytes",
+          "tile_count",
+          "elapsed_ms"
+        ],
+        "type": "object"
+      },
+      "PostprocessDeviceInfo": {
+        "properties": {
+          "cpu_threads": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cuda_device_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "device_name": {
+            "type": "string"
+          },
+          "free_vram_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "has_cublas": {
+            "type": "boolean"
+          },
+          "has_cuda": {
+            "type": "boolean"
+          },
+          "has_cudss": {
+            "type": "boolean"
+          },
+          "has_cufft": {
+            "type": "boolean"
+          },
+          "has_mkl_dfti": {
+            "type": "boolean"
+          },
+          "has_openmp": {
+            "type": "boolean"
+          },
+          "native_linked": {
+            "type": "boolean"
+          },
+          "total_vram_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "native_linked",
+          "has_cuda",
+          "has_cufft",
+          "has_cublas",
+          "has_cudss",
+          "has_mkl_dfti",
+          "has_openmp",
+          "cpu_threads",
+          "cuda_device_count",
+          "total_vram_bytes",
+          "free_vram_bytes",
+          "device_name"
+        ],
+        "type": "object"
+      },
       "PostprocessingDataRef": {
         "description": "Published data identity a definition refers to; never array indices.",
         "properties": {
@@ -59754,6 +59871,1075 @@
         ],
         "type": "object"
       },
+      "TrajectoryArrayInfo": {
+        "properties": {
+          "chunks": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "dtype": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "shape": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "shape",
+          "chunks",
+          "dtype",
+          "size_bytes"
+        ],
+        "type": "object"
+      },
+      "TrajectoryBaseline": {
+        "enum": [
+          "initial",
+          "mean",
+          "raw",
+          "initial_and_mean",
+          "reference_m0"
+        ],
+        "type": "string"
+      },
+      "TrajectoryComponent": {
+        "enum": [
+          "mx",
+          "my",
+          "mz",
+          "transverse",
+          "all",
+          "mx_my",
+          "mx_mz",
+          "my_mz"
+        ],
+        "type": "string"
+      },
+      "TrajectoryComputeDevice": {
+        "enum": [
+          "auto",
+          "gpu",
+          "cpu"
+        ],
+        "type": "string"
+      },
+      "TrajectoryCoreTrajectory": {
+        "properties": {
+          "gyrotropic_frequency_hz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "t_s": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "topological_charge": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "x_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "y_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "t_s",
+          "x_m",
+          "y_m",
+          "topological_charge"
+        ],
+        "type": "object"
+      },
+      "TrajectoryDetrend": {
+        "enum": [
+          "none",
+          "mean",
+          "linear"
+        ],
+        "type": "string"
+      },
+      "TrajectoryFftMethod": {
+        "enum": [
+          "coherent_mean",
+          "incoherent_power"
+        ],
+        "type": "string"
+      },
+      "TrajectoryFoldAgg": {
+        "enum": [
+          "sum",
+          "max"
+        ],
+        "type": "string"
+      },
+      "TrajectoryFormat": {
+        "enum": [
+          "zarr_v2",
+          "zarr_v3",
+          "zarr_zip",
+          "hdf5"
+        ],
+        "type": "string"
+      },
+      "TrajectoryHeatmap2D": {
+        "properties": {
+          "shape": {
+            "description": "`[rows, cols]`.",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "values": {
+            "description": "Row-major flattened values of length `shape[0] * shape[1]`.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "values",
+          "shape"
+        ],
+        "type": "object"
+      },
+      "TrajectoryInspectRequest": {
+        "properties": {
+          "array_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "TrajectoryInspectResponse": {
+        "properties": {
+          "arrays": {
+            "items": {
+              "$ref": "#/components/schemas/TrajectoryArrayInfo"
+            },
+            "type": "array"
+          },
+          "axis_order": {
+            "description": "Detected storage axis order (e.g. `t_x_y_z_c`, `t_z_y_x_c`, `soa_t_c_cell`, `stage_2d`).",
+            "type": "string"
+          },
+          "cell_size_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "device_info": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PostprocessDeviceInfo",
+                "description": "Current postprocessing hardware capabilities and CUDA VRAM budget."
+              }
+            ]
+          },
+          "dt_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_full_bytes": {
+            "description": "Estimated f64 memory footprint of the full selected array in bytes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "format": {
+            "$ref": "#/components/schemas/TrajectoryFormat"
+          },
+          "grid_shape": {
+            "description": "Canonical `[nx, ny, nz]` spatial grid dimensions of `selected_array`.",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "k_max_rad_per_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "mean_m_preview": {
+            "items": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "nyquist_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "path": {
+            "type": "string"
+          },
+          "selected_array": {
+            "type": "string"
+          },
+          "time_s_preview": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "time_sampling_method": {
+            "description": "Source of the Zarr time scale. `assumed_1ps` indicates an unverified physical axis.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_frames": {
+            "description": "Total number of time samples along axis 0 of `selected_array`.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uniform_sampling": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "format",
+          "path",
+          "selected_array",
+          "arrays",
+          "dt_s",
+          "uniform_sampling",
+          "nyquist_hz",
+          "k_max_rad_per_m",
+          "cell_size_m",
+          "time_s_preview",
+          "mean_m_preview"
+        ],
+        "type": "object"
+      },
+      "TrajectoryModeSlice2D": {
+        "properties": {
+          "amplitude": {
+            "description": "Row-major `ny * nx` (index `y * nx + x`) amplitude `|m_tilde(x, y, f0)|`.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "cell_size_m": {
+            "description": "Effective spatial cell spacing `[dx, dy, dz]` in meters after striding/downsampling.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "component": {
+            "description": "Component channel represented by this 2D slice (`mx`, `my`, `mz`, `transverse`, `all`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "focus_frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "m0_dir": {
+            "description": "Equilibrium magnetization unit vector `m0` estimated from the ROI initial frame.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "nx": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ny": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "phase": {
+            "description": "Row-major `ny * nx` (index `y * nx + x`) phase `arg(m_tilde(x, y, f0))` in radians `[-pi, pi]`.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "amplitude",
+          "phase",
+          "nx",
+          "ny",
+          "focus_frequency_hz"
+        ],
+        "type": "object"
+      },
+      "TrajectoryModeVolume3D": {
+        "properties": {
+          "cell_size_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "components": {
+            "description": "Ordered list of extracted components (e.g. `[\"mx\", \"my\", \"mz\"]` or `[\"mz\"]`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "focus_frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "im": {
+            "description": "Flattened `[((iz * ny + iy) * nx + ix) * n_comp + ch]` imaginary part.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "m0_dir": {
+            "description": "Equilibrium magnetization unit vector `m0` estimated from the ROI initial frame.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "nx": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ny": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nz": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "re": {
+            "description": "Flattened `[((iz * ny + iy) * nx + ix) * n_comp + ch]` real part.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "focus_frequency_hz",
+          "nx",
+          "ny",
+          "nz",
+          "cell_size_m",
+          "components",
+          "re",
+          "im"
+        ],
+        "type": "object"
+      },
+      "TrajectoryOperation": {
+        "enum": [
+          "temporal_fft",
+          "dispersion_1d",
+          "dispersion_3d",
+          "stft",
+          "core_tracking"
+        ],
+        "type": "string"
+      },
+      "TrajectoryOrthAvgMode": {
+        "enum": [
+          "coherent_magnetization",
+          "incoherent_power"
+        ],
+        "type": "string"
+      },
+      "TrajectoryPipelineSpec": {
+        "properties": {
+          "absorber_margin_cells": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "als_lambda": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "als_p": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "apply_als_baseline": {
+            "description": "Optional Asymmetric Least Squares (ALS / Tikhonov) background removal on output PSD / heatmap.",
+            "type": "boolean"
+          },
+          "array_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "axis_angle_deg": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "baseline": {
+            "$ref": "#/components/schemas/TrajectoryBaseline"
+          },
+          "component": {
+            "$ref": "#/components/schemas/TrajectoryComponent"
+          },
+          "compute_device": {
+            "$ref": "#/components/schemas/TrajectoryComputeDevice",
+            "description": "Execution device policy (`auto` = GPU with automatic VRAM check & CPU fallback, `gpu`, `cpu`)."
+          },
+          "detrend": {
+            "$ref": "#/components/schemas/TrajectoryDetrend"
+          },
+          "downsample_shape": {
+            "description": "Optional block-mean spatial downsampling target `[tz, ty, tx]` (e.g. `[1, 50, 50]` for fast draft FFT).",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "extract_mode_3d": {
+            "description": "When true, also return full 3D complex vector mode volumes (`mode_volumes_3d`).",
+            "type": "boolean"
+          },
+          "f_max_hz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "f_min_hz": {
+            "description": "Optional frequency band cutoff `[f_min_hz, f_max_hz]`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fft_method": {
+            "$ref": "#/components/schemas/TrajectoryFftMethod"
+          },
+          "focus_frequencies_hz": {
+            "description": "Optional batch of focus frequencies for simultaneous multi-peak mode extraction.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "focus_frequency_hz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fold_agg": {
+            "$ref": "#/components/schemas/TrajectoryFoldAgg"
+          },
+          "fold_period_m": {
+            "description": "Optional lattice period `a` in meters for 1st Brillouin zone folding `[-pi/a, +pi/a]`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "frame_end": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "frame_start": {
+            "description": "Optional explicit frame index range `[frame_start, frame_end)` (overrides `t_start_s`/`t_end_s` when set).",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "k_zero_pad_factor": {
+            "description": "Spatial zero-padding factor (`1`, `2`, `4`) for dispersion k-space interpolation.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/TrajectoryOperation"
+          },
+          "orth_avg_mode": {
+            "$ref": "#/components/schemas/TrajectoryOrthAvgMode",
+            "description": "Orthogonal axis reduction mode for dispersion (`coherent_magnetization` or `incoherent_power`)."
+          },
+          "path": {
+            "type": "string"
+          },
+          "persist_to_results": {
+            "type": "boolean"
+          },
+          "reference_m0_path": {
+            "description": "Optional path to an external equilibrium / post-relaxation trajectory or snapshot for `reference_m0`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remove_dc_bin": {
+            "description": "Explicitly zero the 0 Hz (DC) frequency bin after FFT.",
+            "type": "boolean"
+          },
+          "roi_box": {
+            "description": "Optional explicit 2D spatial crop `[x0, x1, y0, y1]` (half-open cell indices).",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "roi_crop_absorber": {
+            "type": "boolean"
+          },
+          "space_window": {
+            "$ref": "#/components/schemas/TrajectoryWindow",
+            "description": "Spatial window applied before k-space FFT in dispersion transforms."
+          },
+          "space_window_param": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "stft_hop_samples": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stft_window_samples": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "strides": {
+            "description": "Optional decimation strides `[st, sz, sy, sx]` (e.g. `[1, 1, 2, 2]` = `[::1, ::1, ::2, ::2]`).",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "t_end_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "t_start_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vram_budget_mb": {
+            "description": "Optional VRAM budget cap in MiB for GPU execution / testing VRAM fallback.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "window": {
+            "$ref": "#/components/schemas/TrajectoryWindow"
+          },
+          "window_param": {
+            "description": "Optional window shape parameter (Kaiser `beta`, default `6.0`; Tukey `alpha`, default `0.5`).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "z_range": {
+            "description": "Optional Z-layer range `[z0, z1)` (half-open cell indices).",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "zero_pad_factor": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "TrajectoryPostprocessResult": {
+        "properties": {
+          "als_baseline": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "amplitude_spectrum": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "cache_key": {
+            "type": "string"
+          },
+          "cached": {
+            "type": "boolean"
+          },
+          "chi_imag": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "chi_real": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "compute_telemetry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PostprocessComputeTelemetry"
+              }
+            ]
+          },
+          "core_trajectory": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TrajectoryCoreTrajectory"
+              }
+            ]
+          },
+          "dt_s_effective": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "effective_cell_size_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "effective_grid_shape": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "effective_nt": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "fem_nodal": {
+            "description": "The spatial carrier is canonical FEM nodes. Use the binary FEM mode resource at a selected peak.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "folded_heatmap_2d": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TrajectoryHeatmap2D"
+              }
+            ]
+          },
+          "folded_k_axis_rad_per_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "frequencies_hz": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "heatmap_2d": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TrajectoryHeatmap2D"
+              }
+            ]
+          },
+          "k2_axis_rad_per_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "k_axis_rad_per_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "mode_slice_2d": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TrajectoryModeSlice2D"
+              }
+            ]
+          },
+          "mode_volumes_3d": {
+            "items": {
+              "$ref": "#/components/schemas/TrajectoryModeVolume3D"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "n_fft": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operation": {
+            "$ref": "#/components/schemas/TrajectoryOperation"
+          },
+          "peaks": {
+            "items": {
+              "$ref": "#/components/schemas/TrajectorySpectralPeak"
+            },
+            "type": "array"
+          },
+          "persisted_artifact_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "power_spectrum": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "psd": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "psd_unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "python_script": {
+            "type": "string"
+          },
+          "spectrum_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stft_times_s": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "surface_3d_freq_hz": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TrajectorySurface3D"
+              }
+            ]
+          },
+          "time_sampling_method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cache_key",
+          "cached",
+          "operation",
+          "frequencies_hz",
+          "psd",
+          "chi_real",
+          "chi_imag",
+          "peaks",
+          "k_axis_rad_per_m",
+          "k2_axis_rad_per_m",
+          "stft_times_s",
+          "python_script"
+        ],
+        "type": "object"
+      },
+      "TrajectorySpectralPeak": {
+        "properties": {
+          "frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "fwhm_hz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "power": {
+            "format": "double",
+            "type": "number"
+          },
+          "q_factor": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "frequency_hz",
+          "power"
+        ],
+        "type": "object"
+      },
+      "TrajectorySurface3D": {
+        "properties": {
+          "focus_frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "ifc_slice_values": {
+            "description": "Row-major iso-frequency contour slice `S(k1, k2, focus_frequency_hz)`.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "shape": {
+            "description": "`[nk1, nk2]`.",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "values": {
+            "description": "Row-major flattened ridge frequencies in Hz of length `shape[0] * shape[1]`.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "values",
+          "shape",
+          "focus_frequency_hz"
+        ],
+        "type": "object"
+      },
+      "TrajectoryWindow": {
+        "enum": [
+          "hann",
+          "hamming",
+          "blackman_harris",
+          "kaiser",
+          "tukey",
+          "flattop",
+          "rect"
+        ],
+        "type": "string"
+      },
       "TransportAuthoringCapability": {
         "properties": {
           "authoring_allowed": {
@@ -63036,6 +64222,173 @@
         },
         "tags": [
           "platform"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/trajectories/fem-mode": {
+      "post": {
+        "operationId": "analysis_post_analysis_postprocessing_trajectories_fem_mode",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrajectoryPipelineSpec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node."
+          },
+          "400": {
+            "description": "A FEM magnetization trajectory and one focus frequency are required"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "FEM geometry or canonical node ordering could not be established"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/trajectories/inspect": {
+      "post": {
+        "operationId": "analysis_post_analysis_postprocessing_trajectories_inspect",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrajectoryInspectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrajectoryInspectResponse"
+                }
+              }
+            },
+            "description": "Metadata-first trajectory inspection"
+          },
+          "400": {
+            "description": "Invalid trajectory path or format"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Trajectory not found"
+          },
+          "501": {
+            "description": "HDF5 support disabled at build time"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/postprocessing/trajectories/run": {
+      "post": {
+        "operationId": "analysis_post_analysis_postprocessing_trajectories_run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrajectoryPipelineSpec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrajectoryPostprocessResult"
+                }
+              }
+            },
+            "description": "Trajectory postprocessing result"
+          },
+          "400": {
+            "description": "Invalid pipeline specification"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Trajectory or array not found"
+          },
+          "501": {
+            "description": "HDF5 support disabled at build time"
+          }
+        },
+        "tags": [
+          "analysis"
         ]
       }
     },
@@ -77812,6 +79165,132 @@
           },
           "409": {
             "description": "Revision conflict"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/postprocessing/trajectories/inspect": {
+      "post": {
+        "operationId": "analysis_post_sessions_current_analysis_postprocessing_trajectories_inspect",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrajectoryInspectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrajectoryInspectResponse"
+                }
+              }
+            },
+            "description": "Metadata-first trajectory inspection"
+          },
+          "400": {
+            "description": "Invalid trajectory path or format"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Trajectory not found"
+          },
+          "501": {
+            "description": "HDF5 support disabled at build time"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/postprocessing/trajectories/run": {
+      "post": {
+        "operationId": "analysis_post_sessions_current_analysis_postprocessing_trajectories_run",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrajectoryPipelineSpec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrajectoryPostprocessResult"
+                }
+              }
+            },
+            "description": "Trajectory postprocessing result"
+          },
+          "400": {
+            "description": "Invalid pipeline specification"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Trajectory or array not found"
+          },
+          "501": {
+            "description": "HDF5 support disabled at build time"
           }
         },
         "tags": [
@@ -109386,6 +110865,150 @@
           },
           "409": {
             "description": "Revision conflict"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/postprocessing/trajectories/inspect": {
+      "post": {
+        "operationId": "analysis_post_sessions_session_id_analysis_postprocessing_trajectories_inspect",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrajectoryInspectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrajectoryInspectResponse"
+                }
+              }
+            },
+            "description": "Metadata-first trajectory inspection"
+          },
+          "400": {
+            "description": "Invalid trajectory path or format"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Trajectory not found"
+          },
+          "501": {
+            "description": "HDF5 support disabled at build time"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/postprocessing/trajectories/run": {
+      "post": {
+        "operationId": "analysis_post_sessions_session_id_analysis_postprocessing_trajectories_run",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrajectoryPipelineSpec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrajectoryPostprocessResult"
+                }
+              }
+            },
+            "description": "Trajectory postprocessing result"
+          },
+          "400": {
+            "description": "Invalid pipeline specification"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Trajectory or array not found"
+          },
+          "501": {
+            "description": "HDF5 support disabled at build time"
           }
         },
         "tags": [

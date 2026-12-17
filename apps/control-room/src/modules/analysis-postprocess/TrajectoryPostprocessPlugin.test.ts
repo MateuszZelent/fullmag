@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+import { resolveSpatialFieldDataFromPayload } from "@/modules/analysis-plots/components/spatialModeViewerModel";
 
 import {
   createAnalysisContextStore,
@@ -250,6 +252,67 @@ describe("TrajectoryPostprocessPlugin (Task 6)", () => {
     expect(receivedSpecs.some((s) => s.roi_box?.[0] === 2 && s.roi_box?.[3] === 11)).toBe(
       true,
     );
+  });
+
+  it("opens a peak as a FEM mesh mode with the spectrum's pinned recipe", async () => {
+    const path = "/data/results.zarr";
+    const array = "stages/stage_0001_ringdown/fields/m";
+    const mesh: import("@/shared/domain/analysis/trajectoryPostprocessingApi").TrajectoryFemMode = {
+      field: {
+        componentCount: 3, dtype: "complex128", grid: [4, 1, 1], pointCount: 4,
+        quantityId: "trajectory/mode", valueCount: 24, nodeIndices: Uint32Array.of(0, 1, 2, 3),
+        values: Float64Array.from([1, 0, 0, 0, 0, 0, 2, -1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0]),
+      },
+      topology: {
+        nodeCount: 5, positions: Float64Array.of(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -2),
+        cellCount: 2, cellOffsets: Uint32Array.of(0, 4, 8),
+        cellNodes: Uint32Array.of(0, 1, 2, 3, 0, 2, 1, 4),
+        indices: Uint32Array.of(0, 1, 2, 3, 0, 2, 1, 4),
+        cellTypes: Uint8Array.of(1, 1), elementMarkers: Uint32Array.of(1, 0),
+        cellMarkers: Uint32Array.of(1, 0),
+      } as import("@/kernel/api/codecs/types").DecodedTopology,
+    };
+    const fetchFemTrajectoryMode = vi.fn(async (_spec: TrajectoryPipelineSpec) => mesh);
+    const client = {
+      ...createTrajectoryPostprocessingClient({ sessionless: true }),
+      inspectTrajectory: async () => ({
+        ...buildFakeInspectResponse(path), selected_array: array, axis_order: "fem_nodal",
+        time_sampling_method: "stage_table", dt_s: 10e-12,
+      }),
+      runTrajectoryPipeline: async (spec: TrajectoryPipelineSpec) => ({
+        ...runLocalTrajectoryTransform(spec, { spaceTime2D: buildTwoPeakSpaceTime2D() }),
+        synthetic_fallback: false, fem_nodal: true, mode_slice_2d: undefined, mode_volumes_3d: undefined,
+      }),
+      fetchFemTrajectoryMode,
+    };
+    const context = createAnalysisContextStore({ splitMode: "solo" });
+    const registry = createDerivedDatasetRegistry();
+    const controller = createPostprocessWorkspaceController({ analysisContext: context, client, derivedRegistry: registry });
+    await controller.inspectTrajectoryPath(path);
+    expect(controller.get().spec.t_end_s).toBeNull();
+    controller.updateSpec({ window: "hann", persist_to_results: false });
+    const result = await controller.runSinglePipeline();
+    expect(result?.result.peaks.length).toBeGreaterThan(0);
+    controller.updateSpec({ window: "rect" });
+    const ref = await controller.selectTemporalFftPeak(0);
+    expect(fetchFemTrajectoryMode).toHaveBeenCalledWith(
+      expect.objectContaining({ path, array_name: array, window: "hann", roi_crop_absorber: false,
+        focus_frequency_hz: result?.result.peaks[0]?.frequency_hz, focus_frequencies_hz: [] }),
+      expect.anything(),
+    );
+    expect(ref?.discretization).toBe("fem");
+    expect(context.get().splitMode).toBe("split-3d");
+    const rendered = resolveSpatialFieldDataFromPayload(registry.getPayload(ref!.payloadLeaseId!), ref);
+    expect(rendered?.kind).toBe("fem-surface");
+    if (rendered?.kind === "fem-surface") {
+      expect(rendered.positions.length).toBe(12);
+      const nodes = Array.from(rendered.vector.imX, (imaginary, i) => ({
+        x: rendered.positions[i * 3],
+        imaginary,
+      }));
+      expect(nodes.filter(({ imaginary }) => imaginary !== 0)).toEqual([{ x: 1, imaginary: -1 }]);
+    }
+    expect(controller.getSinglePythonScript()).toContain('key(stage, "table")');
   });
 
   it("chains dispersion_3d output as dsf_3d DerivedDataset into analysis.dispersion via openAnalyzeForSource", async () => {

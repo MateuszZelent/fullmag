@@ -1014,6 +1014,9 @@ struct ApiDocPart7;
         crate::router_v2::handlers::model::planar_monitors::delete_planar_monitor,
         crate::router_v2::handlers::model::planar_monitors::duplicate_planar_monitor,
         crate::router_v2::handlers::analysis::analytic_references::list_analytic_reference_models,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::inspect_postprocessing_trajectory,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::run_postprocessing_trajectory,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::get_postprocessing_trajectory_fem_mode,
         crate::router_v2::handlers::analysis::postprocessing::list_postprocessing_definitions,
         crate::router_v2::handlers::analysis::postprocessing::create_postprocessing_definition,
         crate::router_v2::handlers::analysis::postprocessing::get_postprocessing_definition,
@@ -1704,6 +1707,16 @@ fn openapi_json_on_large_stack() -> Value {
     let mut doc = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI v2 should serialize");
     add_platform_document_paths(&mut doc);
     add_session_collection_paths(&mut doc);
+    if let Some(paths) = doc["paths"].as_object_mut() {
+        for action in ["inspect", "run"] {
+            let session_path = format!("/v2/sessions/current/analysis/postprocessing/trajectories/{action}");
+            if let Some(mut operation) = paths.get(&session_path).cloned() {
+                operation["post"]["operationId"] =
+                    json!(format!("{action}_sessionless_postprocessing_trajectory"));
+                paths.insert(format!("/v2/analysis/postprocessing/trajectories/{action}"), operation);
+            }
+        }
+    }
     add_session_scope_header_parameter(&mut doc);
     add_explicit_session_id_paths(&mut doc);
     add_bearer_security_scheme(&mut doc);

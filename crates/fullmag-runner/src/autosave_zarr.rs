@@ -1,5 +1,5 @@
 use crate::autosave_storage::{
-    update_artifact_manifest, AutosaveTargetWriter, ContinuousIndexEntry, StageManifest,
+    update_artifact_manifest, AutosaveTargetWriter, ContinuousIndexEntry, StageManifest, StageSampleCoordinate,
 };
 use fullmag_ir::AutosaveLayoutIR;
 use serde_json::json;
@@ -17,6 +17,7 @@ pub struct ZarrAutosaveWriter {
     current: Option<ZarrStage>,
     claimed_orbit: Option<String>,
     latest_provenance: Option<serde_json::Value>,
+    fem_mesh: Option<Box<crate::types::FemMeshPayload>>,
 }
 
 struct ZarrStage {
@@ -34,6 +35,7 @@ struct ZarrStage {
     continuous_index_entries: usize,
     continuous_index_published: bool,
     field_samples: std::collections::BTreeMap<String, usize>,
+    field_times_s: std::collections::BTreeMap<String, Vec<f64>>,
     field_widths: std::collections::BTreeMap<String, usize>,
     field_metadata_published: std::collections::BTreeMap<String, usize>,
     field_chunks_synced: std::collections::BTreeMap<String, usize>,
@@ -69,7 +71,13 @@ impl ZarrAutosaveWriter {
             current: None,
             claimed_orbit: None,
             latest_provenance: None,
+            fem_mesh: None,
         }
+    }
+
+    pub(crate) fn with_fem_mesh(mut self, mesh: Option<Box<crate::types::FemMeshPayload>>) -> Self {
+        self.fem_mesh = mesh;
+        self
     }
 
     pub fn store_path(&self, target: &str) -> PathBuf {
@@ -221,6 +229,13 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
         write_json(&store.join(".zattrs"), &root_attrs)?;
         initialize_group(&store.join("stages"))?;
         initialize_group(&stage_path)?;
+        if let Some(mesh) = self.fem_mesh.as_ref() {
+            write_json_atomic(&stage_path.join("fem_mesh.json"), mesh)?;
+            write_json_atomic(
+                &stage_path.join(".zattrs"),
+                &json!({ "topology_fingerprint": crate::types::fem_mesh_topology_fingerprint(mesh) }),
+            )?;
+        }
         write_json(&stage_path.join("manifest.json"), &effective_manifest)?;
         if !effective_manifest.table_quantities.is_empty() {
             let table = stage_path.join("table");
@@ -261,6 +276,7 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             continuous_index_entries: 0,
             continuous_index_published: false,
             field_samples: std::collections::BTreeMap::new(),
+            field_times_s: std::collections::BTreeMap::new(),
             field_widths: std::collections::BTreeMap::new(),
             field_metadata_published: std::collections::BTreeMap::new(),
             field_chunks_synced: std::collections::BTreeMap::new(),
@@ -358,6 +374,12 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
         current
             .field_samples
             .insert(quantity.to_string(), sample_count);
+        if let StageSampleCoordinate::PhysicalTime { time_s } = entry.coordinate {
+            let times = current.field_times_s.entry(quantity.to_owned()).or_default();
+            if times.len() == sample {
+                times.push(time_s);
+            }
+        }
         let next_pending_samples = match current.field_metadata_pending_samples.checked_add(1) {
             Some(pending_samples) => pending_samples,
             None => {
@@ -411,6 +433,12 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             let fields = current.path.join("fields");
             sync_directory(&fields.join("m"))?;
             sync_directory(&fields)?;
+        }
+        for (quantity, times) in &current.field_times_s {
+            if current.field_samples.get(quantity) == Some(&times.len()) && !times.is_empty() {
+                let attrs = current.path.join("fields").join(quantity).join(".zattrs");
+                update_json_property(&attrs, "time_s", json!(times))?;
+            }
         }
         publish_table(&root, current, &effective_manifest)?;
         publish_continuous_index(&root, current, &effective_manifest)?;

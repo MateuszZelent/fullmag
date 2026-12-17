@@ -1027,6 +1027,14 @@ export const ANALYSIS_POSTPROCESSING_DEFINITIONS_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/postprocessing/definitions",
 );
 
+export const ANALYSIS_TRAJECTORY_INSPECT_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/postprocessing/trajectories/inspect",
+);
+
+export const ANALYSIS_TRAJECTORY_RUN_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/postprocessing/trajectories/run",
+);
+
 export const ANALYSIS_POSTPROCESSING_DEFINITION_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/postprocessing/definitions/{definition_id}",
 );
@@ -1389,6 +1397,15 @@ export const PROJECT_STUDY_RESULT_SCALARS_PATH = `${PROJECT_STUDY_RESULT_STATE_P
 // (registered in crates/fullmag-api and awaiting managed OpenAPI export).
 export const WORKSPACE_BROWSE_PATH = "/v2/workspace/browse";
 export const ANALYSIS_SESSIONLESS_TRAJECTORIES_BASE_PATH = "/v2/analysis/postprocessing/trajectories";
+export const ANALYSIS_SESSIONLESS_TRAJECTORY_INSPECT_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/trajectories/inspect",
+);
+export const ANALYSIS_SESSIONLESS_TRAJECTORY_RUN_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/trajectories/run",
+);
+export const ANALYSIS_FEM_TRAJECTORY_MODE_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/trajectories/fem-mode",
+);
 export const ANALYSIS_SESSIONLESS_RUNS_BASE_PATH = "/v2/analysis/runs";
 export const ANALYSIS_RUN_RECOVER_MODAL_PUBLICATION_PATH = openApiV2Path(
   "/v2/analysis/runs/{run_id}/recover-modal-publication",
