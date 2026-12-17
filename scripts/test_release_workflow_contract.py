@@ -31,6 +31,81 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("push:", content)
         self.assertNotIn("pull_request:", content)
 
+    @unittest.skipUnless(os.name == "posix", "GitHub CLI fixture uses a POSIX executable")
+    def test_just_release_dispatches_one_unpublished_build_and_prints_its_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            python = directory / "fixture-python"
+            python.symlink_to(sys.executable)
+            cli = directory / "gh"
+            calls = directory / "calls.jsonl"
+            url = "https://github.com/team/fullmag/actions/runs/918"
+            cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['CALLS'], 'a') as log:\n"
+                "    print(json.dumps([sys.argv[1:], json.load(sys.stdin)]), file=log)\n"
+                "if os.environ['RESPONSE'] == 'refused': sys.exit(4)\n"
+                "if os.environ['RESPONSE'] == 'empty': sys.exit(0)\n"
+                f"print(json.dumps({{'workflow_run_id': 918, 'html_url': '{url}'}}))\n",
+                encoding="utf-8",
+            )
+            cli.chmod(0o700)
+
+            # Even a successful dispatch must never prepare local build paths.
+            checkout = directory / "Fullmag Test"
+            (checkout / "scripts/ci").mkdir(parents=True)
+            for name in ("justfile", "scripts/just_storage_shell.sh", "scripts/ci/dispatch_desktop_release.py"):
+                (checkout / name).write_bytes((ROOT / name).read_bytes())
+            (checkout / "scripts/fullmag_storage.py").write_text(
+                "import sys\nif sys.argv[1] != 'resolve': sys.exit('unexpected local build job')\n",
+                encoding="utf-8",
+            )
+
+            def release(*args, response="accepted"):
+                calls.write_text("")
+                env = {
+                    **os.environ,
+                    "PATH": tmp + os.pathsep + os.environ["PATH"],
+                    "FULLMAG_STORAGE_PYTHON": str(python),
+                    "GH_CONFIG_DIR": tmp,
+                    "GH_TOKEN": "fixture",
+                    "GITHUB_TOKEN": "fixture",
+                    "CALLS": str(calls),
+                    "RESPONSE": response,
+                }
+                return subprocess.run(
+                    ["just", "release", *args], cwd=checkout, env=env, capture_output=True, text=True, timeout=30
+                )
+
+            for args, platform in [((), "both"), (("windows",), "windows"), (("linux",), "linux")]:
+                with self.subTest(platform=platform):
+                    result = release(*args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(url, result.stdout)
+                    [call] = calls.read_text().splitlines()
+                    command, payload = json.loads(call)
+                    self.assertEqual(command[0], "api")
+                    self.assertIn("repos/{owner}/{repo}/actions/workflows/release.yml/dispatches", command)
+                    self.assertIn("X-GitHub-Api-Version: 2026-03-10", command)
+                    self.assertEqual(command[command.index("--method") + 1], "POST")
+                    self.assertEqual(command[command.index("--input") + 1], "-")
+                    self.assertEqual(payload, {
+                        "ref": "master",
+                        "inputs": {"platform": platform, "solver_profile": "native-mpi", "publish": False},
+                    })
+                    self.assertIs(payload["inputs"]["publish"], False)
+            for response in ("refused", "empty"):
+                with self.subTest(response=response):
+                    result = release("linux", response=response)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn(url, result.stdout)
+                    self.assertEqual(len(calls.read_text().splitlines()), 1)
+            for invalid in ("macos", "windows; exit 0", "linux --publish"):
+                with self.subTest(invalid=invalid):
+                    self.assertNotEqual(release(invalid).returncode, 0)
+                    self.assertEqual(calls.read_text(), "")
+
     def test_tag_binding_accepts_same_commit_and_rejects_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

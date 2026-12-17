@@ -23,6 +23,10 @@ help:
 storage-info:
     @{{storage_python}} "{{repo_root}}/scripts/fullmag_storage.py" resolve --repo-root "{{repo_root}}" --format json
 
+# Queue native-mpi desktop archives from master in GitHub Actions without publishing.
+release platform="both":
+    @{{storage_python}} -B scripts/ci/dispatch_desktop_release.py {{if platform =~ '^(both|linux|windows)$' { quote(platform) } else { error("Usage: just release [windows|linux|both]") } }}
+
 # Build the dependency toolchain for direct Compose development, without enrollment.
 docker-dev-toolchain:
     @{{storage_python}} "{{repo_root}}/scripts/bootstrap_docker_toolchain.py" --repo-root "{{repo_root}}" --direct-development

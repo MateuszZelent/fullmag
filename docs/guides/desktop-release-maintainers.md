@@ -6,9 +6,25 @@ Poniższe kroki służą zespołowi przygotowującemu wydanie.
 
 ## Paczki do sprawdzenia
 
-Uruchom workflow dla wybranej gałęzi. Poniższe polecenie wybiera `master`
-i wyłącza publikację. Wyniki znajdziesz w sekcji **Artifacts** danego
-przebiegu. GitHub nie utworzy tagu ani wydania.
+Zaloguj się do GitHub CLI poleceniem `gh auth login`. Potrzebujesz uprawnienia
+do uruchamiania Actions w repozytorium. W katalogu Fullmag wybierz jedno
+z poleceń.
+
+| Polecenie | Archiwa |
+|---|---|
+| `just release` | Windows i Linux |
+| `just release windows` | Windows |
+| `just release linux` | Linux |
+
+Każde polecenie zleca jeden build `native-mpi` w GitHub Actions z gałęzi
+`master`. GitHub bierze kod z serwera. Lokalne zmiany i bieżąca gałąź
+w katalogu roboczym nie wpływają na zawartość paczek. Polecenie wypisuje
+link do przebiegu i kończy pracę. Pod tym linkiem sprawdzisz wynik i pobierzesz
+paczki z sekcji **Artifacts**. Opcja `publish=false` wyłącza tworzenie tagu
+i publicznego wydania. Jeśli połączenie zostanie przerwane, zajrzyj
+do **Actions → release** przed ponowieniem polecenia.
+
+Do testu innej gałęzi albo profilu użyj GitHub CLI i zmień odpowiedni parametr.
 
 ```sh
 gh workflow run release.yml --ref master -f solver_profile=native-mpi -f platform=both -f publish=false

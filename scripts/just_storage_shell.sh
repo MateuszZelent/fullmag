@@ -85,6 +85,21 @@ if is_windows_shell && command -v cygpath >/dev/null 2>&1; then
   fi
 fi
 
+# A remote dispatch needs no local build lock or compatibility links.
+# GitHub records the source commit, run status and artifacts.
+case "${recipe}" in
+  *"scripts/ci/dispatch_desktop_release.py"*)
+    release_recipe="^python3? -B scripts/ci/dispatch_desktop_release[.]py '(both|linux|windows)'$"
+    if [[ ! "${recipe}" =~ ${release_recipe} ]]; then
+      echo "[fullmag just] invalid desktop release request" >&2
+      exit 2
+    fi
+    platform="${BASH_REMATCH[1]}"
+    "${python_cmd}" -B "${resolver}" resolve --repo-root "${repo_root}" --profile desktop-release >/dev/null
+    exec "${python_cmd}" -B "${script_dir}/ci/dispatch_desktop_release.py" "${platform}"
+    ;;
+esac
+
 # Worktree administration owns its storage lock and lifecycle receipt. The
 # generic build runner would create a target link before cleanup and rewrite
 # build-status.json after the build directory had already been retired.
