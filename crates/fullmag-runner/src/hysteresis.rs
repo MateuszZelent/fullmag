@@ -510,8 +510,41 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
     stage_id: Option<&str>,
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
 ) -> Result<RunResult, RunError> {
+    run_planned_hysteresis_with_live_cadence(
+        problem,
+        plan,
+        fem_mesh_identity,
+        until_seconds,
+        output_dir,
+        &crate::LiveFieldCadence::every_n_steps(field_every_n),
+        display_selection,
+        interrupt_requested,
+        initial_snapshot,
+        stage_id,
+        on_step,
+    )
+}
+
+/// As `run_planned_hysteresis_with_live_preview`, but keeps the wall-clock
+/// gate of the caller's cadence for every settle step of every point.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_planned_hysteresis_with_live_cadence(
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+    fem_mesh_identity: Option<&crate::types::StageFemMeshIdentity>,
+    until_seconds: f64,
+    output_dir: &Path,
+    field_cadence: &crate::LiveFieldCadence,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    initial_snapshot: bool,
+    stage_id: Option<&str>,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+) -> Result<RunResult, RunError> {
     crate::validate_execution_plan_mechanics_support(plan)?;
     let mut backend_session = HysteresisBackendSession::new();
+    backend_session.live_field_min_interval = field_cadence.min_interval();
+    let field_every_n = field_cadence.every_n();
     run_planned_hysteresis_with_live_preview_and_session(
         problem,
         plan,
@@ -3758,11 +3791,15 @@ struct HysteresisBackendSession {
     fdm_cuda: crate::fdm::gpu::cuda::execute::PersistentCudaFdmSession,
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     fem_native: crate::native_fem::PersistentNativeFemSession,
+    /// Wall-clock gate of the caller's live cadence. Every settle step keeps
+    /// it, so a fast minimizer does not copy the full field on each iteration.
+    live_field_min_interval: std::time::Duration,
 }
 
 impl HysteresisBackendSession {
     fn new() -> Self {
         Self {
+            live_field_min_interval: std::time::Duration::ZERO,
             #[cfg(feature = "cuda")]
             fdm_cuda: crate::fdm::gpu::cuda::execute::PersistentCudaFdmSession::new(),
             #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -3850,7 +3887,10 @@ fn execute_settle_step_at_field(
             let grid = [fdm.grid.cells[0], fdm.grid.cells[1], fdm.grid.cells[2]];
             let live = LiveStepConsumer {
                 grid,
-                field_cadence: crate::LiveFieldCadence::every_n_steps(field_every_n),
+                field_cadence: crate::LiveFieldCadence::new(
+                    field_every_n,
+                    backend_session.live_field_min_interval,
+                ),
                 initial_snapshot,
                 display_selection: live_display_selection,
                 interrupt_requested,
@@ -3960,7 +4000,10 @@ fn execute_settle_step_at_field(
             let grid = [mutated_fem.initial_magnetization.len() as u32, 1, 1];
             let live = LiveStepConsumer {
                 grid,
-                field_cadence: crate::LiveFieldCadence::every_n_steps(field_every_n),
+                field_cadence: crate::LiveFieldCadence::new(
+                    field_every_n,
+                    backend_session.live_field_min_interval,
+                ),
                 initial_snapshot,
                 display_selection: live_display_selection,
                 interrupt_requested,

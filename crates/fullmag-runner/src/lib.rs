@@ -6608,13 +6608,15 @@ fn run_planned_problem_with_live_preview_artifact_context(
     }
     let parallel_execution = validate_parallel_execution_workflow(problem, plan)?;
     if let fullmag_ir::StudyIR::Hysteresis { .. } = &problem.study {
-        return hysteresis::run_planned_hysteresis_with_live_preview(
+        // Keep the caller's wall-clock gate: a settle step must not copy the
+        // full field on every minimizer iteration.
+        return hysteresis::run_planned_hysteresis_with_live_cadence(
             problem,
             plan,
             fem_mesh_identity,
             until_seconds,
             output_dir,
-            field_every_n,
+            &field_cadence,
             display_selection,
             interrupt_requested,
             initial_snapshot,
