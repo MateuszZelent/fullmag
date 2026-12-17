@@ -242,6 +242,28 @@ class LedgerProfileSelectionTest(unittest.TestCase):
         return dev._uses_group_ledger(self.Control(records), {"receipt": receipt, "root": "r"},
                                       new_render=new_render)
 
+    def test_initial_group_daemon_read_retries_only_observation_timeouts(self):
+        import docker_volume_dev as dev
+        import docker_host_ledger as ledger
+
+        timeout = dev.DockerObservationBudgetExceeded("docker info timeout")
+        ok = json.dumps({"ID": "engine", "OSType": "linux"})
+        with patch.object(dev, "docker_text", side_effect=[timeout, ok]) as read:
+            result = dev._group_daemon_info()
+            self.assertEqual(result["id_sha256"], hashlib.sha256(b"engine").hexdigest())
+            self.assertEqual(read.call_count, 2)
+            for args, kwargs in read.call_args_list:
+                self.assertEqual(args, ("info", "--format", "{{json .}}"))
+                self.assertEqual(kwargs["timeout"], ledger.DAEMON_INFO_TIMEOUT)
+        with patch.object(dev, "docker_text", side_effect=timeout) as read:
+            with self.assertRaises(dev.DockerObservationBudgetExceeded):
+                dev._group_daemon_info()
+            self.assertEqual(read.call_count, 2)
+        with patch.object(dev, "docker_text", return_value='{"ID":"other","OSType":"windows"}') as read:
+            with self.assertRaises(ledger.HostLedgerError):
+                dev._group_daemon_info()
+            read.assert_called_once()
+
     def test_new_render_and_unpinned_fresh_operation_use_group_ledger(self):
         self.assertTrue(self.select({}, new_render=True))
         self.assertTrue(self.select({"ledger_profile": "host-ledger-v1"}, new_render=True))

@@ -1205,6 +1205,26 @@ def _resolve_stage_dir(scratch_or_stage_dir: str | Path, stage_id: str | None = 
 
     if stage_id is not None and stage_id.strip():
         target = stage_id.strip()
+        index = root / "fullmagvalid_stages.json"
+        if index.exists() or index.is_symlink():
+            doc = _read_json_dict(index)
+            if not doc or doc.get("schema") != "fullmagvalid.stages.v1" or not isinstance(doc.get("stages"), list):
+                raise ValueError(f"Invalid harness stage map under {root}")
+            mapped: dict[str, Path] = {}
+            for ordinal, entry in enumerate(doc["stages"]):
+                name = entry.get("stage_id") if isinstance(entry, dict) else None
+                if not isinstance(name, str) or not name.strip() or name.strip() in mapped:
+                    raise ValueError(f"Invalid or duplicate harness stage ID under {root}")
+                directory = entry.get("directory")
+                prefix = f"stage_{ordinal:04d}"
+                if (directory not in (prefix, f"{prefix}_{name}")
+                        or "/" in directory or "\\" in directory):
+                    raise ValueError(f"Invalid harness stage directory at index {ordinal}")
+                mapped[name.strip()] = root / directory
+            selected = mapped.get(target)
+            if selected is None or selected.is_symlink() or not selected.is_dir():
+                raise FileNotFoundError(f"Requested stage_id={target!r} not found under {root}")
+            return selected
         if root.name == target or root.name.endswith(f"_{target}"):
             return root
         subdirs = sorted(
@@ -1454,6 +1474,32 @@ def _decode_zarr_terminal_field(
     return rows, is_complex
 
 
+def _load_terminal_field(
+    stage_dir: Path, quantity: str, source: Path, array_dir: Path | None
+) -> tuple[list[tuple[Any, ...]], bool]:
+    # The final state used for stage chaining is authoritative. Scheduled
+    # snapshots may end early or contain only the initial condition.
+    explicit_zarr = source.name.lower().endswith(".zarr") or (source / ".zarray").is_file()
+    if not explicit_zarr and quantity.strip().lower() in ("m", "magnetization"):
+        for path in (stage_dir / "artifacts" / "m_final.json", stage_dir / "m_final.json"):
+            if not path.exists() and not path.is_symlink():
+                continue
+            doc = _read_json_dict(path)
+            values = doc.get("values") if doc else None
+            if not isinstance(values, list) or not values:
+                raise ValueError(f"Invalid final magnetization in {path}")
+            rows = []
+            for row in values:
+                vector = _finite_vec3(row)
+                if vector is None:
+                    raise ValueError(f"Invalid final magnetization vector in {path}")
+                rows.append(vector)
+            return rows, False
+    if array_dir is None:
+        raise FileNotFoundError(f"No terminal field for quantity={quantity!r} in {stage_dir}")
+    return _decode_zarr_terminal_field(array_dir)
+
+
 def load_fem_zarr_dataset(
     scratch_or_stage_dir: str | Path,
     *,
@@ -1668,16 +1714,7 @@ def load_fem_zarr_dataset(
             elem_ms.append(default_ms)
 
     array_dir = _locate_zarr_array_dir(stage_dir, quantity)
-    if array_dir is not None:
-        rows, is_complex = _decode_zarr_terminal_field(array_dir)
-    else:
-        m_final = _read_json_dict(stage_dir / "artifacts" / "m_final.json") or _read_json_dict(
-            stage_dir / "m_final.json"
-        )
-        if not isinstance(m_final, Mapping) or not isinstance(m_final.get("values"), list):
-            raise FileNotFoundError(f"No FEM Zarr store for quantity={quantity!r} in {stage_dir}")
-        rows = [tuple(float(c) for c in row) for row in m_final["values"]]
-        is_complex = False
+    rows, is_complex = _load_terminal_field(stage_dir, quantity, Path(scratch_or_stage_dir), array_dir)
 
     return Field3dDataset.from_fem_mesh(
         nodes_m=raw_nodes,
@@ -1716,16 +1753,7 @@ def load_fdm_zarr_dataset(
     dmi_active = _detect_dmi_active_from_metadata(metadata)
 
     array_dir = _locate_zarr_array_dir(stage_dir, quantity)
-    if array_dir is not None:
-        rows, is_complex = _decode_zarr_terminal_field(array_dir)
-    else:
-        m_final = _read_json_dict(stage_dir / "artifacts" / "m_final.json") or _read_json_dict(
-            stage_dir / "m_final.json"
-        )
-        if not isinstance(m_final, Mapping) or not isinstance(m_final.get("values"), list):
-            raise FileNotFoundError(f"No FDM Zarr store for quantity={quantity!r} in {stage_dir}")
-        rows = [tuple(float(c) for c in row) for row in m_final["values"]]
-        is_complex = False
+    rows, is_complex = _load_terminal_field(stage_dir, quantity, Path(scratch_or_stage_dir), array_dir)
 
     # Multilayer FDM layout check
     layers_meta = (

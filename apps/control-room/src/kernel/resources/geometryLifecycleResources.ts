@@ -132,6 +132,7 @@ import { resourceHasDisplayableData } from "./resourceState";
 import { useResource } from "./useResource";
 import { sessionRequestScopeKey, sessionScopedResourceKey } from "./sessionResourceIdentity";
 import { useSessionScopedResourceKey } from "./useSessionScopedResourceKey";
+import { useSessionStatusSelector } from "./useSessionStatus";
 import type { ResourceResult, ResourceStatus } from "./resourceTypes";
 
 interface ResourceHookOptions {
@@ -804,6 +805,19 @@ export function useSceneResource(options: ResourceHookOptions = {}) {
   return { ...resource, sessionScopeKey: sessionRequestScopeKey(sessionIdentity) };
 }
 
+/** A script session can publish status before its authoring scene exists.
+ * The scene request materializes it. All consumers share that scoped request.
+ */
+export function useScriptSceneReady(enabled: boolean): boolean {
+  const needsScene = useSessionStatusSelector(
+    ({ data }) =>
+      Boolean(data?.session.script?.path) && data?.resources.scene_revision == null,
+    { enabled },
+  );
+  const scene = useSceneResource({ enabled: enabled && needsScene });
+  return enabled && (!needsScene || scene.data !== null);
+}
+
 export function useGeometryDiagnosticsResource(
   options: ResourceHookOptions = {},
 ) {
@@ -859,8 +873,9 @@ export function useGeometryValidationResource(
     [api],
   );
 
+  const enabled = useScriptSceneReady(options.enabled !== false && sessionIdentity !== null);
   return useResource<GeometryValidationResource>({
-    enabled: options.enabled !== false && sessionIdentity !== null,
+    enabled,
     load,
     resolveRevision: resolveSceneResourceRevision,
     resourceKey,
@@ -1133,8 +1148,9 @@ export function useMeshSemanticsResource(options: ResourceHookOptions = {}) {
     [api],
   );
 
+  const enabled = useScriptSceneReady(options.enabled !== false && sessionIdentity !== null);
   return useResource<MeshSemanticsResource>({
-    enabled: options.enabled !== false && sessionIdentity !== null,
+    enabled,
     load,
     resolveRevision: resolveJsonResourceRevision,
     resourceKey,

@@ -119,6 +119,8 @@ bool gpu_rk_accumulate_effective_field(
         terms.h_therm_z = gpu.fields.h_therm.z;
         terms.active_mask |= FEM_GPU_HEFF_TERM_THERM;
     }
+    terms.ms = gpu.materials.ms;
+    terms.mask_zero_ms = ctx.material_fields.allow_zero_ms;
 
     fullmag_cuda_accumulate_heff_fused_xyz(
         terms,

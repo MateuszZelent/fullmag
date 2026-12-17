@@ -247,8 +247,8 @@ void gpu_snapshot_submission_uses_preallocated_bounded_pool() {
         "CUDA runtime state must share ownership of the persistent GPU snapshot pool");
     check(
         pool_header.find("kFemGpuSnapshotPoolCapacity = 8") != std::string::npos &&
-            pool_header.find("uint32_t leased_slots") != std::string::npos &&
-            pool_source.find("__atomic_compare_exchange_n(") != std::string::npos,
+            pool_header.find("std::atomic<uint32_t> leased_slots") != std::string::npos &&
+            pool_source.find("leased_slots.compare_exchange_weak(") != std::string::npos,
         "GPU snapshot pool must expose a fixed eight-slot atomic lease bound");
     check(
         pool_source.find("initialize_gpu_snapshot_pool(") != std::string::npos &&
@@ -364,9 +364,7 @@ void gpu_snapshot_pool_is_bounded_exact_and_reusable() {
     }
 
     check(
-        __atomic_load_n(
-            &ctx.gpu_state.cuda.snapshot_pool->leased_slots,
-            __ATOMIC_ACQUIRE) == 0,
+        ctx.gpu_state.cuda.snapshot_pool->leased_slots.load(std::memory_order_acquire) == 0,
         "all pooled GPU snapshot slots must be released");
 
     auto *lifetime_snapshot = fullmag_fem_backend_begin_preview_snapshot(

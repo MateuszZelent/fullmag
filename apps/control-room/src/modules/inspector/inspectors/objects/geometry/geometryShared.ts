@@ -30,11 +30,14 @@ export type CanonicalPrimitiveKind =
   | "Cone"
   | "Torus"
   | "ArchWaveguide"
+  | "WrinkleShell"
   | "PolygonExtrusion"
   | "ImportedMesh";
 
 export function primitiveKindDisplayLabel(kind: CanonicalPrimitiveKind): string {
-  return kind === "PolygonExtrusion" ? "Polygon Prism" : kind;
+  if (kind === "PolygonExtrusion") return "Polygon Prism";
+  if (kind === "WrinkleShell") return "Wrinkle Shell";
+  return kind;
 }
 
 export type ArchProfileMode = "parabolic_arch" | "circular_arc";
@@ -171,6 +174,12 @@ export interface ObjectGeometrySpecDraft {
   z0: number;
   archRadius: number;
   archAngleRad: number;
+  // WrinkleShell (extruded curved vdW shell)
+  wrinklePeriodY: number;
+  wrinkleThickness: number;
+  wrinkleProfileExpr: string;
+  wrinkleMembraneStrain: number;
+  wrinkleC13OverC33: number;
   // PolygonExtrusion
   polygonVertices: readonly PolygonVertexRow[];
   // ImportedMesh
@@ -277,6 +286,9 @@ export function normalizePrimitiveKind(raw: string | null | undefined): Canonica
       return "Torus";
     case "archwaveguide":
       return "ArchWaveguide";
+    case "wrinkleshell":
+    case "wrinkle":
+      return "WrinkleShell";
     case "polygonextrusion":
     case "polygonprism":
     case "extrudedpolygon":
@@ -412,6 +424,67 @@ export function validateTorusRadii(majorRadius: number, minorRadius: number): st
   return null;
 }
 
+export interface WrinkleShellValidationInput {
+  width: number;
+  wrinklePeriodY: number;
+  wrinkleThickness: number;
+  wrinkleProfileExpr: string;
+  wrinkleMembraneStrain: number;
+  wrinkleC13OverC33: number;
+  z0: number;
+}
+
+export function validateWrinkleShell(input: WrinkleShellValidationInput): {
+  valid: boolean;
+  errors: Partial<
+    Record<
+      | "width"
+      | "wrinklePeriodY"
+      | "wrinkleThickness"
+      | "wrinkleProfileExpr"
+      | "wrinkleMembraneStrain"
+      | "wrinkleC13OverC33"
+      | "z0",
+      string
+    >
+  >;
+} {
+  const errors: Partial<
+    Record<
+      | "width"
+      | "wrinklePeriodY"
+      | "wrinkleThickness"
+      | "wrinkleProfileExpr"
+      | "wrinkleMembraneStrain"
+      | "wrinkleC13OverC33"
+      | "z0",
+      string
+    >
+  > = {};
+  if (!Number.isFinite(input.width) || input.width <= 0) {
+    errors.width = "Wrinkle span width W must be strictly positive.";
+  }
+  if (!Number.isFinite(input.wrinklePeriodY) || input.wrinklePeriodY <= 0) {
+    errors.wrinklePeriodY = "Periodic ribbon length L_y must be strictly positive.";
+  }
+  if (!Number.isFinite(input.wrinkleThickness) || input.wrinkleThickness <= 0) {
+    errors.wrinkleThickness = "Shell thickness t must be strictly positive.";
+  }
+  if (typeof input.wrinkleProfileExpr !== "string" || input.wrinkleProfileExpr.trim().length === 0) {
+    errors.wrinkleProfileExpr = "Profile expression h(x) must not be empty.";
+  }
+  if (!Number.isFinite(input.wrinkleMembraneStrain)) {
+    errors.wrinkleMembraneStrain = "Membrane strain ε_0 must be finite.";
+  }
+  if (!Number.isFinite(input.wrinkleC13OverC33)) {
+    errors.wrinkleC13OverC33 = "Poisson ratio coupling C13/C33 must be finite.";
+  }
+  if (!Number.isFinite(input.z0)) {
+    errors.z0 = "Base elevation z0 must be finite.";
+  }
+  return { valid: Object.keys(errors).length === 0, errors };
+}
+
 export function hasValidPrimitiveMetricsDimensions(draft: ObjectGeometrySpecDraft): boolean {
   const positiveFinite = (...values: number[]) =>
     values.every((value) => Number.isFinite(value) && value > 0);
@@ -442,6 +515,8 @@ export function hasValidPrimitiveMetricsDimensions(draft: ObjectGeometrySpecDraf
       return validateTorusRadii(draft.majorRadius, draft.minorRadius) === null;
     case "ArchWaveguide":
       return validateArchWaveguide(draft).valid;
+    case "WrinkleShell":
+      return validateWrinkleShell(draft).valid;
     default:
       return false;
   }
@@ -633,6 +708,13 @@ export function bakeScaleIntoDraft(
         height: draft.height * Math.abs(sz),
         archHeight: draft.archHeight * Math.abs(sz),
         archRadius: draft.archRadius * Math.abs(sy),
+        scale: resetScale,
+      };
+    case "WrinkleShell":
+      return {
+        width: draft.width * Math.abs(sx),
+        wrinklePeriodY: draft.wrinklePeriodY * Math.abs(sy),
+        wrinkleThickness: draft.wrinkleThickness * Math.abs(sz),
         scale: resetScale,
       };
     case "PolygonExtrusion":

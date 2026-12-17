@@ -157,8 +157,12 @@ Solved chiral boundary canting profile $m_z(x)$ across an open nanostrip showing
 
 - $A$ is the bulk exchange stiffness and $D$ (or $D_{\mathrm{rot}}$) is the coefficient used by
   the selected DMI convention; their units and sign are not converted by the Python object.
-- The interfacial symmetry normal is normalized by FEM when non-zero. Current FDM planning
-  accepts only the documented canonical $+\hat{\mathbf z}$ orientation; a tilted FDM normal is rejected.
+- The interfacial symmetry normal is normalized when non-zero across both FEM and FP64 FDM
+  (supporting uniform and curvilinear `surface_normal` / `vector_function` / `sampled` fields via
+  quadrature CSR on FEM and conservative Bond-Moriya on FDM; `FDM GPU` FP32 remains restricted to
+  canonical $+\hat{\mathbf z}$ and fails closed otherwise). For the curved-shell boundary condition
+  $2A\partial_{\boldsymbol\nu}\mathbf m + (\mathbf d(\mathbf r)\times\boldsymbol\nu)\times\mathbf m = \mathbf 0$
+  and circular-arc BVP convergence benchmarks, see {doc}`/physics/curvilinear-geometries`.
 - The boundary formula assumes a smooth enough surface for a trace normal. Corners and
   non-conforming interfaces require a mesh-specific treatment and must not be described as
   the smooth formula without qualification.
@@ -228,7 +232,7 @@ study.stages.add_relax(
 | Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `InterfacialDMI.D` | `float` | required | $\mathrm{J\,m^{-2}}$ | finite | interfacial DMI coefficient and sign | FDM/FEM subject to normal policy | `energy_terms[].D` |
-| `InterfacialDMI.interface_normal` | `Sequence[float] or None` | `None` | $1$ | three finite values; FEM non-zero; FDM canonical orientation | interface-symmetry normal | FEM arbitrary non-zero; FDM restricted | `energy_terms[].interface_normal` |
+| `InterfacialDMI.interface_normal` | `Sequence[float] \| MaterialParameterField \| None` | `None` | $1$ | three finite non-zero values or 3-component vector field; FDM GPU FP32 canonical $+\hat{\mathbf z}$ only | interface-symmetry normal or curvilinear normal field | FEM/FDM CPU & GPU (FP64) arbitrary/curvilinear; FDM GPU FP32 $+\hat{\mathbf z}$ | `energy_terms[].interface_normal` / `interface_normal_field` |
 | `BulkDMI.D` | `float` | required | $\mathrm{J\,m^{-2}}$ | finite | bulk DMI coefficient and sign | FDM 3D PBC / FEM CPU/GPU | `energy_terms[].D` for `bulk_dmi` |
 | `RotatedInterfacialDMI.D` | `float` | required | $\mathrm{J\,m^{-2}}$ | finite; requires positive exchange on open faces when non-zero | rotated interfacial DMI coefficient and sign | FDM/FEM CPU/GPU | `energy_terms[].D` for `rotated_interfacial_dmi` |
 

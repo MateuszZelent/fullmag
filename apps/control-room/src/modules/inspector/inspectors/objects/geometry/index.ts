@@ -65,6 +65,7 @@ export {
   validateSimplePolygon,
   validateTorusRadii,
   validateTubeRadii,
+  validateWrinkleShell,
   type ArchProfileMode,
   type ArchWaveguideValidationInput,
   type Array3DDraftConfig,
@@ -73,6 +74,7 @@ export {
   type InlineOperandEditPatch,
   type ObjectGeometrySpecDraft,
   type PolygonVertexRow,
+  type WrinkleShellValidationInput,
 } from "./geometryShared";
 export {
   GeometryStackEditor,

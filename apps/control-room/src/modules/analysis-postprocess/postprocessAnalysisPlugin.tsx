@@ -13,6 +13,7 @@ import {
 import type { CommandContribution } from "@/kernel/commands/commandTypes";
 
 import { FolderBatchRunnerPanel } from "./components/FolderBatchRunnerPanel";
+import { MfmLiftScanPanel } from "./components/MfmLiftScanPanel";
 import { PipelineBuilderCard } from "./components/PipelineBuilderCard";
 import { PostprocessLeftPanel } from "./components/PostprocessLeftPanel";
 import { POSTPROCESS_RIGHT_TOOL_PANELS } from "./components/PostprocessRightToolPanels";
@@ -123,10 +124,12 @@ export function PostprocessCenterWorkspace({
         <>
           <FolderBatchRunnerPanel controller={controller} />
           <PipelineBuilderCard controller={controller} />
+          <MfmLiftScanPanel />
         </>
       ) : (
         <>
           <PipelineBuilderCard controller={controller} />
+          <MfmLiftScanPanel />
           <FolderBatchRunnerPanel controller={controller} />
         </>
       )}

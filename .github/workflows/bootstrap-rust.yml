@@ -84,6 +84,30 @@ jobs:
               "$fullmag_bloch_case/results.zarr"/stages/stage_*/eigen/spectrum.v2.json \
               "$fullmag_bloch_case/results.zarr/artifacts/eigen/spectrum.v2.json"
 
+      - name: Verify the BDMM operator, stage and accepted worker
+        run: |
+          cargo test --locked -p fullmag-ir --test bdmm_contract
+          cargo test --locked -p fullmag-plan -p fullmag-runner -p fullmag-application -p fullmag-authoring --lib bdmm
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::bdmm_publication_requires_its_exact_cpu_basis_and_envelopes -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_modal_worker::bdmm::tests::fem_bdmm_validates_signed_orders_weights_and_exact_lattice -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_gpu_state::tests::bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint -- --exact
+
+      - name: Compare BDMM bands and complex envelopes to uniform and stripe references
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          for film in uniform stripes; do
+            case_root="$(mktemp -d "$RUNNER_TEMP/fullmag-bdmm.XXXXXX")"
+            cargo run --locked -p fullmag-cli --bin fullmag -- \
+                "examples/validation/bdmm_$film.py" --headless \
+                --python "$(command -v python)" --data-format zarr \
+                --workspace-root "$case_root/sessions" --temp-dir "$case_root/scratch" \
+                --output-dir "$case_root/results.zarr" --receipt "$case_root/receipt.json"
+            python -B "examples/validation/check_bdmm_$film.py" \
+                --run-receipt "$case_root/receipt.json" \
+                "$case_root/results.zarr/artifacts/eigen/spectrum.v2.json"
+          done
+
       - name: Check native harmonic susceptibility ABI
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fdm-sys --features build-native-cpu --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
@@ -422,6 +446,12 @@ jobs:
           cargo test -p fullmag-session --lib retained_snapshot --no-fail-fast
           cargo test -p fullmag-cli --bin fullmag retained_snapshot --no-fail-fast
           cargo test -p fullmag-api --bin fullmag-api isolated_snapshot --no-fail-fast
+
+      - name: Run desktop script publication and close contracts
+        run: |
+          cargo test --locked -p fullmag-api --bin fullmag-api live_publisher_epoch_tests:: --no-fail-fast
+          cargo test --locked -p fullmag-runtime-control --lib -- desktop_release_disables_bytecode_for_probe_and_helper command_carries_utf8_flags packaged_probe_allows_a_slow_start_without_trying_host_python packaged_command_is_isolated_and_rejects_changed_configuration
+          cargo test --locked -p fullmag-cli --bin fullmag -- script_mode_ terminal_publication::tests mark_closed_drops_provider_and_mutable_caches_but_retains_terminal_observations
 
       - name: Run native container recovery capability CLI contracts
         run: cargo test -p fullmag-cli --bin fullmag container_recovery_capabilities
@@ -842,6 +872,7 @@ jobs:
           cargo test --locked -p fullmag-runner --lib cuda_wait_mode_provenance_tests -- --nocapture
           cargo test --locked -p fullmag-runner --lib fdm_gpu_execution_receipt_contract_tests -- --nocapture
           cargo test -p fullmag-runner --lib fem_gpu_execution_receipt_contract_tests
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib dispatch::tests::fem_gpu_requires_device_poisson_only_for_demag_models -- --exact
           cargo test -p fullmag-session --lib host_resource_ledger
           cargo test --locked -p fullmag-session --lib slurm_allocation
           cargo test -p fullmag-runtime-control --lib compute_node_probe

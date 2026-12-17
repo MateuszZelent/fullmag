@@ -305,7 +305,7 @@ __global__ void dense_shifted_solve_kernel(
                 pivot_row = row;
             }
         }
-        if (!std::isfinite(pivot_norm) || pivot_norm <= kBreakdownTolerance) {
+        if (!isfinite(pivot_norm) || pivot_norm <= kBreakdownTolerance) {
             atomicOr(status, kModalStatusBreakdown);
             return;
         }
@@ -512,7 +512,7 @@ __global__ void block_jacobi_precondition_kernel(
     if (index < nq + np) {
         const std::uint64_t phi_row = index - nq;
         const double diagonal = csr_real_entry(a_phiphi, phi_row, phi_row);
-        if (!std::isfinite(diagonal) || std::abs(diagonal) <= kDiagonalTolerance) {
+        if (!isfinite(diagonal) || std::abs(diagonal) <= kDiagonalTolerance) {
             atomicOr(status, kModalStatusBreakdown);
             return;
         }
@@ -743,7 +743,7 @@ __global__ void update_linear_convergence_kernel(
     }
     const double residual = *residual_norm_squared;
     const double rhs = *rhs_norm_squared;
-    if (!std::isfinite(residual) || !std::isfinite(rhs) || residual < 0.0 || rhs < 0.0) {
+    if (!isfinite(residual) || !isfinite(rhs) || residual < 0.0 || rhs < 0.0) {
         atomicOr(status, kModalStatusNonFinite);
         return;
     }

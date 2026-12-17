@@ -1,0 +1,151 @@
+{
+  "post": {
+    "tags": ["platform"],
+    "operationId": "platform_create_microlab_remote_engine_run",
+    "summary": "Compute a committed study locally and on PCSS, or submit remote-only scripts",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "oneOf": [
+              { "required": ["current_study", "workspace_project_id", "expected_policy"] },
+              { "required": ["stages"], "not": { "required": ["current_study"] } }
+            ],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "current_study": {
+                "type": "object",
+                "description": "Freeze and export a committed local session. The client must omit inline stages and shared assets.",
+                "additionalProperties": false,
+                "required": ["session_id", "scene_revision", "request_id"],
+                "properties": {
+                  "session_id": { "type": "string", "minLength": 1 },
+                  "scene_revision": { "type": "integer", "minimum": 0 },
+                  "request_id": { "type": "string", "format": "uuid" }
+                }
+              },
+              "expected_policy": {
+                "type": "object",
+                "description": "Exact policy returned by remote-engine/state. A concurrent change rejects this request.",
+                "additionalProperties": true
+              },
+              "workspace_project_id": { "type": "string" },
+              "project_id": { "type": "integer", "minimum": 1 },
+              "reservation_id": { "type": "string", "format": "uuid" },
+              "output_directory": { "type": "string" },
+              "transfer_mode": {
+                "type": "string",
+                "enum": ["smart_sync", "full_mirror"]
+              },
+              "shared_assets": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["remote_name"],
+                  "properties": {
+                    "remote_name": { "type": "string" },
+                    "local_path": { "type": "string" },
+                    "content_utf8": { "type": "string" },
+                    "content_base64": { "type": "string" },
+                    "expected_sha256": { "type": "string" }
+                  }
+                }
+              },
+              "stages": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 128,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["stage_id", "label", "stage_kind", "script_source"],
+                  "properties": {
+                    "stage_id": { "type": "string" },
+                    "label": { "type": "string" },
+                    "stage_kind": { "type": "string" },
+                    "target_override": {
+                      "type": "string",
+                      "enum": ["pcss_reserved", "pcss_per_compute"]
+                    },
+                    "script_source": { "type": "string" },
+                    "max_workers": { "type": "integer", "minimum": 1, "maximum": 32 },
+                    "input_assets": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["remote_name"],
+                        "properties": {
+                          "remote_name": { "type": "string" },
+                          "local_path": { "type": "string" },
+                          "content_utf8": { "type": "string" },
+                          "content_base64": { "type": "string" },
+                          "expected_sha256": { "type": "string" }
+                        }
+                      }
+                    },
+                    "shards": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["shard_id", "label", "script_source"],
+                        "properties": {
+                          "shard_id": { "type": "string" },
+                          "label": { "type": "string" },
+                          "script_source": { "type": "string" },
+                          "input_assets": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": ["remote_name"],
+                              "properties": {
+                                "remote_name": { "type": "string" },
+                                "local_path": { "type": "string" },
+                                "content_utf8": { "type": "string" },
+                                "content_base64": { "type": "string" },
+                                "expected_sha256": { "type": "string" }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "201": {
+        "description": "Created and launched hybrid multi-stage run",
+        "content": { "application/json": { "schema": { "type": "object" } } }
+      },
+      "400": {
+        "description": "Invalid hybrid run specification or GPU lane violation",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "401": {
+        "description": "Missing or expired MicroLab session",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

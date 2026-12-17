@@ -120,6 +120,7 @@ import {
 } from "../resources/useActiveLaneCapabilities";
 
 import { resolveArtifactAssessment } from "@/shared/domain/mesh/artifactAssessment";
+import { routeStudyCompute } from "./computeEngineRun";
 import { isStudyComputeKind as isStudyCompute } from "../commands/studyComputeObservations";
 
 import {
@@ -594,6 +595,15 @@ function runtimeReadinessDisabledReason(
   if (!status) return "Session status is unavailable.";
 
   if (isStudyCompute(kind)) {
+    // Session and solver data refresh independently. Wait for both before
+    // capturing the mesh revision for the first Compute.
+    if (
+      status.lifecycle?.solver === "materializing_script" ||
+      status.solver?.state === "materializing_script" ||
+      runtimeState(context) === "materializing_script"
+    ) {
+      return "Wait for the script model to finish loading.";
+    }
     if (isMeshBuildRunning(context)) return "A mesh build is still running.";
     const readiness = resourceData<ModelReadinessResource>(
       context,
@@ -2581,6 +2591,7 @@ function runtimeCommand(
     category: "Study",
     group: "study-runtime",
     scope: "runtime",
+    shortcut: id === "study.run" ? "F5" : undefined,
     isEnabled: (context) => runtimeCommandDisabledReason(context, kind) === null,
     disabledReason: (context) => runtimeCommandDisabledReason(context, kind),
     isActive: (context) => isRuntimeCommandActive(context, kind),
@@ -2601,6 +2612,19 @@ function runtimeCommand(
         context,
         SESSION_STATUS_RESOURCE_KEY,
       );
+      if (id === "study.run" && kind === "solve") {
+        const scene = resourceData<SceneResource>(context, MODEL_SCENE_PATH);
+        const routed = await routeStudyCompute(context, {
+          sessionId: status?.session?.session_id,
+          revision: sceneBaseRevision(scene) ?? numericRevision(status?.resources.scene_revision),
+          scene,
+          loadScene: async () => {
+            const committed = await context.api!.model.scene(sessionRequestOptions(context));
+            return { scene: committed, revision: sceneBaseRevision(committed) };
+          },
+        });
+        if (routed) return routed;
+      }
       const command = buildRuntimeCommandFromContext(context, kind, {
         target: stageId ? { kind: "stage_id", stage_id: stageId } : undefined,
       });

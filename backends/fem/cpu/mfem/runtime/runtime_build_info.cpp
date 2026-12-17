@@ -12,6 +12,7 @@
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
 #include <HYPRE.h>
+#include <HYPRE_utilities.h>
 #endif
 
 #ifndef FULLMAG_FEM_SOURCE_SNAPSHOT_SHA256

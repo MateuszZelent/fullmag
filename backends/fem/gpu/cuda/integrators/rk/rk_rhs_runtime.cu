@@ -19,6 +19,7 @@
 #include "gpu/cuda/integrators/rk/rk_exchange_dispatch.hpp"
 #include "gpu/cuda/integrators/rk/rk.hpp"
 #include "gpu/cuda/integrators/llg/llg_rhs_kernels.hpp"
+#include "gpu/cuda/integrators/rk/rk_llb_fp64.hpp"
 #include "gpu/cuda/integrators/rk/rk_llg_rhs_dispatch.hpp"
 #include "gpu/cuda/integrators/rk/rk_local_fields.hpp"
 #include "gpu/cuda/relaxation/pgbb_kernels.hpp"
@@ -215,7 +216,32 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
         gpu_execution_receipt_note_device(
             ctx.gpu_state.execution_receipt, FEM_GPU_OPERATOR_LOCAL_FIELDS);
     }
-    return gpu_rk_accumulate_effective_field(ctx, stream, n, evaluation_time_s, label, reason);
+    if (!gpu_rk_accumulate_effective_field(ctx, stream, n, evaluation_time_s, label, reason)) {
+        return false;
+    }
+    if (ctx.llb.enabled) {
+        auto &gpu = ctx.gpu_state.device;
+        fullmag_cuda_llb_add_longitudinal_field(
+            m.x, m.y, m.z,
+            gpu.fields.h_eff.x, gpu.fields.h_eff.y, gpu.fields.h_eff.z,
+            gpu.mesh_regions.magnetic_node_mask,
+            gpu.materials.ms,
+            gpu.materials.tc_uploaded ? gpu.materials.tc : nullptr,
+            ctx.llb.curie_temperature_k,
+            ctx.llb.temperature_k,
+            ctx.llb.spin_s,
+            ctx.llb.mu_at_j_per_t,
+            ctx.material_fields.allow_zero_ms,
+            n,
+            stream);
+        if (!cuda_ok(
+                cudaPeekAtLastError(),
+                "launch GPU RK LLB longitudinal field",
+                reason)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace

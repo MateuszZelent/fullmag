@@ -297,6 +297,17 @@ execution, `fallback=none`, and the `free_tetrahedral` alternative are
 diagnostics supplied by the planner/runtime path; rendering them must never be
 used to infer executable availability or validation.
 
+### FEM GPU selection for models without demagnetization
+
+The runtime checks device hypre support when the authored FEM model contains
+`EnergyTermIR::Demag`. Strict GPU selection for a model without this term
+still requires the native CUDA backend and all other operator checks. The
+[Zhang–Li example](../../examples/fem_zhang_li_skew_tetra_runtime.py) uses
+this path on a fixed P1 mesh with demagnetization disabled, as described in
+the [FEM spin-torque contract](../physics/fem_stt.md). A successful run
+provides no evidence for a GPU Poisson solve. A strict GPU request with
+demagnetization and no device hypre support must fail, with no CPU fallback.
+
 ### FEM Fredkin-Köhler capability reporting reconciliation
 
 The existing `Demag` row includes the initial body-only Fredkin-Köhler FEM/BEM
@@ -561,6 +572,23 @@ published in artifact metadata.
 Capability changes for those features must update both the capability row and
 the relevant physics note with units, field/torque interpretation, validation
 coverage, and known limits.
+
+## Bloch dynamic-matrix eigenmodes
+
+| Study | FDM CPU | FDM GPU | FEM CPU | FEM GPU |
+|---|---|---|---|---|
+| [BDMM](../physics/0854-bloch-dynamic-matrix.md) | FP64 reference, periodic x, invariant y, open layered z, conservative modes, full or reduced Fourier and thickness basis | Unsupported | Strict FP64, periodic 3D P1 tetrahedra, full tangent basis, signed path, frequency window, consistent-mass harmonic weights | Unsupported |
+
+The study requests CPU double explicitly. The returned spatial weights do
+not include excitation, linewidth or detector response. Timings and
+convergence depend on the basis, grid, equilibrium and sampled path.
+
+The FEM implementation uses a certified equilibrium. With demagnetization,
+one or two Cartesian periods close the shared magnetic and air mesh.
+Without demagnetization, one to three independent translations and uniform
+magnetic saturation are required. The magnetic-only assembly uses dense
+matrices. Extended mode, hybrid execution, grid truncation and device
+fallback are unavailable for FEM BDMM.
 
 ## Drive / STNO alignment slice
 

@@ -10,7 +10,7 @@ use crate::{
     ObjectRegionIR,
     PlanarMonitorIR, ProblemIR, ProblemMeta, RegionIR, RegionRefIR, RegionalFieldDriveIR,
     SolvedAntennaDriveIR, SpinTorqueModuleIR, SpinTransportModuleIR, StudyIRV04, SurfaceRefIR,
-    ValidationProfileIR,
+    ThermodynamicsIR, ValidationProfileIR,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -273,6 +273,8 @@ pub struct ProblemIRV04 {
     pub stt_fixed_layer_position: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermodynamics: Option<ThermodynamicsIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elastic_materials: Vec<ElasticMaterialIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -381,6 +383,8 @@ struct ProblemIRV04Wire {
     #[serde(default)]
     temperature: Option<f64>,
     #[serde(default)]
+    thermodynamics: Option<ThermodynamicsIR>,
+    #[serde(default)]
     elastic_materials: Vec<ElasticMaterialIR>,
     #[serde(default)]
     elastic_bodies: Vec<ElasticBodyIR>,
@@ -458,6 +462,7 @@ impl From<ProblemIRV04Wire> for ProblemIRV04 {
             stt_thickness: wire.stt_thickness,
             stt_fixed_layer_position: wire.stt_fixed_layer_position,
             temperature: wire.temperature,
+            thermodynamics: wire.thermodynamics,
             elastic_materials: wire.elastic_materials,
             elastic_bodies: wire.elastic_bodies,
             magnetostriction_laws: wire.magnetostriction_laws,

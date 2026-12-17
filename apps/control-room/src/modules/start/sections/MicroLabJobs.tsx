@@ -770,7 +770,7 @@ export function MicroLabJobs({
                     <td className="fm-ml-td fm-ml-td--kind" data-label="Mode">
                       <div className="fm-ml-kind-group">
                         <span className="fm-ml-kind-chip" data-domain={domainKind}>
-                          {job.kind}
+                          {job.temporaryEngine ? "Compute Engine" : job.kind}
                         </span>
                         {job.partition && (
                           <span
@@ -785,7 +785,9 @@ export function MicroLabJobs({
 
                     <td className="fm-ml-td fm-ml-td--project" data-label="Project & Slurm">
                       <div className="fm-ml-project-cell">
-                        <span className="fm-ml-project-cell__name">{job.project}</span>
+                        <span className="fm-ml-project-cell__name" title={job.project}>
+                          {job.project}
+                        </span>
                         <span className="fm-ml-project-cell__ids">
                           #{job.id}
                           {job.slurm ? ` · Slurm ${job.slurm}` : ""}
@@ -794,7 +796,7 @@ export function MicroLabJobs({
                     </td>
 
                     <td className="fm-ml-td fm-ml-td--resources" data-label="Allocation">
-                      <span className="fm-ml-resources-text">
+                      <span className="fm-ml-resources-text" title={job.resources ?? undefined}>
                         {job.resources ?? "Standard"}
                       </span>
                     </td>
@@ -917,7 +919,7 @@ export function MicroLabJobs({
                           </Button>
                         )}
 
-                        {job.isTerminal && onCloneToLauncher && (
+                        {job.isTerminal && !job.temporaryEngine && onCloneToLauncher && (
                           <Button
                             aria-label={`Retry or clone ${job.name} #${job.id}`}
                             onClick={() => onCloneToLauncher(job)}

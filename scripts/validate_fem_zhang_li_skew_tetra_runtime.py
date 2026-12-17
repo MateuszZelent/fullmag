@@ -158,8 +158,14 @@ def check_runtime_provenance(name: str, result: dict[str, object], expected_engi
     if execution_provenance.get("lossy_fallback_used") is not False:
         raise ValueError(f"{name}: artifact reports a lossy fallback")
     mesh_source = layout.get("mesh_source")
-    if not isinstance(mesh_source, str) or Path(mesh_source).resolve() != expected_mesh.resolve():
-        raise ValueError(f"{name}: resolved mesh source does not match requested fixture")
+    # Rust canonicalizes Windows paths with a \\?\ prefix. Python keeps that
+    # spelling in resolve(), even for an ordinary drive path to the same file.
+    try:
+        same_mesh = isinstance(mesh_source, str) and expected_mesh.is_file() and expected_mesh.samefile(mesh_source)
+    except (OSError, ValueError):
+        same_mesh = False
+    if not same_mesh:
+        raise ValueError(f"{name}: resolved mesh source {mesh_source!r} does not match requested fixture {expected_mesh!s}")
     if plan.get("integrator") != "heun":
         raise ValueError(f"{name}: resolved integrator is {plan.get('integrator')!r}, expected 'heun'")
     if not isinstance(plan.get("fixed_timestep"), (int, float)) or plan["fixed_timestep"] <= 0:

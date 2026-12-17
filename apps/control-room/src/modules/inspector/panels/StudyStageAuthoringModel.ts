@@ -279,6 +279,8 @@ export interface StudyStageDraft {
   normalization: string;
   observable: string;
   operator: string;
+  bdmmHarmonics?: string;
+  bdmmThicknessModes?: string;
   relaxAlpha: string;
   solver: string;
   solverMethod: string;
@@ -1575,11 +1577,17 @@ export function studyStageDraftToSceneStage(
     stage.eigen_target = stage.target;
     stage.operator = requiredText(draft.operator, "linearized_llg");
     stage.eigen_operator = stage.operator;
-    setOptionalNumber(stage, "target_frequency", draft.targetFrequency, "frequency");
-    setOptionalNumber(stage, "eigen_target_frequency", draft.targetFrequency, "frequency");
-    setOptionalNumber(stage, "frequency_min", draft.frequencyMin, "frequency");
+    if (stage.operator === "bdmm" && (draft.bdmmHarmonics !== undefined || draft.bdmmThicknessModes !== undefined)) {
+      stage.bdmm_harmonics = parseBdmmBasisCount(draft.bdmmHarmonics ?? "", "BDMM harmonics", 0);
+      stage.bdmm_thickness_modes = parseBdmmBasisCount(draft.bdmmThicknessModes ?? "", "BDMM thickness modes", 1);
+      stage.eigen_spin_wave_bc_config = null;
+    }
+    const setLowerBound = stage.operator === "bdmm" ? setOptionalNonnegativeNumber : setOptionalNumber;
+    setLowerBound(stage, "target_frequency", draft.targetFrequency, "frequency");
+    setLowerBound(stage, "eigen_target_frequency", draft.targetFrequency, "frequency");
+    setLowerBound(stage, "frequency_min", draft.frequencyMin, "frequency");
     setOptionalNumber(stage, "frequency_max", draft.frequencyMax, "frequency");
-    setOptionalNumber(stage, "eigen_frequency_min", draft.frequencyMin, "frequency");
+    setLowerBound(stage, "eigen_frequency_min", draft.frequencyMin, "frequency");
     setOptionalNumber(stage, "eigen_frequency_max", draft.frequencyMax, "frequency");
     setOptionalText(stage, "eigen_k_path", draft.kPath);
     stage.magnetostatic_bc = requiredText(draft.magnetostaticBc, "open");
@@ -1999,6 +2007,38 @@ export function validateStudyStageDraft(
   }
   if (draft.kind === "eigenmodes") {
     validateSpectralOptions(issues, draft, SUPPORTED_EIGEN_CALCULATION_MODES);
+    if (draft.operator === "bdmm") {
+      const fem = execution?.backend === "fem";
+      if (!fem) {
+        for (const [value, label, min] of [
+          [draft.bdmmHarmonics ?? "", "BDMM harmonics", 0],
+          [draft.bdmmThicknessModes ?? "", "BDMM thickness modes", 1],
+        ] as const) {
+          try {
+            parseBdmmBasisCount(value, label, min);
+          } catch (error) {
+            issues.push({ severity: "error", message: (error as Error).message });
+          }
+        }
+      }
+      const floquet = isFloquetSpinWaveBc(draft.bc);
+      const expectedMagnetostatics = fem && draft.includeDemag ? "floquet_airbox" : "open";
+      if (draft.dampingPolicy !== "ignore" || draft.magnetostaticBc !== expectedMagnetostatics || !floquet || (!fem && draft.bc.trim() !== "floquet") || draft.normalization !== "unit_l2" || !["provided", "relax"].includes(draft.equilibriumSource)) {
+        issues.push({ severity: "error", message: `BDMM requires conservative dynamics, Floquet boundaries, ${expectedMagnetostatics} magnetostatics, unit L2 normalization and a provided or relaxed equilibrium.` });
+      }
+      if (execution?.demagEnabled !== undefined && execution.demagEnabled !== draft.includeDemag) {
+        issues.push({ severity: "error", message: "BDMM demagnetization must match the study settings." });
+      }
+      if (draft.biasFieldSamplesApm.trim()) {
+        issues.push({ severity: "error", message: "BDMM does not support bias-field sweeps." });
+      }
+      if (fem && (draft.target !== "frequency_window" || !draft.kPath.trim() || draft.kVector.trim() || draft.kSampling.trim())) {
+        issues.push({ severity: "error", message: "FEM BDMM requires a frequency window and a three-dimensional k-path." });
+      }
+      if (execution && (execution.device !== "cpu" || execution.precision !== "double" || execution.mode !== "strict")) {
+        issues.push({ severity: "error", message: `BDMM requires ${fem ? "strict FEM CPU" : "FDM CPU"} execution with double precision and strict mode.` });
+      }
+    }
     validatePositiveInteger(issues, draft.count, "Mode count", true);
     validatePositiveNumber(
       issues,
@@ -2006,6 +2046,7 @@ export function validateStudyStageDraft(
       "Target frequency",
       draft.target === "nearest",
       "frequency",
+      draft.operator === "bdmm",
     );
     validatePositiveNumber(
       issues,
@@ -2013,6 +2054,7 @@ export function validateStudyStageDraft(
       "Frequency min",
       draft.target === "frequency_window",
       "frequency",
+      draft.operator === "bdmm",
     );
     validatePositiveNumber(
       issues,
@@ -2605,6 +2647,7 @@ function validatePositiveNumber(
   label: string,
   required: boolean,
   dimension: QuantityDimension = "dimensionless",
+  allowZero = false,
 ): void {
   const trimmed = value.trim();
   if (!trimmed) {
@@ -2614,9 +2657,9 @@ function validatePositiveNumber(
     return;
   }
   const parsed = draftNumber(trimmed, dimension);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+  if (!Number.isFinite(parsed) || parsed < 0 || (!allowZero && parsed === 0)) {
     issues.push({
-      message: `${label} must be a positive finite number.`,
+      message: `${label} must be a ${allowZero ? "nonnegative" : "positive"} finite number.`,
       severity: "error",
     });
   }
@@ -4091,6 +4134,10 @@ function spectralDraft(
       kind === "eigenmodes"
         ? scalarText(spectralRecordValue(record, kind, "operator"), base.operator)
         : base.operator,
+    ...(record && ("bdmm_harmonics" in record || "bdmm_thickness_modes" in record) ? {
+      bdmmHarmonics: scalarText(record.bdmm_harmonics, ""),
+      bdmmThicknessModes: scalarText(record.bdmm_thickness_modes, ""),
+    } : {}),
     solverMethod:
       kind === "frequency_response"
         ? scalarText(
@@ -4164,7 +4211,12 @@ function spectralSceneStage(
       stage.bias_field_sweep = biasFieldSweep;
       stage.eigen_bias_field_sweep = biasFieldSweep;
     }
-    stage.eigen_spin_wave_bc = stage.bc;
+    if (typeof stage.bc === "object" && stage.bc !== null && !Array.isArray(stage.bc)) {
+      stage.eigen_spin_wave_bc = stage.bc.kind ?? "floquet";
+      stage.eigen_spin_wave_bc_config = stage.bc;
+    } else {
+      stage.eigen_spin_wave_bc = stage.bc;
+    }
   } else {
     stage.magnetostatic_bc = requiredText(draft.magnetostaticBc, "open");
     stage.solver_method = requiredText(draft.solverMethod, "auto");
@@ -4539,6 +4591,16 @@ function requiredInteger(value: string, field: string): number {
   return parsed;
 }
 
+function parseBdmmBasisCount(value: string, field: string, min: number): number | null {
+  const text = value.trim();
+  if (!text) return null;
+  const parsed = Number(text);
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(parsed) || parsed < min || parsed > 0xffffffff) {
+    throw new Error(`${field} must be an integer from ${min} to 4294967295, or empty for the full basis.`);
+  }
+  return parsed;
+}
+
 function requiredNumberList(
   value: string,
   field: string,
@@ -4667,6 +4729,17 @@ const PERIODIC_SPIN_WAVE_BC_KINDS = new Set([
   "periodic_2d",
 ]);
 
+export function isFloquetSpinWaveBc(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed === "floquet") return true;
+  if (!trimmed.startsWith("{")) return false;
+  try {
+    return asRecord(JSON.parse(trimmed) as unknown)?.kind === "floquet";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Returns true when a spin-wave boundary condition string or canonical JSON/object
  * represents a periodic spin-wave BC (e.g. `"periodic"`, `"periodic_1d"`,
@@ -4749,8 +4822,13 @@ function setOptionalNumber(
   }
 }
 
-function setOptionalNonnegativeNumber(target: JsonObject, key: string, value: string): void {
-  const parsed = draftNumber(value);
+function setOptionalNonnegativeNumber(
+  target: JsonObject,
+  key: string,
+  value: string,
+  dimension: QuantityDimension = "dimensionless",
+): void {
+  const parsed = draftNumber(value, dimension);
   if (Number.isFinite(parsed) && parsed >= 0) target[key] = parsed;
 }
 

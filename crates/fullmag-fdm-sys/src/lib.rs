@@ -30,7 +30,9 @@ pub const FULLMAG_FDM_CAPABILITY_PIEZOELECTRIC_V1: u64 = 1_u64 << 4;
 pub const FULLMAG_FDM_CAPABILITY_TIER2_SPIN_TRANSPORT_V1: u64 = 1_u64 << 5;
 pub const FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1: u64 = 1_u64 << 6;
 pub const FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1: u64 = 1_u64 << 7;
+pub const FULLMAG_FDM_CAPABILITY_VDW_THERMO_LLB_V1: u64 = 1_u64 << 8;
 pub const FULLMAG_FDM_CURVILINEAR_DMI_ABI_V1: u32 = 1;
+pub const FULLMAG_FDM_VDW_THERMO_LLB_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_MULTILAYER_CURVILINEAR_DMI_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1: u32 = 1;
@@ -473,6 +475,41 @@ pub struct fullmag_fdm_multilayer_thermal_desc_v1 {
     pub flags: u32,
     pub reserved0: u32,
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_vdw_thermo_llb_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub has_exchange_stiffness_perp: i32,
+    pub has_exchange_normal: i32,
+    pub exchange_stiffness_perp: f64,
+    pub exchange_normal_xyz: [f64; 3],
+    pub a_perp_field: *const f64,
+    pub a_perp_field_len: u64,
+    pub exchange_normal_xyz_field: *const f64,
+    pub exchange_normal_xyz_field_len: u64,
+    pub allow_zero_ms: i32,
+    pub enable_llb: i32,
+    pub llb_temperature_k: f64,
+    pub llb_spin_s: f64,
+    pub llb_lambda_damp: f64,
+    pub llb_mu_at_j_per_t: f64,
+    pub llb_curie_temperature_k: f64,
+    pub llb_m_reg: f64,
+    pub llb_enable_thermal_noise: i32,
+    pub reserved0: u32,
+    pub llb_thermal_seed: u64,
+    pub tc_field: *const f64,
+    pub tc_field_len: u64,
+    pub ms_field_override: *const f64,
+    pub ms_field_override_len: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<fullmag_fdm_vdw_thermo_llb_desc_v1>() == 184);
+    assert!(std::mem::align_of::<fullmag_fdm_vdw_thermo_llb_desc_v1>() == 8);
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -2553,6 +2590,18 @@ extern "C" {
         out_handle: *mut *mut fullmag_fdm_backend,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_create_v3_checked(
+        plan: *const fullmag_fdm_plan_desc_v2,
+        vdw_ext: *const fullmag_fdm_vdw_thermo_llb_desc_v1,
+        out_handle: *mut *mut fullmag_fdm_backend,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_create_v3_without_async_preview_checked(
+        plan: *const fullmag_fdm_plan_desc_v2,
+        vdw_ext: *const fullmag_fdm_vdw_thermo_llb_desc_v1,
+        out_handle: *mut *mut fullmag_fdm_backend,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_create_static_probe_v1_checked(
         plan: *const fullmag_fdm_plan_desc_v2,
         out_handle: *mut *mut fullmag_fdm_backend,
@@ -2608,6 +2657,11 @@ extern "C" {
     pub fn fullmag_fdm_backend_set_multilayer_curvilinear_dmi_v1(
         handle: *mut fullmag_fdm_backend,
         descriptor: *const fullmag_fdm_multilayer_curvilinear_dmi_desc_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_set_vdw_thermo_llb_v1(
+        handle: *mut fullmag_fdm_backend,
+        descriptor: *const fullmag_fdm_vdw_thermo_llb_desc_v1,
     ) -> i32;
 
     pub fn fullmag_fdm_backend_set_multilayer_thermal_v1(
@@ -5895,5 +5949,32 @@ mod tests {
             *mut fullmag_fdm_backend,
             *const fullmag_fdm_multilayer_thermal_desc_v1,
         ) -> i32 = fullmag_fdm_backend_set_multilayer_thermal_v1;
+    }
+
+    #[test]
+    fn vdw_thermo_llb_abi_v1_layout_matches_c() {
+        assert_eq!(FULLMAG_FDM_CAPABILITY_VDW_THERMO_LLB_V1, 1_u64 << 8);
+        assert_eq!(FULLMAG_FDM_VDW_THERMO_LLB_ABI_V1, 1);
+        assert_eq!(size_of::<fullmag_fdm_vdw_thermo_llb_desc_v1>(), 184);
+        assert_eq!(align_of::<fullmag_fdm_vdw_thermo_llb_desc_v1>(), 8);
+        assert_eq!(offset_of!(fullmag_fdm_vdw_thermo_llb_desc_v1, exchange_stiffness_perp), 16);
+        assert_eq!(offset_of!(fullmag_fdm_vdw_thermo_llb_desc_v1, exchange_normal_xyz), 24);
+        assert_eq!(offset_of!(fullmag_fdm_vdw_thermo_llb_desc_v1, a_perp_field), 48);
+        assert_eq!(offset_of!(fullmag_fdm_vdw_thermo_llb_desc_v1, exchange_normal_xyz_field), 64);
+        assert_eq!(offset_of!(fullmag_fdm_vdw_thermo_llb_desc_v1, allow_zero_ms), 80);
+        assert_eq!(offset_of!(fullmag_fdm_vdw_thermo_llb_desc_v1, enable_llb), 84);
+        assert_eq!(offset_of!(fullmag_fdm_vdw_thermo_llb_desc_v1, llb_temperature_k), 88);
+        assert_eq!(offset_of!(fullmag_fdm_vdw_thermo_llb_desc_v1, llb_thermal_seed), 144);
+        assert_eq!(offset_of!(fullmag_fdm_vdw_thermo_llb_desc_v1, tc_field), 152);
+        assert_eq!(offset_of!(fullmag_fdm_vdw_thermo_llb_desc_v1, ms_field_override), 168);
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_vdw_thermo_llb_desc_v1,
+        ) -> i32 = fullmag_fdm_backend_set_vdw_thermo_llb_v1;
+        let _: unsafe extern "C" fn(
+            *const fullmag_fdm_plan_desc_v2,
+            *const fullmag_fdm_vdw_thermo_llb_desc_v1,
+            *mut *mut fullmag_fdm_backend,
+        ) -> i32 = fullmag_fdm_backend_create_v3_checked;
     }
 }

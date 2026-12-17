@@ -37,7 +37,7 @@ sys.exit(result)
 '''
 
 
-def _source_hashes(selected: Path, *, static_probes: bool = False) -> dict[str, str]:
+def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
                                          'scripts/docker_diagnostic_source_checks.py',
@@ -48,6 +48,12 @@ def _source_hashes(selected: Path, *, static_probes: bool = False) -> dict[str, 
                      if path.is_file() and path.suffix in ('.rs', '.toml'))
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
+    if bdmm:
+        paths.extend(selected / 'examples' / 'validation' / name for name in (
+            'bdmm_uniform.py', 'bdmm_stripes.py', 'check_bdmm_native.py', 'check_fdm_bloch_slab_eigen.py',
+            'bdmm_fem_exchange.py', 'bdmm_fem_bulk.py', 'bdmm_fem_antidot.py',
+            'check_bdmm_fem.py', 'check_bdmm_fem_contract.py',
+        ))
     if static_probes:
         paths.extend(selected / name for name in (
             'scripts/test_fullmagvalid_study_variants.py',
@@ -146,6 +152,29 @@ def _check_timeout(scope, command):
 
 def run(control, selected: Path, identity, *, scope="authoring-contracts") -> int:
     commands = {
+        "bdmm-contracts": (
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
+             'PYTHONDONTWRITEBYTECODE=1', '/usr/local/bin/python3', '-B', '-m', 'unittest', 'discover',
+             '-s', '/opt/fullmag/source/examples/validation', '-p', 'check_bdmm_native.py', '-v'),
+            ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
+             'PYTHONDONTWRITEBYTECODE=1', '/usr/local/bin/python3', '-B', '-m', 'unittest', 'discover',
+             '-s', '/opt/fullmag/source/examples/validation', '-p', 'check_bdmm_fem_contract.py', '-v'),
+            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '-p', 'fullmag-ir', '--test', 'bdmm_contract', '--', '--test-threads=1'),
+            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '-p', 'fullmag-plan', '-p', 'fullmag-runner', '-p', 'fullmag-application',
+             '-p', 'fullmag-authoring', '--lib', 'bdmm', '--', '--test-threads=1'),
+            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '-p', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker',
+             'bdmm', '--', '--test-threads=1'),
+        ),
         "static-field-probes": _static_probe_tests(),
         "authoring-contracts": (
             COMMAND,
@@ -457,7 +486,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
            for destination in ('/build', '/opt/fullmag/control')):
         raise BuildControlError('Authoring checks require the selected private build/control volume')
     probes = scope == 'static-field-probes'
-    before = _source_hashes(selected, static_probes=probes)
+    before = _source_hashes(selected, static_probes=probes, bdmm=scope == 'bdmm-contracts')
     inputs = {'scope': scope, 'container_id': backend,
               'image_id': document['Image'], 'source_hashes': before,
               'commands': [list(command) for command in commands],
@@ -517,7 +546,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Diagnostic source-check authority changed during tests')
         if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem) != inputs['fdm_cuda_package']:
             raise BuildControlError('Native solver package changed during the device regressions')
-        if _source_hashes(selected, static_probes=probes) != before:
+        if _source_hashes(selected, static_probes=probes, bdmm=scope == 'bdmm-contracts') != before:
             raise BuildControlError('Authoring inputs changed during tests')
         for stdout, stderr in outputs:
             print(stdout.decode('utf-8', 'replace')[-24000:] + stderr.decode('utf-8', 'replace')[-8000:])

@@ -60,6 +60,22 @@ pub struct MaterialPropertiesResource {
     pub ms: Option<f64>,
     #[serde(default, rename = "Aex")]
     pub aex: Option<f64>,
+    #[serde(
+        default,
+        rename = "A_perp",
+        alias = "exchange_stiffness_perp",
+        alias = "aex_perp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub a_perp: Option<f64>,
+    #[serde(
+        default,
+        rename = "Tc",
+        alias = "curie_temperature",
+        alias = "tc",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tc: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f64>,
     #[serde(default, rename = "Dind")]
@@ -129,6 +145,8 @@ impl From<&MaterialPropertiesResource> for SceneMaterialSourceProperties {
         Self {
             ms: properties.ms,
             aex: properties.aex,
+            a_perp: properties.a_perp,
+            tc: properties.tc,
             alpha: properties.alpha,
             dind: properties.dind,
             dbulk: properties.dbulk,
@@ -169,6 +187,8 @@ impl From<&SceneMaterialSourceProperties> for MaterialPropertiesResource {
         Self {
             ms: properties.ms,
             aex: properties.aex,
+            a_perp: properties.a_perp,
+            tc: properties.tc,
             alpha: properties.alpha,
             dind: properties.dind,
             dbulk: properties.dbulk,

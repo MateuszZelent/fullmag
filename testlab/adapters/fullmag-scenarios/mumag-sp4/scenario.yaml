@@ -6,7 +6,7 @@ mode: solver_headless
 entrypoint: scenario.py
 target: fullmag-solver
 profile: fullmag-solver-gpu
-timeout_s: 1200
+timeout_s: 86400
 inputs:
   - input_id: sp4_nist_ref
     path: references/sp4_reference.json

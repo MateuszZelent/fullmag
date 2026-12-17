@@ -243,9 +243,8 @@ fn control_room_bootstrap_disabled() -> bool {
         .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
 }
 
-fn attached_wait_for_solve_enabled() -> bool {
-    // `--wait-for-solve` is the flag form of the same gate.
-    crate::script_launch::wait_for_solve_flag()
+fn attached_wait_for_solve_enabled(args: &ScriptCli) -> bool {
+    args.wait_for_solve
         || std::env::var("FULLMAG_ATTACHED_WAIT_FOR_SOLVE")
             .ok()
             .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
@@ -1538,24 +1537,13 @@ fn torque_display_mode(problem: &ProblemIR) -> Option<TorqueDisplayMode> {
     }
 
     let (gyromagnetic_ratio, pure_damping_rhs) = match &problem.study {
-        StudyIR::TimeEvolution { dynamics, .. } => (
-            match dynamics {
-                DynamicsIR::Llg {
-                    gyromagnetic_ratio, ..
-                } => *gyromagnetic_ratio,
-            },
-            false,
-        ),
+        StudyIR::TimeEvolution { dynamics, .. } => (dynamics.gyromagnetic_ratio(), false),
         StudyIR::Relaxation {
             dynamics,
             algorithm,
             ..
         } => (
-            match dynamics.as_ref()? {
-                DynamicsIR::Llg {
-                    gyromagnetic_ratio, ..
-                } => *gyromagnetic_ratio,
-            },
+            dynamics.as_ref()?.gyromagnetic_ratio(),
             *algorithm == RelaxationAlgorithmIR::LlgOverdamped,
         ),
         StudyIR::Eigenmodes { .. }
@@ -3709,7 +3697,7 @@ fn resolve_stage_runtime_selection(
         .unwrap_or_else(|| {
             fullmag_runner::resolve_session_runtime_for_preview(problem, field_every_n)
         });
-    match resolved_runtime {
+    match resolved_runtime.map(with_installed_worker) {
         Ok(resolved) => {
             selection.requested_device = resolved.requested_device;
             selection.requested_cpu_threads = resolved
@@ -8287,11 +8275,16 @@ fn print_script_summary(summary: &ScriptRunSummary) {
     }
     println!("- artifact_dir: {}", summary.artifact_dir);
     println!("- workspace_dir: {}", summary.workspace_dir);
-    println!("- web_ui: bootstrap auto-launch attempted for this workspace");
-    println!(
-        "- control_room_hint: if the browser did not open, run `./scripts/dev-control-room.sh {}` from the repo root for this workspace",
-        summary.session_id
-    );
+}
+
+fn script_ui_summary(launched: bool, session_id: &str) -> String {
+    if !launched {
+        return "- web_ui: disabled".to_owned();
+    }
+    format!(
+        "- web_ui: bootstrap auto-launch attempted for this workspace\n\
+         - control_room_hint: if the browser did not open, run `./scripts/dev-control-room.sh {session_id}` from the repo root for this workspace"
+    )
 }
 
 fn cumulative_rhs_evals(steps: &[fullmag_runner::StepStats]) -> u64 {
@@ -8343,7 +8336,7 @@ fn refresh_problem_preview_state(
 
     live_workspace.update(|state| {
         state.live_state.updated_at_unix_ms = unix_time_millis().unwrap_or(0);
-        state.live_state.latest_step.preview_field = Some(preview_field.clone());
+        state.set_idle_preview(Some(preview_field.clone()));
         if let Some(cached_fields) = cached_fields.clone() {
             replace_cached_preview_fields(state, cached_fields);
         }
@@ -10269,7 +10262,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
 
     eprintln!("fullmag materializing script");
 
-    if !args.headless && !control_room_bootstrap_disabled() {
+    let launch_control_room = !args.headless && !control_room_bootstrap_disabled();
+    if launch_control_room {
         let (web_port, child, frontend_child, window_bridge) = own_preparation_boundary_failure(
             &live_workspace,
             "control_room_bootstrap_failed",
@@ -10665,7 +10659,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         mut stage_execution_plans,
         mut current_plan_summary,
         mut initial_execution_plan,
-        initial_live_state,
+        mut initial_live_state,
         initial_fem_mesh,
         mut initial_fem_mesh_asset,
     ) = run_solver_initialization(&live_workspace, !solver_initialization_required, || {
@@ -10836,12 +10830,34 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         execution_mode_name(final_execution_mode),
         execution_precision_name(final_precision),
     );
+    // Publish the gate with the prepared domain. A transient running state can
+    // leave the desktop tracking an active solver before the first Compute.
+    let wait_for_solve_requested = attached_wait_for_solve_enabled(&args)
+        || stages[0]
+            .ir
+            .problem_meta
+            .runtime_metadata
+            .get("wait_for_solve")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+    let wait_for_solve_supported = wait_for_solve_supported(&initial_execution_plan.backend_plan);
+    let hold_for_compute = wait_for_solve_should_block(
+        wait_for_solve_requested,
+        wait_for_solve_supported,
+        args.headless,
+    );
+    let initial_status = if hold_for_compute {
+        set_live_state_status(&mut initial_live_state, "waiting_for_compute", Some(false));
+        "waiting_for_compute"
+    } else {
+        "running"
+    };
     let initial_live_metadata =
-        current_live_metadata(&stages[0].ir, &initial_execution_plan, "running");
+        current_live_metadata(&stages[0].ir, &initial_execution_plan, initial_status);
     let initial_mesh_workspace = current_mesh_workspace(
         &stages[0].ir,
         &initial_execution_plan,
-        "running",
+        initial_status,
         current_mesh_quality.as_ref(),
         &current_mesh_history,
     );
@@ -10849,7 +10865,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         session: build_session_manifest(
             &session_id,
             &run_id,
-            "running",
+            initial_status,
             interactive_requested,
             &script_path,
             &final_problem_name,
@@ -10859,7 +10875,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             started_at_unix_ms,
             plan_summary_json(&current_plan_summary),
         ),
-        run: build_run_manifest(&run_id, &session_id, "running", &artifact_dir),
+        run: build_run_manifest(&run_id, &session_id, initial_status, &artifact_dir),
         live_state: initial_live_state,
         fem_mesh: initial_fem_mesh,
         metadata: Some(initial_live_metadata),
@@ -10882,6 +10898,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         solver_profile: fullmag_runner::SolverProfileState::default(),
         published_fem_mesh_generation_id: None,
     });
+    if !args.headless && !control_room_bootstrap_disabled() {
+        live_workspace
+            .publish_prepared_domain_and_wait(std::time::Duration::from_secs(180))
+            .context("Control Room did not accept the prepared solver domain")?;
+    }
     mark_preparation_ready(&live_workspace, "Simulation is ready")?;
     live_workspace.push_log(
         "system",
@@ -10967,6 +10988,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     let mut frozen_spins_applied_scene_revision: Option<u64> = None;
     let mut paused_stage: Option<PausedInteractiveStage> = None;
     let mut scripted_cancelled = false;
+    let mut solve_completed = false;
 
     // ── visualization quantity hint ──────────────────────────────────────
     // If the script declared `fm.visualization(active_quantity_id="...")`, push a
@@ -11331,53 +11353,22 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     display_selection_handle.enable_command_polling();
 
     // ── wait_for_solve gate ──────────────────────────────────────────────
-    let wait_for_solve_requested = attached_wait_for_solve_enabled()
-        || stages
-            .first()
-            .map(|stage| {
-                stage
-                    .ir
-                    .problem_meta
-                    .runtime_metadata
-                    .get("wait_for_solve")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-    let _is_fem_backend = matches!(&initial_execution_plan.backend_plan, BackendPlanIR::Fem(_));
-    let wait_for_solve_supported = wait_for_solve_supported(&initial_execution_plan.backend_plan);
     if let Some(command_id) = grid_refresh_command_id.as_deref() {
         anyhow::ensure!(
             !command_id.is_empty()
-                && wait_for_solve_should_block(wait_for_solve_requested, wait_for_solve_supported, args.headless)
+                && hold_for_compute
                 && matches!(&initial_execution_plan.backend_plan, BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_)),
             "grid-only attached runtime requires an interactive FDM wait-for-solve command pin"
         );
     }
 
-    if wait_for_solve_should_block(
-        wait_for_solve_requested,
-        wait_for_solve_supported,
-        args.headless,
-    ) {
+    if hold_for_compute {
         let wait_message = wait_for_solve_prompt(&initial_execution_plan.backend_plan);
         eprintln!("[fullmag] {}", wait_message.to_lowercase());
         live_workspace.push_log("system", wait_message);
         crate::script_launch::note_stage(crate::script_launch::Stage::WaitingForSolve);
         // Switch to slow publish mode — solver loop will produce its own cadenced updates.
         live_workspace.set_publish_fast_mode(false);
-        live_workspace.update(|state| {
-            state.session.status = "waiting_for_compute".to_string();
-            state.run.status = "waiting_for_compute".to_string();
-            set_live_state_status(&mut state.live_state, "waiting_for_compute", Some(false));
-            state.mesh_workspace = current_mesh_workspace(
-                &stages[0].ir,
-                &initial_execution_plan,
-                "waiting_for_compute",
-                current_mesh_quality.as_ref(),
-                &current_mesh_history,
-            );
-        });
 
         // ── Auto-coarsen: if mesh exceeds the interactive RAM budget, remesh with larger hmax ──
         if let BackendPlanIR::Fem(fem_plan) = &initial_execution_plan.backend_plan {
@@ -11682,7 +11673,21 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
         }
 
+        let stop_before_compute = || {
+            eprintln!("[fullmag] aborted by user during wait_for_solve");
+            crate::script_launch::mark_failure(crate::script_launch::ExitKind::Stopped);
+            live_workspace.push_log("system", "Aborted by user");
+            live_workspace.update(|state| {
+                state.session.status = "stopped".to_string();
+                state.run.status = "stopped".to_string();
+                set_live_state_status(&mut state.live_state, "stopped", Some(true));
+            });
+        };
         loop {
+            if crate::script_launch::stop_before_compute_requested() {
+                stop_before_compute();
+                return Ok(());
+            }
             if display_selection_handle.grid_refresh_command_refused() {
                 bail!("grid-only control receiver refused an unpinned command");
             }
@@ -11998,6 +12003,12 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             ),
                         );
                     }
+                    // Claim Running under the same lock as the stop watcher before
+                    // advertising the solve or leaving the cancellation loop.
+                    if !crate::script_launch::note_stage(crate::script_launch::Stage::Running) {
+                        stop_before_compute();
+                        return Ok(());
+                    }
                     eprintln!("[fullmag] compute requested — starting solver");
                     // The attached scratch runtime admits the command here, while the
                     // canonical SceneDocument stage remains the source of solver defaults.
@@ -12058,14 +12069,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     }
                 }
                 WaitForSolveCommandAction::Stop => {
-                    eprintln!("[fullmag] aborted by user during wait_for_solve");
-                    crate::script_launch::mark_failure(crate::script_launch::ExitKind::Stopped);
-                    live_workspace.push_log("system", "Aborted by user");
-                    live_workspace.update(|state| {
-                        state.session.status = "stopped".to_string();
-                        state.run.status = "stopped".to_string();
-                        set_live_state_status(&mut state.live_state, "stopped", Some(true));
-                    });
+                    stop_before_compute();
                     return Ok(());
                 }
                 WaitForSolveCommandAction::Ignore => {
@@ -12090,7 +12094,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         );
     }
 
-    crate::script_launch::note_stage(crate::script_launch::Stage::Running);
+    if !hold_for_compute {
+        crate::script_launch::note_stage(crate::script_launch::Stage::Running);
+    }
     let forced_relax_acceptance = forced_relax_acceptance_requests(
         &stages
             .iter()
@@ -12695,6 +12701,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     return Err(error);
                 }
             };
+            solve_completed = is_final_stage;
+            if solve_completed {
+                crate::script_launch::note_solve_completed();
+            }
             if args.checkpoint_only
                 && matches!(&action, ResolvedScriptStageAction::SaveState { .. })
             {
@@ -13278,6 +13288,17 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             &mut current_fem_hmax_override,
             &mut current_adaptive_runtime_state,
         )?;
+        let stage_failed = stage_result.status == fullmag_runner::RunStatus::Failed
+            || stage_result
+                .completion
+                .as_ref()
+                .is_some_and(|completion| completion.status == "failed");
+        solve_completed = is_final_stage
+            && !stage_failed
+            && stage_result.status == fullmag_runner::RunStatus::Completed;
+        if solve_completed {
+            crate::script_launch::note_solve_completed();
+        }
         if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. }) {
             // Capture the plan that ran before rebuilding the post-stage mesh summary.
             // Every new relaxation supersedes the older state even when its evidence is absent.
@@ -13379,11 +13400,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
         }
 
-        let stage_failed = stage_result.status == fullmag_runner::RunStatus::Failed
-            || stage_result
-                .completion
-                .as_ref()
-                .is_some_and(|completion| completion.status == "failed");
         if let Some((source_id, source_method)) =
             completed_authored_orbit_source_id(&stage, &stage_result, stage_failed)
         {
@@ -14067,6 +14083,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 }
             }
 
+            if crate::script_launch::set_awaiting_command_after_solve(
+                solve_completed && paused_stage.is_none() && active_sequence.is_none(),
+            ) {
+                break;
+            }
             let Some(command) =
                 interactive_runtime_host.wait_next_command_coalesced(Duration::from_millis(250))
             else {
@@ -14080,6 +14101,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 continue;
             };
 
+            if crate::script_launch::set_awaiting_command_after_solve(false) {
+                break;
+            }
             let mut frozen_replan_resume_label = None;
             let command = if command.kind == "apply_frozen_spins" {
                 if let Some(error) = paused_stage
@@ -14871,6 +14895,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     torque_mode,
                 )
             });
+            solve_completed = false;
             let stage_result = match if use_live_callback {
                 let running_control = interactive_runtime_host.control();
                 if supports_dynamic_live_preview(&execution_plan.backend_plan) {
@@ -15167,8 +15192,17 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     continue;
                 }
             };
-            if let Some(mut heartbeat) = stage_heartbeat.take() {
-                heartbeat.finish();
+            solve_completed = stage_result.status == fullmag_runner::RunStatus::Completed
+                && !stage_result
+                    .completion
+                    .as_ref()
+                    .is_some_and(|completion| completion.status == "failed");
+            if solve_completed
+                && active_sequence
+                    .as_ref()
+                    .is_none_or(|sequence| sequence.remaining_stages.is_empty())
+            {
+                crate::script_launch::note_solve_completed();
             }
             if let Some(mut heartbeat) = stage_heartbeat.take() {
                 heartbeat.finish();
@@ -15970,6 +16004,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
         print_script_summary(&summary);
+        println!("{}", script_ui_summary(launch_control_room, &summary.session_id));
     }
     storage_lease.finish(true)?;
 
@@ -20381,6 +20416,10 @@ mod tests {
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             anisotropy_axis_field: None,
             ms_element_field: None,
@@ -20447,6 +20486,9 @@ mod tests {
             use_consistent_mass: None,
             mtj_interfaces: None,
             voronoi_realizations: Vec::new(),
+            exchange_normal_field: None,
+            allow_zero_ms: false,
+            llb: None,
         })
     }
 
@@ -20530,6 +20572,10 @@ mod tests {
                 bulk_dmi: None,
                 dind_field: None,
                 dbulk_field: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             anisotropy_axis_field: None,
             ms_element_field: None,
@@ -20596,6 +20642,9 @@ mod tests {
             use_consistent_mass: None,
             mtj_interfaces: None,
             voronoi_realizations: Vec::new(),
+            exchange_normal_field: None,
+            allow_zero_ms: false,
+            llb: None,
         })
     }
 
@@ -20731,6 +20780,7 @@ mod tests {
             acoustic_drives: Vec::new(),
             equilibrium_mechanical_state: None,
             physics_objects: Vec::new(),
+            thermodynamics: None,
         }
     }
 
@@ -21532,6 +21582,27 @@ mod tests {
     }
 
     #[test]
+    fn script_mode_wait_for_solve_applies_to_plain_desktop_launch() {
+        use clap::Parser;
+
+        let args = super::ScriptCli::try_parse_from([
+            "fullmag",
+            "model.py",
+            "--ui",
+            "desktop",
+            "--wait-for-solve",
+        ])
+        .unwrap();
+        assert!(!args.is_managed());
+        assert!(super::attached_wait_for_solve_enabled(&args));
+        assert!(wait_for_solve_should_block(
+            super::attached_wait_for_solve_enabled(&args),
+            wait_for_solve_supported(&tiny_fdm_plan()),
+            args.headless,
+        ));
+    }
+
+    #[test]
     fn wait_for_solve_does_not_block_headless_runs() {
         assert!(wait_for_solve_should_block(true, true, false));
         assert!(!wait_for_solve_should_block(true, true, true));
@@ -21629,6 +21700,14 @@ mod tests {
             assert_eq!(stages[1].ir.magnets[0].initial_magnetization,
                 Some(fullmag_ir::InitialMagnetizationIR::Uniform { value: [0., 1., 0.] }));
         }
+    }
+
+    #[test]
+    fn headless_summary_does_not_suggest_opening_a_browser() {
+        assert_eq!(super::script_ui_summary(false, "stage-1"), "- web_ui: disabled");
+        let interactive = super::script_ui_summary(true, "stage-1");
+        assert!(interactive.contains("auto-launch attempted"));
+        assert!(interactive.contains("dev-control-room.sh stage-1"));
     }
 
     #[test]
@@ -22430,6 +22509,10 @@ mod tests {
             bulk_dmi: None,
             dind_field: None,
             dbulk_field: None,
+            exchange_stiffness_perp: None,
+            a_perp_field: None,
+            curie_temperature: None,
+            curie_temperature_field: None,
         }
     }
 

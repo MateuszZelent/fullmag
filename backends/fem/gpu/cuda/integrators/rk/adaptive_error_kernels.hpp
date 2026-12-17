@@ -43,7 +43,10 @@ void fullmag_cuda_adaptive_error_norm_blocks(
     double *block_max_spin_rotation,
     int stages,
     int N,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    bool unprojected_r3 = false,
+    const double *ms_field = nullptr,
+    bool allow_zero_ms = false);
 
 /// Convert the reduced minimum cosine to one published maximum angle.
 /// This keeps the expensive acos out of the per-node adaptive kernel.

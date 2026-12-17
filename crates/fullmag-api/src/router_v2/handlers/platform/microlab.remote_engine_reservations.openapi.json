@@ -1,0 +1,66 @@
+{
+  "post": {
+    "tags": ["platform"],
+    "operationId": "platform_create_microlab_remote_engine_reservation",
+    "summary": "Allocate a persistent warm PCSS Reserved Engine worker (30 minutes to 7 days)",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "description": "Opaque, per-login Fullmag handle. Never send a CLI token or MicroLab JWT here.",
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "project_id",
+              "partition",
+              "requested_device",
+              "num_cpus",
+              "memory_gb",
+              "duration_minutes"
+            ],
+            "properties": {
+              "request_id": { "type": "string", "format": "uuid" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "project_id": { "type": "integer", "minimum": 1 },
+              "workspace_project_id": { "type": "string" },
+              "partition": { "type": "string", "enum": ["proxima", "proxima-cpu", "standard"] },
+              "requested_device": { "type": "string", "enum": ["auto", "gpu", "cpu"] },
+              "num_cpus": { "type": "integer", "minimum": 4, "maximum": 128 },
+              "memory_gb": { "type": "integer", "minimum": 1, "maximum": 1024 },
+              "duration_minutes": { "type": "integer", "minimum": 30, "maximum": 10080 },
+              "idle_auto_release_minutes": { "type": "integer", "minimum": 0, "maximum": 10080 }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "201": {
+        "description": "Created Reserved Engine lease",
+        "content": { "application/json": { "schema": { "type": "object" } } }
+      },
+      "400": {
+        "description": "Invalid reservation parameters or forced GPU partition violation",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "401": {
+        "description": "Missing or expired MicroLab session",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "403": {
+        "description": "Local deployment required",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

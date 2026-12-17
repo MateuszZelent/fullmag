@@ -5901,6 +5901,39 @@ describe("study runtime command contributions", () => {
     );
   });
 
+  it.each([
+    ["materializing_script", "waiting_for_compute"],
+    ["waiting_for_compute", "materializing_script"],
+  ] as const)("waits for the initial script domain when session is %s and solver is %s", async (sessionState, solverState) => {
+    const registry = registryWithStudyRuntimeCommands();
+    const submit = vi.fn();
+    const contextFor = (state: string, detail: string, revision: number) => {
+      const resourceData = runtimeResourceData({
+        meshRevision: revision,
+        runtimeControls: [{ kind: "solve", enabled: true }],
+        runtimeState: detail,
+      });
+      const status = resourceData[SESSION_STATUS_RESOURCE_KEY] as { resources: object };
+      resourceData[SESSION_STATUS_RESOURCE_KEY] = {
+        ...status,
+        lifecycle: { solver: state },
+        session: { script: { path: "example.py" } },
+        solver: { state },
+        resources: { ...status.resources, domain_generation_id: revision ? "grid-a" : "0" },
+      };
+      return { api: { commands: { submit } } as never, resourceData, source: "test" as const };
+    };
+    const pending = contextFor(sessionState, solverState, sessionState === "materializing_script" ? 0 : 1);
+    expect(registry.isEnabled("study.run", pending)).toBe(false);
+    await expect(registry.execute("study.run", pending)).resolves.toMatchObject({
+      status: "failed",
+      message: "Wait for the script model to finish loading.",
+    });
+    expect(submit).not.toHaveBeenCalled();
+    const ready = contextFor("waiting_for_compute", "waiting_for_compute", 1);
+    expect(registry.isEnabled("study.run", ready)).toBe(true);
+  });
+
   it("gates study Run on the server-owned model readiness resource", () => {
     const registry = registryWithStudyRuntimeCommands();
     const resourceData = runtimeResourceData();

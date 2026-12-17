@@ -845,7 +845,7 @@ impl InteractiveRuntimeHost {
         live_workspace.replace_auxiliary_artifacts(&auxiliary_artifacts)?;
         live_workspace.update(|state| {
             state.live_state.updated_at_unix_ms = unix_time_millis().unwrap_or(0);
-            state.live_state.latest_step.preview_field = Some(preview_field.clone());
+            state.set_idle_preview(Some(preview_field.clone()));
             replace_cached_preview_fields(state, cached_fields.clone());
         });
         Ok(())
@@ -1109,7 +1109,7 @@ impl InteractiveRuntimeHost {
             })?;
         live_workspace.update(|state| {
             state.live_state.updated_at_unix_ms = unix_time_millis().unwrap_or(0);
-            state.live_state.latest_step.preview_field = Some(preview_field.clone());
+            state.set_idle_preview(Some(preview_field.clone()));
             replace_cached_preview_fields(state, cached_fields.clone());
         });
         Ok(())
@@ -1152,7 +1152,7 @@ fn refresh_interactive_preview_snapshot(
     let preview_field = fullmag_runner::snapshot_planned_problem_preview(&problem, &plan, request)?;
     live_workspace.update(|state| {
         state.live_state.updated_at_unix_ms = unix_time_millis().unwrap_or(0);
-        state.live_state.latest_step.preview_field = Some(preview_field.clone());
+        state.set_idle_preview(Some(preview_field.clone()));
         upsert_cached_preview_field(state, &preview_field);
     });
     Ok(())
@@ -1263,7 +1263,7 @@ fn refresh_interactive_preview_runtime_display(
     };
     live_workspace.update(|state| {
         apply_step_stats_to_idle_live_state(state, &step_stats);
-        state.live_state.latest_step.preview_field = preview_field.clone();
+        state.set_idle_preview(preview_field.clone());
         if let Some(preview_field) = preview_field.as_ref() {
             upsert_cached_preview_field(state, preview_field);
         }
@@ -2044,6 +2044,15 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let _reset = AuthReset(std::env::var_os("FULLMAG_API_AUTH_TOKEN"));
         let instance_id = "88888888-1111-4222-8333-444444444444";
+        use crate::control_room::live_publisher_scope::{ExpectedSessionScope, LivePublisherScope};
+        let expected = ExpectedSessionScope {
+            session_id: "session-b".to_string(),
+            session_epoch: "session-b@epoch-1".to_string(),
+            request_scope_epoch: format!("{instance_id}:3"),
+        };
+        let bound_scope = LivePublisherScope::from_expected_scope_for_test(Some(expected.clone()));
+        let unbound_scope = Arc::new(LivePublisherScope::from_expected_scope_for_test(None));
+        let in_flight = Arc::clone(&unbound_scope);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().unwrap().port();
         let captured = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2058,7 +2067,7 @@ mod tests {
                 ("404 Not Found", r#"{"code":"session_not_found"}"#),
                 ("404 Not Found", r#"{"code":"session_not_found"}"#),
             ];
-            for (status, body) in responses {
+            for (index, (status, body)) in responses.into_iter().enumerate() {
                 let (mut stream, _) = listener.accept().expect("accept status probe");
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 loop {
@@ -2077,6 +2086,11 @@ mod tests {
                         stream.write_all(reply.as_bytes()).expect("write healthz");
                         continue;
                     }
+                    if index == 2 {
+                        // The API already answered the unbound status probe, but
+                        // the snapshot acknowledgement reaches the publisher first.
+                        in_flight.acknowledge_first_snapshot_for_test(expected.clone());
+                    }
                     captured_srv.lock().unwrap().push(req);
                     let reply = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-fullmag-api-instance: {instance_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2091,14 +2105,6 @@ mod tests {
         std::env::set_var("FULLMAG_API_AUTH_TOKEN", "session-b-match-secret");
         crate::control_room::pin_verified_api_auth_target_for_test("http", "127.0.0.1", port, instance_id);
 
-        let bound_scope = crate::control_room::live_publisher_scope::LivePublisherScope::from_expected_scope_for_test(Some(
-            crate::control_room::live_publisher_scope::ExpectedSessionScope {
-                session_id: "session-b".to_string(),
-                session_epoch: "session-b@epoch-1".to_string(),
-                request_scope_epoch: format!("{instance_id}:3"),
-            },
-        ));
-        let unbound_scope = crate::control_room::live_publisher_scope::LivePublisherScope::from_expected_scope_for_test(None);
         let api_base = format!("http://127.0.0.1:{port}");
 
         assert_eq!(
@@ -2114,8 +2120,9 @@ mod tests {
         assert_eq!(
             super::current_live_session_matches_at_base(&api_base, "session-b", Some(&unbound_scope)),
             None,
-            "404 for an unbound session before first snapshot must preserve bootstrap grace"
+            "a stale 404 from before the first snapshot must preserve bootstrap grace"
         );
+        assert!(unbound_scope.is_bound().unwrap());
 
         server.join().unwrap();
         let reqs = captured.lock().unwrap();
@@ -2487,12 +2494,19 @@ fn current_live_session_matches_at_base(
     let pinned_instance = crate::control_room::pinned_api_auth_instance_for_url(&url);
     let mut extra_headers = Vec::new();
     let mut fallback_instance = None;
+    let mut awaiting_first_snapshot = false;
     if let Some(scope) = publisher_scope {
-        if let Ok(Some(scope_header)) = scope.current_scope_header_for_session(owner_session_id) {
-            extra_headers.push((
+        // The publisher can bind while this GET is in flight. Judge a 404
+        // using the scope sent with the request, never a later snapshot.
+        match scope
+            .current_scope_header_for_session(owner_session_id)
+            .ok()?
+        {
+            Some(scope_header) => extra_headers.push((
                 crate::control_room::live_publisher_scope::HEADER_NAME.to_string(),
                 scope_header,
-            ));
+            )),
+            None => awaiting_first_snapshot = true,
         }
         if pinned_instance.is_none() && crate::control_room::api_auth_token_from_env().is_none() {
             fallback_instance = scope.current_api_instance_id();
@@ -2509,14 +2523,8 @@ fn current_live_session_matches_at_base(
     )
     .ok()?;
     match response.status {
-        404 => {
-            if publisher_scope.is_some_and(|scope| !scope.is_bound().unwrap_or(false)) {
-                None
-            } else {
-                Some(false)
-            }
-        }
-        409 => Some(false),
+        404 if awaiting_first_snapshot => None,
+        404 | 409 => Some(false),
         status if (200..300).contains(&status) => {
             let body = response.json::<Value>().ok()?;
             let current_session_id = body

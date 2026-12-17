@@ -2508,6 +2508,8 @@ def builder_overrides_from_scene_document(
                 "eigen_count": _eigen_count_override(stage),
                 "eigen_target": stage.get("eigen_target") or None,
                 "eigen_operator": stage.get("eigen_operator") or None,
+                **({key: stage[key] for key in ("bdmm_harmonics", "bdmm_thickness_modes")
+                    if key in stage} if stage.get("eigen_operator") == "bdmm" else {}),
                 "eigen_include_demag": (
                     bool(stage.get("eigen_include_demag"))
                     if isinstance(stage.get("eigen_include_demag"), bool)

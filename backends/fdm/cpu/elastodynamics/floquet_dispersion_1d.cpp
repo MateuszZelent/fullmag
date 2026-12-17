@@ -5620,7 +5620,7 @@ bool solve_harmonic_balance_3d_impl(
     }
 
     /* 8. Unscale Solutions, Certify Exact 04 §3.4.5 Unscaled Per-Block Residuals (<= 1e-8), & Compute Observables */
-    constexpr int kNumBlocks = 4;
+    static constexpr int kNumBlocks = 4;
     auto dof_block = [&](int idx) -> int {
         if (idx < n_q) return 0;
         if (idx < n_q + n_u) return 1;

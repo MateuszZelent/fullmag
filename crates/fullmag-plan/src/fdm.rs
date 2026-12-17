@@ -2733,14 +2733,19 @@ fn plan_fdm_elastic_only(
             name: "elastic_only".to_string(),
             saturation_magnetisation: 0.0,
             exchange_stiffness: 0.0,
+            exchange_stiffness_perp: None,
             damping: 0.0,
             ms_field: None,
             a_field: None,
+            a_perp_field: None,
             alpha_field: None,
             ku1_field: None,
             ku2_field: None,
             anisotropy_axis_field: None,
+            exchange_normal_field: None,
             dmi_vector_field: None,
+            curie_temperature: None,
+            curie_temperature_field: None,
             exchange_face_x_plus: None,
             exchange_face_y_plus: None,
             exchange_face_z_plus: None,
@@ -2825,6 +2830,9 @@ fn plan_fdm_elastic_only(
         mel_uniform_strain: None,
         elastodynamics: Some(elasto),
         voronoi_realizations: Vec::new(),
+        allow_zero_ms: false,
+        llb: None,
+        vdw_exchange_monotonicity: None,
         sot_current_density: None,
         sot_xi_dl: None,
         sot_xi_fl: None,
@@ -2922,6 +2930,10 @@ pub(crate) fn plan_fdm(
         .energy_terms
         .iter()
         .any(|term| matches!(term, EnergyTermIR::StaticFieldMap { .. }));
+    let has_dipolar_tip_field = problem
+        .energy_terms
+        .iter()
+        .any(|term| matches!(term, EnergyTermIR::DipolarTipField { .. }));
     for term in &problem.energy_terms {
         match term {
             EnergyTermIR::Exchange => {
@@ -2942,7 +2954,7 @@ pub(crate) fn plan_fdm(
                 }
                 external_field = Some([b[0] / MU0, b[1] / MU0, b[2] / MU0]);
             }
-            EnergyTermIR::StaticFieldMap { .. } => {}
+            EnergyTermIR::StaticFieldMap { .. } | EnergyTermIR::DipolarTipField { .. } => {}
             // Terms handled in the post-plan mapping loop below:
             EnergyTermIR::OerstedCylinder { .. } | EnergyTermIR::OerstedField { .. } => {}
             EnergyTermIR::InterfacialDmi {
@@ -3054,6 +3066,7 @@ pub(crate) fn plan_fdm(
         || enable_demag
         || external_field.is_some()
         || has_static_field_map
+        || has_dipolar_tip_field
         || has_rotated_interfacial_dmi
         || has_any_mechanics
         || has_referenced_material_anisotropy(problem))
@@ -3110,9 +3123,11 @@ pub(crate) fn plan_fdm(
             .as_ref()
             .and_then(|hints| hints.fdm.as_ref())
             .and_then(|fdm| fdm.boundary_correction.as_deref());
-        if pbc.has_any_periodic() && boundary_correction.is_some_and(|value| value != "none") {
+        if pbc.has_any_periodic()
+            && boundary_correction.is_some_and(|value| value != "none" && value != "volume")
+        {
             errors.push(format!(
-                "FDM boundary_correction='{correction}' with periodic axes is capability-gated until seam-aware T0/T1 exchange parity is qualified; use boundary_correction='none'",
+                "FDM boundary_correction='{correction}' with periodic axes is capability-gated; use boundary_correction='volume' (T0) or 'none'",
                 correction = boundary_correction.unwrap_or("?"),
             ));
         }
@@ -3706,7 +3721,7 @@ pub(crate) fn plan_fdm(
         material_sampling,
         top_level_translation,
     );
-    let aex_field_opt = match aex_field_resolved {
+    let mut aex_field_opt = match aex_field_resolved {
         Ok(v) => {
             if has_nonzero_rotated_interfacial_dmi {
                 if let Err(reason) = validate_rotated_dmi_boundary_exchange_stiffness(
@@ -3819,7 +3834,7 @@ pub(crate) fn plan_fdm(
     } else {
         material.ku_field.clone()
     };
-    let ku2_field_opt = if has_param_override(fullmag_ir::MaterialParameterNameIR::Ku2) {
+    let mut ku2_field_opt = if has_param_override(fullmag_ir::MaterialParameterNameIR::Ku2) {
         let base_ku2 = material.uniaxial_anisotropy_k2.unwrap_or(0.0);
         let v = crate::material::resolve_spatial_parameter_for_owners(
             problem,
@@ -3839,6 +3854,119 @@ pub(crate) fn plan_fdm(
         if is_uniform { None } else { Some(v) }
     } else {
         material.ku2_field.clone()
+    };
+    let a_perp_has_override = has_param_override(fullmag_ir::MaterialParameterNameIR::AexPerp);
+    let mut exchange_stiffness_perp = material.exchange_stiffness_perp;
+    let mut a_perp_field_opt = if a_perp_has_override {
+        let base_a_perp = material
+            .exchange_stiffness_perp
+            .unwrap_or(material.exchange_stiffness);
+        let v = crate::material::resolve_spatial_parameter_for_owners(
+            problem,
+            magnet.name.as_str(),
+            &owner_names,
+            fullmag_ir::MaterialParameterNameIR::AexPerp,
+            base_a_perp,
+            &point_coords,
+            material_sampling,
+            top_level_translation,
+        )
+        .map_err(|e| PlanError { reasons: vec![e] })?;
+        exchange_stiffness_perp = Some(v[0]);
+        let is_uniform = v.iter().all(|value| {
+            let scale = value.abs().max(v[0].abs()).max(f64::MIN_POSITIVE);
+            (*value - v[0]).abs() <= 64.0 * f64::EPSILON * scale
+        });
+        if is_uniform { None } else { Some(v) }
+    } else if let Some(ref pre) = material.a_perp_field {
+        if pre.len() != n_cells || pre.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "material '{}' a_perp_field length/values invalid for {}x{}x{} grid ({} cells)",
+                    material.name, grid_cells[0], grid_cells[1], grid_cells[2], n_cells
+                )],
+            });
+        }
+        exchange_stiffness_perp.get_or_insert(pre[0]);
+        Some(pre.clone())
+    } else {
+        None
+    };
+    let tc_has_override = has_param_override(fullmag_ir::MaterialParameterNameIR::Tc);
+    let mut curie_temperature = material.curie_temperature.or_else(|| {
+        problem
+            .thermodynamics
+            .as_ref()
+            .and_then(|t| t.scaling.as_ref().map(|s| s.tc0_k))
+    });
+    let tc_field_opt = if tc_has_override {
+        let base_tc = curie_temperature.unwrap_or(61.0);
+        let v = crate::material::resolve_spatial_parameter_for_owners(
+            problem,
+            magnet.name.as_str(),
+            &owner_names,
+            fullmag_ir::MaterialParameterNameIR::Tc,
+            base_tc,
+            &point_coords,
+            material_sampling,
+            top_level_translation,
+        )
+        .map_err(|e| PlanError { reasons: vec![e] })?;
+        curie_temperature = Some(v[0]);
+        let is_uniform = v.iter().all(|value| {
+            let scale = value.abs().max(v[0].abs()).max(f64::MIN_POSITIVE);
+            (*value - v[0]).abs() <= 64.0 * f64::EPSILON * scale
+        });
+        if is_uniform { None } else { Some(v) }
+    } else if let Some(ref pre) = material.curie_temperature_field {
+        if pre.len() != n_cells || pre.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "material '{}' curie_temperature_field length/values invalid for {}x{}x{} grid ({} cells)",
+                    material.name, grid_cells[0], grid_cells[1], grid_cells[2], n_cells
+                )],
+            });
+        }
+        curie_temperature.get_or_insert(pre[0]);
+        Some(pre.clone())
+    } else {
+        None
+    };
+    let dind_has_override = has_param_override(fullmag_ir::MaterialParameterNameIR::Dind);
+    let mut dind_cell_values_opt: Option<Vec<f64>> = if dind_has_override {
+        let base_dind = problem
+            .energy_terms
+            .iter()
+            .find_map(|t| match t {
+                EnergyTermIR::InterfacialDmi { d, .. } => Some(*d),
+                _ => None,
+            })
+            .or(material.interfacial_dmi)
+            .unwrap_or(0.0);
+        let v = crate::material::resolve_spatial_parameter_for_owners(
+            problem,
+            magnet.name.as_str(),
+            &owner_names,
+            fullmag_ir::MaterialParameterNameIR::Dind,
+            base_dind,
+            &point_coords,
+            material_sampling,
+            top_level_translation,
+        )
+        .map_err(|e| PlanError { reasons: vec![e] })?;
+        Some(v)
+    } else if let Some(ref pre) = material.dind_field {
+        if pre.len() != n_cells || pre.iter().any(|v| !v.is_finite()) {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "material '{}' dind_field length/values invalid for {}x{}x{} grid ({} cells)",
+                    material.name, grid_cells[0], grid_cells[1], grid_cells[2], n_cells
+                )],
+            });
+        }
+        Some(pre.clone())
+    } else {
+        None
     };
     let base_axis = match material.anisotropy_axis {
         Some(axis) => {
@@ -4004,6 +4132,10 @@ pub(crate) fn plan_fdm(
             "ArchWaveguide (arch_height={:.3e}) voxelized to {}x{}x{} grid, {}/{} active cells",
             arch_height, grid_cells[0], grid_cells[1], grid_cells[2], active_count, n_cells
         ),
+        GeometryShape::WrinkleShell { thickness, .. } => format!(
+            "WrinkleShell (thickness={:.3e}) voxelized to {}x{}x{} grid, {}/{} active cells",
+            thickness, grid_cells[0], grid_cells[1], grid_cells[2], active_count, n_cells
+        ),
         GeometryShape::Imported { format, .. } => format!(
             "Imported geometry ({format}) used precomputed FDM grid asset: {}x{}x{} cells, {}/{} active cells",
             grid_cells[0], grid_cells[1], grid_cells[2], active_count, n_cells
@@ -4100,7 +4232,7 @@ pub(crate) fn plan_fdm(
             &problem.geometry.entries,
         )?;
     let time_stage = crate::util::time_stage_context(problem)?;
-    let mask_field_term_bases = crate::mask_field::resolve_fdm_mask_field_terms(
+    let mut mask_field_term_bases = crate::mask_field::resolve_fdm_mask_field_terms(
         problem,
         &crate::mask_field::FdmMaskFieldDomain {
             cell_centres_m: &point_coords,
@@ -4112,6 +4244,184 @@ pub(crate) fn plan_fdm(
             stage_start_time_s: time_stage.start_time_s,
         },
     )?;
+    if has_dipolar_tip_field {
+        let periodic_periods = std::array::from_fn(|ax| {
+            problem
+                .pbc
+                .as_ref()
+                .is_some_and(|p| p.is_periodic(ax))
+                .then_some(grid_cells[ax] as f64 * cell_size[ax])
+        });
+        let tip_bases = crate::material::resolve_dipolar_tip_field_bases(
+            problem,
+            &point_coords,
+            active_mask.as_deref(),
+            periodic_periods,
+            &[],
+        )
+        .map_err(|e| PlanError { reasons: vec![e] })?;
+        mask_field_term_bases.extend(tip_bases);
+    }
+
+    // Level 4A thermodynamic Callen-Callen / Kuz'min rescaling (skip when Level 4B LLB evolves |m|).
+    let allow_zero_ms = problem.allows_zero_ms();
+    let llb = crate::material::resolve_llb_plan(
+        problem,
+        curie_temperature,
+        tc_field_opt.clone(),
+        problem.backend_policy.execution_precision,
+    )
+    .map_err(|e| PlanError { reasons: vec![e] })?;
+    let mut scaled_ku1_scalar = material.uniaxial_anisotropy;
+    let mut scaled_ku2_scalar = material.uniaxial_anisotropy_k2;
+    if llb.is_none() {
+        if let Some(law) = problem
+            .thermodynamics
+            .as_ref()
+            .and_then(|t| t.scaling.as_ref())
+        {
+            let temp_k = crate::material::resolve_thermodynamic_temperature_k(problem, law)
+                .map_err(|e| PlanError { reasons: vec![e] })?;
+            let mut ms_vec = ms_field_opt
+                .take()
+                .unwrap_or_else(|| vec![material.saturation_magnetisation; n_cells]);
+            let mut a_vec = aex_field_opt
+                .take()
+                .unwrap_or_else(|| vec![material.exchange_stiffness; n_cells]);
+            let mut a_perp_vec = if exchange_stiffness_perp.is_some() || a_perp_field_opt.is_some()
+            {
+                Some(a_perp_field_opt.take().unwrap_or_else(|| {
+                    vec![
+                        exchange_stiffness_perp.unwrap_or(material.exchange_stiffness);
+                        n_cells
+                    ]
+                }))
+            } else {
+                None
+            };
+            let mut ku1_vec = if ku1_field_opt.is_some() || material.uniaxial_anisotropy.is_some() {
+                Some(
+                    ku1_field_opt
+                        .take()
+                        .unwrap_or_else(|| vec![material.uniaxial_anisotropy.unwrap_or(0.0); n_cells]),
+                )
+            } else {
+                None
+            };
+            let mut ku2_vec =
+                if ku2_field_opt.is_some() || material.uniaxial_anisotropy_k2.is_some() {
+                    Some(ku2_field_opt.take().unwrap_or_else(|| {
+                        vec![material.uniaxial_anisotropy_k2.unwrap_or(0.0); n_cells]
+                    }))
+                } else {
+                    None
+                };
+            let term_dind = problem.energy_terms.iter().find_map(|t| match t {
+                EnergyTermIR::InterfacialDmi { d, .. } => Some(*d),
+                _ => None,
+            });
+            let mut dind_vec =
+                if dind_cell_values_opt.is_some() || term_dind.is_some() || material.interfacial_dmi.is_some() {
+                    Some(dind_cell_values_opt.take().unwrap_or_else(|| {
+                        vec![term_dind.or(material.interfacial_dmi).unwrap_or(0.0); n_cells]
+                    }))
+                } else {
+                    None
+                };
+            for idx in 0..n_cells {
+                let tc_i = tc_field_opt
+                    .as_ref()
+                    .map(|v| v[idx])
+                    .or(curie_temperature)
+                    .unwrap_or(law.tc0_k);
+                let me = crate::material::evaluate_kuzmin_me(
+                    temp_k / tc_i,
+                    law.kuzmin_s,
+                    law.kuzmin_beta,
+                );
+                ms_vec[idx] *= me;
+                a_vec[idx] *= me.powf(law.nu_a);
+                if let Some(ref mut ap) = a_perp_vec {
+                    ap[idx] *= me.powf(law.nu_a);
+                }
+                if let Some(ref mut k1) = ku1_vec {
+                    k1[idx] *= me.powf(law.nu_k);
+                }
+                if let Some(ref mut k2) = ku2_vec {
+                    k2[idx] *= me.powf(law.nu_k);
+                }
+                if let Some(ref mut dv) = dind_vec {
+                    dv[idx] *= me.powf(law.nu_d);
+                }
+            }
+            ms_field_opt = Some(ms_vec);
+            aex_field_opt = Some(a_vec);
+            if let Some(ap) = a_perp_vec {
+                exchange_stiffness_perp = Some(ap[0]);
+                a_perp_field_opt = Some(ap);
+            }
+            if let Some(k1) = ku1_vec {
+                scaled_ku1_scalar = Some(k1[0]);
+                ku1_field_opt = Some(k1);
+            }
+            if let Some(k2) = ku2_vec {
+                scaled_ku2_scalar = Some(k2[0]);
+                ku2_field_opt = Some(k2);
+            }
+            if let Some(dv) = dind_vec {
+                dind_cell_values_opt = Some(dv);
+            }
+        }
+    }
+    let resolved_projection_policy = if llb.is_some() {
+        fullmag_ir::FdmProjectionPolicyIR::Unprojected
+    } else {
+        projection_policy
+    };
+    let vdw_exchange_active = exchange_stiffness_perp.is_some() || a_perp_field_opt.is_some();
+    if (vdw_exchange_active || allow_zero_ms || dind_cell_values_opt.is_some())
+        && problem.backend_policy.execution_precision != ExecutionPrecision::Double
+    {
+        return Err(PlanError {
+            reasons: vec![
+                "fdm_vdw_thermo_dind_requires_fp64: spatial Dind, vdW anisotropic exchange (A_perp), and paramagnetic zero-Ms masking require execution_precision='double'"
+                    .to_string(),
+            ],
+        });
+    }
+    let exchange_normal_field = if vdw_exchange_active {
+        anisotropy_axis_field_opt.clone()
+    } else {
+        None
+    };
+    let vdw_exchange_monotonicity = if vdw_exchange_active {
+        let a_par_diag = aex_field_opt
+            .as_deref()
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| vec![material.exchange_stiffness; n_cells]);
+        let a_perp_diag = a_perp_field_opt
+            .as_deref()
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| {
+                vec![
+                    exchange_stiffness_perp.unwrap_or(material.exchange_stiffness);
+                    n_cells
+                ]
+            });
+        let normals_diag = exchange_normal_field
+            .as_deref()
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| vec![resolved_anisotropy_axis.unwrap_or(base_axis); n_cells]);
+        Some(crate::material::compute_fdm_vdw_monotonicity(
+            &a_par_diag,
+            &a_perp_diag,
+            &normals_diag,
+            cell_size,
+            active_mask.as_deref(),
+        ))
+    } else {
+        None
+    };
 
     let mut resolved_ms_for_transport = ms_field_opt
         .clone()
@@ -4235,19 +4545,24 @@ pub(crate) fn plan_fdm(
             name: material.name.clone(),
             saturation_magnetisation: material.saturation_magnetisation,
             exchange_stiffness: material.exchange_stiffness,
+            exchange_stiffness_perp,
             damping: material.damping,
             ms_field: ms_field_opt,
             a_field: aex_field_opt,
+            a_perp_field: a_perp_field_opt,
             alpha_field: alpha_field_opt,
             ku1_field: ku1_field_opt,
             ku2_field: ku2_field_opt,
             anisotropy_axis_field: anisotropy_axis_field_opt,
+            exchange_normal_field,
             dmi_vector_field: None,
+            curie_temperature,
+            curie_temperature_field: tc_field_opt,
             exchange_face_x_plus,
             exchange_face_y_plus,
             exchange_face_z_plus,
-            uniaxial_anisotropy_ku1: material.uniaxial_anisotropy,
-            uniaxial_anisotropy_ku2: material.uniaxial_anisotropy_k2,
+            uniaxial_anisotropy_ku1: scaled_ku1_scalar,
+            uniaxial_anisotropy_ku2: scaled_ku2_scalar,
             anisotropy_axis: resolved_anisotropy_axis,
             cubic_anisotropy_kc1: resolved_cubic_kc1,
             cubic_anisotropy_kc2: material.cubic_anisotropy_kc2,
@@ -4275,7 +4590,7 @@ pub(crate) fn plan_fdm(
         periodicity: problem.pbc.clone(),
         resolved_periodic_images,
         integrator,
-        projection_policy: Some(projection_policy),
+        projection_policy: Some(resolved_projection_policy),
         fixed_timestep,
         adaptive_timestep,
         field_refresh,
@@ -4342,6 +4657,9 @@ pub(crate) fn plan_fdm(
         mel_uniform_strain: mechanics_lowering.legacy_mel_uniform_strain,
         elastodynamics: mechanics_lowering.elastodynamics,
         voronoi_realizations,
+        allow_zero_ms,
+        llb,
+        vdw_exchange_monotonicity,
         sot_current_density: sot.current_density,
         sot_xi_dl: sot.xi_dl,
         sot_xi_fl: sot.xi_fl,
@@ -4479,6 +4797,11 @@ pub(crate) fn plan_fdm(
                 ov.parameter == fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal
             })
     });
+    if let Some(ref dind_vals) = dind_cell_values_opt {
+        if fdm_plan.interfacial_dmi.is_none() {
+            fdm_plan.interfacial_dmi = Some(dind_vals[0]);
+        }
+    }
     if let Some(d_val) = fdm_plan.interfacial_dmi {
         let base_dmi_normal = match requested_dmi_normal {
             Some(raw) => crate::surface_normal::normalize_nondegenerate_normal(
@@ -4490,7 +4813,10 @@ pub(crate) fn plan_fdm(
             None => [0.0, 0.0, 1.0],
         };
         fdm_plan.dmi_interface_normal = Some(base_dmi_normal);
-        if requested_dmi_normal_field.is_some() || has_dmi_normal_assignment {
+        let needs_vector_field = requested_dmi_normal_field.is_some()
+            || has_dmi_normal_assignment
+            || dind_cell_values_opt.is_some();
+        if needs_vector_field {
             let normals = if let Some(field) = requested_dmi_normal_field {
                 crate::material::resolve_single_vector_field_for_owners(
                     problem,
@@ -4502,7 +4828,7 @@ pub(crate) fn plan_fdm(
                     normal_context,
                 )
                 .map_err(|e| PlanError { reasons: vec![e] })?
-            } else {
+            } else if has_dmi_normal_assignment {
                 crate::material::resolve_spatial_vector_parameter_for_owners_with_context(
                     problem,
                     &owner_names,
@@ -4515,6 +4841,8 @@ pub(crate) fn plan_fdm(
                     normal_context,
                 )
                 .map_err(|e| PlanError { reasons: vec![e] })?
+            } else {
+                vec![base_dmi_normal; n_cells]
             };
             let d_field = normals
                 .iter()
@@ -4527,11 +4855,50 @@ pub(crate) fn plan_fdm(
                     {
                         [0.0, 0.0, 0.0]
                     } else {
-                        [d_val * n[0], d_val * n[1], d_val * n[2]]
+                        let d_local = dind_cell_values_opt
+                            .as_ref()
+                            .map_or(d_val, |vals| vals[idx]);
+                        [d_local * n[0], d_local * n[1], d_local * n[2]]
                     }
                 })
                 .collect::<Vec<_>>();
             fdm_plan.material.dmi_vector_field = Some(d_field);
+            if vdw_exchange_active && fdm_plan.material.exchange_normal_field.is_none() {
+                fdm_plan.material.exchange_normal_field = Some(normals);
+                let a_par_diag = fdm_plan
+                    .material
+                    .a_field
+                    .as_deref()
+                    .map(|v| v.to_vec())
+                    .unwrap_or_else(|| vec![fdm_plan.material.exchange_stiffness; n_cells]);
+                let a_perp_diag = fdm_plan
+                    .material
+                    .a_perp_field
+                    .as_deref()
+                    .map(|v| v.to_vec())
+                    .unwrap_or_else(|| {
+                        vec![
+                            fdm_plan
+                                .material
+                                .exchange_stiffness_perp
+                                .unwrap_or(fdm_plan.material.exchange_stiffness);
+                            n_cells
+                        ]
+                    });
+                fdm_plan.vdw_exchange_monotonicity = Some(
+                    crate::material::compute_fdm_vdw_monotonicity(
+                        &a_par_diag,
+                        &a_perp_diag,
+                        fdm_plan
+                            .material
+                            .exchange_normal_field
+                            .as_deref()
+                            .expect("just populated"),
+                        cell_size,
+                        fdm_plan.active_mask.as_deref(),
+                    ),
+                );
+            }
         }
     }
 
@@ -4547,7 +4914,12 @@ pub(crate) fn plan_fdm(
             let sdf = move |x: f64, y: f64, z: f64| {
                 local_sdf(x + origin[0], y + origin[1], z + origin[2])
             };
-            let mut bg = crate::boundary_geometry::compute_boundary_geometry(
+            let periodic_flags = [
+                problem.pbc.as_ref().is_some_and(|p| p.is_periodic(0)),
+                problem.pbc.as_ref().is_some_and(|p| p.is_periodic(1)),
+                problem.pbc.as_ref().is_some_and(|p| p.is_periodic(2)),
+            ];
+            let mut bg = crate::boundary_geometry::compute_boundary_geometry_periodic(
                 &sdf,
                 grid_cells[0],
                 grid_cells[1],
@@ -4556,17 +4928,20 @@ pub(crate) fn plan_fdm(
                 cell_size[1],
                 cell_size[2],
                 compute_delta,
+                periodic_flags,
             );
             // Enforce vacuum isolation against active_mask as well so active
-            // boundary spins never couple to masked-out vacuum cells.
+            // boundary spins never couple to masked-out vacuum cells, while
+            // preserving periodic seam coupling along periodic PBC axes.
             if let Some(mask) = fdm_plan.active_mask.as_deref() {
                 let nx_u = grid_cells[0] as usize;
                 let ny_u = grid_cells[1] as usize;
                 let nz_u = grid_cells[2] as usize;
+                let cell_idx_3d = |x: usize, y: usize, z: usize| x + nx_u * (y + ny_u * z);
                 for iz in 0..nz_u {
                     for iy in 0..ny_u {
                         for ix in 0..nx_u {
-                            let idx = ix + nx_u * (iy + ny_u * iz);
+                            let idx = cell_idx_3d(ix, iy, iz);
                             if !mask[idx] {
                                 bg.face_link_xp[idx] = 0.0;
                                 bg.face_link_xm[idx] = 0.0;
@@ -4576,22 +4951,64 @@ pub(crate) fn plan_fdm(
                                 bg.face_link_zm[idx] = 0.0;
                                 continue;
                             }
-                            if ix == 0 || !mask[idx - 1] {
+                            let xm_ok = if ix > 0 {
+                                mask[cell_idx_3d(ix - 1, iy, iz)]
+                            } else if periodic_flags[0] {
+                                mask[cell_idx_3d(nx_u - 1, iy, iz)]
+                            } else {
+                                false
+                            };
+                            if !xm_ok {
                                 bg.face_link_xm[idx] = 0.0;
                             }
-                            if ix + 1 >= nx_u || !mask[idx + 1] {
+                            let xp_ok = if ix + 1 < nx_u {
+                                mask[cell_idx_3d(ix + 1, iy, iz)]
+                            } else if periodic_flags[0] {
+                                mask[cell_idx_3d(0, iy, iz)]
+                            } else {
+                                false
+                            };
+                            if !xp_ok {
                                 bg.face_link_xp[idx] = 0.0;
                             }
-                            if iy == 0 || !mask[idx - nx_u] {
+                            let ym_ok = if iy > 0 {
+                                mask[cell_idx_3d(ix, iy - 1, iz)]
+                            } else if periodic_flags[1] {
+                                mask[cell_idx_3d(ix, ny_u - 1, iz)]
+                            } else {
+                                false
+                            };
+                            if !ym_ok {
                                 bg.face_link_ym[idx] = 0.0;
                             }
-                            if iy + 1 >= ny_u || !mask[idx + nx_u] {
+                            let yp_ok = if iy + 1 < ny_u {
+                                mask[cell_idx_3d(ix, iy + 1, iz)]
+                            } else if periodic_flags[1] {
+                                mask[cell_idx_3d(ix, 0, iz)]
+                            } else {
+                                false
+                            };
+                            if !yp_ok {
                                 bg.face_link_yp[idx] = 0.0;
                             }
-                            if iz == 0 || !mask[idx - nx_u * ny_u] {
+                            let zm_ok = if iz > 0 {
+                                mask[cell_idx_3d(ix, iy, iz - 1)]
+                            } else if periodic_flags[2] {
+                                mask[cell_idx_3d(ix, iy, nz_u - 1)]
+                            } else {
+                                false
+                            };
+                            if !zm_ok {
                                 bg.face_link_zm[idx] = 0.0;
                             }
-                            if iz + 1 >= nz_u || !mask[idx + nx_u * ny_u] {
+                            let zp_ok = if iz + 1 < nz_u {
+                                mask[cell_idx_3d(ix, iy, iz + 1)]
+                            } else if periodic_flags[2] {
+                                mask[cell_idx_3d(ix, iy, 0)]
+                            } else {
+                                false
+                            };
+                            if !zp_ok {
                                 bg.face_link_zp[idx] = 0.0;
                             }
                         }
@@ -4604,7 +5021,7 @@ pub(crate) fn plan_fdm(
                 reasons: vec![format!(
                     "boundary_correction='{}' requires a supported SDF, but geometry shape {:?} \
                      does not have a supported SDF; supported shapes are Cylinder, Sphere, Ellipsoid, \
-                     Cone, Torus, SinWaveguide, ArchWaveguide, and CSG combinations thereof",
+                     Cone, Torus, SinWaveguide, ArchWaveguide, WrinkleShell, and CSG combinations thereof",
                     fdm_plan.boundary_correction.as_deref().unwrap_or("?"),
                     shape,
                 )],
@@ -4903,7 +5320,10 @@ fn reject_fdm_spatial_material_fields(problem: &ProblemIR, lane: &str, errors: &
         if !seen_materials.insert(material.name.as_str()) {
             continue;
         }
-        let fields = fdm_spatial_material_field_names(material);
+        let fields = fdm_spatial_material_field_names(
+            material,
+            problem.backend_policy.execution_precision == ExecutionPrecision::Double && lane == "FDM",
+        );
         if fields.is_empty() {
             continue;
         }
@@ -4915,7 +5335,10 @@ fn reject_fdm_spatial_material_fields(problem: &ProblemIR, lane: &str, errors: &
     }
 }
 
-fn fdm_spatial_material_field_names(material: &fullmag_ir::MaterialIR) -> Vec<&'static str> {
+fn fdm_spatial_material_field_names(
+    material: &fullmag_ir::MaterialIR,
+    allow_fp64_dind_field: bool,
+) -> Vec<&'static str> {
     let mut fields = Vec::new();
     if material.kc1_field.is_some() {
         fields.push("kc1_field");
@@ -4926,7 +5349,7 @@ fn fdm_spatial_material_field_names(material: &fullmag_ir::MaterialIR) -> Vec<&'
     if material.kc3_field.is_some() {
         fields.push("kc3_field");
     }
-    if material.dind_field.is_some() {
+    if material.dind_field.is_some() && !allow_fp64_dind_field {
         fields.push("dind_field");
     }
     if material.dbulk_field.is_some() {
@@ -5465,6 +5888,12 @@ pub(crate) fn plan_fdm_multilayer(
             fullmag_ir::EnergyTermIR::StaticFieldMap { .. } => {
                 errors.push(
                     "StaticFieldMap is not executable in the current public multilayer FDM path; use a qualified single-grid FDM plan"
+                        .to_string(),
+                );
+            }
+            fullmag_ir::EnergyTermIR::DipolarTipField { .. } => {
+                errors.push(
+                    "DipolarTipField is not executable in the current public multilayer FDM path; use a qualified single-grid FDM or FEM plan"
                         .to_string(),
                 );
             }
@@ -6310,14 +6739,19 @@ pub(crate) fn plan_fdm_multilayer(
                 name: material.name.clone(),
                 saturation_magnetisation: material.saturation_magnetisation,
                 exchange_stiffness: material.exchange_stiffness,
+                exchange_stiffness_perp: material.exchange_stiffness_perp,
                 damping: material.damping,
                 ms_field,
                 a_field,
+                a_perp_field: None,
                 alpha_field,
                 ku1_field,
                 ku2_field,
                 anisotropy_axis_field,
+                exchange_normal_field: None,
                 dmi_vector_field: layer_dmi_vector_field,
+                curie_temperature: material.curie_temperature,
+                curie_temperature_field: None,
                 exchange_face_x_plus,
                 exchange_face_y_plus,
                 exchange_face_z_plus,
@@ -6773,10 +7207,10 @@ pub(crate) fn plan_fdm_multilayer(
                 }),
         );
     }
-    let requested_auto_integrator = problem.study.optional_dynamics().is_some_and(|dynamics| {
-        let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-        integrator == "auto"
-    });
+    let requested_auto_integrator = problem
+        .study
+        .optional_dynamics()
+        .is_some_and(|dynamics| dynamics.integrator() == "auto");
     if thermal_active && !has_elastic_thermal_bath && requested_auto_integrator {
         integrator = Some(IntegratorChoice::Heun);
     }
@@ -7106,17 +7540,16 @@ fn build_base_fdm_for_coupled_spectral(
     let is_elastic_only = problem.is_elastic_only();
     let mut proxy = problem.clone();
     let mut proxy_dynamics = dynamics.clone();
-    let fullmag_ir::DynamicsIR::Llg {
-        ref mut fixed_timestep,
-        ref mut adaptive_timestep,
-        ref mut mechanics,
-        ..
-    } = proxy_dynamics;
-    if fixed_timestep.is_none() {
-        *fixed_timestep = Some(1e-13);
+    if proxy_dynamics.fixed_timestep().is_none() {
+        *proxy_dynamics.fixed_timestep_mut() = Some(1e-13);
     }
-    *adaptive_timestep = None;
-    *mechanics = None;
+    *proxy_dynamics.adaptive_timestep_mut() = None;
+    if let fullmag_ir::DynamicsIR::Llg {
+        ref mut mechanics, ..
+    } = proxy_dynamics
+    {
+        *mechanics = None;
+    }
     proxy.study = StudyIR::TimeEvolution {
         dynamics: proxy_dynamics,
         sampling: fullmag_ir::SamplingIR {
@@ -7343,11 +7776,9 @@ pub(crate) fn plan_fdm_bloch_slab_eigen(
         .energy_terms
         .retain(|term| !matches!(term, EnergyTermIR::Demag { .. }));
     proxy.physics_graph = None;
-    let fullmag_ir::DynamicsIR::Llg {
-        gyromagnetic_ratio, ..
-    } = dynamics;
+    let gyromagnetic_ratio = dynamics.gyromagnetic_ratio();
     let dynamics = fullmag_ir::DynamicsIR::Llg {
-        gyromagnetic_ratio: *gyromagnetic_ratio,
+        gyromagnetic_ratio,
         integrator: "heun".into(),
         fixed_timestep: Some(1e-13),
         adaptive_timestep: None,
@@ -7437,6 +7868,7 @@ pub(crate) fn plan_fdm_bloch_slab_eigen(
             damping_policy: *damping_policy,
             mechanical_damping_policy: None,
             spin_wave_bc: spin_wave_bc.clone(),
+            bdmm_interfaces: Vec::new(),
         }),
         output_plan: OutputPlanIR {
             outputs: crate::sampling::runtime_outputs(problem),
@@ -7529,6 +7961,7 @@ pub(crate) fn plan_fdm_eigen(
             damping_policy: *damping_policy,
             mechanical_damping_policy: *mechanical_damping_policy,
             spin_wave_bc: spin_wave_bc.clone(),
+            bdmm_interfaces: Vec::new(),
         }),
         output_plan: OutputPlanIR {
             outputs: crate::sampling::runtime_outputs(problem),

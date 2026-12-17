@@ -11,6 +11,7 @@
 
 #include "gpu/cuda/state/component_field.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -36,8 +37,9 @@ struct FemGpuSnapshotPoolState {
     FemGpuSnapshotPoolSlot slots[kFemGpuSnapshotPoolCapacity]{};
     std::size_t component_bytes = 0;
     std::size_t host_aos_bytes = 0;
-    uint32_t leased_slots = 0;
-    uint32_t retired_slots = 0;
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+    std::atomic<uint32_t> leased_slots{0};
+    std::atomic<uint32_t> retired_slots{0};
     bool initialized = false;
 };
 

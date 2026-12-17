@@ -4,6 +4,7 @@ import type { Selection } from "@/kernel/selection/selectionTypes";
 import type { InspectorNotice } from "../../../template";
 import {
   createDefaultStudyStageDraft,
+  isFloquetSpinWaveBc,
   validateStudyStageDraft,
   type StudyStageDraft,
 } from "../../../panels/StudyStageAuthoringModel";
@@ -60,6 +61,7 @@ export function buildHydratedEigenmodesBaseline({
       d.bc === "pinned" ||
       d.bc === "periodic_1d" ||
       d.bc === "periodic_2d" ||
+      d.bc === "floquet" ||
       !d.bc?.trim();
     const calculationMode: EigenmodesStageSpecDraft["calculationMode"] =
       d.calculationMode === "free_modes"
@@ -105,7 +107,9 @@ export function buildHydratedEigenmodesBaseline({
         d.biasFieldContinuationSeed === "previous_accepted_equilibrium"
           ? "previous_accepted_equilibrium"
           : "initial_state",
-      operator: d.operator === "full_2x2" ? "full_2x2" : "linearized_llg",
+      operator: d.operator === "bdmm" ? "bdmm" : d.operator === "full_2x2" ? "full_2x2" : "linearized_llg",
+      bdmmHarmonics: d.bdmmHarmonics ?? "",
+      bdmmThicknessModes: d.bdmmThicknessModes ?? "",
       includeDemag: d.includeDemag ?? true,
       dampingPolicy: d.dampingPolicy === "include" ? "include" : "ignore",
       lateralBc: knownBc
@@ -130,7 +134,8 @@ export function buildHydratedEigenmodesBaseline({
             ? "frequency_window"
             : "lowest",
       targetFrequencyHz: Number(d.targetFrequency) || 8e9,
-      windowMinHz: Number(d.frequencyMin) || 2e9,
+      windowMinHz: d.frequencyMin?.trim() && Number.isFinite(Number(d.frequencyMin))
+        ? Number(d.frequencyMin) : 2e9,
       windowMaxHz: Number(d.frequencyMax) || 20e9,
       maxKrylovIterations: Number(d.maxSteps) || 500,
       normalization:
@@ -158,6 +163,8 @@ export function createFallbackEigenmodesBaseline(
       biasEquilibriumPolicy: "relax_each",
       biasContinuationSeed: "initial_state",
       operator: "linearized_llg",
+      bdmmHarmonics: "",
+      bdmmThicknessModes: "",
       includeDemag: true,
       dampingPolicy: "ignore",
       lateralBc: "free",
@@ -228,7 +235,7 @@ export function buildEigenmodesStageNotices({
             },
           });
         }
-        const stageDraft = toEigenmodesStudyStageDraft(d);
+        const stageDraft = toEigenmodesStudyStageDraft(d, undefined, validationContext?.backend);
         const issues = validateStudyStageDraft(stageDraft, validationContext);
         for (let i = 0; i < issues.length; i += 1) {
           const issue = issues[i]!;
@@ -246,7 +253,43 @@ export function deriveEigenmodesFieldPatch<K extends keyof EigenmodesStageSpecDr
   key: K,
   value: EigenmodesStageSpecDraft[K],
   nextDraft: EigenmodesStageSpecDraft,
+  backend?: string,
 ): Partial<EigenmodesStageSpecDraft> | null {
+        if (key === "operator" && value === "bdmm") {
+          if (backend === "fem") {
+            return {
+              dampingPolicy: "ignore",
+              lateralBc: nextDraft.lateralBc === "custom" && isFloquetSpinWaveBc(nextDraft.customBcText) ? "custom" : "floquet",
+              magnetostaticBc: nextDraft.includeDemag ? "floquet_airbox" : "open",
+              normalization: "unit_l2",
+              equilibriumSource: nextDraft.equilibriumSource === "artifact" ? "relax" : nextDraft.equilibriumSource,
+              enableBiasSweep: false,
+              calculationMode: "dispersion_modal",
+              kSamplingMode: "k_path",
+              spectralTarget: "frequency_window",
+            };
+          }
+          return {
+            includeDemag: true,
+            dampingPolicy: "ignore",
+            lateralBc: "floquet",
+            magnetostaticBc: "open",
+            normalization: "unit_l2",
+            equilibriumSource: nextDraft.equilibriumSource === "artifact" ? "relax" : nextDraft.equilibriumSource,
+            enableBiasSweep: false,
+            calculationMode: "dispersion_modal",
+            kSamplingMode: nextDraft.kSamplingMode === "none" ? "k_path" : nextDraft.kSamplingMode,
+          };
+        }
+        if (key === "includeDemag" && backend === "fem" && nextDraft.operator === "bdmm") {
+          return { magnetostaticBc: value ? "floquet_airbox" : "open" };
+        }
+        if (key === "lateralBc" && value === "custom" && backend === "fem" && nextDraft.operator === "bdmm") {
+          return {
+            customBcText: isFloquetSpinWaveBc(nextDraft.customBcText) ? nextDraft.customBcText :
+              '{"kind":"floquet","pair_ids":[],"phase_convention":"exp_minus_i_k_dot_delta_r"}',
+          };
+        }
         if (key === "enableBiasSweep" && value === true) {
           if (!nextDraft.biasFieldSamplesApmText.trim()) {
             return {

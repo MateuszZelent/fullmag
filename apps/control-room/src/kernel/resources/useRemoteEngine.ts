@@ -1,0 +1,298 @@
+"use client";
+
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+
+import type {
+  CreateReservationRequest,
+  HybridRunControlAction,
+  HybridRunDetail,
+  RemoteEnginePolicy,
+  RemoteEngineStateResource,
+  ReservationControlRequest,
+  ReservedEngineLease,
+} from "@/kernel/api/apiTypes";
+import { useKernel } from "@/kernel/KernelContext";
+import { useMicroLabEnabled } from "@/kernel/remote/microLabModule";
+import {
+  getMicroLabSessionHandle,
+  useMicroLabSession,
+} from "@/kernel/resources/useMicroLabSession";
+import {
+  createDefaultRemoteEnginePolicy,
+  FALLBACK_STAGE_CATALOG,
+} from "@/kernel/layout/compute-engine/computeEngineModel";
+import { toast } from "@/shared/ui/toastStore";
+
+import {
+  DEFAULT_SNAPSHOT,
+  getStoreEntry,
+  isEngineRunActive,
+  updateStoreEntry,
+} from "./computeEngineStore";
+
+export interface UseRemoteEngineOptions {
+  readonly enabled?: boolean;
+  readonly pollActive?: boolean;
+}
+
+function useEngineSnapshot(
+  remoteEngineApi: object | undefined,
+  microLabEnabled: boolean,
+  sessionHandle: string | null,
+) {
+  const storeSnapshot = useSyncExternalStore(
+    useCallback(
+      (onStoreChange: () => void) => {
+        if (!remoteEngineApi) return () => undefined;
+        const entry = getStoreEntry(remoteEngineApi);
+        entry.listeners.add(onStoreChange);
+        return () => {
+          entry.listeners.delete(onStoreChange);
+        };
+      },
+      [remoteEngineApi],
+    ),
+    () => (remoteEngineApi ? getStoreEntry(remoteEngineApi).snapshot : DEFAULT_SNAPSHOT),
+    () => DEFAULT_SNAPSHOT,
+  );
+
+  return microLabEnabled && storeSnapshot.handle === sessionHandle
+    ? storeSnapshot : DEFAULT_SNAPSHOT;
+}
+
+function useActiveEnginePolling(
+  enabled: boolean,
+  state: RemoteEngineStateResource | null,
+  fetchSnapshot: (signal: AbortSignal) => Promise<void>,
+) {
+  const active = enabled && (state?.reservations.some(r =>
+    ["provisioning", "busy", "releasing", "ready", "detached"].includes(r.status)) ||
+    state?.runs.some(r => isEngineRunActive(r.status)));
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    let pending = false;
+    const timer = window.setInterval(async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        await fetchSnapshot(controller.signal);
+      } finally {
+        pending = false;
+      }
+    }, 3_500);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [active, fetchSnapshot]);
+}
+
+export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
+  const { enabled = true, pollActive = false } = options;
+  const kernel = useKernel();
+  const microLabEnabled = useMicroLabEnabled();
+  const microLabApi = kernel.api?.microLab;
+  const microLabSession = useMicroLabSession(microLabApi);
+
+  const remoteEngineApi = microLabApi?.remoteEngine;
+  const sessionHandle = microLabEnabled ? getMicroLabSessionHandle(microLabApi) : null;
+
+  const { catalog, state, receivedAt, loadError } = useEngineSnapshot(
+    remoteEngineApi, microLabEnabled, sessionHandle,
+  );
+  const [loading, setLoading] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const fetchSnapshot = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!remoteEngineApi || !microLabEnabled) return;
+      const entry = getStoreEntry(remoteEngineApi);
+      const version = entry.version;
+      try {
+        const [cat, st] = await Promise.all([
+          version > 0 ? entry.snapshot.catalog : remoteEngineApi.catalog(signal).catch(() => FALLBACK_STAGE_CATALOG),
+          remoteEngineApi.state(sessionHandle ?? undefined, signal),
+        ]);
+        if (signal?.aborted || version !== entry.version || getMicroLabSessionHandle(microLabApi) !== sessionHandle) return;
+        updateStoreEntry(remoteEngineApi, { handle: sessionHandle, catalog: cat, state: st });
+      } catch (cause) {
+        if (signal?.aborted || version !== entry.version || getMicroLabSessionHandle(microLabApi) !== sessionHandle) return;
+        updateStoreEntry(remoteEngineApi, {
+          ...(entry.snapshot.handle === sessionHandle ? {} : DEFAULT_SNAPSHOT),
+          handle: sessionHandle,
+          loadError: cause instanceof Error
+            ? cause.message
+            : "Unable to load Compute Engine state from local Fullmag host.",
+        });
+      }
+    },
+    [remoteEngineApi, microLabApi, microLabEnabled, sessionHandle],
+  );
+
+  const refresh = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!remoteEngineApi || !microLabEnabled) return;
+      setLoading(true);
+      setError(null);
+      try {
+        await fetchSnapshot(signal);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [remoteEngineApi, microLabEnabled, fetchSnapshot],
+  );
+
+  useEffect(() => {
+    if (!enabled || !microLabEnabled || !remoteEngineApi) return;
+    const controller = new AbortController();
+    void fetchSnapshot(controller.signal);
+    return () => controller.abort();
+  }, [enabled, remoteEngineApi, microLabEnabled, fetchSnapshot]);
+
+  useActiveEnginePolling(enabled && microLabEnabled && pollActive, state, fetchSnapshot);
+
+  const updatePolicy = useCallback(
+    async (policy: RemoteEnginePolicy): Promise<RemoteEngineStateResource | null> => {
+      if (!remoteEngineApi) return null;
+      setBusyAction("policy");
+      setError(null);
+      try {
+        const next = await remoteEngineApi.updatePolicy(policy, sessionHandle ?? undefined);
+        if (getMicroLabSessionHandle(microLabApi) !== sessionHandle) return null;
+        updateStoreEntry(remoteEngineApi, { handle: sessionHandle, state: next });
+        return next;
+      } catch (cause) {
+        const msg = cause instanceof Error ? cause.message : "Failed to save Compute Engine policy.";
+        setError(msg);
+        toast.error("Compute Engine policy rejected", msg);
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [remoteEngineApi, microLabApi, sessionHandle],
+  );
+
+  const createReservation = useCallback(
+    async (req: CreateReservationRequest): Promise<ReservedEngineLease | null> => {
+      if (!remoteEngineApi || !sessionHandle) {
+        setError("Sign in to MicroLab before reserving a PCSS engine.");
+        return null;
+      }
+      setBusyAction("reserve");
+      setError(null);
+      try {
+        const lease = await remoteEngineApi.createReservation(sessionHandle, req);
+        toast.success(
+          `PCSS Reserved Engine queued: ${lease.name}`,
+          `Time limit ${lease.time_limit} on ${lease.partition} (${lease.requested_device.toUpperCase()}).`,
+        );
+        await refresh();
+        return lease;
+      } catch (cause) {
+        const msg = cause instanceof Error ? cause.message : "Failed to reserve PCSS engine.";
+        setError(msg);
+        toast.error("PCSS reservation failed", msg);
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [remoteEngineApi, sessionHandle, refresh],
+  );
+
+  const controlReservation = useCallback(
+    async (
+      reservationId: string,
+      req: ReservationControlRequest,
+    ): Promise<ReservedEngineLease | null> => {
+      if (!remoteEngineApi || !sessionHandle) {
+        setError("Sign in to MicroLab to manage PCSS reservations.");
+        return null;
+      }
+      setBusyAction(`reservation:${reservationId}`);
+      setError(null);
+      try {
+        const updated = await remoteEngineApi.controlReservation(
+          sessionHandle,
+          reservationId,
+          req,
+        );
+        if (req.action === "release") {
+          toast.info(
+            `Released PCSS reservation "${updated.name}"`,
+            "MicroLab confirmed that the task is no longer active.",
+          );
+        } else if (req.action === "attach") {
+          toast.success(`Attached "${updated.name}" to workspace`);
+        } else if (req.action === "detach") {
+          toast.info(
+            `Detached "${updated.name}"`,
+            "Warm allocation stays alive for other projects.",
+          );
+        }
+        await refresh();
+        return updated;
+      } catch (cause) {
+        const msg = cause instanceof Error ? cause.message : "Reservation action failed.";
+        setError(msg);
+        toast.error("Reservation update failed", msg);
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [remoteEngineApi, sessionHandle, refresh],
+  );
+
+  const controlRun = useCallback(
+    async (runId: string, action: HybridRunControlAction): Promise<HybridRunDetail | null> => {
+      if (!remoteEngineApi || !sessionHandle) return null;
+      setBusyAction(`run:${runId}`);
+      setError(null);
+      try {
+        const updated = await remoteEngineApi.controlRun(sessionHandle, runId, action);
+        await refresh();
+        return updated;
+      } catch (cause) {
+        const msg = cause instanceof Error ? cause.message : "Hybrid run action failed.";
+        setError(msg);
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [remoteEngineApi, sessionHandle, refresh],
+  );
+
+  const effectivePolicy = state?.policy ?? createDefaultRemoteEnginePolicy(catalog);
+
+  return {
+    microLabEnabled,
+    signedIn: Boolean(microLabEnabled && microLabSession.account && sessionHandle),
+    username: microLabSession.account?.username ?? state?.auth_preflight.username ?? null,
+    hostTokenSaved:
+      microLabSession.hostTokenSaved || Boolean(state?.auth_preflight.host_token_saved),
+    sessionHandle,
+    receivedAt,
+    catalog,
+    state,
+    policy: effectivePolicy,
+    reservations: state?.reservations ?? [],
+    runs: state?.runs ?? [],
+    cacheStats: state?.cache_stats ?? { entries: 0, total_bytes: 0, hit_count: 0, saved_bytes: 0 },
+    canonicalPythonSnippet: state?.canonical_python_snippet ?? "",
+    loading,
+    busyAction,
+    error: error ?? loadError,
+    refresh,
+    updatePolicy,
+    createReservation,
+    controlReservation,
+    controlRun,
+  };
+}

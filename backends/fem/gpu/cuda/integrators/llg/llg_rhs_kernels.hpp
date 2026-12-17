@@ -24,7 +24,9 @@ void fullmag_cuda_llg_rhs_fused(
     double gamma, double alpha,
     bool use_alpha_field,
     bool precession_enabled,
-    int N, cudaStream_t stream = nullptr);
+    int N, cudaStream_t stream = nullptr,
+    const double *ms_field = nullptr,
+    bool mask_zero_ms = false);
 
 /// Standalone per-block max |rhs| reduction over active/free nodes.
 void fullmag_cuda_rhs_norm_blocks(

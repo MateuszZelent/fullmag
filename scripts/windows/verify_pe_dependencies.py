@@ -21,13 +21,15 @@ wtsapi32.dll urlmon.dll'''.split())
 API_SET = re.compile(r'^(?:api-ms-win-|ext-ms-win-)[a-z0-9-]+\.dll$')
 
 
-def require_not_driver(path):
+def reject_external_dll(path):
     if path.name.lower() == 'nvcuda.dll':
         raise ValueError('NVIDIA driver nvcuda.dll must not be bundled or sourced from SDK roots')
+    if path.name.lower() == 'msmpi.dll':
+        raise ValueError('Microsoft MPI must be distributed as the official installer, not a copied system DLL')
 
 
 def require_x64_pe(path):
-    require_not_driver(path)
+    reject_external_dll(path)
     with path.open('rb') as stream:
         dos = stream.read(64)
         if len(dos) != 64 or dos[:2] != b'MZ':
@@ -81,17 +83,19 @@ def file_sha256(path):
     return hasher.hexdigest()
 
 
-def external_resolution(name, allow_cuda_driver=False):
+def external_resolution(name, allow_cuda_driver=False, *, allow_msmpi=False):
     if API_SET.fullmatch(name):
         return 'windows_api_set'
     if name in SYSTEM_IMPORTS:
         return 'windows_component'
     if name == 'nvcuda.dll' and allow_cuda_driver:
         return 'external_nvidia_driver'
+    if name == 'msmpi.dll' and allow_msmpi:
+        return 'external_msmpi_runtime'
     return None
 
 
-def audit_bin(directory, dumpbin, allow_cuda_driver=False, include_pyd=False):
+def audit_bin(directory, dumpbin, allow_cuda_driver=False, include_pyd=False, *, allow_msmpi=False):
     directory = directory.resolve(strict=True)
     extensions = ('.exe', '.dll', '.pyd') if include_pyd else ('.exe', '.dll')
     images = sorted((p for p in directory.iterdir() if p.suffix.lower() in extensions), key=lambda p: p.name.lower())
@@ -112,10 +116,10 @@ def audit_bin(directory, dumpbin, allow_cuda_driver=False, include_pyd=False):
         for name in dump_imports(path, dumpbin):
             if name in names:
                 kind = 'bundled'
-            elif external_resolution(name, allow_cuda_driver):
-                kind = external_resolution(name, allow_cuda_driver)
             else:
-                raise ValueError(f'Missing staged dependency: {path.name} -> {name}')
+                kind = external_resolution(name, allow_cuda_driver, allow_msmpi=allow_msmpi)
+                if kind is None:
+                    raise ValueError(f'Missing staged dependency: {path.name} -> {name}')
             dependencies.append({'name': name, 'resolution': kind})
         digest = file_sha256(path)
         records.append({'path': ('python/' if include_pyd else 'bin/') + path.name,

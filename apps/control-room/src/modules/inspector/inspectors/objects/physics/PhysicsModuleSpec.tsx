@@ -17,10 +17,7 @@ import type {
   ObjectInteractionKind,
   PhysicsGraphModuleResource,
 } from "@/kernel/api/apiTypes";
-import {
-  authoringWriteOptions,
-  runAuthoringMutationWithHistory,
-} from "@/kernel/authoring/authoringHistoryMutation";
+import { runAuthoringMutationWithHistory } from "@/kernel/authoring/authoringHistoryMutation";
 import {
   acknowledgedAuthoringSceneRevision,
   invalidateAuthoringMutationDependents,
@@ -28,7 +25,6 @@ import {
 import { useKernel } from "@/kernel/KernelContext";
 import {
   publishCommittedSceneResource,
-  resolveMaterialResourceKey,
   resolveSceneResourceRevision,
   useObjectInteractionResource,
   useSceneResource,
@@ -79,6 +75,10 @@ import {
 } from "./ExchangeAndDmiSpecs";
 import { PhysicsInteractionHelpDialog } from "./PhysicsInteractionHelpDialog";
 import {
+  commitObjectThermodynamicsMutation,
+  commitObjectVdwExchangeMutation,
+} from "./physicsModuleCommitHelpers";
+import {
   effectiveFieldMath,
   evaluatePhysicsModuleConflictOrLaneError,
   hydratePhysicsModuleBaseline,
@@ -86,7 +86,6 @@ import {
 import {
   asJsonRecord,
   buildModuleHelpContent,
-  commitObjectExchangeMutation,
   errorMessage,
   isRequiredModuleKind,
   isRestFetchableInteractionKind,
@@ -165,6 +164,7 @@ export function PhysicsModuleInspectorPanel({
     moduleKind === "zeeman" ||
     moduleKind === "thermal_noise" ||
     moduleKind === "periodic_bc" ||
+    moduleKind === "llb_dynamics" ||
     modRef?.physicsScopeKind === "global" ||
     !objectId
       ? "global"
@@ -361,16 +361,34 @@ export function PhysicsModuleInspectorPanel({
           },
         ],
       },
-      identity: {
+        identity: {
         domain: "physics",
-        icon: baseline.moduleKind === "thermal_noise" ? Thermometer : Atom,
+        icon:
+          baseline.moduleKind === "thermal_noise" ||
+          baseline.moduleKind === "thermodynamics"
+            ? Thermometer
+            : Atom,
         title: () => titleLabel,
         kindLabel:
-          scopeKind === "object"
-            ? "Object Hamiltonian term"
-            : "Global Hamiltonian term",
+          baseline.moduleKind === "llb_dynamics"
+            ? "Spin dynamics equation"
+            : baseline.moduleKind === "thermodynamics"
+              ? "Thermodynamic scaling & Tc(r)"
+              : scopeKind === "object"
+                ? "Object Hamiltonian term"
+                : "Global Hamiltonian term",
         entityId: baseline.moduleId,
         statePill: (d) => {
+          if (d.moduleKind === "llb_dynamics") {
+            return d.dynamicsKind === "llb"
+              ? { tone: "info", label: "LLB" }
+              : { tone: "ok", label: "LLG" };
+          }
+          if (d.moduleKind === "thermodynamics") {
+            return d.strainLawEnabled
+              ? { tone: "ok", label: "Scaling On" }
+              : { tone: "neutral", label: "Static Tc" };
+          }
           if (!d.present) return { tone: "neutral", label: "Not in stack" };
           return d.enabled
             ? { tone: "ok", label: "Active" }
@@ -442,6 +460,14 @@ export function PhysicsModuleInspectorPanel({
             });
           }
         }
+        if (d.moduleKind === "llb_dynamics" && d.dynamicsKind === "llb") {
+          list.push({
+            id: "llb-fp64-notice",
+            tone: "info",
+            title: "LLB Unnormalized Longitudinal Dynamics",
+            text: "LLB evolves |m(r,t)| in R^3 without unit-sphere projection and uses FP64 double precision for Brillouin equilibrium and susceptibility convergence near Tc(r).",
+          });
+        }
         if (mutationError) {
           list.push({
             id: "mutation-error",
@@ -476,6 +502,8 @@ export function PhysicsModuleInspectorPanel({
                     structural: true,
                     showWhen: (d: PhysicsModuleDraft) =>
                       d.scopeKind === "object" &&
+                      d.moduleKind !== "thermodynamics" &&
+                      d.moduleKind !== "llb_dynamics" &&
                       !isRequiredModuleKind(d.moduleKind, d.scopeKind),
                     disabledReason: (d: PhysicsModuleDraft) =>
                       isRequiredModuleKind(d.moduleKind, d.scopeKind)
@@ -487,6 +515,9 @@ export function PhysicsModuleInspectorPanel({
                     type: "switch" as const,
                     label: "Enable Hamiltonian term",
                     structural: true,
+                    showWhen: (d: PhysicsModuleDraft) =>
+                      d.moduleKind !== "thermodynamics" &&
+                      d.moduleKind !== "llb_dynamics",
                     disabledReason: (d: PhysicsModuleDraft) =>
                       !d.present
                         ? "Enable 'Present in object physics stack' first."
@@ -680,6 +711,22 @@ export function PhysicsModuleInspectorPanel({
                     return true;
                   }
 
+                  if (draft.moduleKind === "thermodynamics") {
+                    await commitObjectThermodynamicsMutation({
+                      draft,
+                      base,
+                      targetObjId,
+                      mat,
+                      sceneData: scene.data,
+                      sceneBaseRevision,
+                      api: kernel.api,
+                      authoringHistory: kernel.authoringHistory,
+                      resources: kernel.resources,
+                      sessionScopeKey,
+                    });
+                    return true;
+                  }
+
                   const targetKind = draft.moduleKind as ObjectInteractionKind;
 
                   if (!draft.present) {
@@ -724,68 +771,19 @@ export function PhysicsModuleInspectorPanel({
                   }
 
                   if (draft.moduleKind === "exchange") {
-                    await runAuthoringMutationWithHistory(
-                      {
-                        api: kernel.api,
-                        authoringHistory: kernel.authoringHistory,
-                        sessionScopeKey,
-                      },
-                      "Exchange interaction",
-                      async ({ baseRevision }) => {
-                        let currentRev =
-                          baseRevision ??
-                          objectInteraction.data?.scene_revision ??
-                          sceneBaseRevision;
-                        if (mat?.id && draft.aex !== base.aex) {
-                          const matOptions = authoringWriteOptions(
-                            currentRev,
-                            sessionScopeKey,
-                          );
-                          const matResp =
-                            await kernel.api.model.patchMaterialAsset(
-                              mat.id,
-                              {
-                                properties: {
-                                  ...(asJsonRecord(mat.properties) ?? {}),
-                                  Aex: draft.aex,
-                                },
-                              },
-                              matOptions,
-                            );
-                          currentRev =
-                            acknowledgedAuthoringSceneRevision(matResp);
-                          publishCommittedSceneResource(
-                            kernel.resources,
-                            matResp.committed_scene,
-                            currentRev,
-                            undefined,
-                            true,
-                            sessionScopeKey,
-                            kernel.api.resourceCacheScope,
-                          );
-                          kernel.resources.invalidate(
-                            resolveMaterialResourceKey(mat.id),
-                            currentRev,
-                          );
-                          invalidateAuthoringMutationDependents(
-                            kernel.resources,
-                            "material",
-                            currentRev,
-                          );
-                        }
-                        return commitObjectExchangeMutation({
-                          objectId: targetObjId,
-                          enabled: draft.enabled,
-                          baseRevision: currentRev,
-                          studyRec: asJsonRecord(scene.data?.study),
-                          sceneObjects: scene.data?.objects,
-                          sceneMaterials: scene.data?.materials,
-                          sessionScopeKey,
-                          api: kernel.api,
-                          resources: kernel.resources,
-                        });
-                      },
-                    );
+                    await commitObjectVdwExchangeMutation({
+                      draft,
+                      base,
+                      targetObjId,
+                      mat,
+                      sceneData: scene.data,
+                      sceneBaseRevision,
+                      interactionSceneRevision: objectInteraction.data?.scene_revision,
+                      api: kernel.api,
+                      authoringHistory: kernel.authoringHistory,
+                      resources: kernel.resources,
+                      sessionScopeKey,
+                    });
                     return true;
                   }
 

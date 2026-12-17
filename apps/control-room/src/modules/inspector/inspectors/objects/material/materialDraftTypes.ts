@@ -44,6 +44,10 @@ export interface UnifiedObjectMaterialDraft {
   ms: number;
   aexSet: boolean;
   aex: number;
+  aPerpSet: boolean;
+  aPerp: number;
+  tcSet: boolean;
+  tc: number;
   alpha: number;
   gamma: number;
   landeG: number;

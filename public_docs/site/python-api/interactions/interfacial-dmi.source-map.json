@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/interactions/interfacial-dmi.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "19446343fca8be8ed3a5144fbb5f24b2c0e4df53"
   },
   "backend_matrix": [
     {
@@ -72,13 +72,13 @@
       },
       {
         "python": "fm.InterfacialDMI.interface_normal",
-        "type": "Sequence[float] | None",
+        "type": "Sequence[float] | MaterialParameterField | None",
         "default": "None",
         "si_unit": "$1$",
-        "validation": "length-3 sequence via `as_vector3` when supplied; planner/backend validates finiteness, non-zero norm, and normalizes",
-        "meaning": "interface normal",
-        "backend_support": "FEM/FDM CPU/GPU: IR; off-axis support is backend-specific",
-        "problem_ir": "interface_normal"
+        "validation": "length-3 sequence via `as_vector3` or 3-component vector `MaterialParameterField` (`surface_normal`, `vector_function`, `sampled`); planner/backend enforces finite non-singular norm (`> 10^{-8}`) and normalizes",
+        "meaning": "uniform or curvilinear interface normal",
+        "backend_support": "FDM/FEM CPU & GPU (FP64) arbitrary/curvilinear; FDM GPU FP32 $+\\hat{\\mathbf z}$ only",
+        "problem_ir": "interface_normal / interface_normal_field"
       },
       {
         "python": "fm.RotatedInterfacialDMI.D",

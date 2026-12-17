@@ -1,3 +1,4 @@
+import { isMicroLabDeviceRead, NO_MICROLAB_ACCOUNT } from "./lib/microlab-device-fixture.mjs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -2206,6 +2207,9 @@ async function installFdmFixtureApi(page, fixture, requests) {
         uptime_seconds: 1,
       });
       return;
+    }
+    if (isMicroLabDeviceRead(path, request.method())) {
+      return fulfillJson(route, NO_MICROLAB_ACCOUNT);
     }
     if (path === "/v2/platform/public-context") {
       await fulfillJson(route, {

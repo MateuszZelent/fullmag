@@ -1,0 +1,142 @@
+{
+  "get": {
+    "tags": ["platform"],
+    "operationId": "platform_get_microlab_remote_engine_run",
+    "summary": "Inspect live stage-by-stage progress, handoffs, checkpoints, provenance, and artifacts of a hybrid run",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      {
+        "name": "run_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "responses": {
+      "200": {
+        "description": "Detailed hybrid run status",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "run_id",
+                "name",
+                "status",
+                "transfer_mode",
+                "output_directory",
+                "stages",
+                "handoffs",
+                "created_at_ms",
+                "updated_at_ms"
+              ],
+              "properties": {
+                "run_id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "workspace_project_id": { "type": "string" },
+                "project_id": { "type": "integer" },
+                "reservation_id": { "type": "string" },
+                "status": {
+                  "type": "string",
+                  "enum": ["planned", "running", "cancelling", "completed", "failed", "cancelled"]
+                },
+                "recovery": { "type": "string", "enum": ["resume_or_stop", "confirm_stop"] },
+                "transfer_mode": {
+                  "type": "string",
+                  "enum": ["smart_sync", "full_mirror", "metadata_only"]
+                },
+                "output_directory": { "type": "string" },
+                "stages": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "stage_index",
+                      "stage_id",
+                      "label",
+                      "stage_kind",
+                      "resolved_target",
+                      "status",
+                      "planned_workers",
+                      "cache_hits",
+                      "uploaded_bytes",
+                      "downloaded_bytes",
+                      "output_files"
+                    ],
+                    "properties": {
+                      "stage_index": { "type": "integer" },
+                      "stage_id": { "type": "string" },
+                      "label": { "type": "string" },
+                      "stage_kind": { "type": "string" },
+                      "resolved_target": {
+                        "type": "string",
+                        "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": [
+                          "pending",
+                          "provisioning",
+                          "syncing",
+                          "running",
+                          "completed",
+                          "failed",
+                          "cancelled"
+                        ]
+                      },
+                      "planned_workers": { "type": "integer" },
+                      "worker_task_ids": {
+                        "type": "array",
+                        "items": { "type": "integer" }
+                      },
+                      "checkpoint_path": { "type": "string" },
+                      "cache_hits": { "type": "integer" },
+                      "uploaded_bytes": { "type": "integer", "format": "int64" },
+                      "downloaded_bytes": { "type": "integer", "format": "int64" },
+                      "resolved_execution": {},
+                      "output_files": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "required": ["path", "size"],
+                          "properties": {
+                            "path": { "type": "string" },
+                            "size": { "type": "integer", "format": "int64" },
+                            "sha256": { "type": "string" }
+                          }
+                        }
+                      },
+                      "error_summary": { "type": "string" },
+                      "started_at_ms": { "type": "integer", "format": "int64" },
+                      "ended_at_ms": { "type": "integer", "format": "int64" }
+                    }
+                  }
+                },
+                "handoffs": {
+                  "type": "array",
+                  "items": { "type": "object" }
+                },
+                "created_at_ms": { "type": "integer", "format": "int64" },
+                "updated_at_ms": { "type": "integer", "format": "int64" },
+                "ended_at_ms": { "type": "integer", "format": "int64" }
+              }
+            }
+          }
+        }
+      },
+      "401": {
+        "description": "Missing or expired MicroLab session",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "404": {
+        "description": "Hybrid run not found",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

@@ -75,6 +75,9 @@ extern "C" {
 #define FULLMAG_FDM_CAPABILITY_SPATIAL_MATERIAL_FIELDS_V1 (UINT64_C(1) << 6)
 /* FP64 curvilinear Bond-Moriya interfacial DMI (uniform non-+z normal or per-cell d_i vector). */
 #define FULLMAG_FDM_CAPABILITY_CURVILINEAR_DMI_V1 (UINT64_C(1) << 7)
+/* FP64 curvilinear vdW 18-neighbor exchange, zero-Ms paramagnetic masking, and Brillouin-Landau LLB v1. */
+#define FULLMAG_FDM_CAPABILITY_VDW_THERMO_LLB_V1 (UINT64_C(1) << 8)
+#define FULLMAG_FDM_VDW_THERMO_LLB_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_SPATIAL_MATERIAL_FIELDS_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_MULTILAYER_SPATIAL_MATERIAL_FIELDS_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_MULTILAYER_THERMAL_ABI_V1 UINT32_C(1)
@@ -635,6 +638,40 @@ typedef struct {
     uint32_t                                    reserved0;   /* must be 0 */
 } fullmag_fdm_multilayer_curvilinear_dmi_desc_v1;
 
+/*
+ * Versioned FP64 extension for curvilinear 18-neighbor vdW anisotropic exchange,
+ * zero-Ms paramagnetic cell masking, and singularity-free Brillouin-Landau LLB
+ * dynamics in R^3 (physics note 1070). Keeps frozen v1/v2 plan descriptors unchanged.
+ * Callers must check FULLMAG_FDM_CAPABILITY_VDW_THERMO_LLB_V1 before use.
+ */
+typedef struct {
+    uint32_t      abi_version;                   /* FULLMAG_FDM_VDW_THERMO_LLB_ABI_V1 */
+    uint32_t      struct_size;                   /* sizeof(fullmag_fdm_vdw_thermo_llb_desc_v1) */
+    int32_t       has_exchange_stiffness_perp;   /* 1 => use exchange_stiffness_perp */
+    int32_t       has_exchange_normal;           /* 1 => use exchange_normal_xyz */
+    double        exchange_stiffness_perp;       /* uniform A_perp [J/m] when has_exchange_stiffness_perp != 0 */
+    double        exchange_normal_xyz[3];        /* uniform unit layer normal when has_exchange_normal != 0 */
+    const double *a_perp_field;                  /* optional cellwise A_perp [J/m], len = cell_count */
+    uint64_t      a_perp_field_len;              /* 0 or cell_count */
+    const double *exchange_normal_xyz_field;     /* optional interleaved [nx,ny,nz], len = 3 * cell_count */
+    uint64_t      exchange_normal_xyz_field_len; /* 0 or 3 * cell_count */
+    int32_t       allow_zero_ms;                 /* 1 => allow Ms_i == 0.0 on active paramagnetic cells */
+    int32_t       enable_llb;                    /* 1 => enable unprojected R^3 Brillouin-Landau LLB */
+    double        llb_temperature_k;             /* bath temperature T [K] (>= 0) */
+    double        llb_spin_s;                    /* atomic spin quantum number S (> 0) */
+    double        llb_lambda_damp;               /* microscopic bath coupling lambda (> 0) */
+    double        llb_mu_at_j_per_t;             /* atomic magnetic moment mu_at [J/T] (> 0) */
+    double        llb_curie_temperature_k;       /* uniform Tc fallback [K] (> 0 when enable_llb != 0) */
+    double        llb_m_reg;                     /* regularization m_reg (> 0; e.g. 1e-12) */
+    int32_t       llb_enable_thermal_noise;      /* 1 => enable FDT transverse + longitudinal noise */
+    uint32_t      reserved0;                     /* must be 0 */
+    uint64_t      llb_thermal_seed;              /* counter-based RNG seed */
+    const double *tc_field;                      /* optional spatial Tc(r) [K], len = cell_count */
+    uint64_t      tc_field_len;                  /* 0 or cell_count */
+    const double *ms_field_override;             /* optional Ms(r) >= 0 [A/m] override, len = cell_count */
+    uint64_t      ms_field_override_len;         /* 0 or cell_count */
+} fullmag_fdm_vdw_thermo_llb_desc_v1;
+
 #if defined(__cplusplus)
 static_assert(sizeof(fullmag_fdm_spatial_material_fields_desc_v1) == 32,
               "spatial material fields v1 ABI size changed");
@@ -650,6 +687,8 @@ static_assert(sizeof(fullmag_fdm_layer_curvilinear_dmi_v1) == 56,
               "layer curvilinear DMI v1 ABI size changed");
 static_assert(sizeof(fullmag_fdm_multilayer_curvilinear_dmi_desc_v1) == 24,
               "multilayer curvilinear DMI v1 ABI size changed");
+static_assert(sizeof(fullmag_fdm_vdw_thermo_llb_desc_v1) == 184,
+              "vdw thermo llb v1 ABI size changed");
 #endif
 
 typedef struct {
@@ -1601,6 +1640,21 @@ int fullmag_fdm_backend_create_time_policy_v2_without_async_preview_checked(
     const fullmag_fdm_plan_desc_v2 *plan,
     fullmag_fdm_backend **out_handle);
 
+/* Typed single-grid constructor with optional FP64 vdW/thermo/LLB extension.
+ * Allows Ms_i == 0.0 on active paramagnetic cells at create time when
+ * vdw_ext != NULL && vdw_ext->allow_zero_ms != 0. Rejects FP32 fail-closed
+ * whenever any vdW/thermo/LLB feature is requested. */
+int fullmag_fdm_backend_create_v3_checked(
+    const fullmag_fdm_plan_desc_v2 *plan,
+    const fullmag_fdm_vdw_thermo_llb_desc_v1 *vdw_ext,
+    fullmag_fdm_backend **out_handle);
+
+/* Same v3 single-grid constructor without the asynchronous live-preview pool. */
+int fullmag_fdm_backend_create_v3_without_async_preview_checked(
+    const fullmag_fdm_plan_desc_v2 *plan,
+    const fullmag_fdm_vdw_thermo_llb_desc_v1 *vdw_ext,
+    fullmag_fdm_backend **out_handle);
+
 /* Single-grid initial-state observation. Requires full statistics. Call
  * snapshot_stats to evaluate the configured fields and reductions on CUDA,
  * then copy_field for the solver field. This handle cannot advance time. */
@@ -1679,6 +1733,16 @@ int fullmag_fdm_backend_set_spatial_material_fields_v1(
 int fullmag_fdm_backend_set_multilayer_spatial_material_fields_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_multilayer_spatial_material_fields_desc_v1 *descriptor);
+
+/**
+ * Configure single-grid FP64 curvilinear vdW 18-neighbor anisotropic exchange,
+ * zero-Ms paramagnetic cell masking (including optional ms_field_override), and
+ * singularity-free Brillouin-Landau LLB dynamics in R^3 before step 0.
+ * Rejects FP32 fail-closed with FULLMAG_FDM_ERR_UNSUPPORTED.
+ */
+int fullmag_fdm_backend_set_vdw_thermo_llb_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_vdw_thermo_llb_desc_v1 *descriptor);
 
 /**
  * Configure single-grid FP64 curvilinear Bond-Moriya interfacial DMI

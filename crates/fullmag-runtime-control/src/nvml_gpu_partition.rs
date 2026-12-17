@@ -403,7 +403,9 @@ fn run_bounded_probe(
     let mut command = std::process::Command::new("python3");
     crate::process_environment::remove_local_compute_operator_token(&mut command);
     command
-        .args(["-I", "-c", NVML_PROBE_SCRIPT, uuid])
+        // The probe uses only the standard library. Skip site initialization
+        // for every device, including on the recurring telemetry path.
+        .args(["-I", "-S", "-c", NVML_PROBE_SCRIPT, uuid])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());

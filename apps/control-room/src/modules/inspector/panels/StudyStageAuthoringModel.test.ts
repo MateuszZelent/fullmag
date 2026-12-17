@@ -5,6 +5,7 @@ import {
   buildEigenmodesStageNotices,
   buildHydratedEigenmodesBaseline,
   createFallbackEigenmodesBaseline,
+  deriveEigenmodesFieldPatch,
 } from "../inspectors/study/stages/spectralStageModels";
 
 import {
@@ -54,6 +55,65 @@ function activeLaneSnapshot({
 }
 
 describe("StudyStageAuthoringModel", () => {
+  it("round-trips the BDMM basis and validates its execution constraints", () => {
+    const draft = {
+      ...createDefaultStudyStageDraft("eigenmodes", 0),
+      operator: "bdmm", bdmmHarmonics: "0", bdmmThicknessModes: "3",
+      bc: "floquet", includeDemag: true, dampingPolicy: "ignore",
+      magnetostaticBc: "open", equilibriumSource: "provided",
+    };
+    expect(validateStudyStageDraft(draft)).toEqual([]);
+    const stage = studyStageDraftToSceneStage(draft);
+    expect(stage).toMatchObject({ eigen_operator: "bdmm", bdmm_harmonics: 0,
+      bdmm_thickness_modes: 3, eigen_spin_wave_bc: "floquet" });
+    const hydrated = createStudyStageDraft(stage, 0);
+    expect(hydrated).toMatchObject({ operator: "bdmm", bdmmHarmonics: "0",
+      bdmmThicknessModes: "3", bc: "floquet" });
+    expect(studyStageDraftToSceneStage({ ...draft, bdmmHarmonics: "", bdmmThicknessModes: "" }))
+      .toMatchObject({ bdmm_harmonics: null, bdmm_thickness_modes: null });
+    expect(validateStudyStageDraft({ ...draft, bdmmThicknessModes: "0" }).some((issue) => issue.message.includes("BDMM thickness"))).toBe(true);
+    const cpu = { backend: "fdm", device: "cpu", mode: "strict", precision: "double", demagEnabled: false };
+    expect(validateStudyStageDraft({ ...draft, target: "nearest", targetFrequency: "0", includeDemag: false }, cpu)).toEqual([]);
+    expect(validateStudyStageDraft(draft, cpu).some(issue => issue.message.includes("demagnetization"))).toBe(true);
+    expect(validateStudyStageDraft(draft, { backend: "fdm", device: "gpu", mode: "strict", precision: "double" })
+      .some((issue) => issue.message.includes("FDM CPU"))).toBe(true);
+  });
+
+  it("authors FEM BDMM with a 3D path and Floquet pair configuration", () => {
+    const config = { kind: "floquet", pair_ids: ["y_faces", "z_faces"],
+      phase_convention: "exp_minus_i_k_dot_delta_r" };
+    const base = createFallbackEigenmodesBaseline("bands");
+    const draft = { ...base, operator: "bdmm" as const, calculationMode: "dispersion_modal" as const,
+      equilibriumSource: "provided" as const, lateralBc: "custom" as const,
+      customBcText: JSON.stringify(config), magnetostaticBc: "floquet_airbox" as const,
+      normalization: "unit_l2" as const, kSamplingMode: "k_path" as const,
+      kPathHighSymmetry: "A:0,1e6,2e6; B:0,2e6,-3e6 | samples=4", kSamplesPerSegment: 4,
+      spectralTarget: "frequency_window" as const, windowMinHz: 0, windowMaxHz: 20e9 };
+    const execution = { backend: "fem", device: "cpu", mode: "strict", precision: "double", demagEnabled: true };
+    const authored = toEigenmodesStudyStageDraft(draft, undefined, "fem");
+    expect(validateStudyStageDraft(authored, execution)).toEqual([]);
+    const stage = studyStageDraftToSceneStage(authored);
+    expect(stage).toMatchObject({ eigen_operator: "bdmm", eigen_spin_wave_bc: "floquet",
+      eigen_spin_wave_bc_config: config, eigen_magnetostatic_bc: "floquet_airbox",
+      eigen_target: "frequency_window", eigen_k_path: draft.kPathHighSymmetry,
+      frequency_min: 0, eigen_frequency_min: 0 });
+    expect(stage).not.toHaveProperty("bdmm_harmonics");
+    expect(stage).not.toHaveProperty("bdmm_thickness_modes");
+    const reloaded = createStudyStageDraft(stage, 0);
+    expect(JSON.parse(reloaded.bc)).toEqual(config);
+    expect(buildHydratedEigenmodesBaseline({
+      requestedDevice: "cpu", requestedPrecision: "double", selectedStageDraft: reloaded,
+      selectedStageIndex: 0, stageDrafts: [reloaded],
+      selection: { kind: null, label: null, moduleSource: null, nodeId: null, objectId: null, ref: null },
+    }).windowMinHz).toBe(0);
+    expect(validateStudyStageDraft({ ...authored, kPath: "" }, execution).some((i) => i.message.includes("k-path"))).toBe(true);
+    expect(validateStudyStageDraft(authored, { ...execution, device: "gpu" }).some((i) => i.message.includes("FEM CPU"))).toBe(true);
+    expect(validateStudyStageDraft({ ...authored, target: "lowest" }, execution).some((i) => i.message.includes("frequency window"))).toBe(true);
+    expect(deriveEigenmodesFieldPatch("operator", "bdmm", draft, "fem")).toMatchObject({
+      lateralBc: "custom", magnetostaticBc: "floquet_airbox", spectralTarget: "frequency_window",
+    });
+    expect(deriveEigenmodesFieldPatch("includeDemag", false, draft, "fem")).toEqual({ magnetostaticBc: "open" });
+  });
   it.each([
     ["cpu", "double", "strict"],
     ["gpu", "single", "extended"],
@@ -1721,7 +1781,8 @@ describe("StudyStageAuthoringModel", () => {
       eigen_calculation_mode: "dispersion_modal",
       eigen_k_path: kPath,
       eigen_magnetostatic_bc: "floquet_airbox",
-      eigen_spin_wave_bc: spinWaveBc,
+      eigen_spin_wave_bc: "floquet",
+      eigen_spin_wave_bc_config: spinWaveBc,
     });
   });
 
@@ -1828,7 +1889,8 @@ describe("StudyStageAuthoringModel", () => {
       eigen_magnetostatic_bc: "open",
       eigen_normalization: "unit_max_amplitude",
       eigen_operator: "linearized_llg",
-      eigen_spin_wave_bc: { axes: ["x"], kind: "periodic" },
+      eigen_spin_wave_bc: "periodic",
+      eigen_spin_wave_bc_config: { axes: ["x"], kind: "periodic" },
       eigen_target: "nearest",
       eigen_target_frequency: 2e9,
       equilibrium_artifact: "artifact://relaxed",

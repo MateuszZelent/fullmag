@@ -1,5 +1,17 @@
 {
   "attributes": {
+    "MagnetHandle.A_perp": {
+      "annotation": "float | MaterialParameterField",
+      "control": "scientific_number",
+      "domain": "geometry_materials",
+      "id": "MagnetHandle.A_perp",
+      "min": 0.0,
+      "name": "A_perp",
+      "owner": "MagnetHandle",
+      "scene_field": "material.A_perp",
+      "summary": "out-of-plane vdW exchange stiffness (`None` selects isotropic $A_\\perp = A$)",
+      "unit": "J/m"
+    },
     "MagnetHandle.Aex": {
       "annotation": "float",
       "control": "scientific_number",
@@ -26,7 +38,7 @@
       "unit": "J/m^2"
     },
     "MagnetHandle.Dind": {
-      "annotation": "float",
+      "annotation": "float | MaterialParameterField",
       "control": "scientific_number",
       "domain": "geometry_materials",
       "id": "MagnetHandle.Dind",
@@ -105,6 +117,32 @@
       "summary": "saturation magnetization",
       "unit": "A/m"
     },
+    "MagnetHandle.Tc": {
+      "annotation": "float",
+      "control": "number",
+      "domain": "geometry_materials",
+      "exclusive_min": true,
+      "id": "MagnetHandle.Tc",
+      "min": 0.0,
+      "name": "Tc",
+      "owner": "MagnetHandle",
+      "scene_field": "material.Tc",
+      "summary": "uniform Curie temperature for thermodynamic scaling and LLB dynamics",
+      "unit": "K"
+    },
+    "MagnetHandle.Tc_field": {
+      "annotation": "float | MaterialParameterField",
+      "control": "number",
+      "domain": "geometry_materials",
+      "exclusive_min": true,
+      "id": "MagnetHandle.Tc_field",
+      "min": 0.0,
+      "name": "Tc_field",
+      "owner": "MagnetHandle",
+      "scene_field": "material.Tc_field",
+      "summary": "spatially varying Curie temperature field",
+      "unit": "K"
+    },
     "MagnetHandle.alpha": {
       "annotation": "float | MaterialParameterField",
       "control": "number",
@@ -148,7 +186,7 @@
       "name": "anisU",
       "owner": "MagnetHandle",
       "scene_field": "material.anisU",
-      "summary": "uniaxial axes",
+      "summary": "uniaxial easy axis (uniform or curvilinear)",
       "unit": "1"
     },
     "MagnetHandle.dbulk": {
@@ -266,7 +304,7 @@
       "unit": "J/m^2"
     },
     "ObjectRegionMaterialProxy.Dind": {
-      "annotation": "float",
+      "annotation": "float | MaterialParameterField",
       "control": "scientific_number",
       "domain": "geometry_materials",
       "id": "ObjectRegionMaterialProxy.Dind",
@@ -388,7 +426,7 @@
       "name": "anisU",
       "owner": "ObjectRegionMaterialProxy",
       "scene_field": "material.anisU",
-      "summary": "uniaxial axes",
+      "summary": "uniaxial easy axis (uniform or curvilinear)",
       "unit": "1"
     },
     "SolidHandle.elasticity": {
@@ -6296,6 +6334,41 @@
         "build_fn"
       ]
     },
+    "fm.BlochBasis": {
+      "aliases": [
+        "BlochBasis"
+      ],
+      "domain": "stages",
+      "id": "fm.BlochBasis",
+      "name": "BlochBasis",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Harmonics parameter for BlochBasis (int | None).",
+          "name": "harmonics",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Thickness modes parameter for BlochBasis (int | None).",
+          "name": "thickness_modes",
+          "required": false
+        }
+      ],
+      "summary": "BDMM trial space. None retains every grid degree of freedom on that axis.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.Box": {
       "aliases": [
         "Box"
@@ -9162,6 +9235,65 @@
         "build_fn"
       ]
     },
+    "fm.DipolarTipField": {
+      "aliases": [
+        "DipolarTipField"
+      ],
+      "domain": "stages",
+      "id": "fm.DipolarTipField",
+      "name": "DipolarTipField",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Sequence[float]",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Position m parameter for DipolarTipField (m).",
+          "name": "position_m",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "default_repr": "(0.0, 0.0, 0.0)",
+          "kind": "positional_or_keyword",
+          "meaning": "Moment am2 parameter for DipolarTipField (Sequence[float]).",
+          "name": "moment_Am2",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Monopole am parameter for DipolarTipField (float).",
+          "name": "monopole_Am",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Id parameter for DipolarTipField (str | None).",
+          "name": "id",
+          "required": false
+        }
+      ],
+      "summary": "Static stray magnetic field generated by an MFM tip (point dipole + optional monopole).",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.DiscretizationHints": {
       "aliases": [
         "DiscretizationHints"
@@ -9946,6 +10078,24 @@
           "problem_ir": "`dynamics`",
           "required": false,
           "validation": "Typed `LLG` dynamics contract"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Method parameter for Eigenmodes (str | None).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "BlochBasis | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Basis parameter for Eigenmodes (BlochBasis | None).",
+          "name": "basis",
+          "required": false
         }
       ],
       "summary": "Construct a Fullmag Eigenmodes model object.",
@@ -16387,12 +16537,12 @@
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "interface normal",
+          "meaning": "uniform or curvilinear interface normal",
           "name": "interface_normal",
-          "problem_ir": "interface_normal",
+          "problem_ir": "interface_normal / interface_normal_field",
           "required": false,
           "unit": "1",
-          "validation": "length-3 sequence via `as_vector3` when supplied; planner/backend validates finiteness, non-zero norm, and normalizes"
+          "validation": "length-3 sequence via `as_vector3` or 3-component vector `MaterialParameterField` (`surface_normal`, `vector_function`, `sampled`); planner/backend enforces finite non-singular norm (`> 10^{-8}`) and normalizes"
         }
       ],
       "summary": "Construct a Fullmag InterfacialDMI model object.",
@@ -16743,6 +16893,169 @@
         }
       ],
       "summary": "Kelvin–Voigt viscous stress damping ``sigma_visc = eta_V : eps_dot``.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.LLBDynamics": {
+      "aliases": [
+        "LLBDynamics"
+      ],
+      "domain": "stages",
+      "id": "fm.LLBDynamics",
+      "name": "LLBDynamics",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Thermal bath temperature in Kelvin.",
+          "name": "temperature",
+          "required": true,
+          "unit": "K"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1.5,
+          "default_repr": "1.5",
+          "kind": "keyword_only",
+          "meaning": "Spin s parameter for LLBDynamics (s).",
+          "name": "spin_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.02,
+          "default_repr": "0.02",
+          "kind": "keyword_only",
+          "meaning": "Lambda damp parameter for LLBDynamics (float).",
+          "name": "lambda_damp",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mu at parameter for LLBDynamics (float | None).",
+          "name": "mu_at",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Gyromagnetic ratio in m/(A*s).",
+          "name": "gamma",
+          "required": false,
+          "unit": "m/(A*s)"
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Gyromagnetic ratio parameter for LLBDynamics (float | None).",
+          "name": "gyromagnetic_ratio",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "heun",
+          "default_repr": "'heun'",
+          "kind": "keyword_only",
+          "meaning": "Time-integration scheme for LLG / coupled dynamics.",
+          "name": "integrator",
+          "required": false
+        },
+        {
+          "alias_of": "fix_dt",
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Integration or relaxation timestep in seconds (or 'auto' where supported).",
+          "name": "dt",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Fixed timestep parameter for LLBDynamics (s).",
+          "name": "fixed_timestep",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "AdaptiveTimestep | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Adaptive timestep parameter for LLBDynamics (AdaptiveTimestep | None).",
+          "name": "adaptive_timestep",
+          "required": false
+        },
+        {
+          "annotation": "FieldRefreshPolicy | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Field refresh parameter for LLBDynamics (FieldRefreshPolicy | None).",
+          "name": "field_refresh",
+          "required": false
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "keyword_only",
+          "meaning": "Stochastic parameter for LLBDynamics (bool).",
+          "name": "stochastic",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Thermal seed parameter for LLBDynamics (int | None).",
+          "name": "thermal_seed",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-12,
+          "default_repr": "1e-12",
+          "kind": "keyword_only",
+          "meaning": "M reg parameter for LLBDynamics (float).",
+          "name": "m_reg",
+          "required": false
+        }
+      ],
+      "summary": "Singularity-free Brillouin-Landau Landau-Lifshitz-Bloch (LLB) dynamics in R^3.",
       "surface": [
         "study",
         "flat",
@@ -18009,12 +18322,12 @@
           "control": "vec3",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "uniaxial axes",
+          "meaning": "uniaxial easy axis (uniform or curvilinear)",
           "name": "anisU",
           "problem_ir": "anisotropy_axis",
           "required": false,
           "unit": "1",
-          "validation": "typed when supplied"
+          "validation": "finite 3-tuple or 3-component vector field (`surface_normal`, `vector_function`, `sampled`)"
         },
         {
           "annotation": "float | None",
@@ -18103,6 +18416,42 @@
           "validation": "finite when supplied"
         },
         {
+          "annotation": "float | MaterialParameterField | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "out-of-plane vdW exchange stiffness (`None` selects isotropic $A_\\perp = A$)",
+          "name": "A_perp",
+          "problem_ir": "exchange_stiffness_perp",
+          "required": false,
+          "unit": "J/m",
+          "validation": "finite and non-negative scalar or typed scalar field when supplied"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "uniform Curie temperature for thermodynamic scaling and LLB dynamics",
+          "name": "Tc",
+          "problem_ir": "curie_temperature",
+          "required": false,
+          "unit": "K",
+          "validation": "strictly positive when supplied"
+        },
+        {
+          "annotation": "float | MaterialParameterField | list[float] | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "spatially varying Curie temperature field",
+          "name": "Tc_field",
+          "problem_ir": "curie_temperature_field",
+          "required": false,
+          "unit": "K",
+          "validation": "strictly positive scalar, typed scalar field, or positive numeric sequence when supplied"
+        },
+        {
           "annotation": "list[float] | None",
           "control": "quantity",
           "default_repr": "None",
@@ -18125,6 +18474,18 @@
           "required": false,
           "unit": "J/m",
           "validation": "finite numeric sequence when supplied"
+        },
+        {
+          "annotation": "list[float] | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "spatial out-of-plane vdW exchange stiffness field",
+          "name": "A_perp_field",
+          "problem_ir": "a_perp_field",
+          "required": false,
+          "unit": "J/m",
+          "validation": "finite non-negative numeric sequence when supplied"
         },
         {
           "annotation": "list[float] | None",
@@ -18613,9 +18974,11 @@
           "default": "outward",
           "default_repr": "'outward'",
           "kind": "keyword_only",
-          "meaning": "Polarity parameter for fm.MaterialParameterField.surface_normal (str).",
+          "meaning": "shell normal orientation polarity",
           "name": "polarity",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.polarity`",
+          "required": false,
+          "validation": "exactly `outward` or `inward`"
         },
         {
           "annotation": "str",
@@ -18623,18 +18986,22 @@
           "default": "auto",
           "default_repr": "'auto'",
           "kind": "keyword_only",
-          "meaning": "Source entity, surface, or equilibrium source.",
+          "meaning": "geometry normal extraction tier",
           "name": "source",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.source`",
+          "required": false,
+          "validation": "one of `auto`, `analytic_sdf`, `cad_brep`, `mesh_harmonic`"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Unit parameter for fm.MaterialParameterField.surface_normal (str | None).",
+          "meaning": "surface-normal field unit metadata",
           "name": "unit",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.unit`",
+          "required": false,
+          "validation": "non-empty metadata when supplied; no dimensional check"
         }
       ],
       "summary": "Construct MaterialParameterField via MaterialParameterField.surface_normal.",
@@ -23236,7 +23603,7 @@
           "validation": "canonical study; conflicts with incompatible legacy route"
         },
         {
-          "annotation": "LLG | None",
+          "annotation": "MagneticDynamics | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
@@ -23603,6 +23970,17 @@
           "required": false,
           "unit": "K",
           "validation": "non-negative compatibility temperature; thermal-term consistency checked"
+        },
+        {
+          "annotation": "Thermodynamics | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "optional Callen-Callen / Kuz'min thermodynamic scaling law and paramagnetic zero-Ms masking policy",
+          "name": "thermodynamics",
+          "problem_ir": "thermodynamics",
+          "required": false,
+          "validation": "optional Callen-Callen / Kuz'min thermodynamic scaling law and paramagnetic zero-Ms masking policy"
         },
         {
           "annotation": "Sequence[ElasticMaterial]",
@@ -24684,7 +25062,7 @@
           "validation": "Positive finite; mutually exclusive with other time bounds"
         },
         {
-          "annotation": "LLG | None",
+          "annotation": "MagneticDynamics | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "positional_or_keyword",
@@ -28437,6 +28815,113 @@
         "build_fn"
       ]
     },
+    "fm.StrainThermodynamicLaw": {
+      "aliases": [
+        "StrainThermodynamicLaw"
+      ],
+      "domain": "geometry_materials",
+      "id": "fm.StrainThermodynamicLaw",
+      "name": "StrainThermodynamicLaw",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Tc0 k parameter for StrainThermodynamicLaw (K).",
+          "name": "tc0_k",
+          "required": true,
+          "unit": "K"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1.8,
+          "default_repr": "1.8",
+          "kind": "positional_or_keyword",
+          "meaning": "Nu a parameter for StrainThermodynamicLaw (float).",
+          "name": "nu_a",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 3.0,
+          "default_repr": "3.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Nu k parameter for StrainThermodynamicLaw (float).",
+          "name": "nu_k",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1.8,
+          "default_repr": "1.8",
+          "kind": "positional_or_keyword",
+          "meaning": "Nu d parameter for StrainThermodynamicLaw (float).",
+          "name": "nu_d",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1.6,
+          "default_repr": "1.6",
+          "kind": "positional_or_keyword",
+          "meaning": "Kuzmin s parameter for StrainThermodynamicLaw (s).",
+          "name": "kuzmin_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.36,
+          "default_repr": "0.36",
+          "kind": "positional_or_keyword",
+          "meaning": "Kuzmin beta parameter for StrainThermodynamicLaw (float).",
+          "name": "kuzmin_beta",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Temperature k parameter for StrainThermodynamicLaw (K).",
+          "name": "temperature_k",
+          "required": false,
+          "unit": "K"
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": true,
+          "default_repr": "True",
+          "kind": "positional_or_keyword",
+          "meaning": "Allow zero ms parameter for StrainThermodynamicLaw (bool).",
+          "name": "allow_zero_ms",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Chi pm curie constant k parameter for StrainThermodynamicLaw (float).",
+          "name": "chi_pm_curie_constant_k",
+          "required": false
+        }
+      ],
+      "summary": "Level-4A Callen-Callen / Kuz'min thermodynamic scaling law for strained vdW magnets.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.StructuredCurrentClosure": {
       "aliases": [
         "StructuredCurrentClosure"
@@ -29546,6 +30031,42 @@
         "build_fn"
       ]
     },
+    "fm.Thermodynamics": {
+      "aliases": [
+        "Thermodynamics"
+      ],
+      "domain": "geometry_materials",
+      "id": "fm.Thermodynamics",
+      "name": "Thermodynamics",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "StrainThermodynamicLaw | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Scaling parameter for Thermodynamics (StrainThermodynamicLaw | None).",
+          "name": "scaling",
+          "required": false
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "positional_or_keyword",
+          "meaning": "Allow zero ms parameter for Thermodynamics (bool).",
+          "name": "allow_zero_ms",
+          "required": false
+        }
+      ],
+      "summary": "Problem-level thermodynamic scaling and paramagnetic subdomain policy.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
     "fm.TimeEnvelopePoint": {
       "aliases": [
         "TimeEnvelopePoint"
@@ -29590,7 +30111,7 @@
       "owner": "fullmag",
       "params": [
         {
-          "annotation": "LLG",
+          "annotation": "MagneticDynamics",
           "control": "expression",
           "kind": "positional_or_keyword",
           "meaning": "time-domain equation and integrator",
@@ -31042,6 +31563,107 @@
         }
       ],
       "summary": "Strict authoring request for a 2.5D nonlinear waveguide orbit.",
+      "surface": [
+        "study",
+        "flat",
+        "build_fn"
+      ]
+    },
+    "fm.WrinkleShell": {
+      "aliases": [
+        "WrinkleShell"
+      ],
+      "domain": "geometry_materials",
+      "id": "fm.WrinkleShell",
+      "name": "WrinkleShell",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Lateral width in meters.",
+          "name": "width",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "kind": "positional_or_keyword",
+          "meaning": "Period y parameter for WrinkleShell (float).",
+          "name": "period_y",
+          "required": true
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Layer or slab thickness in meters.",
+          "name": "thickness",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Profile parameter for WrinkleShell (str | None).",
+          "name": "profile",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Profile expr parameter for WrinkleShell (str | None).",
+          "name": "profile_expr",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "keyword_only",
+          "meaning": "Membrane strain parameter for WrinkleShell (float).",
+          "name": "membrane_strain",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.25,
+          "default_repr": "0.25",
+          "kind": "keyword_only",
+          "meaning": "C13 over c33 parameter for WrinkleShell (float).",
+          "name": "c13_over_c33",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "keyword_only",
+          "meaning": "Z0 parameter for WrinkleShell (float).",
+          "name": "z0",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "wrinkle_shell",
+          "default_repr": "'wrinkle_shell'",
+          "kind": "keyword_only",
+          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "name": "name",
+          "required": false
+        }
+      ],
+      "summary": "Normal-offset constant-thickness curvilinear 2D vdW wrinkle shell.",
       "surface": [
         "study",
         "flat",
@@ -32879,6 +33501,63 @@
         "flat"
       ]
     },
+    "fm.dipolar_tip_field": {
+      "aliases": [
+        "dipolar_tip_field"
+      ],
+      "domain": "stages",
+      "id": "fm.dipolar_tip_field",
+      "name": "dipolar_tip_field",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "Sequence[float]",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Position m parameter for fm.dipolar_tip_field (m).",
+          "name": "position_m",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "default_repr": "(0.0, 0.0, 0.0)",
+          "kind": "positional_or_keyword",
+          "meaning": "Moment am2 parameter for fm.dipolar_tip_field (Sequence[float]).",
+          "name": "moment_Am2",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Monopole am parameter for fm.dipolar_tip_field (float).",
+          "name": "monopole_Am",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Id parameter for fm.dipolar_tip_field (str | None).",
+          "name": "id",
+          "required": false
+        }
+      ],
+      "summary": "Add a static dipolar/monopolar MFM tip stray-field term to the current study.",
+      "surface": [
+        "flat"
+      ]
+    },
     "fm.disable_demag": {
       "aliases": [
         "disable_demag"
@@ -33056,6 +33735,24 @@
       "name": "eigenmodes",
       "owner": "fullmag",
       "params": [
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Method parameter for fm.eigenmodes (str | None).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "BlochBasis | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Basis parameter for fm.eigenmodes (BlochBasis | None).",
+          "name": "basis",
+          "required": false
+        },
         {
           "annotation": "int",
           "control": "number",
@@ -33273,6 +33970,24 @@
       "name": "eigenmodes_stage",
       "owner": "fullmag",
       "params": [
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Method parameter for fm.eigenmodes_stage (str | None).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "BlochBasis | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Basis parameter for fm.eigenmodes_stage (BlochBasis | None).",
+          "name": "basis",
+          "required": false
+        },
         {
           "annotation": "int",
           "control": "number",
@@ -34235,9 +34950,11 @@
           "default": "outward",
           "default_repr": "'outward'",
           "kind": "keyword_only",
-          "meaning": "Polarity parameter for fm.fields.surface_normal (str).",
+          "meaning": "shell normal orientation polarity",
           "name": "polarity",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.polarity`",
+          "required": false,
+          "validation": "exactly `outward` or `inward`"
         },
         {
           "annotation": "str",
@@ -34245,18 +34962,22 @@
           "default": "auto",
           "default_repr": "'auto'",
           "kind": "keyword_only",
-          "meaning": "Source entity, surface, or equilibrium source.",
+          "meaning": "geometry normal extraction tier",
           "name": "source",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.source`",
+          "required": false,
+          "validation": "one of `auto`, `analytic_sdf`, `cad_brep`, `mesh_harmonic`"
         },
         {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Unit parameter for fm.fields.surface_normal (str | None).",
+          "meaning": "surface-normal field unit metadata",
           "name": "unit",
-          "required": false
+          "problem_ir": "`material_parameter_fields[].value.unit`",
+          "required": false,
+          "validation": "non-empty metadata when supplied; no dimensional check"
         }
       ],
       "summary": "Curvilinear local unit surface normal field evaluated by the planner.",
@@ -35798,6 +36519,158 @@
         "study",
         "flat",
         "build_fn"
+      ]
+    },
+    "fm.llb": {
+      "aliases": [
+        "llb"
+      ],
+      "domain": "stages",
+      "id": "fm.llb",
+      "name": "llb",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Thermal bath temperature in Kelvin.",
+          "name": "temperature",
+          "required": true,
+          "unit": "K"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1.5,
+          "default_repr": "1.5",
+          "kind": "keyword_only",
+          "meaning": "Spin s parameter for fm.llb (s).",
+          "name": "spin_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.02,
+          "default_repr": "0.02",
+          "kind": "keyword_only",
+          "meaning": "Lambda damp parameter for fm.llb (float).",
+          "name": "lambda_damp",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mu at parameter for fm.llb (float | None).",
+          "name": "mu_at",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Gyromagnetic ratio in m/(A*s).",
+          "name": "gamma",
+          "required": false,
+          "unit": "m/(A*s)"
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Gyromagnetic ratio parameter for fm.llb (float | None).",
+          "name": "gyromagnetic_ratio",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "heun",
+          "default_repr": "'heun'",
+          "kind": "keyword_only",
+          "meaning": "Time-integration scheme for LLG / coupled dynamics.",
+          "name": "integrator",
+          "required": false
+        },
+        {
+          "alias_of": "fix_dt",
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Integration or relaxation timestep in seconds (or 'auto' where supported).",
+          "name": "dt",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Fixed timestep parameter for fm.llb (s).",
+          "name": "fixed_timestep",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "AdaptiveTimestep | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Adaptive timestep parameter for fm.llb (AdaptiveTimestep | None).",
+          "name": "adaptive_timestep",
+          "required": false
+        },
+        {
+          "annotation": "FieldRefreshPolicy | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Field refresh parameter for fm.llb (FieldRefreshPolicy | None).",
+          "name": "field_refresh",
+          "required": false
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "keyword_only",
+          "meaning": "Stochastic parameter for fm.llb (bool).",
+          "name": "stochastic",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-12,
+          "default_repr": "1e-12",
+          "kind": "keyword_only",
+          "meaning": "M reg parameter for fm.llb (float).",
+          "name": "m_reg",
+          "required": false
+        }
+      ],
+      "summary": "Configure singularity-free Brillouin-Landau LLB dynamics for the current study.",
+      "surface": [
+        "flat"
       ]
     },
     "fm.load_field_state": {
@@ -41247,13 +42120,14 @@
         },
         {
           "annotation": "int",
-          "control": "integer",
+          "control": "number",
           "default": 1,
           "default_repr": "1",
           "kind": "positional_or_keyword",
           "meaning": "Polarity parameter for texture.bloch_point (int).",
           "name": "polarity",
-          "required": false
+          "required": false,
+          "unit": "1"
         },
         {
           "annotation": "float | None",
@@ -45308,6 +46182,64 @@
         "build_fn"
       ]
     },
+    "study.dipolar_tip_field": {
+      "aliases": [
+        "StudyBuilder.dipolar_tip_field"
+      ],
+      "domain": "stages",
+      "id": "study.dipolar_tip_field",
+      "name": "dipolar_tip_field",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "Sequence[float]",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Position m parameter for study.dipolar_tip_field (m).",
+          "name": "position_m",
+          "required": true,
+          "unit": "m"
+        },
+        {
+          "annotation": "Sequence[float]",
+          "control": "expression",
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "default_repr": "(0.0, 0.0, 0.0)",
+          "kind": "positional_or_keyword",
+          "meaning": "Moment am2 parameter for study.dipolar_tip_field (Sequence[float]).",
+          "name": "moment_Am2",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.0,
+          "default_repr": "0.0",
+          "kind": "positional_or_keyword",
+          "meaning": "Monopole am parameter for study.dipolar_tip_field (float).",
+          "name": "monopole_Am",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Id parameter for study.dipolar_tip_field (str | None).",
+          "name": "id",
+          "required": false
+        }
+      ],
+      "summary": "Configure or invoke StudyBuilder.dipolar_tip_field in the Fullmag Python DSL.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.disable_demag": {
       "aliases": [
         "StudyBuilder.disable_demag"
@@ -45423,6 +46355,24 @@
       "name": "eigenmodes",
       "owner": "StudyBuilder",
       "params": [
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Method parameter for study.eigenmodes (str | None).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "BlochBasis | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Basis parameter for study.eigenmodes (BlochBasis | None).",
+          "name": "basis",
+          "required": false
+        },
         {
           "annotation": "int",
           "control": "number",
@@ -46512,6 +47462,159 @@
         }
       ],
       "summary": "Attach post-solve modal k=0 Kittel validation metadata.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.llb": {
+      "aliases": [
+        "StudyBuilder.llb"
+      ],
+      "domain": "stages",
+      "id": "study.llb",
+      "name": "llb",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "positional_or_keyword",
+          "meaning": "Thermal bath temperature in Kelvin.",
+          "name": "temperature",
+          "required": true,
+          "unit": "K"
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "default": 1.5,
+          "default_repr": "1.5",
+          "kind": "keyword_only",
+          "meaning": "Spin s parameter for study.llb (s).",
+          "name": "spin_s",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 0.02,
+          "default_repr": "0.02",
+          "kind": "keyword_only",
+          "meaning": "Lambda damp parameter for study.llb (float).",
+          "name": "lambda_damp",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Mu at parameter for study.llb (float | None).",
+          "name": "mu_at",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Gyromagnetic ratio in m/(A*s).",
+          "name": "gamma",
+          "required": false,
+          "unit": "m/(A*s)"
+        },
+        {
+          "annotation": "float | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Gyromagnetic ratio parameter for study.llb (float | None).",
+          "name": "gyromagnetic_ratio",
+          "required": false
+        },
+        {
+          "annotation": "str",
+          "control": "text",
+          "default": "heun",
+          "default_repr": "'heun'",
+          "kind": "keyword_only",
+          "meaning": "Time-integration scheme for LLG / coupled dynamics.",
+          "name": "integrator",
+          "required": false
+        },
+        {
+          "alias_of": "fix_dt",
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Integration or relaxation timestep in seconds (or 'auto' where supported).",
+          "name": "dt",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Fixed timestep parameter for study.llb (s).",
+          "name": "fixed_timestep",
+          "required": false,
+          "unit": "s"
+        },
+        {
+          "annotation": "AdaptiveTimestep | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Adaptive timestep parameter for study.llb (AdaptiveTimestep | None).",
+          "name": "adaptive_timestep",
+          "required": false
+        },
+        {
+          "annotation": "FieldRefreshPolicy | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Field refresh parameter for study.llb (FieldRefreshPolicy | None).",
+          "name": "field_refresh",
+          "required": false
+        },
+        {
+          "annotation": "bool",
+          "control": "switch",
+          "default": false,
+          "default_repr": "False",
+          "kind": "keyword_only",
+          "meaning": "Stochastic parameter for study.llb (bool).",
+          "name": "stochastic",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "number",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Deterministic pseudorandom number generator seed.",
+          "name": "seed",
+          "required": false,
+          "unit": "1"
+        },
+        {
+          "annotation": "float",
+          "control": "number",
+          "default": 1e-12,
+          "default_repr": "1e-12",
+          "kind": "keyword_only",
+          "meaning": "M reg parameter for study.llb (float).",
+          "name": "m_reg",
+          "required": false
+        }
+      ],
+      "summary": "Configure or invoke StudyBuilder.llb in the Fullmag Python DSL.",
       "surface": [
         "study",
         "build_fn"
@@ -48975,6 +50078,24 @@
           "kind": "keyword_only",
           "meaning": "Unique identifier for this study stage in the execution pipeline.",
           "name": "stage_id",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Method parameter for study.stages.add_eigenmodes (str | None).",
+          "name": "method",
+          "required": false
+        },
+        {
+          "annotation": "BlochBasis | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Basis parameter for study.stages.add_eigenmodes (BlochBasis | None).",
+          "name": "basis",
           "required": false
         },
         {
@@ -52616,7 +53737,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:1981",
+      "description": "Enum choices from fullmag/model/problem.py:1990",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -52672,7 +53793,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2175",
+      "description": "Enum choices from fullmag/model/problem.py:2184",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -52702,7 +53823,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:1975",
+      "description": "Enum choices from fullmag/model/problem.py:1984",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -52716,7 +53837,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:1988",
+      "description": "Enum choices from fullmag/model/problem.py:1997",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -52728,7 +53849,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:278",
+      "description": "Promoted choices from fullmag/world.py:283",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -52744,7 +53865,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:1993",
+      "description": "Enum choices from fullmag/model/problem.py:2002",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -52772,7 +53893,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:275",
+      "description": "Promoted choices from fullmag/world.py:280",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -53231,6 +54352,24 @@
         "thin_film_in_plane"
       ]
     },
+    "SUPPORTED_LLB_INTEGRATORS": {
+      "description": "Promoted choices from fullmag/model/dynamics.py:206",
+      "id": "SUPPORTED_LLB_INTEGRATORS",
+      "labels": {
+        "auto": "Auto (recommended)",
+        "heun": "Heun (2nd-Order Predictor-Corrector)",
+        "rk23": "RK23 (Bogacki-Shampine)",
+        "rk4": "RK4 (Classic 4th-Order)",
+        "rk45": "RK45 (Dormand-Prince)"
+      },
+      "values": [
+        "auto",
+        "heun",
+        "rk23",
+        "rk4",
+        "rk45"
+      ]
+    },
     "SUPPORTED_MAGNETOSTATIC_BCS": {
       "description": "Promoted choices from fullmag/model/study.py:197",
       "id": "SUPPORTED_MAGNETOSTATIC_BCS",
@@ -53590,7 +54729,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:266",
+      "description": "Promoted choices from fullmag/world.py:271",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -53612,7 +54751,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:277",
+      "description": "Promoted choices from fullmag/world.py:282",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -53632,7 +54771,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:276",
+      "description": "Promoted choices from fullmag/world.py:281",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -53648,7 +54787,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:265",
+      "description": "Promoted choices from fullmag/world.py:270",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -53953,6 +55092,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "09cf7a24d9f5e4b71681ceef2def6fd17eba243e82ae5824275bc514717ce28f",
+  "schema_sha256": "894ff9ba1ab47e5f7138ad416e83248e683d17e0c93f811eed37c966d4b18a94",
   "schema_version": "dsl_schema.v1"
 }

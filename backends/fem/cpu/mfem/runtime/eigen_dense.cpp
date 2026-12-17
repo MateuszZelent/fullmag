@@ -51,13 +51,14 @@ struct CachedCusolverRegistry {
 };
 
 CachedCusolverRegistry &cached_cusolver_registry() {
-    // Heap-allocated singleton avoids static destruction races with CUDA driver teardown;
-    // explicit atexit teardown destroys live handles safely while CUDA is still active.
+    // The host can drain this registry before CUDA driver teardown.
     static auto *registry = new CachedCusolverRegistry();
     return *registry;
 }
 
-void teardown_cached_cusolver_handles() noexcept {
+} // namespace
+
+void finalize_dense_eigen_runtime() noexcept {
     auto &registry = cached_cusolver_registry();
     std::vector<std::pair<int, std::shared_ptr<CachedCusolverDeviceSlot>>> drained;
     {
@@ -68,6 +69,10 @@ void teardown_cached_cusolver_handles() noexcept {
             drained.emplace_back(entry.first, std::move(entry.second));
         }
         registry.slots.clear();
+    }
+    // CPU-only runs and the atexit fallback must not initialize a CUDA context.
+    if (drained.empty()) {
+        return;
     }
     int previous_device = -1;
     const bool had_device = cudaGetDevice(&previous_device) == cudaSuccess;
@@ -89,6 +94,8 @@ void teardown_cached_cusolver_handles() noexcept {
     }
 }
 
+namespace {
+
 class CusolverDnHandleLease {
 public:
     CusolverDnHandleLease() = default;
@@ -107,7 +114,7 @@ public:
     cusolverStatus_t acquire(int device) {
         static std::once_flag register_atexit_once;
         std::call_once(register_atexit_once, [] {
-            (void)std::atexit(teardown_cached_cusolver_handles);
+            (void)std::atexit(finalize_dense_eigen_runtime);
         });
         auto &registry = cached_cusolver_registry();
         std::shared_ptr<CachedCusolverDeviceSlot> slot;
@@ -336,6 +343,8 @@ int solve_dense_generalized_eigenproblem(fullmag_fem_eigen_dense_desc *desc) {
     eigen_dense_set_reason(desc, kMsg);
     return FULLMAG_FEM_ERR_UNAVAILABLE;
 }
+
+void finalize_dense_eigen_runtime() noexcept {}
 
 #endif
 

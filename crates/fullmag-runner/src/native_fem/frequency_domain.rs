@@ -1297,6 +1297,7 @@ pub(crate) fn validate_planned_modal_execution_attestation(
         fullmag_ir::FemEigenEngineIR::K0PoissonAirboxCpuSchurSlepc => {
             (1, &["k0_poisson_airbox_cpu_schur_slepc"])
         }
+        fullmag_ir::FemEigenEngineIR::FloquetCpuSlepc => (1, &["floquet_cpu_slepc"]),
         fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc => (
             1,
             &[
@@ -5392,6 +5393,17 @@ mod tests {
             )
             .expect_err("broad or unversioned adapter IDs must not attest the exact GPU lane");
             assert!(error.contains("native_modal_engine_mismatch"));
+        }
+    }
+
+    #[test]
+    fn bdmm_floquet_without_demag_rejects_airbox_and_unavailable_attestations() {
+        for id in ["floquet_cpu_slepc", "floquet_airbox_cpu_schur_slepc", "production_cpu_modal_eigen_unavailable"] {
+            let actual = validate_planned_modal_execution_attestation(
+                fullmag_ir::FemEigenEngineIR::FloquetCpuSlepc,
+                NativeModalExecutionTarget::ProductionCpu, Some(1), 0, id,
+            );
+            assert_eq!(actual.is_ok(), id == "floquet_cpu_slepc");
         }
     }
 

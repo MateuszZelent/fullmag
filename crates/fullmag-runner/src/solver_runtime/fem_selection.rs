@@ -124,7 +124,7 @@ pub(crate) fn resolve_fem_engine_with_availability(
                     ),
                 })
             } else if !availability.native_fem_gpu_full_demag_available
-                && fem_policy_requires_gpu(policy)
+                && crate::solver_runtime::selection::fem_problem_uses_demag(problem)
             {
                 Err(RunError {
                     message: format!(

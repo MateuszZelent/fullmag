@@ -2,14 +2,37 @@
 
 Samodzielna, centralna platforma walidacji zespołu Fullmag do zarządzania testami solverów bez UI (`solver_headless`) oraz testami UI / UI z solverem (`ui`), z logowaniem GitHub OAuth, odwoływalnymi tokenami stacji roboczych (`fmv_...`), międzyzespołową deduplikacją commitów oraz automatycznym zgłaszaniem regresji do GitHub Issues.
 
+Każda wersja badania ma własny limit `timeout_s` od 1 do 86 400 sekund
+na uruchomienie pojedynczego wariantu. Dla testu trwającego do 12 godzin
+ustaw `timeout_s: 43200` w manifeście albo wpisz 43 200 w polu „Limit czasu (s)”
+w formularzu szkicu. Hub i provisioner przekazują ten sam limit do wykonania
+skryptu w backendzie. MuMax3 korzysta z czasu swojej próby od jej rozpoczęcia,
+również gdy kampania wskazuje konkretny commit Fullmaga. Przypisanie commita
+do kampanii nie dodaje MuMax3 czasu na przygotowanie backendu.
+
 W trybie `solver_headless` dla konkretnego commita Fullmaga wykonawca czeka
 do 8 godzin na podjęcie pierwszego zlecenia przygotowania środowiska przez
 provisioner. Po podjęciu zlecenia obowiązuje limit 20 godzin liczony od
 złożenia tego samego zlecenia. Obejmuje on czas w kolejce, budowanie
 zależności CUDA od zera, synchronizację źródeł i kompilację backendu.
+Przy uruchamianiu bez interfejsu na synchronizację źródeł i publikację
+backendu przypada łącznie do 8 godzin. Jeżeli kompilacja rozpocznie się
+w ciągu pierwszych 4 godzin, może wykorzystać całą pozostałą część tych
+8 godzin. Przykładowo po godzinie synchronizacji zostaje do 7 godzin
+na kompilację i publikację.
 Odczyt postępu i kolejne zlecenia nie odnawiają limitu. Czas na obliczenia
 `timeout_s` zaczyna biec po uzyskaniu gotowego backendu. Operator może
 anulować próbę również podczas przygotowania.
+
+Wykonawca solvera domyślnie odnawia dzierżawę próby co 15 sekund,
+a provisioner odnawia zlecenie przygotowania lub wykonania co 25 sekund.
+Obie dzierżawy trwają 30 minut od ostatniego potwierdzenia przez Hub.
+Po awarii wykonawcy uzgodnienie stanu zasobu może więc zacząć się później.
+Przy przejściowym błędzie łączności wykonawca ponawia tylko odczyt stanu
+istniejącego zadania przygotowania przypiętej wersji lub obliczeń, przez
+najwyżej połowę czasu dzierżawy i do 15 minut. Nie zleca drugi raz
+obliczeń i nie przedłuża limitu przygotowania ani czasu solvera.
+Odrzucenie dzierżawy kończy ponawianie.
 
 Jeśli przygotowanie zakończy się po anulowaniu lub błędzie etapu budowania,
 Hub sprawdzi właściciela środowiska, commit i stan wykonania. Gdy obliczenia
@@ -147,6 +170,23 @@ muszą zajmować mniej niż 180 000 bajtów. Symulowane odpowiedzi obejmują log
 administrację, urządzenia oraz wyniki obliczeń. Bramka nie łączy się z działającym
 Hubem i nie uruchamia solverów. Kwalifikacja wykonawców i testy aktualizacji
 Windows pozostają osobnymi zadaniami.
+
+## µMAG Standard Problem #4, pole 1
+
+W badaniu `mumag-sp4` każdy wariant ma do 24 godzin na wykonanie.
+Plik `adapters/fullmag-scenarios/mumag-sp4/reference.mx3` korzysta ze
+standardowego warunku końca `Relax()` jak w `external_solvers/3/test/standardproblem4.mx3`.
+Dodatni próg maksymalnego momentu może zatrzymać relaksację w pętli,
+gdy szum numeryczny FP32 uniemożliwia jego osiągnięcie. Domyślna procedura
+MuMax3 ocenia spadek energii i poprawę normy momentu. Szczegóły opisuje
+[nota 0980, sekcja 3.3.1](../docs/physics/0980-mumag-standard-problem-4-fem-application-validation.md#331-exact-mumax3-reference-behavior)
+oraz funkcja `Relax` w `external_solvers/3/engine/relax.go`.
+
+Fullmag zachowuje własne `add_relax(tolT=1e-6)` i limit 100 000 kroków.
+Porównanie obejmuje stan S, przebiegi średnich składowych magnetyzacji
+w czasie 1 ns po włączeniu pola oraz pierwsze przejście średniej składowej
+x przez zero. Tolerancja czasu przełączenia wynosi 25 ps. Wydłużenie
+limitu wykonania nie zmienia tych kryteriów ani czasu fizycznego.
 
 ## Odbiór przypadku anisenergy
 

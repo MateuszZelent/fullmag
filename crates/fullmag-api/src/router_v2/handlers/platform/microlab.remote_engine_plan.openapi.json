@@ -1,0 +1,157 @@
+{
+  "post": {
+    "tags": ["platform"],
+    "operationId": "platform_plan_microlab_remote_engine_dag",
+    "summary": "Compute the deterministic multi-stage hybrid execution plan, cross-boundary handoffs, transfer estimates, and preflight checks",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": false,
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["stages"],
+            "properties": {
+              "workspace_project_id": { "type": "string" },
+              "reservation_id": { "type": "string", "format": "uuid" },
+              "stages": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 128,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["stage_id", "label", "stage_kind"],
+                  "properties": {
+                    "stage_id": { "type": "string" },
+                    "label": { "type": "string" },
+                    "stage_kind": { "type": "string" },
+                    "target_override": {
+                      "type": "string",
+                      "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+                    },
+                    "sweep_points": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                    "estimated_output_bytes": { "type": "integer", "minimum": 0 },
+                    "input_asset_sha256s": {
+                      "type": "array",
+                      "items": { "type": "string" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "200": {
+        "description": "Computed multi-stage hybrid execution plan",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "ready",
+                "blockers",
+                "warnings",
+                "stages",
+                "handoffs",
+                "total_estimated_upload_bytes",
+                "total_estimated_download_bytes",
+                "cache_saved_bytes"
+              ],
+              "properties": {
+                "ready": { "type": "boolean" },
+                "blockers": { "type": "array", "items": { "type": "string" } },
+                "warnings": { "type": "array", "items": { "type": "string" } },
+                "stages": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "stage_id",
+                      "label",
+                      "stage_kind",
+                      "resolved_target",
+                      "source",
+                      "supports_pool",
+                      "planned_workers",
+                      "requested_device",
+                      "resolved_lane_label"
+                    ],
+                    "properties": {
+                      "stage_id": { "type": "string" },
+                      "label": { "type": "string" },
+                      "stage_kind": { "type": "string" },
+                      "resolved_target": {
+                        "type": "string",
+                        "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+                      },
+                      "source": {
+                        "type": "string",
+                        "enum": ["stage_override", "stage_kind_policy", "default_policy"]
+                      },
+                      "supports_pool": { "type": "boolean" },
+                      "planned_workers": { "type": "integer" },
+                      "requested_device": { "type": "string" },
+                      "resolved_lane_label": { "type": "string" }
+                    }
+                  }
+                },
+                "handoffs": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "from_stage_id",
+                      "to_stage_id",
+                      "direction",
+                      "transport_channel",
+                      "artifacts",
+                      "estimated_transfer_bytes",
+                      "zero_home_bounce"
+                    ],
+                    "properties": {
+                      "from_stage_id": { "type": "string" },
+                      "to_stage_id": { "type": "string" },
+                      "direction": {
+                        "type": "string",
+                        "enum": [
+                          "local_to_local",
+                          "local_to_remote",
+                          "remote_to_remote_same_worker",
+                          "remote_to_remote_via_local",
+                          "remote_to_local"
+                        ]
+                      },
+                      "transport_channel": { "type": "string" },
+                      "artifacts": { "type": "array", "items": { "type": "string" } },
+                      "estimated_transfer_bytes": { "type": "integer", "format": "int64" },
+                      "zero_home_bounce": { "type": "boolean" }
+                    }
+                  }
+                },
+                "total_estimated_upload_bytes": { "type": "integer", "format": "int64" },
+                "total_estimated_download_bytes": { "type": "integer", "format": "int64" },
+                "cache_saved_bytes": { "type": "integer", "format": "int64" }
+              }
+            }
+          }
+        }
+      },
+      "400": {
+        "description": "Invalid stage plan input",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

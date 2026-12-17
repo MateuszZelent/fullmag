@@ -43,6 +43,7 @@ impl PlannedFemEigenExecution<'_> {
                 "k0_poisson_airbox_cpu_schur_slepc"
             }
             Some(FemEigenEngineIR::FloquetAirboxCpuSchurSlepc) => "floquet_airbox_cpu_schur_slepc",
+            Some(FemEigenEngineIR::FloquetCpuSlepc) => "floquet_cpu_slepc",
             Some(FemEigenEngineIR::GpuModalDeviceKrylov) => "gpu_modal_device_krylov",
             Some(FemEigenEngineIR::Auto) => "auto",
             None => match self.lane {
@@ -120,6 +121,7 @@ fn fem_eigen_engine_id(engine: FemEigenEngineIR) -> &'static str {
         FemEigenEngineIR::Auto => "auto",
         FemEigenEngineIR::K0PoissonAirboxCpuSchurSlepc => "k0_poisson_airbox_cpu_schur_slepc",
         FemEigenEngineIR::FloquetAirboxCpuSchurSlepc => "floquet_airbox_cpu_schur_slepc",
+        FemEigenEngineIR::FloquetCpuSlepc => "floquet_cpu_slepc",
         FemEigenEngineIR::GpuModalDeviceKrylov => "gpu_modal_device_krylov",
     }
 }
@@ -149,8 +151,9 @@ pub(crate) fn resolve_fem_eigen_execution_resolution<'a>(
     let bounded_floquet = native_cpu_modal_window_has_floquet_dynamic_demag_path(plan);
     let bounded_floquet_gpu = native_gpu_modal_window_has_floquet_dynamic_demag_path(plan);
     let reference_oracle = fem_eigen_reference_oracle_requested(plan);
+    let magnetic_only = super::eigen_capability::bdmm_magnetic_only(plan);
     let Some(resolution) = resolution else {
-        if bounded_k0 || bounded_floquet || bounded_floquet_gpu {
+        if bounded_k0 || bounded_floquet || bounded_floquet_gpu || magnetic_only {
             return Err(RunError {
                 message: "planned_fem_eigen_resolution_missing: bounded modal plans must be replanned with FemEigenExecutionResolutionIR"
                     .to_string(),
@@ -165,7 +168,7 @@ pub(crate) fn resolve_fem_eigen_execution_resolution<'a>(
                 .to_string(),
         });
     }
-    if !bounded_k0 && !bounded_floquet && !bounded_floquet_gpu {
+    if !bounded_k0 && !bounded_floquet && !bounded_floquet_gpu && !magnetic_only {
         return Err(RunError {
             message: "planned_fem_eigen_resolution_scope_mismatch: exact execution resolution is valid only for bounded periodic-airbox K0 or Floquet dynamic-demag plans"
                 .to_string(),
@@ -189,6 +192,9 @@ pub(crate) fn resolve_fem_eigen_execution_resolution<'a>(
             && resolution.resolved_device == ExecutionDevice::Gpu
             && bounded_floquet_gpu;
     let resolution_scope_valid = match resolution.resolved_engine {
+        FemEigenEngineIR::FloquetCpuSlepc => magnetic_only
+            && resolution.requested_device == ExecutionDevice::Cpu
+            && !resolution.fallback_used,
         FemEigenEngineIR::K0PoissonAirboxCpuSchurSlepc => bounded_k0,
         // A path's Gamma sample is normalized to the K0 physical lane while
         // retaining the top-level Floquet resolution.  Allow that point-level
@@ -258,7 +264,7 @@ pub(crate) fn resolve_fem_eigen_execution_resolution<'a>(
                 NativeModalExecutionTarget::ProductionCpu,
             )
         }
-        FemEigenEngineIR::FloquetAirboxCpuSchurSlepc
+        FemEigenEngineIR::FloquetAirboxCpuSchurSlepc | FemEigenEngineIR::FloquetCpuSlepc
             if resolution.resolved_device == ExecutionDevice::Cpu =>
         {
             (

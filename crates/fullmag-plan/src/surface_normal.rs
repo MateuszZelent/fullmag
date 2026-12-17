@@ -254,6 +254,7 @@ pub(crate) fn geometry_supports_analytic_normal(entry: &GeometryEntryIR) -> bool
         | GeometryEntryIR::Ellipse { .. }
         | GeometryEntryIR::SinWaveguide { .. }
         | GeometryEntryIR::ArchWaveguide { .. }
+        | GeometryEntryIR::WrinkleShell { .. }
         | GeometryEntryIR::Box { .. } => true,
         GeometryEntryIR::Translate { base, .. } => geometry_supports_analytic_normal(base),
         GeometryEntryIR::Transform { child, .. } | GeometryEntryIR::SlicePlane { child, .. } => {
@@ -288,6 +289,7 @@ fn geometry_supports_analytic_sdf(entry: &GeometryEntryIR) -> bool {
         | GeometryEntryIR::Ellipse { .. }
         | GeometryEntryIR::SinWaveguide { .. }
         | GeometryEntryIR::ArchWaveguide { .. }
+        | GeometryEntryIR::WrinkleShell { .. }
         | GeometryEntryIR::Box { .. } => true,
         GeometryEntryIR::Translate { base, .. } => geometry_supports_analytic_sdf(base),
         GeometryEntryIR::Transform { child, .. } | GeometryEntryIR::SlicePlane { child, .. } => {
@@ -434,6 +436,24 @@ pub(crate) fn evaluate_geometry_entry_sdf(entry: &GeometryEntryIR, p: [f64; 3]) 
                 .sqrt();
             let inside = d_x.max(d_y).max(d_z).min(0.0);
             Some(outside + inside)
+        }
+        GeometryEntryIR::WrinkleShell {
+            width,
+            period_y,
+            thickness,
+            profile_expr,
+            z0,
+            ..
+        } => {
+            let compiled = crate::geometry::compile_wrinkle_profile(profile_expr).ok()?;
+            Some(crate::geometry::evaluate_wrinkle_shell_sdf(
+                &compiled,
+                *width,
+                *period_y,
+                *thickness,
+                *z0,
+                p,
+            ))
         }
         GeometryEntryIR::Translate { base, by, .. } => {
             evaluate_geometry_entry_sdf(base, sub3(p, *by))
@@ -587,6 +607,19 @@ pub(crate) fn evaluate_analytic_outward_normal(
             let dz_dx = (*arch_height * PI / *length) * (PI * t).cos();
             normalize_nondegenerate_normal([-dz_dx, 0.0, 1.0], 1.0, "analytic_sdf ArchWaveguide")
         }
+        GeometryEntryIR::WrinkleShell {
+            width,
+            period_y,
+            profile_expr,
+            z0,
+            ..
+        } => {
+            let compiled = crate::geometry::compile_wrinkle_profile(profile_expr)?;
+            let n = crate::geometry::evaluate_wrinkle_shell_normal(
+                &compiled, *width, *period_y, *z0, p,
+            );
+            normalize_nondegenerate_normal(n, 1.0, "analytic_sdf WrinkleShell")
+        }
         GeometryEntryIR::Box { size, .. } => {
             let nx = (p[0] / (0.5 * size[0])).abs();
             let ny = (p[1] / (0.5 * size[1])).abs();
@@ -698,7 +731,8 @@ fn shape_is_curved_sdf_supported(shape: &GeometryShape) -> bool {
         | GeometryShape::Cone { .. }
         | GeometryShape::Torus { .. }
         | GeometryShape::SinWaveguide { .. }
-        | GeometryShape::ArchWaveguide { .. } => true,
+        | GeometryShape::ArchWaveguide { .. }
+        | GeometryShape::WrinkleShell { .. } => true,
         GeometryShape::Translate { child, .. }
         | GeometryShape::Transform { child, .. }
         | GeometryShape::SlicePlane { child, .. } => shape_is_curved_sdf_supported(child),
@@ -730,7 +764,8 @@ fn shape_is_sdf_composable(shape: &GeometryShape) -> bool {
         | GeometryShape::Cone { .. }
         | GeometryShape::Torus { .. }
         | GeometryShape::SinWaveguide { .. }
-        | GeometryShape::ArchWaveguide { .. } => true,
+        | GeometryShape::ArchWaveguide { .. }
+        | GeometryShape::WrinkleShell { .. } => true,
         GeometryShape::Translate { child, .. }
         | GeometryShape::Transform { child, .. }
         | GeometryShape::SlicePlane { child, .. } => shape_is_sdf_composable(child),
@@ -825,6 +860,24 @@ fn shape_to_sdf_entry(shape: &GeometryShape) -> Option<GeometryEntryIR> {
             width: *width,
             height: *height,
             arch_height: *arch_height,
+            z0: *z0,
+        }),
+        GeometryShape::WrinkleShell {
+            width,
+            period_y,
+            thickness,
+            profile_expr,
+            membrane_strain,
+            c13_over_c33,
+            z0,
+        } => Some(GeometryEntryIR::WrinkleShell {
+            name: "sdf_wrinkle_shell".to_string(),
+            width: *width,
+            period_y: *period_y,
+            thickness: *thickness,
+            profile_expr: profile_expr.clone(),
+            membrane_strain: *membrane_strain,
+            c13_over_c33: *c13_over_c33,
             z0: *z0,
         }),
         GeometryShape::Translate { child, by } => Some(GeometryEntryIR::Translate {

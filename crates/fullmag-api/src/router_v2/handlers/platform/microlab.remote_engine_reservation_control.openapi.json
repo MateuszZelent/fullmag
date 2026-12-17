@@ -1,0 +1,54 @@
+{
+  "post": {
+    "tags": ["platform"],
+    "operationId": "platform_control_microlab_remote_engine_reservation",
+    "summary": "Attach, detach or release a temporary PCSS worker",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      {
+        "name": "reservation_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action"],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["attach", "detach", "release"]
+              },
+              "workspace_project_id": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "200": {
+        "description": "Updated Reserved Engine lease",
+        "content": { "application/json": { "schema": { "type": "object" } } }
+      },
+      "401": {
+        "description": "Missing or expired MicroLab session",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      },
+      "404": {
+        "description": "Reservation not found",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

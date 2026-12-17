@@ -1,0 +1,145 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  createDefaultRemoteEnginePolicy,
+  FALLBACK_STAGE_CATALOG,
+} from "@/kernel/layout/compute-engine/computeEngineModel";
+import { useRemoteEngine } from "./useRemoteEngine";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let microLabEnabledMock = false;
+const catalogMock = vi.fn();
+const stateMock = vi.fn();
+const updatePolicyMock = vi.fn();
+
+const mockKernel = {
+  api: {
+    microLab: {
+      remoteEngine: {
+        catalog: catalogMock,
+        state: stateMock,
+        updatePolicy: updatePolicyMock,
+      },
+    },
+  },
+};
+
+vi.mock("@/kernel/KernelContext", () => ({
+  useKernel: () => mockKernel,
+}));
+
+vi.mock("@/kernel/remote/microLabModule", () => ({
+  useMicroLabEnabled: () => microLabEnabledMock,
+}));
+
+vi.mock("@/kernel/resources/useMicroLabSession", () => ({
+  getMicroLabSessionHandle: () => null,
+  useMicroLabSession: () => ({
+    account: null,
+    hostTokenSaved: false,
+  }),
+}));
+
+function Probe({ label }: { readonly label: string }) {
+  const engine = useRemoteEngine({ enabled: true, pollActive: true });
+  return (
+    <div data-testid={label}>
+      {engine.policy.local_lane}:{engine.catalog.compute_stages.length}
+    </div>
+  );
+}
+
+describe("useRemoteEngine strict MicroLab opt-in", () => {
+  let root: Root | null = null;
+  let container: HTMLDivElement | null = null;
+
+  afterEach(async () => {
+    if (root) {
+      await act(async () => {
+        root?.unmount();
+      });
+      root = null;
+    }
+    container?.remove();
+    container = null;
+    vi.useRealTimers();
+    microLabEnabledMock = false;
+    catalogMock.mockReset();
+    stateMock.mockReset();
+    updatePolicyMock.mockReset();
+  });
+
+  it("issues zero /v2/platform/microlab/remote-engine/* requests when MicroLab is disabled", async () => {
+    microLabEnabledMock = false;
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(<Probe label="chip" />);
+    });
+
+    expect(catalogMock).not.toHaveBeenCalled();
+    expect(stateMock).not.toHaveBeenCalled();
+    expect(container.textContent).toBe("auto:19");
+  });
+
+  it("fetches catalog and state once MicroLab opt-in is enabled", async () => {
+    microLabEnabledMock = true;
+    const defaultPolicy = {
+      ...createDefaultRemoteEnginePolicy(FALLBACK_STAGE_CATALOG),
+      local_lane: "fdm_gpu" as const,
+    };
+    catalogMock.mockResolvedValue(FALLBACK_STAGE_CATALOG);
+    stateMock.mockResolvedValue({
+      schema_version: "fullmag.remote_engine_state.v1",
+      policy: defaultPolicy,
+      reservations: [],
+      runs: [],
+      cache_stats: { entries: 0, total_bytes: 0, hit_count: 0, saved_bytes: 0 },
+      auth_preflight: { signed_in: false, host_token_saved: false, multi_day_safe: false },
+      canonical_python_snippet: "",
+    });
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(<Probe label="chip" />);
+    });
+
+    expect(catalogMock).toHaveBeenCalledTimes(1);
+    expect(stateMock).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toBe("fdm_gpu:19");
+  });
+
+  it("avoids overlapping polls and aborts a pending request when the chip unmounts", async () => {
+    vi.useFakeTimers();
+    microLabEnabledMock = true;
+    const initial = {
+      policy: createDefaultRemoteEnginePolicy(FALLBACK_STAGE_CATALOG),
+      auth_preflight: {},
+      reservations: [],
+      runs: [{ status: "running" }],
+    };
+    catalogMock.mockResolvedValue(FALLBACK_STAGE_CATALOG);
+    stateMock.mockResolvedValueOnce(initial).mockImplementation(() => new Promise(() => {}));
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root?.render(<Probe label="chip" />));
+    await act(async () => { await vi.advanceTimersByTimeAsync(14_000); });
+    expect(stateMock).toHaveBeenCalledTimes(2);
+    const signal = stateMock.mock.calls[1][1] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    await act(async () => { root?.unmount(); });
+    root = null;
+    expect(signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

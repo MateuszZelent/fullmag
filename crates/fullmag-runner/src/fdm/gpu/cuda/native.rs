@@ -3451,14 +3451,20 @@ impl NativeFdmBackend {
             dmi_D_interfacial: plan.interfacial_dmi.unwrap_or(0.0),
             has_bulk_dmi: if plan.bulk_dmi.is_some() { 1 } else { 0 },
             dmi_D_bulk: plan.bulk_dmi.unwrap_or(0.0),
-            dind_field: plan
-                .dind_field
-                .as_ref()
-                .map_or(std::ptr::null(), |values| values.as_ptr()),
-            dind_field_len: plan
-                .dind_field
-                .as_ref()
-                .map_or(0, |values| values.len() as u64),
+            dind_field: if plan.material.dmi_vector_field.is_some() {
+                std::ptr::null()
+            } else {
+                plan.dind_field
+                    .as_ref()
+                    .map_or(std::ptr::null(), |values| values.as_ptr())
+            },
+            dind_field_len: if plan.material.dmi_vector_field.is_some() {
+                0
+            } else {
+                plan.dind_field
+                    .as_ref()
+                    .map_or(0, |values| values.len() as u64)
+            },
             dbulk_field: plan
                 .dbulk_field
                 .as_ref()
@@ -3674,8 +3680,70 @@ impl NativeFdmBackend {
             exchange_face_len: exchange_faces.map_or(0, |faces| faces.x_plus.len() as u64),
         };
 
+        let exchange_normal_flat: Option<Vec<f64>> =
+            plan.material.exchange_normal_field.as_ref().map(|field| {
+                field
+                    .iter()
+                    .flat_map(|v| v.iter().copied())
+                    .collect()
+            });
+        let a_perp_field_ref = plan.material.a_perp_field.as_deref();
+        let tc_field_ref = plan
+            .llb
+            .as_ref()
+            .and_then(|llb| llb.curie_temperature_field.as_deref())
+            .or(plan.material.curie_temperature_field.as_deref());
+        let needs_vdw_ext = plan.material.exchange_stiffness_perp.is_some()
+            || a_perp_field_ref.is_some()
+            || exchange_normal_flat.is_some()
+            || plan.allow_zero_ms
+            || plan.llb.is_some();
+        let vdw_ext = needs_vdw_ext.then(|| {
+            let llb = plan.llb.as_ref();
+            ffi::fullmag_fdm_vdw_thermo_llb_desc_v1 {
+                abi_version: ffi::FULLMAG_FDM_VDW_THERMO_LLB_ABI_V1,
+                struct_size: std::mem::size_of::<ffi::fullmag_fdm_vdw_thermo_llb_desc_v1>() as u32,
+                has_exchange_stiffness_perp: i32::from(
+                    plan.material.exchange_stiffness_perp.is_some() || a_perp_field_ref.is_some(),
+                ),
+                has_exchange_normal: i32::from(plan.material.anisotropy_axis.is_some()),
+                exchange_stiffness_perp: plan
+                    .material
+                    .exchange_stiffness_perp
+                    .unwrap_or(plan.material.exchange_stiffness),
+                exchange_normal_xyz: plan.material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]),
+                a_perp_field: a_perp_field_ref.map_or(std::ptr::null(), |v| v.as_ptr()),
+                a_perp_field_len: a_perp_field_ref.map_or(0, |v| v.len() as u64),
+                exchange_normal_xyz_field: exchange_normal_flat
+                    .as_ref()
+                    .map_or(std::ptr::null(), |v| v.as_ptr()),
+                exchange_normal_xyz_field_len: exchange_normal_flat
+                    .as_ref()
+                    .map_or(0, |v| v.len() as u64),
+                allow_zero_ms: i32::from(plan.allow_zero_ms),
+                enable_llb: i32::from(llb.is_some()),
+                llb_temperature_k: llb.map_or(0.0, |cfg| cfg.temperature_k),
+                llb_spin_s: llb.map_or(1.5, |cfg| cfg.spin_s),
+                llb_lambda_damp: llb.map_or(0.02, |cfg| cfg.lambda_damp),
+                llb_mu_at_j_per_t: llb.map_or(0.0, |cfg| cfg.mu_at),
+                llb_curie_temperature_k: llb
+                    .map(|cfg| cfg.curie_temperature_k)
+                    .or(plan.material.curie_temperature)
+                    .unwrap_or(0.0),
+                llb_m_reg: llb.map_or(1.0e-12, |cfg| cfg.m_reg),
+                llb_enable_thermal_noise: i32::from(llb.is_some_and(|cfg| cfg.stochastic)),
+                reserved0: 0,
+                llb_thermal_seed: llb.and_then(|cfg| cfg.thermal_seed).unwrap_or(0),
+                tc_field: tc_field_ref.map_or(std::ptr::null(), |v| v.as_ptr()),
+                tc_field_len: tc_field_ref.map_or(0, |v| v.len() as u64),
+                ms_field_override: std::ptr::null(),
+                ms_field_override_len: 0,
+            }
+        });
+
         let handle = demag_fft::create_single_grid(
             plan_desc_v2,
+            vdw_ext.as_ref(),
             plan,
             resolved_demag_boundary,
             centered_periodic_xy_images,

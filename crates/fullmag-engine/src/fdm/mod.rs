@@ -57,11 +57,17 @@ pub use shared::terms::{
     OerstedCylinderConfig, RegionalFieldDriveTerm, SlonczewskiFormula, SlonczewskiSttConfig, SotConfig, SotFormula,
     UniaxialAnisotropyConfig, ZhangLiFormula, ZhangLiSttConfig,
 };
+pub use cpu::llb::{
+    brillouin_function, inv_brillouin_over_m, llb_damping_params, llb_longitudinal_field,
+    llb_rhs_at, BOLTZMANN_J_PER_K,
+};
 pub use shared::types::{
     neighbor_index, AdaptiveStepConfig, AdaptiveStepController, AdaptiveStepDecision, AxisBoundary,
     CellSize, CoupledImexArk2Stage, CoupledImexArk2Tableau, EngineError, EngineErrorCode,
     EvaluationRequest, ExternalStageTerms, FdmBoundaryPolicy, FdmDemagBoundary, GridShape,
-    LlgConfig, MaterialParameters, ProjectionPolicy, ResolvedFdmPeriodicWorkspace, Result,
-    TimeIntegrator, TransportStageErrorBudget, FDM_ADAPTIVE_CONTROLLER_MAX_REJECTED_ATTEMPTS,
+    LlbConfig, LlgConfig, MaterialParameters, ProjectionPolicy, ResolvedFdmPeriodicWorkspace,
+    Result, TimeIntegrator, TransportStageErrorBudget, VdwExchangeConfig, VdwExchangeMonotonicity,
+    BOHR_MAGNETON_J_PER_T, FDM_ADAPTIVE_CONTROLLER_MAX_REJECTED_ATTEMPTS,
     FDM_ADAPTIVE_CONTROLLER_POLICY_VERSION, FDM_RK_PROJECTION_REALIZATION_VERSION,
+    FDM_RK_PROJECTION_UNPROJECTED_REALIZATION_VERSION,
 };

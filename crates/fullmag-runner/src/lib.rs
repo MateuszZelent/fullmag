@@ -119,6 +119,7 @@ pub use fem_static_pbc_attestation::{
 };
 pub mod eigen;
 mod fdm;
+pub use fdm::bdmm_run::solve_bdmm_spectrum_json;
 pub use fdm::live_layout::{live_fdm_grid_layout, live_fdm_multilayer_grid_layout};
 pub use fdm::spectral::run_fdm_spectral_probe;
 mod accepted_materialization;
@@ -227,6 +228,8 @@ pub use native_fem_cuda_trace::{fem_cuda_trace_available, FemCudaTrace, FemCudaT
 pub use native_fem::prepare_fem_mesh_space;
 #[cfg(feature = "fem-gpu")]
 pub use native_fem::finalize_native_fem_gpu_modal_runtime;
+#[cfg(all(windows, feature = "fem-gpu"))]
+pub use native_fem::finalize_native_fem_process_runtime;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub use native_fem::{
     attempt_fem_tier2_pgbb_relax_step, run_fem_tier2_spin_transport_session,
@@ -5630,6 +5633,15 @@ fn run_planned_problem_with_callback_artifact_context(
     require_magnetic_execution_plan(plan)?;
     validate_execution_plan_mechanics_support(plan)?;
     let modal_identity = match (&plan.backend_plan, artifact_identity) {
+        (BackendPlanIR::FdmEigen(eigen), Some(identity))
+            if matches!(eigen.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) =>
+        {
+            identity.validate().map_err(|error| RunError { message: error.to_string() })?;
+            if relax_handoff.is_some() || fem_mesh_identity.is_some() {
+                return Err(RunError { message: "BDMM cannot consume a FEM handoff or mesh".into() });
+            }
+            Some(identity)
+        }
         (BackendPlanIR::FemEigen(_), Some(identity)) => {
             identity.validate().map_err(|error| RunError { message: error.to_string() })?;
             if relax_handoff.is_none() {
@@ -5933,10 +5945,8 @@ fn run_planned_problem_with_callback_artifact_context(
         }
     };
     let pipeline_summary = pipeline_summary?;
-    if let (Some(identity), BackendPlanIR::FemEigen(eigen)) =
-        (modal_identity, &plan.backend_plan)
-    {
-        artifacts::bind_exact_modal_manifest(&mut executed, plan, eigen, identity)
+    if let Some(identity) = modal_identity {
+        artifacts::bind_exact_modal_manifest(&mut executed, plan, identity)
             .map_err(|error| RunError { message: error.to_string() })?;
     }
     attach_plan_integrator_resolution(&mut executed, plan);
@@ -5946,12 +5956,13 @@ fn run_planned_problem_with_callback_artifact_context(
     append_parallel_execution_provenance(&mut executed, &parallel_execution)?;
     append_fdm_multilayer_observation_snapshot(plan, &mut executed)?;
 
-    if let Err(e) = artifacts::write_artifacts(
+    if let Err(e) = artifacts::write_artifacts_with_modal_identity(
         output_dir,
         problem,
         plan,
         &executed,
         Some(&pipeline_summary),
+        modal_identity,
     ) {
         return Err(RunError {
             message: format!("Failed to write artifacts: {}", e),
@@ -9844,8 +9855,7 @@ mod tests {
         let fullmag_ir::StudyIR::TimeEvolution { dynamics, .. } = &mut problem.study else {
             panic!("bootstrap problem must be a time-evolution study");
         };
-        let fullmag_ir::DynamicsIR::Llg { integrator, .. } = dynamics;
-        *integrator = "auto".to_string();
+        *dynamics.integrator_mut() = "auto".to_string();
         let plan = fullmag_plan::plan(&problem).expect("auto integrator should plan");
 
         for engine in ["cpu_reference", "cuda_fdm"] {

@@ -16,6 +16,7 @@ import {
 } from "@/shared/domain/analysis/eigenWavevector";
 import { Badge } from "@/shared/ui/Badge";
 import { SegmentedControl } from "@/shared/ui/SegmentedControl";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 import {
   buildModeVectorCacheKey,
   type BoundedModeLruLoader,
@@ -32,6 +33,7 @@ import {
   type ResolvedEigensolveBundle,
 } from "../eigensolveModel";
 import { eigensolveModuleStore } from "../eigensolveStore";
+import { blochOrderKey, buildBdmmPlotPoints, buildFemBdmmPlotPoints, type BdmmWeight, type BdmmZones } from "../bdmmDispersion";
 
 export interface EigenmodeSpectrumCardProps {
   readonly bundle: ResolvedEigensolveBundle;
@@ -40,7 +42,7 @@ export interface EigenmodeSpectrumCardProps {
   readonly onSelectMode?: (mode: EigenModeEntry) => void;
 }
 
-type SpectrumChartView = "spectrum" | "components" | "ladder" | "dispersion" | "fourier_k";
+type SpectrumChartView = "spectrum" | "components" | "ladder" | "dispersion" | "fourier_k" | "bdmm" | "fem_bdmm";
 
 function formatSci(val: number | null | undefined): string {
   if (val == null || !Number.isFinite(val)) return "—";
@@ -106,10 +108,29 @@ export function EigenmodeSpectrumCard({
   const etaCoverage = useMemo(() => getReportedModeEtaCoverage(modes), [modes]);
   const hasEta = etaCoverage.reported > 0;
   const hasComp = spectrumContext.hasComponentParticipation;
+  const hasBdmm = useMemo(() => modes.some((mode) => Boolean(mode.bdmmHarmonics?.length)), [modes]);
+  const hasFemBdmm = useMemo(() => modes.some((mode) => Boolean(mode.femBdmmHarmonics?.length)), [modes]);
 
   const [userView, setUserView] = useState<SpectrumChartView | null>(null);
+  const [bdmmWeight, setBdmmWeight] = useState<BdmmWeight>("coherent");
+  const [bdmmZones, setBdmmZones] = useState<BdmmZones>("three");
+  const [femBdmmOrder, setFemBdmmOrder] = useState("0,0,0");
+  const bdmmData = useMemo(
+    () => hasBdmm ? buildBdmmPlotPoints(modes, bdmmWeight, 20000, bdmmZones) : { points: [], total: 0 },
+    [hasBdmm, modes, bdmmWeight, bdmmZones],
+  );
+  const femBdmmData = useMemo(() => {
+    if (!hasFemBdmm) return { orders: [], points: [], total: 0 };
+    const data = buildFemBdmmPlotPoints(modes, femBdmmOrder);
+    return data.orders.some((order) => blochOrderKey(order) === femBdmmOrder)
+      ? data : buildFemBdmmPlotPoints(modes, "0,0,0");
+  }, [hasFemBdmm, modes, femBdmmOrder]);
+  const displayedFemBdmmOrder = femBdmmData.orders.some((order) => blochOrderKey(order) === femBdmmOrder)
+    ? femBdmmOrder : "0,0,0";
 
   const effectiveView: SpectrumChartView = useMemo(() => {
+    if (hasFemBdmm) return userView === "spectrum" || userView === "dispersion" ? userView : "fem_bdmm";
+    if (hasBdmm) return userView === "spectrum" || userView === "dispersion" ? userView : "bdmm";
     if (isDispersion) {
       if (userView === "spectrum" || userView === "dispersion") return userView;
       return "dispersion";
@@ -120,9 +141,19 @@ export function EigenmodeSpectrumCard({
     if (userView === "spectrum") return "spectrum";
     if (hasFourierK) return "fourier_k";
     return hasEta ? "spectrum" : hasComp ? "components" : "spectrum";
-  }, [hasComp, hasEta, hasFourierK, isDispersion, userView]);
+  }, [hasBdmm, hasFemBdmm, hasComp, hasEta, hasFourierK, isDispersion, userView]);
 
   const viewOptions = useMemo<{ label: string; value: SpectrumChartView }[]>(() => {
+    if (hasFemBdmm) return [
+      { label: "Bloch projection", value: "fem_bdmm" },
+      { label: "Dispersion f(k)", value: "dispersion" },
+      { label: "Spectrum", value: "spectrum" },
+    ];
+    if (hasBdmm) return [
+      { label: "Unfolded BDMM", value: "bdmm" },
+      { label: "Dispersion f(k)", value: "dispersion" },
+      { label: "Spectrum", value: "spectrum" },
+    ];
     if (isDispersion) {
       return [
         { label: "Dispersion f(k)", value: "dispersion" },
@@ -153,7 +184,7 @@ export function EigenmodeSpectrumCard({
       { label: "Ladder", value: "ladder" },
     );
     return base;
-  }, [hasComp, hasEta, hasFourierK, isDispersion]);
+  }, [hasBdmm, hasFemBdmm, hasComp, hasEta, hasFourierK, isDispersion]);
 
   const freqOrderedModes = useMemo(
     () =>
@@ -206,6 +237,86 @@ export function EigenmodeSpectrumCard({
         return {
           animation: false,
           backgroundColor: "transparent",
+        };
+      }
+
+      if (effectiveView === "fem_bdmm") {
+        return {
+          animation: false,
+          backgroundColor: "transparent",
+          grid: { left: 54, right: 18, top: 20, bottom: 42 },
+          tooltip: {
+            trigger: "item",
+            backgroundColor: palette.tooltipBackground,
+            borderColor: palette.borderControl,
+            textStyle: { color: palette.textPrimary },
+            formatter: (raw: unknown) => {
+              const p = raw as { dataIndex?: number };
+              const point = p.dataIndex == null ? undefined : femBdmmData.points[p.dataIndex];
+              if (!point) return "";
+              const formatK = (v: readonly number[]) => v.map((n) => (n * 1e-6).toFixed(3)).join(", ");
+              return `Order (${blochOrderKey(point.harmonic.orders)})<br/>s = ${point.pathRadPerUm.toFixed(3)} rad/μm` +
+                `<br/>q = (${point.q ? formatK(point.q) : "unavailable"}) rad/μm` +
+                `<br/>q + G = (${formatK(point.harmonic.kRadPerM)}) rad/μm` +
+                `<br/>f = ${point.frequencyGHz.toFixed(3)} GHz<br/>x/y/z = ${point.harmonic.weights.map((v) => v.toPrecision(3)).join(" / ")}`;
+            },
+          },
+          xAxis: {
+            type: "value", name: "Path distance s (rad/μm)", nameLocation: "middle", nameGap: 25,
+            axisLabel: { color: palette.textMuted },
+            axisLine: { lineStyle: { color: palette.borderControl } },
+            splitLine: { lineStyle: { color: palette.borderSubtle, type: "dashed" } },
+          },
+          yAxis: {
+            type: "value", name: "f (GHz)", nameLocation: "middle", nameGap: 36,
+            axisLabel: { color: palette.textMuted },
+            splitLine: { lineStyle: { color: palette.borderSubtle, type: "dashed" } },
+          },
+          series: [{
+            name: "Bloch projection", type: "scatter", symbolSize: 6,
+            data: femBdmmData.points.map((point) => ({
+              value: [point.pathRadPerUm, point.frequencyGHz], itemStyle: { color: point.color },
+              symbolSize: point.modeId === selectedId ? 10 : 6,
+            })),
+          }],
+        };
+      }
+
+      if (effectiveView === "bdmm") {
+        return {
+          animation: false,
+          backgroundColor: "transparent",
+          grid: { left: 54, right: 18, top: 20, bottom: 42 },
+          tooltip: {
+            trigger: "item",
+            backgroundColor: palette.tooltipBackground,
+            borderColor: palette.borderControl,
+            textStyle: { color: palette.textPrimary },
+            formatter: (raw: unknown) => {
+              const p = raw as { dataIndex?: number };
+              const point = p.dataIndex == null ? undefined : bdmmData.points[p.dataIndex];
+              if (!point) return "";
+              return `${point.bandIndex !== undefined ? `Band ${point.bandIndex} · ` : ""}Order ${point.order}<br/>kₓ = ${point.kRadPerUm.toFixed(3)}, kᵧ = ${point.kyRadPerUm.toFixed(3)} rad/μm<br/>f = ${point.frequencyGHz.toFixed(3)} GHz<br/>x/y/z = ${point.xyz.map((v) => v.toPrecision(3)).join(" / ")}`;
+            },
+          },
+          xAxis: {
+            type: "value", name: "kₓ (rad/μm)", nameLocation: "middle", nameGap: 25,
+            axisLabel: { color: palette.textMuted },
+            axisLine: { lineStyle: { color: palette.borderControl } },
+            splitLine: { lineStyle: { color: palette.borderSubtle, type: "dashed" } },
+          },
+          yAxis: {
+            type: "value", name: "f (GHz)", nameLocation: "middle", nameGap: 36,
+            axisLabel: { color: palette.textMuted },
+            splitLine: { lineStyle: { color: palette.borderSubtle, type: "dashed" } },
+          },
+          series: [{
+            name: "Fourier harmonics", type: "scatter", symbolSize: 6,
+            data: bdmmData.points.map((point) => ({
+              value: [point.kRadPerUm, point.frequencyGHz], itemStyle: { color: point.color },
+              symbolSize: point.modeId === selectedId ? 10 : 6,
+            })),
+          }],
         };
       }
 
@@ -749,6 +860,8 @@ export function EigenmodeSpectrumCard({
     },
     [
       dispersionChartData,
+      bdmmData,
+      femBdmmData,
       effectiveView,
       fourierOrderedModes,
       freqOrderedModes,
@@ -765,6 +878,16 @@ export function EigenmodeSpectrumCard({
 
   const handlePointSelect = useCallback(
     (params: ScientificEChartPointSelectParams) => {
+      if (effectiveView === "fem_bdmm") {
+        const modeId = femBdmmData.points[params.dataIndex]?.modeId;
+        selectMode(modes.find((mode) => mode.id === modeId));
+        return;
+      }
+      if (effectiveView === "bdmm") {
+        const modeId = bdmmData.points[params.dataIndex]?.modeId;
+        selectMode(modes.find((mode) => mode.id === modeId));
+        return;
+      }
       if (effectiveView === "dispersion") {
         const branch = dispersionIndexMap[params.seriesIndex];
         const mode = branch?.[params.dataIndex];
@@ -780,7 +903,7 @@ export function EigenmodeSpectrumCard({
       }
       selectMode(freqOrderedModes[params.dataIndex]);
     },
-    [dispersionIndexMap, effectiveView, fourierOrderedModes, freqOrderedModes, modalEnvelope, selectMode],
+    [bdmmData, dispersionIndexMap, effectiveView, femBdmmData, fourierOrderedModes, freqOrderedModes, modalEnvelope, modes, selectMode],
   );
 
   return (
@@ -814,6 +937,43 @@ export function EigenmodeSpectrumCard({
         </div>
       </header>
 
+      {effectiveView === "fem_bdmm" ? (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--fm-space-2)", padding: "var(--fm-space-2) var(--fm-space-3)", color: "var(--fm-text-muted)", fontSize: "var(--fm-font-size-xs)" }}>
+          <Select value={displayedFemBdmmOrder} onValueChange={setFemBdmmOrder}>
+            <SelectTrigger aria-label="Reciprocal order" style={{ width: "auto" }}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {femBdmmData.orders.map((order) => {
+                const key = blochOrderKey(order);
+                return <SelectItem key={key} value={key}>Order ({order.join(", ")})</SelectItem>;
+              })}
+            </SelectContent>
+          </Select>
+          <span>RGB = x/y/z components · opacity indicates relative weight</span>
+          {femBdmmData.total > femBdmmData.points.length ? <span>Showing {femBdmmData.points.length} of {femBdmmData.total} points</span> : null}
+        </div>
+      ) : null}
+
+      {effectiveView === "bdmm" ? (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--fm-space-2)", padding: "var(--fm-space-2) var(--fm-space-3)", color: "var(--fm-text-muted)", fontSize: "var(--fm-font-size-xs)" }}>
+          <SegmentedControl<BdmmWeight>
+            aria-label="BDMM thickness weight"
+            options={[{ label: "Coherent", value: "coherent" }, { label: "Incoherent", value: "incoherent" }]}
+            value={bdmmWeight}
+            onValueChange={setBdmmWeight}
+          />
+          <SegmentedControl<BdmmZones>
+            aria-label="BDMM reciprocal zones"
+            options={[{ label: "3 zones", value: "three" }, { label: "All zones", value: "all" }]}
+            value={bdmmZones}
+            onValueChange={setBdmmZones}
+          />
+          <span>RGB = x/y/z components · opacity indicates relative weight</span>
+          {bdmmData.total > bdmmData.points.length ? <span>Showing {bdmmData.points.length} of {bdmmData.total} points</span> : null}
+        </div>
+      ) : null}
+
       <div style={{ padding: "var(--fm-space-2) var(--fm-space-3) var(--fm-space-3)", minInlineSize: 0 }}>
         <ScientificEChart
           ariaLabel={spectrumContext.title}
@@ -822,7 +982,7 @@ export function EigenmodeSpectrumCard({
               ? "No eigenmodes loaded for the active source."
               : undefined
           }
-          height={230}
+          height={effectiveView === "bdmm" || effectiveView === "fem_bdmm" ? 310 : 230}
           onPointSelect={handlePointSelect}
           optionBuilder={optionBuilder}
         />
@@ -889,7 +1049,8 @@ export function EigenmodeSpectrumCard({
                   : ""}
               </span>
               <span style={{ color: "var(--fm-text-muted)" }}>
-                Click any spectral line to inspect its 3D/2D eigenmode
+                {hasBdmm ? "Select a point to inspect its mode metadata. Spatial profiles are available in Python."
+                  : "Click any spectral line to inspect its 3D/2D eigenmode"}
               </span>
             </div>
           );

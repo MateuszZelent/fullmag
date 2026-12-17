@@ -75,6 +75,42 @@ export const PLATFORM_MICROLAB_POOL_CONTROL_PATH = openApiV2Path(
   "/v2/platform/microlab/pools/{pool_id}/control",
 );
 
+export const PLATFORM_MICROLAB_REMOTE_ENGINE_CATALOG_PATH = openApiV2Path(
+  "/v2/platform/microlab/remote-engine/catalog",
+);
+
+export const PLATFORM_MICROLAB_REMOTE_ENGINE_STATE_PATH = openApiV2Path(
+  "/v2/platform/microlab/remote-engine/state",
+);
+
+export const PLATFORM_MICROLAB_REMOTE_ENGINE_POLICY_PATH = openApiV2Path(
+  "/v2/platform/microlab/remote-engine/policy",
+);
+
+export const PLATFORM_MICROLAB_REMOTE_ENGINE_RESERVATIONS_PATH = openApiV2Path(
+  "/v2/platform/microlab/remote-engine/reservations",
+);
+
+export const PLATFORM_MICROLAB_REMOTE_ENGINE_RESERVATION_CONTROL_PATH = openApiV2Path(
+  "/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
+);
+
+export const PLATFORM_MICROLAB_REMOTE_ENGINE_PLAN_PATH = openApiV2Path(
+  "/v2/platform/microlab/remote-engine/plan",
+);
+
+export const PLATFORM_MICROLAB_REMOTE_ENGINE_RUNS_PATH = openApiV2Path(
+  "/v2/platform/microlab/remote-engine/runs",
+);
+
+export const PLATFORM_MICROLAB_REMOTE_ENGINE_RUN_DETAIL_PATH = openApiV2Path(
+  "/v2/platform/microlab/remote-engine/runs/{run_id}",
+);
+
+export const PLATFORM_MICROLAB_REMOTE_ENGINE_RUN_CONTROL_PATH = openApiV2Path(
+  "/v2/platform/microlab/remote-engine/runs/{run_id}/control",
+);
+
 export const PLATFORM_OPENAPI_PATH = openApiV2Path(
   "/v2/platform/openapi.json",
 );
@@ -185,6 +221,10 @@ export const ANALYSIS_RESULT_PROJECTION_PATH = openApiV2Path(
 
 export const ANALYSIS_OBJECT_TOPOLOGICAL_CHARGE_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/extensions/objects/{object_id}/topological-charge",
+);
+
+export const ANALYSIS_MFM_LIFT_SCAN_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/extensions/mfm-lift-scan",
 );
 
 export const ANALYSIS_FREQUENCY_DOMAIN_MANIFEST_V1_PATH = openApiV2Path(

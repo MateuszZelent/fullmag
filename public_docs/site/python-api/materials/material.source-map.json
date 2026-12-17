@@ -1,8 +1,8 @@
 {
   "document": {
     "path": "public_docs/site/python-api/materials/material.md",
-    "reviewed_revision": "fc0e4e97cd4a7d09a47068096b7ec81972d8bffd",
-    "reviewed_at": "2026-12-04"
+    "reviewed_revision": "19446343fca8be8ed3a5144fbb5f24b2c0e4df53",
+    "reviewed_at": "2026-12-16"
   },
   "backend_matrix": [
     {
@@ -105,12 +105,12 @@
       },
       {
         "python": "Material.anisU",
-        "type": "tuple or None",
+        "type": "tuple or MaterialParameterField or None",
         "default": "None",
         "si_unit": "$1$",
-        "validation": "typed when supplied",
-        "meaning": "uniaxial axes",
-        "backend_support": "FEM/FDM CPU/GPU: IR; resolver-specific",
+        "validation": "finite 3-tuple or 3-component vector field (`surface_normal`, `vector_function`, `sampled`)",
+        "meaning": "uniaxial easy axis (uniform or curvilinear)",
+        "backend_support": "FEM/FDM CPU/GPU (FP64); FDM GPU FP32 scalar/uniform only",
         "problem_ir": "anisotropy_axis"
       },
       {
@@ -184,6 +184,36 @@
         "problem_ir": "bulk_dmi"
       },
       {
+        "python": "Material.A_perp",
+        "type": "float or MaterialParameterField or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{J\\,m^{-1}}$",
+        "validation": "finite and non-negative scalar or typed scalar field when supplied",
+        "meaning": "out-of-plane vdW exchange stiffness (`None` selects isotropic $A_\\perp = A$)",
+        "backend_support": "FEM/FDM CPU/GPU (FP64); FDM GPU FP32 isotropic only",
+        "problem_ir": "exchange_stiffness_perp"
+      },
+      {
+        "python": "Material.Tc",
+        "type": "float or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{K}$",
+        "validation": "strictly positive when supplied",
+        "meaning": "uniform Curie temperature for thermodynamic scaling and LLB dynamics",
+        "backend_support": "FEM/FDM CPU/GPU (FP64)",
+        "problem_ir": "curie_temperature"
+      },
+      {
+        "python": "Material.Tc_field",
+        "type": "float or MaterialParameterField or list[float] or None",
+        "default": "None",
+        "si_unit": "$\\mathrm{K}$",
+        "validation": "strictly positive scalar, typed scalar field, or positive numeric sequence when supplied",
+        "meaning": "spatially varying Curie temperature field",
+        "backend_support": "FEM/FDM CPU/GPU (FP64)",
+        "problem_ir": "curie_temperature_field"
+      },
+      {
         "python": "Material.Ms_field",
         "type": "list[float] | None",
         "default": "None",
@@ -202,6 +232,16 @@
         "meaning": "spatial exchange field",
         "backend_support": "FEM/FDM CPU/GPU: IR; resolver-specific",
         "problem_ir": "a_field"
+      },
+      {
+        "python": "Material.A_perp_field",
+        "type": "list[float] | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{J\\,m^{-1}}$",
+        "validation": "finite non-negative numeric sequence when supplied",
+        "meaning": "spatial out-of-plane vdW exchange stiffness field",
+        "backend_support": "FEM/FDM CPU/GPU (FP64)",
+        "problem_ir": "a_perp_field"
       },
       {
         "python": "Material.alpha_field",

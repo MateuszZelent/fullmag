@@ -3,10 +3,16 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
+from unittest.mock import patch
+import zipfile
+
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +69,15 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
                 content = (ROOT / name).read_bytes()
                 (root / name).write_bytes(content)
                 manifest["files_sha256"][name] = hashlib.sha256(content).hexdigest()
+            importer = "fullmag/importers/mx3/cli.py"
+            target = root / "python/site-packages" / importer
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"importer")
+            wheel = root / "python/fullmag-0.1.0-py3-none-any.whl"
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr(importer, target.read_bytes())
+            for path in (target, wheel):
+                manifest["files_sha256"][path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
             manifest_path.write_text(json.dumps(manifest))
             subprocess.run([*command, "linux-x86_64"], check=True, capture_output=True)
             # An internally consistent inventory can still omit the attribution.
@@ -82,6 +97,29 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
             binary.unlink()
             self.assertNotEqual(subprocess.run([*command, "linux-x86_64"], capture_output=True).returncode, 0)
 
+    def test_desktop_rejects_the_developer_bridge_in_either_python_copy(self) -> None:
+        verify = runpy.run_path(str(ROOT / "scripts/ci/verify_release_bundle.py"))["verify_desktop_importer"]
+        importer = "fullmag/importers/mx3/cli.py"
+        bridge = "fullmag/importers/mx3/valid_bridge.py"
+        for section in ("site", "wheel", "neither"):
+            with self.subTest(section=section), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                python = root / "python"
+                site = python / "site-packages"
+                (site / importer).parent.mkdir(parents=True)
+                (site / importer).write_bytes(b"importer")
+                if section == "site":
+                    (site / bridge).write_bytes(b"developer")
+                with zipfile.ZipFile(python / "fullmag-0.1-py3-none-any.whl", "w") as wheel:
+                    wheel.writestr(importer, b"importer")
+                    if section == "wheel":
+                        wheel.writestr(bridge, b"developer")
+                if section == "neither":
+                    verify(root)
+                else:
+                    with self.assertRaisesRegex(ValueError, "valid_bridge"):
+                        verify(root)
+
     def test_workflow_defines_required_inputs(self) -> None:
         content = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("version_prefix:", content)
@@ -91,9 +129,9 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
     def test_workflow_has_linux_and_windows_matrix_jobs(self) -> None:
         content = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("build-linux:", content)
-        self.assertIn("runs-on: ubuntu-latest", content)
+        self.assertEqual(yaml.safe_load(content)["jobs"]["build-linux"]["runs-on"], "ubuntu-22.04")
         self.assertIn("build-windows:", content)
-        self.assertIn("runs-on: windows-latest", content)
+        self.assertEqual(yaml.safe_load(content)["jobs"]["build-windows"]["runs-on"], "windows-2022")
         self.assertIn("publish-release:", content)
 
     def test_workflow_builds_the_complete_runtime_and_static_frontend(self) -> None:
@@ -103,6 +141,135 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn(".fullmag/local/web/index.html", content)
         self.assertIn("fullmag-api.exe", content)
         self.assertIn("libdbus-1-dev", content)
+
+    def test_builds_pin_the_desktop_platform_and_include_private_python(self) -> None:
+        jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        self.assertEqual(jobs["build-linux"]["runs-on"], "ubuntu-22.04")
+        for job in ("build-linux", "build-windows"):
+            with self.subTest(job=job):
+                commands = "\n".join(step.get("run", "") for step in jobs[job]["steps"])
+                self.assertLess(commands.index("stage_release_python.py"), commands.index("files_sha256"))
+                self.assertEqual(commands.count("stage_release_python.py"), 1)
+                wheel = next(step for step in jobs[job]["steps"] if step.get("name") == "Build Python wheel package")
+                self.assertEqual(wheel["env"]["FULLMAG_DESKTOP_WHEEL"], "1")
+
+    def test_release_uses_only_hashed_desktop_wheels(self) -> None:
+        stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_python.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "python").mkdir()
+            wheel = root / "fullmag-0.1.0-py3-none-any.whl"
+            wheel.write_bytes(b"first-party wheel")
+
+            def inspect_install(args, *, check):
+                self.assertTrue(check)
+                self.assertIn("--require-hashes", args)
+                self.assertIn("--only-binary=:all:", args)
+                self.assertNotIn("--no-deps", args)
+                self.assertEqual(Path(args[args.index("--target") + 1]), root / "python/site-packages")
+                locked = Path(args[args.index("-r") + 1]).read_text(encoding="utf-8")
+                for name in ("numpy", "h5py", "zarr"):
+                    self.assertRegex(locked, rf"(?m)^{name}==[\d.]+ --hash=sha256:[0-9a-f]{{64}}")
+                digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+                self.assertIn(f"{wheel.as_uri()} --hash=sha256:{digest}", locked)
+
+            with patch.object(subprocess, "run", side_effect=inspect_install) as install:
+                stage["install_packages"](root, wheel)
+                install.assert_called_once()
+            self.assertEqual((root / "python" / wheel.name).read_bytes(), wheel.read_bytes())
+
+    def test_native_python_resolves_meshing_with_pinned_wheels(self) -> None:
+        stage = runpy.run_path(str(ROOT / "scripts/ci/stage_release_python.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "python").mkdir()
+            wheel = root / "fullmag-0.1.0-py3-none-any.whl"
+            wheel.write_bytes(b"first-party wheel")
+
+            def inspect_install(args, *, check):
+                self.assertTrue(check)
+                self.assertIn("--require-hashes", args)
+                locked = Path(args[args.index("-r") + 1]).read_text(encoding="utf-8")
+                self.assertIn(f"fullmag[meshing] @ {wheel.as_uri()} --hash=", locked)
+                self.assertIn("--ignore-installed", args)
+                prefix = Path(args[args.index("--prefix") + 1])
+                site = Path(sysconfig.get_path("purelib", vars={"base": str(prefix)}))
+                site.relative_to(prefix)
+                site.mkdir(parents=True)
+                (site / "gmsh.py").write_text("binding")
+                (prefix / "lib").mkdir(exist_ok=True)
+                (prefix / "lib" / library).write_bytes(b"native")
+                (prefix / "lib/gmsh.dll.lib").write_bytes(b"unused import library")
+                notices = prefix / "share/doc/gmsh"
+                notices.mkdir(parents=True)
+                (notices / "LICENSE.txt").write_text("notice")
+                for name in ("gmsh", "manifold3d", "meshio", "scipy", "trimesh", "numpy"):
+                    line = next(line for line in locked.splitlines() if line.startswith(name + "=="))
+                    count = 1 if name in {"meshio", "trimesh"} else 2
+                    self.assertRegex(line, rf"^{name}==[\d.]+( --hash=sha256:[0-9a-f]{{64}}){{{count}}}$")
+
+            library = "gmsh-4.15.dll" if sys.platform == "win32" else "libgmsh.so.4.15"
+            (root / "python/site-packages").mkdir()
+            with patch.object(subprocess, "run", side_effect=inspect_install) as install:
+                stage["install_packages"](root, wheel, native=True)
+                install.assert_called_once()
+            self.assertEqual((root / "python/site-packages/gmsh.py").read_text(), "binding")
+            self.assertEqual((root / "python/lib" / library).read_bytes(), b"native")
+            self.assertEqual((root / "licenses/Gmsh.txt").read_text(), "notice")
+            self.assertFalse((root / "python/lib/gmsh.dll.lib").exists())
+
+    def test_release_registers_only_the_shipped_cpu_engine(self) -> None:
+        stage = ROOT / "scripts/ci/stage_release_runtime.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            cli = root / "bin" / ("fullmag.exe" if sys.platform == "win32" else "fullmag")
+            command = [sys.executable, "-B", str(stage), str(root), "v1.2.3"]
+            missing = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("Missing packaged Fullmag CLI", missing.stderr)
+            cli.write_bytes(b"cli")
+            subprocess.run(command, check=True)
+            example = "examples/fdm_cpu_relax_smoke.py"
+            self.assertEqual((root / example).read_bytes(), (ROOT / example).read_bytes())
+            guide = (root / "readme.md").read_text(encoding="utf-8")
+            self.assertIn("fullmag-ui.exe", guide)
+            self.assertIn("FDM", guide)
+            self.assertNotIn("fullmagvalid", guide.lower())
+            manifest = root / "runtimes/cpu-reference/manifest.json"
+            pack = json.loads(manifest.read_text())
+            self.assertEqual((pack["family"], pack["version"]), ("cpu-reference", "v1.2.3"))
+            self.assertEqual((manifest.parent / pack["worker"]).resolve(strict=True), cli)
+            self.assertEqual(pack["engines"], [{
+                "backend": "fdm", "device": "cpu", "mode": "strict",
+                "precision": "double", "public": True, "stability": "production",
+            }])
+
+    def test_every_archive_job_checks_the_tauri_worker_exit_before_packaging(self) -> None:
+        jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        for job in ("build-linux", "build-windows"):
+            with self.subTest(job=job):
+                steps = jobs[job]["steps"]
+                checks = [step for step in steps if "cargo test" in step.get("run", "")
+                          and "-p fullmag-desktop --bin fullmag-ui" in step["run"]]
+                self.assertEqual(len(checks), 1)
+                self.assertNotIn("if", checks[0])
+                self.assertIn("script_mode_worker_exit", checks[0]["run"].split())
+                stage = next(s for s in steps if "stage_release_runtime.py" in s.get("run", ""))
+                self.assertLess(steps.index(checks[0]), steps.index(stage))
+
+    def test_both_release_jobs_smoke_the_packaged_cpu_solver_before_upload(self) -> None:
+        jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        for job in ("build-linux", "build-windows"):
+            with self.subTest(job=job):
+                steps = jobs[job]["steps"]
+                commands = "\n".join(step.get("run", "") for step in steps)
+                self.assertIn("stage_release_runtime.py", commands)
+                self.assertIn("smoke_release_solver.py", commands)
+                self.assertLess(commands.index("stage_release_runtime.py"), commands.index("files_sha256"))
+                self.assertLess(commands.index("verify_release_bundle.py"), commands.index("smoke_release_solver.py"))
+                self.assertGreater(commands.rindex("verify_release_bundle.py"), commands.index("smoke_release_solver.py"))
+                self.assertTrue(steps[-1]["uses"].startswith("actions/upload-artifact@"))
 
     def test_workflow_rejects_unsafe_release_inputs(self) -> None:
         content = RELEASE_WORKFLOW.read_text(encoding="utf-8")
@@ -203,6 +370,19 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertLess(gate_idx, verify_script_idx)
         self.assertLess(verify_script_idx, bind_tag_idx)
         self.assertLess(bind_tag_idx, gh_release_idx)
+
+    def test_public_release_contains_only_user_packages_and_their_checksums(self) -> None:
+        steps = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["publish-release"]["steps"]
+        publish = next(step for step in steps if step.get("name") == "Create GitHub Release")
+        base = "release-artifacts/fullmag-${{ needs.prepare-release.outputs.tag_name }}"
+        self.assertEqual(publish["with"]["files"].splitlines(), [
+            f"{base}-linux-x86_64.tar.gz",
+            f"{base}-windows-x86_64.zip",
+            "release-artifacts/SHA256SUMS",
+        ])
+        gate = next(step for step in steps if step.get("name") == "Verify FullMagValid Release Gate")
+        self.assertNotIn(">> SHA256SUMS", gate["run"])
+        self.assertNotIn("release-artifacts/release-qualification-", gate["run"])
 
     def test_version_tag_computation_format(self) -> None:
         prefix = "0.1.0"

@@ -3,11 +3,15 @@
 import {
   AlertTriangle,
   ArrowUpRight,
+  Boxes,
   Check,
   ChevronRight,
   Copy,
   FileCheck2,
   FolderDown,
+  Laptop,
+  Layers,
+  Monitor,
   RefreshCw,
   RotateCcw,
   Square,
@@ -18,7 +22,7 @@ import { useEffect, useState } from "react";
 import type { MicroLabLogReply } from "@/kernel/api/apiTypes";
 import type { MicroLabQueue, MicroLabQueueSnapshot } from "@/kernel/resources/microLabQueue";
 import type { MicroLabInspectTab } from "@/kernel/resources/useMicroLabSession";
-import { Badge, type BadgeProps } from "@/shared/ui/Badge";
+import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 import { TooltipProvider } from "@/shared/ui/Tooltip";
@@ -39,20 +43,29 @@ export interface MicroLabWorkloadInspectorProps {
   readonly onRequestCancel: (workload: Workload) => void;
 }
 
-function statusBadgeVariant(workload: Workload): NonNullable<BadgeProps["variant"]> {
-  if (workload.isFailure) return "danger";
+const KIND_ICONS = {
+  Remote: Laptop,
+  WebUI: Monitor,
+  Headless: Layers,
+  "With UI": Boxes,
+} as const;
+
+type InspectorStateTone = "ok" | "info" | "warn" | "err";
+
+function statePillTone(workload: Workload): InspectorStateTone | undefined {
+  if (workload.isFailure) return "err";
   switch (workload.phase) {
     case "Running":
     case "Finishing":
-      return "success";
+      return "ok";
     case "Queued":
     case "Starting":
-      return "accent";
+      return "info";
     case "Paused":
     case "Other":
-      return "warning";
+      return "warn";
     case "Ended":
-      return workload.isCompleted ? "secondary" : "default";
+      return undefined;
   }
 }
 
@@ -232,7 +245,9 @@ export function MicroLabWorkloadInspector({
     }
   }
 
+  const KindIcon = KIND_ICONS[workload.kind];
   const domainAttr = workload.kind === "Headless" ? "study" : "visualization";
+  const pillTone = statePillTone(workload);
   const statusText =
     workload.phase === "Ended" || workload.phase === "Other"
       ? workload.status
@@ -319,20 +334,25 @@ export function MicroLabWorkloadInspector({
 
             {/* Slot 2 — Identity & Semantic Status Pill */}
             <div className="fm-inspector__identity" data-slot="inspector-identity">
+              <span aria-hidden="true" className="fm-inspector__identity-icon">
+                <KindIcon size={15} />
+              </span>
               <div className="fm-inspector__identity-copy">
-                <h2 className="fm-inspector__title">{workload.name}</h2>
+                <h2 className="fm-inspector__title" title={workload.name}>
+                  {workload.name}
+                </h2>
                 <div className="fm-inspector__subtitle">
-                  <span>{workload.project}</span>
+                  <span title={workload.project}>{workload.project}</span>
                 </div>
               </div>
-              <Badge
+              <span
                 className="fm-inspector-state-pill"
                 data-slot="inspector-state-pill"
-                variant={statusBadgeVariant(workload)}
+                data-tone={pillTone}
               >
                 <span aria-hidden="true" className="fm-inspector-state-pill__dot" />
                 <span>{statusText}</span>
-              </Badge>
+              </span>
             </div>
 
             {/* Slot 3 — Key Facts Strip */}
@@ -468,7 +488,7 @@ export function MicroLabWorkloadInspector({
                     </div>
                     <div>
                       <dt>Execution mode</dt>
-                      <dd>{workload.kind}</dd>
+                      <dd>{workload.temporaryEngine ? "Compute Engine · temporary scratch" : workload.kind}</dd>
                     </div>
                     {workload.scriptPath && (
                       <div>
@@ -690,7 +710,7 @@ export function MicroLabWorkloadInspector({
               </Button>
             )}
 
-            {onCloneToLauncher && (
+            {onCloneToLauncher && !workload.temporaryEngine && (
               <Button
                 onClick={() => onCloneToLauncher(workload)}
                 size="sm"

@@ -1,0 +1,262 @@
+{
+  "get": {
+    "tags": ["platform"],
+    "operationId": "platform_get_microlab_remote_engine_state",
+    "summary": "Get current Remote Engine stage routing policy, active PCSS reservations, hybrid run ledger, SHA-256 cache stats, and canonical Python snippet",
+    "parameters": [
+      {
+        "name": "x-fullmag-microlab-session",
+        "in": "header",
+        "required": false,
+        "description": "Optional Fullmag MicroLab session handle. When present, enriches auth preflight and scopes reservations/runs to the signed-in user.",
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    ],
+    "responses": {
+      "200": {
+        "description": "Current Hybrid Remote Engine state",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "schema_version",
+                "policy",
+                "reservations",
+                "runs",
+                "cache_stats",
+                "auth_preflight",
+                "canonical_python_snippet"
+              ],
+              "properties": {
+                "schema_version": { "type": "string" },
+                "policy": {
+                  "type": "object",
+                  "required": [
+                    "default_target",
+                    "local_lane",
+                    "transfer_mode",
+                    "stage_kind_routes",
+                    "stage_overrides",
+                    "pcss_defaults"
+                  ],
+                  "properties": {
+                    "default_target": {
+                      "type": "string",
+                      "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+                    },
+                    "local_lane": {
+                      "type": "string",
+                      "enum": ["auto", "fdm_cpu", "fdm_gpu", "fem_cpu", "fem_gpu"]
+                    },
+                    "transfer_mode": {
+                      "type": "string",
+                      "enum": ["smart_sync", "full_mirror", "metadata_only"]
+                    },
+                    "stage_kind_routes": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string",
+                        "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+                      }
+                    },
+                    "stage_override_session_id": { "type": "string", "maxLength": 128 },
+                    "stage_overrides": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string",
+                        "enum": ["local", "pcss_reserved", "pcss_per_compute"]
+                      }
+                    },
+                    "pcss_defaults": {
+                      "type": "object",
+                      "required": [
+                        "partition",
+                        "requested_device",
+                        "num_cpus",
+                        "memory_gb",
+                        "reserved_duration_minutes",
+                        "idle_auto_release_minutes",
+                        "pool_max_workers",
+                        "per_compute_time_limit",
+                        "failure_policy",
+                        "share_reservation_across_projects",
+                        "non_blocking_per_compute"
+                      ],
+                      "properties": {
+                        "project_id": { "type": "integer", "minimum": 1 },
+                        "partition": {
+                          "type": "string",
+                          "enum": ["proxima", "proxima-cpu", "standard"]
+                        },
+                        "requested_device": {
+                          "type": "string",
+                          "enum": ["auto", "gpu", "cpu"]
+                        },
+                        "num_cpus": { "type": "integer", "minimum": 4, "maximum": 128 },
+                        "memory_gb": { "type": "integer", "minimum": 1, "maximum": 1024 },
+                        "reserved_duration_minutes": {
+                          "type": "integer",
+                          "minimum": 30,
+                          "maximum": 10080
+                        },
+                        "idle_auto_release_minutes": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 10080
+                        },
+                        "pool_max_workers": { "type": "integer", "minimum": 1, "maximum": 32 },
+                        "per_compute_time_limit": { "type": "string" },
+                        "failure_policy": {
+                          "type": "string",
+                          "enum": ["continue_independent", "stop_on_first_error"]
+                        },
+                        "share_reservation_across_projects": { "type": "boolean" },
+                        "non_blocking_per_compute": { "type": "boolean" },
+                        "output_directory": { "type": "string" }
+                      }
+                    }
+                  }
+                },
+                "reservations": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "reservation_id",
+                      "name",
+                      "project_id",
+                      "partition",
+                      "requested_device",
+                      "num_cpus",
+                      "memory_gb",
+                      "duration_minutes",
+                      "time_limit",
+                      "idle_auto_release_minutes",
+                      "status",
+                      "cached_assets_count",
+                      "cached_bytes",
+                      "jwt_auto_refresh_ready",
+                      "warnings",
+                      "created_at_ms",
+                      "updated_at_ms"
+                    ],
+                    "properties": {
+                      "reservation_id": { "type": "string", "format": "uuid" },
+                      "task_id": { "type": "integer" },
+                      "name": { "type": "string" },
+                      "project_id": { "type": "integer" },
+                      "attached_workspace_project_id": { "type": "string" },
+                      "partition": {
+                        "type": "string",
+                        "enum": ["proxima", "proxima-cpu", "standard"]
+                      },
+                      "requested_device": {
+                        "type": "string",
+                        "enum": ["auto", "gpu", "cpu"]
+                      },
+                      "resolved_execution": {},
+                      "num_cpus": { "type": "integer" },
+                      "memory_gb": { "type": "integer" },
+                      "duration_minutes": { "type": "integer" },
+                      "time_limit": { "type": "string" },
+                      "idle_auto_release_minutes": { "type": "integer" },
+                      "status": {
+                        "type": "string",
+                        "enum": [
+                          "provisioning",
+                          "ready",
+                          "busy",
+                          "detached",
+                          "releasing",
+                          "released",
+                          "failed"
+                        ]
+                      },
+                      "worker_host_summary": { "type": "string" },
+                      "cached_assets_count": { "type": "integer" },
+                      "cached_bytes": { "type": "integer", "format": "int64" },
+                      "jwt_auto_refresh_ready": { "type": "boolean" },
+                      "warnings": { "type": "array", "items": { "type": "string" } },
+                      "last_error": { "type": "string" },
+                      "created_at_ms": { "type": "integer", "format": "int64" },
+                      "ready_at_ms": { "type": "integer", "format": "int64" },
+                      "expires_at_ms": { "type": "integer", "format": "int64" },
+                      "last_activity_ms": { "type": "integer", "format": "int64" },
+                      "updated_at_ms": { "type": "integer", "format": "int64" }
+                    }
+                  }
+                },
+                "runs": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "run_id",
+                      "name",
+                      "status",
+                      "transfer_mode",
+                      "total_stages",
+                      "completed_stages",
+                      "failed_stages",
+                      "output_directory",
+                      "created_at_ms",
+                      "updated_at_ms"
+                    ],
+                    "properties": {
+                      "run_id": { "type": "string", "format": "uuid" },
+                      "name": { "type": "string" },
+                      "workspace_project_id": { "type": "string" },
+                      "status": {
+                        "type": "string",
+                        "enum": ["planned", "running", "cancelling", "completed", "failed", "cancelled"]
+                      },
+                      "recovery": { "type": "string", "enum": ["resume_or_stop", "confirm_stop"] },
+                      "transfer_mode": {
+                        "type": "string",
+                        "enum": ["smart_sync", "full_mirror", "metadata_only"]
+                      },
+                      "total_stages": { "type": "integer" },
+                      "completed_stages": { "type": "integer" },
+                      "failed_stages": { "type": "integer" },
+                      "output_directory": { "type": "string" },
+                      "created_at_ms": { "type": "integer", "format": "int64" },
+                      "updated_at_ms": { "type": "integer", "format": "int64" },
+                      "ended_at_ms": { "type": "integer", "format": "int64" }
+                    }
+                  }
+                },
+                "cache_stats": {
+                  "type": "object",
+                  "required": ["entries", "total_bytes", "hit_count", "saved_bytes"],
+                  "properties": {
+                    "entries": { "type": "integer" },
+                    "total_bytes": { "type": "integer", "format": "int64" },
+                    "hit_count": { "type": "integer" },
+                    "saved_bytes": { "type": "integer", "format": "int64" }
+                  }
+                },
+                "auth_preflight": {
+                  "type": "object",
+                  "required": ["signed_in", "host_token_saved", "multi_day_safe"],
+                  "properties": {
+                    "signed_in": { "type": "boolean" },
+                    "username": { "type": "string" },
+                    "host_token_saved": { "type": "boolean" },
+                    "jwt_expires_at_ms": { "type": "integer", "format": "int64" },
+                    "multi_day_safe": { "type": "boolean" }
+                  }
+                },
+                "canonical_python_snippet": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "403": {
+        "description": "Local deployment required",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErrorResponse" } } }
+      }
+    }
+  }
+}

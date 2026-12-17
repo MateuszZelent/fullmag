@@ -36,11 +36,7 @@ from fullmag.runtime.script_builder.extractors.extract_physics import (
     _text_number,
     _text_value,
 )
-from fullmag.runtime.script_builder.statement_ir import format_number
-
-
-def _py_number(value: float) -> str:
-    return format_number(value, exact=False, context="numeric literal")
+from fullmag.runtime.script_builder.statement_ir import format_compact_roundtrip
 
 
 def _builder_base_problem(loaded: LoadedProblem) -> Problem:
@@ -156,7 +152,7 @@ def _text_k_path(value: object | None) -> str:
             return ""
         label = str(point.get("label") or "")
         rendered_points.append(
-            f"{label}:{','.join(_py_number(float(component)) for component in k_vector)}"
+            f"{label}:{','.join(format_compact_roundtrip(float(component)) for component in k_vector)}"
         )
     rendered_samples = ",".join(str(int(sample)) for sample in samples)
     options = [f"samples={rendered_samples}"]
@@ -764,7 +760,12 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             "eigen_target_frequency": _text_number(study.target_frequency),
             "eigen_frequency_min": _text_number(study.frequency_min),
             "eigen_frequency_max": _text_number(study.frequency_max),
-            "eigen_operator": study.operator,
+            "eigen_operator": study.method or study.operator,
+            **(
+                {"bdmm_harmonics": study.basis.harmonics,
+                 "bdmm_thickness_modes": study.basis.thickness_modes}
+                if study.basis is not None else {}
+            ),
             "eigen_include_demag": study.include_demag,
             "eigen_equilibrium_source": study.equilibrium_source,
             "eigen_equilibrium_artifact": _text_value(study.equilibrium_artifact),

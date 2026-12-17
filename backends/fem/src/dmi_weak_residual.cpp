@@ -119,7 +119,8 @@ bool dmi_project_lumped_field(
     uint64_t node_count,
     double uniform_ms,
     double *out_h_xyz,
-    std::string &error)
+    std::string &error,
+    bool allow_zero_ms)
 {
     if (residual_xyz == nullptr) {
         error = "DMI weak-residual projection received null residual buffer";
@@ -133,8 +134,10 @@ bool dmi_project_lumped_field(
         error = "DMI weak-residual projection received null output buffer";
         return false;
     }
-    if (!std::isfinite(uniform_ms) || uniform_ms <= 0.0) {
-        error = "DMI weak-residual projection requires positive uniform Ms";
+    if (!std::isfinite(uniform_ms) || (allow_zero_ms ? uniform_ms < 0.0 : uniform_ms <= 0.0)) {
+        error = allow_zero_ms
+            ? "DMI weak-residual projection requires non-negative uniform Ms"
+            : "DMI weak-residual projection requires positive uniform Ms";
         return false;
     }
 
@@ -148,9 +151,17 @@ bool dmi_project_lumped_field(
             out_h_xyz[base + 2] = 0.0;
             continue;
         }
-        if (!std::isfinite(ms) || ms <= 0.0) {
-            error = "DMI weak-residual projection requires positive nodal Ms";
+        if (!std::isfinite(ms) || (allow_zero_ms ? ms < 0.0 : ms <= 0.0)) {
+            error = allow_zero_ms
+                ? "DMI weak-residual projection requires non-negative nodal Ms"
+                : "DMI weak-residual projection requires positive nodal Ms";
             return false;
+        }
+        if (ms == 0.0) {
+            out_h_xyz[base + 0] = 0.0;
+            out_h_xyz[base + 1] = 0.0;
+            out_h_xyz[base + 2] = 0.0;
+            continue;
         }
         const double inv_projection_mass = -1.0 / (kMu0 * ms * mass + kTiny);
         out_h_xyz[base + 0] = residual_xyz[base + 0] * inv_projection_mass;

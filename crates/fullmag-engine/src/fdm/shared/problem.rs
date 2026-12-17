@@ -9,6 +9,9 @@ use crate::{
     Vector3,
 };
 use crate::fdm::shared::terms::{FieldTime, SlonczewskiTimeExpression, TimeEvaluationSide};
+use crate::fdm::shared::types::{
+    LlbConfig, ProjectionPolicy, VdwExchangeConfig, VdwExchangeMonotonicity,
+};
 use sha2::Digest;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -111,6 +114,15 @@ pub struct ExchangeLlgProblem {
     /// Resolved static external H_ext profile [A/m], kept separate from the
     /// legacy Oersted/antenna per-node buffer for observable provenance.
     pub static_external_field: Option<Vec<Vector3>>,
+    /// Allow `Ms_i == 0.0` on active paramagnetic cells (Task 4, physics note 1070).
+    /// When true, `Ms_i == 0.0` active cells yield exact `H_eff = 0`, `dm/dt = 0`, zero NaN/Inf.
+    pub allow_zero_ms: bool,
+    /// Optional 18-neighbor conservative curvilinear vdW anisotropic exchange tensor
+    /// (`eq-vdw-fdm-18neighbor-stencil`, physics note 1070).
+    pub vdw_exchange: Option<std::sync::Arc<VdwExchangeConfig>>,
+    /// Optional singularity-free Brillouin-Landau LLB dynamics in R^3
+    /// (`eq-vdw-llb-pde-decomposition`, physics note 1070).
+    pub llb: Option<std::sync::Arc<LlbConfig>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +235,9 @@ impl ExchangeLlgProblem {
             next_mechanical_event_s: None,
             slonczewski_time_expression: None,
             static_external_field: None,
+            allow_zero_ms: false,
+            vdw_exchange: None,
+            llb: None,
         })
     }
 
@@ -874,41 +889,58 @@ impl ExchangeLlgProblem {
         bufs.begin_adaptive_step();
         self.set_thermal_dt_for_attempt(dt);
 
-        let result = run_in_rayon_worker(|| match endpoint_policy {
-            StepEndpointPolicy::HardPhysicalEndpoint => match self.dynamics.integrator {
-                TimeIntegrator::RK45 if self.soa_fast_path_supported() => {
-                    self.rk45_step_soa_buf_at_hard_endpoint(state, dt, ws, bufs, evaluation)
+        let result = run_in_rayon_worker(|| {
+            if self.llb.is_some() {
+                if endpoint_policy != StepEndpointPolicy::Ordinary {
+                    return Err(EngineError::with_code(
+                        EngineErrorCode::CapabilityUnavailable,
+                        "hard-endpoint subminimum stepping is unavailable under LLB dynamics",
+                    ));
                 }
-                TimeIntegrator::RK45 => {
-                    self.rk45_step_buf_at_hard_endpoint(state, dt, ws, bufs, evaluation)
+                if self.dynamics.integrator != TimeIntegrator::Heun {
+                    return Err(EngineError::with_code(
+                        EngineErrorCode::CapabilityUnavailable,
+                        "LLB dynamics requires TimeIntegrator::Heun",
+                    ));
                 }
-                _ => Err(EngineError::with_code(
-                    EngineErrorCode::CapabilityUnavailable,
-                    "hard-endpoint subminimum stepping requires adaptive RK45",
-                )),
-            },
-            StepEndpointPolicy::Ordinary => match self.dynamics.integrator {
-                TimeIntegrator::Heun if self.soa_fast_path_supported() => {
-                    self.heun_step_soa_buf(state, dt, ws, bufs, evaluation)
-                }
-                TimeIntegrator::Heun => self.heun_step_buf(state, dt, ws, bufs, evaluation),
-                TimeIntegrator::RK4 if self.soa_fast_path_supported() => {
-                    self.rk4_step_soa_buf(state, dt, ws, bufs, evaluation)
-                }
-                TimeIntegrator::RK4 => self.rk4_step_buf(state, dt, ws, bufs, evaluation),
-                TimeIntegrator::RK23 if self.soa_fast_path_supported() => {
-                    self.rk23_step_soa_buf(state, dt, ws, bufs, evaluation)
-                }
-                TimeIntegrator::RK23 => self.rk23_step_buf(state, dt, ws, bufs, evaluation),
-                TimeIntegrator::RK45 if self.soa_fast_path_supported() => {
-                    self.rk45_step_soa_buf(state, dt, ws, bufs, evaluation)
-                }
-                TimeIntegrator::RK45 => self.rk45_step_buf(state, dt, ws, bufs, evaluation),
-                TimeIntegrator::ABM3 if self.soa_fast_path_supported() => {
-                    self.abm3_step_soa_buf(state, dt, ws, bufs, evaluation)
-                }
-                TimeIntegrator::ABM3 => self.abm3_step_buf(state, dt, ws, bufs, evaluation),
-            },
+                return self.llb_heun_step_buf(state, dt, ws, bufs, evaluation);
+            }
+            match endpoint_policy {
+                StepEndpointPolicy::HardPhysicalEndpoint => match self.dynamics.integrator {
+                    TimeIntegrator::RK45 if self.soa_fast_path_supported() => {
+                        self.rk45_step_soa_buf_at_hard_endpoint(state, dt, ws, bufs, evaluation)
+                    }
+                    TimeIntegrator::RK45 => {
+                        self.rk45_step_buf_at_hard_endpoint(state, dt, ws, bufs, evaluation)
+                    }
+                    _ => Err(EngineError::with_code(
+                        EngineErrorCode::CapabilityUnavailable,
+                        "hard-endpoint subminimum stepping requires adaptive RK45",
+                    )),
+                },
+                StepEndpointPolicy::Ordinary => match self.dynamics.integrator {
+                    TimeIntegrator::Heun if self.soa_fast_path_supported() => {
+                        self.heun_step_soa_buf(state, dt, ws, bufs, evaluation)
+                    }
+                    TimeIntegrator::Heun => self.heun_step_buf(state, dt, ws, bufs, evaluation),
+                    TimeIntegrator::RK4 if self.soa_fast_path_supported() => {
+                        self.rk4_step_soa_buf(state, dt, ws, bufs, evaluation)
+                    }
+                    TimeIntegrator::RK4 => self.rk4_step_buf(state, dt, ws, bufs, evaluation),
+                    TimeIntegrator::RK23 if self.soa_fast_path_supported() => {
+                        self.rk23_step_soa_buf(state, dt, ws, bufs, evaluation)
+                    }
+                    TimeIntegrator::RK23 => self.rk23_step_buf(state, dt, ws, bufs, evaluation),
+                    TimeIntegrator::RK45 if self.soa_fast_path_supported() => {
+                        self.rk45_step_soa_buf(state, dt, ws, bufs, evaluation)
+                    }
+                    TimeIntegrator::RK45 => self.rk45_step_buf(state, dt, ws, bufs, evaluation),
+                    TimeIntegrator::ABM3 if self.soa_fast_path_supported() => {
+                        self.abm3_step_soa_buf(state, dt, ws, bufs, evaluation)
+                    }
+                    TimeIntegrator::ABM3 => self.abm3_step_buf(state, dt, ws, bufs, evaluation),
+                },
+            }
         });
         self.clear_thermal_dt_for_attempt();
         if result.is_ok() {
@@ -1052,6 +1084,334 @@ impl ExchangeLlgProblem {
             .unwrap_or(true)
     }
 
+    /// True iff `flat_index` is both geometrically active and carries positive
+    /// saturation magnetization (`Ms_i > 0.0`). Active cells with `Ms_i == 0.0`
+    /// represent paramagnetic regions under thermodynamic Callen-Callen scaling
+    /// and yield zero effective field and zero `dm/dt` without division by zero.
+    #[inline]
+    pub(crate) fn is_magnetic_cell(&self, flat_index: usize) -> bool {
+        self.is_active(flat_index) && self.ms_at(flat_index) > 0.0
+    }
+
+    /// Enable or disable zero-`Ms` paramagnetic cell masking on active cells.
+    /// Call before `with_spatial_fields` when `ms_field` contains `0.0` entries
+    /// on active cells.
+    pub fn with_allow_zero_ms(mut self, allow: bool) -> Self {
+        self.allow_zero_ms = allow;
+        self
+    }
+
+    /// Attach or clear curvilinear 18-neighbor van der Waals anisotropic exchange
+    /// tensor configuration (`eq-vdw-fdm-18neighbor-stencil`, physics note 1070).
+    pub fn with_vdw_exchange(mut self, config: Option<VdwExchangeConfig>) -> Result<Self> {
+        let Some(cfg) = config else {
+            self.vdw_exchange = None;
+            return Ok(self);
+        };
+        let n = self.grid.cell_count();
+        if let Some(a_perp) = cfg.a_perp_scalar {
+            if !a_perp.is_finite() || a_perp < 0.0 {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    "vdw_exchange.a_perp_scalar must be finite and >= 0",
+                ));
+            }
+        }
+        if let Some(ref field) = cfg.a_perp_field {
+            if field.len() != n {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    format!(
+                        "vdw_exchange.a_perp_field length {} does not match grid cell count {n}",
+                        field.len()
+                    ),
+                ));
+            }
+            if field.iter().any(|&v| !v.is_finite() || v < 0.0) {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    "vdw_exchange.a_perp_field contains non-finite or negative values",
+                ));
+            }
+        }
+        let normal_uniform = if let Some(u) = cfg.normal_uniform {
+            if u.iter().any(|c| !c.is_finite()) {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    "vdw_exchange.normal_uniform contains non-finite components",
+                ));
+            }
+            let len = crate::vector::norm(u);
+            if len <= 1.0e-12 {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    "vdw_exchange.normal_uniform has near-zero norm",
+                ));
+            }
+            Some(crate::vector::scale(u, 1.0 / len))
+        } else {
+            None
+        };
+        let normal_field = if let Some(field) = cfg.normal_field {
+            if field.len() != n {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    format!(
+                        "vdw_exchange.normal_field length {} does not match grid cell count {n}",
+                        field.len()
+                    ),
+                ));
+            }
+            let mut normalized = Vec::with_capacity(n);
+            for (index, u) in field.into_iter().enumerate() {
+                if u.iter().any(|c| !c.is_finite()) {
+                    return Err(EngineError::with_code(
+                        EngineErrorCode::InvalidInput,
+                        "vdw_exchange.normal_field contains non-finite components",
+                    ));
+                }
+                let len = crate::vector::norm(u);
+                if len <= 1.0e-12 {
+                    if self.is_active(index) {
+                        return Err(EngineError::with_code(
+                            EngineErrorCode::InvalidInput,
+                            format!(
+                                "vdw_exchange.normal_field has near-zero norm on active cell {index}"
+                            ),
+                        ));
+                    }
+                    normalized.push([0.0, 0.0, 1.0]);
+                } else {
+                    normalized.push(crate::vector::scale(u, 1.0 / len));
+                }
+            }
+            Some(normalized)
+        } else {
+            None
+        };
+        self.vdw_exchange = Some(std::sync::Arc::new(VdwExchangeConfig {
+            a_perp_scalar: cfg.a_perp_scalar,
+            a_perp_field: cfg.a_perp_field,
+            normal_uniform,
+            normal_field,
+        }));
+        Ok(self)
+    }
+
+    /// Attach or clear singularity-free Brillouin-Landau LLB dynamics in R^3.
+    pub fn with_llb(mut self, config: Option<LlbConfig>) -> Result<Self> {
+        let Some(cfg) = config else {
+            self.llb = None;
+            return Ok(self);
+        };
+        if !cfg.temperature_k.is_finite() || cfg.temperature_k < 0.0 {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "llb.temperature_k must be finite and >= 0",
+            ));
+        }
+        if !cfg.spin_s.is_finite() || cfg.spin_s <= 0.0 {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "llb.spin_s must be finite and > 0",
+            ));
+        }
+        if !cfg.lambda_damp.is_finite() || cfg.lambda_damp <= 0.0 {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "llb.lambda_damp must be finite and > 0",
+            ));
+        }
+        if !cfg.mu_at.is_finite() || cfg.mu_at <= 0.0 {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "llb.mu_at must be finite and > 0",
+            ));
+        }
+        if !cfg.curie_temperature_k.is_finite() || cfg.curie_temperature_k <= 0.0 {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "llb.curie_temperature_k must be finite and > 0",
+            ));
+        }
+        if !cfg.m_reg.is_finite() || cfg.m_reg <= 0.0 {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "llb.m_reg must be finite and > 0",
+            ));
+        }
+        if let Some(ref tc_field) = cfg.curie_temperature_field {
+            let n = self.grid.cell_count();
+            if tc_field.len() != n {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InvalidInput,
+                    format!(
+                        "llb.curie_temperature_field length {} does not match grid cell count {n}",
+                        tc_field.len()
+                    ),
+                ));
+            }
+            for (index, &tc) in tc_field.iter().enumerate() {
+                if !tc.is_finite() || tc < 0.0 || (self.is_active(index) && tc <= 0.0) {
+                    return Err(EngineError::with_code(
+                        EngineErrorCode::InvalidInput,
+                        format!(
+                            "llb.curie_temperature_field must be finite and > 0 on active cell {index}"
+                        ),
+                    ));
+                }
+            }
+        }
+        self.dynamics.projection_policy = ProjectionPolicy::Unprojected;
+        self.llb = Some(std::sync::Arc::new(cfg));
+        Ok(self)
+    }
+
+    /// Construct an unprojected R^3 state matching this problem's grid and active mask.
+    /// Active cells preserve arbitrary `|m| >= 0` (including `|m| = 0` at `T >= Tc`).
+    pub fn unprojected_state(&self, mut magnetization: Vec<Vector3>) -> Result<ExchangeLlgState> {
+        if magnetization.len() != self.grid.cell_count() {
+            return Err(EngineError::new(format!(
+                "magnetization length {} does not match grid cell count {}",
+                magnetization.len(),
+                self.grid.cell_count()
+            )));
+        }
+        for (index, m) in magnetization.iter_mut().enumerate() {
+            if !self.is_active(index) {
+                *m = [0.0, 0.0, 0.0];
+            }
+        }
+        ExchangeLlgState::new_unprojected(self.grid, magnetization)
+    }
+
+    /// Explicitly advance one LLB Heun step in R^3.
+    pub fn step_llb(
+        &self,
+        state: &mut ExchangeLlgState,
+        dt: f64,
+        ws: &mut FftWorkspace,
+        bufs: &mut IntegratorBuffers,
+        evaluation: EvaluationRequest,
+    ) -> Result<StepReport> {
+        if self.llb.is_none() {
+            return Err(EngineError::with_code(
+                EngineErrorCode::CapabilityUnavailable,
+                "step_llb requires LlbConfig attached via with_llb",
+            ));
+        }
+        self.step_with_buffers_evaluation_policy(
+            state,
+            dt,
+            ws,
+            bufs,
+            evaluation,
+            StepEndpointPolicy::Ordinary,
+        )
+    }
+
+    #[inline]
+    pub fn vdw_a_perp_at(&self, i: usize) -> f64 {
+        let a_par = self.a_at(i);
+        match self.vdw_exchange.as_deref() {
+            Some(cfg) => cfg
+                .a_perp_field
+                .as_ref()
+                .map(|field| field[i])
+                .or(cfg.a_perp_scalar)
+                .unwrap_or(a_par),
+            None => a_par,
+        }
+    }
+
+    #[inline]
+    pub fn vdw_normal_at(&self, i: usize) -> Vector3 {
+        if let Some(cfg) = self.vdw_exchange.as_deref() {
+            if let Some(ref field) = cfg.normal_field {
+                return field[i];
+            }
+            if let Some(u) = cfg.normal_uniform {
+                return u;
+            }
+        }
+        if let Some(ref field) = self.anisotropy_axis_field {
+            return field[i];
+        }
+        if let Some(u) = self.dmi_interface_normal {
+            return u;
+        }
+        self.anisotropy_axis_at(i)
+    }
+
+    /// Compute local 3x3 symmetric vdW exchange tensor `A_ab = A_par (delta_ab - n_a n_b) + A_perp n_a n_b`.
+    #[inline]
+    pub fn vdw_exchange_tensor_at(&self, i: usize) -> [[f64; 3]; 3] {
+        let a_par = self.a_at(i);
+        let a_perp = self.vdw_a_perp_at(i);
+        let n = self.vdw_normal_at(i);
+        let diff = a_perp - a_par;
+        [
+            [
+                a_par + diff * n[0] * n[0],
+                diff * n[0] * n[1],
+                diff * n[0] * n[2],
+            ],
+            [
+                diff * n[1] * n[0],
+                a_par + diff * n[1] * n[1],
+                diff * n[1] * n[2],
+            ],
+            [
+                diff * n[2] * n[0],
+                diff * n[2] * n[1],
+                a_par + diff * n[2] * n[2],
+            ],
+        ]
+    }
+
+    /// Compute the discrete axial-weight monotonicity diagnostic for the active
+    /// 18-neighbor vdW exchange stencil (`eq-vdw-fdm-18neighbor-stencil`).
+    pub fn vdw_exchange_monotonicity(&self) -> Option<VdwExchangeMonotonicity> {
+        self.vdw_exchange.as_ref()?;
+        let deltas = [self.cell_size.dx, self.cell_size.dy, self.cell_size.dz];
+        let mut min_margin = f64::INFINITY;
+        let mut visited_any = false;
+        for i in 0..self.grid.cell_count() {
+            if !self.is_active(i) {
+                continue;
+            }
+            visited_any = true;
+            let a_ten = self.vdw_exchange_tensor_at(i);
+            for axis in 0..3 {
+                let mut margin = a_ten[axis][axis];
+                for other in 0..3 {
+                    if other != axis {
+                        margin -= a_ten[axis][other].abs() * (deltas[axis] / deltas[other]);
+                    }
+                }
+                if margin < min_margin {
+                    min_margin = margin;
+                }
+            }
+        }
+        let min_axial_margin = if visited_any { min_margin } else { 0.0 };
+        Some(VdwExchangeMonotonicity {
+            min_axial_margin,
+            monotonic_all_nonnegative: min_axial_margin >= -1.0e-18,
+        })
+    }
+
+    #[inline]
+    pub fn llb_tc_at(&self, i: usize) -> f64 {
+        match self.llb.as_deref() {
+            Some(cfg) => cfg
+                .curie_temperature_field
+                .as_ref()
+                .map_or(cfg.curie_temperature_k, |field| field[i]),
+            None => 0.0,
+        }
+    }
+
     /// Read the current thermal step counter.
     pub fn thermal_step(&self) -> u64 {
         self.thermal_step_counter.load(Ordering::Relaxed)
@@ -1124,10 +1484,11 @@ impl ExchangeLlgProblem {
                     "ms_field contains non-finite or negative values".to_string(),
                 ));
             }
-            if field
-                .iter()
-                .enumerate()
-                .any(|(index, &value)| value == 0.0 && self.is_active(index))
+            if !self.allow_zero_ms
+                && field
+                    .iter()
+                    .enumerate()
+                    .any(|(index, &value)| value == 0.0 && self.is_active(index))
             {
                 return Err(EngineError::new(
                     "ms_field contains zero on an active cell".to_string(),
@@ -1520,6 +1881,9 @@ impl Clone for ExchangeLlgProblem {
             next_mechanical_event_s: self.next_mechanical_event_s,
             slonczewski_time_expression: self.slonczewski_time_expression.clone(),
             static_external_field: self.static_external_field.clone(),
+            allow_zero_ms: self.allow_zero_ms,
+            vdw_exchange: self.vdw_exchange.clone(),
+            llb: self.llb.clone(),
         }
     }
 }
@@ -1547,6 +1911,9 @@ impl PartialEq for ExchangeLlgProblem {
             && self.exchange_faces == other.exchange_faces
             && self.regional_field_drives == other.regional_field_drives
             && self.static_external_field == other.static_external_field
+            && self.allow_zero_ms == other.allow_zero_ms
+            && self.vdw_exchange == other.vdw_exchange
+            && self.llb == other.llb
     }
 }
 

@@ -368,6 +368,12 @@ const sessionIdentity = async (page) => {
   };
 };
 
+const selectSessionTab = async (page, session) => {
+  const id = await page.evaluate((value) => CSS.escape(value), session.session_id);
+  const tab = page.locator(`[role="tab"][data-tab-kind="session"][data-session-id="${id}"]`);
+  await tab.click({ timeout });
+};
+
 const activeFemRunIdentity = async (page) => {
   const endpoint = new URL("/v2/sessions/current/status", page.url()).toString();
   const response = await page.request.get(endpoint, { timeout });
@@ -2346,8 +2352,7 @@ const main = async () => {
     if (!new URL(page.url()).pathname.startsWith("/workspace")) throw new Error(`Expected /workspace, got ${page.url()}`);
     const home = page.locator('.fm-home-overlay[data-state="home-overlay"]');
     if (await home.isVisible()) {
-      const returnToWorkspace = page.getByRole("button", { name: "Back to simulation", exact: true });
-      await returnToWorkspace.click();
+      await selectSessionTab(page, await sessionIdentity(page));
       await home.waitFor({ state: "hidden", timeout });
     }
     await page.locator("#fm-main-content.fm-workspace-body").waitFor({ state: "visible", timeout });
@@ -2461,7 +2466,7 @@ const main = async () => {
         if (!dprResponse || dprResponse.status() >= 400) throw new Error("DPR2 workspace navigation failed");
         const dprHome = page.locator('.fm-home-overlay[data-state="home-overlay"]');
         if (await dprHome.isVisible()) {
-          await page.getByRole("button", { name: "Back to simulation", exact: true }).click();
+          await selectSessionTab(page, sessionBefore);
           await dprHome.waitFor({ state: "hidden", timeout });
         }
         await page.locator("#fm-main-content.fm-workspace-body").waitFor({ state: "visible", timeout });
@@ -2556,7 +2561,7 @@ const main = async () => {
     const canvasHandle = await page.locator(".fm-viewport-3d canvas").first().elementHandle();
     if (!canvasHandle) throw new Error("before Home: could not retain the workspace canvas element");
 
-    const start = page.getByRole("button", { name: "Home", exact: true });
+    const start = page.getByRole("tab", { name: "Home", exact: true });
     await start.waitFor({ state: "visible", timeout });
     await start.click();
     await home.waitFor({ state: "visible", timeout });
@@ -2564,9 +2569,7 @@ const main = async () => {
     const homeText = await home.innerText();
     if (!homeText.includes("Simulation open:")) throw new Error("Home did not show the active session label");
 
-    const back = page.getByRole("button", { name: "Back to simulation", exact: true });
-    await back.waitFor({ state: "visible", timeout });
-    await back.click();
+    await selectSessionTab(page, sessionBefore);
     await home.waitFor({ state: "hidden", timeout });
     await page.locator("#fm-main-content.fm-workspace-body").waitFor({ state: "visible", timeout });
     const canvasDomStable = await canvasHandle.evaluate((canvas) => canvas === document.querySelector(".fm-viewport-3d canvas") && document.contains(canvas));

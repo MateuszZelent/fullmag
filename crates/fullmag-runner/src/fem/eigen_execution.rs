@@ -749,6 +749,9 @@ fn bias_field_relax_plan(plan: &FemEigenPlanIR) -> fullmag_ir::FemPlanIR {
         use_consistent_mass: None,
         mtj_interfaces: plan.mtj_interfaces.clone(),
         voronoi_realizations: Vec::new(),
+        exchange_normal_field: None,
+        allow_zero_ms: false,
+        llb: None,
     }
 }
 
@@ -781,7 +784,9 @@ fn validate_planned_execution(
             && resolution.resolved_device == fullmag_ir::ExecutionDevice::Gpu
             && bounded_floquet_gpu
     });
+    let magnetic_only = super::eigen_capability::bdmm_magnetic_only(plan);
     let scope_matches = match resolution_engine {
+        Some(fullmag_ir::FemEigenEngineIR::FloquetCpuSlepc) => magnetic_only,
         Some(fullmag_ir::FemEigenEngineIR::K0PoissonAirboxCpuSchurSlepc) => bounded_k0,
         Some(fullmag_ir::FemEigenEngineIR::FloquetAirboxCpuSchurSlepc) => {
             bounded_floquet || (bounded_k0 && dynamic_resolution_scope)
@@ -799,7 +804,7 @@ fn validate_planned_execution(
             ),
         });
     }
-    if !native_shared_domain_magnetic_assembly_available(plan) {
+    if !magnetic_only && !native_shared_domain_magnetic_assembly_available(plan) {
         let mut error = shared_domain_k0_runtime_unavailable_error();
         if let Some(detail) = native_shared_domain_magnetic_assembly_error(plan) {
             error.message.push_str("; producer validation: ");
@@ -2093,7 +2098,7 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
 
     // Warn about dense O(n³) scaling for large problems (transitional path).
     let active_n = reduction.active_nodes.len();
-    let is_full_2x2 = matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2);
+    let is_full_2x2 = plan.operator.kind.is_fem_full_tangent();
     let effective_dof = if is_full_2x2 { 2 * active_n } else { active_n };
     let use_sparse = effective_dof > SPARSE_EIGEN_THRESHOLD
         && !try_gpu
@@ -2952,7 +2957,7 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
             "surface_anisotropy": plan.spin_wave_bc.surface_anisotropy_ks().is_some(),
         },
         "operator": {
-            "kind": format!("{:?}", plan.operator.kind).to_lowercase(),
+            "kind": plan.operator.kind.fem_diagnostic_name(),
             "include_demag": plan.operator.include_demag,
         },
         "solver_diagnostics": {

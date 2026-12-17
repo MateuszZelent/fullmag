@@ -35,7 +35,8 @@ bool has_local_field_operator(const Context &ctx)
         ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
         ctx.oersted.has_scaled_basis_field ||
         (ctx.tunnel_transport.enabled && ctx.tunnel_transport.oersted_enabled) ||
-        ctx.thermal_brown.temperature > 0.0;
+        ctx.thermal_brown.temperature > 0.0 ||
+        ctx.llb.enabled;
 }
 
 bool has_direct_torque_operator(const Context &ctx)
@@ -274,6 +275,22 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
     if (ctx.thermal_brown.temperature > 0.0 && ctx.thermal_brown.seed == 0) {
         reason = "GPU RK device-resident path requires deterministic thermal seed for device thermal field";
         return plan;
+    }
+    if (ctx.llb.enabled) {
+        if (ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE) {
+            reason = "GPU RK Brillouin-Landau LLB requires FP64 precision";
+            return plan;
+        }
+        if (!ctx.gpu_state.device.materials.tc_uploaded ||
+            ctx.gpu_state.device.materials.tc == nullptr ||
+            ctx.gpu_state.device.materials.ms == nullptr) {
+            reason = "GPU RK Brillouin-Landau LLB requires uploaded device Tc and Ms fields";
+            return plan;
+        }
+        if (ctx.llb.enable_thermal_noise && ctx.llb.thermal_seed == 0) {
+            reason = "GPU RK stochastic LLB requires a non-zero deterministic thermal_seed";
+            return plan;
+        }
     }
     if (ctx.thermal_brown.temperature > 0.0 &&
         ctx.material_fields.runtime.has_value() &&

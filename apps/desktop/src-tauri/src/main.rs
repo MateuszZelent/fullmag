@@ -5,6 +5,7 @@
 mod api_sidecar;
 mod commands;
 mod compute_probe;
+mod desktop_acl;
 mod provenance;
 mod recent_index;
 mod script_run;
@@ -18,7 +19,8 @@ use commands::AppConfig;
 use fullmag_runtime_control::window_bridge::{
     WindowBridgeSessionBootstrap, WINDOW_BRIDGE_BOOTSTRAP_STDIN_ENV,
 };
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use std::sync::Mutex;
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use workspace_commands::WorkspaceHost;
 
 fn read_external_window_bridge_bootstrap(
@@ -106,6 +108,20 @@ fn main() {
                 ))
             })?;
 
+            // FULLMAG_UI_URL can point to an arbitrary host. It must never
+            // opt in to local commands simply by using a loopback address.
+            let owned_ui = sidecar.as_ref().map(|_| parsed_url.clone());
+            if let Some(ui) = &owned_ui {
+                app.add_capability(desktop_acl::workspace_capability(ui))?;
+            }
+            let allow_blank = window_bridge_bootstrap.is_some();
+            let navigation = move |target: &url::Url| {
+                owned_ui.as_ref().is_none_or(|ui| {
+                    (allow_blank && target.as_str() == "about:blank")
+                        || desktop_acl::is_workspace_navigation(ui, target)
+                })
+            };
+
             if let Some(bootstrap) = window_bridge_bootstrap {
                 bootstrap
                     .validate_for_url(parsed_url.as_str())
@@ -115,6 +131,7 @@ fn main() {
                 })?;
                 let window =
                     WebviewWindowBuilder::new(app, "main", WebviewUrl::External(blank_url))
+                        .on_navigation(navigation)
                         .title("Fullmag")
                         .inner_size(1400.0, 900.0)
                         .min_inner_size(800.0, 600.0)
@@ -132,6 +149,7 @@ fn main() {
                 window.navigate(parsed_url)?;
             } else {
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url))
+                    .on_navigation(navigation)
                     .title("Fullmag")
                     .inner_size(1400.0, 900.0)
                     .min_inner_size(800.0, 600.0)
@@ -141,12 +159,12 @@ fn main() {
 
             if let Some(mut sidecar) = sidecar {
                 sidecar.start_runtime_attach();
-                app.manage(sidecar);
+                app.manage(Mutex::new(Some(sidecar)));
             }
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(desktop_acl::with_live_sidecar(tauri::generate_handler![
             commands::open_file_dialog,
             commands::open_project_dialog,
             commands::open_project_archive_dialog,
@@ -186,7 +204,17 @@ fn main() {
             script_run::python_interpreter_set,
             script_save::script_save_new,
             script_save::script_save_and_bind,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running fullmag-ui");
+        ]))
+        .build(tauri::generate_context!())
+        .expect("error while building fullmag-ui")
+        .run(|app, event| {
+            // Tauri may exit the process without dropping managed state. A close
+            // request can still be cancelled, so release our API only on Exit.
+            if let RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<Mutex<Option<ApiSidecar>>>() {
+                    let sidecar = state.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    drop(sidecar);
+                }
+            }
+        });
 }

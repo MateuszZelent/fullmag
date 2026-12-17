@@ -315,6 +315,21 @@
                     "enabled": {
                       "type": "boolean"
                     },
+                    "temporary_engine_protocol": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "temporary_engine_partitions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "proxima",
+                          "proxima-cpu",
+                          "standard"
+                        ]
+                      }
+                    },
                     "partitions": {
                       "type": "array",
                       "items": {
@@ -355,6 +370,7 @@
                             "type": "integer",
                             "minimum": 1
                           },
+                          "temporary_engine": { "type": "boolean" },
                           "mode": {
                             "type": "string",
                             "enum": [

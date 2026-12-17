@@ -104,7 +104,13 @@ For FDM CPU and CUDA solver realization details see {ref}`numerical-methods-perf
 (python-api-meshing-fdm-boundary-correction-discrete-realization)=
 ## Discrete realization
 
-The `volume` correction weights partially occupied cells. The `full` option also changes boundary stencils and demagnetization where supported.
+The `volume` correction (Tier T0+) weights partially occupied cells by sub-cell SDF fill fractions
+$\vartheta_i \in [\vartheta_{\min}, 1]$ and scales interior exchange and curvilinear Bond-Moriya
+interfacial DMI bonds by symmetric face apertures $f_{i\to j} = f_{j\to i}$, enforcing strict
+vacuum face isolation ($f_{i\to\mathrm{vac}} \equiv 0$) across curved primitives (`Sphere`,
+`Ellipsoid`, `Cylinder`, hollow CSG shells, `Cone`, `Torus`, and curved waveguides); see
+{doc}`/physics/curvilinear-geometries`. The `full` option also changes boundary stencils and
+demagnetization where supported.
 
 ## 5. Control Room
 

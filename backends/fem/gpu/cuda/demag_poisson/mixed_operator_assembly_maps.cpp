@@ -358,8 +358,11 @@ bool assemble_mixed_demag_operators_with_row_maps(
             error = "strict FEM GPU demag requires finite positive visual recovery weight for every P1 state node";
             return false;
         }
-        if (magnetic_state_node[node] &&
-            (!std::isfinite(recovery_weight[node]) || recovery_weight[node] <= 0.0)) {
+        const bool recovery_weight_invalid = !std::isfinite(recovery_weight[node]) ||
+            (ctx.material_fields.allow_zero_ms
+                 ? recovery_weight[node] < 0.0
+                 : recovery_weight[node] <= 0.0);
+        if (magnetic_state_node[node] && recovery_weight_invalid) {
             error = "strict FEM GPU demag requires finite positive magnetic recovery weight for every magnetic P1 state node";
             return false;
         }

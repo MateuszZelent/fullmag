@@ -116,6 +116,9 @@ CUDA_DEVICE_PROBE = (
     "rc = rc or driver.cuDeviceGetCount(ctypes.byref(count)); "
     "raise SystemExit(1 if rc != 0 or count.value < 1 else 0)"
 )
+# Cold `--gpus all` container starts under WSL2 / NVIDIA Container Toolkit can
+# exceed 30s during concurrent builds; keep a bounded fail-closed budget.
+DOCKER_GPU_PROBE_TIMEOUT_SECONDS = 120
 REQUIRED_STARTUP_HELPERS = (
     "docker_startup_script.py",
     "fullmag_storage.py",
@@ -381,7 +384,7 @@ def _verify_docker_gpu_access(
             "--label", f"com.docker.compose.project={compose_project}",
             "--label", "com.docker.compose.service=backend-gpu-probe",
             *environment, "--entrypoint", "/usr/local/bin/python3", image_id, "-c", probe,
-            timeout=30,
+            timeout=DOCKER_GPU_PROBE_TIMEOUT_SECONDS,
         )
     except DirectDockerOutcomeUnknown:
         raise

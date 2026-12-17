@@ -68,7 +68,7 @@ impl ApiSidecar {
             &expected_api_instance_id,
             &local_compute_operator_capability,
             web_static_dir.as_deref(),
-        );
+        )?;
         cmd.stdin(Stdio::null())
             .stdout(stdout_file)
             .stderr(stderr_file);
@@ -129,6 +129,10 @@ impl ApiSidecar {
         sidecar.api_instance_id = expected_api_instance_id;
         sidecar.prepared_attach = Some(binding);
         Ok(sidecar)
+    }
+
+    pub(crate) fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     /// Called only after the authoring window has been created.
@@ -208,7 +212,18 @@ fn build_sidecar_api_command(
     expected_api_instance_id: &str,
     local_compute_operator_capability: &str,
     web_static_dir: Option<&std::path::Path>,
-) -> Command {
+) -> Result<Command, String> {
+    // Match WorkspaceHost even when runtime state lives elsewhere (e.g.
+    // LocalAppData vs Roaming on Windows). Resolve before changing child cwd.
+    let database = fullmag_workspace::default_database_path().map_err(|e| e.to_string())?;
+    let database = if database.is_absolute() {
+        database
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(database)
+    };
+    let workspace_dir = database.parent().ok_or("missing workspace directory")?;
     let mut cmd = Command::new(api_exe);
     cmd.current_dir(repo_root)
         .env_remove("FULLMAG_API_INSTANCE_ID")
@@ -224,6 +239,7 @@ fn build_sidecar_api_command(
             local_compute_operator_capability,
         )
         .env("FULLMAG_REPO_ROOT", repo_root)
+        .env("FULLMAG_WORKSPACE_STATE_DIR", workspace_dir)
         .env("FULLMAG_STATE_ROOT", state_root);
 
     if let Some(dir) = web_static_dir {
@@ -238,7 +254,7 @@ fn build_sidecar_api_command(
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
 
-    cmd
+    Ok(cmd)
 }
 
 fn find_api_binary() -> Option<PathBuf> {
@@ -328,7 +344,10 @@ fn packaged_root_marker(root: &std::path::Path) -> bool {
 fn discover_repo_root(api_exe: &std::path::Path) -> PathBuf {
     // The installed executable owns asset discovery, even if a shell still
     // carries a development checkout override.
-    if let Some(root) = fullmag_runtime_control::python_runtime::packaged_windows_root(api_exe) {
+    if let Some(root) = packaged_install_root(api_exe)
+        .filter(|root| root.join("release-manifest.json").is_file())
+        .or_else(|| fullmag_runtime_control::python_runtime::packaged_windows_root(api_exe))
+    {
         return root;
     }
     if let Ok(root) = std::env::var("FULLMAG_REPO_ROOT") {
@@ -351,6 +370,10 @@ fn sidecar_state_root(
             .map_err(|error| error.to_string())?
     {
         return Ok(root);
+    }
+    #[cfg(target_os = "linux")]
+    if repo_root.join("release-manifest.json").is_file() {
+        return fullmag_workspace::state_dir().map_err(|error| error.to_string());
     }
     fullmag_runtime_control::python_runtime::packaged_windows_state_root(repo_root)
         .map(|root| root.unwrap_or_else(|| repo_root.join(".fullmag")))
@@ -389,6 +412,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         assert!(sidecar_state_root(root.path(), Some("relative-state".into())).is_err());
         assert!(!root.path().join(".fullmag/logs").exists());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn portable_linux_install_keeps_mutable_state_outside_the_package() {
+        let install = tempfile::tempdir().unwrap();
+        std::fs::write(install.path().join("release-manifest.json"), "{}").unwrap();
+        assert_eq!(
+            sidecar_state_root(install.path(), None).unwrap(),
+            fullmag_workspace::state_dir().unwrap()
+        );
     }
 
     #[test]
@@ -442,7 +476,13 @@ mod tests {
             expected_uuid,
             "local-op-cap",
             None,
-        );
+        )
+        .unwrap();
+        let database = fullmag_workspace::default_database_path().unwrap();
+        assert!(cmd.get_envs().any(|(key, value)| {
+            key == "FULLMAG_WORKSPACE_STATE_DIR"
+                && value == database.parent().map(std::path::Path::as_os_str)
+        }));
         let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()
             .map(|(k, v)| {

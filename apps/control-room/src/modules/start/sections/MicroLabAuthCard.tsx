@@ -66,7 +66,8 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
   const [tokenDraft, setTokenDraft] = useState("");
   const [touched, setTouched] = useState(false);
   const [revealed, setRevealed] = useState(false);
-  const [rememberOnHost, setRememberOnHost] = useState(canPersistOnHost);
+  const [rememberOverride, setRememberOverride] = useState<boolean | null>(null);
+  const rememberOnHost = rememberOverride ?? device?.preferences?.remember_on_host ?? canPersistOnHost;
 
   const savedOnHost = Boolean(device?.host_token_saved || hostTokenSaved);
   const busy = pending !== null;
@@ -230,7 +231,9 @@ function MicroLabTokenFormInner({ client, compact = false }: MicroLabTokenFormPr
               checked={rememberOnHost}
               disabled={busy}
               id={`${id}-remember`}
-              onChange={(event) => setRememberOnHost(event.target.checked)}
+              onChange={(event) => {
+                setRememberOverride(event.target.checked);
+              }}
             />
             <span>Remember encrypted token on this trusted host</span>
           </label>

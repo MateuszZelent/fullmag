@@ -1,0 +1,502 @@
+{
+  "document": {
+    "path": "public_docs/site/physics/curvilinear-geometries.md",
+    "title": "Curvilinear geometries",
+    "interaction": "curvilinear surface-normal uniaxial/interfacial anisotropy and spatially varying C_nv interfacial DMI",
+    "audited_source_revision": "19446343fca8be8ed3a5144fbb5f24b2c0e4df53"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "implemented",
+      "reason": "Per-cell uniaxial anisotropy_axis_field, 4-tier surface_normal/vector_function planner lowering, vacuum-isolated SDF cut-cell apertures, and conservative Bond-Moriya curvilinear InterfacialDMI (dmi_vector_field) are implemented and verified in Rust unit/planner tests."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "implemented",
+      "reason": "FP64 per-cell uniaxial anisotropy_axis_field, vacuum-isolated T0+ cut-cell exchange, and FP64 CUDA Bond-Moriya curvilinear InterfacialDMI (dmi_bond_moriya.cuh + SoA dmi_d{x,y,z}) are implemented and verified on RTX 4080 SUPER with compute-sanitizer memcheck (0 errors); FP32 curvilinear/non-+z DMI fails closed with spatial_material_requires_fp64."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented",
+      "reason": "P1 nodal uniaxial anisotropy_axis_field, 4-tier surface_normal/vector_function planner lowering, and quadrature-assembled spatially varying d_e(q) in CSR d_ij (order 2 on tet4, order 3 on multilinear prism6/pyramid5/hex8) are implemented and verified on tet4 and 964-node prism6 spherical shells."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "implemented",
+      "reason": "FP64 P1 nodal uniaxial anisotropy_axis_field and quadrature-assembled curvilinear skew-symmetric CSR DMI (zero changes to runtime CUDA SpMV kernels) are implemented and verified for CPU/GPU parity (<1e-12) on RTX 4080 SUPER with compute-sanitizer memcheck (0 errors)."
+    }
+  ],
+  "sources": [
+    {
+      "id": "py-interfacial-dmi",
+      "path": "packages/fullmag-py/src/fullmag/model/energy.py",
+      "symbol": "class InterfacialDMI",
+      "responsibility": "Validate public D and uniform or curvilinear interface_normal inputs and lower InterfacialDMI to canonical ProblemIR.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-material",
+      "path": "packages/fullmag-py/src/fullmag/model/structure.py",
+      "symbol": "class Material",
+      "responsibility": "Own base Ku1, Ku2, anisU (tuple or MaterialParameterField), and material-level DMI parameters.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-fields-surface-normal",
+      "path": "packages/fullmag-py/src/fullmag/fields.py",
+      "symbol": "surface_normal",
+      "responsibility": "Construct geometry-driven surface_normal vector field descriptors with polarity and 4-tier source selection.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-fields-sampled",
+      "path": "packages/fullmag-py/src/fullmag/fields.py",
+      "symbol": "sampled",
+      "responsibility": "Construct 3-component sampled vector parameter assets for spatially varying anisotropy axes and DMI normals.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "py-fields-vector-function",
+      "path": "packages/fullmag-py/src/fullmag/model/field_function.py",
+      "symbol": "vector_function",
+      "responsibility": "Construct 3-component analytic vector_function field_expr.v1 descriptors for anisotropy axes and DMI normals.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "ir-energy-term",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "EnergyTermIR",
+      "responsibility": "Serialize backend-neutral InterfacialDmi terms (interface_normal and interface_normal_field) in ProblemIR.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "ir-material",
+      "path": "crates/fullmag-ir/src/model.rs",
+      "symbol": "MaterialIR",
+      "responsibility": "Represent scalar anisotropy/DMI parameters and optional spatial fields in ProblemIR.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "ir-fdm-material",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "FdmMaterialIR",
+      "responsibility": "Carry resolved per-cell anisotropy_axis_field and dmi_vector_field into FDM execution plans.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "ir-fem-plan",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "FemPlanIR",
+      "responsibility": "Carry resolved P1 nodal anisotropy_axis_field, dind_field, and dmi_normal_field into FEM execution plans.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "ir-boundary-geom",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "BoundaryGeometryIR",
+      "responsibility": "Store sub-cell fill_fraction and vacuum-isolated face_fractions for FDM curved-boundary cut-cell mitigation.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-surface-normal",
+      "path": "crates/fullmag-plan/src/surface_normal.rs",
+      "symbol": "resolve_surface_normal_points",
+      "responsibility": "Execute the 4-tier surface normal pipeline with fail-closed degenerate_normal_field guard.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-curved-sdf",
+      "path": "crates/fullmag-plan/src/surface_normal.rs",
+      "symbol": "build_curved_sdf_for_shape",
+      "responsibility": "Construct analytic signed-distance closures for curved primitives and CSG shells feeding T0+ cut-cell geometry.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-fdm-dmi-normal",
+      "path": "crates/fullmag-plan/src/fdm.rs",
+      "symbol": "fdm_supports_interfacial_dmi_normal",
+      "responsibility": "Distinguish legacy +z uniform normal fast path from Bond-Moriya dmi_vector_field lowering and FP32 fail-closed gating.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-fem-dmi-normal",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "resolve_interfacial_dmi_normal",
+      "responsibility": "Normalize and validate uniform or nodal dmi_normal_field on FEM plans.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-spatial-vector",
+      "path": "crates/fullmag-plan/src/material.rs",
+      "symbol": "resolve_spatial_vector_parameter_for_owners",
+      "responsibility": "Evaluate and unit-normalize per-cell or per-node 3D vector fields for anisotropy_axis and dmi_interface_normal.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "plan-boundary-geom",
+      "path": "crates/fullmag-plan/src/boundary_geometry.rs",
+      "symbol": "compute_boundary_geometry",
+      "responsibility": "Compute sub-cell volume fractions and symmetric vacuum-isolated face apertures from analytic SDFs.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fdm-cpu-dmi",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs",
+      "symbol": "interfacial_dmi_field",
+      "responsibility": "Reference FDM CPU +z stencil and conservative arithmetic-averaged Bond-Moriya curvilinear interfacial DMI.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fdm-gpu-bond-moriya",
+      "path": "backends/fdm/gpu/cuda/interactions/dmi_bond_moriya.cuh",
+      "symbol": "bond_moriya_dmi_residual_fp64",
+      "responsibility": "FP64 CUDA conservative Bond-Moriya curvilinear interfacial DMI device kernel across single-grid, multilayer, EDEN_DMI, and PGBB paths.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fdm-gpu-curvilinear-test",
+      "path": "backends/fdm/tests/curvilinear_dmi_cuda_runtime.cpp",
+      "symbol": "main",
+      "responsibility": "RTX 4080 SUPER runtime test verifying FP64 Bond-Moriya parity, EDEN_DMI, variational derivative, FP32 fail-closed, and compute-sanitizer memcheck (0 errors).",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fdm-cpu-anisotropy",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields/anisotropy.rs",
+      "symbol": "PreparedUniaxialAnisotropy",
+      "responsibility": "Evaluate FDM CPU uniaxial anisotropy with per-cell normalized axis arrays.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fdm-gpu-single-anisotropy",
+      "path": "backends/fdm/gpu/cuda/interactions/demag_fp64.cu",
+      "symbol": "anisotropy_field_fp64_kernel",
+      "responsibility": "Evaluate FP64 CUDA single-grid 3D per-cell SoA uniaxial anisotropy axes anis_u{x,y,z}.",
+      "evidence_status": "implemented_source_contract"
+    },
+    {
+      "id": "fdm-gpu-anisotropy",
+      "path": "backends/fdm/gpu/cuda/interactions/multilayer_anisotropy.cu",
+      "symbol": "multilayer_anisotropy_field_kernel",
+      "responsibility": "Evaluate FP64 CUDA multilayer per-cell SoA uniaxial anisotropy axes anis_u{x,y,z}.",
+      "evidence_status": "implemented_source_contract"
+    },
+    {
+      "id": "fdm-gpu-exchange-t0",
+      "path": "backends/fdm/gpu/cuda/interactions/exchange_t0_fp64.cu",
+      "symbol": "exchange_field_t0_fp64_kernel",
+      "responsibility": "Evaluate FP64 CUDA volume- and face-aperture-weighted cut-cell exchange with vacuum isolation.",
+      "evidence_status": "implemented_source_contract"
+    },
+    {
+      "id": "fem-dmi-weak",
+      "path": "backends/fem/src/dmi_weak_residual.cpp",
+      "symbol": "dmi_accumulate_interfacial_residual",
+      "responsibility": "Assemble direct first variation of interfacial DMI at MFEM element quadrature points.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fem-dmi-normal-setter",
+      "path": "backends/fem/cpu/mfem/interactions/dmi.cpp",
+      "symbol": "set_dmi_interface_normal_field",
+      "responsibility": "Validate, normalize, and store nodal dmi_normal_field with degenerate_normal_field checks and CSR cache invalidation.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fem-cpu-anisotropy",
+      "path": "backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp",
+      "symbol": "compute_uniaxial_anisotropy_field",
+      "responsibility": "Evaluate FEM CPU nodal uniaxial anisotropy field and lumped-mass energy for spatially varying axes.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fem-cpu-dmi",
+      "path": "backends/fem/cpu/mfem/interactions/dmi_interfacial.cpp",
+      "symbol": "compute_interfacial_dmi_field",
+      "responsibility": "Execute P1 CSR SpMV fast path, dmi_normal_field cache fingerprinting, and quadrature fallback on FEM CPU.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fem-surface-normals",
+      "path": "backends/fem/cpu/mfem/interactions/demag_fem_bem_surface.cpp",
+      "symbol": "build_demag_boundary_surface",
+      "responsibility": "Extract oriented geometric outward unit normals on boundary triangles.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "fem-gpu-anisotropy",
+      "path": "backends/fem/gpu/cuda/interactions/anisotropy/anisotropy_kernels.cu",
+      "symbol": "uniaxial_anisotropy_field_energy_blocks_kernel",
+      "responsibility": "Evaluate FP64 CUDA P1 nodal spatially varying uniaxial anisotropy field and block-reduced energy.",
+      "evidence_status": "implemented_source_contract"
+    },
+    {
+      "id": "fem-csr-dmi-builder",
+      "path": "backends/fem/gpu/cuda/interactions/dmi/dmi_csr_operator.cpp",
+      "symbol": "build_gpu_dmi_csr_from_mfem",
+      "responsibility": "Preassemble skew-symmetric CSR DMI edge vectors d_ij with quadrature-level P1 curvilinear d_e(q) interpolation across tet4, prism6, and mixed P1 meshes.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fem-csr-dmi-kernel",
+      "path": "backends/fem/gpu/cuda/interactions/dmi/dmi_csr_kernels.cu",
+      "symbol": "dmi_csr_field_energy_kernel",
+      "responsibility": "Evaluate device CSR DMI residual R_i = sum_j d_ij x m_j, lumped field, and quadratic energy with zero kernel edits for curvilinear CSR.",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "fem-curvilinear-test",
+      "path": "backends/fem/tests/curvilinear_dmi_contract.cpp",
+      "symbol": "make_prism6_spherical_shell",
+      "responsibility": "MFEM CPU + RTX 4080 SUPER GPU contract test verifying validation, variational derivative, 964-node prism6 spherical shell (8*pi*R*h*D), CPU/GPU parity (<1e-12), and compute-sanitizer memcheck (0 errors).",
+      "evidence_status": "verified_gpu_runtime"
+    },
+    {
+      "id": "ui-curvilinear-normal-field",
+      "path": "apps/control-room/src/modules/inspector/inspectors/objects/curvilinearNormalField.ts",
+      "symbol": "function parseCurvilinearVectorField",
+      "responsibility": "Canonical Control Room UI draft parser, serializer, and validator for Uniform, Surface normal, Vector fn, and Sampled curvilinear fields.",
+      "evidence_status": "implemented_source_test"
+    },
+    {
+      "id": "test-fdm-bond-moriya",
+      "path": "scripts/test_curvilinear_geometries_physics_analytics.py",
+      "symbol": "fdm_curvilinear_bond_moriya_field_and_energy",
+      "responsibility": "Reference Python verification suite for SymPy variational identities, Bond-Moriya FDM, FEM CSR, curved-arc BVP, and cylindrical nanotube spin waves.",
+      "evidence_status": "implemented_source_test"
+    }
+  ],
+  "symbols": [
+    {"id": "Omega_m", "latex": "$\\Omega_m$", "meaning": "three-dimensional magnetic domain", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "dOmega_m", "latex": "$\\partial\\Omega_m$", "meaning": "geometric boundary of the magnetic domain", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "Gamma_int", "latex": "$\\Gamma_{\\mathrm{int}}$", "meaning": "curved magnetic interface surface", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "r_vec", "latex": "$\\mathbf r$", "meaning": "position vector in global Cartesian coordinates", "si_unit": "$\\mathrm{m}$"},
+    {"id": "m_vec", "latex": "$\\mathbf m$", "meaning": "reduced unit magnetization vector", "si_unit": "$1$"},
+    {"id": "m_a", "latex": "$m_a$", "meaning": "Cartesian magnetization component ($a\\in\\{x,y,z\\}$)", "si_unit": "$1$"},
+    {"id": "m_cyl", "latex": "$m_\\rho, m_\\varphi, m_z$", "meaning": "magnetization components in cylindrical Darboux basis", "si_unit": "$1$"},
+    {"id": "m_r", "latex": "$m_r$", "meaning": "radial magnetization component in spherical basis", "si_unit": "$1$"},
+    {"id": "v_vec", "latex": "$\\mathbf v$", "meaning": "admissible variation / FEM test function", "si_unit": "$1$"},
+    {"id": "M_s", "latex": "$M_s$", "meaning": "saturation magnetization", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "mu_0", "latex": "$\\mu_0$", "meaning": "vacuum magnetic permeability", "si_unit": "$\\mathrm{N\\,A^{-2}}$"},
+    {"id": "gamma_0", "latex": "$\\gamma_0$", "meaning": "gyromagnetic ratio $\\mu_0\\lvert\\gamma_e\\rvert$", "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"},
+    {"id": "A_ex", "latex": "$A$", "meaning": "Heisenberg exchange stiffness", "si_unit": "$\\mathrm{J\\,m^{-1}}$"},
+    {"id": "K_u1", "latex": "$K_{u1}$", "meaning": "second-order uniaxial anisotropy constant", "si_unit": "$\\mathrm{J\\,m^{-3}}$"},
+    {"id": "K_u2", "latex": "$K_{u2}$", "meaning": "fourth-order uniaxial anisotropy constant", "si_unit": "$\\mathrm{J\\,m^{-3}}$"},
+    {"id": "K_i", "latex": "$K_i$", "meaning": "interfacial surface anisotropy density (iPMA)", "si_unit": "$\\mathrm{J\\,m^{-2}}$"},
+    {"id": "u_vec", "latex": "$\\mathbf u$", "meaning": "local unit uniaxial anisotropy axis", "si_unit": "$1$"},
+    {"id": "n_hat", "latex": "$\\hat{\\mathbf n}$", "meaning": "local unit shell / interfacial DMI symmetry normal", "si_unit": "$1$"},
+    {"id": "n_Gamma", "latex": "$\\hat{\\mathbf n}_\\Gamma$", "meaning": "local outward geometric unit normal on $\\Gamma_{\\mathrm{int}}$", "si_unit": "$1$"},
+    {"id": "nu_vec", "latex": "$\\boldsymbol\\nu$", "meaning": "outward geometric unit normal on $\\partial\\Omega_m$", "si_unit": "$1$"},
+    {"id": "D_dmi", "latex": "$D$", "meaning": "interfacial DMI coefficient ($C_{nv}$)", "si_unit": "$\\mathrm{J\\,m^{-2}}$"},
+    {"id": "d_vec", "latex": "$\\mathbf d$", "meaning": "local interfacial DMI vector $D(\\mathbf r)\\hat{\\mathbf n}(\\mathbf r)$", "si_unit": "$\\mathrm{J\\,m^{-2}}$"},
+    {"id": "w_i", "latex": "$w_{\\mathrm i}$", "meaning": "canonical Lifshitz interfacial DMI energy density (Form A)", "si_unit": "$\\mathrm{J\\,m^{-3}}$"},
+    {"id": "w_i_B", "latex": "$w_{\\mathrm i}^{(B)}$", "meaning": "planar derivative-inside density with Weingarten artifact", "si_unit": "$\\mathrm{J\\,m^{-3}}$"},
+    {"id": "E_ex", "latex": "$E_{\\mathrm{ex}}$", "meaning": "total Heisenberg exchange energy", "si_unit": "$\\mathrm{J}$"},
+    {"id": "E_uni", "latex": "$E_{\\mathrm{uni}}$", "meaning": "total volumetric uniaxial anisotropy energy", "si_unit": "$\\mathrm{J}$"},
+    {"id": "E_ipma", "latex": "$E_{\\mathrm{iPMA}}$", "meaning": "total interfacial surface anisotropy energy", "si_unit": "$\\mathrm{J}$"},
+    {"id": "E_i", "latex": "$E_{\\mathrm i}$", "meaning": "total interfacial DMI energy", "si_unit": "$\\mathrm{J}$"},
+    {"id": "H_uni", "latex": "$\\mathbf H_{\\mathrm{uni}}$", "meaning": "uniaxial anisotropy effective field", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "H_i", "latex": "$\\mathbf H_{\\mathrm i}$", "meaning": "curvilinear interfacial DMI effective field", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "I_ten", "latex": "$I$", "meaning": "three-dimensional identity tensor", "si_unit": "$1$"},
+    {"id": "R_rad", "latex": "$R$", "meaning": "midsurface radius of curvature of sphere or cylinder", "si_unit": "$\\mathrm{m}$"},
+    {"id": "rho_cyl", "latex": "$\\rho$", "meaning": "cylindrical radial coordinate", "si_unit": "$\\mathrm{m}$"},
+    {"id": "phi_az", "latex": "$\\varphi$", "meaning": "cylindrical azimuthal angle", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "z_coord", "latex": "$z$", "meaning": "cylindrical axial coordinate", "si_unit": "$\\mathrm{m}$"},
+    {"id": "e_r", "latex": "$\\hat{\\mathbf e}_r$", "meaning": "spherical radial unit vector", "si_unit": "$1$"},
+    {"id": "e_cyl", "latex": "$\\hat{\\mathbf e}_\\rho, \\hat{\\mathbf e}_\\varphi, \\hat{\\mathbf e}_z$", "meaning": "orthonormal cylindrical Darboux basis vectors", "si_unit": "$1$"},
+    {"id": "h_thick", "latex": "$h$", "meaning": "normal shell thickness", "si_unit": "$\\mathrm{m}$"},
+    {"id": "V_shell", "latex": "$V_{\\mathrm{shell}}$", "meaning": "volume of a hollow spherical shell", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "H_0z", "latex": "$H_{0,z}$", "meaning": "axial external bias magnetic field on nanotube", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "k_z", "latex": "$k_z$", "meaning": "axial spin-wave wavenumber", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "m_az", "latex": "$m_{\\mathrm{az}}$", "meaning": "azimuthal spin-wave mode index", "si_unit": "$1$"},
+    {"id": "omega", "latex": "$\\omega$", "meaning": "spin-wave angular frequency", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "Delta_omega", "latex": "$\\Delta\\omega$", "meaning": "non-reciprocal frequency splitting $\\omega(-m_{\\mathrm{az}})-\\omega(+m_{\\mathrm{az}})$", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "h_stiff", "latex": "$h_\\rho, h_\\varphi$", "meaning": "diagonal Hessian stiffnesses in $(\\hat{\\mathbf e}_\\rho,\\hat{\\mathbf e}_\\varphi)$ basis", "si_unit": "$\\mathrm{J\\,m^{-3}}$"},
+    {"id": "Theta_ang", "latex": "$\\Theta$", "meaning": "local tilt angle of $\\mathbf m$ from $\\hat{\\mathbf e}_\\rho$ on circular arc", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "Phi_0", "latex": "$\\Phi_0$", "meaning": "half-opening angle of circular arc", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "dx_grid", "latex": "$\\Delta x, \\Delta y, \\Delta z$", "meaning": "FDM Cartesian grid spacings", "si_unit": "$\\mathrm{m}$"},
+    {"id": "theta_fill", "latex": "$\\vartheta_i$", "meaning": "FDM cut-cell volume fill fraction in cell $i$", "si_unit": "$1$"},
+    {"id": "theta_min", "latex": "$\\vartheta_{\\min}$", "meaning": "minimum active cut-cell fill fraction floor ($0.05$)", "si_unit": "$1$"},
+    {"id": "f_ij", "latex": "$f_{i\\to j}$", "meaning": "FDM face aperture fraction between cells $i$ and $j$", "si_unit": "$1$"},
+    {"id": "A_face", "latex": "$A_{\\mathrm{face},b}$", "meaning": "full Cartesian cell face area normal to axis $b$", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "e_ij", "latex": "$\\hat{\\mathbf e}_{i\\to j}$", "meaning": "directed Cartesian unit axis vector from cell $i$ to cell $j$", "si_unit": "$1$"},
+    {"id": "N_act", "latex": "$\\mathcal N_{\\mathrm{act}}(i)$", "meaning": "set of active Cartesian neighbor cells of FDM cell $i$", "si_unit": "$1$"},
+    {"id": "d_cell", "latex": "$\\mathbf d_i$", "meaning": "cell-centered interfacial DMI vector $D_i\\hat{\\mathbf n}_i$ in FDM cell $i$", "si_unit": "$\\mathrm{J\\,m^{-2}}$"},
+    {"id": "d_ij_fdm", "latex": "$\\mathbf d_{ij}$", "meaning": "arithmetic face average $\\frac{1}{2}(\\mathbf d_i+\\mathbf d_j)$", "si_unit": "$\\mathrm{J\\,m^{-2}}$"},
+    {"id": "D_bond", "latex": "$\\mathbf D_{i\\to j}$", "meaning": "discrete FDM Bond-Moriya vector on bond $i\\to j$", "si_unit": "$\\mathrm{J}$"},
+    {"id": "V_i", "latex": "$V_i$", "meaning": "effective FDM cell volume $\\vartheta_i\\Delta x\\Delta y\\Delta z$", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "E_i_fdm", "latex": "$E_{\\mathrm i}^{\\mathrm{FDM}}$", "meaning": "discrete total curvilinear FDM interfacial DMI energy", "si_unit": "$\\mathrm{J}$"},
+    {"id": "H_i_fdm", "latex": "$\\mathbf H_{\\mathrm i,i}^{\\mathrm{FDM}}$", "meaning": "discrete curvilinear FDM interfacial DMI field in cell $i$", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "E_m_set", "latex": "$\\mathcal E_m$", "meaning": "set of magnetic volume elements in FEM mesh", "si_unit": "$1$"},
+    {"id": "Q_e", "latex": "$Q_e$", "meaning": "quadrature rule and points on FEM element $e$", "si_unit": "$1$"},
+    {"id": "N_nodes", "latex": "$N$", "meaning": "number of active P1 magnetic nodes in FEM mesh", "si_unit": "$1$"},
+    {"id": "N_nbr", "latex": "$\\mathcal N(i)$", "meaning": "set of CSR neighbor nodes connected to FEM node $i$", "si_unit": "$1$"},
+    {"id": "m_h", "latex": "$\\mathbf m_h$", "meaning": "discrete P1 nodal magnetization field in FEM", "si_unit": "$1$"},
+    {"id": "m_ij", "latex": "$\\mathbf m_i, \\mathbf m_j$", "meaning": "magnetization unit vectors at discrete cells or nodes $i, j$", "si_unit": "$1$"},
+    {"id": "phi_shape", "latex": "$\\tilde{\\phi}_{e,i}$", "meaning": "oriented P1 shape function of node $i$ on FEM element $e$", "si_unit": "$1$"},
+    {"id": "w_q", "latex": "$w_q$", "meaning": "reference quadrature weight at point $q\\in Q_e$", "si_unit": "$1$"},
+    {"id": "J_e", "latex": "$J_e$", "meaning": "geometric mapping Jacobian determinant on FEM element $e$", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "d_elem", "latex": "$\\mathbf d_e$", "meaning": "P1-interpolated element DMI vector $\\sum_a \\tilde{\\phi}_{e,a}(q)\\mathbf d_a$", "si_unit": "$\\mathrm{J\\,m^{-2}}$"},
+    {"id": "d_csr", "latex": "$\\mathbf d_{ij}^{\\mathrm{int}}$", "meaning": "skew-symmetric FEM CSR edge vector for curvilinear iDMI", "si_unit": "$\\mathrm{J}$"},
+    {"id": "R_res", "latex": "$\\mathbf R_i$", "meaning": "nodal or cell energy gradient $\\partial E/\\partial\\mathbf m_i$", "si_unit": "$\\mathrm{J}$"},
+    {"id": "Ms_i", "latex": "$M_{s,i}$", "meaning": "local saturation magnetization at cell or node $i$", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "M_lump", "latex": "$M_i^{\\mathrm{lump}}$", "meaning": "lumped mass-matrix nodal volume at FEM node $i$", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "H_fem_dmi", "latex": "$\\mathbf H_i^{\\mathrm{DMI}}$", "meaning": "nodal lumped-mass FEM DMI effective field", "si_unit": "$\\mathrm{A\\,m^{-1}}$"}
+  ],
+  "equations": [
+    {
+      "id": "eq-pub-curv-3d-exchange",
+      "symbols": ["E_ex", "Omega_m", "A_ex", "r_vec", "m_a"],
+      "sources": ["fdm-gpu-exchange-t0", "test-fdm-bond-moriya"]
+    },
+    {
+      "id": "eq-pub-curv-exchange-darboux-cylinder",
+      "symbols": ["m_a", "m_cyl", "rho_cyl", "phi_az", "z_coord"],
+      "sources": ["test-fdm-bond-moriya"]
+    },
+    {
+      "id": "eq-pub-curv-uniaxial-energy",
+      "symbols": ["E_uni", "Omega_m", "K_u1", "K_u2", "r_vec", "m_vec", "u_vec"],
+      "sources": ["fdm-cpu-anisotropy", "fdm-gpu-single-anisotropy", "fdm-gpu-anisotropy", "fem-cpu-anisotropy", "fem-gpu-anisotropy"]
+    },
+    {
+      "id": "eq-pub-curv-uniaxial-field",
+      "symbols": ["H_uni", "r_vec", "K_u1", "K_u2", "m_vec", "u_vec", "mu_0", "M_s"],
+      "sources": ["fdm-cpu-anisotropy", "fdm-gpu-single-anisotropy", "fdm-gpu-anisotropy", "fem-cpu-anisotropy", "fem-gpu-anisotropy"]
+    },
+    {
+      "id": "eq-pub-curv-surface-ipma-energy",
+      "symbols": ["E_ipma", "Gamma_int", "K_i", "r_vec", "m_vec", "n_Gamma"],
+      "sources": ["fem-surface-normals", "plan-surface-normal"]
+    },
+    {
+      "id": "eq-pub-curv-dmi-vector-def",
+      "symbols": ["d_vec", "r_vec", "D_dmi", "n_hat"],
+      "sources": ["py-interfacial-dmi", "py-fields-surface-normal", "plan-surface-normal", "plan-fdm-dmi-normal", "plan-fem-dmi-normal"]
+    },
+    {
+      "id": "eq-pub-curv-idmi-lifshitz-energy",
+      "symbols": ["E_i", "Omega_m", "w_i", "m_vec", "d_vec", "r_vec"],
+      "sources": ["fem-dmi-weak", "fdm-cpu-dmi", "fdm-gpu-bond-moriya", "fem-csr-dmi-builder"]
+    },
+    {
+      "id": "eq-pub-curv-form-b-spurious-anisotropy",
+      "symbols": ["w_i_B", "w_i", "r_vec", "D_dmi", "m_vec", "n_hat"],
+      "sources": ["test-fdm-bond-moriya"]
+    },
+    {
+      "id": "eq-pub-curv-idmi-first-variation",
+      "symbols": ["E_i", "m_vec", "v_vec", "Omega_m", "d_vec", "r_vec", "I_ten"],
+      "sources": ["fem-dmi-weak", "fem-csr-dmi-builder"]
+    },
+    {
+      "id": "eq-pub-curv-idmi-ibp",
+      "symbols": ["E_i", "m_vec", "v_vec", "Omega_m", "dOmega_m", "d_vec", "nu_vec"],
+      "sources": ["test-fdm-bond-moriya", "fem-dmi-weak"]
+    },
+    {
+      "id": "eq-pub-curv-idmi-strong-field",
+      "symbols": ["H_i", "r_vec", "mu_0", "M_s", "m_vec", "d_vec"],
+      "sources": ["fdm-cpu-dmi", "fdm-gpu-bond-moriya", "test-fdm-bond-moriya"]
+    },
+    {
+      "id": "eq-pub-curv-idmi-natural-bc",
+      "symbols": ["A_ex", "r_vec", "nu_vec", "m_vec", "d_vec", "dOmega_m"],
+      "sources": ["fdm-cpu-dmi", "fdm-gpu-bond-moriya", "fem-csr-dmi-builder"]
+    },
+    {
+      "id": "eq-pub-curv-sphere-hedgehog-energies",
+      "symbols": ["E_ex", "E_uni", "E_i", "e_r", "A_ex", "h_thick", "K_u1", "K_u2", "V_shell", "R_rad", "D_dmi"],
+      "sources": ["fem-curvilinear-test", "test-fdm-bond-moriya"]
+    },
+    {
+      "id": "eq-pub-curv-nanotube-dispersion-splitting",
+      "symbols": ["omega", "Delta_omega", "m_az", "k_z", "gamma_0", "mu_0", "M_s", "h_stiff", "A_ex", "R_rad", "D_dmi"],
+      "sources": ["test-fdm-bond-moriya"]
+    },
+    {
+      "id": "eq-pub-curv-arc-bvp",
+      "symbols": ["Theta_ang", "phi_az", "K_u1", "R_rad", "A_ex", "Phi_0", "D_dmi"],
+      "sources": ["test-fdm-bond-moriya"]
+    },
+    {
+      "id": "eq-pub-curv-fdm-bond-moriya-vector",
+      "symbols": ["D_bond", "f_ij", "A_face", "e_ij", "d_ij_fdm", "d_cell"],
+      "sources": ["fdm-cpu-dmi", "fdm-gpu-bond-moriya", "plan-boundary-geom", "ir-boundary-geom"]
+    },
+    {
+      "id": "eq-pub-curv-fdm-energy-field",
+      "symbols": ["E_i_fdm", "m_vec", "N_act", "D_bond", "m_ij", "R_res", "H_i_fdm", "mu_0", "Ms_i", "V_i"],
+      "sources": ["fdm-cpu-dmi", "fdm-gpu-bond-moriya", "fdm-gpu-curvilinear-test"]
+    },
+    {
+      "id": "eq-pub-curv-fem-csr-edge-vector",
+      "symbols": ["d_csr", "E_m_set", "Q_e", "w_q", "J_e", "phi_shape", "d_elem"],
+      "sources": ["fem-csr-dmi-builder", "fem-dmi-normal-setter", "fem-curvilinear-test"]
+    },
+    {
+      "id": "eq-pub-curv-fem-csr-runtime",
+      "symbols": ["R_res", "N_nbr", "d_csr", "m_ij", "H_fem_dmi", "mu_0", "Ms_i", "M_lump", "E_i", "m_h", "N_nodes"],
+      "sources": ["fem-cpu-dmi", "fem-csr-dmi-kernel", "fem-curvilinear-test"]
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "InterfacialDMI.D",
+        "type": "float",
+        "default": "required",
+        "si_unit": "$\\mathrm{J\\,m^{-2}}$",
+        "validation": "finite real scalar; both signs and zero allowed",
+        "meaning": "interfacial DMI strength and chirality sign",
+        "backend_support": "FDM/FEM CPU/GPU",
+        "problem_ir": "energy_terms[].D"
+      },
+      {
+        "python": "InterfacialDMI.interface_normal",
+        "type": "Sequence[float] | MaterialParameterField | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "None defaults to `(0, 0, 1)`; 3-tuple finite non-zero; vector field `component_count == 3`, non-singular norm $> 10^{-8}$",
+        "meaning": "$C_{nv}$ symmetry normal (uniform or curvilinear)",
+        "backend_support": "FDM CPU/GPU (FP64) & FEM CPU/GPU (FP64); FDM GPU FP32 rejected fail-closed",
+        "problem_ir": "energy_terms[].interface_normal / interface_normal_field"
+      },
+      {
+        "python": "fm.fields.surface_normal",
+        "type": "MaterialParameterField",
+        "default": "polarity=\"outward\", source=\"auto\"",
+        "si_unit": "$1$",
+        "validation": "`polarity in {\"outward\", \"inward\"}`; `source in {\"auto\", \"analytic_sdf\", \"cad_brep\", \"mesh_harmonic\"}`",
+        "meaning": "geometry-resolved unit surface normal field on curved shells",
+        "backend_support": "FDM CPU/GPU (FP64) & FEM CPU/GPU (FP64)",
+        "problem_ir": "material_parameter_fields[].value / energy_terms[].interface_normal_field"
+      },
+      {
+        "python": "fm.fields.vector_function",
+        "type": "MaterialParameterField",
+        "default": "frame=\"object\"",
+        "si_unit": "$1$",
+        "validation": "3-tuple of `field_expr.v1` expressions `(fx, fy, fz)` or callable returning 3 expressions; `frame in {\"object\", \"world\"}`; norm $> 10^{-8}$",
+        "meaning": "analytic 3-component vector field for anisotropy axis or DMI normal",
+        "backend_support": "FDM CPU/GPU (FP64) & FEM CPU/GPU (FP64)",
+        "problem_ir": "material_parameter_fields[].value / energy_terms[].interface_normal_field"
+      },
+      {
+        "python": "fm.fields.sampled",
+        "type": "MaterialParameterField",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "non-empty `asset_id`, `component_count=3`, `location in {\"cell\", \"node\"}`, finite triples with norm $> 10^{-12}$",
+        "meaning": "explicit mesh- or grid-aligned 3-vector normal asset",
+        "backend_support": "FDM CPU/GPU (FP64) & FEM CPU/GPU (FP64)",
+        "problem_ir": "material_field_assets[]"
+      }
+    ]
+  }
+}

@@ -104,6 +104,18 @@ def test_cuda_driver_exception_is_explicit(tmp_path, monkeypatch):
     assert report['images'][0]['imports'][0]['resolution'] == 'external_nvidia_driver'
 
 
+def test_msmpi_requires_the_explicit_external_runtime_and_cannot_be_bundled(tmp_path, monkeypatch):
+    image(tmp_path / 'app.exe')
+    monkeypatch.setattr(pe, 'dump_imports', lambda path, tool: ['msmpi.dll'])
+    with pytest.raises(ValueError, match='Missing staged dependency'):
+        pe.audit_bin(tmp_path, Path('unused'), allow_cuda_driver=True)
+    report = pe.audit_bin(tmp_path, Path('unused'), allow_msmpi=True)
+    assert report['images'][0]['imports'][0]['resolution'] == 'external_msmpi_runtime'
+    image(tmp_path / 'MSMPI.DLL')
+    with pytest.raises(ValueError, match='Microsoft MPI'):
+        pe.audit_bin(tmp_path, Path('unused'), allow_msmpi=True)
+
+
 def test_empty_bin_rejected(tmp_path):
     with pytest.raises(ValueError, match='no EXE'):
         pe.audit_bin(tmp_path, Path('unused'))

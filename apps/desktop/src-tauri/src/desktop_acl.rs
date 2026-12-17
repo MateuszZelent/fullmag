@@ -1,0 +1,98 @@
+// FullMag (GPL-3.0-or-later). See NOTICE for the section 7(b) and (c) attribution terms.
+
+// Tauri treats the loopback UI as remote. Grant the desktop host only to
+// the main webview of the API whose process and instance we have verified.
+use crate::api_sidecar::ApiSidecar;
+use std::sync::Mutex;
+use tauri::ipc::{CapabilityBuilder, Invoke};
+use tauri::Manager;
+use url::Url;
+
+pub(crate) fn workspace_capability(ui: &Url) -> CapabilityBuilder {
+    CapabilityBuilder::new("owned-workspace")
+        .local(false)
+        .webview("main")
+        .remote(ui.origin().ascii_serialization())
+        .permission("allow-owned-workspace")
+}
+
+pub(crate) fn is_workspace_navigation(ui: &Url, target: &Url) -> bool {
+    if target.origin() != ui.origin()
+        || target.path() != ui.path()
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return false;
+    }
+    let mut pins = target
+        .query_pairs()
+        .filter(|(name, _)| name == "fullmag_api_instance");
+    let Some((_, pin)) = pins.next() else {
+        return false;
+    };
+    pins.next().is_none()
+        && ui
+            .query_pairs()
+            .any(|(name, value)| name == "fullmag_api_instance" && value == pin)
+}
+
+// A TCP port can be reused after a crash. Never let a replacement listener
+// inherit the sidecar's desktop access, even if its URL matches the ACL.
+pub(crate) fn with_live_sidecar(handler: impl Fn(Invoke) -> bool) -> impl Fn(Invoke) -> bool {
+    move |invoke| {
+        let view = invoke.message.webview_ref();
+        let live = view.label() == "main"
+            && view
+                .try_state::<Mutex<Option<ApiSidecar>>>()
+                .is_some_and(|state| {
+                    state
+                        .lock()
+                        .is_ok_and(|mut api| api.as_mut().is_some_and(ApiSidecar::is_running))
+                });
+        if !live {
+            invoke
+                .resolver
+                .reject("The local Fullmag API is no longer available");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri::ipc::RuntimeCapability;
+    use tauri::utils::acl::capability::CapabilityFile;
+
+    #[test]
+    fn only_the_pinned_webview_has_access() {
+        let ui = Url::parse("http://127.0.0.1:8083/workspace/?fullmag_api_instance=abc").unwrap();
+        let CapabilityFile::Capability(acl) = workspace_capability(&ui).build() else {
+            panic!("expected a single desktop capability");
+        };
+        assert!(!acl.local);
+        assert!(acl.windows.is_empty());
+        assert_eq!(acl.webviews, ["main"]);
+        assert_eq!(acl.remote.unwrap().urls, ["http://127.0.0.1:8083"]);
+        assert!(is_workspace_navigation(&ui, &ui));
+        let tab = ui
+            .join("?tab=settings&fullmag_api_instance=abc#settings")
+            .unwrap();
+        assert!(is_workspace_navigation(&ui, &tab));
+        for other in [
+            "http://127.0.0.1:8084/workspace/?fullmag_api_instance=abc",
+            "http://localhost:8083/workspace/?fullmag_api_instance=abc",
+            "http://user@127.0.0.1:8083/workspace/?fullmag_api_instance=abc",
+            "/file.html?fullmag_api_instance=abc",
+            "/workspace/",
+            "?fullmag_api_instance=other",
+            "?fullmag_api_instance=abc&fullmag_api_instance=abc",
+        ] {
+            assert!(
+                !is_workspace_navigation(&ui, &ui.join(other).unwrap()),
+                "{other}"
+            );
+        }
+    }
+}

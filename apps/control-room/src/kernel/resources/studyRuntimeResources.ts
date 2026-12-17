@@ -167,6 +167,7 @@ import {
   useMeshSharedDomainManifestResource,
   useMeshSummaryResource,
   useSceneResource,
+  useScriptSceneReady,
 } from "./geometryLifecycleResources";
 import {
   SESSION_STATUS_RESOURCE_KEY,
@@ -3076,8 +3077,9 @@ export function shouldNotifyRunPerformanceResourceError(error: unknown): boolean
 }
 
 export function useModelReadinessResource({
-  enabled = true,
+  enabled: requested = true,
 }: RuntimeResourceOptions = {}) {
+  const enabled = useScriptSceneReady(requested);
   const { api } = useKernel();
   const load = useCallback(
     ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) => api.model.readiness({ sessionScopeKey, signal }),

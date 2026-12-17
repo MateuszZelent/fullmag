@@ -58,6 +58,12 @@ impl LivePublisherScope {
             loopback_client: super::VerifiedLoopbackHttpClient::new(),
         }
     }
+    #[cfg(test)]
+    pub(crate) fn acknowledge_first_snapshot_for_test(&self, scope: ExpectedSessionScope) {
+        let mut binding = self.binding.lock().unwrap();
+        assert!(matches!(*binding, Ok(None)));
+        *binding = Ok(Some(scope));
+    }
     pub(crate) fn current_scope_header_for_session(&self, session_id: &str) -> Result<Option<String>> {
         let binding = self.binding.lock().map_err(|_| anyhow!("publisher scope lock poisoned"))?;
         let Some(scope) = binding.as_ref().map_err(|error| anyhow!(error.clone()))? else {

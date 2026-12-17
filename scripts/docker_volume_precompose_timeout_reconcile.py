@@ -48,6 +48,12 @@ EXPECTED_ERROR = (
     "Docker observation exceeded its time/output budget during docker_capture "
     "(timeout=30s); daemon resources retained"
 )
+# Pin the error text emitted by each known launcher revision. A later
+# timeout setting must not widen recovery for other Docker operations.
+GROUP_DAEMON_INFO_ERROR = (
+    "Docker observation exceeded its time/output budget during docker_capture "
+    "(timeout=120s); daemon resources retained"
+)
 FORBIDDEN_RECEIPT_KEYS = {
     "backend_container_id",
     "frontend_container_id",
@@ -98,8 +104,9 @@ def validate_precompose_receipt(
     )
     error = receipt.get("error")
     require(
-        error == EXPECTED_ERROR,
-        "Original error differs from the exact observed docker_capture (timeout=30s) timeout",
+        error == EXPECTED_ERROR
+        or (error == GROUP_DAEMON_INFO_ERROR and receipt.get("ledger_profile") == "group-ledger-v1"),
+        "Original error differs from the supported pre-compose daemon identity timeouts",
     )
     return error
 

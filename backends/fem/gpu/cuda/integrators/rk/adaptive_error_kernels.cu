@@ -36,13 +36,19 @@ __global__ void adaptive_error_norm_blocks_kernel(
     double *__restrict__ block_max_norm_defect,
     double *__restrict__ block_max_spin_rotation,
     int stages,
-    int N)
+    int N,
+    bool unprojected_r3,
+    const double *__restrict__ ms_field,
+    bool allow_zero_ms)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     double local_max = 0.0;
     double local_norm_defect = 0.0;
     double local_spin_cosine = 1.0;
-    if (i < N && (magnetic_node_mask == nullptr || magnetic_node_mask[i] != 0u)) {
+    const bool zero_ms_skip =
+        allow_zero_ms && ms_field != nullptr && i < N && !(ms_field[i] > 0.0);
+    if (i < N && (magnetic_node_mask == nullptr || magnetic_node_mask[i] != 0u) &&
+        !zero_ms_skip) {
         const double c0 = stages > 0 ? b_hi0 - b_lo0 : 0.0;
         const double c1 = stages > 1 ? b_hi1 - b_lo1 : 0.0;
         const double c2 = stages > 2 ? b_hi2 - b_lo2 : 0.0;
@@ -95,26 +101,31 @@ __global__ void adaptive_error_norm_blocks_kernel(
             new_mx[i] * new_mx[i] + new_my[i] * new_my[i] + new_mz[i] * new_mz[i]);
         const double scale = adaptive_atol + adaptive_rtol *
             fmax(old_state_norm, high_order_state_norm);
+        const bool norm_underflow =
+            !unprojected_r3 &&
+            (old_state_norm < DBL_MIN || high_order_state_norm < DBL_MIN);
         if (!isfinite(error_norm) || !isfinite(old_state_norm) ||
             !isfinite(high_order_state_norm) || !isfinite(scale) || scale <= 0.0 ||
-            old_state_norm < DBL_MIN || high_order_state_norm < DBL_MIN) {
+            norm_underflow) {
             local_max = CUDART_INF;
         } else {
             local_max = error_norm / scale;
-            local_norm_defect = fabs(high_order_state_norm - 1.0);
-            const double normalized_dot = fmin(1.0, fmax(-1.0,
-                ((old_mx[i] * new_mx[i] + old_my[i] * new_my[i] +
-                  old_mz[i] * new_mz[i]) / old_state_norm) /
-                high_order_state_norm));
-            local_spin_cosine = normalized_dot;
-            if (has_norm_tolerance) {
-                local_max = fmax(local_max, local_norm_defect / norm_tolerance);
-            }
-            if (has_max_spin_rotation) {
-                // Compare cos(theta) directly. The angle is reconstructed
-                // once after the block reduction, never per node.
-                if (normalized_dot < max_spin_rotation_cos) {
-                    local_max = CUDART_INF;
+            if (!unprojected_r3) {
+                local_norm_defect = fabs(high_order_state_norm - 1.0);
+                const double normalized_dot = fmin(1.0, fmax(-1.0,
+                    ((old_mx[i] * new_mx[i] + old_my[i] * new_my[i] +
+                      old_mz[i] * new_mz[i]) / old_state_norm) /
+                    high_order_state_norm));
+                local_spin_cosine = normalized_dot;
+                if (has_norm_tolerance) {
+                    local_max = fmax(local_max, local_norm_defect / norm_tolerance);
+                }
+                if (has_max_spin_rotation) {
+                    // Compare cos(theta) directly. The angle is reconstructed
+                    // once after the block reduction, never per node.
+                    if (normalized_dot < max_spin_rotation_cos) {
+                        local_max = CUDART_INF;
+                    }
                 }
             }
         }
@@ -157,7 +168,10 @@ void fullmag_cuda_adaptive_error_norm_blocks(
     double *block_max_spin_rotation,
     int stages,
     int N,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool unprojected_r3,
+    const double *ms_field,
+    bool allow_zero_ms)
 {
     const int num_blocks = (N + kBlockSize - 1) / kBlockSize;
     adaptive_error_norm_blocks_kernel<<<num_blocks, kBlockSize, 0, stream>>>(
@@ -181,7 +195,10 @@ void fullmag_cuda_adaptive_error_norm_blocks(
         block_max_norm_defect,
         block_max_spin_rotation,
         stages,
-        N);
+        N,
+        unprojected_r3,
+        ms_field,
+        allow_zero_ms);
 }
 
 __global__ void finalize_spin_rotation_kernel(double *__restrict__ value)

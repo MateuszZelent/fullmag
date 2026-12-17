@@ -3318,6 +3318,14 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         FemEigenExecutionLane::Cpu => FemEngine::CpuNative,
         FemEigenExecutionLane::Gpu => FemEngine::NativeGpu,
     };
+    let bdmm_lattice = if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        if engine != FemEngine::CpuNative {
+            return Err(RunError { message: "FEM BDMM requires the FP64 CPU solver; fallback=none".into() });
+        }
+        Some(fullmag_plan::fem_bdmm::lattice(plan).map_err(|message| RunError { message })?)
+    } else {
+        None
+    };
     if engine == FemEngine::NativeGpu && !gpu_modal_k0_kittel_path_supported(plan) {
         return Err(gpu_modal_dispersion_path_unavailable_error(plan));
     }
@@ -4154,6 +4162,15 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
     // Build the ExecutedRun with both V2 and legacy-compatible artifacts
     let mut auxiliary_artifacts = Vec::new();
 
+    let bdmm = bdmm_lattice.as_ref().map(|lattice| {
+        super::eigen_bdmm::project_path(lattice, &plan.mesh.nodes, &path_result, &published_mode_ids)
+    }).transpose()?;
+    let decorate = |mut value: Value, sample: usize, mode: usize| {
+        if let Some(spectrum) = &bdmm {
+            value["bloch_harmonics"] = spectrum.weights[&SampleModeId::new(sample, mode)].clone();
+        }
+        value
+    };
     // V2 path artifact (eigen/path.json)
     let v2_samples: Vec<serde_json::Value> = path_result
         .samples
@@ -4172,24 +4189,28 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
                     .iter()
                     .filter(|m| published_mode_ids.contains(&SampleModeId::new(s.sample.sample_index, m.raw_mode_index)))
                     .map(|m| {
-                        eigen_path_mode_publication_json(eigen_path_mode_json(
+                        decorate(eigen_path_mode_publication_json(eigen_path_mode_json(
                             plan,
                             &s.sample,
                             m,
                             path_result.solver_model,
                             s.solver_diagnostics.as_ref(),
-                        ), s.sample.sample_index, m.raw_mode_index, selection.field_mode_ids())
+                        ), s.sample.sample_index, m.raw_mode_index, selection.field_mode_ids()),
+                            s.sample.sample_index, m.raw_mode_index)
                     })
                     .collect::<Vec<_>>(),
             })
         })
         .collect();
-    let path_json = serde_json::json!({
+    let mut path_json = serde_json::json!({
         "schema_version": "2",
         "solver_model": path_result.solver_model.as_str(),
         "sample_count": v2_samples.len(),
         "samples": v2_samples.clone(),
     });
+    if let Some(spectrum) = &bdmm {
+        path_json["bdmm"] = spectrum.header.clone();
+    }
     let phase_convention = serde_json::to_value(plan.spin_wave_bc.phase_convention())
         .ok()
         .and_then(|value| value.as_str().map(ToOwned::to_owned))
@@ -4290,7 +4311,7 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             Some(&transport),
         )
     });
-    let spectrum_v2 = serde_json::json!({
+    let mut spectrum_v2 = serde_json::json!({
         "schema_version": "eigen_spectrum.v2",
         "solver_id": path_result.solver_model.as_str(),
         "phase_convention": phase_convention,
@@ -4316,19 +4337,20 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
                     .iter()
                     .filter(|mode| published_mode_ids.contains(&SampleModeId::new(sample.sample.sample_index, mode.raw_mode_index)))
                     .map(|mode| {
-                        eigen_path_mode_publication_json(eigen_path_mode_v3_json(
+                        decorate(eigen_path_mode_publication_json(eigen_path_mode_v3_json(
                             plan,
                             &sample.sample,
                             mode,
                             path_result.solver_model,
                             sample.solver_diagnostics.as_ref(),
-                        ), sample.sample.sample_index, mode.raw_mode_index, selection.field_mode_ids())
+                        ), sample.sample.sample_index, mode.raw_mode_index, selection.field_mode_ids()),
+                            sample.sample.sample_index, mode.raw_mode_index)
                     })
                     .collect::<Vec<_>>(),
             })
         })
         .collect::<Vec<_>>();
-    let spectrum_v3 = serde_json::json!({
+    let mut spectrum_v3 = serde_json::json!({
         "schema_version": "eigen_spectrum.v3",
         "solver_id": path_result.solver_model.as_str(),
         "phase_convention": phase_convention,
@@ -4337,6 +4359,10 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         "samples": spectrum_v3_samples,
         "diagnostics_summary": dispersion_diagnostics_summary["dispersion"].clone(),
     });
+    if let Some(spectrum) = &bdmm {
+        spectrum_v2["bdmm"] = spectrum.header.clone();
+        spectrum_v3["bdmm"] = spectrum.header.clone();
+    }
     if !diagnostics_only {
         auxiliary_artifacts.push(AuxiliaryArtifact {
             relative_path: "eigen/spectrum.v2.json".to_string(),
@@ -4526,7 +4552,7 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
                 "surface_anisotropy": plan.spin_wave_bc.surface_anisotropy_ks().is_some(),
             },
             "operator": {
-                "kind": format!("{:?}", plan.operator.kind).to_lowercase(),
+                "kind": plan.operator.kind.fem_diagnostic_name(),
                 "include_demag": plan.operator.include_demag,
             },
             "solver_diagnostics": solver_diagnostics,
@@ -4676,6 +4702,12 @@ pub(crate) fn execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
         plan,
         outputs,
     );
+    if let Some(spectrum) = &bdmm {
+        frequency_domain_manifest["requested_execution"]["method"] = Value::from("bdmm");
+        frequency_domain_manifest["requested_execution"]["operator"] = serde_json::json!(plan.operator.kind);
+        frequency_domain_manifest["requested_execution"]["execution_mode"] = Value::from("strict");
+        frequency_domain_manifest["resolved_execution"]["bdmm"] = spectrum.header.clone();
+    }
     if let Some((_, accepted_prefix_len)) = pool_interruption {
         if path_result.samples.len() != accepted_prefix_len {
             return Err(RunError {

@@ -2552,9 +2552,13 @@ pub(crate) fn validate_modal_publication_owner(
 pub(crate) fn bind_exact_modal_manifest(
     executed: &mut ExecutedRun,
     plan: &fullmag_ir::ExecutionPlanIR,
-    eigen: &fullmag_ir::FemEigenPlanIR,
     identity: &crate::eigen::FrequencyDomainArtifactIdentity,
 ) -> std::io::Result<()> {
+    let operator = match &plan.backend_plan {
+        BackendPlanIR::FemEigen(eigen) => eigen.operator.kind,
+        BackendPlanIR::FdmEigen(eigen) if matches!(eigen.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) => eigen.operator.kind,
+        _ => return Err(Error::new(ErrorKind::InvalidData, "unsupported exact modal publication")),
+    };
     let manifest = executed
         .auxiliary_artifacts
         .iter_mut()
@@ -2590,7 +2594,7 @@ pub(crate) fn bind_exact_modal_manifest(
         .and_then(serde_json::Value::as_object_mut)
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "modal manifest has no requested execution"))?;
     requested.insert("execution_mode".to_string(), serde_json::to_value(plan.common.execution_mode)?);
-    requested.insert("operator".to_string(), serde_json::to_value(eigen.operator.kind)?);
+    requested.insert("operator".to_string(), serde_json::to_value(operator)?);
     manifest.bytes = serde_json::to_vec_pretty(&payload)?;
     Ok(())
 }
@@ -3089,6 +3093,17 @@ pub(crate) fn write_artifacts(
     executed: &ExecutedRun,
     streamed: Option<&ArtifactPipelineSummary>,
 ) -> std::io::Result<()> {
+    write_artifacts_with_modal_identity(output_dir, problem, plan, executed, streamed, None)
+}
+
+pub(crate) fn write_artifacts_with_modal_identity(
+    output_dir: &Path,
+    problem: &fullmag_ir::ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    executed: &ExecutedRun,
+    streamed: Option<&ArtifactPipelineSummary>,
+    modal_identity: Option<&crate::eigen::FrequencyDomainArtifactIdentity>,
+) -> std::io::Result<()> {
     // Under multi-rank MPI execution (OpenMPI/PMIx/PMI), ONLY rank 0 writes
     // shared output-directory artifacts (metadata.json, scalars.csv, Zarr, fields/*)
     // so concurrent ranks never clobber or race on shared files.
@@ -3106,10 +3121,8 @@ pub(crate) fn write_artifacts(
     let has_frequency_generation_artifacts = executed.auxiliary_artifacts.iter().any(|artifact| {
         artifact.relative_path.starts_with("eigen/") || artifact.relative_path.starts_with("response/")
     });
-    let immutable_fem_eigen_publication = matches!(
-        &plan.backend_plan,
-        BackendPlanIR::FemEigen(_)
-    ) && executed
+    let exact_bdmm = plan.backend_plan.bdmm_eigen().is_some() && modal_identity.is_some();
+    let immutable_fem_eigen_publication = (matches!(&plan.backend_plan, BackendPlanIR::FemEigen(_)) || exact_bdmm) && executed
         .auxiliary_artifacts
         .iter()
         .any(|artifact| artifact.relative_path.starts_with("eigen/"));
@@ -3118,6 +3131,13 @@ pub(crate) fn write_artifacts(
     } else {
         None
     };
+    if let Some(identity) = modal_identity.filter(|_| exact_bdmm) {
+        if !immutable_producer.as_ref().is_some_and(|owner|
+            owner.run_id == identity.run_id && owner.stage_id == identity.stage_id && owner.stage_kind == "eigenmodes")
+        {
+            return Err(Error::new(ErrorKind::InvalidData, "BDMM generation has a mismatched producer"));
+        }
+    }
     let frequency_publication_lease = if has_frequency_generation_artifacts {
         if !immutable_fem_eigen_publication {
             // Other artifact producers remain on the mutable v1 path. Do not
@@ -4602,6 +4622,7 @@ fn material_field_parameter_id(parameter: fullmag_ir::MaterialParameterNameIR) -
     match parameter {
         fullmag_ir::MaterialParameterNameIR::Ms => "ms",
         fullmag_ir::MaterialParameterNameIR::Aex => "aex",
+        fullmag_ir::MaterialParameterNameIR::AexPerp => "aex_perp",
         fullmag_ir::MaterialParameterNameIR::Alpha => "alpha",
         fullmag_ir::MaterialParameterNameIR::Ku1 => "ku1",
         fullmag_ir::MaterialParameterNameIR::Ku2 => "ku2",
@@ -4612,6 +4633,7 @@ fn material_field_parameter_id(parameter: fullmag_ir::MaterialParameterNameIR) -
         fullmag_ir::MaterialParameterNameIR::Dind => "dind",
         fullmag_ir::MaterialParameterNameIR::Dbulk => "dbulk",
         fullmag_ir::MaterialParameterNameIR::DmiInterfaceNormal => "dmi_interface_normal",
+        fullmag_ir::MaterialParameterNameIR::Tc => "tc",
     }
 }
 
@@ -4650,7 +4672,9 @@ fn material_field_location_id(location: fullmag_ir::MaterialFieldLocationIR) -> 
 fn material_field_unit(parameter: fullmag_ir::MaterialParameterNameIR) -> &'static str {
     match parameter {
         fullmag_ir::MaterialParameterNameIR::Ms => "A/m",
-        fullmag_ir::MaterialParameterNameIR::Aex => "J/m",
+        fullmag_ir::MaterialParameterNameIR::Aex | fullmag_ir::MaterialParameterNameIR::AexPerp => {
+            "J/m"
+        }
         fullmag_ir::MaterialParameterNameIR::Alpha => "1",
         fullmag_ir::MaterialParameterNameIR::Ku1
         | fullmag_ir::MaterialParameterNameIR::Ku2
@@ -4662,6 +4686,7 @@ fn material_field_unit(parameter: fullmag_ir::MaterialParameterNameIR) -> &'stat
         fullmag_ir::MaterialParameterNameIR::Dind | fullmag_ir::MaterialParameterNameIR::Dbulk => {
             "J/m^2"
         }
+        fullmag_ir::MaterialParameterNameIR::Tc => "K",
     }
 }
 
@@ -9793,6 +9818,10 @@ mod tests {
                     bulk_dmi: None,
                     dind_field: None,
                     dbulk_field: None,
+                    exchange_stiffness_perp: None,
+                    a_perp_field: None,
+                    curie_temperature: None,
+                    curie_temperature_field: None,
                 },
                 anisotropy_axis_field: None,
                 ms_element_field: None,
@@ -9859,6 +9888,9 @@ mod tests {
                 use_consistent_mass: None,
                 mtj_interfaces: None,
                 voronoi_realizations: Vec::new(),
+                exchange_normal_field: None,
+                allow_zero_ms: false,
+                llb: None,
             }),
             output_plan: OutputPlanIR {
                 outputs: Vec::new(),
@@ -9968,6 +10000,10 @@ mod tests {
                     bulk_dmi: None,
                     dind_field: None,
                     dbulk_field: None,
+                    exchange_stiffness_perp: None,
+                    a_perp_field: None,
+                    curie_temperature: None,
+                    curie_temperature_field: None,
                 },
                 operator: fullmag_ir::EigenOperatorConfigIR {
                     kind: fullmag_ir::EigenOperatorIR::LinearizedLlg,

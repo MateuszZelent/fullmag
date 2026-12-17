@@ -16,9 +16,15 @@ with an explanation.
 ## Magnetic interactions and constraints
 
 Object and global Physics inspectors cover exchange, anisotropy, demagnetization, Zeeman fields,
-DMI, RKKY and other supported coupling terms. Use **Field Drives** for time-dependent external
-fields. **Frozen Spins** lets you constrain selected objects, regions, or cells and inspect the
-selected area in the viewport.
+DMI, RKKY and other supported coupling terms. For **Uniaxial Anisotropy** and **Interfacial DMI**
+modules on curved 3D shells, the Physics Inspector exposes the canonical curvilinear normal-field
+selector (**Uniform**, **Surface normal** with `polarity` and `source` tier, **Vector fn** with
+`(fx, fy, fz)` expressions and frame, and **Sampled**), displays an explicit FDM FP64 precision
+requirement when curvilinear fields are active, and exports identical canonical Python
+(`fm.fields.surface_normal(...)` / `fm.fields.vector_function(...)`); see
+{doc}`/physics/curvilinear-geometries`. Use **Field Drives** for time-dependent external fields.
+**Frozen Spins** lets you constrain selected objects, regions, or cells and inspect the selected
+area in the viewport.
 
 Couplings connect two objects or regions. Enable, disable, or remove a coupling from its inspector.
 
@@ -84,6 +90,7 @@ limits.
 | Responsibility | Repository path | Stable symbol |
 |---|---|---|
 | Object interactions | `apps/control-room/src/modules/inspector/inspectors/objects/physics/ObjectPhysicsSpec.tsx` | `ObjectPhysicsInspectorPanel` |
+| Curvilinear anisotropy & DMI normal fields | `apps/control-room/src/modules/inspector/inspectors/objects/curvilinearNormalField.ts` | `function parseCurvilinearVectorField` |
 | Field drives | `apps/control-room/src/modules/inspector/panels/RegionalFieldDrivePanel.tsx` | `RegionalFieldDrivePanel` |
 | Couplings | `apps/control-room/src/modules/inspector/inspectors/objects/physics/DemagAndCouplingSpecs.tsx` | `CouplingInspectorPanel` |
 | Frozen spins | `apps/control-room/src/modules/inspector/panels/constraint/FrozenSpinsInspectorPanel.tsx` | `FrozenSpinsInspectorPanel` |

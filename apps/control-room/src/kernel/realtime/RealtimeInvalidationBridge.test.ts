@@ -438,6 +438,34 @@ describe("RealtimeInvalidationBridge", () => {
     },
   );
 
+  it("refreshes Compute on a solver transition without a queued command", () => {
+    const bus = new EventBus<KernelEventMap>();
+    const resources = new ResourceInvalidationController(bus);
+    const bridge = new RealtimeInvalidationBridge(resources);
+    expect(
+      bridge.handleEvent({
+        type: "resource.batch_changed",
+        payload: {
+          changes: [
+            {
+              resource: "simulation",
+              resource_id: "solver-status",
+              recommended_fetch: SIMULATION_SOLVER_STATUS_PATH,
+              revision: 20,
+            },
+          ],
+        },
+      }),
+    ).toBe(true);
+    expect(resources.getRevision(SIMULATION_SOLVER_STATUS_PATH)).toBe(20);
+    expect(resources.getRevision(SIMULATION_COMMANDS_PATH)).toBe(
+      dependentRevision(SIMULATION_SOLVER_STATUS_PATH, 20),
+    );
+    expect(resources.getRevision("session:status")).toBe(
+      dependentRevision(SIMULATION_SOLVER_STATUS_PATH, 20),
+    );
+  });
+
   it("invalidates preparation from the exact backend revision-only change", () => {
     const bus = new EventBus<KernelEventMap>();
     const resources = new ResourceInvalidationController(bus);

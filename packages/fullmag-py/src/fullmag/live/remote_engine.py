@@ -1,0 +1,811 @@
+"""Hybrid Local-UI + Remote PCSS Compute ("Remote Engine") Python DSL API.
+
+Provides:
+- :data:`COMPUTE_STAGE_CATALOG`: canonical 19 Fullmag compute stage kinds grouped into
+  4 families (matching ``/v2/platform/microlab/remote-engine/catalog``).
+- :class:`StageRoutingPolicy`: portable, secret-free stage routing policy serializable
+  into ``.fms`` projects and canonical Python scripts.
+- :class:`MicroLabRemoteEngine` / :func:`remote_engine`: context-managed client for
+  allocating persistent PCSS Reserved Engines (``30 min – 7 days``, ``00:30:00`` –
+  ``168:00:00``), planning multi-stage hybrid DAG handoffs, and launching hybrid runs
+  through the local Fullmag host's trusted ``/v2/platform/microlab/remote-engine/*``
+  bridge.
+
+MicroLab integration is strictly opt-in and fails closed: forced GPU execution never
+falls back silently to CPU partitions or local CPU/GPU.
+"""
+from __future__ import annotations
+
+import os
+import re
+from copy import deepcopy
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Optional, Sequence
+from uuid import UUID, uuid4
+
+from fullmag.client import resolve_url
+from fullmag.client._transport import HttpTransport, is_loopback_host, normalize_base_url
+from fullmag.client.errors import ApiError, FullmagConnectionError
+
+from .microlab_pool import (
+    CPU_ONLY_PARTITIONS,
+    MICROLAB_CLI_TOKEN_ENV,
+    MICROLAB_SESSION_ENV,
+    SESSION_HEADER,
+    VALID_DEVICES,
+    VALID_PARTITIONS,
+    ExecutionLaneViolationError,
+    MicroLabAuthenticationError,
+    MicroLabDisabledError,
+    MicroLabPoolError,
+    _validate_positive_int,
+    _validate_time_limit,
+)
+
+__all__ = [
+    "COMPUTE_STAGE_CATALOG",
+    "PIPELINE_INPUT_NODE_KINDS",
+    "VALID_ENGINE_TARGETS",
+    "VALID_LOCAL_LANES",
+    "VALID_TRANSFER_MODES",
+    "MicroLabRemoteEngine",
+    "StageRoutingPolicy",
+    "parse_reserved_duration_minutes",
+    "remote_engine",
+]
+
+VALID_ENGINE_TARGETS = frozenset({"local", "pcss_reserved", "pcss_per_compute"})
+VALID_LOCAL_LANES = frozenset({"auto", "fdm_cpu", "fdm_gpu", "fem_cpu", "fem_gpu"})
+VALID_TRANSFER_MODES = frozenset({"smart_sync", "full_mirror"})
+MIN_RESERVED_MINUTES = 30
+MAX_RESERVED_MINUTES = 7 * 24 * 60  # 10_080 min = 7 days (168:00:00)
+
+#: Canonical 19 compute stage definitions matching Rust's ComputeStageRoutingCatalog.
+COMPUTE_STAGE_CATALOG: tuple[dict[str, Any], ...] = (
+    # Group 1: Domain, Mesh & Auxiliary Solvers (4)
+    {
+        "stage_kind": "mesh",
+        "display_name": "Mesh Build (FEM / FDM)",
+        "group_id": "domain_mesh_aux",
+        "supports_pool": False,
+        "recommended_hybrid_target": "local",
+    },
+    {
+        "stage_kind": "antenna_field_solve",
+        "display_name": "Antenna Field Solve",
+        "group_id": "domain_mesh_aux",
+        "supports_pool": False,
+        "recommended_hybrid_target": "local",
+    },
+    {
+        "stage_kind": "compute_fields",
+        "display_name": "Compute Fields",
+        "group_id": "domain_mesh_aux",
+        "supports_pool": False,
+        "recommended_hybrid_target": "local",
+    },
+    {
+        "stage_kind": "compute_energies",
+        "display_name": "Compute Energies",
+        "group_id": "domain_mesh_aux",
+        "supports_pool": False,
+        "recommended_hybrid_target": "local",
+    },
+    # Group 2: Equilibrium & Time-Domain (3)
+    {
+        "stage_kind": "relax",
+        "display_name": "Relax / Equilibrium",
+        "group_id": "equilibrium_time",
+        "supports_pool": False,
+        "recommended_hybrid_target": "local",
+    },
+    {
+        "stage_kind": "run",
+        "display_name": "Time Evolution (Run)",
+        "group_id": "equilibrium_time",
+        "supports_pool": False,
+        "recommended_hybrid_target": "pcss_reserved",
+    },
+    {
+        "stage_kind": "fft_response",
+        "display_name": "FFT Response",
+        "group_id": "equilibrium_time",
+        "supports_pool": False,
+        "recommended_hybrid_target": "local",
+    },
+    # Group 3: Spectral, Modal & Nonlinear (7)
+    {
+        "stage_kind": "eigenmodes",
+        "display_name": "Eigenmodes (Modal)",
+        "group_id": "spectral_modal_nonlinear",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+    {
+        "stage_kind": "frequency_response",
+        "display_name": "Frequency Response (FMR)",
+        "group_id": "spectral_modal_nonlinear",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+    {
+        "stage_kind": "nonlinear_frequency_response",
+        "display_name": "Nonlinear Frequency Response (PALC)",
+        "group_id": "spectral_modal_nonlinear",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+    {
+        "stage_kind": "nonlinear_dispersion",
+        "display_name": "Nonlinear Dispersion",
+        "group_id": "spectral_modal_nonlinear",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+    {
+        "stage_kind": "floquet_stability",
+        "display_name": "Floquet Stability",
+        "group_id": "spectral_modal_nonlinear",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+    {
+        "stage_kind": "dispersive_nep",
+        "display_name": "Dispersive NEP",
+        "group_id": "spectral_modal_nonlinear",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+    {
+        "stage_kind": "nonlinear_auto_oscillator",
+        "display_name": "Nonlinear Auto-Oscillator",
+        "group_id": "spectral_modal_nonlinear",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+    # Group 4: Sweeps & Macro Loops (5)
+    {
+        "stage_kind": "hysteresis",
+        "display_name": "Hysteresis Loop",
+        "group_id": "sweeps_macro",
+        "supports_pool": False,
+        "recommended_hybrid_target": "pcss_reserved",
+    },
+    {
+        "stage_kind": "iv_sweep",
+        "display_name": "I-V Sweep",
+        "group_id": "sweeps_macro",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+    {
+        "stage_kind": "bias_current_sweep",
+        "display_name": "Bias Current Sweep",
+        "group_id": "sweeps_macro",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+    {
+        "stage_kind": "rf_frequency_sweep",
+        "display_name": "RF Frequency Sweep",
+        "group_id": "sweeps_macro",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+    {
+        "stage_kind": "parameter_sweep",
+        "display_name": "Parameter Sweep (Batch)",
+        "group_id": "sweeps_macro",
+        "supports_pool": True,
+        "recommended_hybrid_target": "pcss_per_compute",
+    },
+)
+
+#: Canonical 14 pipeline input / state I/O nodes that travel with their target compute stage.
+PIPELINE_INPUT_NODE_KINDS: frozenset[str] = frozenset(
+    {
+        "set_field",
+        "set_current",
+        "set_transport_current",
+        "set_spin_torque_enabled",
+        "add_field_drive",
+        "add_mask_field_drive",
+        "update_mask_field_drive",
+        "remove_field_drive",
+        "table_autosave",
+        "autosave",
+        "change_device",
+        "save_state",
+        "load_state",
+        "export",
+    }
+)
+
+_CANONICAL_STAGE_KINDS: frozenset[str] = frozenset(
+    entry["stage_kind"] for entry in COMPUTE_STAGE_CATALOG
+)
+_SHORT_DUR_RE = re.compile(r"^\s*(\d+)\s*([mhd])\s*$", re.IGNORECASE)
+_HMS_DUR_RE = re.compile(r"^\s*(\d{1,3}):([0-5]\d):([0-5]\d)\s*$")
+
+
+def parse_reserved_duration_minutes(value: int | str) -> int:
+    """Parse a Reserved Engine duration (30 minutes to 7 days / ``168:00:00``).
+
+    Accepts integer minutes, shorthand strings (``"30m"``, ``"4h"``, ``"3d"``, ``"7d"``),
+    or Slurm ``"HH:MM:SS"`` strings (e.g. ``"00:30:00"``, ``"168:00:00"``).
+    """
+    if isinstance(value, bool):
+        raise ValueError("reserved_duration cannot be a boolean.")
+    if isinstance(value, int):
+        minutes = value
+    elif isinstance(value, str):
+        short = _SHORT_DUR_RE.match(value)
+        if short:
+            qty = int(short.group(1))
+            unit = short.group(2).lower()
+            minutes = qty if unit == "m" else qty * 60 if unit == "h" else qty * 24 * 60
+        else:
+            hms = _HMS_DUR_RE.match(value)
+            if not hms:
+                raise ValueError(
+                    f"reserved_duration must be minutes, '<N>m|h|d', or 'HH:MM:SS'; got {value!r}"
+                )
+            h, m, s = int(hms.group(1)), int(hms.group(2)), int(hms.group(3))
+            if s != 0:
+                raise ValueError("reserved_duration seconds must be 00 (minute granularity).")
+            minutes = h * 60 + m
+    else:
+        raise ValueError(f"Unsupported reserved_duration type: {type(value).__name__}")
+
+    if not (MIN_RESERVED_MINUTES <= minutes <= MAX_RESERVED_MINUTES):
+        raise ValueError(
+            f"reserved_duration must be between {MIN_RESERVED_MINUTES} minutes (30m) "
+            f"and {MAX_RESERVED_MINUTES} minutes (7d / 168:00:00); got {minutes} minutes."
+        )
+    return minutes
+
+
+def _minutes_to_hms(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}:00"
+
+
+@dataclass
+class StageRoutingPolicy:
+    """Portable, secret-free multi-stage compute routing policy.
+
+    Safe to store in ``.fms`` project archives and canonical Python exports:
+    never holds CLI tokens, JWTs, Slurm job IDs, or PCSS grant identifiers.
+    """
+
+    default: str = "local"
+    local_lane: str = "auto"
+    transfer_mode: str = "smart_sync"
+    stage_kind_routes: dict[str, str] = field(default_factory=dict)
+    stage_overrides: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.default = self.default.strip().lower()
+        if self.default not in VALID_ENGINE_TARGETS:
+            raise ValueError(
+                f"default target must be one of {sorted(VALID_ENGINE_TARGETS)}, got {self.default!r}"
+            )
+        self.local_lane = self.local_lane.strip().lower()
+        if self.local_lane not in VALID_LOCAL_LANES:
+            raise ValueError(
+                f"local_lane must be one of {sorted(VALID_LOCAL_LANES)}, got {self.local_lane!r}"
+            )
+        self.transfer_mode = self.transfer_mode.strip().lower()
+        if self.transfer_mode not in VALID_TRANSFER_MODES:
+            raise ValueError(
+                f"transfer_mode must be one of {sorted(VALID_TRANSFER_MODES)}, got {self.transfer_mode!r}"
+            )
+        normalized_kinds: dict[str, str] = {}
+        for kind, target in self.stage_kind_routes.items():
+            k = kind.strip().lower()
+            t = target.strip().lower()
+            if k not in _CANONICAL_STAGE_KINDS:
+                raise ValueError(
+                    f"Unknown compute stage kind {kind!r}; expected one of {sorted(_CANONICAL_STAGE_KINDS)}"
+                )
+            if t not in VALID_ENGINE_TARGETS:
+                raise ValueError(
+                    f"Invalid target {target!r} for stage kind {kind!r}"
+                )
+            normalized_kinds[k] = t
+        self.stage_kind_routes = normalized_kinds
+
+        normalized_overrides: dict[str, str] = {}
+        for stage_id, target in self.stage_overrides.items():
+            sid = stage_id.strip()
+            t = target.strip().lower()
+            if not sid:
+                raise ValueError("stage_overrides keys must be non-empty stage IDs.")
+            if t not in VALID_ENGINE_TARGETS:
+                raise ValueError(
+                    f"Invalid target {target!r} for stage override {stage_id!r}"
+                )
+            normalized_overrides[sid] = t
+        self.stage_overrides = normalized_overrides
+
+    def resolve(self, stage_kind: str, stage_id: Optional[str] = None) -> str:
+        """Resolve effective execution target for a stage instance."""
+        if stage_id and stage_id in self.stage_overrides:
+            return self.stage_overrides[stage_id]
+        key = stage_kind.strip().lower()
+        if key in self.stage_kind_routes:
+            return self.stage_kind_routes[key]
+        return self.default
+
+    @classmethod
+    def hybrid_spectral(cls) -> "StageRoutingPolicy":
+        """Preset: keep mesh/relax/fields local, route heavy dynamics/spectra/sweeps to PCSS."""
+        return cls(
+            default="local",
+            local_lane="auto",
+            transfer_mode="smart_sync",
+            stage_kind_routes={
+                entry["stage_kind"]: entry["recommended_hybrid_target"]
+                for entry in COMPUTE_STAGE_CATALOG
+            },
+        )
+
+    def complete_stage_kind_routes(self) -> dict[str, str]:
+        """Return total map across all 19 canonical stage kinds."""
+        return {
+            entry["stage_kind"]: self.stage_kind_routes.get(entry["stage_kind"], self.default)
+            for entry in COMPUTE_STAGE_CATALOG
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "default_target": self.default,
+            "local_lane": self.local_lane,
+            "transfer_mode": self.transfer_mode,
+            "stage_kind_routes": self.complete_stage_kind_routes(),
+            "stage_overrides": dict(self.stage_overrides),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "StageRoutingPolicy":
+        return cls(
+            default=str(payload.get("default_target", payload.get("default", "local"))),
+            local_lane=str(payload.get("local_lane", "auto")),
+            transfer_mode=str(payload.get("transfer_mode", "smart_sync")),
+            stage_kind_routes=dict(payload.get("stage_kind_routes", {})),
+            stage_overrides=dict(payload.get("stage_overrides", {})),
+        )
+
+    def to_python_code(self) -> str:
+        """Render a canonical, editable Python DSL declaration for this routing policy."""
+        custom_routes = {
+            k: v for k, v in sorted(self.stage_kind_routes.items()) if v != self.default
+        }
+        lines = [
+            "routing = fm.StageRoutingPolicy(",
+            f'    default="{self.default}",',
+            f'    local_lane="{self.local_lane}",',
+            f'    transfer_mode="{self.transfer_mode}",',
+            f"    stage_kind_routes={custom_routes!r},",
+            f"    stage_overrides={dict(sorted(self.stage_overrides.items()))!r},",
+            ")",
+        ]
+        return "\n".join(lines)
+
+
+@dataclass
+class MicroLabRemoteEngine:
+    """Context-managed client for Fullmag Hybrid Local-UI + Remote PCSS Compute."""
+
+    routing: StageRoutingPolicy = field(default_factory=StageRoutingPolicy.hybrid_spectral)
+    project_id: Optional[int] = None
+    partition: Optional[str] = None
+    device: str = "auto"
+    num_cpus: int = 8
+    memory_gb: int = 32
+    reserved_duration: int | str = "04:00:00"
+    idle_auto_release_minutes: int = 60
+    pool_max_workers: int = 4
+    per_compute_time_limit: str = "02:00:00"
+    failure_policy: str = "continue_independent"
+    share_reservation_across_projects: bool = True
+    non_blocking_per_compute: bool = True
+    output_directory: Optional[str] = None
+    auto_reserve: bool = False
+    release_on_exit: bool = False
+    reservation_name: str = "fullmag-remote-engine"
+    workspace_project_id: Optional[str] = None
+    local_api_url: Optional[str] = None
+    local_api_token: Optional[str] = None
+    session_handle: Optional[str] = field(default=None, repr=False)
+    cli_token: Optional[str] = field(default=None, repr=False)
+    request_timeout_s: float = 30.0
+
+    _transport: Optional[HttpTransport] = field(default=None, init=False, repr=False)
+    _resolved_handle: Optional[str] = field(default=None, init=False, repr=False)
+    _synced_policy: Optional[dict[str, Any]] = field(default=None, init=False, repr=False)
+    _active_reservation: Optional[dict[str, Any]] = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.device = self.device.strip().lower()
+        if self.device not in VALID_DEVICES:
+            raise ValueError(
+                f"device must be one of {sorted(VALID_DEVICES)}, got {self.device!r}"
+            )
+        if self.partition is None:
+            self.partition = "standard" if self.device == "cpu" else "proxima"
+        else:
+            self.partition = self.partition.strip().lower()
+        if self.partition not in VALID_PARTITIONS:
+            raise ValueError(
+                f"partition must be one of {sorted(VALID_PARTITIONS)}, got {self.partition!r}"
+            )
+        if self.device == "gpu" and self.partition in CPU_ONLY_PARTITIONS:
+            raise ExecutionLaneViolationError(
+                f"Forced device='gpu' cannot run on CPU-only partition {self.partition!r}. "
+                "Use partition='proxima' or device='auto'/'cpu'."
+            )
+        if self.device == "cpu" and self.partition == "proxima":
+            raise ExecutionLaneViolationError("CPU only requires 'standard' or 'proxima-cpu'.")
+        if self.project_id is not None:
+            _validate_positive_int("project_id", self.project_id)
+        _validate_positive_int("num_cpus", self.num_cpus)
+        _validate_positive_int("memory_gb", self.memory_gb)
+        _validate_positive_int("pool_max_workers", self.pool_max_workers)
+        if not 4 <= self.num_cpus <= 128:
+            raise ValueError("num_cpus must be between 4 and 128.")
+        if self.memory_gb > 1024:
+            raise ValueError("memory_gb must be between 1 and 1024.")
+        if self.pool_max_workers > 32:
+            raise ValueError("pool_max_workers must be between 1 and 32.")
+        self.reserved_duration_minutes = parse_reserved_duration_minutes(self.reserved_duration)
+        self.per_compute_time_limit = _validate_time_limit(self.per_compute_time_limit)
+        if tuple(map(int, self.per_compute_time_limit.split(":"))) > (168, 0, 0):
+            raise ValueError("per_compute_time_limit cannot exceed 168:00:00.")
+        if self.idle_auto_release_minutes < 0 or self.idle_auto_release_minutes > MAX_RESERVED_MINUTES:
+            raise ValueError("idle_auto_release_minutes must be between 0 and 10080 (7 days).")
+
+    def __enter__(self) -> "MicroLabRemoteEngine":
+        base_url = normalize_base_url(resolve_url(self.local_api_url))
+        if not is_loopback_host(base_url):
+            raise MicroLabDisabledError(
+                "MicroLabRemoteEngine must target a local loopback Fullmag host."
+            )
+        self._transport = HttpTransport(
+            base_url=base_url,
+            token=self.local_api_token,
+            timeout=self.request_timeout_s,
+        )
+        self._resolved_handle = self._authenticate()
+        self.sync_policy()
+        if self.auto_reserve:
+            self.reserve()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            if self.release_on_exit and self._active_reservation is not None:
+                res_id = self._active_reservation.get("reservation_id")
+                if isinstance(res_id, str) and res_id:
+                    self.release_reservation(res_id)
+        finally:
+            if self._transport is not None:
+                self._transport.close()
+                self._transport = None
+
+    def _require_transport(self) -> HttpTransport:
+        if self._transport is None:
+            raise MicroLabPoolError(
+                "MicroLabRemoteEngine must be entered (`with fm.remote_engine(...) as engine:`) first."
+            )
+        return self._transport
+
+    def _headers(self) -> dict[str, str]:
+        if not self._resolved_handle:
+            raise MicroLabAuthenticationError("No active MicroLab session handle.")
+        return {SESSION_HEADER: self._resolved_handle}
+
+    def _authenticate(self) -> str:
+        transport = self._require_transport()
+        explicit = self.session_handle or os.environ.get(MICROLAB_SESSION_ENV)
+        if explicit:
+            return explicit.strip()
+        cli_tok = self.cli_token or os.environ.get(MICROLAB_CLI_TOKEN_ENV)
+        if cli_tok:
+            try:
+                resp = transport.request(
+                    "POST",
+                    "/v2/platform/microlab/session",
+                    json_body={"cli_token": cli_tok.strip()},
+                )
+                return str(resp["session_handle"])
+            except (ApiError, FullmagConnectionError) as err:
+                raise MicroLabAuthenticationError(f"MicroLab CLI login failed: {err}") from err
+        try:
+            resp = transport.request(
+                "POST",
+                "/v2/platform/microlab/session",
+                json_body={"device_login": True},
+            )
+            if isinstance(resp, dict) and resp.get("session_handle"):
+                return str(resp["session_handle"])
+        except (ApiError, FullmagConnectionError):
+            pass
+        raise MicroLabAuthenticationError(
+            "No signed-in MicroLab session on the local Fullmag host. Sign in via Control Room "
+            "or pass session_handle / cli_token."
+        )
+
+    def catalog(self) -> dict[str, Any]:
+        """Fetch the server's canonical 19-stage ComputeStageRoutingCatalog."""
+        return dict(
+            self._require_transport().request("GET", "/v2/platform/microlab/remote-engine/catalog")
+        )
+
+    def state(self) -> dict[str, Any]:
+        """Fetch current Remote Engine coordinator state, reservations, runs, and cache stats."""
+        return dict(
+            self._require_transport().request(
+                "GET",
+                "/v2/platform/microlab/remote-engine/state",
+                extra_headers=self._headers(),
+            )
+        )
+
+    def sync_policy(self) -> dict[str, Any]:
+        """Persist ``self.routing`` and PCSS defaults to the local HybridEngineCoordinator."""
+        payload = {
+            **self.routing.to_dict(),
+            "pcss_defaults": {
+                **({"project_id": self.project_id} if self.project_id is not None else {}),
+                "partition": self.partition,
+                "requested_device": self.device,
+                "num_cpus": self.num_cpus,
+                "memory_gb": self.memory_gb,
+                "reserved_duration_minutes": self.reserved_duration_minutes,
+                "idle_auto_release_minutes": self.idle_auto_release_minutes,
+                "pool_max_workers": self.pool_max_workers,
+                "per_compute_time_limit": self.per_compute_time_limit,
+                "failure_policy": self.failure_policy,
+                "share_reservation_across_projects": self.share_reservation_across_projects,
+                "non_blocking_per_compute": self.non_blocking_per_compute,
+                **(
+                    {"output_directory": self.output_directory}
+                    if self.output_directory
+                    else {}
+                ),
+            },
+        }
+        if self.routing.stage_overrides and self.workspace_project_id:
+            payload["stage_override_session_id"] = self.workspace_project_id
+        response = dict(
+            self._require_transport().request(
+                "PUT",
+                "/v2/platform/microlab/remote-engine/policy",
+                json_body=payload,
+                extra_headers=self._headers(),
+            )
+        )
+
+        self._synced_policy = deepcopy(response["policy"])
+        return response
+
+    def reserve(
+        self,
+        *,
+        name: Optional[str] = None,
+        duration: Optional[int | str] = None,
+        project_id: Optional[int] = None,
+        request_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Allocate a persistent warm PCSS Reserved Engine (`30 min – 7 days`)."""
+        pid = project_id if project_id is not None else self.project_id
+        if pid is None:
+            raise ValueError("project_id is required to allocate a PCSS Reserved Engine.")
+        dur_min = (
+            parse_reserved_duration_minutes(duration)
+            if duration is not None
+            else self.reserved_duration_minutes
+        )
+        body: dict[str, Any] = {
+            "request_id": str(uuid4() if request_id is None else UUID(request_id)),
+            "name": name or self.reservation_name,
+            "project_id": pid,
+            "partition": self.partition,
+            "requested_device": self.device,
+            "num_cpus": self.num_cpus,
+            "memory_gb": self.memory_gb,
+            "duration_minutes": dur_min,
+            "idle_auto_release_minutes": self.idle_auto_release_minutes,
+        }
+        if self.workspace_project_id:
+            body["workspace_project_id"] = self.workspace_project_id
+        lease = dict(
+            self._require_transport().request(
+                "POST",
+                "/v2/platform/microlab/remote-engine/reservations",
+                json_body=body,
+                extra_headers=self._headers(),
+            )
+        )
+        self._active_reservation = lease
+        return lease
+
+    def attach_reservation(
+        self, reservation_id: str, *, workspace_project_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"action": "attach"}
+        if workspace_project_id:
+            body["workspace_project_id"] = workspace_project_id
+        lease = dict(
+            self._require_transport().request(
+                "POST",
+                f"/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
+                json_body=body,
+                extra_headers=self._headers(),
+            )
+        )
+        self._active_reservation = lease
+        return lease
+
+    def detach_reservation(self, reservation_id: str) -> dict[str, Any]:
+        return dict(
+            self._require_transport().request(
+                "POST",
+                f"/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
+                json_body={"action": "detach"},
+                extra_headers=self._headers(),
+            )
+        )
+
+    def release_reservation(self, reservation_id: str) -> dict[str, Any]:
+        lease = dict(
+            self._require_transport().request(
+                "POST",
+                f"/v2/platform/microlab/remote-engine/reservations/{reservation_id}/control",
+                json_body={"action": "release"},
+                extra_headers=self._headers(),
+            )
+        )
+        if self._active_reservation and self._active_reservation.get("reservation_id") == reservation_id:
+            self._active_reservation = None
+        return lease
+
+    def plan_stages(
+        self,
+        stages: Sequence[Mapping[str, Any]],
+        *,
+        reservation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Compute deterministic multi-stage routing, handoffs, transfer estimates, and preflight."""
+        body: dict[str, Any] = {"stages": [dict(s) for s in stages]}
+        if self.workspace_project_id:
+            body["workspace_project_id"] = self.workspace_project_id
+        rid = reservation_id or (
+            self._active_reservation.get("reservation_id") if self._active_reservation else None
+        )
+        if rid:
+            body["reservation_id"] = rid
+        return dict(
+            self._require_transport().request(
+                "POST",
+                "/v2/platform/microlab/remote-engine/plan",
+                json_body=body,
+                extra_headers=self._headers(),
+            )
+        )
+
+    def run_current_study(
+        self,
+        name: str,
+        *,
+        session_id: str,
+        scene_revision: int,
+        request_id: Optional[str] = None,
+        reservation_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Run the committed scene with the last acknowledged routing policy.
+
+        Reuse the same request_id when retrying an ambiguous response. Local
+        stages are exported by Fullmag from this specific scene revision.
+        """
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("A session_id is required.")
+        if type(scene_revision) is not int or scene_revision < 0:
+            raise ValueError("scene_revision must be a non-negative integer.")
+        if self._synced_policy is None:
+            raise MicroLabPoolError("Call sync_policy() before launching a study.")
+        body: dict[str, Any] = {
+            "name": name,
+            "workspace_project_id": session_id,
+            "current_study": {
+                "session_id": session_id,
+                "scene_revision": scene_revision,
+                "request_id": str(uuid4() if request_id is None else UUID(request_id)),
+            },
+            "expected_policy": deepcopy(self._synced_policy),
+        }
+        rid = reservation_id or (
+            self._active_reservation.get("reservation_id") if self._active_reservation else None
+        )
+        if rid:
+            body["reservation_id"] = rid
+        return dict(
+            self._require_transport().request(
+                "POST",
+                "/v2/platform/microlab/remote-engine/runs",
+                json_body=body,
+                extra_headers=self._headers(),
+            )
+        )
+
+    def run_hybrid(
+        self,
+        name: str,
+        stages: Sequence[Mapping[str, Any]],
+        *,
+        shared_assets: Sequence[Mapping[str, Any]] = (),
+        reservation_id: Optional[str] = None,
+        transfer_mode: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Submit explicit PCSS scripts. For mixed routing use run_current_study()."""
+        if transfer_mode is not None and transfer_mode not in VALID_TRANSFER_MODES:
+            raise ValueError("Temporary workers require a complete local result copy.")
+        body: dict[str, Any] = {
+            "name": name,
+            "stages": [dict(s) for s in stages],
+            "shared_assets": [dict(a) for a in shared_assets],
+            "transfer_mode": transfer_mode or self.routing.transfer_mode,
+        }
+        if self.project_id is not None:
+            body["project_id"] = self.project_id
+        if self.workspace_project_id:
+            body["workspace_project_id"] = self.workspace_project_id
+        if self.output_directory:
+            body["output_directory"] = self.output_directory
+        rid = reservation_id or (
+            self._active_reservation.get("reservation_id") if self._active_reservation else None
+        )
+        if rid:
+            body["reservation_id"] = rid
+        return dict(
+            self._require_transport().request(
+                "POST",
+                "/v2/platform/microlab/remote-engine/runs",
+                json_body=body,
+                extra_headers=self._headers(),
+            )
+        )
+
+    def get_run(self, run_id: str) -> dict[str, Any]:
+        return dict(
+            self._require_transport().request(
+                "GET",
+                f"/v2/platform/microlab/remote-engine/runs/{run_id}",
+                extra_headers=self._headers(),
+            )
+        )
+
+    def cancel_run(self, run_id: str) -> dict[str, Any]:
+        return dict(
+            self._require_transport().request(
+                "POST",
+                f"/v2/platform/microlab/remote-engine/runs/{run_id}/control",
+                json_body={"action": "cancel"},
+                extra_headers=self._headers(),
+            )
+        )
+
+    def resume_run(self, run_id: str) -> dict[str, Any]:
+        return dict(
+            self._require_transport().request(
+                "POST",
+                f"/v2/platform/microlab/remote-engine/runs/{run_id}/control",
+                json_body={"action": "resume_from_failed_stage"},
+                extra_headers=self._headers(),
+            )
+        )
+
+
+def remote_engine(**kwargs: Any) -> MicroLabRemoteEngine:
+    """Create a context-managed :class:`MicroLabRemoteEngine` for hybrid local/PCSS studies."""
+    return MicroLabRemoteEngine(**kwargs)

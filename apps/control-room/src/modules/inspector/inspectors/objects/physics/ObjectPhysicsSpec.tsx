@@ -6,6 +6,7 @@ import {
   HelpCircle,
   Plus,
   Sliders,
+  Thermometer,
   Zap,
 } from "lucide-react";
 import { useCallback, useMemo, useState, type ReactElement } from "react";
@@ -53,6 +54,12 @@ import type {
   InspectorNotice,
   InspectorSpec,
 } from "../../../template";
+import {
+  buildObjectInteractionToggleDefs,
+  commitToggleStrainThermodynamicLaw,
+  ObjectVdwThermoLlbSection,
+  summarizeObjectVdwThermoLlb,
+} from "./ObjectVdwThermoLlbSection";
 import { PhysicsInteractionHelpDialog } from "./PhysicsInteractionHelpDialog";
 import { PhysicsModuleInspectorPanel } from "./PhysicsModuleSpec";
 import {
@@ -199,55 +206,7 @@ function ObjectPhysicsMatrixInspectorPanel({
   );
 
   const interactions = useMemo<readonly ObjectInteractionToggleRow[]>(() => {
-    const defs: readonly {
-      kind: ObjectInteractionToggleRow["kind"];
-      label: string;
-      subtitle: string;
-      required: boolean;
-    }[] = [
-      {
-        kind: "exchange",
-        label: "Symmetric exchange",
-        subtitle: "Heisenberg continuum stiffness Aex (∇m)²",
-        required: true,
-      },
-      {
-        kind: "uniaxial_anisotropy",
-        label: "Uniaxial anisotropy",
-        subtitle: "Ku1 sin²θ + Ku2 sin⁴θ along easy/cone axis û",
-        required: false,
-      },
-      {
-        kind: "cubic_anisotropy",
-        label: "Cubic anisotropy",
-        subtitle: "Kc1, Kc2, Kc3 along orthogonal crystal axes (ĉ1, ĉ2)",
-        required: false,
-      },
-      {
-        kind: "interfacial_dmi",
-        label: "Interfacial DMI",
-        subtitle: "Néel-type chiral exchange Dind with interface normal n̂",
-        required: false,
-      },
-      {
-        kind: "bulk_dmi",
-        label: "Bulk DMI",
-        subtitle: "Bloch-type B20 chiral exchange Dbulk (m · ∇ × m)",
-        required: false,
-      },
-      {
-        kind: "elasticity",
-        label: "Continuum elasticity",
-        subtitle: "Elastic stiffness tensor C_ijkl, density ρ, and mechanical damping",
-        required: false,
-      },
-      {
-        kind: "magnetoelastic",
-        label: "Magnetoelastic coupling",
-        subtitle: "Bidirectional magnetostrictive coupling B1, B2 & Melcher lattice rotation",
-        required: false,
-      },
-    ];
+    const defs = buildObjectInteractionToggleDefs(sceneObj, matProps);
 
     return defs.map((def) => {
       const state = readObjectInteractionState(
@@ -280,8 +239,13 @@ function ObjectPhysicsMatrixInspectorPanel({
     [objectId, physicsGraph.data?.modules],
   );
 
-  const baseline = useMemo<ObjectPhysicsMatrixDraft>(
-    () => ({
+  const baseline = useMemo<ObjectPhysicsMatrixDraft>(() => {
+    const vdwSummary = summarizeObjectVdwThermoLlb({
+      sceneObj,
+      matProps,
+      studyRec,
+    });
+    return {
       objectId,
       objectName: sceneObj?.name?.trim() || objectId || "Object",
       exists: Boolean(sceneObj),
@@ -289,15 +253,36 @@ function ObjectPhysicsMatrixInspectorPanel({
       transportAndSpinLinks,
       demagGlobalEnabled: studyRec?.demag_enabled !== false,
       discretization: interactionDiscretization,
-    }),
-    [
-      interactionDiscretization,
-      interactions,
-      objectId,
-      sceneObj,
-      studyRec?.demag_enabled,
-      transportAndSpinLinks,
-    ],
+      ...vdwSummary,
+    };
+  }, [
+    interactionDiscretization,
+    interactions,
+    matProps,
+    objectId,
+    sceneObj,
+    studyRec,
+    transportAndSpinLinks,
+  ]);
+
+  const toggleStrainThermodynamicLaw = useCallback(
+    async (nextEnabled: boolean) => {
+      try {
+        setMutationFeedback(null);
+        await commitToggleStrainThermodynamicLaw({
+          nextEnabled,
+          matProps,
+          sceneData: scene.data,
+          api: kernel.api,
+          authoringHistory: kernel.authoringHistory,
+          resources: kernel.resources,
+          sessionScopeKey,
+        });
+      } catch (error) {
+        setMutationFeedback({ tone: "err", text: errorMessage(error) });
+      }
+    },
+    [kernel.api, kernel.authoringHistory, kernel.resources, matProps, scene.data, sessionScopeKey],
   );
 
   const patchObjectStackState = useCallback(
@@ -669,6 +654,28 @@ function ObjectPhysicsMatrixInspectorPanel({
           ],
         },
         {
+          id: "object-physics-vdw-thermo-llb",
+          title: "vdW Thermodynamics & LLB Dynamics",
+          icon: Thermometer,
+          defaultOpen: true,
+          rows: [
+            {
+              type: "custom",
+              wide: true,
+              render: (ctx) => (
+                <ObjectVdwThermoLlbSection
+                  draft={ctx.draft}
+                  objectId={objectId}
+                  selectNode={ctx.selectNode}
+                  onToggleStrainLaw={(checked) => {
+                    void toggleStrainThermodynamicLaw(checked);
+                  }}
+                />
+              ),
+            },
+          ],
+        },
+        {
           id: "object-physics-transport-spin",
           title: "Charge transport, spin diffusion & torques",
           icon: Zap,
@@ -866,6 +873,7 @@ function ObjectPhysicsMatrixInspectorPanel({
       mutationFeedback,
       objectId,
       patchObjectStackState,
+      toggleStrainThermodynamicLaw,
       transportDisabledReason,
     ],
   );

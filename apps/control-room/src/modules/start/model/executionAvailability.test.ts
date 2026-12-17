@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 
+import type { GpuInventoryView } from "@/shared/compute/gpuSelectionModel";
+
 import type {
   ComputeEnvironment,
   ComputeNodeInventorySummary,
   ComputeNodeSnapshotSummary,
 } from "./types";
-import { resolveExecutionAvailability } from "./executionAvailability";
+import { resolveExecutionAvailability, standaloneScriptGpuReady } from "./executionAvailability";
 
 const lane = (
   backend: "FDM" | "FEM",
@@ -134,5 +136,84 @@ describe("execution availability", () => {
 
     expect(availability.byBackend.auto.cpu.enabled).toBe(true);
     expect(availability.byBackend.auto.gpu.enabled).toBe(false);
+  });
+});
+
+describe("standalone desktop script GPU", () => {
+  const view: GpuInventoryView = {
+    schema_version: "fullmag.platform_gpus.v1",
+    status: "available",
+    sample_time_unix_ms: 10_000,
+    compiled_cuda_architectures: ["80-real", "80-virtual"],
+    active_reservations: [],
+    devices: [{
+      host_index: 0, uuid: "GPU-0", name: "RTX", pci_bus_id: "01",
+      compute_capability: "8.9", compute_capability_major: 8, compute_capability_minor: 9,
+      memory_total_bytes: 4096, memory_free_bytes: 4096, memory_used_bytes: 0,
+      utilization_gpu_percent: 0, utilization_memory_percent: 0,
+      arch_compatible: true, policy_allowed: true, eligibility: "available",
+      eligibility_reason: "available", score: 1,
+    }],
+  };
+  const host: ComputeEnvironment = {
+    ...compute(), source: "runtime",
+    gpus: [{ ...compute().gpus[0], index: 0, uuid: "GPU-0" }],
+  };
+  const service = { configured: false, state: "not_configured" } as const;
+  const local = {
+    localScript: true, compute: host, inventoryAgeMs: 1200,
+    service: { status: "ready", data: service },
+    inventory: { status: "ready", data: view },
+  } as const;
+  const unprobed: ComputeNodeInventorySummary = {
+    ...inventory({ state: "not_probed" }), nodeCount: 0, nodes: [],
+  };
+
+  it("allows local script overrides without qualifying managed profiles or missing lanes", () => {
+    const source = input({ compute: host, nodeInventory: unprobed });
+    const standalone = standaloneScriptGpuReady(local);
+    expect(standalone).toBe(true);
+    expect(resolveExecutionAvailability(source).byBackend.auto.gpu.enabled).toBe(false);
+    const availability = resolveExecutionAvailability(source, standalone).byBackend;
+    expect(availability.auto.gpu.enabled).toBe(true);
+    expect(availability.fdm.gpu.enabled).toBe(true);
+    expect(availability.fem.gpu.enabled).toBe(false);
+    expect(availability.hybrid.gpu.enabled).toBe(false);
+    for (const nodeInventory of [
+      inventory({ state: "not_probed", sampleFreshness: "stale" }),
+      { ...unprobed, refreshFailed: true },
+      { ...unprobed, hasSnapshot: false },
+      { ...unprobed, state: "unavailable" as const },
+    ]) {
+      expect(resolveExecutionAvailability({ ...source, nodeInventory }, standalone)
+        .byBackend.auto.gpu.enabled).toBe(false);
+    }
+    expect(resolveExecutionAvailability({ ...source, stale: true }, standalone)
+      .byBackend.auto.gpu.enabled).toBe(false);
+  });
+
+  it("requires a local script, explicit absence of the service and a fresh matching GPU", () => {
+    const changes: Partial<Parameters<typeof standaloneScriptGpuReady>[0]>[] = [
+      { localScript: false },
+      { compute: { ...host, source: "desktop" } },
+      { service: { ...local.service, data: null } },
+      { service: { ...local.service, data: { configured: true, state: "ready" } } },
+      { service: { ...local.service, data: { ...service, state: "unknown" } } },
+      { service: { ...local.service, refreshError: new Error() } },
+      { inventory: { ...local.inventory, refreshError: new Error() } },
+      { inventory: { ...local.inventory, status: "error" } },
+      { inventory: { ...local.inventory, data: { ...view, compiled_cuda_architectures: [] } } },
+      { inventoryAgeMs: 30_001 },
+    ];
+    for (const change of changes) expect(standaloneScriptGpuReady({ ...local, ...change })).toBe(false);
+    const devices: Partial<GpuInventoryView["devices"][number]>[] = [
+      { host_index: 1 }, { uuid: "GPU-1" }, { arch_compatible: false },
+      { policy_allowed: false }, { eligibility: "reserved_by_other" },
+      { eligibility: "masked_by_environment" }, { eligibility: "insufficient_vram" },
+    ];
+    for (const device of devices) {
+      const data = { ...view, devices: [{ ...view.devices[0], ...device }] };
+      expect(standaloneScriptGpuReady({ ...local, inventory: { ...local.inventory, data } })).toBe(false);
+    }
   });
 });

@@ -1712,11 +1712,9 @@ pub(super) fn native_bloch_floquet_modes_from_typed_result(
         .ok_or_else(|| RunError {
             message: "native Bloch/Floquet typed modal result JSON is missing modes[]".to_string(),
         })?;
-    modes
-        .iter()
-        .zip(typed_modes.iter())
-        .enumerate()
-        .map(|(index, (mode, typed_mode))| {
+    let is_bdmm = matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_));
+    let mut parsed = Vec::new();
+    for (index, (mode, typed_mode)) in modes.iter().zip(typed_modes.iter()).enumerate() {
             if mode.get("q_layout").and_then(serde_json::Value::as_str)
                 != Some("doubled_real_split")
                 || mode
@@ -1730,9 +1728,102 @@ pub(super) fn native_bloch_floquet_modes_from_typed_result(
                     ),
                 });
             }
-            native_bloch_floquet_mode_from_json(plan, mode, payload, Some(typed_mode))
-        })
-        .collect()
+            if is_bdmm {
+                let embedded = native_modal_typed_complex_values(typed_mode.q, "q")?;
+                let projected = deembed_native_bloch_floquet_mode_vector(
+                    &embedded, payload.physical_complex_dof,
+                )?;
+                // The real representation includes the conjugate Bloch sector.
+                // Its projection onto the requested physical sector vanishes.
+                let norm = |v: &[Complex64]| v.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+                if norm(&projected) <= 1.0e-8 * norm(&embedded) { continue; }
+            }
+            parsed.push(native_bloch_floquet_mode_from_json(plan, mode, payload, Some(typed_mode))?);
+    }
+    if is_bdmm {
+        return independent_bdmm_modes(plan, payload, parsed);
+    }
+    Ok(parsed)
+}
+
+fn independent_bdmm_modes(
+    plan: &FemEigenPlanIR,
+    payload: &NativeBlochFloquetDensePayload,
+    mut modes: Vec<NativeModalEigenpair>,
+) -> Result<Vec<NativeModalEigenpair>, RunError> {
+    fn inner(mass: &[Vec<Complex64>], left: &[Complex64], right: &[Complex64]) -> Complex64 {
+        let mut result = Complex64::new(0.0, 0.0);
+        for (row, entries) in mass.iter().enumerate() {
+            for (col, value) in entries.iter().enumerate() {
+                result += left[row].conj() * value * right[col];
+            }
+        }
+        result
+    }
+    modes.sort_by(|a, b| a.frequency_hz.total_cmp(&b.frequency_hz));
+    let mut retained: Vec<NativeModalEigenpair> = Vec::new();
+    for mut mode in modes {
+        let mut v = mode.vector.clone();
+        let original_norm = inner(&payload.physical_mass, &v, &v).re.max(0.0).sqrt();
+        // Modified Gram-Schmidt in the physical mass metric removes duplicate
+        // projections while preserving independent vectors in a degenerate space.
+        for _ in 0..2 {
+            for previous in retained.iter().filter(|previous| {
+                (previous.frequency_hz - mode.frequency_hz).abs()
+                    <= 1.0e-10 * previous.frequency_hz.abs().max(mode.frequency_hz.abs()).max(1.0)
+            }) {
+                let denominator = inner(&payload.physical_mass, &previous.vector, &previous.vector);
+                let coefficient = inner(&payload.physical_mass, &previous.vector, &v) / denominator;
+                for (value, basis) in v.iter_mut().zip(&previous.vector) { *value -= coefficient * basis; }
+            }
+        }
+        let remaining_norm = inner(&payload.physical_mass, &v, &v).re.max(0.0).sqrt();
+        if !remaining_norm.is_finite() || remaining_norm <= 1.0e-8 * original_norm { continue; }
+        let (v, _) = normalize_complex_mode_and_scale(&v, &payload.physical_mass, &plan.normalization)?;
+        // Lift the selected physical sector back to the real split to certify
+        // the projected mode, including any orthogonalization.
+        let mut lifted = Vec::with_capacity(2 * v.len());
+        lifted.extend(v.iter().copied());
+        lifted.extend(v.iter().map(|value| -Complex64::i() * *value));
+        let (absolute, relative, linf) = gyrotropic_pencil_residual_norms(
+            &payload.stiffness, &payload.gyrotropic_row_major,
+            Complex64::new(mode.eigenvalue_real, mode.eigenvalue_imag), &lifted,
+        );
+        let tolerance = plan.solver_policy.as_ref().and_then(|p| p.residual_tolerance).unwrap_or(1.0e-8);
+        if !relative.is_finite() || relative > tolerance.max(1.0e-10) {
+            return Err(RunError { message: format!("FEM BDMM projected mode residual {relative:e} exceeds tolerance {tolerance:e}") });
+        }
+        mode.mass_norm = complex_mass_norm(&payload.physical_mass, &v).re;
+        mode.vector = v;
+        mode.residual_absolute_l2 = Some(absolute);
+        mode.residual_relative_l2 = relative;
+        mode.residual_linf = Some(linf);
+        mode.block_residual_q = relative;
+        retained.push(mode);
+        if retained.len() >= plan.count as usize { break; }
+    }
+    // count caps the selected physical modes. A narrow window may contain
+    // fewer. The caller rejects an empty solve and records the selection
+    // separately from the native candidate count and window certificate.
+    assign_modal_frequency_clusters(&mut retained);
+    Ok(retained)
+}
+
+fn validate_conservative_bdmm_lambda(real: f64, imag: f64) -> Result<(), RunError> {
+    if !real.is_finite() || !imag.is_finite() || real.abs() > 1.0e-9 * imag.abs().max(1.0) {
+        return Err(RunError {
+            message: format!("FEM BDMM requires a purely imaginary conservative eigenvalue, got {real} + i {imag}"),
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn bdmm_rejects_growth_or_decay_in_the_conservative_spectrum() {
+    validate_conservative_bdmm_lambda(0.1, 1.0e10).unwrap();
+    for real in [1.0e4, -1.0e4, f64::NAN] {
+        assert!(validate_conservative_bdmm_lambda(real, 1.0e10).is_err());
+    }
 }
 
 fn native_bloch_floquet_mode_from_json(
@@ -1786,6 +1877,9 @@ fn native_bloch_floquet_mode_from_json(
     let frequency_hz = required_f64(mode, "frequency_hz")?;
     let omega_rad_s = required_f64(mode, "omega_rad_s")?;
     validate_native_modal_lambda_frequency_mapping(eigenvalue_imag, omega_rad_s, frequency_hz)?;
+    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        validate_conservative_bdmm_lambda(eigenvalue_real, eigenvalue_imag)?;
+    }
     let lambda = Complex64::new(eigenvalue_real, eigenvalue_imag);
     let (residual_absolute_l2, residual_relative_l2, residual_linf) =
         gyrotropic_pencil_residual_norms(
@@ -1888,6 +1982,9 @@ fn native_modal_mode_from_json(
     let frequency_hz = required_f64(mode, "frequency_hz")?;
     let omega_rad_s = required_f64(mode, "omega_rad_s")?;
     validate_native_modal_lambda_frequency_mapping(eigenvalue_imag, omega_rad_s, frequency_hz)?;
+    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Bdmm(_)) {
+        validate_conservative_bdmm_lambda(eigenvalue_real, eigenvalue_imag)?;
+    }
     let lambda = Complex64::new(eigenvalue_real, eigenvalue_imag);
     let (residual_absolute_l2, residual_relative_l2, residual_linf) =
         gyrotropic_pencil_residual_norms(stiffness_omega, gyrotropic_row_major, lambda, &vector);
@@ -2548,6 +2645,55 @@ pub(super) fn gyrotropic_pencil_residual_norms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bdmm_gamma_rejects_nonconservative_magnetic_modes() {
+        let mut plan = crate::fem::eigen_tests::minimal_native_modal_plan();
+        plan.operator.kind = fullmag_ir::EigenOperatorIR::Bdmm(Default::default());
+        plan.k_sampling = Some(fullmag_ir::KSamplingIR::Single { k_vector: [0.0; 3] });
+        let mass = DMatrix::identity(2, 2);
+        let omega = std::f64::consts::TAU * 1.0e9;
+        let stiffness = &mass * omega;
+        for real in [-100.0, 100.0] {
+            let mode = serde_json::json!({
+                "mode_vector_real": [1.0, 0.0], "mode_vector_imag": [0.0, 1.0],
+                "eigenvalue_real": real, "eigenvalue_imag": omega,
+                "frequency_hz": 1.0e9, "omega_rad_s": omega,
+            });
+            let error = native_modal_mode_from_json(
+                &plan, &mode, &stiffness, &[0.0, -1.0, 1.0, 0.0], &mass, None,
+            ).expect_err("Gamma must reject decay and growth just like nonzero k");
+            assert!(error.message.contains("purely imaginary"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn bdmm_frequency_window_can_contain_fewer_modes_than_its_cap() {
+        let mut plan = crate::fem::eigen_tests::minimal_native_modal_plan();
+        plan.operator.kind = fullmag_ir::EigenOperatorIR::Bdmm(Default::default());
+        plan.count = 2;
+        plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+            frequency_min_hz: 0.1,
+            frequency_max_hz: 0.5,
+        };
+        let one = Complex64::new(1.0, 0.0);
+        let zero = Complex64::new(0.0, 0.0);
+        let mass = vec![vec![one, zero], vec![zero, one]];
+        let gyro = vec![vec![zero, one], vec![-one, zero]];
+        let payload = super::super::eigen_solve::native_bdmm_bloch_floquet_dense_payload(
+            &mass, &mass, &gyro,
+        ).unwrap();
+        let raw = serde_json::json!({
+            "mode_vector_real": [1.0, 0.0, 0.0, -1.0],
+            "mode_vector_imag": [0.0, -1.0, -1.0, 0.0],
+            "eigenvalue_real": 0.0, "eigenvalue_imag": 1.0,
+            "frequency_hz": 1.0 / std::f64::consts::TAU, "omega_rad_s": 1.0,
+        });
+        let candidate = || native_bloch_floquet_mode_from_json(&plan, &raw, &payload, None).unwrap();
+        let selected = independent_bdmm_modes(&plan, &payload, vec![candidate(), candidate()]).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].residual_relative_l2 < 1e-12);
+    }
 
     #[test]
     fn gpu_floquet_result_metadata_requires_the_signed_wavevector_and_exact_execution() {

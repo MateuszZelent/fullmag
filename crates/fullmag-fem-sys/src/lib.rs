@@ -1062,6 +1062,8 @@ pub struct fullmag_fem_mixed_body_certificate_v2 {
 pub const FULLMAG_FEM_PLAN_DESC_V3_ABI_VERSION: u32 = 3;
 pub const FULLMAG_FEM_PLAN_DESC_V4_ABI_VERSION: u32 = 4;
 pub const FULLMAG_FEM_PLAN_DESC_V5_ABI_VERSION: u32 = 5;
+pub const FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION: u32 = 6;
+pub const FULLMAG_FEM_VDW_THERMO_LLB_EXT_V1_ABI_VERSION: u32 = 1;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1091,6 +1093,56 @@ pub struct fullmag_fem_plan_desc_v5 {
     pub reserved: u32,
     pub base: fullmag_fem_plan_desc_v4,
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_vdw_thermo_llb_ext_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub has_exchange_stiffness_perp: i32,
+    pub has_exchange_normal: i32,
+    pub exchange_stiffness_perp: f64,
+    pub exchange_normal: [f64; 3],
+    pub a_perp_field: *const f64,
+    pub a_perp_field_len: u64,
+    pub exchange_normal_x_field: *const f64,
+    pub exchange_normal_x_field_len: u64,
+    pub exchange_normal_y_field: *const f64,
+    pub exchange_normal_y_field_len: u64,
+    pub exchange_normal_z_field: *const f64,
+    pub exchange_normal_z_field_len: u64,
+    pub allow_zero_ms: i32,
+    pub enable_llb: i32,
+    pub llb_temperature_k: f64,
+    pub llb_spin_s: f64,
+    pub llb_lambda_damp: f64,
+    pub llb_mu_at_j_per_t: f64,
+    pub llb_curie_temperature_k: f64,
+    pub llb_m_reg: f64,
+    pub llb_enable_thermal_noise: i32,
+    pub reserved0: u32,
+    pub llb_thermal_seed: u64,
+    pub tc_field: *const f64,
+    pub tc_field_len: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_plan_desc_v6 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub vdw_thermo_llb_ext: *const fullmag_fem_vdw_thermo_llb_ext_v1,
+    pub base: fullmag_fem_plan_desc_v5,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<fullmag_fem_vdw_thermo_llb_ext_v1>() == 200);
+    assert!(std::mem::align_of::<fullmag_fem_vdw_thermo_llb_ext_v1>() == 8);
+    assert!(std::mem::size_of::<fullmag_fem_plan_desc_v6>() == 1704);
+    assert!(std::mem::align_of::<fullmag_fem_plan_desc_v6>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_plan_desc_v6, vdw_thermo_llb_ext) == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_plan_desc_v6, base) == 16);
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -4005,6 +4057,7 @@ extern "C" {
     pub fn fullmag_fem_modal_gpu_path_cache_begin_v1() -> i32;
     pub fn fullmag_fem_modal_gpu_path_cache_end_v1();
     pub fn fullmag_fem_modal_eigen_gpu_runtime_finalize() -> i32;
+    pub fn fullmag_fem_process_runtime_finalize_v1() -> i32;
     pub fn fullmag_fem_compute_p2_tet4_edge_dofs(
         mesh: *const fullmag_fem_mesh_desc,
         out_edge_dofs: *mut u32,
@@ -4075,6 +4128,10 @@ extern "C" {
     ) -> *mut fullmag_fem_backend;
     pub fn fullmag_fem_backend_create_v6(
         plan: *const fullmag_fem_plan_desc_v5,
+        adaptive_config: *const fullmag_fem_adaptive_config_v2,
+    ) -> *mut fullmag_fem_backend;
+    pub fn fullmag_fem_backend_create_v7(
+        plan: *const fullmag_fem_plan_desc_v6,
         adaptive_config: *const fullmag_fem_adaptive_config_v2,
     ) -> *mut fullmag_fem_backend;
     pub fn fullmag_fem_backend_begin_stage(
@@ -5459,6 +5516,15 @@ mod tests {
             std::mem::offset_of!(fullmag_fem_plan_desc_v3, mixed_body_certificate_v2),
             8 + std::mem::size_of::<fullmag_fem_plan_desc_v2>()
         );
+        assert_eq!(FULLMAG_FEM_VDW_THERMO_LLB_EXT_V1_ABI_VERSION, 1);
+        assert_eq!(FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION, 6);
+        assert_eq!(std::mem::size_of::<fullmag_fem_vdw_thermo_llb_ext_v1>(), 200);
+        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v6>(), 1704);
+        assert_eq!(
+            std::mem::offset_of!(fullmag_fem_plan_desc_v6, vdw_thermo_llb_ext),
+            8
+        );
+        assert_eq!(std::mem::offset_of!(fullmag_fem_plan_desc_v6, base), 16);
     }
 
     #[test]
@@ -9017,6 +9083,20 @@ extern "C" {
     ) -> *mut fullmag_fem_backend;
     pub fn fullmag_fem_backend_create_v6_with_mtj_ties_v1(
         plan: *const fullmag_fem_plan_desc_v5,
+        adaptive_config: *const fullmag_fem_adaptive_config_v2,
+        non_magnetic_solid_markers: *const u32,
+        non_magnetic_solid_marker_count: u64,
+        scalar_potential_tie_pairs: *const u32,
+        scalar_potential_tie_pair_count: u64,
+    ) -> *mut fullmag_fem_backend;
+    pub fn fullmag_fem_backend_create_v7_with_nm_markers_v1(
+        plan: *const fullmag_fem_plan_desc_v6,
+        adaptive_config: *const fullmag_fem_adaptive_config_v2,
+        non_magnetic_solid_markers: *const u32,
+        non_magnetic_solid_marker_count: u64,
+    ) -> *mut fullmag_fem_backend;
+    pub fn fullmag_fem_backend_create_v7_with_mtj_ties_v1(
+        plan: *const fullmag_fem_plan_desc_v6,
         adaptive_config: *const fullmag_fem_adaptive_config_v2,
         non_magnetic_solid_markers: *const u32,
         non_magnetic_solid_marker_count: u64,

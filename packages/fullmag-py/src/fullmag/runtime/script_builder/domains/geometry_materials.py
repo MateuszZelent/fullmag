@@ -21,6 +21,7 @@ from fullmag.runtime.script_builder.domains.runtime_solver import (
     _non_negative_int,
     _normalize_vec3,
     _positive_int,
+    _py_lattice_tuple,
     _py_tuple3,
     _python_keyword_args,
     _python_literal,
@@ -37,6 +38,7 @@ from fullmag.runtime.script_builder.statement_ir import (
     StatementMeta,
     StatementNode,
     SurfaceKind,
+    format_compact_roundtrip,
     format_float_roundtrip,
     format_literal,
     format_number,
@@ -155,6 +157,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
     quaternion_from_euler_xyz_deg,
 )
@@ -646,7 +649,7 @@ def _render_geometry_and_materials(
         if canonical_fdm and fdm is not None and fdm.per_magnet:
             grid = fdm.per_magnet.get(magnet.name)
             if grid is not None:
-                lines.append(f"{var_name}.mesh(cell_size={_py_tuple3(grid.cell)})")
+                lines.append(f"{var_name}.mesh(cell_size={_py_lattice_tuple(grid.cell)})")
         if magnet.region is not None and magnet.region.name != magnet.name:
             lines.append(f"{var_name}.region_name = {_py_repr(magnet.region.name)}")
         lines.append(f"{var_name}.Ms = {_py_float_roundtrip(magnet.material.Ms)}")
@@ -1460,7 +1463,7 @@ def _render_geometries_from_override(
         ):
             grid = fdm.per_magnet.get(name)
             if isinstance(grid, FDMGrid):
-                lines.append(f"{var_name}.mesh(cell_size={_py_tuple3(grid.cell)})")
+                lines.append(f"{var_name}.mesh(cell_size={_py_lattice_tuple(grid.cell)})")
         region_name = g.get("region_name")
         if isinstance(region_name, str) and region_name and region_name != name:
             lines.append(f"{var_name}.region_name = {_py_repr(region_name)}")
@@ -2352,7 +2355,7 @@ def _render_texture_factory_call(
         if wavelength is None:
             return None
         kwargs = [
-            f"wavelength={_py_number(float(wavelength))}",
+            f"wavelength={format_compact_roundtrip(float(wavelength))}",
             f"spiral_kind={_py_repr(str(params.get('spiral_kind', 'cycloidal')))}",
         ]
         propagation_axis = params.get("propagation_axis")
@@ -2363,7 +2366,7 @@ def _render_texture_factory_call(
             kwargs.append(f"spin_plane_normal={_render_vector_literal(spin_plane_normal)}")
         kwargs.append(f"chirality={int(str(params.get('chirality', 1)))}")
         if params.get("phase_rad") not in {None, 0.0}:
-            kwargs.append(f"phase_rad={_py_number(float(params['phase_rad']))}")
+            kwargs.append(f"phase_rad={format_compact_roundtrip(float(params['phase_rad']))}")
         return f"fm.texture.spiral({', '.join(kwargs)})"
     if preset_kind == "bloch_point":
         kwargs = [
@@ -2776,6 +2779,43 @@ def render_geometry_spec(
             expr = f"fm.PolygonPrism({base_args}{name_kw})"
         else:
             expr = f"fm.PolygonPrism({base_args})"
+
+    elif norm_kind in {"wrinkleshell", "wrinkle_shell"}:
+        width = _finite_number(params.get("width"))
+        period_y = _finite_number(params.get("period_y"))
+        thickness = _finite_number(params.get("thickness"))
+        profile_expr = params.get("profile_expr") or params.get("profile")
+        if (
+            width is None
+            or period_y is None
+            or thickness is None
+            or not isinstance(profile_expr, str)
+            or not profile_expr.strip()
+        ):
+            raise _err(
+                "WrinkleShell geometry requires finite width, period_y, thickness, and profile_expr.",
+                f"WrinkleShell geometry for object {effective_name!r} requires valid dimensions and profile_expr",
+            )
+        membrane_strain = _finite_number(params.get("membrane_strain", 0.0))
+        c13_over_c33 = _finite_number(params.get("c13_over_c33", 0.25))
+        z0_val = _finite_number(params.get("z0", 0.0))
+        if membrane_strain is None or c13_over_c33 is None or z0_val is None:
+            raise _err(
+                "WrinkleShell geometry requires finite membrane_strain, c13_over_c33, and z0.",
+                f"WrinkleShell geometry for object {effective_name!r} has non-finite scalar parameter",
+            )
+        base_args = (
+            f"width={_py_float_roundtrip(width)}, period_y={_py_float_roundtrip(period_y)}, "
+            f"thickness={_py_float_roundtrip(thickness)}, profile={_py_repr(profile_expr)}, "
+            f"membrane_strain={_py_float_roundtrip(membrane_strain)}, "
+            f"c13_over_c33={_py_float_roundtrip(c13_over_c33)}, z0={_py_float_roundtrip(z0_val)}"
+        )
+        if mode == "override":
+            expr = f"fm.WrinkleShell({base_args}, name={_py_repr(effective_name)})"
+        elif mode == "shape":
+            expr = f"fm.WrinkleShell({base_args})"
+        else:
+            expr = f"fm.WrinkleShell({base_args}{name_kw})"
 
     elif norm_kind in {"archwaveguide", "arch_waveguide"}:
         length = _finite_number(params.get("length"))
@@ -3292,6 +3332,17 @@ def _geometry_object_to_spec(
             "phase": geometry.phase,
             "z0": geometry.z0,
             **_opt_name(geometry.name, "sin_waveguide"),
+        }
+    if isinstance(geometry, WrinkleShell):
+        return "WrinkleShell", {
+            "width": geometry.width,
+            "period_y": geometry.period_y,
+            "thickness": geometry.thickness,
+            "profile_expr": geometry.profile_expr,
+            "membrane_strain": geometry.membrane_strain,
+            "c13_over_c33": geometry.c13_over_c33,
+            "z0": geometry.z0,
+            **_opt_name(geometry.name, "wrinkle_shell"),
         }
     if isinstance(geometry, Ellipsoid):
         return "Ellipsoid", {

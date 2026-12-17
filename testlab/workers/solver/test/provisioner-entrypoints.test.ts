@@ -169,7 +169,7 @@ test("a delayed Git status cannot block renewal of a provisioner job", () => {
     import { syncBuiltinESMExports } from "node:module";
     import { writeSync } from "node:fs";
     const sha = "1".repeat(40);
-    let releaseStatus, renewals = 0;
+    let releaseStatus, renewals = 0, leaseTtl;
     const syncGit = [];
     function inventory(cmd, args) {
       if (cmd === "git" && args.includes("worktree")) {
@@ -196,7 +196,8 @@ test("a delayed Git status cannot block renewal of a provisioner job", () => {
         repoDir: process.cwd(), nodeId: "eos", jobHeartbeatMs: 20,
         portalRequest: async (route, body) => {
           if (route === "/api/provisioner/jobs/prov_inventory/heartbeat" &&
-              body.claimed_by === "prov-eos" && body.lease_ttl_s === 120 && releaseStatus) {
+              body.claimed_by === "prov-eos" && releaseStatus) {
+            leaseTtl = body.lease_ttl_s;
             renewals++;
             releaseStatus();
             releaseStatus = null;
@@ -209,12 +210,12 @@ test("a delayed Git status cannot block renewal of a provisioner job", () => {
     } finally {
       clearTimeout(safety);
     }
-    writeSync(1, JSON.stringify({ renewals, syncGit }));
+    writeSync(1, JSON.stringify({ renewals, syncGit, leaseTtl }));
   `;
   const result = execFileSync(process.execPath, ["--input-type=module", "--eval", script], {
     env: { PATH: "" }, encoding: "utf8", timeout: 5000,
   });
-  assert.deepEqual(JSON.parse(result), { renewals: 1, syncGit: [] });
+  assert.deepEqual(JSON.parse(result), { renewals: 1, syncGit: [], leaseTtl: 1800 });
 });
 
 test("snapshot refresh never holds up claims and coalesces overlapping scans", () => {
@@ -351,8 +352,10 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
       import { EventEmitter } from "node:events";
       import { writeSync } from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
+      import { mock } from "node:test";
       let claimed = false;
       let stagedInput = null;
+      const leases = {};
       let spawnedArgs = null;
       childProcess.execFileSync = (cmd, args, opts) => {
         if (cmd === "docker" && Array.isArray(args) && args[0] === "exec" && args[1] === "-i") {
@@ -375,16 +378,23 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
         child.stdout = new EventEmitter();
         child.stderr = new EventEmitter();
         child.kill = () => {};
-        setTimeout(() => {
+        // Observe the execution timer in the isolated child without waiting for the deadline.
+        const timers = mock.method(globalThis, "setTimeout");
+        setImmediate(() => {
+          spawnedArgs.timeoutsMs = timers.mock.calls.map(call => call.arguments[1]);
+          timers.mock.restore();
           child.stdout.emit("data", Buffer.from("container-exec-ok\\n"));
           child.emit("close", 0);
-        }, 30);
+        });
         return child;
       };
       syncBuiltinESMExports();
       globalThis.fetch = async (url, init) => {
         if (url.endsWith("/api/provisioner/claim")) {
-          if (!claimed) {
+          const request = JSON.parse(init.body);
+          const lane = request.lanes[0];
+          leases[lane] = request.lease_ttl_s;
+          if (!claimed && lane === "build_up") {
             claimed = true;
             return new Response(
               JSON.stringify({
@@ -407,7 +417,7 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
                       FULLMAGVALID_DISCRETIZATION: "fem",
                       FORBIDDEN_SECRET: "must-not-pass"
                     },
-                    timeout_s: 120
+                    timeout_s: 43_200
                   }
                 }
               }),
@@ -418,7 +428,7 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
         }
         if (url.endsWith("/api/provisioner/jobs/prov_exec_1/complete")) {
           const body = JSON.parse(init.body);
-          writeSync(1, JSON.stringify({ stagedCount: stagedInput?.files?.length ?? 0, spawnedArgs, completed: body }) + "\\n");
+          writeSync(1, JSON.stringify({ leases, stagedCount: stagedInput?.files?.length ?? 0, spawnedArgs, completed: body }) + "\\n");
           process.exit(0);
         }
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
@@ -437,8 +447,10 @@ test("provisioner executes exec_solver jobs inside backendContainer and returns 
       timeout: 5000,
     });
     const parsed = JSON.parse(stdout.trim().split("\n").at(-1) || "null");
+    assert.deepEqual(parsed.leases, { fast_rpc: 30, cleanup: 60, build_up: 1800 });
     assert.equal(parsed.stagedCount, 2);
     assert.equal(parsed.spawnedArgs.cmd, "docker");
+    assert.ok(parsed.spawnedArgs.timeoutsMs.includes(43_200_000), `Expected 12h execution timer, got ${parsed.spawnedArgs.timeoutsMs} ms`);
     assert.ok(parsed.spawnedArgs.args.includes("CUDA_VISIBLE_DEVICES=GPU-1111-2222"));
     assert.ok(parsed.spawnedArgs.args.includes("FULLMAGVALID_DISCRETIZATION=fem"));
     assert.ok(!parsed.spawnedArgs.args.some((a: string) => a.includes("FORBIDDEN_SECRET")));
@@ -550,4 +562,76 @@ test("commitsHaveEquivalentSolverRuntime reuses only solver-neutral diffs and fa
   assert.equal(reuseWithNote.exact, false);
   assert.equal(reuseWithNote.liveCommit, shaA);
   assert.match(reuseWithNote.note ?? "", /równoważne/);
+});
+
+test("resolveDefaultMaxSlots reserves UI headroom on multi-GPU hosts while honoring explicit override", async () => {
+  const mod = (await import(server.href)) as unknown as {
+    resolveDefaultMaxSlots: (opts: {
+      envMaxSlots?: unknown;
+      gpuCount?: number;
+      hasUiRunner?: boolean;
+    }) => number;
+  };
+  assert.equal(typeof mod.resolveDefaultMaxSlots, "function");
+  assert.equal(mod.resolveDefaultMaxSlots({ gpuCount: 3, hasUiRunner: true }), 4);
+  assert.equal(mod.resolveDefaultMaxSlots({ gpuCount: 3, hasUiRunner: false }), 3);
+  assert.equal(mod.resolveDefaultMaxSlots({ gpuCount: 1, hasUiRunner: true }), 2);
+  assert.equal(mod.resolveDefaultMaxSlots({ gpuCount: 0, hasUiRunner: true }), 2);
+  assert.equal(mod.resolveDefaultMaxSlots({ gpuCount: 6, hasUiRunner: true }), 6);
+  assert.equal(mod.resolveDefaultMaxSlots({ envMaxSlots: "5", gpuCount: 1, hasUiRunner: false }), 5);
+  assert.equal(mod.resolveDefaultMaxSlots({ envMaxSlots: "99", gpuCount: 1, hasUiRunner: false }), 6);
+  assert.equal(mod.resolveDefaultMaxSlots({ envMaxSlots: "1", gpuCount: 3, hasUiRunner: true }), 2);
+});
+
+test("runProvisioner stays alive across HTTP 502 claim errors instead of exiting with code 13", () => {
+  const temp = mkdtempSync(path.join(os.tmpdir(), "provisioner-502-stay-alive-"));
+  try {
+    const preload = path.join(temp, "stub-502.mjs");
+    const env = isolatedProvisionerEnv(temp);
+    writeFileSync(preload, `
+      import childProcess from "node:child_process";
+      import { writeSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      childProcess.execFileSync = (_cmd, args) => {
+        if (Array.isArray(args) && args.includes("worktree") && args.includes("list")) {
+          return "worktree " + process.env.FULLMAG_MAIN_REPO + "\\nHEAD 1111111111111111111111111111111111111111\\nbranch refs/heads/master\\n";
+        }
+        return "";
+      };
+      childProcess.execFile = (cmd, args, _opts, done) => {
+        setImmediate(() => done(null, childProcess.execFileSync(cmd, args), ""));
+      };
+      syncBuiltinESMExports();
+      let claimAttempts = 0;
+      globalThis.fetch = async (url) => {
+        if (String(url).endsWith("/api/provisioner/claim")) {
+          claimAttempts += 1;
+          if (claimAttempts >= 6) {
+            writeSync(1, JSON.stringify({ stayedAlive: true, claimAttempts }) + "\\n");
+            process.exit(0);
+          }
+          return new Response("Bad Gateway", { status: 502 });
+        }
+        return new Response("Bad Gateway", { status: 502 });
+      };
+    `);
+    const stdout = execFileSync(process.execPath, ["--import", preload, fileURLToPath(server)], {
+      env: {
+        ...env,
+        FULLMAGVALID_HUB_URL: "https://hub.invalid",
+        FULLMAGVALID_PROVISIONER_TOKEN: "test-fixture",
+        FULLMAGVALID_NODE_ID: "test-node",
+        FULLMAG_PROVISIONER_POLL_MS: "40",
+        FULLMAG_PROVISIONER_HEARTBEAT_MS: "60000",
+      },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    const lastLine = stdout.trim().split("\n").at(-1) || "null";
+    const parsed = JSON.parse(lastLine);
+    assert.equal(parsed?.stayedAlive, true);
+    assert.ok((parsed?.claimAttempts ?? 0) >= 6);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
 });

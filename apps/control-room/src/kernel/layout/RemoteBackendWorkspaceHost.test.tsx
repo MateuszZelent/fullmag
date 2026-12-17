@@ -210,6 +210,9 @@ describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
       expect(wsConstructor).not.toHaveBeenCalled();
       expect(addedEvents.filter((name) => name === "keydown")).toHaveLength(0);
       expect(
+        findElements(container, (el) => el.hasAttribute("data-remote-banner")),
+      ).toHaveLength(0);
+      expect(
         requestedUrls.some((url) => url.includes("/v2/sessions/current")),
       ).toBe(false);
       expect(requestedUrls).toEqual(
@@ -286,6 +289,9 @@ describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
       await settleAsyncEffects();
 
       expect(shellProbeState.capturedKernel).not.toBeNull();
+      expect(
+        findElements(container, (el) => el.hasAttribute("data-remote-banner")),
+      ).toHaveLength(0);
       // A flex utility overrides the shell grid and collapses the viewport to zero height.
       const shell = findElement(
         container,
@@ -846,14 +852,9 @@ describe("RemoteBackendWorkspaceHost & remote session isolation", () => {
       expect(previousScopeKey).toContain("remote-sess-lobby-iso");
       expect(windowListeners.get("error")?.size ?? 0).toBeGreaterThan(0);
 
-      // 2. Navigate back to the remote lobby via the "Remote sessions" button.
-      const backToLobbyButton = findElement(
-        container,
-        (el) => el.tagName === "BUTTON" && el.textContent.includes("Remote sessions"),
-        "Remote sessions button",
-      );
+      // 2. Navigate back to the remote lobby via remoteBackends.returnToLobby.
       await act(async () => {
-        backToLobbyButton.click();
+        remoteBackends.returnToLobby(initialConn.id);
       });
       await settleAsyncEffects();
 

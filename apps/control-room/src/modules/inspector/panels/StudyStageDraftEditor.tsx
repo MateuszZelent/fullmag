@@ -6,10 +6,12 @@ import { formatFrequencyHz } from "@/shared/domain/analysis/frequencyUnits";
 import { FormField } from "../primitives/FormField";
 import {
   type FrequencyDomainAuthoringView,
+  isFloquetSpinWaveBc,
   relaxationAlgorithmAvailability,
   type StudyStageDraft,
   type StudyStageDraftKind,
 } from "./StudyStageAuthoringModel";
+import { DEFAULT_CANONICAL_K_PATH } from "../inspectors/study/stages/spectralStageShared";
 import {
   HysteresisStageDraftFields,
 } from "./HysteresisStageDraftFields";
@@ -149,6 +151,7 @@ export function StudyStageDraftEditor({
         <EigenmodesStageDraftFields
           draft={draft}
           onUpdate={onUpdate}
+          requestedBackend={requestedBackend}
           view={view}
         />
       ) : draft.kind === "frequency_response" ? (
@@ -459,10 +462,12 @@ function RelaxStageDraftFields({
 function EigenmodesStageDraftFields({
   draft,
   onUpdate,
+  requestedBackend,
   view,
 }: {
   draft: StudyStageDraft;
   onUpdate: (patch: Partial<StudyStageDraft>) => void;
+  requestedBackend: string;
   view: FrequencyDomainAuthoringView;
 }) {
   if (view === "calculation_mode") {
@@ -475,6 +480,7 @@ function EigenmodesStageDraftFields({
           <SpectralStageDraftFields
             draft={draft}
             onUpdate={onUpdate}
+            requestedBackend={requestedBackend}
             view="solver"
           />
         ) : null}
@@ -492,6 +498,7 @@ function EigenmodesStageDraftFields({
       <SpectralStageDraftFields
         draft={draft}
         onUpdate={onUpdate}
+        requestedBackend={requestedBackend}
         view={view}
       />
     );
@@ -501,6 +508,7 @@ function EigenmodesStageDraftFields({
       <SpectralStageDraftFields
         draft={draft}
         onUpdate={onUpdate}
+        requestedBackend={requestedBackend}
         view="overview"
       />
       <FormField
@@ -817,10 +825,12 @@ function SaveStateStageDraftFields({
 function SpectralStageDraftFields({
   draft,
   onUpdate,
+  requestedBackend,
   view,
 }: {
   draft: StudyStageDraft;
   onUpdate: (patch: Partial<StudyStageDraft>) => void;
+  requestedBackend?: string;
   view: FrequencyDomainAuthoringView;
 }) {
   const showEquilibrium = view === "overview" || view === "equilibrium";
@@ -839,6 +849,7 @@ function SpectralStageDraftFields({
     view === "k_grid";
   const showBiasFieldSweep =
     draft.kind === "eigenmodes" &&
+    (draft.operator !== "bdmm" || Boolean(draft.biasFieldSamplesApm.trim())) &&
     (view === "overview" || view === "setup");
   return (
     <>
@@ -849,11 +860,53 @@ function SpectralStageDraftFields({
               label="Operator"
               type="select"
               value={draft.operator}
-              onChange={(event) => onUpdate({ operator: event.target.value })}
+              onChange={(event) => {
+                const operator = event.target.value;
+                if (operator !== "bdmm") {
+                  onUpdate({ operator });
+                  return;
+                }
+                const fem = requestedBackend === "fem";
+                onUpdate({
+                  operator,
+                  calculationMode: "dispersion_modal",
+                  equilibriumSource: draft.equilibriumSource === "artifact" ? "relax" : draft.equilibriumSource,
+                  dampingPolicy: "ignore",
+                  normalization: "unit_l2",
+                  bc: fem && isFloquetSpinWaveBc(draft.bc) ? draft.bc : "floquet",
+                  magnetostaticBc: fem && draft.includeDemag ? "floquet_airbox" : "open",
+                  kPath: draft.kPath.trim() || DEFAULT_CANONICAL_K_PATH,
+                  kVector: "",
+                  kSampling: "",
+                  biasFieldSamplesApm: "",
+                  target: fem ? "frequency_window" : draft.target,
+                  frequencyMin: draft.frequencyMin.trim() || "0",
+                  frequencyMax: draft.frequencyMax.trim() || "20000000000",
+                  bdmmHarmonics: fem ? undefined : draft.bdmmHarmonics ?? "",
+                  bdmmThicknessModes: fem ? undefined : draft.bdmmThicknessModes ?? "",
+                });
+              }}
             >
               <option value="linearized_llg">Linearized LLG</option>
               <option value="full_2x2">Full 2x2</option>
+              <option value="bdmm">Bloch dynamic matrix (BDMM)</option>
             </FormField>
+          ) : null}
+          {draft.kind === "eigenmodes" && draft.operator === "bdmm" && requestedBackend !== "fem" ? (
+            <>
+              <FormField
+                label="Maximum harmonic order"
+                hint="Leave empty for the full basis. Zero includes the central harmonic."
+                value={draft.bdmmHarmonics ?? ""}
+                onChange={(event) => onUpdate({ bdmmHarmonics: event.target.value })}
+              />
+              <FormField
+                label="Thickness modes"
+                hint="Leave empty for the full basis."
+                value={draft.bdmmThicknessModes ?? ""}
+                onChange={(event) => onUpdate({ bdmmThicknessModes: event.target.value })}
+              />
+            </>
           ) : null}
           {draft.kind === "frequency_response" ? (
             <div className="fm-study-stage-note">
@@ -866,7 +919,12 @@ function SpectralStageDraftFields({
             checked={draft.includeDemag}
             type="checkbox"
             onChange={(event) =>
-              onUpdate({ includeDemag: event.target.checked })
+              onUpdate({
+                includeDemag: event.target.checked,
+                ...(draft.kind === "eigenmodes" && draft.operator === "bdmm" && requestedBackend === "fem"
+                  ? { magnetostaticBc: event.target.checked ? "floquet_airbox" : "open" }
+                  : {}),
+              })
             }
           />
           <FormField
@@ -918,19 +976,23 @@ function SpectralStageDraftFields({
       ) : null}
       {showKSampling ? (
         <>
-          <FormField
-            label="k vector"
-            value={draft.kVector}
-            onChange={(event) => onUpdate({ kVector: event.target.value })}
-          />
-          <FormField
-            label="k sampling"
-            hint="JSON object."
-            type="textarea"
-            rows={3}
-            value={draft.kSampling}
-            onChange={(event) => onUpdate({ kSampling: event.target.value })}
-          />
+          {!(draft.kind === "eigenmodes" && draft.operator === "bdmm" && requestedBackend === "fem") ? (
+            <>
+              <FormField
+                label="k vector"
+                value={draft.kVector}
+                onChange={(event) => onUpdate({ kVector: event.target.value })}
+              />
+              <FormField
+                label="k sampling"
+                hint="JSON object."
+                type="textarea"
+                rows={3}
+                value={draft.kSampling}
+                onChange={(event) => onUpdate({ kSampling: event.target.value })}
+              />
+            </>
+          ) : null}
           {draft.kind === "eigenmodes" ? (
             <FormField
               label="k path"

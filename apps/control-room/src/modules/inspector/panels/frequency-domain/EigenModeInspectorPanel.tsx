@@ -20,6 +20,7 @@ import {
   buildEigenSpectrumChartModel,
   eigenModeFieldAvailable,
   frequencyDomainManifestPayload,
+  readBdmmSpectrumModeMetadata,
 } from "@/shared/domain/analysis/frequencyDomainChartModels";
 import {
   buildEigenResidualSummary,
@@ -27,6 +28,7 @@ import {
   type EigenResidualSummary,
 } from "@/shared/domain/analysis/eigenResidualSummary";
 import { formatFrequencyHz } from "@/shared/domain/analysis/frequencyUnits";
+import { readFemBdmmMode } from "@/shared/domain/analysis/femBdmm";
 import {
   finiteModalScalar,
   modalDampingObservables,
@@ -60,6 +62,20 @@ export function EigenModeInspectorPanel({
         <EigenModeAnalyzeActions selection={selection} summary={summary} />
       </InspectorGroup>
       <InspectorGroup collapsible defaultOpen={false} title="Mode details">
+        {summary.bdmm ? <>
+          <FieldRow label="Sample mode index" value={summary.bdmm.modeIndex?.toString() ?? "not available"} />
+          <FieldRow label="Tracked band" value={summary.bdmm.bandIndex?.toString() ?? "not available"} />
+          <FieldRow label="Projected relative residual" value={formatNumberOrUnavailable(summary.bdmm.projectedResidual)} />
+        </> : null}
+        {summary.femBdmm ? <>
+          <FieldRow label="Bloch orders" value={String(summary.femBdmm.harmonics.length)} />
+          {summary.femBdmm.harmonics.find((h) => h.orders.every((n) => n === 0)) ? (
+            <FieldRow label="Zero-order x/y/z weight" value={
+              summary.femBdmm.harmonics.find((h) => h.orders.every((n) => n === 0))!.weights
+                .map((n) => formatNumber(n)).join(" / ")
+            } />
+          ) : null}
+        </> : null}
         <FieldRow label="Imaginary frequency" value={summary.imaginaryFrequency} />
         <EigenModeDampingFields damping={summary.damping} />
         <FieldRow label="Angular frequency" value={summary.angularFrequency} />
@@ -214,7 +230,7 @@ function EigenModeAnalyzeActions({
               modeId: ref?.modeId,
               frequencyHz: summary.frequencyHz ?? undefined,
             },
-            splitMode: "split-3d",
+            splitMode: summary.bdmm ? "solo" : "split-3d",
           },
           sourceDetail: "results.eigen.mode",
         }),
@@ -272,10 +288,12 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
   const sampleIndex = ref?.sampleIndex ?? null;
   const modeIndex = ref?.modeIndex ?? null;
   const spectrum = useFrequencyDomainEigenSpectrumResource();
-  const eigenMode = useFrequencyDomainEigenModeResource(sampleIndex, modeIndex);
+  const isBdmm = record(spectrum.data?.payload)?.solver_model === "fdm_bdmm";
+  const eigenMode = useFrequencyDomainEigenModeResource(sampleIndex, modeIndex, { enabled: !isBdmm });
   const fieldMeta = useFrequencyDomainEigenModeFieldMetaResource(
     sampleIndex,
     modeIndex,
+    { enabled: !isBdmm },
   );
   const modePublication =
     eigenMode.status === "ready" && eigenMode.data?.status === "ready"
@@ -285,6 +303,10 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
     spectrum.status === "ready" && spectrum.data?.status === "ready"
       ? spectrum.data
       : null;
+  const bdmm = modalSpectrumMatchesSelection(spectrumPublication, ref)
+    ? readBdmmSpectrumModeMetadata(spectrumPublication?.payload, sampleIndex, modeIndex) : null;
+  const femBdmm = modalSpectrumMatchesSelection(spectrumPublication, ref)
+    ? readFemBdmmMode(spectrumPublication?.payload, sampleIndex, modeIndex) : null;
   const publication = modePublication ?? spectrumPublication;
   const publicationMatches = modalSpectrumMatchesSelection(publication, ref);
   const spectrumModel = buildEigenSpectrumChartModel(
@@ -320,7 +342,7 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
     spectrumPoint?.tangentLeakageMax ??
     null;
   const spectrumFieldAvailable =
-    spectrumPoint == null || eigenModeFieldAvailable(spectrumPoint);
+    !isBdmm && (spectrumPoint == null || eigenModeFieldAvailable(spectrumPoint));
   const fieldId = spectrumFieldAvailable
     ? (ref?.fieldId ??
       fieldMeta.data?.field_id ??
@@ -345,6 +367,7 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
   const phaseConvention =
     stringValue(record(fieldMetaRecord?.field_units)?.phase_convention) ??
     stringValue(record(modePayload?.metadata)?.phase_convention) ??
+    bdmm?.phaseConvention ??
     "not available";
 
   const manifest = useFrequencyDomainManifestResource();
@@ -358,12 +381,14 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
   );
   const generationId = publication?.generation_id ?? null;
   const field3DReady =
-    publicationMatches &&
+    !isBdmm && publicationMatches &&
     fieldMeta.status === "ready" &&
     (!generationId || fieldMeta.data?.generation_id === generationId) &&
     canPlotSelectedFieldIn3D(fieldMeta.data);
 
   return {
+    bdmm,
+    femBdmm,
     angularFrequency:
       angularFrequency == null
         ? "not available"
@@ -374,7 +399,7 @@ function useEigenModeSummary(selection: InspectorPanelProps["selection"]) {
     fieldId,
     fieldIdLabel: fieldId ?? "not available",
     fieldResource: fieldResource ?? "not available",
-    fieldStatus: !publicationMatches
+    fieldStatus: bdmm ? "Spatial profiles are available in Python" : !publicationMatches
       ? "Mode field unavailable for this run and stage"
       : fieldId
         ? `${fieldId}; ${

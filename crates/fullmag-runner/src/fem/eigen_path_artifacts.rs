@@ -388,6 +388,10 @@ mod output_publication_tests {
                 dbulk_field: None,
                 interfacial_dmi: None,
                 bulk_dmi: None,
+                exchange_stiffness_perp: None,
+                a_perp_field: None,
+                curie_temperature: None,
+                curie_temperature_field: None,
             },
             operator: fullmag_ir::EigenOperatorConfigIR {
                 kind: fullmag_ir::EigenOperatorIR::LinearizedLlg,
@@ -2962,7 +2966,7 @@ pub(super) fn eigen_path_single_k_solver_model(
         }
     }
 
-    if matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2) {
+    if plan.operator.kind.is_fem_full_tangent() {
         crate::eigen::EigenSolverModel::ReferenceFull2x2Tangent
     } else {
         crate::eigen::EigenSolverModel::ReferenceScalarTangent
@@ -4180,7 +4184,7 @@ pub(super) fn homogeneous_floquet_gpu_cudss_sample_identity<'a>(
         || !plan.enable_demag
         || !plan.operator.include_demag
         || !plan_has_nonzero_k
-        || !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+        || !plan.operator.kind.is_fem_full_tangent()
         || !matches!(
             plan.spin_wave_bc.kind(),
             fullmag_ir::SpinWaveBoundaryKindIR::Floquet
@@ -4275,7 +4279,7 @@ fn homogeneous_floquet_cpu_schur_sample_identity<'a>(
         || !plan.enable_demag
         || !plan.operator.include_demag
         || !plan_has_nonzero_k
-        || !matches!(plan.operator.kind, fullmag_ir::EigenOperatorIR::Full2x2)
+        || !plan.operator.kind.is_fem_full_tangent()
         || !matches!(
             plan.spin_wave_bc.kind(),
             fullmag_ir::SpinWaveBoundaryKindIR::Floquet

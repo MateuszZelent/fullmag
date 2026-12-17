@@ -72,8 +72,12 @@ impl ExchangeLlgProblem {
         let mut total = 0.0;
 
         if self.terms.exchange {
-            let h_ex = self.exchange_field_from_vectors(magnetization);
-            total += self.exchange_energy_from_field(magnetization, &h_ex);
+            if self.vdw_exchange.is_some() {
+                total += self.vdw_exchange_energy_from_vectors(magnetization);
+            } else {
+                let h_ex = self.exchange_field_from_vectors(magnetization);
+                total += self.exchange_energy_from_field(magnetization, &h_ex);
+            }
         }
         if self.terms.demag {
             let h_demag = self.demag_field_from_vectors_ws(magnetization, ws);
@@ -180,7 +184,7 @@ impl ExchangeLlgProblem {
                 for y in 0..self.grid.ny {
                     for x in 0..self.grid.nx {
                         let index = self.grid.index(x, y, z);
-                        if self.is_active(index) {
+                        if self.is_magnetic_cell(index) {
                             field[index] = ws.convolved_field_at(x, y, z);
                         }
                     }
@@ -301,6 +305,9 @@ impl ExchangeLlgProblem {
     // ===================================================================
 
     pub fn exchange_energy_from_vectors(&self, magnetization: &[Vector3]) -> f64 {
+        if self.vdw_exchange.is_some() {
+            return self.vdw_exchange_energy_from_vectors(magnetization);
+        }
         if let Some(faces) = self.exchange_faces.as_deref() {
             return self.exchange_energy_from_faces(faces, magnetization);
         }
@@ -514,7 +521,7 @@ impl ExchangeLlgProblem {
             .iter()
             .enumerate()
             .map(|(i, &m)| {
-                self.is_active(i)
+                self.is_magnetic_cell(i)
                     .then(|| {
                         let uni_data = uni_prepared.as_ref().map(|uni| uni.params_at(i));
                         anisotropy_energy_density_for_magnetization(m, uni_data, cub_data)

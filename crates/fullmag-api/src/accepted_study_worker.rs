@@ -3598,7 +3598,9 @@ fn execute_accepted_worker_start_with_snapshot(
         return frequency_response_lifecycle::execute(
             store, accepted, start, accepted_step, study_step, case_id, interrupt_requested);
     }
-    if matches!(&accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::FemEigen(_)) {
+    if matches!(&accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::FemEigen(_))
+        || accepted_step.execution_plan.backend_plan.bdmm_eigen().is_some()
+    {
         validate_accepted_worker_parameters(&specification.parameters, &accepted_step.step_id, false, false)?;
         return modal_lifecycle::execute(
             store, accepted, start, accepted_step, study_step, case_id, interrupt_requested);
@@ -4667,14 +4669,21 @@ fn recover_accepted_fem_worker_attempt(
         bail!("accepted FEM worker receipt belongs to a stale task claim");
     }
     refuse_known_prelaunch_failure(&existing_path, receipt_identity)?;
+    let wire = read_completed_worker_receipt(&existing_path, receipt_identity)?;
+    let completion = match &wire {
+        WorkerExecutionCompletedReceiptWire::V4(receipt) => receipt.completion.as_ref(),
+        _ => None,
+    };
     let expected_accepted_state_ref =
         crate::accepted_fem_study_worker::accepted_state_ref_from_attempt_snapshot(
             &existing_path,
             accepted_step,
             runtime,
+            declared_outputs,
+            completion,
         )
         .context("load accepted FEM state identity for receipt recovery")?;
-    recover_completed_worker_execution(
+    recover_completed_worker_execution_from_receipt(
         store,
         &existing_path,
         receipt_identity,
@@ -4682,6 +4691,8 @@ fn recover_accepted_fem_worker_attempt(
         accepted_step.claim.lease.budget.storage_bytes,
         Some(&expected_accepted_state_ref),
         None,
+        WorkerOutputContract::Legacy,
+        wire,
     )
 }
 
@@ -4989,6 +5000,7 @@ fn apply_accepted_start_effect(
     accepted_worker_test_delay_after_started(&control.interrupt_requested)?;
     // The modal worker combines this with its disk, RAM and VRAM preflight.
     if !matches!(&accepted_step.execution_plan.backend_plan, fullmag_ir::BackendPlanIR::FemEigen(_))
+        && accepted_step.execution_plan.backend_plan.bdmm_eigen().is_none()
         && !check_source_capture_limit(store, accepted, &accepted_step, &control.interrupt_requested)?
     {
         let control_result = finish_worker_control(store, claim, control)?;
@@ -5041,6 +5053,7 @@ fn apply_accepted_start_effect(
     // Evaluate immutable terminal observables while this process still owns
     // the solver's resource lease. HTTP handlers only adopt the CAS bundle.
     if !control.interrupt_requested.load(Ordering::Acquire)
+        && accepted_step.execution_plan.backend_plan.bdmm_eigen().is_none()
         && !matches!(
             accepted_step.execution_plan.backend_plan,
             fullmag_ir::BackendPlanIR::FemFrequencyResponse(_) | fullmag_ir::BackendPlanIR::FemEigen(_)

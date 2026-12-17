@@ -837,11 +837,7 @@ pub fn validate_mtj_problem_legality(
                     let is_explicit_euler = problem
                         .study
                         .optional_dynamics()
-                        .is_some_and(|dyn_ir| match dyn_ir {
-                            DynamicsIR::Llg { integrator, .. } => {
-                                integrator.eq_ignore_ascii_case("euler")
-                            }
-                        });
+                        .is_some_and(|dyn_ir| dyn_ir.integrator().eq_ignore_ascii_case("euler"));
                     if !is_fem_m22c_supported_integrator(problem)
                         || (forced_gpu && is_explicit_euler)
                     {

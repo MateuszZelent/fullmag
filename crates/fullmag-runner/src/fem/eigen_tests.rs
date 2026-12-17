@@ -1454,6 +1454,9 @@ fn relax_source_plan_from_eigen(plan: &FemEigenPlanIR) -> fullmag_ir::FemPlanIR 
         use_consistent_mass: None,
         mtj_interfaces: plan.mtj_interfaces.clone(),
         voronoi_realizations: Vec::new(),
+        exchange_normal_field: None,
+        allow_zero_ms: false,
+        llb: None,
     }
 }
 
@@ -4818,6 +4821,10 @@ pub(super) fn minimal_native_modal_plan() -> FemEigenPlanIR {
             bulk_dmi: None,
             dind_field: None,
             dbulk_field: None,
+            exchange_stiffness_perp: None,
+            a_perp_field: None,
+            curie_temperature: None,
+            curie_temperature_field: None,
         },
         operator: fullmag_ir::EigenOperatorConfigIR {
             kind: fullmag_ir::EigenOperatorIR::LinearizedLlg,
@@ -9066,7 +9073,30 @@ fn shared_domain_modal_scope_rejects_uncertified_local_tangent_terms() {
 }
 
 #[test]
-fn native_modal_window_completeness_policy_is_best_effort_only_for_cpu_sparse_floquet() {
+fn bdmm_magnetic_floquet_window_uses_the_same_policy_at_gamma_and_nonzero_k() {
+    let mut plan = minimal_native_modal_plan();
+    add_x_floquet_pair_to_plan(&mut plan);
+    plan.operator.kind = fullmag_ir::EigenOperatorIR::Bdmm(Default::default());
+    plan.operator.include_demag = false;
+    plan.enable_demag = false;
+    plan.magnetostatic_bc = fullmag_ir::MagnetostaticBoundaryConditionIR::Open;
+    plan.damping_policy = fullmag_ir::EigenDampingPolicyIR::Ignore;
+    plan.target = fullmag_ir::EigenTargetIR::FrequencyWindow {
+        frequency_min_hz: 1.0e9,
+        frequency_max_hz: 4.5e9,
+    };
+    let cpu = native_fem::NativeModalExecutionTarget::ProductionCpu;
+    for k in [-1.0e6, 0.0, 1.0e6] {
+        plan.k_sampling = Some(KSamplingIR::Single { k_vector: [k, 0., 0.] });
+        assert_eq!(native_modal_window_completeness_policy(&plan, cpu, false), 0);
+        assert_eq!(native_modal_window_completeness_policy(&plan, cpu, true), 1);
+    }
+    plan.operator.kind = fullmag_ir::EigenOperatorIR::Full2x2;
+    assert_eq!(native_modal_window_completeness_policy(&plan, cpu, false), 1);
+}
+
+#[test]
+fn native_modal_window_completeness_policy_for_shared_domain_floquet() {
     let mut floquet = bounded_floquet_dynamic_demag_execution_plan();
     floquet.count = 1;
     assert_eq!(

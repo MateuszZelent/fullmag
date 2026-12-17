@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
-    "reviewed_at": "2026-11-26",
+    "reviewed_revision": "19446343fca8be8ed3a5144fbb5f24b2c0e4df53",
+    "reviewed_at": "2026-12-16",
     "path": "public_docs/site/physics/interactions/dmi/boundary-conditions.md",
     "title": "DMI boundary conditions",
     "interaction": "Dzyaloshinskii-Moriya interaction boundary conditions"
@@ -46,7 +46,7 @@
     "constructors": ["fullmag.InterfacialDMI", "fullmag.BulkDMI", "fullmag.RotatedInterfacialDMI"],
     "parameters": [
       {"python": "InterfacialDMI.D", "type": "`float`", "default": "required", "si_unit": "$\\mathrm{J\\,m^{-2}}$", "validation": "finite", "meaning": "interfacial DMI coefficient and sign", "backend_support": "FDM/FEM subject to normal policy", "problem_ir": "`energy_terms[].D`"},
-      {"python": "InterfacialDMI.interface_normal", "type": "`Sequence[float] or None`", "default": "`None`", "si_unit": "$1$", "validation": "three finite values; FEM non-zero; FDM canonical orientation", "meaning": "interface-symmetry normal", "backend_support": "FEM arbitrary non-zero; FDM restricted", "problem_ir": "`energy_terms[].interface_normal`"},
+      {"python": "InterfacialDMI.interface_normal", "type": "`Sequence[float] | MaterialParameterField | None`", "default": "`None`", "si_unit": "$1$", "validation": "three finite non-zero values or 3-component vector field; FDM GPU FP32 canonical $+\\hat{\\mathbf z}$ only", "meaning": "interface-symmetry normal or curvilinear normal field", "backend_support": "FEM/FDM CPU & GPU (FP64) arbitrary/curvilinear; FDM GPU FP32 $+\\hat{\\mathbf z}$", "problem_ir": "`energy_terms[].interface_normal` / `interface_normal_field`"},
       {"python": "BulkDMI.D", "type": "`float`", "default": "required", "si_unit": "$\\mathrm{J\\,m^{-2}}$", "validation": "finite", "meaning": "bulk DMI coefficient and sign", "backend_support": "FDM 3D PBC / FEM CPU/GPU", "problem_ir": "`energy_terms[].D` for `bulk_dmi`"},
       {"python": "RotatedInterfacialDMI.D", "type": "`float`", "default": "required", "si_unit": "$\\mathrm{J\\,m^{-2}}$", "validation": "finite; requires positive exchange on open faces when non-zero", "meaning": "rotated interfacial DMI coefficient and sign", "backend_support": "FDM/FEM CPU/GPU", "problem_ir": "`energy_terms[].D` for `rotated_interfacial_dmi`"}
     ]

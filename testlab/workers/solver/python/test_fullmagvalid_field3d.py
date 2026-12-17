@@ -516,6 +516,35 @@ class TestFullmagvalidField3d(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_explicit_stage_map_rejects_missing_ambiguous_and_unsafe_paths(self) -> None:
+        from fullmagvalid_field3d import _resolve_stage_dir
+
+        scratch = self.tmp_path / "scratch"
+        (scratch / "stage_0000").mkdir(parents=True)
+        (scratch / "stage_0001").mkdir()
+        (scratch / "stage_0002_relax").mkdir()
+        # A legacy suffix may identify a stage only if the harness supplied no map.
+        self.assertEqual(_resolve_stage_dir(scratch, "relax"), scratch / "stage_0002_relax")
+        index = scratch / "fullmagvalid_stages.json"
+        def write(stages: list[dict[str, str]]) -> None:
+            index.write_text(json.dumps({"schema": "fullmagvalid.stages.v1", "stages": stages}))
+
+        first = {"stage_id": "relax", "directory": "stage_0000"}
+        write([first])
+        self.assertEqual(_resolve_stage_dir(scratch, "relax"), scratch / "stage_0000")
+        with self.assertRaises(FileNotFoundError):
+            _resolve_stage_dir(scratch, "stage_0001")
+        write([first, {"stage_id": "relax", "directory": "stage_0001"}])
+        with self.assertRaises(ValueError):
+            _resolve_stage_dir(scratch, "relax")
+        for directory in ("../scratch/stage_0001", "/tmp", "stage_0001", "stage_0000/../stage_0001"):
+            write([dict(first, directory=directory)])
+            with self.subTest(directory=directory), self.assertRaises(ValueError):
+                _resolve_stage_dir(scratch, "relax")
+        index.write_text("invalid")
+        with self.assertRaises(ValueError):
+            _resolve_stage_dir(scratch, "relax")
+
     def test_ovf2_readers_binary4_binary8_text_and_world_bounds(self) -> None:
         nodes = (4, 3, 2)
         steps = (2.0e-9, 2.5e-9, 3.0e-9)
@@ -562,6 +591,30 @@ class TestFullmagvalidField3d(unittest.TestCase):
         bad_ovf.write_bytes(good_bytes[:-40])
         with self.assertRaises(ValueError):
             load_ovf2_dataset(bad_ovf)
+
+    def test_terminal_magnetization_takes_precedence_over_sampled_frames(self) -> None:
+        scratch = write_synthetic_fem_with_airbox(
+            self.tmp_path / "fem_terminal", center=(0.0, 0.0, 0.0), subdivisions=(4, 3, 1)
+        )
+        sampled = load_fem_zarr_dataset(scratch)
+        terminal = [(0.0, 1.0, 0.0)] * len(sampled.values)
+        self.assertNotEqual(sampled.values, tuple(terminal))
+        artifacts = scratch / "stage_0000" / "artifacts"
+        final = artifacts / "m_final.json"
+        final.write_text(json.dumps({"values": terminal}))
+        self.assertEqual(load_fem_zarr_dataset(scratch).values, tuple(terminal))
+        self.assertEqual(load_fem_zarr_dataset(scratch, quantity="magnetization").values, tuple(terminal))
+        # An explicitly requested Zarr reference still selects the recorded frames.
+        explicit = load_fem_zarr_dataset(
+            artifacts / "fields" / "m.zarr", fem_mesh_ir_path=artifacts.parent / "fem_mesh_ir.json"
+        )
+        self.assertEqual(explicit.values, sampled.values)
+        with self.assertRaises(FileNotFoundError):
+            load_fem_zarr_dataset(scratch, quantity="B_demag")
+        for invalid in ("invalid", '{"values":[[0,1]]}', '{"values":[[0,1,1e999]]}'):
+            final.write_text(invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                load_fem_zarr_dataset(scratch)
 
     def test_fem_zarr_topology_fingerprint_and_metadata_crosscheck(self) -> None:
         fem_scratch = write_synthetic_fem_with_airbox(
@@ -853,6 +906,13 @@ class TestFullmagvalidField3d(unittest.TestCase):
         self.assertAlmostEqual(res.volume_overlap_ratio, 1.0, places=12)
         self.assertLess(res.rel_l2_global, 8.0e-3)
         self.assertLess(res.rel_l2_interior, 5.0e-3)
+
+        # Final state can differ from the last scheduled field snapshot.
+        terminal = [(0.0, 0.0, 1.0)] * n_cells
+        (art_dir / "m_final.json").write_text(json.dumps({"values": terminal}))
+        self.assertEqual(load_fdm_zarr_dataset(art_dir.parent).values, tuple(terminal))
+        with self.assertRaises(FileNotFoundError):
+            load_fdm_zarr_dataset(art_dir.parent, quantity="B_demag")
 
     def test_pure_stdlib_3d_felzenszwalb_huttenlocher_edt_exact(self) -> None:
         nx, ny, nz = 9, 8, 5

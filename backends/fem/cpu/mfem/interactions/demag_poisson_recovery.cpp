@@ -729,8 +729,9 @@ static bool recover_demag_poisson_field_impl(
         const bool magnetic_node = ctx.mesh.magnetic_node_mask.empty() ||
             ctx.mesh.magnetic_node_mask[node] != 0u;
         const double magnetic_weight = node_weight[node];
-        if (magnetic_node &&
-            (!std::isfinite(magnetic_weight) || magnetic_weight <= 0.0)) {
+        const bool weight_invalid = !std::isfinite(magnetic_weight) ||
+            (ctx.material_fields.allow_zero_ms ? magnetic_weight < 0.0 : magnetic_weight <= 0.0);
+        if (magnetic_node && weight_invalid) {
             h_demag_xyz.clear();
             ctx.demag.h_visual_xyz.clear();
             error = "Poisson demag recovery has invalid magnetic accumulated projection mass at state node " +
@@ -750,6 +751,10 @@ static bool recover_demag_poisson_field_impl(
             h_demag_xyz[base + 0] /= weight;
             h_demag_xyz[base + 1] /= weight;
             h_demag_xyz[base + 2] /= weight;
+        } else {
+            h_demag_xyz[base + 0] = 0.0;
+            h_demag_xyz[base + 1] = 0.0;
+            h_demag_xyz[base + 2] = 0.0;
         }
         const double visual_weight = visual_node_weight[index];
         ctx.demag.h_visual_xyz[base + 0] /= visual_weight;

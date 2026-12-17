@@ -13,9 +13,7 @@ import {
 } from "@/shared/domain/material/elasticMath";
 import type { InteractionDiscretization } from "@/shared/domain/physics/interactions";
 
-import {
-  TEMPERATURE_UNITS,
-} from "../../../panels/model-roots/SpecInspectorHost";
+import { TEMPERATURE_UNITS } from "../../../panels/model-roots/SpecInspectorHost";
 import type { InspectorRowSpec } from "../../../template";
 import { ElasticityModuleCard } from "./ElasticityModuleCard";
 import { MagnetoelasticModuleCard } from "./MagnetoelasticModuleCard";
@@ -24,6 +22,10 @@ import {
   asJsonRecord,
   type PhysicsModuleDraft,
 } from "./physicsShared";
+import {
+  applyVdwThermodynamicsOrDynamicsStudyPatch,
+  buildVdwThermodynamicsAndLlbRows,
+} from "./VdwThermodynamicsAndLlbSpecs";
 
 function buildStiffnessFromDraft(draft: PhysicsModuleDraft): JsonObject {
   switch (draft.elasticSymmetry) {
@@ -588,6 +590,7 @@ export function buildThermalElasticAndPbcRows(
         d.pbcDemag === "truncated_images" &&
         d.pbcAxes.includes("z"),
     },
+    ...buildVdwThermodynamicsAndLlbRows(),
   ];
 }
 
@@ -626,5 +629,5 @@ export function applyThermalOrPbcStudyPatch(
       : null;
     return true;
   }
-  return false;
+  return applyVdwThermodynamicsOrDynamicsStudyPatch(draft, studyPatch);
 }

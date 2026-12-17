@@ -524,6 +524,18 @@ function computeLocalSceneGeometryBoundsMeters(
     );
   }
 
+  if (rawKind === "wrinkleshell" || rawKind === "wrinkle_shell") {
+    const width = asPositiveNumber(params.width);
+    const periodY = asPositiveNumber(params.period_y);
+    const thickness = asPositiveNumber(params.thickness);
+    if (width === null || periodY === null || thickness === null) return null;
+    const z0 = asNumber(params.z0) ?? 0;
+    return makeBounds(
+      [-width * 0.5 + center[0], -periodY * 0.5 + center[1], z0 - thickness * 0.5 + center[2]],
+      [width * 0.5 + center[0], periodY * 0.5 + center[1], z0 + thickness * 0.5 + center[2]],
+    );
+  }
+
   // Generic fallback for unknown primitive records that still carry size/dimensions/radius
   const genericSize = asVec3(params.size ?? params.dimensions);
   if (genericSize) return centeredBounds(genericSize, center);

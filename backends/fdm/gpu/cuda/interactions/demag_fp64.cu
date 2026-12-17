@@ -205,6 +205,7 @@ __global__ void unpack_demag_fft_fp64_kernel(
     const double * __restrict__ fy,
     const double * __restrict__ fz,
     const uint8_t * __restrict__ active_mask,
+    const double * __restrict__ ms_field,
     double * __restrict__ hx,
     double * __restrict__ hy,
     double * __restrict__ hz,
@@ -233,7 +234,8 @@ __global__ void unpack_demag_fft_fp64_kernel(
     hy_visual[idx] = hy_value;
     hz_visual[idx] = hz_value;
 
-    if (has_active_mask && active_mask[idx] == 0) {
+    if ((has_active_mask && active_mask[idx] == 0) ||
+        (ms_field != nullptr && ms_field[idx] <= 0.0)) {
         hx[idx] = 0.0;
         hy[idx] = 0.0;
         hz[idx] = 0.0;
@@ -292,6 +294,7 @@ __global__ void unpack_demag_slab_fft_fp64_kernel(
     const double * __restrict__ fy,
     const double * __restrict__ fz,
     const uint8_t * __restrict__ active_mask,
+    const double * __restrict__ ms_field,
     double * __restrict__ hx,
     double * __restrict__ hy,
     double * __restrict__ hz,
@@ -321,7 +324,8 @@ __global__ void unpack_demag_slab_fft_fp64_kernel(
     hy_visual[dst] = hy_value;
     hz_visual[dst] = hz_value;
 
-    if (has_active_mask && active_mask[dst] == 0) {
+    if ((has_active_mask && active_mask[dst] == 0) ||
+        (ms_field != nullptr && ms_field[dst] <= 0.0)) {
         hx[dst] = 0.0;
         hy[dst] = 0.0;
         hz[dst] = 0.0;
@@ -494,6 +498,18 @@ __global__ void combine_effective_field_fp64_kernel(
     double mz = m_z[idx];
     // Cellwise material (null pointer keeps the scalar arithmetic unchanged).
     const double ms = ms_field ? ms_field[idx] : ms_scalar;
+    if (ms <= 0.0) {
+        // Paramagnetic masked cell (Ms_i == 0): exact H_eff = 0, dm/dt = 0, zero NaN/Inf.
+        h_eff_x[idx] = 0.0;
+        h_eff_y[idx] = 0.0;
+        h_eff_z[idx] = 0.0;
+        if (write_rhs) {
+            rhs_x[idx] = 0.0;
+            rhs_y[idx] = 0.0;
+            rhs_z[idx] = 0.0;
+        }
+        return;
+    }
     const double alpha = alpha_field ? alpha_field[idx] : alpha_scalar;
     const double gamma_bar =
         alpha_field ? gamma / (1.0 + alpha * alpha) : gamma_bar_scalar;
@@ -979,6 +995,7 @@ void launch_demag_field_fp64(Context &ctx) {
             static_cast<const double*>(ctx.fft_y),
             static_cast<const double*>(ctx.fft_z),
             ctx.active_mask,
+            ctx.ms_field,
             static_cast<double*>(ctx.h_demag.x),
             static_cast<double*>(ctx.h_demag.y),
             static_cast<double*>(ctx.h_demag.z),
@@ -999,6 +1016,7 @@ void launch_demag_field_fp64(Context &ctx) {
             static_cast<const double*>(ctx.fft_y),
             static_cast<const double*>(ctx.fft_z),
             ctx.active_mask,
+            ctx.ms_field,
             static_cast<double*>(ctx.h_demag.x),
             static_cast<double*>(ctx.h_demag.y),
             static_cast<double*>(ctx.h_demag.z),
@@ -1077,9 +1095,10 @@ static void launch_effective_field_fp64_impl(
     int grid = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
     // Compute thermal noise amplitude (FDT) and populate per-step RNG cache once per (step, dt).
+    // Suppress Brown LLG noise when LLB is active (LLB owns its own transverse+longitudinal FDT noise).
     const double thermal_dt = ctx.trial_dt > 0.0 ? ctx.trial_dt : ctx.current_dt;
     double thermal_base_prefactor = 0.0;
-    if (ctx.temperature > 0.0 && thermal_dt > 0.0) {
+    if (!ctx.has_llb && ctx.temperature > 0.0 && thermal_dt > 0.0) {
         double MU0 = 4.0 * kFullmagPi * 1e-7;
         double KB = 1.380649e-23;
         double V = ctx.dx * ctx.dy * ctx.dz;
@@ -1093,6 +1112,7 @@ static void launch_effective_field_fp64_impl(
         ctx.thermal_sigma = 0.0;
     }
     const bool thermal_active =
+        !ctx.has_llb &&
         ctx.temperature > 0.0 && thermal_dt > 0.0 &&
         (ctx.thermal_sigma > 0.0 ||
          (thermal_base_prefactor > 0.0 &&

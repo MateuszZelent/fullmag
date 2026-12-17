@@ -29,7 +29,7 @@ const FEM_CPU_PRIMARY_CARRIERS: [&str; 3] = [
     FEM_CPU_NATIVE_INDEXED_GEOMETRY_CARRIER,
 ];
 
-/// A zero-step endpoint requires an explicit observation in both immutable
+/// A static probe requires an explicit observation in both immutable
 /// inputs. A receipt, an observation file, or a zero clock alone cannot opt in.
 pub(crate) struct AcceptedFemStaticProbe {
     pub(crate) quantity: StaticFieldQuantityIR,
@@ -141,7 +141,11 @@ pub(crate) fn accepted_fem_clock_dt_seconds(
         return Err("accepted FEM state has a non-canonical zero solver dt".into());
     }
 
-    let provenance = &state.provenance;
+    validate_native_minimizer(&state.provenance)?;
+    Ok(None)
+}
+
+fn validate_native_minimizer(provenance: &Value) -> Result<(), String> {
     let requested = provenance
         .get("requested_energy_minimizer")
         .and_then(Value::as_str);
@@ -169,7 +173,7 @@ pub(crate) fn accepted_fem_clock_dt_seconds(
             "accepted FEM state with zero solver dt requires matching native direct-minimizer provenance".into(),
         );
     }
-    Ok(None)
+    Ok(())
 }
 
 /// Accepted-state identity for one completed native FEM CPU endpoint.
@@ -196,6 +200,52 @@ impl FemCpuAcceptedStateSnapshotV1 {
     pub(crate) fn from_magnetization_state(
         state: &MagnetizationStateArtifact,
         probe: Option<&AcceptedFemStaticProbe>,
+    ) -> Result<Self, String> {
+        let dt_seconds = accepted_fem_clock_dt_seconds(state, probe)?;
+        Self::from_native_snapshot(state, probe, dt_seconds)
+    }
+
+    /// Only a Relax producer with a verified modal handoff may terminate at
+    /// iteration zero. Preserve the native clock and all state digests verbatim.
+    pub(crate) fn from_stationary_relax_handoff(
+        state: &MagnetizationStateArtifact,
+        plan: &FemPlanIR,
+        completion: &fullmag_ir::StageCompletionIR,
+    ) -> Result<Self, String> {
+        let relax = plan.relaxation.as_ref().ok_or("missing FEM relaxation plan")?;
+        crate::accepted_field_materialization_worker::validate_completion(completion)
+            .map_err(|error| error.to_string())?;
+        let geometry = fullmag_ir::native_indexed_geometry::fem_native_indexed_geometry_sha256(
+            &plan.mesh.nodes, &plan.mesh.cells,
+        )?;
+        if plan.fe_order != 1
+            || plan.time_stage.study_kind != fullmag_ir::StudyKindIR::Relaxation
+            || plan.time_stage.static_field_probe.is_some()
+            || state.step != 0
+            || !state.time_s.is_finite() || state.time_s < 0.0
+            || state.time_s.to_bits() != plan.time_stage.start_time_s.to_bits()
+            || state.solver_dt_s.to_bits() != 0
+            || state.values != plan.initial_magnetization
+            || state.native_state_snapshot.as_ref()
+                .and_then(|r| r.native_indexed_geometry_sha256.as_deref()) != Some(geometry.as_str())
+            || state.provenance.get("execution_mode").and_then(Value::as_str) != Some("strict")
+            || state.provenance.get("requested_energy_minimizer").and_then(Value::as_str)
+                != Some(relax.algorithm.as_str())
+            || state.provenance.get("fem_gpu_execution_receipt").is_some_and(|v| !v.is_null())
+            || !completion.converged
+            || completion.reason != Some(fullmag_ir::StageStopReason::Torque)
+            || completion.threshold != relax.torque_tolerance_apm()
+        {
+            return Err("FEM Relax step zero requires the unchanged certified initial state".into());
+        }
+        validate_native_minimizer(&state.provenance)?;
+        Self::from_native_snapshot(state, None, None)
+    }
+
+    fn from_native_snapshot(
+        state: &MagnetizationStateArtifact,
+        probe: Option<&AcceptedFemStaticProbe>,
+        dt_seconds: Option<f64>,
     ) -> Result<Self, String> {
         if state.layout.get("backend").and_then(Value::as_str) != Some("fem")
             || state.layout.get("fe_order").and_then(Value::as_u64) != Some(1)
@@ -262,7 +312,6 @@ impl FemCpuAcceptedStateSnapshotV1 {
             .native_indexed_geometry_sha256
             .as_deref()
             .ok_or_else(|| "native snapshot receipt has no indexed-geometry digest".to_string())?;
-        let dt_seconds = accepted_fem_clock_dt_seconds(state, probe)?;
         if !receipt.snapshot_solver_dt_s.is_finite()
             || !fullmag_quantities::is_canonical_sha256(&receipt.values_sha256)
             || !fullmag_quantities::is_canonical_sha256(native_node_map_sha256)

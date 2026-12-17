@@ -1252,7 +1252,38 @@ fn materialize_reference_problem(
         problem.thermal_dt = dt;
     }
     let exchange_operator = crate::fdm::exchange_operator::build_plan_exchange_operator(plan)?;
+    let vdw_cfg = if plan.material.exchange_stiffness_perp.is_some()
+        || plan.material.a_perp_field.is_some()
+        || plan.material.exchange_normal_field.is_some()
+    {
+        Some(fullmag_engine::fdm::VdwExchangeConfig {
+            a_perp_scalar: plan.material.exchange_stiffness_perp,
+            a_perp_field: plan.material.a_perp_field.clone(),
+            normal_uniform: plan.material.anisotropy_axis,
+            normal_field: plan
+                .material
+                .exchange_normal_field
+                .clone()
+                .or_else(|| plan.material.anisotropy_axis_field.clone()),
+        })
+    } else {
+        None
+    };
+    let llb_cfg = plan.llb.as_ref().map(|llb| fullmag_engine::fdm::LlbConfig {
+        temperature_k: llb.temperature_k,
+        spin_s: llb.spin_s,
+        lambda_damp: llb.lambda_damp,
+        mu_at: llb.mu_at,
+        curie_temperature_k: llb.curie_temperature_k,
+        curie_temperature_field: llb.curie_temperature_field.clone(),
+        stochastic: llb.stochastic,
+        thermal_seed: llb
+            .thermal_seed
+            .unwrap_or_else(|| (uuid::Uuid::new_v4().as_u128() as u64).max(1)),
+        m_reg: llb.m_reg,
+    });
     problem
+        .with_allow_zero_ms(plan.allow_zero_ms)
         .with_spatial_fields(
             plan.material.ms_field.clone(),
             plan.material.a_field.clone(),
@@ -1286,6 +1317,8 @@ fn materialize_reference_problem(
             problem.with_dmi_cut_cell_geometry(cut_cell)
         })
         .and_then(|problem| problem.with_exchange_operator(exchange_operator))
+        .and_then(|problem| problem.with_vdw_exchange(vdw_cfg))
+        .and_then(|problem| problem.with_llb(llb_cfg))
         .map_err(|e| RunError {
             message: format!("Spatial fields: {}", e),
         })
@@ -1298,6 +1331,7 @@ fn resolved_projection_policy(plan: &FdmPlanIR) -> FdmProjectionPolicyIR {
 fn engine_projection_policy(policy: FdmProjectionPolicyIR) -> ProjectionPolicy {
     match policy {
         FdmProjectionPolicyIR::UnitSphere => ProjectionPolicy::UnitSphere,
+        FdmProjectionPolicyIR::Unprojected => ProjectionPolicy::Unprojected,
     }
 }
 
@@ -1476,9 +1510,12 @@ pub(crate) fn build_snapshot_problem_and_state(
     plan: &FdmPlanIR,
 ) -> Result<(ExchangeLlgProblem, ExchangeLlgState), RunError> {
     let mut problem = build_reference_problem(plan)?;
-    let mut state = problem
-        .new_state(plan.initial_magnetization.clone())
-        .map_err(|e| RunError {
+    let mut state = if plan.llb.is_some() {
+        problem.unprojected_state(plan.initial_magnetization.clone())
+    } else {
+        problem.new_state(plan.initial_magnetization.clone())
+    }
+    .map_err(|e| RunError {
             message: format!("State: {}", e),
         })?;
     state.time_seconds = plan.time_stage.start_time_s;
@@ -1860,8 +1897,12 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
     let (mut problem, mut state) = if let Some(context) = terminal.as_ref() {
         // Lifecycle installation below is the sole activation owner on this path.
         let problem = build_reference_problem(plan)?;
-        let mut state = problem.new_state(plan.initial_magnetization.clone())
-            .map_err(|error| RunError { message: error.to_string() })?;
+        let mut state = if plan.llb.is_some() {
+            problem.unprojected_state(plan.initial_magnetization.clone())
+        } else {
+            problem.new_state(plan.initial_magnetization.clone())
+        }
+        .map_err(|error| RunError { message: error.to_string() })?;
         state.time_seconds = plan.time_stage.start_time_s;
         if context.frozen.entry_kind == crate::constraints::FrozenStageEntryKind::ContinuedStage {
             // The input adapter has already checked the exact source space and bytes.

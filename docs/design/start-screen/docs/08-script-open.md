@@ -12,7 +12,8 @@ rejected, `-X utf8` for helper children) and `fullmag script inspect <path>
 `inspect-script`. Deviations from 6.5: an explicit `FULLMAG_PYTHON`/`--python`
 that fails the probe is an error, never a fallthrough; discovered interpreters
 that lack numpy/zarr/h5py are rejected with that reason; the probe timeout is
-5 s. **Phase 1 (architecture A) is implemented** (2026-10-05): the script-mode
+5 s per candidate, with a 15 s startup budget for the interpreter bundled
+with the Windows app. **Phase 1 (architecture A) is implemented** (2026-10-05): the script-mode
 flags and exit codes of 6.2 (`crates/fullmag-cli/src/script_launch.rs`), the host
 commands of 6.1 (`apps/desktop/src-tauri/src/script_run*.rs`) and the inspector
 flow in `apps/control-room/src/modules/start`. Deviations: `--ui desktop` with
@@ -103,7 +104,7 @@ Companions: `07-workspace-database.md` (items, events, `kv`, actors),
    those tests (suspended); the stub behaviour itself was probed in a shell.
 10. **Packaged Windows is different on purpose** (ADR 0047,
     `python_runtime.rs:82-134`): bundled CPython 3.12 under `python/`, run with
-    `-I -u`, `PYTHON*` removed, PATH limited to the app, and `FULLMAG_PYTHON` is
+    `-I -u -B`, `PYTHON*` removed, PATH limited to the app, and `FULLMAG_PYTHON` is
     *not* allowed to replace it. A user script there sees only the bundle's
     `site-packages` and cannot import its own sibling modules (isolated mode
     keeps the script directory off `sys.path`; the loader adds nothing,
@@ -386,7 +387,7 @@ script_open_recent(item_id: number): Promise<ScriptHandle>   // host re-reads pa
 script_preflight(ticket): Promise<ScriptPreflight>       // no execution (6.2)
 script_run(req: ScriptRunRequest): Promise<ScriptRunResult>
 script_run_status(run_handle): Promise<ScriptRunStatus>
-script_run_stop(run_handle): Promise<void>               // graceful, then tree kill after 10 s
+script_run_stop(run_handle): Promise<void>               // 10 s grace for active runs, 45 s after the final solve
 script_trust_forget(item_id): Promise<void>
 python_interpreter_status(): Promise<ResolvedInterpreter | InterpreterError>
 python_interpreter_set(path: string | null): Promise<ResolvedInterpreter | InterpreterError>

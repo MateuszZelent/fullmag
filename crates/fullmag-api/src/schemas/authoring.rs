@@ -579,6 +579,78 @@ pub struct ThermalNoiseResource {
     pub seed: Option<String>,
 }
 
+/// Dynamics equation family (`llg` or `llb`) authored on `scene.study.dynamics`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StudyDynamicsResource {
+    Llg {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gyromagnetic_ratio: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integrator: Option<String>,
+    },
+    Llb {
+        /// Bath temperature T in kelvin (> 0).
+        temperature_k: f64,
+        /// Effective atomic spin quantum number S (> 0, e.g. 1.5 for CGT Cr3+).
+        #[serde(default)]
+        spin_s: f64,
+        /// Microscopic bath coupling lambda (> 0).
+        #[serde(default)]
+        lambda_damp: f64,
+        /// Optional explicit atomic magnetic moment mu_at in A*m^2 (> 0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mu_at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gyromagnetic_ratio: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integrator: Option<String>,
+        #[serde(default)]
+        stochastic: bool,
+        /// Lossless u64 decimal string when stochastic LLB noise is seeded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thermal_seed: Option<String>,
+        /// Transverse regularization floor m_reg (> 0).
+        #[serde(default)]
+        m_reg: f64,
+    },
+}
+
+/// Strain-dependent Kuz'min/power-law thermodynamic scaling parameters (`StrainThermodynamicLaw`).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StrainThermodynamicLawResource {
+    /// Unstrained reference Curie temperature Tc0 in kelvin (> 0).
+    pub tc0_k: f64,
+    /// Exchange scaling exponent nu_A (> 0).
+    pub nu_a: f64,
+    /// Anisotropy scaling exponent nu_K (> 0).
+    pub nu_k: f64,
+    /// DMI scaling exponent nu_D (> 0).
+    pub nu_d: f64,
+    /// Kuz'min shape parameter s (> 0).
+    pub kuzmin_s: f64,
+    /// Critical exponent beta in (0, 1).
+    pub kuzmin_beta: f64,
+    /// Operating temperature T in kelvin (> 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_k: Option<f64>,
+    /// Permit Ms(r, T) = 0 in paramagnetic subdomains where T >= Tc(r).
+    pub allow_zero_ms: bool,
+    /// Optional paramagnetic Curie constant C_pm in K (>= 0).
+    pub chi_pm_curie_constant_k: f64,
+}
+
+/// Study-level thermodynamic scaling configuration authored on `scene.study.thermodynamics`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyThermodynamicsResource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaling: Option<StrainThermodynamicLawResource>,
+    #[serde(default)]
+    pub allow_zero_ms: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SceneResource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1609,6 +1681,20 @@ pub struct MaterialPropertiesPatchRequest {
         deserialize_with = "deserialize_nullable_f64_patch_field"
     )]
     pub aex: Option<NullableF64PatchValue>,
+    #[serde(rename = "A_perp", alias = "exchange_stiffness_perp", alias = "aex_perp")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub a_perp: Option<NullableF64PatchValue>,
+    #[serde(rename = "Tc", alias = "curie_temperature", alias = "tc")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_f64_patch_field"
+    )]
+    pub tc: Option<NullableF64PatchValue>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

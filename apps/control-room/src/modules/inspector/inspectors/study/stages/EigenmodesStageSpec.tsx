@@ -177,7 +177,7 @@ function ConnectedEigenmodesStageInspectorPanel({
               validationContext={validationContext}
               onCommitStage={(draft) =>
                 commitSelectedStageDraft(
-                  (base) => toEigenmodesStudyStageDraft(draft, base),
+                  (base) => toEigenmodesStudyStageDraft(draft, base, globalDraft.requestedBackend),
                   "eigenmodes",
                 )
               }
@@ -592,7 +592,22 @@ function EigenmodesStageInspectorPanelView({
               options: [
                 { value: "linearized_llg", label: "Standard tangent-space LLG" },
                 { value: "full_2x2", label: "Full 2×2 transverse complex" },
+                { value: "bdmm", label: "Bloch dynamic matrix (BDMM)" },
               ],
+            },
+            {
+              key: "bdmmHarmonics",
+              label: "Maximum Fourier order M",
+              type: "text",
+              placeholder: "Full grid basis",
+              showWhen: (d) => d.operator === "bdmm" && validationContext?.backend !== "fem",
+            },
+            {
+              key: "bdmmThicknessModes",
+              label: "Thickness profiles",
+              type: "text",
+              placeholder: "Full thickness basis",
+              showWhen: (d) => d.operator === "bdmm" && validationContext?.backend !== "fem",
             },
             {
               key: "includeDemag",
@@ -619,13 +634,15 @@ function EigenmodesStageInspectorPanelView({
                 { value: "pinned", label: "Pinned boundary (∂Ω = 0)" },
                 { value: "periodic_1d", label: "1D Periodic (waveguide)" },
                 { value: "periodic_2d", label: "2D Bloch-Periodic film" },
+                { value: "floquet", label: "Floquet" },
                 { value: "custom", label: "Custom / JSON BC" },
               ],
             },
             {
               key: "customBcText",
-              label: "Custom boundary condition",
+              label: "Boundary configuration and pair IDs",
               type: "expression",
+              multiline: true,
               showWhen: (d) => d.lateralBc === "custom",
             },
             {
@@ -653,6 +670,7 @@ function EigenmodesStageInspectorPanelView({
               type: "readonly",
               mono: true,
               showWhen: (d) =>
+                d.lateralBc === "floquet" ||
                 isPeriodicSpinWaveBc(
                   d.lateralBc === "custom" ? d.customBcText : d.lateralBc,
                 ) || d.magnetostaticBc === "floquet_airbox",
@@ -679,7 +697,7 @@ function EigenmodesStageInspectorPanelView({
               options: [
                 { value: "none", label: "Γ = 0" },
                 { value: "single_k", label: "Single k" },
-                { value: "k_path", label: "Γ–X–M Path" },
+                { value: "k_path", label: "k-path" },
                 { value: "k_grid", label: "2D k-Grid" },
               ],
             },
@@ -694,7 +712,7 @@ function EigenmodesStageInspectorPanelView({
             },
             {
               key: "kPathHighSymmetry",
-              label: "High-symmetry k-path",
+              label: "k-path (kx, ky, kz)",
               type: "expression",
               multiline: true,
               placeholder: DEFAULT_CANONICAL_K_PATH,
@@ -820,7 +838,9 @@ function EigenmodesStageInspectorPanelView({
               wide: true,
               render: ({ draft }) => (
                 <StageLiveTelemetryPanel
-                  emptyDescription="Run this stage to compute modal frequencies, damping linewidths, and 3D mode shapes."
+                  emptyDescription={draft.operator === "bdmm"
+                    ? "Run this stage to compute unfolded BDMM dispersion and Fourier weights."
+                    : "Run this stage to compute modal frequencies, damping linewidths, and 3D mode shapes."}
                   stageConfig={{
                     calculation_mode: draft.calculationMode,
                     k_sampling: { kind: draft.kSamplingMode },
@@ -869,7 +889,8 @@ function EigenmodesStageInspectorPanelView({
       options={initialModeTabId ? { initialModeTabId } : undefined}
       selection={selection}
       spec={spec}
-      deriveFieldPatch={deriveEigenmodesFieldPatch}
+      deriveFieldPatch={(key, value, draft) =>
+        deriveEigenmodesFieldPatch(key, value, draft, validationContext?.backend)}
     />
   );
 }

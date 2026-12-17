@@ -725,6 +725,8 @@ fn merge_explicit_overrides_onto_scene_overrides(
     const ATOMIC_OBJECT_OVERRIDE_KEYS: &[&str] = &[
         "pbc",
         "thermal_noise",
+        "dynamics",
+        "thermodynamics",
         "external_field",
         "initial_state",
         "output_storage",
@@ -1517,6 +1519,28 @@ fn verify_non_overridden_scene_fields_preserved(
             return Err(ApiError::conflict_with_code(
                 "sync_override_reverted_scene_field",
                 "partial script sync reverted committed study.thermal_noise",
+            ));
+        }
+    }
+
+    if !overrides_has_key(explicit_overrides, "dynamics") {
+        let existing_dynamics = existing.study.dynamics.as_ref().and_then(|v| v.as_ref());
+        let lowered_dynamics = lowered.study.dynamics.as_ref().and_then(|v| v.as_ref());
+        if existing_dynamics != lowered_dynamics {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                "partial script sync reverted committed study.dynamics",
+            ));
+        }
+    }
+
+    if !overrides_has_key(explicit_overrides, "thermodynamics") {
+        let existing_thermo = existing.study.thermodynamics.as_ref().and_then(|v| v.as_ref());
+        let lowered_thermo = lowered.study.thermodynamics.as_ref().and_then(|v| v.as_ref());
+        if existing_thermo != lowered_thermo {
+            return Err(ApiError::conflict_with_code(
+                "sync_override_reverted_scene_field",
+                "partial script sync reverted committed study.thermodynamics",
             ));
         }
     }

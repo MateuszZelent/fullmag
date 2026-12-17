@@ -5664,22 +5664,29 @@ pub(crate) async fn publish_current_live_realtime_batch_changed(
     .await
 }
 
-pub(crate) async fn publish_current_live_realtime_batch_changed_since(
-    state: &AppState,
+fn current_live_frame_changes(
     realtime_state: &CurrentLiveRealtimeState,
     previous_revisions: Option<&RealtimeResourceRevisionMap>,
-    coalesced: bool,
-    window_ms: u32,
-) -> Result<(), ApiError> {
-    publish_current_live_realtime_resource_changes(
-        state,
-        realtime_state.session_id.clone(),
-        realtime_state.run_id.clone(),
-        current_live_realtime_changes_since(realtime_state, previous_revisions),
-        coalesced,
-        window_ms,
-    )
-    .await
+    previous: Option<&SessionStateResponse>,
+    next: &SessionStateResponse,
+) -> Vec<RealtimeResourceChange> {
+    let mut changes = current_live_realtime_changes_since(realtime_state, previous_revisions);
+    // Materializing a script can enable Compute without changing the command
+    // ledger or the stage list. Notify the same resource that the toolbar reads.
+    if previous.is_some_and(|prior| {
+        effective_runtime_status_code(prior) != effective_runtime_status_code(next)
+    }) {
+        changes.push(RealtimeResourceChange {
+            resource: RealtimeResourceName::Simulation,
+            resource_id: Some("solver-status".to_string()),
+            revision: next.state_version,
+            quantity_ids: Vec::new(),
+            broad: false,
+            domain_generation_id: None,
+            recommended_fetch: Some("/v2/sessions/current/simulation/solver/status".to_string()),
+        });
+    }
+    changes
 }
 
 pub(crate) async fn publish_current_live_realtime_resource_changes(
@@ -8669,12 +8676,98 @@ mod live_publisher_epoch_tests {
         .await
     }
 
+    async fn publish_scoped(
+        state: &Arc<AppState>,
+        path: &str,
+        frame: serde_json::Value,
+    ) -> serde_json::Value {
+        use crate::router_v2::middleware::session_scope;
+        use tower::ServiceExt;
+
+        let scope = {
+            let current = state.current_live_state.read().await;
+            current_live_publisher_scope_header(state, current.as_ref().unwrap())
+        };
+        let app = Router::new()
+            .route("/snapshot", post(sync_current_live_snapshot))
+            .route("/session", post(sync_current_live_session_frame))
+            .route_layer(axum::middleware::from_fn(
+                session_scope::session_scope_middleware,
+            ))
+            .with_state(state.clone());
+        let response = app
+            .oneshot(
+                axum::http::Request::post(path)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(session_scope::HEADER_NAME, scope)
+                    .body(axum::body::Body::from(serde_json::to_vec(&frame).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{bytes:?}");
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn desktop_compute_gate_invalidates_solver_only_on_lifecycle_change() {
+        let state = crate::router_v2::tests::test_app_state();
+        let id = "desktop-waiting";
+        let _ = publish(&state, id, false).await.unwrap();
+        let mut events = state.current_live_realtime_events.subscribe();
+        for changed in [true, false] {
+            let ack = publish_scoped(
+                &state,
+                "/session",
+                json!({"session_id": id, "session_status": "waiting_for_compute"}),
+            )
+            .await;
+            let mut observed = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                let event: LiveRealtimeServerEvent = serde_json::from_str(&event.json).unwrap();
+                if let LiveRealtimeServerEvent::ResourceBatchChanged { payload, .. } = event {
+                    for change in payload.changes {
+                        if change.resource_id.as_deref() == Some("solver-status") {
+                            assert!(matches!(change.resource, RealtimeResourceName::Simulation));
+                            assert!(!payload.coalesced);
+                            assert_eq!(
+                                change.recommended_fetch.as_deref(),
+                                Some("/v2/sessions/current/simulation/solver/status")
+                            );
+                            observed.push(change.revision);
+                        }
+                    }
+                }
+            }
+            if changed {
+                assert_eq!(observed, [ack["revision"].as_u64().unwrap()]);
+            } else {
+                assert!(observed.is_empty());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn first_accepted_publisher_frame_allocates_epoch_once() {
         let state = crate::router_v2::tests::test_app_state();
-        assert!(publish(&state, "publisher-session", false).await.is_ok());
+        let Json(first) = publish(&state, "publisher-session", false).await.unwrap();
         assert_eq!(state.current_live_session_epoch.load(Ordering::Acquire), 1);
-        assert!(publish(&state, "publisher-session", false).await.is_ok());
+        let unscoped = publish(&state, "publisher-session", false)
+            .await
+            .unwrap_err();
+        assert_eq!(unscoped.status, StatusCode::CONFLICT);
+        assert_eq!(unscoped.message, "current_live_publisher_scope_required");
+        let next = publish_scoped(
+            &state,
+            "/snapshot",
+            json!({"session_id": "publisher-session"}),
+        )
+        .await;
+        assert_eq!(next["session_scope"], first["session_scope"]);
         assert_eq!(state.current_live_session_epoch.load(Ordering::Acquire), 1);
         assert!(publish(&state, "foreign-session", false).await.is_err());
         assert_eq!(state.current_live_session_epoch.load(Ordering::Acquire), 1);
@@ -8940,6 +9033,12 @@ where
     );
     let realtime_state =
         current_live_realtime_state_from_snapshot(&state, &next, display_selection.revision).await;
+    let frame_changes = current_live_frame_changes(
+        &realtime_state,
+        previous_revisions.as_ref(),
+        previous_snapshot.as_ref(),
+        &next,
+    );
     let scalar_sample =
         if has_scalar_row_update
             && !has_nonphysical_latest_step(&next)
@@ -9028,16 +9127,17 @@ where
             state.as_ref(),
             realtime_state.session_id.clone(),
             realtime_state.run_id.clone(),
-            current_live_realtime_changes_since(&realtime_state, previous_revisions.as_ref()),
+            frame_changes,
             false,
             0,
         )
         .await?;
     } else {
-        publish_current_live_realtime_batch_changed_since(
-            &state,
-            &realtime_state,
-            previous_revisions.as_ref(),
+        publish_current_live_realtime_resource_changes(
+            state.as_ref(),
+            realtime_state.session_id,
+            realtime_state.run_id,
+            frame_changes,
             true,
             CURRENT_LIVE_REALTIME_COALESCE_WINDOW_MS,
         )
@@ -9836,14 +9936,14 @@ pub(crate) async fn validate_current_live_request_context(
 pub(crate) async fn get_or_load_current_live_scene_document(
     state: &Arc<AppState>,
 ) -> Result<SceneDocument, ApiError> {
-    get_or_load_current_live_scene_document_with_context(state, None).await
+    Box::pin(get_or_load_current_live_scene_document_with_context(state, None)).await
 }
 
 pub(crate) async fn get_or_load_current_live_scene_document_for_context(
     state: &Arc<AppState>,
     context: &CurrentLiveRequestContext,
 ) -> Result<SceneDocument, ApiError> {
-    get_or_load_current_live_scene_document_with_context(state, Some(context)).await
+    Box::pin(get_or_load_current_live_scene_document_with_context(state, Some(context))).await
 }
 
 async fn get_or_load_current_live_scene_document_with_context(
@@ -9950,9 +10050,16 @@ pub(crate) async fn commit_current_live_scene_document(
     state: &Arc<AppState>,
     scene_document: SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(state, None, scene_document, None, false, None)
-        .await
-        .map(|(scene, _)| scene)
+    Box::pin(commit_current_live_scene_document_with_context(
+        state,
+        None,
+        scene_document,
+        None,
+        false,
+        None,
+    ))
+    .await
+    .map(|(scene, _)| scene)
 }
 
 pub(crate) async fn commit_current_live_scene_document_for_context(
@@ -9960,14 +10067,14 @@ pub(crate) async fn commit_current_live_scene_document_for_context(
     context: &CurrentLiveRequestContext,
     scene_document: SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(
+    Box::pin(commit_current_live_scene_document_with_context(
         state,
         Some(context),
         scene_document,
         None,
         false,
         None,
-    )
+    ))
     .await
     .map(|(scene, _)| scene)
 }
@@ -9977,14 +10084,14 @@ pub(crate) async fn commit_current_live_replaced_scene_document_for_context(
     context: &CurrentLiveRequestContext,
     scene_document: SceneDocument,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(
+    Box::pin(commit_current_live_scene_document_with_context(
         state,
         Some(context),
         scene_document,
         None,
         true,
         None,
-    )
+    ))
     .await
     .map(|(scene, _)| scene)
 }
@@ -9995,14 +10102,14 @@ pub(crate) async fn commit_current_live_scene_document_for_context_under_transit
     scene_document: SceneDocument,
     held_transition: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<SceneDocument, ApiError> {
-    commit_current_live_scene_document_with_context(
+    Box::pin(commit_current_live_scene_document_with_context(
         state,
         Some(context),
         scene_document,
         None,
         false,
         Some(held_transition),
-    )
+    ))
     .await
     .map(|(scene, _)| scene)
 }
@@ -10013,14 +10120,14 @@ pub(crate) async fn commit_current_live_magnetization_apply(
     scene_document: SceneDocument,
     apply: &crate::live_authored_initial_state::MagnetizationApply,
 ) -> Result<(SceneDocument, crate::schemas::authoring::MagnetizationApplyReceiptResource), ApiError> {
-    let (scene, receipt) = commit_current_live_scene_document_with_context(
+    let (scene, receipt) = Box::pin(commit_current_live_scene_document_with_context(
         state,
         Some(context),
         scene_document,
         Some(apply),
         false,
         None,
-    )
+    ))
     .await?;
     let receipt = receipt.ok_or_else(|| ApiError::internal("magnetization apply has no receipt"))?;
     Ok((scene, receipt))
@@ -10042,7 +10149,7 @@ where
     Pre: FnOnce(&mut SessionStateResponse, &mut SceneDocument) -> Result<(), ApiError>,
     Commit: FnOnce(&mut SessionStateResponse, &SceneDocument) -> T,
 {
-    commit_current_live_scene_document_with_sync_publish(
+    Box::pin(commit_current_live_scene_document_with_sync_publish(
         state,
         context,
         scene_document,
@@ -10051,7 +10158,7 @@ where
         pre_validate,
         |_, _| Ok(()),
         commit_script_state,
-    )
+    ))
     .await
 }
 
@@ -10343,9 +10450,16 @@ async fn commit_current_live_scene_document_with_context(
             apply.validate_scopes(&scene_document)?;
             snapshot.clone()
         };
-        Some(crate::live_authored_initial_state::apply_preparation::prepare(
-            state, context.clone(), snapshot, scene_document.clone(), apply.clone(),
-        ).await?)
+        Some(
+            Box::pin(crate::live_authored_initial_state::apply_preparation::prepare(
+                state,
+                context.clone(),
+                snapshot,
+                scene_document.clone(),
+                apply.clone(),
+            ))
+            .await?,
+        )
     } else {
         None
     };
@@ -10385,7 +10499,8 @@ async fn commit_current_live_scene_document_with_context(
     if let Some(scene_path) = scene_path_to_load {
         // Exporting the current scene invokes Python. Resolve it before taking
         // the state write lock so a slow helper cannot block session reads.
-        let mut current_scene = load_scene_document_state_async(state, &scene_path).await?;
+        let mut current_scene =
+            Box::pin(load_scene_document_state_async(state, &scene_path)).await?;
         normalize_scene_document_magnetization_assets(&mut current_scene);
         let builder_adapter = scene_document_builder_projection(&current_scene).ok();
         let hydrated_synced_script = std::fs::read(&scene_path)
@@ -10429,7 +10544,8 @@ async fn commit_current_live_scene_document_with_context(
             }
         }
     }
-    let prepared_damping = crate::live_authored_damping::prepare(state, context, &scene_document).await?;
+    let prepared_damping =
+        Box::pin(crate::live_authored_damping::prepare(state, context, &scene_document)).await?;
     let (
         scene_document,
         realtime_snapshot,

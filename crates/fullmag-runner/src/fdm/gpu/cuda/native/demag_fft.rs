@@ -122,6 +122,7 @@ fn try_preferred_shape<T>(
 
 pub(super) fn create_single_grid(
     mut descriptor: ffi::fullmag_fdm_plan_desc_v2,
+    vdw_ext: Option<&ffi::fullmag_fdm_vdw_thermo_llb_desc_v1>,
     plan: &FdmPlanIR,
     boundary: FdmDemagBoundary,
     centered_periodic_xy_images: Option<[u32; 2]>,
@@ -161,6 +162,7 @@ pub(super) fn create_single_grid(
         // A failed attempt destroys the handle and drops spectra before retrying.
         create_handle(
             &descriptor,
+            vdw_ext,
             enable_async_preview_pool,
             plan.time_stage.static_field_probe.is_some(),
         )
@@ -220,6 +222,7 @@ fn build_spectra(
 
 fn create_handle(
     plan_desc_v2: &ffi::fullmag_fdm_plan_desc_v2,
+    vdw_ext: Option<&ffi::fullmag_fdm_vdw_thermo_llb_desc_v1>,
     enable_async_preview_pool: bool,
     static_field_probe: bool,
 ) -> Result<*mut ffi::fullmag_fdm_backend, RunError> {
@@ -227,6 +230,16 @@ fn create_handle(
     let create_status = unsafe {
         if static_field_probe {
             ffi::fullmag_fdm_backend_create_static_probe_v1_checked(plan_desc_v2, &mut handle)
+        } else if let Some(ext) = vdw_ext {
+            if enable_async_preview_pool {
+                ffi::fullmag_fdm_backend_create_v3_checked(plan_desc_v2, ext, &mut handle)
+            } else {
+                ffi::fullmag_fdm_backend_create_v3_without_async_preview_checked(
+                    plan_desc_v2,
+                    ext,
+                    &mut handle,
+                )
+            }
         } else if enable_async_preview_pool {
             ffi::fullmag_fdm_backend_create_time_policy_v2_checked(plan_desc_v2, &mut handle)
         } else {

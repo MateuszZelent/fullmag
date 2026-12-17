@@ -48,8 +48,18 @@ can describe a purely elastic body. In an absorbing layer, width and ramp
 control the spatial profile. Mechanical mass damping has units of inverse
 seconds and differs from the dimensionless Gilbert damping.
 
-The Control Room does not edit arbitrary callable material fields. Use Python for spatial functions
-that need custom code. For physics support by solver lane, see the
+For curvilinear shells, both the **Object Material** and **Region Magnetic Parameters** Inspectors
+provide a shared curvilinear vector-field selector for uniaxial anisotropy axis (`anisU` /
+`anisotropy_axis`) and interfacial DMI normal (`dmi_interface_normal`) with four modes: **Uniform**
+(constant `(x, y, z)` vector), **Surface normal** (`polarity`: `outward`/`inward`, `source`:
+`auto`/`analytic_sdf`/`cad_brep`/`mesh_harmonic`), **Vector fn** (3-component `field_expr.v1`
+expressions `(fx, fy, fz)` in `object` or `world` frame), and **Sampled** (3-component asset
+summary). When running FDM with curvilinear fields, the Inspector displays an explicit FP64
+precision requirement notice because FDM GPU FP32 fails closed. See
+{doc}`/physics/curvilinear-geometries` for the physical model and four-lane support matrix.
+
+The Control Room does not edit arbitrary callable scalar material fields. Use Python for spatial
+functions that need custom code. For physics support by solver lane, see the
 {doc}`capability register </frontend/capability-register>`.
 
 ## Regions, absorbing layers, and extensions
@@ -93,6 +103,7 @@ The exported script preserves object and region identities.
 | Geometry and placement editor | `apps/control-room/src/modules/inspector/inspectors/objects/geometry/ObjectGeometrySpec.tsx` | `GeometryObjectInspectorPanel` |
 | Placement transforms | `apps/control-room/src/modules/inspector/inspectors/objects/geometry/GeometryTransformSections.tsx` | `buildGeometryTransformSections` |
 | Material editor | `apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialSpec.tsx` | `ObjectMaterialInspectorPanel` |
+| Curvilinear normal-field editor contract | `apps/control-room/src/modules/inspector/inspectors/objects/curvilinearNormalField.ts` | `function parseCurvilinearVectorField` |
 | Material role validation | `apps/control-room/src/modules/inspector/inspectors/objects/material/ObjectMaterialHeaderFacts.ts` | `isMaterialClassCompatibleWithObjectRole` |
 | Elasticity, magnetoelasticity, and piezoelectricity | `apps/control-room/src/modules/inspector/inspectors/objects/physics/ElasticityModuleCard.tsx` | `ElasticityModuleCard` |
 | Absorbing boundary editor | `apps/control-room/src/modules/inspector/panels/constraint/ObjectExtensionsSpecs.tsx` | `ObjectAbsorbingBoundaryInspectorPanel` |

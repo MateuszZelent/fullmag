@@ -35,6 +35,17 @@ def test_python_pyd_imports_participate_in_closure(tmp_path, monkeypatch):
     assert '_socket.pyd' in plan['staged_images']
 
 
+def test_msmpi_never_copies_the_system_library_from_an_sdk(tmp_path, monkeypatch):
+    stage, sdk = setup(tmp_path)
+    imports(monkeypatch, {'app.exe': ['msmpi.dll']})
+    with pytest.raises(ValueError, match='Missing SDK dependency'):
+        planner.plan_dependencies(stage, Path('unused'), [sdk])
+    assert planner.plan_dependencies(stage, Path('unused'), [sdk], allow_msmpi=True)['sources'] == []
+    image(sdk / 'msmpi.dll')
+    with pytest.raises(ValueError, match='Microsoft MPI'):
+        planner.plan_dependencies(stage, Path('unused'), [sdk], allow_msmpi=True)
+
+
 def test_transitive_closure_and_no_copy(tmp_path, monkeypatch):
     stage, sdk = setup(tmp_path)
     image(sdk / 'solver.dll'); image(sdk / 'runtime.dll'); image(sdk / 'unused.dll')

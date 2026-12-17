@@ -1070,14 +1070,23 @@ def _uses_group_ledger(control, operation, *, new_render):
     return not global_render
 
 
+def _group_daemon_info():
+    """Retry only the read-only identity probe, before initializing the ledger."""
+    import docker_host_ledger as ledger
+
+    try:
+        return ledger._daemon_info(docker_text)
+    except DockerObservationBudgetExceeded:
+        return ledger._daemon_info(docker_text)
+
+
 def _group_ledger(control, operation, image, *, new_render=False):
     """Prepare the group's own ledger volume; no host or privileged helper."""
     import docker_group_ledger as group_ledger
-    import docker_host_ledger as ledger
     if new_render:
         operation["receipt"]["ledger_profile"] = group_ledger.PROFILE
         control.write(operation["root"] + "/receipt.json", operation["receipt"])
-    daemon = ledger._daemon_info(docker_text)
+    daemon = _group_daemon_info()
     retained = control.read(operation["root"] + "/group-ledger.json", optional=True)
     if retained is not None and (
             not isinstance(retained, Mapping)
@@ -3160,8 +3169,12 @@ def _wait_for_publication(control, operation, backend_id, *, timeout=None, publi
             ):
                 observed = time.monotonic()
                 if observed < deadline:
-                    deadline = observed + _PUBLICATION_PHASE_SECONDS
-                    operation["receipt"]["make_observation_seconds"] = _PUBLICATION_PHASE_SECONDS
+                    # Parallel headless CUDA builds can take longer than four hours.
+                    # Carry unused sync time into Make without moving the eight-hour
+                    # outer deadline or extending it again on repeated log lines.
+                    headless = operation["receipt"].get("ui_mode") == "headless"
+                    deadline = (deadline if headless else observed) + _PUBLICATION_PHASE_SECONDS
+                    operation["receipt"]["make_observation_seconds"] = round(deadline - observed)
                 separate_make = False
             if handoff_seen:
                 operation["receipt"]["backend_package_cache_hit"] = "phase=start state=cache-hit" in logs

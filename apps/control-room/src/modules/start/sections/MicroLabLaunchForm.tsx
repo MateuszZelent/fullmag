@@ -12,7 +12,7 @@ import { Textarea } from "@/shared/ui/Textarea";
 import type { Catalog } from "./microLabActivity";
 import { useCopyFolder } from "./MicroLabJobs";
 import { defaults, partitions, readPreferences, savePreferences, validTime, type Mode, type Preferences } from "./microLabPreferences";
-import { MicroLabProjectPicker } from "./MicroLabProjectPicker";
+import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
 
 function validScripts(paths: string[]) {
   return paths.length > 0 && paths.length <= 100 && paths.every(

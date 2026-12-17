@@ -515,6 +515,63 @@ mod tests {
     }
 
     #[test]
+    fn bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint() {
+        use crate::accepted_fem_state::FemCpuAcceptedStateSnapshotV1;
+        let mut state = gpu_artifact_fixture();
+        state.step = 0;
+        state.solver_dt_s = 0.0;
+        let native = state.native_state_snapshot.as_mut().unwrap();
+        native.snapshot_step = 0;
+        native.snapshot_solver_dt_s = 0.0;
+        state.provenance = json!({
+            "execution_engine": "fem_cpu_native", "execution_mode": "strict",
+            "requested_energy_minimizer": "nonlinear_cg",
+            "resolved_energy_minimizer": "nonlinear_cg",
+            "energy_minimizer_realization": "native_mfem_nonlinear_cg",
+        });
+        let mut plan = fullmag_ir::FemPlanIR::default();
+        plan.fe_order = 1;
+        plan.time_stage.study_kind = fullmag_ir::StudyKindIR::Relaxation;
+        plan.time_stage.start_time_s = state.time_s;
+        plan.initial_magnetization = state.values.clone();
+        plan.mesh.nodes = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        plan.mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        plan.relaxation = Some(serde_json::from_value(json!({
+            "algorithm": "nonlinear_cg", "stop": {"torque_tolerance_apm": 0.5, "max_steps": 10}
+        })).unwrap());
+        let completion: fullmag_ir::StageCompletionIR = serde_json::from_value(json!({
+            "status":"completed", "converged":true, "reason":"torque", "metric":"max_torque_apm",
+            "metric_name":"max_torque_apm", "metric_value":0.0, "threshold":0.5,
+        })).unwrap();
+        let admit = FemCpuAcceptedStateSnapshotV1::from_stationary_relax_handoff;
+        assert!(FemCpuAcceptedStateSnapshotV1::from_magnetization_state(&state, None).is_err());
+        let snapshot = admit(&state, &plan, &completion).unwrap();
+        assert_eq!(snapshot.clock.accepted_step, 0);
+        assert_eq!(snapshot.clock.dt_seconds, None);
+        snapshot.validate().unwrap();
+        let mut invalid = completion.clone();
+        invalid.converged = false;
+        assert!(admit(&state, &plan, &invalid).is_err());
+        invalid = completion.clone();
+        invalid.metric_value = Some(0.6);
+        assert!(admit(&state, &plan, &invalid).is_err());
+        invalid.threshold = Some(0.7);
+        assert!(admit(&state, &plan, &invalid).is_err());
+        let mut advanced = state.clone();
+        advanced.time_s += 1.0e-12;
+        advanced.native_state_snapshot.as_mut().unwrap().snapshot_time_s = advanced.time_s;
+        assert!(admit(&advanced, &plan, &completion).is_err());
+        let mut forged = state.clone();
+        forged.provenance["requested_energy_minimizer"] = json!("projected_gradient_bb");
+        assert!(admit(&forged, &plan, &completion).is_err());
+        let mut shifted = plan.clone();
+        shifted.initial_magnetization.swap(0, 1);
+        assert!(admit(&state, &shifted, &completion).is_err());
+        plan.mesh.nodes.swap(1, 2);
+        assert!(admit(&state, &plan, &completion).is_err());
+    }
+
+    #[test]
     fn static_fem_state_requires_a_matching_plan_sample_clock_and_native_proofs() {
         use crate::accepted_fem_state::{AcceptedFemStaticProbe, FemCpuAcceptedStateSnapshotV1};
         let mut problem = fullmag_ir::ProblemIR::bootstrap_example();

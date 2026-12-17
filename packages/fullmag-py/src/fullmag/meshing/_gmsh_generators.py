@@ -32,6 +32,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
 )
 
@@ -76,6 +77,7 @@ from ._gmsh_waveguides import (
     add_arch_waveguide_to_occ,
     add_antenna_layout_to_occ,
     add_sin_waveguide_to_occ,
+    add_wrinkle_shell_to_occ,
 )
 from ._gmsh_occ import _configure_axis_periodic_surfaces, _scale_periodic_boundary_pairs
 
@@ -375,6 +377,12 @@ def generate_mesh(
             recombine=recombine, airbox=resolved_airbox, options=opts,
         )
 
+    # The primitive fast paths omit surface pairing. Route periodic solids
+    # through the OCC path that constrains, extracts and certifies the seams.
+    if opts.periodic_pair_ids and isinstance(geometry, (Box, Cylinder)):
+        return _generate_csg_mesh(
+            geometry, resolved_hmax, order, resolved_airbox, options=opts, object_id=object_id,
+        )
     if isinstance(geometry, Box):
         return generate_box_mesh(
             geometry.size,
@@ -413,6 +421,7 @@ def generate_mesh(
             Ellipse,
             ArchWaveguide,
             SinWaveguide,
+            WrinkleShell,
             *ANTENNA_LAYOUT_TYPES,
         ),
     ):
@@ -927,6 +936,8 @@ def _add_geometry_to_occ(
         return add_arch_waveguide_to_occ(gmsh, geometry, scale=scale)
     if isinstance(geometry, SinWaveguide):
         return add_sin_waveguide_to_occ(gmsh, geometry, scale=scale)
+    if isinstance(geometry, WrinkleShell):
+        return add_wrinkle_shell_to_occ(gmsh, geometry, scale=scale)
     if isinstance(geometry, ANTENNA_LAYOUT_TYPES):
         return add_antenna_layout_to_occ(gmsh, geometry, scale=scale)
     if isinstance(geometry, Difference):

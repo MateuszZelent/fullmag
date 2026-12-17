@@ -31,6 +31,10 @@ use fullmag_session::{
 
 const NVIDIA_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 const NVIDIA_NVML_SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
+// Cold Docker initialization can collect three inventories within its 60 s
+// parent timeout. Bound each scan to 5 s for SMI and 12 s for all NVML children.
+const NVIDIA_INITIAL_SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
+const NVIDIA_NVML_INITIAL_SCAN_TIMEOUT: Duration = Duration::from_secs(12);
 const NVIDIA_MEMORY_MIB: u64 = 1024 * 1024;
 
 #[derive(serde::Deserialize)]
@@ -1191,9 +1195,9 @@ fn warm_gpu_probe_projection(
     EnforcementStatus,
 )> {
     nvidia_probe_unavailable(error).context("NVIDIA probe failure is not warm-recoverable")?;
-    let previous = previous.context(
-        "a transient NVIDIA probe failure requires a previous GPU inventory",
-    )?;
+    let previous = previous.with_context(|| {
+        format!("a transient NVIDIA probe failure requires a previous GPU inventory: {error:#}")
+    })?;
     let last_known = validate_warm_gpu_inventory(previous, readiness)?;
     Ok((
         Reported::Unavailable {
@@ -2329,15 +2333,37 @@ fn validate_memory(memory: MemoryObservation) -> Result<MemoryObservation> {
     Ok(memory)
 }
 
-/// `previous_devices` is the GPU inventory of the last published sample of
-/// this node and boot; it is consulted only when NVML gives no observation.
+fn nvidia_smi_timeout(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Duration {
+    if previous_devices.is_some() {
+        NVIDIA_SAMPLE_TIMEOUT
+    } else {
+        NVIDIA_INITIAL_SAMPLE_TIMEOUT
+    }
+}
+
+/// During discovery, earlier UUIDs must not consume the entire budget of later
+/// probes. Keep a single absolute deadline across all devices for live sampling.
+fn nvml_device_deadline(
+    scan_started: Instant,
+    device_started: Instant,
+    previous_devices: Option<&[GpuDeviceSnapshot]>,
+) -> Instant {
+    if previous_devices.is_some() {
+        return scan_started + NVIDIA_NVML_SAMPLE_TIMEOUT;
+    }
+    (device_started + NVIDIA_NVML_SAMPLE_TIMEOUT)
+        .min(scan_started + NVIDIA_NVML_INITIAL_SCAN_TIMEOUT)
+}
+
+/// A previous inventory from this node and boot selects the live sampling
+/// budget. Its device facts are consulted only when NVML gives no observation.
 fn discover_nvidia_gpus(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Result<Vec<GpuDeviceSnapshot>> {
     const QUERY_WITH_MIG_MODE: &str =
         "uuid,pci.bus_id,name,memory.total,utilization.gpu,temperature.gpu,mig.mode.current";
     const LEGACY_QUERY: &str =
         "uuid,pci.bus_id,name,memory.total,utilization.gpu,temperature.gpu";
 
-    let deadline = Instant::now() + NVIDIA_SAMPLE_TIMEOUT;
+    let deadline = Instant::now() + nvidia_smi_timeout(previous_devices);
     let (output, includes_mig_mode) = match query_nvidia_smi(QUERY_WITH_MIG_MODE, deadline) {
         Ok(output) => (output, true),
         Err(mig_query_error) if Instant::now() < deadline => {
@@ -2380,7 +2406,7 @@ fn discover_nvidia_gpus(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Resul
     // NVML is a separate, bounded evidence path. Do not spend the remaining
     // nvidia-smi budget on a child probe: a slow SMI query must not turn a
     // valid physical GPU into an unobserved partition.
-    let nvml_deadline = Instant::now() + NVIDIA_NVML_SAMPLE_TIMEOUT;
+    let nvml_started = Instant::now();
     for device in &mut devices {
         if matches!(
             &device.partition,
@@ -2390,7 +2416,7 @@ fn discover_nvidia_gpus(previous_devices: Option<&[GpuDeviceSnapshot]>) -> Resul
         ) {
             let report = crate::nvml_gpu_partition::full_device_probe_until(
                 &device.uuid,
-                nvml_deadline,
+                nvml_device_deadline(nvml_started, Instant::now(), previous_devices),
             );
             match report.outcome {
                 crate::nvml_gpu_partition::FullDeviceProbeOutcome::FullDevice => {
@@ -3212,6 +3238,42 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_smi_only_extends_initial_discovery() {
+        assert_eq!(nvidia_smi_timeout(None), Duration::from_secs(5));
+        assert_eq!(nvidia_smi_timeout(Some(&[])), Duration::from_secs(2));
+        // Host initialization may run three independent scans before its 60 s deadline.
+        assert!((nvidia_smi_timeout(None) + NVIDIA_NVML_INITIAL_SCAN_TIMEOUT) * 3
+            < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn nvml_initial_inventory_does_not_starve_later_gpus() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Three serial child processes take two seconds each on a busy host.
+        for ms in [0, 2_000, 4_000] {
+            let deadline = nvml_device_deadline(start, at(ms), None);
+            assert!(at(ms + 2_000) < deadline);
+            assert_eq!(deadline, at(ms + 5_000));
+        }
+        // Keep the entire scan bounded even for a long list or a stalled driver.
+        assert_eq!(nvml_device_deadline(start, at(11_000), None), at(12_000));
+        assert!(nvml_device_deadline(start, at(12_100), None) <= at(12_100));
+    }
+
+    #[test]
+    fn nvml_recurring_inventory_shares_the_original_deadline() {
+        let start = Instant::now();
+        for elapsed in [0, 2, 4, 6] {
+            let now = start + Duration::from_secs(elapsed);
+            assert_eq!(
+                nvml_device_deadline(start, now, Some(&[])),
+                start + Duration::from_secs(5)
+            );
+        }
+    }
+
+    #[test]
     fn nvidia_rows_preserve_stable_identity_and_mark_unknown_partition() {
         let devices = parse_nvidia_smi_output(
             concat!(
@@ -3519,5 +3581,12 @@ mod tests {
             format!("{error:#}").contains("requires a previous GPU inventory"),
             "cold-start transient GPU failure must remain an admission error: {error:#}"
         );
+        assert!(error.to_string().contains("exceeded its bounded sampling timeout"));
+
+        let missing = anyhow::Error::new(NvidiaProbeUnavailable::launch(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing executable"),
+        ));
+        let error = warm_gpu_probe_projection(&missing, None, &readiness).unwrap_err();
+        assert!(error.to_string().contains("launch nvidia-smi: missing executable"));
     }
 }

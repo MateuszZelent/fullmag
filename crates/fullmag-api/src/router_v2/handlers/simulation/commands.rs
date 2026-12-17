@@ -2743,16 +2743,29 @@ fn scene_problem_patch_for_mesh(scene: &SceneDocument) -> Result<serde_json::Val
         let cubic_anisotropy_axis1 = cubic_params.and_then(|params| vec3_param(params, "axis1"));
         let cubic_anisotropy_axis2 = cubic_params.and_then(|params| vec3_param(params, "axis2"));
 
+        let exchange_entry = object.physics_stack.iter().find(|entry| {
+            entry.enabled
+                && entry.kind == fullmag_authoring::ScriptBuilderMagneticInteractionKind::Exchange
+        });
+        let exchange_params = exchange_entry.and_then(|entry| entry.params.as_ref());
+        let exchange_stiffness_perp = exchange_params
+            .and_then(|params| optional_number_param(params, "a_perp"))
+            .or(material_asset.properties.a_perp);
+
         materials.push(MaterialIR {
             alpha_field: None,
             a_field: None,
+            a_perp_field: None,
             cubic_anisotropy_axis1,
             cubic_anisotropy_axis2,
             cubic_anisotropy_kc1,
             cubic_anisotropy_kc2,
             cubic_anisotropy_kc3,
+            curie_temperature: material_asset.properties.tc,
+            curie_temperature_field: None,
             damping: material_asset.properties.alpha.unwrap_or(0.0),
             exchange_stiffness: material.exchange_stiffness,
+            exchange_stiffness_perp,
             kc1_field: None,
             kc2_field: None,
             kc3_field: None,
@@ -3015,6 +3028,31 @@ fn scene_geometry_entry(
             width: number_param(params, "width", object_id)?,
             z0: optional_number_param(params, "z0").unwrap_or(0.0),
         }),
+        "WrinkleShell" | "wrinkle_shell" => {
+            let profile_expr = params
+                .get("profile_expr")
+                .or_else(|| params.get("profile"))
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "WrinkleShell object '{}' is missing non-empty 'profile_expr'",
+                        object_id
+                    ))
+                })?
+                .to_string();
+            Ok(GeometryEntryIR::WrinkleShell {
+                name: geometry_name.to_string(),
+                width: number_param(params, "width", object_id)?,
+                period_y: number_param(params, "period_y", object_id)?,
+                thickness: number_param(params, "thickness", object_id)?,
+                profile_expr,
+                membrane_strain: optional_number_param(params, "membrane_strain").unwrap_or(0.0),
+                c13_over_c33: optional_number_param(params, "c13_over_c33").unwrap_or(0.25),
+                z0: optional_number_param(params, "z0").unwrap_or(0.0),
+            })
+        }
         "Ellipsoid" => Ok(GeometryEntryIR::Ellipsoid {
             name: geometry_name.to_string(),
             radii: match vec3_param(params, "radii") {

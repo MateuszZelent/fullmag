@@ -4908,6 +4908,8 @@ fn apply_material_patch_to_asset(
     if let Some(properties) = req.properties {
         apply_nullable_f64_patch(&mut material.properties.ms, properties.ms);
         apply_nullable_f64_patch(&mut material.properties.aex, properties.aex);
+        apply_nullable_f64_patch(&mut material.properties.a_perp, properties.a_perp);
+        apply_nullable_f64_patch(&mut material.properties.tc, properties.tc);
         apply_nullable_f64_patch(&mut material.properties.alpha, properties.alpha);
         apply_nullable_f64_patch(&mut material.properties.dind, properties.dind);
         apply_nullable_f64_patch(&mut material.properties.dbulk, properties.dbulk);
@@ -5884,6 +5886,12 @@ fn object_region_owner_bounds(object: &SceneObject) -> Option<ObjectRegionOwnerB
             let width = value_f64(params.get("width"))?;
             let height = value_f64(params.get("height"))?;
             Some([length, width, height])
+        }
+        "WrinkleShell" | "wrinkle_shell" => {
+            let width = value_f64(params.get("width"))?;
+            let period_y = value_f64(params.get("period_y"))?;
+            let thickness = value_f64(params.get("thickness"))?;
+            Some([width, period_y, thickness])
         }
         _ => None,
     }?;
@@ -8964,6 +8972,41 @@ fn expect_object_params(
         }
     };
     match kind {
+        ScriptBuilderMagneticInteractionKind::Exchange => {
+            if let Some(raw_a_perp) = map.get("a_perp").cloned() {
+                if raw_a_perp.is_null() {
+                    map.remove("a_perp");
+                } else {
+                    let v = raw_a_perp.as_f64().ok_or_else(|| {
+                        ApiError::bad_request("exchange.a_perp must be a finite non-negative number")
+                    })?;
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(ApiError::bad_request(
+                            "exchange.a_perp must be finite and non-negative",
+                        ));
+                    }
+                    map.insert("a_perp".to_string(), Value::from(v));
+                }
+            }
+            if let Some(raw_field) = map.get("a_perp_field").cloned() {
+                if raw_field.is_null() {
+                    map.remove("a_perp_field");
+                } else {
+                    let parsed: fullmag_authoring::SceneMaterialParameterField =
+                        serde_json::from_value(raw_field).map_err(|err| {
+                            ApiError::bad_request(format!(
+                                "invalid exchange.a_perp_field: {err}"
+                            ))
+                        })?;
+                    let normalized = serde_json::to_value(&parsed).map_err(|err| {
+                        ApiError::bad_request(format!(
+                            "failed to serialize exchange.a_perp_field: {err}"
+                        ))
+                    })?;
+                    map.insert("a_perp_field".to_string(), normalized);
+                }
+            }
+        }
         ScriptBuilderMagneticInteractionKind::InterfacialDmi => {
             if let Some(raw_field) = map.get("interface_normal_field").cloned() {
                 if raw_field.is_null() {

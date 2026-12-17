@@ -34,6 +34,11 @@ struct FemGpuMeshRegionDeviceState {
     // device-resident and never mistake constrained nodes for free DOFs.
     uint8_t *free_node_mask = nullptr;
     uint64_t free_node_mask_count = 0;
+    // Magnetic, non-frozen nodes with strictly positive Ms > 0 when allow_zero_ms
+    // is enabled; used by GPU relaxation minimizers so paramagnetic Ms == 0
+    // subdomains are excluded from unit-sphere retraction and tangent projections.
+    uint8_t *active_nonzero_ms_node_mask = nullptr;
+    uint64_t active_nonzero_ms_node_count = 0;
     double *frozen_reference_x = nullptr;
     double *frozen_reference_y = nullptr;
     double *frozen_reference_z = nullptr;

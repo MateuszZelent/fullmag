@@ -40,6 +40,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    WrinkleShell,
     Xor,
 )
 from fullmag.model.problem import Problem
@@ -959,6 +960,19 @@ def _export_geometry_descriptor_without_name(
                 "period": geom.period,
                 "amplitude": geom.amplitude,
                 "phase": geom.phase,
+                "z0": geom.z0,
+            },
+        }
+    if isinstance(geom, WrinkleShell):
+        return {
+            "geometry_kind": "WrinkleShell",
+            "geometry_params": {
+                "width": geom.width,
+                "period_y": geom.period_y,
+                "thickness": geom.thickness,
+                "profile_expr": geom.profile_expr,
+                "membrane_strain": geom.membrane_strain,
+                "c13_over_c33": geom.c13_over_c33,
                 "z0": geom.z0,
             },
         }
