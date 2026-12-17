@@ -1,0 +1,28 @@
+{
+  "description": "Published reference run of the periodic FEM antidot model. Surface data contain only top magnetic nodes and magnitudes for the six saved modes.",
+  "reference_commit": "cdce1e3ed613b2d121d08e391953a8f91fb7ed0e",
+  "input_sha256_before_tutorial_comments": "6bc1c1ad5c5a7ba7cee8a703874c65af4a792b826486914f767c0bd2e271c2b2",
+  "artifact_generation": "sha256:255c1c5e6cb5efced35d32b07a58ee234c93a205752080201d0e70e8b064da3b",
+  "mesh": {
+    "nodes": 819,
+    "active_nodes": 443,
+    "cells": 3973,
+    "magnetic_cells": 1156,
+    "periodic_pairs": 88,
+    "magnetic_pairs": 34
+  },
+  "relaxation": {
+    "steps": 15636,
+    "converged": true,
+    "lease_seconds": 1222.987478
+  },
+  "eigen": {
+    "samples": 17,
+    "modes_per_sample": 2,
+    "stage_seconds": 114.949191,
+    "seconds_to_publication": 82.259
+  },
+  "independent_discrete_max_relative_frequency_error": 4.729550084903167e-14,
+  "scope": "CPU FP64, magnetization P1, scalar potential P2, x periodic, Dirichlet air box with 16 nm padding in y and z. Frequencies are not a mesh convergence test.",
+  "tutorial_model_note": "The tutorial adds cell comments and enables wait_for_solve so the study can be inspected before Compute. The reference timings come from the original input."
+}
