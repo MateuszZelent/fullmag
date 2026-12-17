@@ -62,13 +62,25 @@ impl Frames {
     }
 }
 
-pub(crate) fn build<'a, R: Runtime, M: Manager<R>>(
-    builder: WebviewWindowBuilder<'a, R, M>,
-    app: &AppHandle<R>,
-    owned_label: Option<&str>,
-) -> tauri::Result<WebviewWindow<R>> {
-    let (width, height) = app
-        .primary_monitor()
+// AppHandle::primary_monitor reads the GDK work area synchronously, including
+// when invoked by the script supervisor on a worker thread. Keep that entire
+// read on GTK's thread. Tauri also runs the task inline during main setup.
+#[cfg(target_os = "linux")]
+fn main_thread_size(
+    dispatch: impl FnOnce(Box<dyn FnOnce() + Send>) -> tauri::Result<()>,
+    measure: impl FnOnce() -> (f64, f64) + Send + 'static,
+) -> tauri::Result<(f64, f64)> {
+    let (send, receive) = std::sync::mpsc::channel();
+    dispatch(Box::new(move || {
+        let _ = send.send(measure());
+    }))?;
+    Ok(receive
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(std::io::Error::other)?)
+}
+
+fn initial_size<R: Runtime>(app: &AppHandle<R>) -> (f64, f64) {
+    app.primary_monitor()
         .ok()
         .flatten()
         .map(|monitor| {
@@ -78,7 +90,24 @@ pub(crate) fn build<'a, R: Runtime, M: Manager<R>>(
                 .to_logical::<f64>(monitor.scale_factor());
             restored_size(size.width, size.height)
         })
-        .unwrap_or((1200.0, 760.0));
+        .unwrap_or((1200.0, 760.0))
+}
+
+pub(crate) fn build<'a, R: Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+    app: &AppHandle<R>,
+    owned_label: Option<&str>,
+) -> tauri::Result<WebviewWindow<R>> {
+    #[cfg(target_os = "linux")]
+    let (width, height) = {
+        let owner = app.clone();
+        main_thread_size(
+            |task| app.run_on_main_thread(task),
+            move || initial_size(&owner),
+        )?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (width, height) = initial_size(app);
     let builder = builder
         .inner_size(width, height)
         .min_inner_size(width.min(800.0), height.min(600.0))
@@ -242,6 +271,46 @@ mod tests {
         frames.start("closed-while-loading");
         frames.forget("closed-while-loading");
         assert!(!frames.timed_out("closed-while-loading"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn script_window_reads_the_work_area_on_the_ui_thread() {
+        let ui_thread = std::thread::current().id();
+        let (queue, tasks) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            main_thread_size(
+                |task| {
+                    queue.send(task).unwrap();
+                    Ok(())
+                },
+                move || {
+                    assert_eq!(std::thread::current().id(), ui_thread);
+                    (1234.0, 789.0)
+                },
+            )
+            .unwrap()
+        });
+        let task = tasks.recv_timeout(Duration::from_secs(5)).unwrap();
+        task();
+        assert_eq!(worker.join().unwrap(), (1234.0, 789.0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_can_measure_inline_and_dropped_tasks_never_read_from_the_worker() {
+        let size = main_thread_size(
+            |task| {
+                task();
+                Ok(())
+            },
+            || (950.0, 700.0),
+        )
+        .unwrap();
+        assert_eq!(size, (950.0, 700.0));
+
+        let dropped = main_thread_size(|_| Ok(()), || panic!("task was not dispatched"));
+        assert!(dropped.is_err());
     }
 
     #[test]
