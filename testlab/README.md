@@ -34,6 +34,13 @@ najwyżej połowę czasu dzierżawy i do 15 minut. Nie zleca drugi raz
 obliczeń i nie przedłuża limitu przygotowania ani czasu solvera.
 Odrzucenie dzierżawy kończy ponawianie.
 
+Po zakończeniu obliczeń Fullmaga provisioner czeka na potwierdzenie odbioru
+przez Hub. Przy przejściowej awarii łączności ponawia przez maksymalnie
+30 minut wysyłkę tego samego wyniku dla tego samego zlecenia. Nie uruchamia
+ponownie solvera. Odrzucenie dzierżawy zatrzymuje wysyłkę. Jeśli odpowiedź
+zaginie po zapisaniu wyniku, provisioner nie zgłasza sprzecznego błędu
+wykonania. Do oceny badania służy wynik zapisany przez Hub.
+
 Jeśli przygotowanie zakończy się po anulowaniu lub błędzie etapu budowania,
 Hub sprawdzi właściciela środowiska, commit i stan wykonania. Gdy obliczenia
 nie ruszyły i zwolniono rezerwacje, Hub zleci provisionerowi sprzątanie

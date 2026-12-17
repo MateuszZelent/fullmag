@@ -621,7 +621,12 @@ function createPortalClient({ portalUrl = PORTAL_URL, token = TOKEN, fetchImpl =
     });
     if (res.status === 204) return { status: 204, data: null };
     const text = await res.text();
-    return { status: res.status, data: text ? JSON.parse(text) : null };
+    try {
+      return { status: res.status, data: text ? JSON.parse(text) : null };
+    } catch (error) {
+      // A reverse proxy may return text instead of the Hub's JSON error.
+      throw Object.assign(error, { status: res.status });
+    }
   };
 }
 
@@ -1513,6 +1518,47 @@ async function confirmCheckout(ctx, jobId, action, body) {
   throw Object.assign(new Error(`Hub nie potwierdził operacji ${action} dla zadania ${jobId} (${reason}).`), { code });
 }
 
+// The Hub accepts a terminal result only for a claimed job with the same
+// owner. A lost reply can therefore be retried on this exact route without
+// submitting another computation or replacing an already recorded result.
+export async function confirmSolverResult(portalRequest, jobId, body) {
+  const route = `/api/provisioner/jobs/${encodeURIComponent(jobId)}/complete`;
+  const deadline = performance.now() + BUILD_JOB_LEASE_S * 1000;
+  let delayMs = 1000;
+  let reason = "brak odpowiedzi";
+  for (;;) {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) break;
+    const signal = AbortSignal.timeout(Math.min(60_000, remaining));
+    let response;
+    try {
+      response = await portalRequest(route, body, { signal });
+    } catch (error) {
+      if (error instanceof SyntaxError && Number.isInteger(error.status)) {
+        response = { status: error.status };
+      } else if (signal.aborted || (error instanceof TypeError && ["fetch failed", "terminated"].includes(error.message))) {
+        reason = "brak odpowiedzi";
+      } else {
+        reason = "nieprawidłowa odpowiedź";
+        break;
+      }
+    }
+    if (response) {
+      const job = response.data?.job;
+      if (response.status === 200 && response.data?.ok === true &&
+          job?.job_id === jobId && job.status === "completed") return;
+      reason = `HTTP ${response.status}`;
+      if (![408, 429, 500, 502, 503, 504].includes(response.status)) break;
+    }
+    if (performance.now() + delayMs >= deadline) break;
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+    delayMs = Math.min(10_000, 2 * delayMs);
+  }
+  throw Object.assign(new Error(`Hub nie potwierdził wyniku zadania ${jobId} (${reason}).`), {
+    code: "SOLVER_RESULT_UNCONFIRMED",
+  });
+}
+
 export async function executeBuildUpOrExecJob(job, ctx) {
   const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
   const mode = String(job.mode ?? payload.mode ?? "reuse_or_build").trim();
@@ -1705,7 +1751,7 @@ export async function executeBuildUpOrExecJob(job, ctx) {
         rusage: collected.rusage,
         output_files: collected.output_files,
       };
-      await ctx.portalRequest(`/api/provisioner/jobs/${encodeURIComponent(job.job_id)}/complete`, {
+      await confirmSolverResult(ctx.portalRequest, job.job_id, {
         claimed_by: claimedBy,
         status: "ready",
         result,
@@ -2202,7 +2248,9 @@ export async function executeBuildUpOrExecJob(job, ctx) {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const code = typeof err?.code === "string" ? err.code : "PROVISIONER_BUILD_FAILED";
-    if (code === "CHECKOUT_HANDOFF_UNKNOWN" || code === "CHECKOUT_LEASE_REJECTED") throw err;
+    // A missing acknowledgement must never become a contradictory failure.
+    if (code === "SOLVER_RESULT_UNCONFIRMED" ||
+        code === "CHECKOUT_HANDOFF_UNKNOWN" || code === "CHECKOUT_LEASE_REJECTED") throw err;
     pushLog(`[PROVISIONER] BŁĄD: ${message}`, "stderr");
     await flushLogs();
     await ctx
