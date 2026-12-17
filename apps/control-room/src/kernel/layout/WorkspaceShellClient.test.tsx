@@ -325,6 +325,41 @@ describe("WorkspaceShellClient Home entry surface", () => {
     }
   });
 
+  it("preserves an explicit MicroLab visit while discovering the initial live session", async () => {
+    const session = {
+      current: true,
+      name: "Existing simulation",
+      session_id: "existing-simulation",
+      session_epoch: "existing-simulation@1",
+      status: "idle",
+    };
+    const pending = deferred<{ schema_version: string; sessions: typeof session[] }>();
+    const currentStatus = vi.fn(async () => ({
+      resources: {},
+      session: { ...session, request_scope_epoch: "api:1" },
+      domain: UNMATERIALIZED_DOMAIN,
+      lifecycle: ACTIVE_IDLE_LIFECYCLE,
+      solver: { state: "idle" },
+    }) as unknown as LiveStatusResource);
+    // TabRouteSync can process the explicit address before this shell mounts.
+    homeView.open("microlab");
+    const { container, dispose } = await mountWorkspace(
+      makeKernel(vi.fn(() => pending.promise), currentStatus),
+      "/home/microlab",
+    );
+    try {
+      await act(async () => pending.resolve({ schema_version: "2.0.0", sessions: [session] }));
+      await settle();
+      expect(homeView.getSection()).toBe("microlab");
+      expect(homeView.isOpen()).toBe(true);
+      expect(findByAttribute(container, "data-state", "home-overlay")).toBeTruthy();
+    } finally {
+      await dispose();
+      homeView.close();
+      homeView.setSection("home");
+    }
+  });
+
   it("keeps Home mounted while the initial session collection is loading", async () => {
     const pending = deferred<{ schema_version: string; sessions: never[] }>();
     const currentStatus = vi.fn();
@@ -1036,6 +1071,7 @@ function makeKernel(
     savedResultsPlayback: options.savedResultsPlayback,
     visualization: new ObjectVisualizationController(),
     api: {
+      getBaseUrl: () => "http://localhost:3197",
       diagnostics: {
         cpuTelemetry: async () => { throw new Error("telemetry is not served in this test"); },
         gpuTelemetry: async () => { throw new Error("telemetry is not served in this test"); },

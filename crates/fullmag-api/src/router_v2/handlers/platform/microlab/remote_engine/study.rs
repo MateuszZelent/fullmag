@@ -1,5 +1,5 @@
 //! Freeze the committed authoring scene. The browser never supplies code for
-//! local execution. Each segment goes through the normal canonical exporter.
+//! local execution. A shared runner accepts only a frozen, declarative segment.
 use super::*;
 use fullmag_authoring::{SceneDocument, StudyPipelineNode};
 
@@ -228,14 +228,22 @@ pub(super) fn export(
     segments(scene, policy)?
         .into_iter()
         .map(|(step, scene)| {
-            let generated =
-                crate::script::render_accepted_scene_source_bounded(repo, workspace, &scene)?;
-            let script_source = fs::read_to_string(&generated.path)
-                .map_err(|_| invalid("Cannot read the canonical study script."))?;
-            if sha256_hex(script_source.as_bytes()) != generated.source_sha256 {
-                return Err(invalid("The canonical study script changed during export."));
-            }
+            let (script_source, scene) = if step.target == EngineTarget::PcssRunner {
+                let value = serde_json::to_value(&scene)
+                    .map_err(|_| invalid("Cannot freeze the study for the shared runner."))?;
+                (String::new(), Some(shared::Segment::new(value, &step.id)?))
+            } else {
+                let generated =
+                    crate::script::render_accepted_scene_source_bounded(repo, workspace, &scene)?;
+                let source = fs::read_to_string(&generated.path)
+                    .map_err(|_| invalid("Cannot read the canonical study script."))?;
+                if sha256_hex(source.as_bytes()) != generated.source_sha256 {
+                    return Err(invalid("The canonical study script changed during export."));
+                }
+                (source, None)
+            };
             Ok(HybridStageRunInput {
+                scene,
                 stage_id: step.id,
                 label: step.label,
                 stage_kind: step.kind,

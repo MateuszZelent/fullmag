@@ -2141,7 +2141,7 @@ export interface MicroLabPoolDetail extends MicroLabPoolSummary {
   readonly shards: readonly MicroLabPoolShardStatus[];
 }
 
-export type EngineTarget = "local" | "pcss_reserved" | "pcss_per_compute";
+export type EngineTarget = "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
 export type LocalExecutionLane = "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
 export type TransferMode = "smart_sync" | "full_mirror" | "metadata_only";
 export type StageFamilyId =
@@ -2200,6 +2200,8 @@ export interface PcssEngineDefaults {
 }
 
 export interface RemoteEnginePolicy {
+  readonly runner_id?: string;
+  readonly continue_run_id?: string;
   readonly default_target: EngineTarget;
   readonly local_lane: LocalExecutionLane;
   readonly transfer_mode: TransferMode;
@@ -2288,6 +2290,8 @@ export interface StageHandoffPlan {
 }
 
 export interface HybridRunSummary {
+  readonly current_stage_status?: HybridStageStatus;
+  readonly runner_id?: string;
   readonly run_id: string;
   readonly name: string;
   readonly workspace_project_id?: string;
@@ -2324,6 +2328,7 @@ export interface HybridStageExecution {
 }
 
 export interface HybridRunDetail {
+  readonly runner_id?: string;
   readonly run_id: string;
   readonly name: string;
   readonly workspace_project_id?: string;
@@ -2341,6 +2346,8 @@ export interface HybridRunDetail {
 }
 
 export interface RemoteEngineStateResource {
+  readonly locked_sessions?: readonly string[];
+  readonly session_policies?: Readonly<Record<string, RemoteEnginePolicy>>;
   readonly schema_version: string;
   readonly policy: RemoteEnginePolicy;
   readonly reservations: readonly ReservedEngineLease[];

@@ -3,6 +3,7 @@
 
 mod execution;
 mod reservation;
+mod shared;
 mod study;
 
 pub(crate) trait EngineHost: Clone + Send + Sync + 'static {
@@ -82,6 +83,7 @@ pub(super) enum EngineTarget {
     Local,
     PcssReserved,
     PcssPerCompute,
+    PcssRunner,
 }
 
 impl EngineTarget {
@@ -90,6 +92,7 @@ impl EngineTarget {
             Self::Local => "local",
             Self::PcssReserved => "pcss_reserved",
             Self::PcssPerCompute => "pcss_per_compute",
+            Self::PcssRunner => "pcss_runner",
         }
     }
 
@@ -571,6 +574,10 @@ impl Default for PcssEngineDefaults {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RemoteEnginePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) runner_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) continue_run_id: Option<Uuid>,
     pub(super) default_target: EngineTarget,
     pub(super) local_lane: LocalExecutionLane,
     pub(super) transfer_mode: TransferMode,
@@ -589,6 +596,8 @@ impl Default for RemoteEnginePolicy {
             stage_kind_routes.insert(entry.stage_kind.to_string(), EngineTarget::Local);
         }
         Self {
+            runner_id: None,
+            continue_run_id: None,
             default_target: EngineTarget::Local,
             local_lane: LocalExecutionLane::Auto,
             transfer_mode: TransferMode::SmartSync,
@@ -601,7 +610,21 @@ impl Default for RemoteEnginePolicy {
 }
 
 impl RemoteEnginePolicy {
+    fn normalize_shared_requested_device(&mut self) {
+        if self.runner_id.is_none() {
+            return;
+        }
+        let primary = match self.pcss_defaults.partition {
+            Partition::Proxima => RequestedDevice::Gpu,
+            Partition::ProximaCpu | Partition::Standard => RequestedDevice::Cpu,
+        };
+        if self.pcss_defaults.requested_device == primary {
+            self.pcss_defaults.requested_device = RequestedDevice::Auto;
+        }
+    }
+
     fn validate(&self) -> Result<(), ApiError> {
+        shared::validate_policy(self)?;
         let catalog_kinds: HashSet<&'static str> = canonical_stage_catalog()
             .compute_stages
             .into_iter()
@@ -900,6 +923,10 @@ pub(super) enum HybridStageStatus {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct HybridRunSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) current_stage_status: Option<HybridStageStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) runner_id: Option<Uuid>,
     pub(super) run_id: String,
     pub(super) name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -968,6 +995,8 @@ pub(super) struct StageHandoffPlan {
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct HybridRunDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) runner_id: Option<Uuid>,
     pub(super) run_id: String,
     pub(super) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -991,6 +1020,8 @@ pub(super) struct HybridRunDetail {
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct RemoteEngineStateResponse {
+    pub(super) session_policies: BTreeMap<String, RemoteEnginePolicy>,
+    pub(super) locked_sessions: Vec<String>,
     pub(super) schema_version: &'static str,
     pub(super) policy: RemoteEnginePolicy,
     pub(super) reservations: Vec<ReservedEngineLease>,
@@ -1105,6 +1136,9 @@ pub(super) struct HybridStageShardSpec {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HybridStageRunInput {
+    // Only the backend may freeze a study into a runner segment.
+    #[serde(skip)]
+    scene: Option<shared::Segment>,
     stage_id: String,
     label: String,
     stage_kind: String,
@@ -1162,6 +1196,10 @@ pub(super) struct HybridRunControlRequest {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct PersistedCoordinatorState {
+    #[serde(default)]
+    shared: shared::State,
+    #[serde(default)]
+    runner_runs: Vec<shared::SavedRunRef>,
     schema_version: String,
     policy: RemoteEnginePolicy,
     reservations: Vec<ReservedEngineLease>,
@@ -1172,6 +1210,7 @@ struct PersistedCoordinatorState {
 
 #[derive(Clone)]
 struct ResolvedHybridStage {
+    scene: Option<shared::Segment>,
     stage_index: usize,
     stage_id: String,
     label: String,
@@ -1200,6 +1239,7 @@ struct EngineSubmission {
 }
 
 struct HybridRunEntry {
+    shared: Option<shared::Run>,
     policy: RemoteEnginePolicy,
     canonical_study: bool,
     study_identity: Option<(String, u64)>,
@@ -1218,7 +1258,9 @@ struct HybridRunEntry {
     notify: Notify,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 struct HybridRunInner {
+    runner_id: Option<Uuid>,
     run_id: String,
     name: String,
     workspace_project_id: Option<String>,
@@ -1234,6 +1276,32 @@ struct HybridRunInner {
 }
 
 impl HybridRunInner {
+    fn finish_stop(&mut self, result: Result<shared::StopOutcome, String>) -> Option<String> {
+        match result {
+            Ok(shared::StopOutcome::Stopped) => {
+                self.recovery = None;
+                self.status = if self.runner_id.is_some() && self.stages.iter().all(|s| s.status == HybridStageStatus::Completed) {
+                    self.cancel_requested = false;
+                    HybridRunStatus::Completed
+                } else {
+                    HybridRunStatus::Cancelled
+                };
+                None
+            }
+            Ok(shared::StopOutcome::DeliveryPending) => {
+                self.cancel_requested = false;
+                self.status = HybridRunStatus::Failed;
+                self.recovery = Some(RunRecovery::ResumeOrStop);
+                Some("The step finished before it could be stopped. Resume to download its results.".into())
+            }
+            Err(error) => {
+                self.status = HybridRunStatus::Failed;
+                self.recovery = Some(RunRecovery::ConfirmStop);
+                Some(error)
+            }
+        }
+    }
+
     fn blocks_new_compute(&self) -> bool {
         !self.status.is_terminal() || self.recovery.is_some()
     }
@@ -1250,6 +1318,10 @@ impl HybridRunInner {
             .filter(|s| s.status == HybridStageStatus::Failed)
             .count();
         HybridRunSummary {
+            current_stage_status: self.stages.iter()
+                .find(|stage| stage.status != HybridStageStatus::Completed)
+                .map(|stage| stage.status),
+            runner_id: self.runner_id,
             run_id: self.run_id.clone(),
             name: self.name.clone(),
             workspace_project_id: self.workspace_project_id.clone(),
@@ -1268,6 +1340,7 @@ impl HybridRunInner {
 }
 
 struct CoordinatorInner {
+    shared: shared::State,
     policy: RemoteEnginePolicy,
     reservations: HashMap<String, ReservedEngineLease>,
     cache_stats: CacheStats,
@@ -1275,6 +1348,7 @@ struct CoordinatorInner {
 }
 
 pub(super) struct HybridEngineCoordinator {
+    route_update: tokio::sync::Mutex<()>,
     sessions: Arc<MicroLabSessions>,
     driver: Arc<dyn PoolControlDriver>,
     fs_policy: PoolFsPolicy,
@@ -1331,6 +1405,8 @@ impl HybridEngineCoordinator {
             .as_deref()
             .and_then(load_persisted_state)
             .unwrap_or_else(|| PersistedCoordinatorState {
+                shared: shared::State::default(),
+                runner_runs: Vec::new(),
                 schema_version: REMOTE_ENGINE_SCHEMA_VERSION.to_string(),
                 policy: RemoteEnginePolicy::default(),
                 reservations: Vec::new(),
@@ -1346,6 +1422,9 @@ impl HybridEngineCoordinator {
                 .entry(entry.stage_kind.to_string())
                 .or_insert(policy.default_target);
         }
+        policy.normalize_shared_requested_device();
+        let mut shared = persisted.shared;
+        shared.normalize_shared_requested_devices();
 
         let mut reservations = HashMap::new();
         for mut lease in persisted.reservations {
@@ -1369,7 +1448,9 @@ impl HybridEngineCoordinator {
             reservations.insert(lease.reservation_id.clone(), lease);
         }
 
+        let runs = shared::restore_runs(&persisted.runner_runs, &fs_policy);
         Self {
+            route_update: tokio::sync::Mutex::new(()),
             sessions,
             driver,
             fs_policy,
@@ -1377,10 +1458,11 @@ impl HybridEngineCoordinator {
             state_file_path,
             local_mode_override,
             inner: Mutex::new(CoordinatorInner {
+                shared,
                 policy,
                 reservations,
                 cache_stats: CacheStats::default(),
-                runs: HashMap::new(),
+                runs,
             }),
         }
     }
@@ -1423,6 +1505,8 @@ impl HybridEngineCoordinator {
             .and_then(|n| n.to_str())
             .ok_or_else(|| std::io::Error::other("Invalid settings filename"))?;
         let snapshot = PersistedCoordinatorState {
+            shared: guard.shared.clone(),
+            runner_runs: guard.runs.values().filter_map(|run| shared::SavedRunRef::new(run)).collect(),
             schema_version: REMOTE_ENGINE_SCHEMA_VERSION.to_string(),
             policy: guard.policy.clone(),
             reservations: guard.reservations.values().cloned().collect(),
@@ -1482,6 +1566,9 @@ impl HybridEngineCoordinator {
         self.require_local_deployment()?;
         let (auth, auth_preflight) = self.resolve_optional_auth(headers).await;
         let owner_id = auth.as_ref().map(|(id, _, _, _)| *id);
+        if let (Some(owner), Ok(handle)) = (owner_id, session_handle(headers)) {
+            self.reconcile_closed(owner, &handle).await;
+        }
 
         let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
         let mut reservations: Vec<ReservedEngineLease> = guard
@@ -1508,7 +1595,10 @@ impl HybridEngineCoordinator {
         }
         runs.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
 
+        let (session_policies, locked_sessions) = guard.shared.visible(owner_id);
         Ok(RemoteEngineStateResponse {
+            session_policies,
+            locked_sessions,
             schema_version: REMOTE_ENGINE_SCHEMA_VERSION,
             canonical_python_snippet: guard.policy.render_canonical_python_snippet(),
             policy: guard.policy.clone(),
@@ -1533,6 +1623,11 @@ impl HybridEngineCoordinator {
                 .or_insert(policy.default_target);
         }
         policy.validate()?;
+        if let Some(session_id) = policy.stage_override_session_id.clone() {
+            self.apply_session_route(headers, session_id, policy).await?;
+            return self.get_state(headers).await;
+        }
+        policy.normalize_shared_requested_device();
 
         {
             let mut guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
@@ -1755,7 +1850,7 @@ impl HybridEngineCoordinator {
 
         let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
         let policy = &guard
-            .policy
+            .session_policy(owner_id, req.workspace_project_id.as_deref())?
             .for_workspace(req.workspace_project_id.as_deref());
 
         let active_reservation = owner_id.and_then(|owner| {
@@ -1834,6 +1929,16 @@ impl HybridEngineCoordinator {
                             .to_uppercase()
                     ),
                 ),
+                EngineTarget::PcssRunner => {
+                    if policy.runner_id.is_none() || req.reservation_id.is_some() {
+                        blockers.push("Apply one shared runner to this session before computing.".into());
+                    }
+                    if !matches!(norm_kind.as_str(), "relax" | "run") {
+                        blockers.push("The shared runner accepts only linear Relax and Run stages.".into());
+                    }
+                    let device = policy.pcss_defaults.requested_device.as_str();
+                    (device.to_owned(), format!("Shared PCSS runner ({})", device.to_uppercase()))
+                }
                 EngineTarget::PcssPerCompute => (
                     policy.pcss_defaults.requested_device.as_str().to_string(),
                     if planned_workers > 1 {
@@ -1956,12 +2061,13 @@ impl HybridEngineCoordinator {
                 "Provide a run name (1–128 characters).".into(),
             ));
         }
-        let policy = self
-            .inner
-            .lock()
-            .map_err(|_| coordinator_unavailable())?
-            .policy
-            .clone();
+        let policy = {
+            let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
+            if let Some(detail) = shared::replay(&guard, &req, user.id)? {
+                return Ok(detail);
+            }
+            guard.session_policy(Some(user.id), req.workspace_project_id.as_deref())?.clone()
+        };
         policy.validate()?;
         if req
             .expected_policy
@@ -1988,6 +2094,7 @@ impl HybridEngineCoordinator {
             req.stages =
                 study::capture(app, study, policy.for_workspace(Some(&study.session_id))).await?;
         }
+        let _update = self.route_update.lock().await;
         self.start_frozen_run(req, policy, handle, user, session.access_token.clone())
     }
 
@@ -2030,7 +2137,7 @@ impl HybridEngineCoordinator {
 
         let scoped = policy.for_workspace(req.workspace_project_id.as_deref());
         for (idx, st) in req.stages.iter().enumerate() {
-            if st.script_source.trim().is_empty() || st.script_source.len() > MAX_SCRIPT_BYTES {
+            if st.scene.is_none() && (st.script_source.trim().is_empty() || st.script_source.len() > MAX_SCRIPT_BYTES) {
                 return Err(bad_request(
                     "remote_engine_invalid_script",
                     format!("Stage '{}' script_source must be 1 B..=1 MiB.", st.stage_id),
@@ -2041,6 +2148,12 @@ impl HybridEngineCoordinator {
             let (resolved_target, _) =
                 scoped.resolve_stage_target(&st.stage_id, &norm_kind, st.target_override);
 
+            if (resolved_target == EngineTarget::PcssRunner) != st.scene.is_some()
+                || (resolved_target == EngineTarget::PcssRunner && (!canonical_study || policy.runner_id.is_none()))
+                || (policy.runner_id.is_some() && !matches!(resolved_target, EngineTarget::Local | EngineTarget::PcssRunner)) {
+                return Err(bad_request("remote_engine_runner_study_required",
+                    "Shared runners require a committed study and cannot accept scripts or additional workers.".into()));
+            }
             if resolved_target == EngineTarget::Local && !canonical_study {
                 return Err(bad_request(
                     "remote_engine_local_study_required",
@@ -2101,13 +2214,15 @@ impl HybridEngineCoordinator {
             };
 
             resolved_stages.push(ResolvedHybridStage {
+                scene: st.scene.clone(),
                 stage_index: idx,
                 stage_id: st.stage_id.clone(),
                 label: st.label.clone(),
                 stage_kind: norm_kind.clone(),
                 resolved_target,
                 planned_workers,
-                script_sha256: sha256_hex(st.script_source.as_bytes()),
+                script_sha256: st.scene.as_ref().map(shared::Segment::digest)
+                    .unwrap_or_else(|| sha256_hex(st.script_source.as_bytes())),
                 script_source: st.script_source.clone(),
                 input_files,
                 shards,
@@ -2188,7 +2303,13 @@ impl HybridEngineCoordinator {
             })
             .collect();
         let now = unix_time_ms();
+        let shared = if policy.runner_id.is_some() {
+            let guard = self.inner.lock().map_err(|_| coordinator_unavailable())?;
+            Some(shared::Run::prepare(&guard, &policy, &req, user.id, &resolved_stages)?)
+        } else { None };
+        let runner_id = policy.runner_id;
         let entry = Arc::new(HybridRunEntry {
+            shared,
             canonical_study,
             study_identity: req
                 .current_study
@@ -2207,6 +2328,7 @@ impl HybridEngineCoordinator {
             shared_files,
             resolved_stages,
             inner: Mutex::new(HybridRunInner {
+                runner_id,
                 run_id: run_id.clone(),
                 name: run_name.to_string(),
                 workspace_project_id: req.workspace_project_id,
@@ -2267,7 +2389,7 @@ impl HybridEngineCoordinator {
                 }) {
                     return Err(ApiError::conflict_with_code("remote_engine_study_running","Open Compute Engine to finish, resume or stop the previous run for this session."));
                 }
-                if guard.policy != entry.policy {
+                if guard.session_policy(Some(entry.owner_id), workspace.as_deref())? != &entry.policy {
                     return Err(ApiError::conflict_with_code(
                         "remote_engine_policy_changed",
                         "Compute Engine settings changed during export.",
@@ -2288,7 +2410,17 @@ impl HybridEngineCoordinator {
                     ));
                 }
             }
-            guard.runs.insert(run_id, Arc::clone(&entry));
+            guard.runs.insert(run_id.clone(), Arc::clone(&entry));
+            if let Some(run) = &entry.shared {
+                let prior = guard.shared.clone();
+                guard.shared.consume_continuation(run);
+                if let Err(error) = shared::initialize(&entry)
+                    .and_then(|_| self.try_persist_locked(&guard).map_err(|e| e.to_string())) {
+                    guard.shared = prior;
+                    guard.runs.remove(&run_id);
+                    return Err(ApiError::internal(format!("Cannot save shared runner state: {error}")));
+                }
+            }
         }
 
         let coord = Arc::clone(self);
@@ -2361,6 +2493,10 @@ impl HybridEngineCoordinator {
                     if guard.cancel_requested {
                         return Err(bad_request("remote_engine_cancel_pending",
                             "Retry cancellation to confirm the previous release before starting another run.".into()));
+                    }
+                    if entry.shared.is_some() && guard.recovery.is_none() {
+                        return Err(bad_request("remote_engine_run_not_resumable",
+                            "This step has ended. Start a new Compute to create a new execution.".into()));
                     }
                     if guard.status != HybridRunStatus::Failed {
                         return Err(bad_request(
@@ -2440,6 +2576,7 @@ impl HybridEngineCoordinator {
             );
             let stage_result = match stage.resolved_target {
                 EngineTarget::Local => execution::local(&entry, stage, &stage_dir).await,
+                EngineTarget::PcssRunner => self.execute_runner_stage(&entry, stage, &stage_dir).await,
                 _ => match self
                     .sessions
                     .ensure_fresh_access_token(&handle, &access_token)
@@ -2474,7 +2611,7 @@ impl HybridEngineCoordinator {
                 }
                 Err(err_msg) => {
                     let needs_recovery =
-                        entry.attempts.lock().map(|a| !a.is_empty()).unwrap_or(true)
+                        shared::unconfirmed(&entry) || entry.attempts.lock().map(|a| !a.is_empty()).unwrap_or(true)
                             || entry
                                 .submissions
                                 .lock()
@@ -2502,9 +2639,11 @@ impl HybridEngineCoordinator {
                     if cancelled {
                         self.finish_cancellation(&entry).await;
                     }
+                    shared::record(&entry);
                     return;
                 }
             }
+            shared::record(&entry);
         }
 
         let finished = unix_time_ms();
@@ -2521,20 +2660,20 @@ impl HybridEngineCoordinator {
         if cancelled {
             self.finish_cancellation(&entry).await;
         }
+        shared::record(&entry);
     }
 
     async fn finish_cancellation(&self, entry: &HybridRunEntry) {
         // Only the executor (or the sole failed -> cancelling transition) calls this
         // after waiting for all local children and shard drivers to return.
-        let error = self.reconcile_stops(entry).await.err();
+        let result = if entry.shared.is_some() {
+            self.stop_runner_step(entry).await
+        } else {
+            self.reconcile_stops(entry).await.map(|_| shared::StopOutcome::Stopped)
+        };
         if let Ok(mut guard) = entry.inner.lock() {
             let ended = unix_time_ms();
-            guard.recovery = error.as_ref().map(|_| RunRecovery::ConfirmStop);
-            guard.status = if error.is_some() {
-                HybridRunStatus::Failed
-            } else {
-                HybridRunStatus::Cancelled
-            };
+            let error = guard.finish_stop(result);
             guard.updated_at_ms = ended;
             guard.ended_at_ms = Some(ended);
             let mut issue = error;
@@ -2551,6 +2690,7 @@ impl HybridEngineCoordinator {
                 };
             }
         }
+        shared::record(entry);
     }
 }
 
@@ -2594,7 +2734,7 @@ pub(super) fn routes<S: EngineHost>(
     RemoteEngineRoutes {
         catalog: get(get_catalog).route_layer(axum::middleware::from_fn(no_store)),
         state: layer(get(get_state), 64 * 1024),
-        policy: layer(put(put_policy), 256 * 1024),
+        policy: layer(put(put_policy::<S>), 256 * 1024),
         reservations: layer(post(post_reservation), 64 * 1024),
         reservation_control: layer(post(post_reservation_control), 32 * 1024 * 1024),
         plan: layer(post(post_plan), 512 * 1024),
@@ -2615,7 +2755,8 @@ async fn get_state(
     coord.get_state(&headers).await.map(Json)
 }
 
-async fn put_policy(
+async fn put_policy<S: EngineHost>(
+    axum::extract::State(host): axum::extract::State<S>,
     Extension(coord): Extension<Arc<HybridEngineCoordinator>>,
     headers: HeaderMap,
     payload: Result<Json<RemoteEnginePolicy>, axum::extract::rejection::JsonRejection>,
@@ -2628,6 +2769,10 @@ async fn put_policy(
             )
         })?
         .0;
+    if policy.runner_id.is_some() && policy.stage_override_session_id.as_ref().is_none_or(|id|
+        host.engine_app().and_then(|app|app.get_live_session(id)).is_none()) {
+        return Err(bad_request("remote_engine_session_required","Select an open local session before attaching the runner.".into()));
+    }
     coord.update_policy(&headers, policy).await.map(Json)
 }
 
@@ -2897,6 +3042,7 @@ fn handoff_plan(
 fn build_run_detail(entry: &HybridRunEntry) -> Result<HybridRunDetail, ApiError> {
     let guard = entry.inner.lock().map_err(|_| coordinator_unavailable())?;
     Ok(HybridRunDetail {
+        runner_id: entry.policy.runner_id,
         run_id: guard.run_id.clone(),
         name: guard.name.clone(),
         workspace_project_id: guard.workspace_project_id.clone(),
@@ -3258,6 +3404,7 @@ mod tests {
     #[test]
     fn policy_enforces_gpu_fail_closed_and_reserved_duration_bounds() {
         let mut policy = RemoteEnginePolicy::default();
+        assert_eq!(policy.pcss_defaults.requested_device, RequestedDevice::Gpu);
         assert!(policy.validate().is_ok());
 
         // Forced GPU on CPU partition must fail closed.

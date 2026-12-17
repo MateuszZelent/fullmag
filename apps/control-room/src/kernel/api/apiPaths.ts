@@ -56,6 +56,22 @@ export const PLATFORM_MICROLAB_DEVICE_PATH = openApiV2Path(
   "/v2/platform/microlab/device",
 );
 
+export const PLATFORM_MICROLAB_RUNNERS_PATH = openApiV2Path(
+  "/v2/platform/microlab/runners",
+);
+export const PLATFORM_MICROLAB_RUNNERS_READINESS_PATH = openApiV2Path(
+  "/v2/platform/microlab/runners/readiness",
+);
+export const PLATFORM_MICROLAB_RUNNERS_DETAIL_PATH = openApiV2Path(
+  "/v2/platform/microlab/runners/{runner_id}",
+);
+export const PLATFORM_MICROLAB_RUNNERS_LOG_PATH = openApiV2Path(
+  "/v2/platform/microlab/runners/{runner_id}/log",
+);
+export const PLATFORM_MICROLAB_RUNNERS_CONTROL_PATH = openApiV2Path(
+  "/v2/platform/microlab/runners/{runner_id}/control",
+);
+
 export const PLATFORM_MICROLAB_QUEUE_PATH = openApiV2Path("/v2/platform/microlab/queue");
 export const PLATFORM_MICROLAB_CHUNK_PATH = openApiV2Path("/v2/platform/microlab/chunk");
 

@@ -3314,6 +3314,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = restart_idle(args)
             if args.preview_fenced_idle:
                 print(json.dumps(result, indent=2))
+            elif not args.stop_only:
+                # A restart closes the old private relay with the backend.
+                # Reuse the launcher's local GUI and runtime identity checks.
+                from microlab_device import activate_if_enrolled
+                activate_if_enrolled(args)
         elif args.action == "increase-resources":
             from docker_volume_resources import increase
             increase(args)

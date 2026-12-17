@@ -32,6 +32,23 @@ class DeviceLoginTest(unittest.TestCase):
             self.assertEqual(docker_dev.main([*base, "--script", "examples/demo.py"]), 0)
             self.assertEqual(activate.call_count, 2)
 
+    def test_verified_idle_restart_reattaches_profile_only_for_a_running_gui(self):
+        import docker_dev
+
+        with mock.patch("docker_volume_dev.restart_idle") as restart, \
+             mock.patch.object(device, "activate_if_enrolled") as activate:
+            base = ["--repo-root", str(Path.cwd()), "restart-idle-volume",
+                    "--source-root", str(Path.cwd()), "--port", "3468",
+                    "--attempt", "a" * 32, "--config-sha256", "b" * 64]
+            self.assertEqual(docker_dev.main([*base, "--stop-only"]), 0)
+            restart.return_value = {"state": "preview"}
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(docker_dev.main([*base, "--preview-fenced-idle"]), 0)
+            activate.assert_not_called()
+            restart.return_value = None
+            self.assertEqual(docker_dev.main(base), 0)
+            activate.assert_called_once_with(restart.call_args.args[0])
+
     def test_only_local_profile_forget_is_sent_to_the_host(self):
         with mock.patch.object(subprocess, "run", return_value=SimpleNamespace(
                 stdout=b'{"saved":false}', returncode=0)) as run:

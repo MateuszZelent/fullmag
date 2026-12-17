@@ -35,6 +35,8 @@ mod profile;
 mod pools;
 mod queue;
 mod remote_engine;
+mod runners;
+pub(crate) use runners::RunnerApi;
 mod workspace;
 
 const MICROLAB_CLI_LOGIN_URL: &str =
@@ -906,7 +908,27 @@ fn parse_session_handle(value: &HeaderValue) -> Option<String> {
     (parsed.get_version_num() == 4).then(|| parsed.to_string())
 }
 
+#[derive(Clone)]
+pub(crate) struct SessionCleanup(Arc<remote_engine::HybridEngineCoordinator>);
+
+pub(crate) async fn detach_after_delete(
+    axum::extract::State(cleanup): axum::extract::State<SessionCleanup>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let response = next.run(request).await;
+    if response.status().is_success() {
+        // Only explicit deletion detaches a session. Closing the window or
+        // losing the network leaves the allocation and all accepted work alive.
+        tokio::spawn(async move { cleanup.0.close_binding(&id).await; });
+    }
+    response
+}
+
 pub(crate) struct MicroLabRoutes<S> {
+    pub(crate) cleanup: SessionCleanup,
+    pub(crate) runners: axum::Router<S>,
     pub(crate) session: axum::routing::MethodRouter<S>,
     pub(crate) device: axum::routing::MethodRouter<S>,
     pub(crate) workspace: axum::routing::MethodRouter<S>,
@@ -932,12 +954,14 @@ pub(crate) fn routes<S: remote_engine::EngineHost>() -> MicroLabRoutes<S> {
     let pool_manager = Arc::new(pools::PoolManager::new(sessions.clone()));
     let (pools, pool_detail, pool_control) = pools::routes(pool_manager);
     let remote_coordinator = Arc::new(remote_engine::HybridEngineCoordinator::new(sessions.clone()));
-    let remote = remote_engine::routes(remote_coordinator);
+    let remote = remote_engine::routes(remote_coordinator.clone());
     MicroLabRoutes {
+        cleanup: SessionCleanup(remote_coordinator),
         session: routes_with_sessions(sessions.clone()),
         device: device::routes_with_sessions(sessions.clone()),
         workspace: workspace::routes_with_sessions(sessions.clone()),
         queue: queue::routes(sessions.clone(), false),
+        runners: runners::routes(sessions.clone()),
         chunk: queue::routes(sessions, true),
         pools,
         pool_detail,

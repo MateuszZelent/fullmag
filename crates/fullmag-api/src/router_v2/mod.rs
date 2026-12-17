@@ -24,9 +24,11 @@ use crate::types::{AppState, EigenModeQuery};
 
 pub fn build_v2_router() -> Router<Arc<AppState>> {
     let mut router = Router::new();
-    router = router.merge(build_microlab_routes());
+    let microlab = handlers::platform::microlab::routes::<Arc<AppState>>();
+    let cleanup = microlab.cleanup.clone();
+    router = router.merge(build_microlab_routes(microlab));
     router = router.merge(build_platform_and_fs_routes());
-    router = router.merge(build_session_and_model_core_routes());
+    router = router.merge(build_session_and_model_core_routes(cleanup));
     router = router.merge(build_analysis_postprocessing_routes());
     router = router.merge(build_sessionless_analysis_routes());
     router = router.merge(build_model_physics_and_transport_routes());
@@ -56,9 +58,11 @@ pub fn build_v2_router() -> Router<Arc<AppState>> {
 }
 
 #[inline(never)]
-fn build_microlab_routes() -> Router<Arc<AppState>> {
-    let microlab = handlers::platform::microlab::routes::<Arc<AppState>>();
+fn build_microlab_routes(
+    microlab: handlers::platform::microlab::MicroLabRoutes<Arc<AppState>>,
+) -> Router<Arc<AppState>> {
     Router::new()
+        .merge(microlab.runners)
         .route("/v2/platform/microlab/session", microlab.session)
         .route("/v2/platform/microlab/device", microlab.device)
         .route("/v2/platform/microlab/workspace", microlab.workspace)
@@ -206,7 +210,9 @@ fn build_platform_and_fs_routes() -> Router<Arc<AppState>> {
         )
 }
 
-fn build_session_and_model_core_routes() -> Router<Arc<AppState>> {
+fn build_session_and_model_core_routes(
+    cleanup: handlers::platform::microlab::SessionCleanup,
+) -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/v2/sessions",
@@ -214,7 +220,9 @@ fn build_session_and_model_core_routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/v2/sessions/:session_id",
-            delete(handlers::sessions::delete_session),
+            delete(handlers::sessions::delete_session).route_layer(axum::middleware::from_fn_with_state(
+                cleanup, handlers::platform::microlab::detach_after_delete,
+            )),
         )
         .route(
             "/v2/sessions/previews",

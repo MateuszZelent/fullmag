@@ -21,6 +21,7 @@ impl utoipa::OpenApi for ApiDoc {
         doc.merge(ApiDocPart10::openapi());
         doc.merge(ApiDocPart11::openapi());
         doc.merge(ApiDocPart12::openapi());
+        doc.merge(crate::router_v2::handlers::platform::microlab::RunnerApi::openapi());
         doc
     }
 }
@@ -1848,6 +1849,11 @@ fn add_bearer_security_scheme(doc: &mut Value) {
 }
 
 fn add_platform_document_paths(doc: &mut Value) {
+    doc["components"]["schemas"]["MicroLabRemoteEngineReadPolicy"] =
+        serde_json::from_str(include_str!(
+            "router_v2/handlers/platform/microlab.remote_engine_read_policy.schema.json"
+        ))
+        .expect("MicroLab engine state policy must be valid OpenAPI JSON");
     let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else {
         return;
     };

@@ -124,6 +124,8 @@ fn failure(status: StatusCode) -> ApiError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(utoipa::ToSchema)]
+#[schema(as = MicroLabRunnerPartition)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Partition {
     Proxima,

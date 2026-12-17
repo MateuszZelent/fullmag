@@ -466,6 +466,12 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             for module in ('test_meshing.py', 'test_stl_shell_domains.py',
                            'test_frozen_boundary_stl_export.py')
         ),
+        "microlab-runner-contracts": (
+            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '-p', 'fullmag-api', '--bin', 'fullmag-api', 'microlab::',
+             '--', '--test-threads=1'),
+        ),
         "stl-api-contracts": tuple(
             ('/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
              '-p', 'fullmag-api', '--bin', 'fullmag-api', name)

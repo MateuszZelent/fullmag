@@ -11,6 +11,10 @@ import {
 import { createServerFsApi, type ServerFsApi, type ServerFsTransport } from "./serverFsApi";
 import { createSessionFilesApi, type SessionFilesApi } from "./sessionFilesApi";
 import type { LimitApprovalResource, LimitDecisionRequest, WorkspaceLimitsPatch, WorkspaceLimitsResource } from "./apiTypes";
+import type {
+  RunnerControl, RunnerControlReceipt, RunnerDetail, RunnerList, RunnerLog,
+  RunnerPartition, RunnerReadiness, RunnerReceipt, RunnerReserve,
+} from "./microLabRunners";
 import { SESSION_LIMIT_APPROVALS_PATH, SESSION_LIMIT_APPROVAL_PATH } from "./apiPaths";
 import type { MaterialLibraryResource, MaterialLibraryMutationResource, MaterialLibraryWriteRequest, MaterialLibraryUpdateRequest, MaterialLibraryDeleteRequest, MaterialLibraryDeleteResource, SceneMaterialSource } from "./apiTypes";
 import type { MaterialVersionMutationResource, MaterialVersionPublishRequest, MaterialVersionUpdateRequest } from "./apiTypes";
@@ -328,6 +332,11 @@ import {
   PLATFORM_MICROLAB_SESSION_PATH,
   PLATFORM_MICROLAB_DEVICE_PATH,
   PLATFORM_MICROLAB_WORKSPACE_PATH,
+  PLATFORM_MICROLAB_RUNNERS_PATH,
+  PLATFORM_MICROLAB_RUNNERS_READINESS_PATH,
+  PLATFORM_MICROLAB_RUNNERS_DETAIL_PATH,
+  PLATFORM_MICROLAB_RUNNERS_LOG_PATH,
+  PLATFORM_MICROLAB_RUNNERS_CONTROL_PATH,
   PLATFORM_MICROLAB_QUEUE_PATH,
   PLATFORM_MICROLAB_CHUNK_PATH,
   PLATFORM_MICROLAB_POOLS_PATH,
@@ -2362,6 +2371,76 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       );
       this.requireApiInstanceCurrent();
       return readOpenApiResult<MicroLabPoolDetail>(result);
+    },
+    runners: {
+      list: async (handle: string, before?: number, signal?: AbortSignal): Promise<RunnerList> => {
+        this.requireMicroLabTarget();
+        const result = await this.transport.GET(PLATFORM_MICROLAB_RUNNERS_PATH, {
+          params: { header: { "x-fullmag-microlab-session": handle }, query: { before } },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        });
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<RunnerList>(result);
+      },
+      readiness: async (handle: string, projectId: number, partition: RunnerPartition, signal?: AbortSignal): Promise<RunnerReadiness> => {
+        this.requireMicroLabTarget();
+        const result = await this.transport.GET(PLATFORM_MICROLAB_RUNNERS_READINESS_PATH, {
+          params: { header: { "x-fullmag-microlab-session": handle }, query: { project_id: projectId, partition } },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        });
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<RunnerReadiness>(result);
+      },
+      reserve: async (handle: string, body: RunnerReserve, signal?: AbortSignal): Promise<RunnerReceipt> => {
+        this.requireMicroLabTarget();
+        const result = await this.transport.POST(PLATFORM_MICROLAB_RUNNERS_PATH, {
+          params: { header: { "x-fullmag-microlab-session": handle } },
+          body,
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        });
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<RunnerReceipt>(result);
+      },
+      detail: async (handle: string, id: string, offset?: number, signal?: AbortSignal): Promise<RunnerDetail> => {
+        this.requireMicroLabTarget();
+        const result = await this.transport.GET(PLATFORM_MICROLAB_RUNNERS_DETAIL_PATH, {
+          params: { header: { "x-fullmag-microlab-session": handle }, path: { runner_id: id }, query: { offset } },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        });
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<RunnerDetail>(result);
+      },
+      log: async (handle: string, id: string, slurmId: string, signal?: AbortSignal): Promise<RunnerLog> => {
+        this.requireMicroLabTarget();
+        const result = await this.transport.GET(PLATFORM_MICROLAB_RUNNERS_LOG_PATH, {
+          params: { header: { "x-fullmag-microlab-session": handle }, path: { runner_id: id }, query: { slurm_job_id: slurmId } },
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        });
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<RunnerLog>(result);
+      },
+      control: async (handle: string, id: string, body: RunnerControl, signal?: AbortSignal): Promise<RunnerControlReceipt> => {
+        this.requireMicroLabTarget();
+        const result = await this.transport.POST(PLATFORM_MICROLAB_RUNNERS_CONTROL_PATH, {
+          params: { header: { "x-fullmag-microlab-session": handle }, path: { runner_id: id } },
+          body,
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        });
+        this.requireApiInstanceCurrent();
+        return readOpenApiResult<RunnerControlReceipt>(result);
+      },
     },
     remoteEngine: {
       catalog: async (signal?: AbortSignal): Promise<ComputeStageRoutingCatalog> => {
