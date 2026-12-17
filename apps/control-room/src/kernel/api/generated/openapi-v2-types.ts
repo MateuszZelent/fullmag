@@ -33351,6 +33351,7 @@ export interface operations {
                             id: number;
                             name: string;
                         }[];
+                        temporary_engine_partitions?: ("proxima" | "proxima-cpu" | "standard")[];
                         temporary_engine_protocol?: number;
                         workers: {
                             id: number;

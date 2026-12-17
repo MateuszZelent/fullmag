@@ -121,6 +121,10 @@ async fn packaged_study_roundtrips_final_magnetization_and_erases_only_acknowled
             .map(|s| (&s.stage_kind, &s.status, &s.error_summary))
             .collect::<Vec<_>>()
     );
+    assert_eq!(finished.handoffs.len(), 2);
+    for handoff in &finished.handoffs {
+        assert_eq!(handoff.artifacts, ["results.zarr/artifacts/m_final.json"]);
+    }
     let roots: Vec<_> = finished
         .stages
         .iter()

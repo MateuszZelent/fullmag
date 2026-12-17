@@ -44,7 +44,7 @@ use super::{
         resolve_staged_files, sanitize_worker_label, sha256_hex, write_confined_output_atomic,
         FailurePolicy, PoolControlDriver, PoolFsPolicy, PoolInputFile, PoolOutputFile,
         PoolTimingConfig, RequestedDevice, ReqwestPoolControlDriver, ResolvedStagedFile,
-        ShardExecError, SubmissionError, WorkerGrant, MAX_SCRIPT_BYTES,
+        ShardExecError, WorkerGrant, MAX_SCRIPT_BYTES,
     },
     queue::Partition,
     session_handle, unix_time_ms, workspace, MicroLabSessions,
@@ -811,9 +811,6 @@ pub(super) struct ReservedEngineLease {
     #[serde(skip_serializing)]
     #[serde(default)]
     pub(super) owner_id: i64,
-    #[serde(skip_serializing)]
-    #[serde(default)]
-    pub(super) owner_username: String,
     pub(super) name: String,
     pub(super) project_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -844,10 +841,6 @@ pub(super) struct ReservedEngineLease {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_activity_ms: Option<u64>,
     pub(super) updated_at_ms: u64,
-    /// SHA-256 digests already uploaded to this warm worker (never contains secrets).
-    #[serde(skip_serializing)]
-    #[serde(default)]
-    pub(super) cached_sha256_by_path: BTreeMap<String, (String, u64)>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1673,7 +1666,6 @@ impl HybridEngineCoordinator {
             reservation_id: reservation_id.clone(),
             task_id: Some(task_id),
             owner_id: user.id,
-            owner_username: user.username.clone(),
             name: name.to_string(),
             project_id: req.project_id,
             attached_workspace_project_id: req
@@ -1700,7 +1692,6 @@ impl HybridEngineCoordinator {
             expires_at_ms: None,
             last_activity_ms: Some(now),
             updated_at_ms: now,
-            cached_sha256_by_path: BTreeMap::new(),
         };
 
         {
@@ -1781,6 +1772,8 @@ impl HybridEngineCoordinator {
         let mut blockers = Vec::new();
         let mut warnings = Vec::new();
         let mut planned_stages = Vec::with_capacity(req.stages.len());
+        let mut ids = HashSet::new();
+        let mut unpriced_assets = false;
         let mut any_remote = false;
         let mut any_reserved = false;
 
@@ -1792,13 +1785,25 @@ impl HybridEngineCoordinator {
         }
 
         for stage in &req.stages {
-            let norm_kind = normalize_stage_kind(&stage.stage_kind);
-            let catalog_entry = find_catalog_stage(&norm_kind);
-            let supports_pool = catalog_entry.as_ref().is_some_and(|c| c.supports_pool);
+            let (norm_kind, supports_pool) =
+                validate_stage(&mut ids, &stage.stage_id, &stage.stage_kind)?;
+            if stage
+                .sweep_points
+                .is_some_and(|points| !(1..=10_000).contains(&points))
+                || stage.input_asset_sha256s.iter().any(|digest| {
+                    digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            {
+                return Err(bad_request(
+                    "remote_engine_invalid_estimate",
+                    "Provide 1–10,000 sweep points and valid SHA-256 input digests.".into(),
+                ));
+            }
             let (resolved_target, source) =
                 policy.resolve_stage_target(&stage.stage_id, &norm_kind, stage.target_override);
             if resolved_target.is_remote() {
                 any_remote = true;
+                unpriced_assets |= !stage.input_asset_sha256s.is_empty();
             }
             if resolved_target == EngineTarget::PcssReserved {
                 any_reserved = true;
@@ -1868,6 +1873,11 @@ impl HybridEngineCoordinator {
             });
         }
 
+        if unpriced_assets {
+            warnings.push(
+                "Upload estimates exclude input assets without sizes. Each worker receives a fresh copy.".into(),
+            );
+        }
         if any_remote && !auth_preflight.signed_in {
             blockers.push(
                 "One or more stages are routed to PCSS, but no MicroLab account is signed in."
@@ -2026,18 +2036,8 @@ impl HybridEngineCoordinator {
                     format!("Stage '{}' script_source must be 1 B..=1 MiB.", st.stage_id),
                 ));
             }
-            if st.stage_id.trim().is_empty()
-                || st.stage_id.len() > 128
-                || !ids.insert(&st.stage_id)
-                || find_catalog_stage(&st.stage_kind).is_none()
-            {
-                return Err(bad_request(
-                    "remote_engine_invalid_stage",
-                    "Choose distinct stage IDs and supported stage kinds.".into(),
-                ));
-            }
-            let norm_kind = normalize_stage_kind(&st.stage_kind);
-            let supports_pool = find_catalog_stage(&norm_kind).is_some_and(|c| c.supports_pool);
+            let (norm_kind, supports_pool) =
+                validate_stage(&mut ids, &st.stage_id, &st.stage_kind)?;
             let (resolved_target, _) =
                 scoped.resolve_stage_target(&st.stage_id, &norm_kind, st.target_override);
 
@@ -2172,8 +2172,11 @@ impl HybridEngineCoordinator {
         if requested_output.is_some() {
             output_dir.push(&dirname);
         }
+        // Only a captured study transfers magnetization. Explicit scripts are
+        // independent and must not advertise a state transfer that never ran.
         let handoffs = resolved_stages
             .windows(2)
+            .filter(|_| canonical_study)
             .map(|pair| {
                 handoff_plan(
                     &pair[0].stage_id,
@@ -2781,6 +2784,22 @@ fn matching_reservation<'a>(
     matching.next().is_none().then_some(candidate)
 }
 
+fn validate_stage<'a>(
+    ids: &mut HashSet<&'a str>,
+    stage_id: &'a str,
+    kind: &str,
+) -> Result<(String, bool), ApiError> {
+    if !stage_id.trim().is_empty() && stage_id.len() <= 128 && ids.insert(stage_id) {
+        if let Some(stage) = find_catalog_stage(kind) {
+            return Ok((stage.stage_kind.to_string(), stage.supports_pool));
+        }
+    }
+    Err(bad_request(
+        "remote_engine_invalid_stage",
+        "Choose distinct stage IDs and supported stage kinds.".into(),
+    ))
+}
+
 fn validate_asset_names(
     shared: &[ResolvedStagedFile],
     inputs: &[ResolvedStagedFile],
@@ -2869,7 +2888,7 @@ fn handoff_plan(
         to_stage_id: to.to_string(),
         direction,
         transport_channel: channel.into(),
-        artifacts: vec!["results.zarr".into()],
+        artifacts: vec!["results.zarr/artifacts/m_final.json".into()],
         estimated_transfer_bytes: estimate,
         zero_home_bounce: !source.is_remote() && !target.is_remote(),
     }
@@ -3035,6 +3054,7 @@ fn coordinator_unavailable() -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pools::SubmissionError;
     use super::*;
     use axum::{
         body::{to_bytes, Body},
@@ -3464,9 +3484,11 @@ mod tests {
                             "workspace_project_id": "proj-antidot",
                             "reservation_id": res_id,
                             "stages": [
-                                {"stage_id": "s_mesh", "label": "FEM Mesh", "stage_kind": "mesh"},
-                                {"stage_id": "s_run", "label": "Pulse LLG", "stage_kind": "run"},
-                                {"stage_id": "s_eig", "label": "Eigenmodes", "stage_kind": "eigenmodes", "sweep_points": 12}
+                                {"stage_id": "s_mesh", "label": "FEM Mesh", "stage_kind": "mesh", "estimated_output_bytes": 20},
+                                {"stage_id": "s_run", "label": "Pulse LLG", "stage_kind": "run", "estimated_output_bytes": 100,
+                                 "input_asset_sha256s": ["a".repeat(64)]},
+                                {"stage_id": "s_eig", "label": "Eigenmodes", "stage_kind": "eigenmodes", "sweep_points": 12,
+                                 "estimated_output_bytes": 5}
                             ]
                         })
                         .to_string(),
@@ -3480,6 +3502,35 @@ mod tests {
             serde_json::from_slice(&to_bytes(plan_resp.into_body(), 32_768).await.unwrap())
                 .unwrap();
         assert_eq!(plan_json["ready"], true);
+        assert!(plan_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message.as_str().unwrap().contains("exclude input assets")));
+        assert_eq!(plan_json["cache_saved_bytes"], 0);
+        assert_eq!(plan_json["total_estimated_upload_bytes"], 120);
+        assert_eq!(plan_json["total_estimated_download_bytes"], 105);
+        for bad in [
+            serde_json::json!({"stage_id":"a","label":"A","stage_kind":"invalid"}),
+            serde_json::json!({"stage_id":"s_mesh","label":"A","stage_kind":"run"}),
+            serde_json::json!({"stage_id":"a","label":"A","stage_kind":"run","sweep_points":0}),
+            serde_json::json!({"stage_id":"a","label":"A","stage_kind":"run","input_asset_sha256s":["invalid"]}),
+        ] {
+            let req = Request::post("/plan")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(super::super::SESSION_HEADER, &login.session_handle)
+                .body(Body::from(
+                    serde_json::json!({"stages":[
+                        {"stage_id":"s_mesh","label":"Mesh","stage_kind":"mesh"}, bad,
+                    ]})
+                    .to_string(),
+                ))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
         assert_eq!(plan_json["stages"][0]["resolved_target"], "local");
         assert_eq!(plan_json["stages"][1]["resolved_target"], "pcss_reserved");
         assert_eq!(
@@ -3569,6 +3620,8 @@ mod tests {
         let run_json: serde_json::Value =
             serde_json::from_slice(&to_bytes(run_resp.into_body(), 32_768).await.unwrap()).unwrap();
         let run_id = run_json["run_id"].as_str().unwrap().to_string();
+
+        assert_eq!(run_json["handoffs"], serde_json::json!([]));
 
         // The worker has already removed the first copy but the HTTP ack was lost.
         driver.lose_release.store(true, Ordering::SeqCst);

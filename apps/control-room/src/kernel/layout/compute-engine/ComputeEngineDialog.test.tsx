@@ -9,6 +9,7 @@ import {
 } from "./computeEngineModel";
 import { ComputeEngineDialog } from "./ComputeEngineDialog";
 
+let measurementId = "two";
 const mockRemoteEngine = vi.fn();
 const mockQueue = vi.fn().mockResolvedValue({ operation: "catalog", projects: [] });
 const mockKernel = {
@@ -32,7 +33,7 @@ vi.mock("@/kernel/persistence/ProjectDocumentStatus", () => ({
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
   useSceneResource: () => ({ data: { study: { study_pipeline: { nodes: [
     { id: "one", stage_kind: "relax", label: "Initial state" },
-    { id: "two", stage_kind: "run", label: "Measurement" },
+    { id: measurementId, stage_kind: "run", label: "Measurement" },
     { id: "hidden", enabled: false, stage_kind: "eigenmodes", label: "Disabled stage" },
   ] } } } }),
 }));
@@ -50,6 +51,7 @@ describe("ComputeEngineDialog", () => {
   let container: HTMLDivElement | null = null;
 
   afterEach(async () => {
+    measurementId = "two";
     if (root) {
       await act(async () => {
         root?.unmount();
@@ -78,6 +80,7 @@ describe("ComputeEngineDialog", () => {
     const updatePolicy = vi.fn().mockResolvedValue({});
     const createReservation = vi.fn().mockResolvedValue({ task_id: 1 });
     mockQueue.mockResolvedValue({ operation: "catalog", enabled: true, temporary_engine_protocol: 1,
+      temporary_engine_partitions: ["proxima", "standard", "proxima-cpu"],
       partitions: ["proxima", "standard", "proxima-cpu"], projects: [{ id: 8, name: "Ångström" }] });
     mockRemoteEngine.mockReturnValue({
       microLabEnabled: true, sessionHandle: "session-handle", signedIn: true,
@@ -141,18 +144,49 @@ describe("ComputeEngineDialog", () => {
     expect(updatePolicy).toHaveBeenCalledOnce();
   });
 
-  it("blocks an unavailable saved GPU partition even when the project still exists", async () => {
+  it("keeps local work available when no image is verified for temporary jobs", async () => {
+    setup();
+    mockQueue.mockResolvedValue({ operation: "catalog", enabled: true, temporary_engine_protocol: 1,
+      temporary_engine_partitions: [], partitions: ["standard"], projects: [{ id: 8, name: "Ångström" }] });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    expect(document.body.textContent).toContain("No PCSS image has passed Compute Engine verification");
+    expect(button("Apply").disabled).toBe(true);
+    await act(async () => radio("local").click());
+    expect(button("Apply").disabled).toBe(false);
+  });
+
+  it("blocks a saved GPU profile when only the CPU image passed the engine test", async () => {
     const { policy } = setup();
     mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
       ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: 8, partition: "proxima" },
     } });
     mockQueue.mockResolvedValue({ operation: "catalog", enabled: true, temporary_engine_protocol: 1,
-      partitions: ["standard"], projects: [{ id: 8, name: "Ångström" }] });
+      temporary_engine_partitions: ["standard"],
+      partitions: ["proxima", "standard"], projects: [{ id: 8, name: "Ångström" }] });
     await mountDialog();
     await act(async () => radio("pcss").click());
     expect(document.querySelector<HTMLOptionElement>('option[value="proxima"]')?.disabled).toBe(true);
     expect(button("Apply").disabled).toBe(true);
     expect(document.body.textContent).toContain("Select an available PCSS partition.");
+  });
+
+  it("blocks an open routing draft when the same session changes stages", async () => {
+    const { policy, updatePolicy, createReservation } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: 8 },
+    } });
+    await mountDialog();
+    await act(async () => radio("hybrid").click());
+    expect(button("Apply").disabled).toBe(false);
+    measurementId = "replacement";
+    await act(async () => {
+      root?.render(<ComputeEngineDialog open={true} onOpenChange={close} />);
+    });
+    expect(document.body.textContent).toContain("The study, account or settings changed");
+    expect(button("Apply").disabled).toBe(true);
+    expect(updatePolicy).not.toHaveBeenCalled();
+    expect(createReservation).not.toHaveBeenCalled();
   });
 
   it("preserves a valid saved project and applies CPU settings without allocating", async () => {

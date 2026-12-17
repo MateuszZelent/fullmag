@@ -45,10 +45,12 @@ rezerwację z potwierdzonym właścicielem trzeba ponownie podłączyć. Fullmag
 weryfikuje połączenie z tym samym zadaniem. Sam zapis na dysku nie
 potwierdza gotowości procesu.
 
-Przed przydziałem Fullmag sprawdza, czy katalog MicroLaba potwierdza
-`temporary_engine_protocol=1` i dostępność partycji. Starszy serwer nadal
-obsłuży zwykłe pule. Obliczenie wymagające tymczasowego katalogu pozostanie
-zablokowane do czasu aktualizacji MicroLaba.
+Przed przydziałem Fullmag wymaga `temporary_engine_protocol=1` i wybiera
+partycje obecne zarówno w `partitions`, jak i w `temporary_engine_partitions`.
+MicroLab potwierdza CPU i GPU osobno, po teście przesłania skryptu, obliczeń,
+pobrania i weryfikacji wyników oraz usunięcia potwierdzonej kopii tymczasowej.
+Starszy serwer nadal obsłuży zwykłe pule. Brak potwierdzenia dla danego obrazu
+blokuje tylko przydziały Compute Engine na odpowiadających mu partycjach.
 
 MicroLab otrzymuje `POST /api/v1/tasks/fullmag` z `operation=enqueue`,
 `mode=remote-controlled`, `workspace=temporary`, `scripts=[]` i UUID żądania.
@@ -86,6 +88,14 @@ Jeżeli badanie wymaga ciągłości czasu, historii integratora lub dodatkowych
 zmiennych dynamicznych, uruchom je w całości na jednym silniku. Brak pliku
 albo niezgodność sumy blokuje następny etap. Surowy skrypt wysłany przez
 klienta API nie może uruchomić się jako lokalny etap hybrydowy.
+
+Podgląd `POST /plan` odrzuca zduplikowane identyfikatory, nieobsługiwane typy
+etapów i niepoprawne skróty SHA-256. Do oszacowania transferów wykorzystuje
+podane rozmiary wyników. Gdy zna tylko sumy kontrolne plików wejściowych,
+ostrzega, że ich rozmiarów brakuje w podsumowaniu. Nie zakłada oszczędności
+z pamięci podręcznej. Szczegóły uruchomienia pokazują przekazania
+`results.zarr/artifacts/m_final.json` wyłącznie między segmentami tej samej
+symulacji. Skrypty przesłane oddzielnie wykonują niezależne obliczenia.
 
 ## 3. Kanoniczny katalog 19 typów etapów (`ComputeStageRoutingCatalog`)
 

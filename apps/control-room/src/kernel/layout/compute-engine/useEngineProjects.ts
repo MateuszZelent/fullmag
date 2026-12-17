@@ -33,7 +33,12 @@ export function useEngineProjects(handle: string | null) {
       if (!reply.enabled || !reply.partitions?.length) {
         throw new Error("No PCSS partition is currently available for Fullmag.");
       }
-      setSelection({ handle, generation, projects: reply.projects, partitions: reply.partitions });
+      const verified = new Set(reply.temporary_engine_partitions);
+      const partitions = reply.partitions.filter(p => verified.has(p));
+      if (!partitions.length) {
+        throw new Error("No PCSS image has passed Compute Engine verification yet. You can still use Local.");
+      }
+      setSelection({ handle, generation, projects: reply.projects, partitions });
     }).catch(error => {
       if (signal.aborted) return;
       setSelection({ handle, generation, projects: [], partitions: [],

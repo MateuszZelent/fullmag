@@ -235,6 +235,8 @@ enum Reply {
     Catalog {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         temporary_engine_protocol: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temporary_engine_partitions: Option<Vec<Partition>>,
         projects: Vec<Project>,
         workers: Vec<Worker>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -599,10 +601,11 @@ fn check_engine_catalog(bytes: &[u8], partition: Partition) -> Result<(), String
             temporary_engine_protocol: Some(1),
             enabled: true,
             partitions: Some(partitions),
+            temporary_engine_partitions: Some(verified),
             ..
-        }) if partitions.contains(&partition) => Ok(()),
+        }) if partitions.contains(&partition) && verified.contains(&partition) => Ok(()),
         Ok(Reply::Catalog { temporary_engine_protocol: Some(1), .. }) => {
-            Err("The selected PCSS partition is unavailable for Fullmag.".into())
+            Err("No verified Compute Engine image is available on the selected PCSS partition. No job was queued.".into())
         }
         Ok(Reply::Catalog { .. }) => Err(
             "MicroLab needs an update to support temporary Compute Engine jobs. No job was queued.".into(),
@@ -1237,6 +1240,15 @@ mod tests {
         let reply: Reply = serde_json::from_slice(&previous).unwrap();
         assert_eq!(serde_json::to_value(reply).unwrap(), catalog);
         assert!(check_engine_catalog(&previous, Partition::Standard).is_err());
+        catalog["temporary_engine_protocol"] = 1.into();
+        let unverified = serde_json::to_vec(&catalog).unwrap();
+        assert!(check_engine_catalog(&unverified, Partition::Standard).is_err());
+        catalog["temporary_engine_partitions"] = serde_json::json!(["proxima"]);
+        let disjoint = serde_json::to_vec(&catalog).unwrap();
+        assert!(check_engine_catalog(&disjoint, Partition::Standard).is_err());
+        assert!(check_engine_catalog(&disjoint, Partition::Proxima).is_err());
+        catalog["partitions"] = serde_json::json!(["standard", "proxima"]);
+        catalog["temporary_engine_partitions"] = serde_json::json!(["standard"]);
         for version in [2, 1] {
             catalog["temporary_engine_protocol"] = version.into();
             let bytes = serde_json::to_vec(&catalog).unwrap();

@@ -319,6 +319,17 @@
                       "type": "integer",
                       "minimum": 0
                     },
+                    "temporary_engine_partitions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "proxima",
+                          "proxima-cpu",
+                          "standard"
+                        ]
+                      }
+                    },
                     "partitions": {
                       "type": "array",
                       "items": {
