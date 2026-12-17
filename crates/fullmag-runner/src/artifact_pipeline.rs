@@ -423,7 +423,7 @@ pub(crate) struct ArtifactPipelineSender {
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
     has_physical_time_stage_autosave_table: bool,
     accepted_step_fields: Arc<Vec<(String, u64)>>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
     accepted_step_table_every: Option<u64>,
     scalars_schema: ScalarsCsvSchema,
     vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
@@ -449,11 +449,11 @@ impl ArtifactPipelineSender {
 
     pub(crate) fn has_accepted_step_autosave_schedules(&self) -> bool {
         let has_field_schedule = !self.accepted_step_fields.is_empty();
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
         {
             has_field_schedule || self.accepted_step_table_every.is_some()
         }
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(any(feature = "cuda", feature = "fem-gpu")))]
         {
             has_field_schedule
         }
@@ -771,7 +771,7 @@ pub(crate) struct ArtifactPipeline {
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
     has_physical_time_stage_autosave_table: bool,
     accepted_step_fields: Arc<Vec<(String, u64)>>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
     accepted_step_table_every: Option<u64>,
     scalars_schema: ScalarsCsvSchema,
     vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
@@ -1013,7 +1013,7 @@ impl ArtifactPipeline {
                 })
                 .unwrap_or_default(),
         );
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
         let accepted_step_table_every = stage_autosave
             .as_ref()
             .and_then(|config| config.policy.table.as_ref())
@@ -1055,7 +1055,7 @@ impl ArtifactPipeline {
             physics_execution_context,
             has_physical_time_stage_autosave_table,
             accepted_step_fields,
-            #[cfg(feature = "fem-gpu")]
+            #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
             accepted_step_table_every,
             scalars_schema,
             vortex_tracker_params,
@@ -1077,7 +1077,7 @@ impl ArtifactPipeline {
             physics_execution_context: self.physics_execution_context.clone(),
             has_physical_time_stage_autosave_table: self.has_physical_time_stage_autosave_table,
             accepted_step_fields: Arc::clone(&self.accepted_step_fields),
-            #[cfg(feature = "fem-gpu")]
+            #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
             accepted_step_table_every: self.accepted_step_table_every,
             scalars_schema: self.scalars_schema,
             vortex_tracker_params: self.vortex_tracker_params.clone(),
@@ -1473,7 +1473,7 @@ pub(crate) struct ArtifactRecorder {
     physics_execution_context: Option<crate::physics_graph_execution::PhysicsGraphExecutionContext>,
     accepted_step_fields: Arc<Vec<(String, u64)>>,
     accepted_step_field_last_sample: std::collections::BTreeMap<String, u64>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
     accepted_step_table_every: Option<u64>,
 }
 
@@ -1511,7 +1511,7 @@ impl ArtifactRecorder {
             physics_execution_context: None,
             accepted_step_fields: Arc::new(Vec::new()),
             accepted_step_field_last_sample: std::collections::BTreeMap::new(),
-            #[cfg(feature = "fem-gpu")]
+            #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
             accepted_step_table_every: None,
         }
     }
@@ -1521,7 +1521,7 @@ impl ArtifactRecorder {
         pipeline: ArtifactPipelineSender,
     ) -> Self {
         let accepted_step_fields = Arc::clone(&pipeline.accepted_step_fields);
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
         let accepted_step_table_every = pipeline.accepted_step_table_every;
         let physics_execution_context = pipeline.physics_execution_context.clone();
         Self {
@@ -1537,7 +1537,7 @@ impl ArtifactRecorder {
             physics_execution_context,
             accepted_step_fields,
             accepted_step_field_last_sample: std::collections::BTreeMap::new(),
-            #[cfg(feature = "fem-gpu")]
+            #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
             accepted_step_table_every,
         }
     }
@@ -1569,11 +1569,11 @@ impl ArtifactRecorder {
     }
 
     pub(crate) fn has_accepted_step_table(&self) -> bool {
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
         {
             self.accepted_step_table_every.is_some()
         }
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(any(feature = "cuda", feature = "fem-gpu")))]
         {
             false
         }
@@ -1584,12 +1584,12 @@ impl ArtifactRecorder {
         expect(dead_code, reason = "CUDA and FEM GPU accepted-step autosave paths use table cadence")
     )]
     pub(crate) fn accepted_step_table_due(&self, accepted_step: u64) -> bool {
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
         {
             self.accepted_step_table_every
                 .is_some_and(|every| every > 0 && accepted_step % every == 0)
         }
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(any(feature = "cuda", feature = "fem-gpu")))]
         {
             let _ = accepted_step;
             false
@@ -4051,7 +4051,7 @@ mod tests {
             physics_execution_context: None,
             has_physical_time_stage_autosave_table: false,
             accepted_step_fields: Arc::new(Vec::new()),
-            #[cfg(feature = "fem-gpu")]
+            #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
             accepted_step_table_every: None,
             scalars_schema: ScalarsCsvSchema::default(),
             vortex_tracker_params: None,
@@ -4060,7 +4060,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(any(feature = "cuda", feature = "fem-gpu"))]
     #[test]
     fn accepted_step_table_cadence_is_detected_without_field_schedules() {
         let (tx, _rx) = std::sync::mpsc::sync_channel(1);

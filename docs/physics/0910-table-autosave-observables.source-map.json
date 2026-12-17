@@ -121,6 +121,9 @@
         "fdm-accepted-relax-state",
         "fdm-cpu-relax-fields",
         "fdm-hpc-relax-fields",
+        "cuda-multilayer-accepted-output",
+        "cuda-multilayer-sample-check",
+        "cuda-multilayer-sample-case",
         "cuda-minimizer-accepted-fields",
         "cuda-step-fields",
         "cuda-step-field-test"
@@ -667,6 +670,24 @@
       "responsibility": "Sample mechanical and magnetic observables at the same accepted HPC step."
     },
     {
+      "id": "cuda-multilayer-accepted-output",
+      "path": "crates/fullmag-runner/src/fdm/gpu/cuda/multilayer_bb.rs",
+      "symbol": "execute_cuda_fdm_multilayer_projected_bb",
+      "responsibility": "Publish a due scalar row and reuse each accepted field at terminal publication."
+    },
+    {
+      "id": "cuda-multilayer-sample-check",
+      "path": "examples/validation/magnetoelastic_uniform_loads.py",
+      "symbol": "check_multilayer_relaxation_samples",
+      "responsibility": "Verify scalar steps, unique field counts, equilibrium and agreement of regular and stage fields."
+    },
+    {
+      "id": "cuda-multilayer-sample-case",
+      "path": "examples/validation/test_task08_fdm_gpu_cuda.py",
+      "symbol": "test_multilayer_bb_accepted_samples",
+      "responsibility": "Drive three accepted CUDA minimizer steps on a coupled YIG/GGG stack."
+    },
+    {
       "id": "cuda-minimizer-accepted-fields",
       "path": "crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs",
       "symbol": "record_accepted_state",
@@ -1109,6 +1130,11 @@
       "path": "crates/fullmag-runner/src/artifacts.rs",
       "symbol": "fem_torque_confirmation_does_not_count_as_an_advance",
       "scope": "Count no extra step for initial and terminal torque confirmations."
+    },
+    {
+      "path": "examples/validation/test_task08_fdm_gpu_cuda.py",
+      "symbol": "test_multilayer_bb_accepted_samples",
+      "scope": "Drive three accepted CUDA minimizer steps on a coupled YIG/GGG stack."
     },
     {
       "path": "crates/fullmag-runner/src/artifact_pipeline.rs",

@@ -229,7 +229,9 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
                         stats.snapshot_wall_time_ns =
                             snapshot_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     }
+                    // Physical time stays at zero. The table still advances on accepted steps.
                     let scalar_due = default_scalar_trace
+                        || artifacts.accepted_step_table_due(stats.step)
                         || scalar_schedules.iter().any(|schedule| {
                             crate::schedules::is_due(stats.time, schedule.next_time)
                         });
@@ -285,7 +287,7 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
                         stats.step,
                         stats.time,
                         stats.dt,
-                        &scheduled_field_steps,
+                        &mut scheduled_field_steps,
                         &mut artifacts,
                     )?;
                     if let Some(elasto) = plan.elastodynamics.as_ref() {
@@ -303,6 +305,7 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
                                 stats.dt,
                             )?;
                             artifacts.record_field_snapshot(snap)?;
+                            scheduled_field_steps.insert(name.clone(), stats.step);
                         }
                     }
 
@@ -393,13 +396,32 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
         outcome.final_stats.hot_loop_control_scalar_host_sync_count;
     transfer_counters.bb_control_scalars.d2h_bytes =
         outcome.final_stats.hot_loop_control_scalar_d2h_bytes;
-    // Terminal artifacts/live fields always use an exact accepted GPU snapshot.
-    outcome.final_observables = snapshot_native_multilayer_observables(
-        plan,
-        &contexts,
-        &backend.borrow(),
-        &mut transfer_counters,
-    )?;
+    let final_stats = outcome.final_stats.clone();
+    let final_autosave_fields = artifacts.due_accepted_step_fields(final_stats.step, true);
+    // M is mandatory in RunResult. Fetch other magnetic fields only when
+    // requested, since refreshing H_eff also resolves the mechanical state.
+    let pending = field_schedules
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(final_autosave_fields.iter().map(String::as_str))
+        .filter(|name| {
+            !field_was_sampled_at_accepted_step(name, final_stats.step, &scheduled_field_steps)
+        });
+    outcome.final_observables = if live.is_some() || bb_snapshot_needs_full_fields(pending) {
+        snapshot_native_multilayer_observables(
+            plan,
+            &contexts,
+            &backend.borrow(),
+            &mut transfer_counters,
+        )?
+    } else {
+        snapshot_native_multilayer_bb_m(
+            plan,
+            &backend.borrow(),
+            &outcome.final_observables,
+            &mut transfer_counters,
+        )?
+    };
     if plan.enable_demag {
         stage_telemetry = Some(
             backend
@@ -408,10 +430,8 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
         );
     }
 
-    let final_stats = outcome.final_stats.clone();
     let final_observables = &outcome.final_observables;
     let final_magnetization = final_observables.magnetization.clone();
-    let final_autosave_fields = artifacts.due_accepted_step_fields(final_stats.step, true);
 
     if let Some((grid, field_cadence, layout, on_step)) = live.as_mut() {
         emit_multilayer_terminal_step_updates(
@@ -469,7 +489,7 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
         final_stats.step,
         final_stats.time,
         final_stats.dt,
-        &scheduled_field_steps,
+        &mut scheduled_field_steps,
         &mut artifacts,
     )?;
     if let Some(elasto) = plan.elastodynamics.as_ref() {
@@ -487,6 +507,7 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
                 final_stats.dt,
             )?;
             artifacts.record_field_snapshot(snap)?;
+            scheduled_field_steps.insert(name.clone(), final_stats.step);
         }
     }
     if !steps
@@ -632,7 +653,7 @@ fn record_bb_accepted_step_autosave_fields(
     step: u64,
     time: f64,
     solver_dt: f64,
-    scheduled_field_steps: &BTreeMap<String, u64>,
+    scheduled_field_steps: &mut BTreeMap<String, u64>,
     artifacts: &mut ArtifactRecorder,
 ) -> Result<(), RunError> {
     for name in names {
@@ -653,6 +674,7 @@ fn record_bb_accepted_step_autosave_fields(
                 crate::fdm::artifacts::select_state_observable_field(observables, name, false)?,
             ),
         })?;
+        scheduled_field_steps.insert(name.clone(), step);
     }
     Ok(())
 }
@@ -785,6 +807,44 @@ mod tests {
         assert!(telemetry
             .data_residency
             .contains("device_resident_bb_vectors"));
+    }
+
+    #[test]
+    fn terminal_field_reuses_an_accepted_autosave_at_the_same_step() {
+        let name = "H_demag".to_string();
+        let mut schedules = [crate::schedules::OutputSchedule {
+            name: name.clone(),
+            every_seconds: 1.0,
+            next_time: 1.0,
+            last_sampled_time: Some(0.0),
+        }];
+        let mut sampled_steps = BTreeMap::from([(name.clone(), 0)]);
+        let mut artifacts = ArtifactRecorder::in_memory(ExecutionProvenance::default());
+        let accepted = observables_with_demag(vec![[1.0, 2.0, 3.0]]);
+        record_bb_accepted_step_autosave_fields(
+            std::slice::from_ref(&name),
+            &accepted,
+            1,
+            0.0,
+            0.0,
+            &mut sampled_steps,
+            &mut artifacts,
+        )
+        .unwrap();
+        record_terminal_scheduled_fields(
+            &mut schedules,
+            &observables_with_demag(vec![[4.0, 5.0, 6.0]]),
+            1,
+            0.0,
+            0.0,
+            &mut sampled_steps,
+            &mut artifacts,
+        )
+        .unwrap();
+        let (snapshots, count, _) = artifacts.finish();
+        assert_eq!(count, 1);
+        assert_eq!(snapshots[0].step, 1);
+        assert_eq!(snapshots[0].values, vec![1.0, 2.0, 3.0]);
     }
 
     #[test]

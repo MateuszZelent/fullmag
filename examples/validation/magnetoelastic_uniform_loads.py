@@ -1,4 +1,4 @@
-"""Signed stress on a free magnetostrictive cube and uniform acceleration of a split bilayer."""
+"""Magnetoelastic checks for a loaded cube, a split bilayer and a YIG/GGG stack."""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +15,57 @@ if __package__:
 else:
     import magnetoelastic_g1_variational_fd as g1
     from _mechanical_run_evidence import extract_lane_and_receipt
+
+
+def check_multilayer_relaxation_samples(output: Path, steps: int) -> None:
+    """Check the accepted-step clock and both copies of the YIG/GGG fields."""
+    import zarr
+
+    meta = json.loads((output / "metadata.json").read_bytes())
+    proof = meta["execution_provenance"]
+    assert proof["execution_engine"] == "cuda_native_multilayer_convolution"
+    assert proof["resolved_energy_minimizer"] == "projected_gradient_bb"
+    assert proof["lossy_fallback_used"] is False
+    assert meta["accepted_solver_steps"] == steps
+    expected = list(range(steps + 1))
+    with (output / "scalars.csv").open(newline="", encoding="utf-8-sig") as src:
+        csv_steps = [int(row["step"]) for row in csv.DictReader(src)]
+    assert csv_steps == expected, (csv_steps, expected)
+    assert meta["scalar_rows"] == len(expected)
+    assert meta["field_snapshots"] == 3 * len(expected), meta["field_snapshots"]
+
+    state = output / "state.zarr"
+    stage, = (state / "stages").glob("stage_*")
+    samples = [json.loads(line) for line in (state / "continuous/index.jsonl").read_text().splitlines()]
+    assert all(row["coordinate"]["kind"] == "accepted_step" for row in samples)
+    assert [
+        row["coordinate"]["accepted_step"] for row in samples if row["sample_kind"] == "table"
+    ] == expected
+    fields = sorted(
+        (row["coordinate"]["accepted_step"], row["payload_ref"].split("/")[-2])
+        for row in samples if row["sample_kind"] == "field"
+    )
+    assert fields == [(k, q) for k in expected for q in ("eps", "m", "u")]
+    table = zarr.open_array(str(stage / "table"), mode="r")
+    values = dict(zip(table.attrs["quantities"], np.asarray(table[:]).T))
+    np.testing.assert_array_equal(values["step"], expected)
+    assert np.all(values["t"] == 0.0) and np.all(values["e_el"] > 0.0)
+    # Homogeneous clamping, no loads, quadratic elasticity and linear magnetostriction.
+    np.testing.assert_allclose(values["e_mel"], -2 * values["e_el"], rtol=1e-8, atol=0)
+    for name in ("m", "u", "eps"):
+        series = zarr.open_array(str(stage / "fields" / name), mode="r")
+        assert series.shape[0] == len(expected)
+        for k in expected:
+            file = f"step_{k:06d}.json"
+            folders = [output / "fields" / name]
+            if name == "m":
+                folders = [folders[0] / layer for layer in ("layer-yig1", "layer-yig2")]
+            regular = [json.loads((folder / file).read_bytes()) for folder in folders]
+            assert all(item["step"] == k and item["time"] == 0.0 for item in regular)
+            row = np.concatenate([np.asarray(item["values"]).ravel() for item in regular])
+            assert np.isfinite(row).all()
+            np.testing.assert_array_equal(series[k], row)
+        assert np.any(series[0] != series[steps]), name
 
 
 def build_cube(engine: str, device: str, increment: float, *, loaded_step: str | None = None):

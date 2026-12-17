@@ -272,6 +272,15 @@ This prevents a duplicate when regular output and stage autosave request
 the same terminal field. No field transfer is needed on an iteration with
 no field consumer.
 
+For multilayer CUDA PG-BB the scalar table and the fields have separate
+periods in accepted steps. A physical-time output period does not advance
+during minimization. A requested table row at an intermediate accepted step
+must therefore be emitted even if no physical-time deadline or field is due.
+A stage field stored at the final accepted step also satisfies the matching
+regular terminal request. Count it once and use the same values for the
+regular file and the stage array. The magnetic field spans the magnetic
+layers. Displacement and strain cover the whole mechanical stack.
+
 ### 3.2 FEM
 
 FEM backends expose the same public column identifiers. Backend-specific
@@ -632,6 +641,13 @@ kwalifikacji pełnego biegu na urządzeniu.
   field periods. Check the stage index for every accepted step and exactly
   one final sample per field. For a coupled cube with period one, also
   compare the step indices of `m`, `u`, `eps`, `sigma` and the scalar table.
+- Multilayer CUDA PG-BB on a clamped, unloaded YIG/GGG stack. For three
+  updates and period one, require four table rows and twelve field samples
+  (magnetization, displacement and strain). Check both stored copies at
+  every accepted state. For linear elasticity and a coupling linear in
+  displacement, stationarity under a uniform scaling of displacement gives
+  twice the elastic energy plus the magnetoelastic energy equal to zero.
+  This check assumes homogeneous constraints and no external work.
 - v2 route tests for cursor, columns, limit, unit metadata, and scalar
   compatibility.
 - frontend API facade and resource-hook tests proving bounded fetches and no
@@ -716,6 +732,9 @@ kwalifikacji pełnego biegu na urządzeniu.
 | `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `record_relaxation_state` | Emit the initial and accepted states and evaluate the loaded energy window in both CPU drivers. |
 | `crates/fullmag-runner/src/fdm/cpu/elastodynamics_driver.rs` | `execute_coupled_single_grid_fdm_cpu` | Sample the coupled CPU equilibrium at step zero and the accepted iterates. |
 | `crates/fullmag-runner/src/fdm/cpu/native_hpc.rs` | `execute_single_grid` | Sample mechanical and magnetic observables at the same accepted HPC step. |
+| `crates/fullmag-runner/src/fdm/gpu/cuda/multilayer_bb.rs` | `execute_cuda_fdm_multilayer_projected_bb` | Publish a due scalar row and reuse each accepted field at terminal publication. |
+| `examples/validation/magnetoelastic_uniform_loads.py` | `check_multilayer_relaxation_samples` | Verify scalar steps, unique field counts, equilibrium and agreement of regular and stage fields. |
+| `examples/validation/test_task08_fdm_gpu_cuda.py` | `test_multilayer_bb_accepted_samples` | Drive three accepted CUDA minimizer steps on a coupled YIG/GGG stack. |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/direct_minimizer.rs` | `record_accepted_state` | Publish scalar data and due fields only after accepting the CUDA trial. |
 | `crates/fullmag-runner/src/fdm/gpu/cuda/artifacts.rs` | `record_cuda_due_fields` | Share per-field cadence and snapshot deduplication with final publication. |
 | `crates/fullmag-runner/src/artifact_pipeline.rs` | `cuda_direct_minimizers_save_each_due_field_at_the_accepted_step` | Check BB and nonlinear CG stage indices at two field cadences and a shared terminal state. |
