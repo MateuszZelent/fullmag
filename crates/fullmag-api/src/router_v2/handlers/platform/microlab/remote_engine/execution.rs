@@ -12,7 +12,7 @@ fn io_error(error: std::io::Error) -> String {
     format!("Engine artifact I/O failed: {error}")
 }
 
-fn regular_file(path: &Path) -> Result<fs::File, String> {
+pub(super) fn regular_file(path: &Path) -> Result<fs::File, String> {
     for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         if fs::symlink_metadata(ancestor)
             .map_err(io_error)?
@@ -52,7 +52,7 @@ fn file_hash(path: &Path) -> Result<(u64, String), String> {
     Ok((size, format!("{:x}", sha.finalize())))
 }
 
-async fn checked_hash(path: PathBuf) -> Result<(u64, String), String> {
+pub(super) async fn checked_hash(path: PathBuf) -> Result<(u64, String), String> {
     tokio::task::spawn_blocking(move || file_hash(&path))
         .await
         .map_err(|_| "File verification interrupted.".to_string())?
@@ -126,7 +126,7 @@ pub(super) fn stage_directory(entry: &HybridRunEntry, stage: &ResolvedHybridStag
     ))
 }
 
-fn final_magnetization(files: &[PoolOutputFile]) -> Result<&PoolOutputFile, String> {
+pub(super) fn final_magnetization(files: &[PoolOutputFile]) -> Result<&PoolOutputFile, String> {
     // In a multi-stage run, stages/* is only the *intermediate* state.
     files
         .iter()
@@ -138,14 +138,14 @@ fn final_magnetization(files: &[PoolOutputFile]) -> Result<&PoolOutputFile, Stri
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
-struct StateIdentity {
+pub(super) struct StateIdentity {
     schema_version: String,
-    backend: String,
-    layout_sha256: String,
-    sample_count: u64,
+    pub(super) backend: String,
+    pub(super) layout_sha256: String,
+    pub(super) sample_count: u64,
 }
 
-fn state_identity(file: &Path) -> Result<StateIdentity, String> {
+pub(super) fn state_identity(file: &Path) -> Result<StateIdentity, String> {
     // Skip vector values while decoding. A state may be many GiB on disk.
     #[derive(Deserialize)]
     struct Artifact {
@@ -264,8 +264,8 @@ pub(super) async fn local(
     stage: &ResolvedHybridStage,
     directory: &Path,
 ) -> Result<StageExecOutcome, String> {
-    if !entry.canonical_study {
-        return Err("Local engine execution requires an exported study.".into());
+    if !entry.canonical_study || stage.script_source.is_empty() {
+        return Err("Reopen the original study to start a new local segment. No script is restored from a runner checkpoint.".into());
     }
     let previous = handoff(entry, stage).await?;
     let attempt = directory.join(Uuid::new_v4().simple().to_string());
@@ -1263,6 +1263,7 @@ impl HybridEngineCoordinator {
                 let mut inputs = stage.input_files.clone();
                 inputs.extend_from_slice(&shard.input_files);
                 let one = ResolvedHybridStage {
+                    scene: None,
                     stage_index: stage.stage_index,
                     stage_id: shard.shard_id.clone(),
                     label: shard.label.clone(),

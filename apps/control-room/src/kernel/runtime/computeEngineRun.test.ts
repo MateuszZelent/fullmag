@@ -91,6 +91,127 @@ describe("Compute Engine command dispatch", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
+  it("routes a session policy to its attached shared runner without creating a reservation", async () => {
+    const { context, createRun, state, policy: globalPolicy } = fixture();
+    const shared = {
+      ...setStudyRouting(globalPolicy, "pcss", "pcss_runner", [], sessionId),
+      runner_id: "runner-a",
+      pcss_defaults: { ...globalPolicy.pcss_defaults, project_id: 38 },
+    };
+    state.mockResolvedValue({
+      policy: globalPolicy,
+      session_policies: { [sessionId]: shared },
+      auth_preflight: { signed_in: true }, reservations: [], runs: [],
+    });
+
+    expect(await routeStudyCompute(context, input)).toMatchObject({ status: "completed" });
+    expect(createRun).toHaveBeenCalledOnce();
+    expect(createRun.mock.calls[0][1]).toMatchObject({
+      project_id: 38,
+      workspace_project_id: sessionId,
+      expected_policy: shared,
+    });
+    expect(createRun.mock.calls[0][1]).not.toHaveProperty("reservation_id");
+  });
+
+  it("does not route without a selected shared runner or when PCSS stages mix targets", async () => {
+    const { context, createRun, state, policy } = fixture();
+    const shared = setStudyRouting(policy, "pcss", "pcss_runner", [], sessionId);
+    state.mockResolvedValueOnce({
+      policy, session_policies: { [sessionId]: shared }, auth_preflight: { signed_in: true },
+      reservations: [], runs: [],
+    });
+    expect(await routeStudyCompute(context, input)).toMatchObject({ status: "failed" });
+    expect(createRun).not.toHaveBeenCalled();
+
+    const mixed = {
+      ...shared,
+      stage_overrides: { r1: "pcss_runner", t1: "pcss_per_compute" },
+      stage_override_session_id: sessionId,
+      runner_id: "runner-a",
+    };
+    state.mockResolvedValueOnce({
+      policy, session_policies: { [sessionId]: mixed }, auth_preflight: { signed_in: true },
+      reservations: [], runs: [],
+    });
+    expect(await routeStudyCompute(context, input)).toMatchObject({ status: "failed" });
+    expect(createRun).not.toHaveBeenCalled();
+  });
+
+  it("accepts continuation only from a completed run on this session and runner", async () => {
+    const { context, createRun, state, policy } = fixture();
+    const shared = {
+      ...setStudyRouting(policy, "pcss", "pcss_runner", [], sessionId),
+      runner_id: "runner-a",
+      continue_run_id: "previous-a",
+      pcss_defaults: { ...policy.pcss_defaults, project_id: 38 },
+    };
+    const previous = {
+      run_id: "previous-a", status: "completed", workspace_project_id: sessionId,
+      runner_id: "runner-a",
+    };
+    state.mockResolvedValueOnce({
+      policy, session_policies: { [sessionId]: shared }, auth_preflight: { signed_in: true },
+      reservations: [], runs: [{ ...previous, runner_id: "another-runner" }],
+    });
+    expect(await routeStudyCompute(context, input)).toMatchObject({ status: "failed" });
+    expect(createRun).not.toHaveBeenCalled();
+
+    state.mockResolvedValueOnce({
+      policy, session_policies: { [sessionId]: shared }, auth_preflight: { signed_in: true },
+      reservations: [], runs: [previous],
+    });
+    expect(await routeStudyCompute(context, input)).toMatchObject({ status: "completed" });
+    expect(createRun.mock.calls[0][1]).toMatchObject({ expected_policy: shared });
+  });
+
+  it("refuses dispatch while this session is locked to another MicroLab account", async () => {
+    const { context, createRun, state, local } = fixture();
+    state.mockResolvedValueOnce({
+      policy: local,
+      locked_sessions: [sessionId],
+      auth_preflight: { signed_in: true },
+      reservations: [],
+      runs: [],
+    });
+
+    expect(await routeStudyCompute(context, input)).toMatchObject({
+      status: "failed",
+      message: expect.stringContaining("Reconnect that account"),
+    });
+    expect(createRun).not.toHaveBeenCalled();
+  });
+
+  it("requires continuation to start at a shared-runner stage", async () => {
+    const { context, createRun, state, policy } = fixture();
+    const shared = {
+      ...setStudyRouting(policy, "hybrid", "pcss_runner", [
+        { stage_id: "r1", label: "Relax", stage_kind: "relax", enabled: true, grouped: false },
+        { stage_id: "t1", label: "Run", stage_kind: "run", enabled: true, grouped: false },
+      ], sessionId, new Set(["r1"])),
+      runner_id: "runner-a",
+      continue_run_id: "previous-a",
+      pcss_defaults: { ...policy.pcss_defaults, project_id: 38 },
+    };
+    const previous = {
+      run_id: "previous-a", status: "completed", workspace_project_id: sessionId,
+      runner_id: "runner-a",
+    };
+    state.mockResolvedValueOnce({
+      policy,
+      session_policies: { [sessionId]: shared },
+      auth_preflight: { signed_in: true },
+      reservations: [],
+      runs: [previous],
+    });
+
+    expect(await routeStudyCompute(context, input)).toMatchObject({
+      status: "failed",
+      message: expect.stringContaining("first study stage"),
+    });
+    expect(createRun).not.toHaveBeenCalled();
+  });
+
   it("does not nest remote sessions, contact a disabled module, or redirect local studies", async () => {
     const { context, createRun, state, local } = fixture();
     auth.enabled = false;
@@ -145,6 +266,23 @@ describe("Compute Engine command dispatch", () => {
     const tooSmall = { ...lease, num_cpus: p.num_cpus - 1 };
     expect(eligibleReservations(policy, [mismatch, tooSmall], sessionId)).toEqual([]);
     expect(eligibleReservations(policy, [other, lease], sessionId)).toEqual([lease]);
+  });
+
+  it("reuses A's unconfirmed request after B submitted to the same runner", async () => {
+    const { context, createRun, state, policy } = fixture();
+    const runner = { ...policy, default_target: "pcss_runner", runner_id: "runner",
+      stage_kind_routes: { relax: "pcss_runner", run: "pcss_runner" } };
+    state.mockResolvedValue({
+      policy, auth_preflight: { signed_in: true }, reservations: [], runs: [],
+      session_policies: { [sessionId]: runner, "session-b": { ...runner, stage_override_session_id: "session-b" } },
+    });
+    createRun.mockRejectedValueOnce(new Error("lost reply"));
+    expect(await routeStudyCompute(context, input)).toMatchObject({ status: "failed" });
+    expect(await routeStudyCompute(context, { ...input, sessionId: "session-b" })).toMatchObject({ status: "completed" });
+    expect(await routeStudyCompute(context, input)).toMatchObject({ status: "completed" });
+    const [a, b, retry] = createRun.mock.calls.map(([, request]) => request.current_study.request_id);
+    expect(b).not.toBe(a);
+    expect(retry).toBe(a);
   });
 
   it("reconciles an unknown submission without changing the request ID", async () => {

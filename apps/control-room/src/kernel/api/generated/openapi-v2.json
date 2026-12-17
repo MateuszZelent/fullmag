@@ -31619,6 +31619,172 @@
         ],
         "type": "object"
       },
+      "MicroLabRemoteEngineReadPolicy": {
+        "properties": {
+          "continue_run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "default_target": {
+            "enum": [
+              "local",
+              "pcss_reserved",
+              "pcss_per_compute",
+              "pcss_runner"
+            ],
+            "type": "string"
+          },
+          "local_lane": {
+            "enum": [
+              "auto",
+              "fdm_cpu",
+              "fdm_gpu",
+              "fem_cpu",
+              "fem_gpu"
+            ],
+            "type": "string"
+          },
+          "pcss_defaults": {
+            "properties": {
+              "failure_policy": {
+                "enum": [
+                  "continue_independent",
+                  "stop_on_first_error"
+                ],
+                "type": "string"
+              },
+              "idle_auto_release_minutes": {
+                "maximum": 10080,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "memory_gb": {
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "non_blocking_per_compute": {
+                "type": "boolean"
+              },
+              "num_cpus": {
+                "maximum": 128,
+                "minimum": 4,
+                "type": "integer"
+              },
+              "output_directory": {
+                "type": "string"
+              },
+              "partition": {
+                "enum": [
+                  "proxima",
+                  "proxima-cpu",
+                  "standard"
+                ],
+                "type": "string"
+              },
+              "per_compute_time_limit": {
+                "type": "string"
+              },
+              "pool_max_workers": {
+                "maximum": 32,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "project_id": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "requested_device": {
+                "enum": [
+                  "auto",
+                  "gpu",
+                  "cpu"
+                ],
+                "type": "string"
+              },
+              "reserved_duration_minutes": {
+                "maximum": 10080,
+                "minimum": 30,
+                "type": "integer"
+              },
+              "share_reservation_across_projects": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "partition",
+              "requested_device",
+              "num_cpus",
+              "memory_gb",
+              "reserved_duration_minutes",
+              "idle_auto_release_minutes",
+              "pool_max_workers",
+              "per_compute_time_limit",
+              "failure_policy",
+              "share_reservation_across_projects",
+              "non_blocking_per_compute"
+            ],
+            "type": "object"
+          },
+          "runner_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "stage_kind_routes": {
+            "additionalProperties": {
+              "enum": [
+                "local",
+                "pcss_reserved",
+                "pcss_per_compute",
+                "pcss_runner"
+              ],
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "stage_override_session_id": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "stage_overrides": {
+            "additionalProperties": {
+              "enum": [
+                "local",
+                "pcss_reserved",
+                "pcss_per_compute",
+                "pcss_runner"
+              ],
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "transfer_mode": {
+            "enum": [
+              "smart_sync",
+              "full_mirror",
+              "metadata_only"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "default_target",
+          "local_lane",
+          "transfer_mode",
+          "stage_kind_routes",
+          "stage_overrides",
+          "pcss_defaults"
+        ],
+        "type": "object"
+      },
+      "MicroLabRunnerPartition": {
+        "enum": [
+          "proxima",
+          "proxima-cpu",
+          "standard"
+        ],
+        "type": "string"
+      },
       "ModeCompositionDatasetPatch": {
         "properties": {
           "artifact_revision": {
@@ -42672,6 +42838,605 @@
           "requested_device",
           "resolved_device",
           "selection_reason"
+        ],
+        "type": "object"
+      },
+      "RunnerAction": {
+        "enum": [
+          "resume",
+          "release"
+        ],
+        "type": "string"
+      },
+      "RunnerBinding": {
+        "properties": {
+          "binding_id": {
+            "type": "string"
+          },
+          "client_instance_id": {
+            "type": "string"
+          },
+          "document_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding_id",
+          "client_instance_id",
+          "session_id",
+          "document_id"
+        ],
+        "type": "object"
+      },
+      "RunnerConfiguration": {
+        "properties": {
+          "idle_seconds": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_gb": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "num_cpus": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partition": {
+            "$ref": "#/components/schemas/MicroLabRunnerPartition"
+          },
+          "time_limit": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "partition",
+          "num_cpus",
+          "memory_gb",
+          "time_limit",
+          "idle_seconds"
+        ],
+        "type": "object"
+      },
+      "RunnerControl": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/RunnerAction"
+          },
+          "request_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "action"
+        ],
+        "type": "object"
+      },
+      "RunnerControlReceipt": {
+        "properties": {
+          "runner_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "task_id": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "runner_id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "RunnerDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/RunnerSummary"
+          },
+          {
+            "properties": {
+              "bindings": {
+                "items": {
+                  "$ref": "#/components/schemas/RunnerBinding"
+                },
+                "type": "array"
+              },
+              "next_offset": {
+                "format": "int64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "steps": {
+                "items": {
+                  "$ref": "#/components/schemas/RunnerStep"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "bindings",
+              "steps"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RunnerList": {
+        "properties": {
+          "before": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunnerSummary"
+            },
+            "type": "array"
+          },
+          "protocol": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "protocol",
+          "items"
+        ],
+        "type": "object"
+      },
+      "RunnerLog": {
+        "properties": {
+          "diagnostic": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runner_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "slurm_job_id": {
+            "type": "string"
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "task_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "runner_id",
+          "task_id",
+          "slurm_job_id",
+          "stdout",
+          "stderr",
+          "truncated",
+          "diagnostic"
+        ],
+        "type": "object"
+      },
+      "RunnerReadiness": {
+        "properties": {
+          "can_reserve": {
+            "type": "boolean"
+          },
+          "existing_runner_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lanes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "partition": {
+            "$ref": "#/components/schemas/MicroLabRunnerPartition"
+          },
+          "project_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "protocol": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "protocol",
+          "project_id",
+          "partition",
+          "can_reserve",
+          "reasons",
+          "lanes"
+        ],
+        "type": "object"
+      },
+      "RunnerReceipt": {
+        "properties": {
+          "runner_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "task_id": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runner_id",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "RunnerReserve": {
+        "additionalProperties": false,
+        "properties": {
+          "idle_seconds": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_gb": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "num_cpus": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partition": {
+            "$ref": "#/components/schemas/MicroLabRunnerPartition"
+          },
+          "project_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "request_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "time_limit": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "project_id",
+          "partition",
+          "name",
+          "num_cpus",
+          "memory_gb",
+          "time_limit",
+          "idle_seconds"
+        ],
+        "type": "object"
+      },
+      "RunnerStep": {
+        "properties": {
+          "binding_id": {
+            "type": "string"
+          },
+          "cleanup_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_instance_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "delivery": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "document_id": {
+            "type": "string"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "manifest_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overdue": {
+            "type": "boolean"
+          },
+          "position": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ready_seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "version": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "execution_id",
+          "run_id",
+          "step_id",
+          "revision",
+          "binding_id",
+          "state",
+          "version",
+          "created_at",
+          "session_id",
+          "document_id",
+          "client_instance_id",
+          "overdue"
+        ],
+        "type": "object"
+      },
+      "RunnerSummary": {
+        "properties": {
+          "accepting": {
+            "type": "boolean"
+          },
+          "active_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "busy": {
+            "type": "boolean"
+          },
+          "cluster": {
+            "type": "string"
+          },
+          "configuration": {
+            "$ref": "#/components/schemas/RunnerConfiguration"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "heartbeat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idle_since": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lanes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pending_deliveries": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "queued_at": {
+            "type": "string"
+          },
+          "ready_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "release": {
+            "type": "string"
+          },
+          "remaining_seconds": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "runner_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "server_time": {
+            "type": "string"
+          },
+          "sif_sha256": {
+            "type": "string"
+          },
+          "slurm_job_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "staging_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string"
+          },
+          "submitted_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "task_status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runner_id",
+          "task_id",
+          "project_id",
+          "profile",
+          "cluster",
+          "configuration",
+          "release",
+          "sif_sha256",
+          "lanes",
+          "state",
+          "task_status",
+          "accepting",
+          "queued_at",
+          "server_time",
+          "name",
+          "busy",
+          "ready_count",
+          "staging_count",
+          "pending_deliveries"
         ],
         "type": "object"
       },
@@ -71904,7 +72669,8 @@
                           "enum": [
                             "local",
                             "pcss_reserved",
-                            "pcss_per_compute"
+                            "pcss_per_compute",
+                            "pcss_runner"
                           ],
                           "type": "string"
                         }
@@ -72020,7 +72786,8 @@
                             "enum": [
                               "local",
                               "pcss_reserved",
-                              "pcss_per_compute"
+                              "pcss_per_compute",
+                              "pcss_runner"
                             ],
                             "type": "string"
                           },
@@ -72144,11 +72911,16 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "continue_run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
                   "default_target": {
                     "enum": [
                       "local",
                       "pcss_reserved",
-                      "pcss_per_compute"
+                      "pcss_per_compute",
+                      "pcss_runner"
                     ],
                     "type": "string"
                   },
@@ -72245,12 +73017,17 @@
                     ],
                     "type": "object"
                   },
+                  "runner_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
                   "stage_kind_routes": {
                     "additionalProperties": {
                       "enum": [
                         "local",
                         "pcss_reserved",
-                        "pcss_per_compute"
+                        "pcss_per_compute",
+                        "pcss_runner"
                       ],
                       "type": "string"
                     },
@@ -72265,7 +73042,8 @@
                       "enum": [
                         "local",
                         "pcss_reserved",
-                        "pcss_per_compute"
+                        "pcss_per_compute",
+                        "pcss_runner"
                       ],
                       "type": "string"
                     },
@@ -72955,6 +73733,10 @@
                       "format": "uuid",
                       "type": "string"
                     },
+                    "runner_id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
                     "stages": {
                       "items": {
                         "properties": {
@@ -73008,7 +73790,8 @@
                             "enum": [
                               "local",
                               "pcss_reserved",
-                              "pcss_per_compute"
+                              "pcss_per_compute",
+                              "pcss_runner"
                             ],
                             "type": "string"
                           },
@@ -73313,152 +74096,14 @@
                     "canonical_python_snippet": {
                       "type": "string"
                     },
-                    "policy": {
-                      "properties": {
-                        "default_target": {
-                          "enum": [
-                            "local",
-                            "pcss_reserved",
-                            "pcss_per_compute"
-                          ],
-                          "type": "string"
-                        },
-                        "local_lane": {
-                          "enum": [
-                            "auto",
-                            "fdm_cpu",
-                            "fdm_gpu",
-                            "fem_cpu",
-                            "fem_gpu"
-                          ],
-                          "type": "string"
-                        },
-                        "pcss_defaults": {
-                          "properties": {
-                            "failure_policy": {
-                              "enum": [
-                                "continue_independent",
-                                "stop_on_first_error"
-                              ],
-                              "type": "string"
-                            },
-                            "idle_auto_release_minutes": {
-                              "maximum": 10080,
-                              "minimum": 0,
-                              "type": "integer"
-                            },
-                            "memory_gb": {
-                              "maximum": 1024,
-                              "minimum": 1,
-                              "type": "integer"
-                            },
-                            "non_blocking_per_compute": {
-                              "type": "boolean"
-                            },
-                            "num_cpus": {
-                              "maximum": 128,
-                              "minimum": 4,
-                              "type": "integer"
-                            },
-                            "output_directory": {
-                              "type": "string"
-                            },
-                            "partition": {
-                              "enum": [
-                                "proxima",
-                                "proxima-cpu",
-                                "standard"
-                              ],
-                              "type": "string"
-                            },
-                            "per_compute_time_limit": {
-                              "type": "string"
-                            },
-                            "pool_max_workers": {
-                              "maximum": 32,
-                              "minimum": 1,
-                              "type": "integer"
-                            },
-                            "project_id": {
-                              "minimum": 1,
-                              "type": "integer"
-                            },
-                            "requested_device": {
-                              "enum": [
-                                "auto",
-                                "gpu",
-                                "cpu"
-                              ],
-                              "type": "string"
-                            },
-                            "reserved_duration_minutes": {
-                              "maximum": 10080,
-                              "minimum": 30,
-                              "type": "integer"
-                            },
-                            "share_reservation_across_projects": {
-                              "type": "boolean"
-                            }
-                          },
-                          "required": [
-                            "partition",
-                            "requested_device",
-                            "num_cpus",
-                            "memory_gb",
-                            "reserved_duration_minutes",
-                            "idle_auto_release_minutes",
-                            "pool_max_workers",
-                            "per_compute_time_limit",
-                            "failure_policy",
-                            "share_reservation_across_projects",
-                            "non_blocking_per_compute"
-                          ],
-                          "type": "object"
-                        },
-                        "stage_kind_routes": {
-                          "additionalProperties": {
-                            "enum": [
-                              "local",
-                              "pcss_reserved",
-                              "pcss_per_compute"
-                            ],
-                            "type": "string"
-                          },
-                          "type": "object"
-                        },
-                        "stage_override_session_id": {
-                          "maxLength": 128,
-                          "type": "string"
-                        },
-                        "stage_overrides": {
-                          "additionalProperties": {
-                            "enum": [
-                              "local",
-                              "pcss_reserved",
-                              "pcss_per_compute"
-                            ],
-                            "type": "string"
-                          },
-                          "type": "object"
-                        },
-                        "transfer_mode": {
-                          "enum": [
-                            "smart_sync",
-                            "full_mirror",
-                            "metadata_only"
-                          ],
-                          "type": "string"
-                        }
+                    "locked_sessions": {
+                      "items": {
+                        "type": "string"
                       },
-                      "required": [
-                        "default_target",
-                        "local_lane",
-                        "transfer_mode",
-                        "stage_kind_routes",
-                        "stage_overrides",
-                        "pcss_defaults"
-                      ],
-                      "type": "object"
+                      "type": "array"
+                    },
+                    "policy": {
+                      "$ref": "#/components/schemas/MicroLabRemoteEngineReadPolicy"
                     },
                     "reservations": {
                       "items": {
@@ -73599,6 +74244,18 @@
                             "format": "int64",
                             "type": "integer"
                           },
+                          "current_stage_status": {
+                            "enum": [
+                              "pending",
+                              "provisioning",
+                              "syncing",
+                              "running",
+                              "completed",
+                              "failed",
+                              "cancelled"
+                            ],
+                            "type": "string"
+                          },
                           "ended_at_ms": {
                             "format": "int64",
                             "type": "integer"
@@ -73620,6 +74277,10 @@
                             "type": "string"
                           },
                           "run_id": {
+                            "format": "uuid",
+                            "type": "string"
+                          },
+                          "runner_id": {
                             "format": "uuid",
                             "type": "string"
                           },
@@ -73671,6 +74332,13 @@
                     },
                     "schema_version": {
                       "type": "string"
+                    },
+                    "session_policies": {
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/MicroLabRemoteEngineReadPolicy"
+                      },
+                      "description": "Effective routing policies keyed by local live session for the current MicroLab account.",
+                      "type": "object"
                     }
                   },
                   "required": [
@@ -73719,6 +74387,387 @@
           }
         },
         "summary": "Get current Remote Engine stage routing policy, active PCSS reservations, hybrid run ledger, SHA-256 cache stats, and canonical Python snippet",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/runners": {
+      "get": {
+        "operationId": "platform_get_platform_microlab_runners",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerList"
+                }
+              }
+            },
+            "description": "Account runners in descending task order"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "platform"
+        ]
+      },
+      "post": {
+        "operationId": "platform_post_platform_microlab_runners",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunnerReserve"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerReceipt"
+                }
+              }
+            },
+            "description": "Allocation identity for this idempotent request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/runners/readiness": {
+      "get": {
+        "operationId": "platform_get_platform_microlab_runners_readiness",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "partition",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/MicroLabRunnerPartition"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerReadiness"
+                }
+              }
+            },
+            "description": "Availability and qualified solver lanes"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/runners/{runner_id}": {
+      "get": {
+        "operationId": "platform_get_platform_microlab_runners_runner_id",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "runner_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerDetail"
+                }
+              }
+            },
+            "description": "Bound sessions, FIFO queue and step history"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/runners/{runner_id}/control": {
+      "post": {
+        "operationId": "platform_post_platform_microlab_runners_runner_id_control",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "runner_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunnerControl"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerControlReceipt"
+                }
+              }
+            },
+            "description": "Resume a held allocation or drain after accepted work"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v2/platform/microlab/runners/{runner_id}/log": {
+      "get": {
+        "operationId": "platform_get_platform_microlab_runners_runner_id_log",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-fullmag-microlab-session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "runner_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "slurm_job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerLog"
+                }
+              }
+            },
+            "description": "Redacted Slurm output for a pinned allocation"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
         "tags": [
           "platform"
         ]

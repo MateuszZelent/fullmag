@@ -19,6 +19,46 @@ describe("MicroLab through the Fullmag API", () => {
     microLabModule.setEnabled(false);
   });
 
+  it("uses only the local runner resources and preserves the reservation identity on retry", async () => {
+    const headers = { "x-api-contract-version": "1.0.0" };
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json({ protocol: 2, items: [], before: null }, { headers }));
+    const api = new ControlRoomApi({ baseUrl: "http://localhost:3217", fetchImpl });
+    const runner = api.microLab.runners;
+    const id = "39b30bd5-d2c4-4628-921c-2e452572f1d8";
+    const body = {
+      request_id: "ed10d774-ad1d-4497-9c29-e4d3c81e7cd1", name: "CPU runner",
+      project_id: 42, partition: "standard" as const, num_cpus: 5, memory_gb: 24,
+      time_limit: "00:30:00", idle_seconds: 900,
+    };
+    await runner.list(handle);
+    await runner.readiness(handle, 42, "standard");
+    await runner.reserve(handle, body);
+    await runner.reserve(handle, body);
+    await runner.detail(handle, id);
+    await runner.log(handle, id, "9001");
+    await runner.control(handle, id, { action: "release", request_id: crypto.randomUUID() });
+    const calls = fetchImpl.mock.calls;
+    expect(calls.map(([url, opts]) => [opts?.method, new URL(String(url)).pathname])).toEqual([
+      ["GET", "/v2/platform/microlab/runners"],
+      ["GET", "/v2/platform/microlab/runners/readiness"],
+      ["POST", "/v2/platform/microlab/runners"],
+      ["POST", "/v2/platform/microlab/runners"],
+      ["GET", `/v2/platform/microlab/runners/${id}`],
+      ["GET", `/v2/platform/microlab/runners/${id}/log`],
+      ["POST", `/v2/platform/microlab/runners/${id}/control`],
+    ]);
+    for (const [url, opts] of calls) {
+      expect(new URL(String(url)).origin).toBe("http://localhost:3217");
+      expect(String(url)).not.toContain(handle);
+      expect(new Headers(opts?.headers).get("x-fullmag-microlab-session")).toBe(handle);
+    }
+    for (const index of [2, 3]) expect(await new Response(calls[index][1]?.body).json()).toEqual(body);
+    microLabModule.setEnabled(false);
+    await expect(runner.reserve(handle, body)).rejects.toMatchObject({ status: 403 });
+    expect(fetchImpl).toHaveBeenCalledTimes(7);
+  });
+
   it("blocks MicroLab operations when disabled while allowing local session cleanup", async () => {
     microLabModule.setEnabled(false);
     const fetchImpl = vi.fn(async () =>

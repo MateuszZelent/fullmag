@@ -1453,6 +1453,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/platform/microlab/runners": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["platform_get_platform_microlab_runners"];
+        put?: never;
+        post: operations["platform_post_platform_microlab_runners"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/runners/readiness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["platform_get_platform_microlab_runners_readiness"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/runners/{runner_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["platform_get_platform_microlab_runners_runner_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/runners/{runner_id}/control": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["platform_post_platform_microlab_runners_runner_id_control"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/platform/microlab/runners/{runner_id}/log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["platform_get_platform_microlab_runners_runner_id_log"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/platform/microlab/session": {
         parameters: {
             query?: never;
@@ -19757,6 +19837,45 @@ export interface components {
             /** Format: double */
             tip_monopole_Am: number;
         };
+        MicroLabRemoteEngineReadPolicy: {
+            /** Format: uuid */
+            continue_run_id?: string;
+            /** @enum {string} */
+            default_target: "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
+            /** @enum {string} */
+            local_lane: "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
+            pcss_defaults: {
+                /** @enum {string} */
+                failure_policy: "continue_independent" | "stop_on_first_error";
+                idle_auto_release_minutes: number;
+                memory_gb: number;
+                non_blocking_per_compute: boolean;
+                num_cpus: number;
+                output_directory?: string;
+                /** @enum {string} */
+                partition: "proxima" | "proxima-cpu" | "standard";
+                per_compute_time_limit: string;
+                pool_max_workers: number;
+                project_id?: number;
+                /** @enum {string} */
+                requested_device: "auto" | "gpu" | "cpu";
+                reserved_duration_minutes: number;
+                share_reservation_across_projects: boolean;
+            };
+            /** Format: uuid */
+            runner_id?: string;
+            stage_kind_routes: {
+                [key: string]: "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
+            };
+            stage_override_session_id?: string;
+            stage_overrides: {
+                [key: string]: "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
+            };
+            /** @enum {string} */
+            transfer_mode: "smart_sync" | "full_mirror" | "metadata_only";
+        };
+        /** @enum {string} */
+        MicroLabRunnerPartition: "proxima" | "proxima-cpu" | "standard";
         ModeCompositionDatasetPatch: {
             artifact_revision: string;
             run_id: string;
@@ -22794,6 +22913,159 @@ export interface components {
             stage_index: number;
             stage_label: string;
             started_at: string;
+        };
+        /** @enum {string} */
+        RunnerAction: "resume" | "release";
+        RunnerBinding: {
+            binding_id: string;
+            client_instance_id: string;
+            document_id: string;
+            session_id: string;
+        };
+        RunnerConfiguration: {
+            /** Format: int32 */
+            idle_seconds: number;
+            /** Format: int32 */
+            memory_gb: number;
+            /** Format: int32 */
+            num_cpus: number;
+            partition: components["schemas"]["MicroLabRunnerPartition"];
+            time_limit: string;
+        };
+        RunnerControl: {
+            action: components["schemas"]["RunnerAction"];
+            /** Format: uuid */
+            request_id: string;
+        };
+        RunnerControlReceipt: {
+            /** Format: uuid */
+            runner_id: string;
+            state: string;
+            /** Format: int64 */
+            task_id?: number | null;
+        };
+        RunnerDetail: components["schemas"]["RunnerSummary"] & {
+            bindings: components["schemas"]["RunnerBinding"][];
+            /** Format: int64 */
+            next_offset?: number | null;
+            steps: components["schemas"]["RunnerStep"][];
+        };
+        RunnerList: {
+            /** Format: int64 */
+            before?: number | null;
+            items: components["schemas"]["RunnerSummary"][];
+            /** Format: int32 */
+            protocol: number;
+        };
+        RunnerLog: {
+            diagnostic: string;
+            reason?: string | null;
+            /** Format: uuid */
+            runner_id: string;
+            slurm_job_id: string;
+            stderr: string;
+            stdout: string;
+            /** Format: int64 */
+            task_id: number;
+            truncated: boolean;
+        };
+        RunnerReadiness: {
+            can_reserve: boolean;
+            existing_runner_id?: string | null;
+            lanes: string[];
+            partition: components["schemas"]["MicroLabRunnerPartition"];
+            /** Format: int64 */
+            project_id: number;
+            /** Format: int32 */
+            protocol: number;
+            reasons: string[];
+        };
+        RunnerReceipt: {
+            /** Format: uuid */
+            runner_id: string;
+            /** Format: int64 */
+            task_id: number;
+        };
+        RunnerReserve: {
+            /** Format: int32 */
+            idle_seconds: number;
+            /** Format: int32 */
+            memory_gb: number;
+            name: string;
+            /** Format: int32 */
+            num_cpus: number;
+            partition: components["schemas"]["MicroLabRunnerPartition"];
+            /** Format: int64 */
+            project_id: number;
+            /** Format: uuid */
+            request_id: string;
+            time_limit: string;
+        };
+        RunnerStep: {
+            binding_id: string;
+            cleanup_error?: string | null;
+            client_instance_id: string;
+            created_at: string;
+            delivery?: string | null;
+            delivery_id?: string | null;
+            document_id: string;
+            execution_id: string;
+            finished_at?: string | null;
+            input_sha256?: string | null;
+            manifest_sha256?: string | null;
+            overdue: boolean;
+            /** Format: int64 */
+            position?: number | null;
+            /** Format: int64 */
+            ready_seq?: number | null;
+            reason?: string | null;
+            /** Format: int64 */
+            revision: number;
+            run_id: string;
+            session_id: string;
+            started_at?: string | null;
+            state: string;
+            step_id: string;
+            /** Format: int64 */
+            version: number;
+        };
+        RunnerSummary: {
+            accepting: boolean;
+            active_execution_id?: string | null;
+            busy: boolean;
+            cluster: string;
+            configuration: components["schemas"]["RunnerConfiguration"];
+            ended_at?: string | null;
+            expires_at?: string | null;
+            heartbeat?: string | null;
+            idle_since?: string | null;
+            lanes: string[];
+            name: string;
+            /** Format: int32 */
+            pending_deliveries: number;
+            profile: string;
+            /** Format: int64 */
+            project_id: number;
+            queued_at: string;
+            /** Format: int32 */
+            ready_count: number;
+            reason?: string | null;
+            release: string;
+            /** Format: int64 */
+            remaining_seconds?: number | null;
+            /** Format: uuid */
+            runner_id: string;
+            server_time: string;
+            sif_sha256: string;
+            slurm_job_id?: string | null;
+            /** Format: int32 */
+            staging_count: number;
+            started_at?: string | null;
+            state: string;
+            submitted_at?: string | null;
+            /** Format: int64 */
+            task_id: number;
+            task_status: string;
         };
         RuntimeAuthoredInitialStateSource: {
             /** @enum {string} */
@@ -33519,7 +33791,7 @@ export interface operations {
                         stage_kind: string;
                         sweep_points?: number;
                         /** @enum {string} */
-                        target_override?: "local" | "pcss_reserved" | "pcss_per_compute";
+                        target_override?: "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
                     }[];
                     workspace_project_id?: string;
                 };
@@ -33554,7 +33826,7 @@ export interface operations {
                             requested_device: string;
                             resolved_lane_label: string;
                             /** @enum {string} */
-                            resolved_target: "local" | "pcss_reserved" | "pcss_per_compute";
+                            resolved_target: "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
                             /** @enum {string} */
                             source: "stage_override" | "stage_kind_policy" | "default_policy";
                             stage_id: string;
@@ -33603,8 +33875,10 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    /** Format: uuid */
+                    continue_run_id?: string;
                     /** @enum {string} */
-                    default_target: "local" | "pcss_reserved" | "pcss_per_compute";
+                    default_target: "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
                     /** @enum {string} */
                     local_lane: "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
                     pcss_defaults: {
@@ -33625,12 +33899,14 @@ export interface operations {
                         reserved_duration_minutes: number;
                         share_reservation_across_projects: boolean;
                     };
+                    /** Format: uuid */
+                    runner_id?: string;
                     stage_kind_routes: {
-                        [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
+                        [key: string]: "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
                     };
                     stage_override_session_id?: string;
                     stage_overrides: {
-                        [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
+                        [key: string]: "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
                     };
                     /** @enum {string} */
                     transfer_mode: "smart_sync" | "full_mirror";
@@ -33934,6 +34210,8 @@ export interface operations {
                         reservation_id?: string;
                         /** Format: uuid */
                         run_id: string;
+                        /** Format: uuid */
+                        runner_id?: string;
                         stages: {
                             cache_hits: number;
                             checkpoint_path?: string;
@@ -33952,7 +34230,7 @@ export interface operations {
                             planned_workers: number;
                             resolved_execution?: unknown;
                             /** @enum {string} */
-                            resolved_target: "local" | "pcss_reserved" | "pcss_per_compute";
+                            resolved_target: "local" | "pcss_reserved" | "pcss_per_compute" | "pcss_runner";
                             stage_id: string;
                             stage_index: number;
                             stage_kind: string;
@@ -34083,39 +34361,8 @@ export interface operations {
                             total_bytes: number;
                         };
                         canonical_python_snippet: string;
-                        policy: {
-                            /** @enum {string} */
-                            default_target: "local" | "pcss_reserved" | "pcss_per_compute";
-                            /** @enum {string} */
-                            local_lane: "auto" | "fdm_cpu" | "fdm_gpu" | "fem_cpu" | "fem_gpu";
-                            pcss_defaults: {
-                                /** @enum {string} */
-                                failure_policy: "continue_independent" | "stop_on_first_error";
-                                idle_auto_release_minutes: number;
-                                memory_gb: number;
-                                non_blocking_per_compute: boolean;
-                                num_cpus: number;
-                                output_directory?: string;
-                                /** @enum {string} */
-                                partition: "proxima" | "proxima-cpu" | "standard";
-                                per_compute_time_limit: string;
-                                pool_max_workers: number;
-                                project_id?: number;
-                                /** @enum {string} */
-                                requested_device: "auto" | "gpu" | "cpu";
-                                reserved_duration_minutes: number;
-                                share_reservation_across_projects: boolean;
-                            };
-                            stage_kind_routes: {
-                                [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
-                            };
-                            stage_override_session_id?: string;
-                            stage_overrides: {
-                                [key: string]: "local" | "pcss_reserved" | "pcss_per_compute";
-                            };
-                            /** @enum {string} */
-                            transfer_mode: "smart_sync" | "full_mirror" | "metadata_only";
-                        };
+                        locked_sessions?: string[];
+                        policy: components["schemas"]["MicroLabRemoteEngineReadPolicy"];
                         reservations: {
                             attached_workspace_project_id?: string;
                             cached_assets_count: number;
@@ -34157,6 +34404,8 @@ export interface operations {
                             completed_stages: number;
                             /** Format: int64 */
                             created_at_ms: number;
+                            /** @enum {string} */
+                            current_stage_status?: "pending" | "provisioning" | "syncing" | "running" | "completed" | "failed" | "cancelled";
                             /** Format: int64 */
                             ended_at_ms?: number;
                             failed_stages: number;
@@ -34166,6 +34415,8 @@ export interface operations {
                             recovery?: "resume_or_stop" | "confirm_stop";
                             /** Format: uuid */
                             run_id: string;
+                            /** Format: uuid */
+                            runner_id?: string;
                             /** @enum {string} */
                             status: "planned" | "running" | "cancelling" | "completed" | "failed" | "cancelled";
                             total_stages: number;
@@ -34176,6 +34427,10 @@ export interface operations {
                             workspace_project_id?: string;
                         }[];
                         schema_version: string;
+                        /** @description Effective routing policies keyed by local live session for the current MicroLab account. */
+                        session_policies?: {
+                            [key: string]: components["schemas"]["MicroLabRemoteEngineReadPolicy"];
+                        };
                     };
                 };
             };
@@ -34193,6 +34448,227 @@ export interface operations {
             /** @description Local deployment required */
             403: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_runners: {
+        parameters: {
+            query?: {
+                before?: number;
+            };
+            header: {
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Account runners in descending task order */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerList"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_runners: {
+        parameters: {
+            query?: never;
+            header: {
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunnerReserve"];
+            };
+        };
+        responses: {
+            /** @description Allocation identity for this idempotent request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerReceipt"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_runners_readiness: {
+        parameters: {
+            query: {
+                project_id: number;
+                partition: components["schemas"]["MicroLabRunnerPartition"];
+            };
+            header: {
+                "x-fullmag-microlab-session": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Availability and qualified solver lanes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerReadiness"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_runners_runner_id: {
+        parameters: {
+            query?: {
+                offset?: number;
+            };
+            header: {
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                runner_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bound sessions, FIFO queue and step history */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerDetail"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_post_platform_microlab_runners_runner_id_control: {
+        parameters: {
+            query?: never;
+            header: {
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                runner_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunnerControl"];
+            };
+        };
+        responses: {
+            /** @description Resume a held allocation or drain after accepted work */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerControlReceipt"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    platform_get_platform_microlab_runners_runner_id_log: {
+        parameters: {
+            query: {
+                slurm_job_id: string;
+            };
+            header: {
+                "x-fullmag-microlab-session": string;
+            };
+            path: {
+                runner_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Redacted Slurm output for a pinned allocation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerLog"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
                     [name: string]: unknown;
                 };
                 content: {

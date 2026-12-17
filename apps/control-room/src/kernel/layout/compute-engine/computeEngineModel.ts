@@ -9,6 +9,7 @@ import type {
   RemoteEnginePolicy,
   StageFamilyId,
 } from "@/kernel/api/apiTypes";
+import type { RunnerConfiguration } from "@/kernel/api/microLabRunners";
 
 export interface ReservedDurationPreset {
   readonly minutes: number;
@@ -279,12 +280,62 @@ export function extractStudyDagStages(scene: unknown): readonly StudyDagStageIte
   return extracted;
 }
 
+/** Informative preflight. The coordinator rechecks the frozen study and the image pin. */
+export function runnerStudyProblem(
+  scene: unknown,
+  runner: { configuration: Pick<RunnerConfiguration, "partition">; lanes: readonly string[] },
+): string | null {
+  const root = record(scene);
+  const study = record(root.study ?? record(root.scene).study ?? root);
+  const method = study.requested_backend;
+  const precision = study.requested_precision;
+  const requested = study.requested_device;
+  const device = runner.configuration.partition === "proxima" ? "gpu" : "cpu";
+  if ((requested === "cpu" || requested === "gpu") && device !== requested) {
+    return `This study requires ${requested.toUpperCase()}. Choose a ${requested.toUpperCase()} runner or update the study device.`;
+  }
+  if (typeof method === "string" && typeof precision === "string" && !runner.lanes.includes(`${method}:${precision}`)) {
+    return `This runner does not support ${method.toUpperCase()} at ${precision} precision. Choose a compatible runner or change the study settings.`;
+  }
+  if (study.requested_mode != null && study.requested_mode !== "strict") {
+    return "Shared runners require strict execution mode.";
+  }
+  if (extractStudyDagStages(scene).some(stage => stage.grouped || !["relax", "run"].includes(stage.stage_kind))) {
+    return "Shared runners support a sequence of Relax and Run stages without groups.";
+  }
+  return null;
+}
+
 export type ComputeMode = "local" | "pcss" | "hybrid";
 export type RemoteTarget = Exclude<EngineTarget, "local">;
 
+function withoutSharedRunner(policy: RemoteEnginePolicy): RemoteEnginePolicy {
+  const next = { ...policy };
+  delete next.runner_id;
+  delete next.continue_run_id;
+  return next;
+}
+
+function localSessionPolicy(policy: RemoteEnginePolicy): RemoteEnginePolicy {
+  const stage_kind_routes: Record<string, EngineTarget> = Object.fromEntries(
+    Object.keys(policy.stage_kind_routes).map(kind => [kind, "local" as const]),
+  );
+  return {
+    ...withoutSharedRunner(policy),
+    default_target: "local",
+    stage_kind_routes,
+    stage_override_session_id: undefined,
+    stage_overrides: {},
+  };
+}
+
 export function forSession(policy: RemoteEnginePolicy, sessionId?: string): RemoteEnginePolicy {
-  if (!policy.stage_override_session_id || policy.stage_override_session_id === sessionId) return policy;
-  return { ...policy, stage_override_session_id: undefined, stage_overrides: {} };
+  const sessionScoped = Boolean(policy.stage_override_session_id);
+  if (sessionScoped && policy.stage_override_session_id !== sessionId) return localSessionPolicy(policy);
+  if ((policy.runner_id || policy.continue_run_id) && !policy.stage_override_session_id) {
+    return localSessionPolicy(policy);
+  }
+  return policy;
 }
 
 export function studyTargets(policy: RemoteEnginePolicy, stages: readonly StudyDagStageItem[]): EngineTarget[] {
@@ -311,18 +362,22 @@ export function setStudyRouting(
   localStages?: ReadonlySet<string>,
 ): RemoteEnginePolicy {
   const target = mode === "pcss" ? remote : "local";
+  const usesSharedRunner = mode !== "local" && remote === "pcss_runner";
   const hybrid = mode === "hybrid";
   const local = localStages ?? new Set(stages.slice(0, 1).map((s) => s.stage_id));
-  return {
+  const next: RemoteEnginePolicy = {
     ...policy,
     default_target: target,
     stage_kind_routes: Object.fromEntries(Object.keys(policy.stage_kind_routes).map((kind) => [kind, target])),
-    stage_override_session_id: hybrid ? sessionId : undefined,
+    // Every workspace write is scoped. The backend uses this identity to
+    // attach or detach the shared runner for this one study only.
+    stage_override_session_id: sessionId,
     stage_overrides: hybrid ? Object.fromEntries(
       stages.map((s) => [s.stage_id, local.has(s.stage_id) ? "local" : remote]),
     ) : {},
     transfer_mode: "full_mirror",
   };
+  return usesSharedRunner ? next : withoutSharedRunner(next);
 }
 
 export function resolveEffectiveTarget(
@@ -400,6 +455,8 @@ export function formatEngineTargetShort(target: EngineTarget): string {
       return "PCSS Reserved";
     case "pcss_per_compute":
       return "PCSS Queue";
+    case "pcss_runner":
+      return "Shared PCSS runner";
   }
 }
 
@@ -418,6 +475,7 @@ export function summarizeActiveComputeChip(
   const targets = [...Object.values(policy.stage_kind_routes), ...Object.values(policy.stage_overrides)];
   const remoteCount = targets.filter((t) => t !== "local").length;
   const localCount = targets.filter((t) => t === "local").length;
+  const usesSharedRunner = targets.includes("pcss_runner");
   if (remoteCount === 0) {
     return {
       label: `Local · ${formatLocalLaneLabel(policy.local_lane)}`,
@@ -429,12 +487,14 @@ export function summarizeActiveComputeChip(
   }
   if (localCount > 0) {
     return {
-      label: activeReservationLabel ? `Hybrid · ${activeReservationLabel}` : "Hybrid · PCSS",
+      label: activeReservationLabel ? `Hybrid · ${activeReservationLabel}`
+        : usesSharedRunner ? "Hybrid · Shared runner" : "Hybrid · PCSS",
       tone: "hybrid",
     };
   }
   return {
-    label: activeReservationLabel ? `PCSS · ${activeReservationLabel}` : "PCSS Queue",
+    label: activeReservationLabel ? `PCSS · ${activeReservationLabel}`
+      : usesSharedRunner ? "PCSS · Shared runner" : "PCSS Queue",
     tone: "remote",
   };
 }

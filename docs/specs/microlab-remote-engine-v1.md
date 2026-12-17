@@ -36,6 +36,61 @@ Przy `auto` manifest zachowuje preferencję i faktyczne urządzenie.
 |---|---|---|
 | **On demand** | Po Compute, gdy wykonanie dochodzi do części zdalnej | Po odbiorze i potwierdzeniu wyników Fullmag zwalnia przydział. |
 | **Keep reserved** | Po **Apply & reserve** | Użytkownik może zwolnić rezerwację, ustawić limit bezczynności lub poczekać na limit Slurma. |
+| **Shared runner** | Po **Reserve runner** w HOME. Wybór w symulacji używa tego samego przydziału. | Ręczne **Drain & release**, limit bezczynności lub czasu zadania. |
+
+### Jeden runner dla kilku lokalnych sesji
+
+1. Wejdź w **HOME → MicroLab → Shared runners**. Wyszukaj projekt z dostępnym
+   scratch, wybierz partycję, zasoby, czas i limit bezczynności. Naciśnij
+   **Check availability**. Przy pierwszym odczycie obrazu MicroLab sprawdza
+   jego sumę SHA-256. Fullmag odświeża wtedy dostępność co 10 sekund przez
+   maksymalnie 15 minut. Zmiana projektu lub partycji przerywa sprawdzanie
+   dla poprzedniego wyboru. Po komunikacie **Ready to reserve** naciśnij
+   **Reserve runner**. Kolejka MicroLaba przyjmie jedno zgłoszenie. Identyfikator Slurma pojawi się
+   po wysłaniu zadania na klaster. Po utracie odpowiedzi ponów zapisane
+   zgłoszenie z tym samym UUID.
+2. Otwórz lokalną symulację A. W **Simulation → Compute Engine** wybierz
+   **PCSS → Shared runner** i odpowiedni przydział. **Apply** przypisze go
+   tylko do A. Powtórz wybór w symulacji B. Obie sesje mają osobne identyfikatory
+   i własne katalogi wyników.
+3. Uruchom **Compute** w A i B. Gdy węzeł liczy A, gotowe wejście B czeka
+   w kolejce tego samego przydziału. W HOME wybierz **Queue & details**.
+   Pozycja dotyczy gotowych obliczeń. Osobno widać przygotowanie wejść
+   i wyniki oczekujące na odbiór.
+4. Wróć do A. Następne obliczenie domyślnie startuje z bieżącego modelu.
+   Aby kontynuować poprzednie obliczenie, wybierz jego wynik w
+   **Continue from a previous result**, zatwierdź i naciśnij **Compute**.
+   Wybór obowiązuje dla jednego zgłoszenia. Fullmag sprawdza właściciela,
+   sesję, runnera i sumę SHA-256 końcowej magnetyzacji. Wynik B nie pojawi
+   się jako punkt startowy A.
+5. **Stop** dotyczy obliczenia tej sesji. Zmiana na **Local** i **Apply**
+   odłącza sesję. Zamknięcie okna klienta zachowuje przydział. Aby zakończyć
+   pracę na węźle, wybierz w HOME **Drain & release** lub poczekaj na limit.
+
+Limit czasu oznacza maksymalną długość przydziału. Domyślna wartość
+**Release when idle (seconds)** to 1800, czyli 30 minut bezczynności.
+Wartość 0 wyłącza wcześniejsze zwolnienie z powodu bezczynności.
+Po wymuszonym zakończeniu zadania przez Slurm limit nie przedłuża przydziału.
+
+Link do HOME może zawierać ustawienia sprzętowe, np.
+`/home/microlab#shared-runner?partition=proxima&cpus=24&memory=128&hours=72`.
+Fullmag sprawdza je względem katalogu partycji i zakresów formularza.
+Projekt, dostęp do konta i limit bezczynności pozostają pod kontrolą użytkownika.
+Otwarcie takiego linku nie wysyła rezerwacji.
+
+Wymagany jest lokalny backend linuksowy (również Docker w WSL) i MicroLab
+z obsługą protokołu runnera v2. Dostępne metody i precyzje zależą od
+kwalifikacji obrazu wskazanego przez MicroLab. Sama obecność partycji w
+katalogu nie wystarcza do rezerwacji. Gdy usługa runnerów jest wyłączona,
+Fullmag pokazuje przyczynę i nie zamawia zastępczego zadania.
+
+W trybie **Hybrid** pierwszy odcinek kontynuacji musi trafić na wybrany
+runner. Etapy zdalne korzystają z jednego przydziału. Wejście stanowi
+utrwalony, samodzielny opis sceny w trybie `strict`, z liniowym przebiegiem
+etapów, do 2 MiB. Runner nie przyjmuje dowolnych skryptów użytkownika
+ani odwołań do plików lokalnych. Limit przesyłanej magnetyzacji to 128 MiB.
+
+### Przydziały na żądanie i indywidualne rezerwacje
 
 Rezerwacja trwa od 30 minut do 7 dni. Licznik bezczynności pomija wykonywane
 obliczenie. Wartość 0 wyłącza ten licznik. Przyłączenie wymaga zgodności
@@ -133,6 +188,19 @@ Węzły konfiguracji, wejścia i wyjścia oraz zmiany urządzenia (`set_field`, 
 
 ## 4. Przechowywanie i zwalnianie danych
 
+### Odbiór wyników wspólnego runnera
+
+W osobnym katalogu `hybrid-<run_id>` Fullmag zapisuje dziennik
+`.fullmag-runner.json` z opisem wejścia i identyfikatorami żądania.
+Token i uchwyt logowania nie trafiają do dziennika. Po przerwaniu odbioru
+**Resume** wraca do tej samej próby z uwierzytelnionym kontem właściciela.
+Klient sprawdza sumy części, sumy plików oraz kompletność katalogu.
+Weryfikuje tożsamość obliczenia, urządzenie i magnetyzację. Publikuje
+wyniki w nowym katalogu bez nadpisywania zawartości. Dopiero wtedy
+potwierdza odbiór MicroLabowi, który może posprzątać dane tej próby.
+
+### Odbiór z bramy indywidualnego przydziału
+
 Weryfikacja projektu i działający scratch są wymagane. MicroLab tworzy
 pod scratch projektu osobny katalog
 `fullmag_temp/tasks/<task_id>/<attempt_id>.<slurm_job_id>/`.
@@ -176,7 +244,27 @@ takiego transferu po wygaśnięciu przydziału nie jest dostępne.
 
 ## 5. Zasoby API v2
 
-Wspólny prefiks to `/v2/platform/microlab/remote-engine`.
+Panel HOME używa lokalnego prefiksu `/v2/platform/microlab/runners`.
+
+| Metoda i ścieżka | Zastosowanie |
+|---|---|
+| `GET` | Przydziały zalogowanego użytkownika. |
+| `GET /readiness` | Sprawdzenie projektu, partycji i istniejącego przydziału. |
+| `POST` | Rezerwacja z UUID żądania. |
+| `GET /{runner_id}` | Sesje, licznik pracy i kolejka z podziałem na strony. |
+| `GET /{runner_id}/log` | Log skojarzonego zadania Slurm. |
+| `POST /{runner_id}/control` | Wznowienie wstrzymanego zgłoszenia lub zwolnienie węzła. |
+
+Ustawienia i wykonania mają prefiks `/v2/platform/microlab/remote-engine`.
+Tryb `pcss_runner` zapisuje w polityce `runner_id` oraz opcjonalne
+`continue_run_id`. Odpowiedź `/state` rozdziela polityki według identyfikatora
+sesji w `session_policies`. Po zmianie konta klient nie może użyć powiązania
+poprzedniego użytkownika. Wspólne konto Slurm nie identyfikuje użytkownika
+MicroLaba. Kontrolę właściciela po stronie usługi uzupełniają kontrole
+tożsamości przydziału, sesji i próby podczas wysyłania i odbierania danych.
+Ograniczenia tego rozwiązania wynikają m.in. z praw procesów działających
+na PCSS pod tym samym identyfikatorem systemowym. Użytkownicy mający
+bezpośredni dostęp do wspólnego konta muszą być zaufani.
 
 | Metoda i ścieżka | Zastosowanie |
 |---|---|

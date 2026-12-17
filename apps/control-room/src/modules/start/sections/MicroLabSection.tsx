@@ -35,6 +35,8 @@ import type {
 import { microLabModule, useMicroLabEnabled } from "@/kernel/remote/microLabModule";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import type { MicroLabQueue, MicroLabQueueSnapshot } from "@/kernel/resources/microLabQueue";
+import { isRunnerActive } from "@/kernel/api/microLabRunners";
+import { useMicroLabRunners } from "@/kernel/resources/useMicroLabRunners";
 import {
   useMicroLabWorkspace,
   type MicroLabClient,
@@ -65,6 +67,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
 
 import { MicroLabAuthCard } from "./MicroLabAuthCard";
+import { MicroLabRunnerPanel } from "./MicroLabRunnerPanel";
 import { activity, formatRelativeAge, type Workload } from "./microLabActivity";
 import { MicroLabJobs, useCopyFolder } from "./MicroLabJobs";
 import { MicroLabLaunchForm, type MicroLabLaunchDraft } from "./MicroLabLaunchForm";
@@ -84,7 +87,7 @@ interface MicroLabProps {
   readonly onSettings: () => void;
 }
 
-type HubTabId = "all" | "sessions" | "headless" | "history";
+type HubTabId = "all" | "sessions" | "headless" | "runners" | "history";
 
 function formatExpiryCountdown(expiresAtMs: number, fallbackLabel: string, nowMs = Date.now()): {
   readonly label: string;
@@ -199,6 +202,7 @@ function SignedInOrOnboarding({ client, onSettings }: MicroLabProps) {
   return (
     <ComputeHub
       account={account}
+      client={client}
       clearInspectTarget={clearInspectTarget}
       connectionHealth={connectionHealth}
       controlPool={controlPool}
@@ -229,6 +233,7 @@ function SignedInOrOnboarding({ client, onSettings }: MicroLabProps) {
 
 interface ComputeHubProps {
   readonly account: NonNullable<ReturnType<typeof useMicroLabWorkspace>["account"]>;
+  readonly client: MicroLabClient;
   readonly pending: ReturnType<typeof useMicroLabWorkspace>["pending"];
   readonly workspace?: MicroLabWorkspaceResource;
   readonly error: string | null;
@@ -259,6 +264,7 @@ interface ComputeHubProps {
 
 function ComputeHub({
   account,
+  client,
   pending,
   workspace,
   error,
@@ -283,16 +289,21 @@ function ComputeHub({
   onSettings,
   queue,
 }: ComputeHubProps) {
+  const runnerState = useMicroLabRunners(client, true, account.user_id);
   const queueSnapshot: MicroLabQueueSnapshot = useSyncExternalStore(
     queue.subscribe,
     queue.snapshot,
     queue.snapshot,
   );
   const { catalog, status, copying, waiting, transfers, activeConnections } = queueSnapshot;
+  const runnerCatalogKey = `${catalog?.projects.map(project => project.id).join(",") ?? "loading"}:${catalog?.partitions?.join(",") ?? "loading"}`;
   const { all, active, history, summary } = activity(workspace, catalog);
   const { canCopy, pick } = useCopyFolder(queue);
+  const openRunnerCount = runnerState.items.filter(isRunnerActive).length;
 
-  const [activeTab, setActiveTab] = useState<HubTabId>("all");
+  const [activeTab, setActiveTab] = useState<HubTabId>(() =>
+    typeof window !== "undefined" && window.location.hash.startsWith("#shared-runner?") ? "runners" : "all",
+  );
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [selectedShard, setSelectedShard] = useState<MicroLabSelectedPoolShard | null>(null);
   const [inspectorTab, setInspectorTab] = useState<MicroLabInspectTab | undefined>(undefined);
@@ -368,18 +379,32 @@ function ComputeHub({
   function handleTabChange(value: string) {
     const next = value as HubTabId;
     const el = tabStageRef.current as (HTMLDivElement & {
-      startViewTransition?: (cb: () => void) => unknown;
+      startViewTransition?: (cb: () => void) => Pick<ViewTransition, "ready">;
     }) | null;
     const reducedMotion =
       typeof window !== "undefined" &&
       Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
     if (el && typeof el.startViewTransition === "function" && !reducedMotion) {
-      el.startViewTransition(() => {
-        flushSync(() => setActiveTab(next));
+      const transition = el.startViewTransition(() => {
+        flushSync(() => {
+          setActiveTab(next);
+          if (next === "runners") {
+            setSelectedKey(null);
+            setSelectedShard(null);
+          }
+        });
+      });
+      // A newer transition can supersede this one before its first frame.
+      void transition.ready.catch((error: unknown) => {
+        if (!(error instanceof DOMException && error.name === "AbortError")) throw error;
       });
       return;
     }
     setActiveTab(next);
+    if (next === "runners") {
+      setSelectedKey(null);
+      setSelectedShard(null);
+    }
   }
 
   function openLauncher(mode: LauncherSheetMode, draft: MicroLabLaunchDraft | null = null) {
@@ -500,6 +525,16 @@ function ComputeHub({
         headlessWorkloads.length || (workspace && workspace.tasks_available ? 0 : "–"),
       empty:
         workspace && workspace.tasks_available ? "No active Fullmag tasks." : null,
+    },
+    {
+      id: "runners",
+      label: "Shared runners",
+      icon: Server,
+      jobs: [],
+      countLabel: runnerState.updatedAtMs == null
+        ? runnerState.error ? "!" : "…"
+        : openRunnerCount,
+      empty: null,
     },
     {
       id: "history",
@@ -750,6 +785,9 @@ function ComputeHub({
                         : pools;
                 return (
                   <TabsContent key={id} value={id}>
+                    {id === "runners" ? (
+                      <MicroLabRunnerPanel accountId={account.user_id} catalog={catalog ?? null} key={`${account.user_id}:${runnerCatalogKey}`} runners={runnerState} />
+                    ) : (
                     <div className="fm-ml-view">
                       {visiblePools.length > 0 && (
                         <MicroLabPoolMonitor
@@ -793,6 +831,7 @@ function ComputeHub({
                         waiting={waiting}
                       />
                     </div>
+                    )}
                   </TabsContent>
                 );
               })}

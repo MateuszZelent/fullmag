@@ -20,7 +20,8 @@ interface StudyInput {
 }
 
 const launches = new WeakMap<object, Map<string, Promise<CommandResult | null>>>();
-const lastIntents = new WeakMap<object, { key: string; id: string }>();
+type Submission = { key: string; id: string };
+const lastIntents = new WeakMap<object, Map<string, Submission>>();
 
 export function canRouteStudy(context: Pick<CommandContext, "runtimeContext">): boolean {
   const snapshot = context.runtimeContext?.getSnapshot();
@@ -66,13 +67,16 @@ export async function routeStudyCompute(
       const state = await api.state(handle ?? undefined, context.signal);
       if (stale()) return { status: "cancelled" };
       updateStoreEntry(api, { state, handle });
+      if (state.locked_sessions?.includes(sessionId)) {
+        return settings("This session is attached to a shared runner under another or signed-out MicroLab account. Reconnect that account in HOME → Settings before computing.");
+      }
       if (state.runs.some(run => run.workspace_project_id === sessionId && run.recovery)) {
         return settings("Resume or stop the previous PCSS task before starting a new run.");
       }
       if (state.runs.some(run => run.workspace_project_id === sessionId && isEngineRunActive(run.status))) {
         return settings("This study is already running. Follow its progress in Compute Engine.");
       }
-      const policy = forSession(state.policy, sessionId);
+      const policy = state.session_policies?.[sessionId] ?? forSession(state.policy, sessionId);
       const allLocal = [policy.default_target, ...Object.values(policy.stage_kind_routes),
         ...Object.values(policy.stage_overrides)].every(t => t === "local");
       if (allLocal) return null;
@@ -86,10 +90,31 @@ export async function routeStudyCompute(
       const targets = studyTargets(policy, stages);
       if (!targets.length) return settings("Load the current study before computing on PCSS.");
       if (targets.every(target => target === "local")) return null;
+      const remoteTargets = new Set(targets.filter(target => target !== "local"));
+      if (remoteTargets.has("pcss_runner") && remoteTargets.size !== 1) {
+        return settings("A study using a shared runner must route all PCSS stages through that runner.");
+      }
       if (!handle || !state.auth_preflight.signed_in) return settings("Sign in to MicroLab before computing on PCSS.");
       const projectId = policy.pcss_defaults.project_id;
       if (!projectId) return settings("Choose a MicroLab project in Compute Engine.");
       let reservationId: string | undefined;
+      if (remoteTargets.has("pcss_runner") && !policy.runner_id) {
+        return settings("Choose an active shared runner in Compute Engine before computing.");
+      }
+      const continuation = policy.continue_run_id;
+      if (continuation) {
+        if (!policy.runner_id || !remoteTargets.has("pcss_runner")) {
+          return settings("Select a shared runner before continuing a previous result.");
+        }
+        if (targets[0] !== "pcss_runner") {
+          return settings("A previous result can be continued only when the first study stage uses the shared runner.");
+        }
+        const previous = state.runs.find(run => run.run_id === continuation);
+        if (!previous || previous.status !== "completed" ||
+            previous.workspace_project_id !== sessionId || previous.runner_id !== policy.runner_id) {
+          return settings("The selected result is no longer available for this study and runner.");
+        }
+      }
       if (targets.includes("pcss_reserved")) {
         const leases = eligibleReservations(policy, state.reservations, sessionId);
         if (leases.length !== 1) return settings(leases.length
@@ -99,19 +124,22 @@ export async function routeStudyCompute(
       }
 
       const key = JSON.stringify([handle, sessionId, revision, policy, reservationId]);
-      const pending = lastIntents.get(api);
+      // A lost response in A must keep the original id even while B uses the same runner.
+      const intents = lastIntents.get(api) ?? new Map<string, Submission>();
+      const pending = intents.get(sessionId);
       const requestId = pending?.key === key && !state.runs.some(r => r.run_id === pending.id)
         ? pending.id : crypto.randomUUID();
-      lastIntents.set(api, { key, id: requestId });
+      intents.set(sessionId, { key, id: requestId });
+      lastIntents.set(api, intents);
       const detail = await api.createRun(handle, {
         name: "Study · revision " + revision,
         project_id: projectId,
         workspace_project_id: sessionId,
-        reservation_id: reservationId,
+        ...(reservationId ? { reservation_id: reservationId } : {}),
         current_study: { session_id: sessionId, scene_revision: revision, request_id: requestId },
-        expected_policy: state.policy,
+        expected_policy: policy,
       }, context.signal);
-      if (lastIntents.get(api)?.id === requestId) lastIntents.delete(api);
+      if (intents.get(sessionId)?.id === requestId) intents.delete(sessionId);
       if (stale()) return { status: "cancelled" };
       publishEngineRun(api, handle, state, detail);
       return { status: "completed", message: "Study submitted. Follow progress in Compute Engine." };

@@ -8,9 +8,13 @@ import {
   FALLBACK_STAGE_CATALOG,
 } from "./computeEngineModel";
 import { ComputeEngineDialog } from "./ComputeEngineDialog";
+import type { RunnerSummary } from "@/kernel/api/microLabRunners";
 
 let measurementId = "two";
+let activeSessionId: string | null = "session-1";
 const mockRemoteEngine = vi.fn();
+const mockRunners = vi.fn();
+const mockRunnerRefresh = vi.fn();
 const mockQueue = vi.fn().mockResolvedValue({ operation: "catalog", projects: [] });
 const mockKernel = {
   api: {
@@ -39,12 +43,24 @@ vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
 }));
 
 vi.mock("@/kernel/resources/useSessionStatus", () => ({
-  useSessionResourceIdentity: () => ({ sessionId: "session-1" }),
+  useSessionResourceIdentity: () => activeSessionId ? ({ sessionId: activeSessionId }) : null,
 }));
 
 vi.mock("@/kernel/resources/useRemoteEngine", () => ({
   useRemoteEngine: () => mockRemoteEngine(),
 }));
+
+vi.mock("@/kernel/resources/useMicroLabRunners", () => ({
+  useMicroLabRunners: (...args: unknown[]) => mockRunners(...args),
+}));
+
+vi.mock("./ComputeActivity", async () => {
+  const actual = await vi.importActual<typeof import("./ComputeActivity")>("./ComputeActivity");
+  return {
+    ...actual,
+    ComputeActivity: ({ run }: { run: { name: string } }) => <div>{run.name}</div>,
+  };
+});
 
 describe("ComputeEngineDialog", () => {
   let root: Root | null = null;
@@ -52,6 +68,7 @@ describe("ComputeEngineDialog", () => {
 
   afterEach(async () => {
     measurementId = "two";
+    activeSessionId = "session-1";
     if (root) {
       await act(async () => {
         root?.unmount();
@@ -64,18 +81,47 @@ describe("ComputeEngineDialog", () => {
   });
 
   const close = vi.fn();
+  const navigateHome = vi.fn();
   async function mountDialog() {
     close.mockClear();
+    navigateHome.mockClear();
     mockQueue.mockClear();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
-      root?.render(<ComputeEngineDialog open={true} onOpenChange={close} />);
+      root?.render(<ComputeEngineDialog open={true} onOpenChange={close}
+        onNavigateToHomeSection={navigateHome} />);
     });
   }
 
-  function setup() {
+  function makeRunner(overrides: Partial<RunnerSummary> = {}): RunnerSummary {
+    return {
+      runner_id: "runner-a", task_id: 48, slurm_job_id: "9865", project_id: 8,
+      profile: "fullmag", cluster: "pcss",
+      configuration: { partition: "standard", num_cpus: 8, memory_gb: 32,
+        time_limit: "01:00:00", idle_seconds: 900 },
+      release: "fullmag-test", sif_sha256: "abc", lanes: ["fdm:double"],
+      state: "running", task_status: "RUNNING", accepting: true, reason: null,
+      submitted_at: "2026-12-17T12:00:00Z", queued_at: "2026-12-17T11:59:00Z",
+      started_at: "2026-12-17T12:00:00Z", ended_at: null,
+      server_time: "2026-12-17T12:01:00Z", heartbeat: "2026-12-17T12:01:00Z",
+      idle_since: null, expires_at: "2026-12-17T13:00:00Z", name: "My shared runner",
+      remaining_seconds: 3540, busy: true, ready_count: 0, staging_count: 0,
+      pending_deliveries: 2, active_execution_id: "execution-a", ...overrides,
+    };
+  }
+
+  function setup({ runners = [], runs = [], locked_sessions = [], runnerUpdatedAtMs = 1000, sessionPolicies = {} }: {
+    runners?: RunnerSummary[];
+    runs?: Record<string, unknown>[];
+    locked_sessions?: string[];
+    runnerUpdatedAtMs?: number | null;
+    sessionPolicies?: Record<string, ReturnType<typeof createDefaultRemoteEnginePolicy>>;
+  } = {}) {
+    mockRunners.mockReturnValue({ items: runners, details: {}, logs: {}, readiness: null,
+      loading: false, submitting: false, updatedAtMs: runnerUpdatedAtMs, error: null, refresh: mockRunnerRefresh,
+      loadDetail: vi.fn(), loadLog: vi.fn(), checkReadiness: vi.fn(), reserve: vi.fn(), control: vi.fn() });
     const policy = createDefaultRemoteEnginePolicy(FALLBACK_STAGE_CATALOG);
     const updatePolicy = vi.fn().mockResolvedValue({});
     const createReservation = vi.fn().mockResolvedValue({ task_id: 1 });
@@ -84,8 +130,8 @@ describe("ComputeEngineDialog", () => {
       partitions: ["proxima", "standard", "proxima-cpu"], projects: [{ id: 8, name: "Ångström" }] });
     mockRemoteEngine.mockReturnValue({
       microLabEnabled: true, sessionHandle: "session-handle", signedIn: true,
-      reservations: [], runs: [], updatePolicy, policy, createReservation,
-      state: { policy, auth_preflight: { signed_in: true } },
+      reservations: [], runs, updatePolicy, policy, createReservation,
+      state: { policy, session_policies: sessionPolicies, locked_sessions, auth_preflight: { signed_in: true }, runs },
     });
     return { policy, updatePolicy, createReservation };
   }
@@ -124,6 +170,16 @@ describe("ComputeEngineDialog", () => {
     await act(async () => button("Cancel").click());
     await act(async () => button("Discard changes").click());
     expect(close).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps Local as the launch route even when a shared runner is already available", async () => {
+    const { updatePolicy, createReservation } = setup({ runners: [makeRunner()] });
+    await mountDialog();
+
+    expect(radio("local").checked).toBe(true);
+    expect(updatePolicy).not.toHaveBeenCalled();
+    expect(createReservation).not.toHaveBeenCalled();
+    expect(mockRunners).toHaveBeenCalledWith(mockKernel.api.microLab, true);
   });
 
   it("blocks an older MicroLab before a reservation but keeps Local usable", async () => {
@@ -274,5 +330,161 @@ describe("ComputeEngineDialog", () => {
     expect(updatePolicy).toHaveBeenCalledWith(expect.objectContaining({
       pcss_defaults: { ...policy.pcss_defaults, project_id: 8 },
     }));
+  });
+
+  it("attaches an existing shared runner for this session without reserving another node", async () => {
+    const runner = makeRunner();
+    const { updatePolicy, createReservation } = setup({ runners: [runner] });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+
+    const sharedTarget = [...document.querySelectorAll<HTMLLabelElement>(".fm-ce__toggle label")]
+      .find(label => label.textContent?.includes("Shared runner"))?.querySelector("input");
+    expect(sharedTarget).toBeDefined();
+    await act(async () => sharedTarget?.click());
+    const runnerSelect = document.querySelector<HTMLSelectElement>('select[name="shared-runner"]')!;
+    await act(async () => {
+      runnerSelect.value = runner.runner_id;
+      runnerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(document.body.textContent).toContain("Processing queued work");
+    expect(document.body.textContent).toContain("0 waiting");
+    expect(document.body.textContent).toContain("2 results to collect");
+    expect(button("Apply").disabled).toBe(false);
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).toHaveBeenCalledWith(expect.objectContaining({
+      stage_override_session_id: "session-1",
+      default_target: "pcss_runner",
+      runner_id: "runner-a",
+      pcss_defaults: expect.objectContaining({
+        project_id: 8, partition: "standard", requested_device: "cpu",
+        num_cpus: 8, memory_gb: 32, per_compute_time_limit: "01:00:00",
+      }),
+    }));
+    expect(createReservation).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledWith(false);
+  });
+
+  it("scopes a Local choice to this session while another session keeps its shared runner", async () => {
+    const policy = createDefaultRemoteEnginePolicy(FALLBACK_STAGE_CATALOG);
+    const runnerRoutes = Object.fromEntries(Object.keys(policy.stage_kind_routes).map(kind => [kind, "pcss_runner"]));
+    const firstSessionPolicy = {
+      ...policy,
+      default_target: "pcss_runner" as const,
+      stage_kind_routes: runnerRoutes,
+      stage_override_session_id: "session-1",
+      runner_id: "runner-a",
+      pcss_defaults: { ...policy.pcss_defaults, project_id: 8 },
+    };
+    const otherSessionPolicy = {
+      ...firstSessionPolicy,
+      stage_override_session_id: "session-2",
+      runner_id: "runner-b",
+    };
+    const otherSessionSnapshot = structuredClone(otherSessionPolicy);
+    const { updatePolicy, createReservation } = setup({ sessionPolicies: {
+      "session-1": firstSessionPolicy,
+      "session-2": otherSessionPolicy,
+    } });
+    await mountDialog();
+
+    expect(radio("pcss").checked).toBe(true);
+    await act(async () => radio("local").click());
+    expect(button("Apply").disabled).toBe(false);
+    await act(async () => button("Apply").click());
+
+    expect(updatePolicy).toHaveBeenCalledWith(expect.objectContaining({
+      default_target: "local",
+      stage_override_session_id: "session-1",
+      stage_overrides: {},
+      stage_kind_routes: expect.objectContaining({ run: "local", relax: "local" }),
+    }));
+    const savedPolicy = updatePolicy.mock.calls[0][0];
+    expect(savedPolicy).not.toHaveProperty("runner_id");
+    expect(savedPolicy).not.toHaveProperty("continue_run_id");
+    expect(otherSessionPolicy).toEqual(otherSessionSnapshot);
+    expect(createReservation).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledWith(false);
+  });
+
+  it("does not show an empty runner state before the first runner list completes", async () => {
+    setup({ runnerUpdatedAtMs: null });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    const sharedTarget = [...document.querySelectorAll<HTMLLabelElement>(".fm-ce__toggle label")]
+      .find(label => label.textContent?.includes("Shared runner"))?.querySelector("input");
+    await act(async () => sharedTarget?.click());
+
+    expect(document.body.textContent).toContain("Loading active shared runners");
+    expect(document.body.textContent).not.toContain("No available shared runner");
+  });
+
+  it("requires a live Fullmag session before attaching a shared runner", async () => {
+    const runner = makeRunner();
+    const { updatePolicy, createReservation } = setup({ runners: [runner] });
+    activeSessionId = null;
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    const sharedTarget = [...document.querySelectorAll<HTMLLabelElement>(".fm-ce__toggle label")]
+      .find(label => label.textContent?.includes("Shared runner"))?.querySelector("input");
+    await act(async () => sharedTarget?.click());
+    const runnerSelect = document.querySelector<HTMLSelectElement>('select[name="shared-runner"]')!;
+    await act(async () => {
+      runnerSelect.value = runner.runner_id;
+      runnerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(document.body.textContent).toContain("Open a Fullmag session before attaching a shared runner");
+    expect(button("Apply").disabled).toBe(true);
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).not.toHaveBeenCalled();
+    expect(createReservation).not.toHaveBeenCalled();
+  });
+
+  it("offers continuation only for a completed run on this session and selected runner", async () => {
+    const runs = [
+      { run_id: "same-session", name: "Same session", status: "completed", workspace_project_id: "session-1", runner_id: "runner-a", updated_at_ms: 10 },
+      { run_id: "other-session", name: "Other session", status: "completed", workspace_project_id: "session-2", runner_id: "runner-a", updated_at_ms: 20 },
+      { run_id: "other-runner", name: "Other runner", status: "completed", workspace_project_id: "session-1", runner_id: "runner-b", updated_at_ms: 30 },
+    ];
+    const { updatePolicy } = setup({ runners: [makeRunner()], runs });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    const sharedTarget = [...document.querySelectorAll<HTMLLabelElement>(".fm-ce__toggle label")]
+      .find(label => label.textContent?.includes("Shared runner"))?.querySelector("input");
+    await act(async () => sharedTarget?.click());
+    const runnerSelect = document.querySelector<HTMLSelectElement>('select[name="shared-runner"]')!;
+    await act(async () => {
+      runnerSelect.value = "runner-a";
+      runnerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const continuation = document.querySelector<HTMLSelectElement>(".fm-ce__continuation select")!;
+    expect([...continuation.options].map(option => option.value)).toEqual(["", "same-session"]);
+    await act(async () => {
+      continuation.value = "same-session";
+      continuation.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).toHaveBeenCalledWith(expect.objectContaining({
+      continue_run_id: "same-session",
+      runner_id: "runner-a",
+      stage_override_session_id: "session-1",
+    }));
+  });
+
+  it("blocks routing and directs a locked session back to MicroLab settings", async () => {
+    setup({ locked_sessions: ["session-1"] });
+    await mountDialog();
+    expect(document.body.textContent).toContain("belongs to another or signed-out account");
+    expect(radio("local").matches(":disabled")).toBe(true);
+    const routingGroup = radio("local").closest("fieldset");
+    const reasonId = routingGroup?.getAttribute("aria-describedby");
+    expect(reasonId).toBeTruthy();
+    expect(document.getElementById(reasonId!)?.textContent).toContain("belongs to another or signed-out account");
+    expect(button("Apply").disabled).toBe(true);
+    await act(async () => button("Open settings").click());
+    expect(navigateHome).toHaveBeenCalledWith("settings");
   });
 });

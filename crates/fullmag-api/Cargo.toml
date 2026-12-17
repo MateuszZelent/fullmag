@@ -118,7 +118,7 @@ tiny-skia = "0.11"
 fontdue = "0.9"
 utoipa = { version = "5", features = ["axum_extras", "chrono"] }
 utoipa-swagger-ui = { version = "8", features = ["axum"], optional = true }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 tempfile = "3"
 flate2 = "1"
 hdf5 = { version = "0.8", optional = true }
