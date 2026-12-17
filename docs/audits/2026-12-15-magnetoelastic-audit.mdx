@@ -2,12 +2,14 @@
 
 Stan wejściowy z 15 grudnia 2026 r. obejmuje commit `b2ff3839a2522ba3a1b2bde164db0c31e5aaa46d` z czystego `master`. Numery wierszy w diagnozie odnoszą się do tej wersji. Wyniki po zmianach podano osobno na końcu. Ten dokument jest wewnętrznym raportem. Wspólną definicję modelu zawiera [nota 0700](../physics/0700-shared-magnetoelastic-semantics.md).
 
-**Aktualizacja z 16 grudnia 2026 r.** Punkty 15.5–15.7 korygują
-wcześniejszą ocenę G1. Wśród 736 zapisów odnaleziono 220 z błędem czasu
-lub wyniku i dwie przerwane próby. Przeliczono wszystkie 240 różnych par
-wejścia i czasu końcowego. W punkcie 15.6 podano, które wyniki zastąpić
-i jak sprawdzić nowe archiwum. Punkt 15.7 rozszerza wykaz o kontrolę
-liczników relaksacji i opisuje wybór kroku pod obciążeniem.
+**Aktualizacja z 17 grudnia 2026 r.** Przeliczono wszystkie 240 różnych
+par wejścia i czasu końcowego z 736 archiwów. **Wymiany wymaga 476
+zapisów ze 131 wejść.** Priorytet mają 222 zapisy, w tym 220 z błędem
+czasu lub wyniku oraz dwie przerwane próby. Przypadki z nieprawidłowym
+licznikiem lub opisem danych uwzględniono osobno. Aktualne wyniki
+i wykazy `mapping/priority.csv` oraz `mapping/corrections.csv` opisano
+w punkcie 15.9. Punkty 15.5–15.8 wyjaśniają kolejne korekty G1,
+sposobu zapisu danych i relaksacji pod obciążeniem.
 
 ## 1. Co może zmienić wynik eksperymentu
 
@@ -762,3 +764,223 @@ SHA-256 jego manifestu to
    pośrednie z osobno zakończonymi próbami i ponowić kontrole zegara,
    pól, licznika oraz granicy materiałów. Każde porównanie wymaga
    identyfikacji wykonanego pakietu i archiwum wejść.
+
+### 15.8. Realizacja planu i ponowna kontrola
+
+**Wybór kroku w relaksacji pod obciążeniem.** W FDM funkcja celu
+uwzględnia teraz pracę obciążeń. Kryterium Armijo i test stabilizacji
+energii korzystają z tej samej wielkości. Raportowana `E_total`
+pozostaje energią wewnętrzną. W modelu piezoelektrycznym przy ocenie
+kroku uwzględniono entalpię elektryczną i pracę zadanego ładunku.
+FDM odrzuca połączenie kwazistatycznej piezoelektryki z modelem dużych
+odkształceń lub z interfejsem poślizgowym. Oba warianty mechaniki
+nie rozwiązują sprzężonego równania Gaussa.
+[Nota 0710](../physics/0710-fdm-magnetoelastic-small-strain.md)
+podaje definicje, znaki i granice poszczególnych realizacji.
+Na CPU [funkcja `reduced_quasistatic_energy`](../../crates/fullmag-runner/src/fdm/cpu/quasistatic_objective.rs)
+sumuje składniki potencjału. Na GPU [funkcja `reduce_quasistatic_load_potential`](../../backends/fdm/gpu/cuda/elastodynamics/workspace.cu)
+oblicza wkład obciążeń mechanicznych.
+
+Znak pracy można sprawdzić w układzie, w którym energia wewnętrzna
+rośnie mimo prawidłowej relaksacji. Dla sześcianu z punktu 15.7 zmieniono
+początkowy kierunek na `(0.96, 0.28, 0)`. Przy obu znakach naprężenia
+i dla obu algorytmów w pięciu realizacjach uzyskano **10 z 20**
+poprawnych przebiegów przed zmianą i **20 z 20** po niej. Poniżej
+podano wartości po jednym kroku PG-BB dla a = −1,613 MPa. U oznacza
+energię wewnętrzną, Φ potencjał uwzględniający pracę, a V objętość.
+
+| Realizacja | mₓ po kroku | ΔU/V [J/m³] | ΔΦ/V [J/m³] |
+| --- | ---: | ---: | ---: |
+| FDM CPU, referencyjna | 0,92991150638 | +3,03232337 | −1,09519291 |
+| FDM CPU, HPC | 0,92991150638 | +3,03232337 | −1,09519291 |
+| FDM CUDA | 0,95998681953 | +0,001447013 | −0,0003898466 |
+| FEM CPU | 0,95998681953 | +0,001447013 | −0,0003898466 |
+| FEM GPU | 0,95998681953 | +0,001447013 | −0,0003898466 |
+
+Próba sprawdza kierunek zmiany oraz obecność obu stanów. Długości
+pierwszego kroku mogą się różnić. Limit jednej iteracji nie dowodzi
+zbieżności do tego samego minimum. W niezależnej kontroli pracy
+ścinania wykorzystano sumę po wszystkich elementach symetrycznych
+tensorów 3 × 3. W zapisie inżynierskim mnożnik dwa już zawiera się
+w odkształceniu ścinającym. Powtórne zastosowanie tego mnożnika dało
+w pierwszym wzorcu testowym 19,2 J zamiast 10 J. Poprawiono wzorzec
+i sprawdzono każdą z sześciu składowych z osobna.
+
+**Siła objętościowa na granicy dwóch warstw.** Na styku z niezależnym
+ruchem obu stron rozdzielano obciążenie inaczej niż masę. Próba kontrolna
+ma dwie warstwy o tej samej gęstości 2700 kg/m³, łączne wymiary
+20 × 20 × 80 nm i siatkę 2 × 2 × 8. Periodyczność w xy i swobodne
+końce w z pozwalają na translację. B₁ i B₂ są zerowe. Dla siły
+objętościowej f i startu ze spoczynku obowiązuje u = f t² / (2ρ).
+Przy sile 2,7 × 10¹⁶ N/m³ wzdłuż z po 0,1 ps obie strony mają
+się przesunąć o 50 fm, a po 0,3 ps o 450 fm.
+
+| FDM | Przed zmianą po 0,1 ps, dół i góra | Po zmianie | Maksymalny błąd po zmianie |
+| --- | ---: | ---: | ---: |
+| CPU, referencyjna | 50 i 50 fm | 50 i 50 fm | 1,01 × 10⁻²⁸ m |
+| CPU, HPC | 37,5 i 37,5 fm | 50 i 50 fm | 1,01 × 10⁻²⁸ m |
+| CUDA | 50 i 25 fm | 50 i 50 fm | 5,05 × 10⁻²⁹ m |
+
+[Funkcja `native_face_body_forces`](../../crates/fullmag-runner/src/fdm/mod.rs)
+przekazuje do HPC i CUDA pełną siłę na powierzchni kontrolnej.
+Podział na dwie części następuje raz. Przed zmianą
+równanie translacji spełniły trzy z dziewięciu prób. Po zmianie
+**dziewięć z dziewięciu**. Błąd w tabeli obejmuje wszystkie komórki,
+chwile i składowe dla obu znaków siły osiowej i wymuszenia mieszanego.
+Osobna diagnostyka zachowuje pierwsze uruchomienie z błędną liczbą
+prób oczekiwaną przez skrypt zbierający. Powyższy wynik pochodzi
+z powtórzenia z prawidłowym kryterium.
+
+**Zapis kroków statycznych.** Wspólny zapis zaakceptowanego stanu CUDA
+rejestruje energię i żądane pola, zanim kolejna próba zmieni stan
+mechaniczny. W FDM CPU uwzględniono stan początkowy. W FEM oddzielono
+potwierdzenie zbieżności bez zmiany stanu od kolejnej iteracji.
+Walidator wykonania FEM GPU rozróżnia operatory PG-BB i NCG.
+[Nota 0910](../physics/0910-table-autosave-observables.md)
+opisuje indeksowanie tabel i pól w czasie fizycznym i w iteracjach.
+
+**Wielowarstwowy PG-BB na GPU.** Dla dwóch warstw YIG na podłożu
+GGG zastosowano pole 0,8 T. Pole i obie magnetyzacje obrócono wspólnie
+o 0°, 90°, 180° i 270°. W każdym położeniu powtórzono próby z limitem
+jednego i trzech kroków. Wymagano zapisu tabeli i trzech pól
+(magnetyzacji, przemieszczenia, odkształcenia) co krok, łącznie
+ze stanem początkowym. Czas fizyczny pozostawał równy zero. Obliczenia wykonano w FP64
+na karcie NVIDIA GeForce RTX 4080 SUPER (compute capability 8.9).
+
+| Limit | Kroki tabeli przed zmianą | Kroki po zmianie | Zgłoszone zapisy pól (unikalne próbki) przed i po | Bajty obserwowanych pól z GPU na host przed i po |
+| ---: | --- | --- | ---: | ---: |
+| 1 | 0, 1 | 0, 1 | 9 (6) → 6 (6) | 21 504 → 13 824 |
+| 3 | 0, 3 | 0, 1, 2, 3 | 15 (12) → 12 (12) | 24 576 → 16 896 |
+
+W wersji `7b60fe11267e` wszystkie osiem uruchomień zwracało sukces.
+[Kontrola zapisu](../../examples/validation/magnetoelastic_uniform_loads.py)
+w funkcji `check_multilayer_relaxation_samples` odrzuciła wszystkie
+osiem wyników. Licznik `field_snapshots` obejmował ponowny zapis
+trzech pól końcowych. Unikalnych par pola i kroku było odpowiednio
+6 i 12 zarówno przed zmianą, jak i po niej.
+W próbach z trzema krokami brakowało ponadto dwóch wierszy tabeli.
+[Funkcja `execute_cuda_fdm_multilayer_projected_bb`](../../crates/fullmag-runner/src/fdm/gpu/cuda/multilayer_bb.rs)
+uwzględnia teraz zapisy według numeru zaakceptowanego kroku
+i sprawdza ostatni zapis każdego pola przed zakończeniem etapu.
+
+Po zmianie w **8 z 8** prób uzyskano identyczne wartości w JSON i Zarr
+we wszystkich 72 porównywanych tablicach.
+Po trzech krokach maksymalna zmiana przemieszczenia wyniosła 22,24 fm.
+Względny błąd odtworzenia energii magnetoelastycznej z magnetyzacji
+i odkształceń nie przekroczył 1,21 × 10⁻¹⁵. Dla tej liniowej próby
+bez obciążenia mechanicznego wartość bezwzględna wyrażenia
+`2 + E_mel / E_el` nie przekroczyła 4,45 × 10⁻¹⁶.
+Licznik `observed_snapshot_d2h_bytes` zmalał o 7680 B na próbę,
+czyli o 35,71% dla jednego kroku i 31,25% dla trzech kroków.
+Pomiar dotyczy transferu obserwowanych pól. Nie wyznaczono
+przyspieszenia całej symulacji ani granicznego stanu równowagi.
+
+### 15.9. Których wyników używać
+
+**Zbiór `magnetoelastic-pr824-335f133db156`** w `storage/results`
+zawiera aktualne przypisanie wyników do historycznych archiwów.
+W pliku `weryfikacja.mdx` opisano metodę i pomiary. Wersja
+`weryfikacja.html` zawiera wykres energii wewnętrznej i potencjału.
+Plik `wyniki.html` pozwala wyszukać przypadek i otworzyć jego dane.
+
+| Wykaz | Archiwa | Różne wejścia | Zastosowanie |
+| --- | ---: | ---: | --- |
+| `mapping/priority.csv` | 222 | 63 | Zastąpić wyniki wpływające na fizykę lub czas i uzupełnić dwa przerwane przebiegi. |
+| `mapping/corrections.csv` | 476 | 131 | Wymienić również zapisy z błędnym licznikiem albo opisem tablic. |
+| `mapping/cases.csv` | 736 | 240 | Odszukać nowy wynik dowolnego historycznego przypadku. |
+
+Wykazy zawierają się w sobie. Oryginały pozostały bez zmian.
+Zestawienie 464 archiwów w punkcie 15.6 pochodzi sprzed sprawdzenia
+liczników statycznych i nie jest już podstawą wymiany wyników.
+
+**Identyfikacja wersji.** Obliczenia wykonano po połączeniu z
+`master` na źródłach `335f133db1568cb9101070b24a2fe43490a5202a`.
+SHA-256 migawki źródeł to
+`874739da19cf7825eae8bbf4e072e5667dc3babb7cedbb5990107ef94ce61416`.
+Sprawdzono program, biblioteki FDM i FEM oraz wykonanie na karcie
+NVIDIA GeForce RTX 4080 SUPER. Po zamrożeniu wersji obliczeniowej
+w `66320cc231198c22fb1b4c6d5c7db1d0ec6341c7` zmienił się tylko test
+obserwacji energii przy zapisie w CUDA. Ostatnie uzupełnienie audytu
+nie zmienia kodu. W zarządzanej grupie wykonawczej przeszły 82 testy
+natywne i 99 testów CPU.
+
+**Wynik końcowy.** W pięciu zbiorach oceniono **396 przypadków**.
+Zakończono 388 obliczeń. Pozostałe osiem prób poprawnie odrzucono
+z powodu odwróconych elementów. W serii głównej dla 359 prób porównano
+skrypty i pliki ProblemIR z wersją `8552a736056e`. Wszystkie pary
+plików mają zgodne sumy SHA-256. W 37 dodatkowych próbach zastosowano
+te same wejścia co w odpowiednich seriach kontrolnych z punktu 15.8.
+
+| Próba lub zestaw | Wynik odbioru |
+| --- | --- |
+| 240 wejść audytu | 116 przebiegów czasowych do zadanej chwili, 116 statycznych i 8 wymaganych odmów. |
+| 45 powtórzeń statycznych | Łącznie ze 116 wejściami statycznymi zapisano 820 z 820 wymaganych próbek pól. Nie stwierdzono powielonych wierszy ani błędu licznika. |
+| 42 próby G13.2d | Wykonano 112 500 kroków. Dla tłumienia normalnego rząd zbieżności wynosił od 1,99965 do 2,00160. W 33 kontrolach amplitudy największy względny błąd wyniósł 4,44 × 10⁻¹⁶. |
+| 32 próby dla kierunku (0,8, 0,6, 0) | 32 z 32 zaliczonych, poprzednio 22. We wszystkich zapisano stan początkowy. Potencjał po relaksacji zmalał. |
+| 37 dodatkowych kontroli | 8 z 8 wielowarstwowych prób CUDA, 9 z 9 prób siły na styku i 20 z 20 prób dla kierunku (0,96, 0,28, 0). |
+
+W 25 najkrótszych przebiegach FDM CPU wykonano i zapisano po jednym
+kroku do 10⁻²² s. Maksymalna zmiana składowej magnetyzacji w każdej
+próbie była dodatnia i wynosiła od 2,67 × 10⁻¹⁴ do 1,40 × 10⁻¹⁰.
+Plik `analysis/check_raw_clock.py` sprawdza oba czasy w indeksie
+ramek i w tabeli, porównuje także bajty FP64 wszystkich 50 tablic
+magnetyzacji z wartościami odczytanymi z JSON. W 156 porównaniach pól
+z pierwszym krokiem dłuższego przebiegu uzyskano zgodność bitową.
+W 25 parach FDM CPU i CUDA największa różnica początkowego pola
+efektywnego zmalała z 3501,24 do 3,73 × 10⁻⁹ A/m.
+
+W 84 stanach zapisanych dla kierunku początkowego (0,8, 0,6, 0)
+maksymalne błędy względem rozwiązania równowagi wyniosły
+2,05 × 10⁻¹² J/m³ dla gęstości energii wewnętrznej oraz
+6,58 × 10⁻⁹ A/m dla momentu. W 16 próbach FDM CUDA zestawiono
+32 pary pól z osobno zakończonych przebiegów i 56 par przy różnych
+częstościach zapisu. Spośród 88 par cztery były zgodne bitowo.
+Największa różnica składowej magnetyzacji wyniosła 1,65 × 10⁻¹⁸,
+a naprężenia 5,79 × 10⁻⁸ Pa. Dane zawierają
+`loads/observations.csv` oraz `prefixes/prefixes.csv`.
+
+Liczba 820 próbek dotyczy bieżącej serii. W próbach równowagi
+FDM CUDA zakończenie nadal następowało po 0, 1 lub 2 aktualizacjach.
+Największy moment przy zakończeniu w 51 przebiegach sześcianu FDM
+wyniósł 3,52 × 10⁻¹² A/m przy progu 0,796 A/m.
+Sześć początkowo zbieżnych przypadków FEM dało po jednym wierszu
+w kroku zerowym i zero przyjętych aktualizacji. Z tego powodu
+kontrola zapisu wyprowadza oczekiwaną liczbę próbek z zaakceptowanych
+kroków danej próby. Nie wymaga identycznej liczby iteracji między
+powtórzeniami.
+
+**Odtworzenie.** Każdy z pięciu katalogów ma własny plik
+`source_binding.json`. Poniższe sumy dotyczą plików `SHA256SUMS`.
+Katalogi sąsiadują ze sobą w `storage/results` na WSL.
+
+| Zbiór | Próby | Identyfikator wykonania | SHA-256 wykazu plików |
+| --- | ---: | --- | --- |
+| `magnetoelastic-pr824-335f133db156` | 359 | `e9ad0eafcde24ed8984215920413d913` i `02bfd23b40be4d3eb89103054cbbb470` | `22091d7de9a837588f9a57c0b1d5a589ba891281ba57a4a3a5805580d98d6941` |
+| `magnetoelastic-multilayer-335f133db156` | 4 | `14d91f39d0dd4d2d9a95f9753f9f1af8` | `9aa491212d6ebd6409a51682f67ce2908b4b17e90bf73dc701cf05a63e4069ce` |
+| `magnetoelastic-track-335f133db156` | 4 | `e514989bd3ba4152873e69c686fc2eb3` | `c1320334c2bdc22a51db7209840401431eadd398cad8b0aa5f6aaf01d538a219` |
+| `magnetoelastic-split-335f133db156` | 9 | `0bd63a239b514c09b53a1d11b915af5d` | `57daf792bb2603ad6dcb02ae7ba83e42fe044d8db7fcb4c71a369d7bab8d2937` |
+| `magnetoelastic-loaded-335f133db156` | 20 | `0aab413863c1419794cd5f1b94a60349` | `47e56a8a393e12054239edf24abbb8bf490ada85cd9c42ba833f704948ba67ca` |
+
+Każdy z czterech dodatkowych zbiorów zawiera skrót wyników
+w `comparison/summary.json` i wyniki poszczególnych prób
+w `comparison/trials.csv`. Identyfikator wykonania jest w polu
+`verification.attempt` pliku `source_binding.json`. Liczniki transferu
+dla YIG/GGG można odczytać z `trials/*.zarr/metadata.json`,
+z pola `execution_provenance.fdm_multilayer_transfer_telemetry`.
+Próby YIG/GGG sprzed poprawki zapisu mają sufiks `7b60fe11267e`.
+Porównania siły i potencjału z punktu 15.8 wykorzystują odpowiednio
+zbiory `magnetoelastic-split-770c87789a43` i
+`magnetoelastic-loaded-770c87789a43` sprzed zmiany oraz
+`magnetoelastic-split-44bb4593b6fe` i `magnetoelastic-loaded-7b60fe11267e`
+po zmianie. Wersja końcowa powtarza te 29 prób.
+
+W katalogu wybranego zbioru `python3 -B analysis/verify_archive.py`
+sprawdza integralność plików i cele dowiązań. Polecenie
+`python3 -B analysis/recheck.py` przelicza wskaźniki z zapisanych
+danych. Do tego drugiego kroku potrzebne są również archiwa
+odniesienia wymienione w raporcie danego zbioru. Analizy działają
+lokalnie, bez ponownego uruchamiania solvera.
+
+Wyniki odnoszą się do badanych modeli, realizacji i precyzji.
+Nie obejmują pełnej kwalifikacji wydania ani pełnych zestawów G5, G6,
+G9, G12.2 i G12.3.
