@@ -387,6 +387,10 @@ fn build_analysis_postprocessing_routes() -> Router<Arc<AppState>> {
             post(handlers::analysis::scan_postprocessing_folder),
         )
         .route(
+            "/v2/analysis/postprocessing/trajectories/fem-mode",
+            post(handlers::analysis::get_postprocessing_trajectory_fem_mode),
+        )
+        .route(
             "/v2/analysis/postprocessing/trajectories/frame",
             post(handlers::analysis::get_postprocessing_trajectory_frame),
         )

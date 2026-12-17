@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{extract::State, http::StatusCode, response::{IntoResponse, Response}, Json};
 use flate2::read::{GzDecoder, ZlibDecoder};
 use rayon::prelude::*;
 use rustfft::{num_complex::Complex, FftPlanner};
@@ -26,6 +26,10 @@ use crate::error::ApiError;
 use crate::router_v2::handlers::analysis::results::dir_has_saved_result_artifacts;
 use crate::router_v2::handlers::analysis::sessionless_data::{
     canonicalize_host_entry_with_policy, canonicalize_host_path_with_policy,
+};
+use crate::router_v2::handlers::data::fields::{
+    load_run_scoped_fem_mesh, magnetic_node_index_set, serialize_analysis_field_vector_binary_for_run_mesh,
+    RunScopedFemMesh,
 };
 use crate::router_v2::handlers::fs::active_session_dir_for_state;
 use crate::router_v2::handlers::analysis::trajectory_postprocessing_native::{
@@ -211,6 +215,83 @@ pub async fn run_postprocessing_trajectory(
     .await
     .map_err(|error| ApiError::internal(format!("trajectory pipeline task failed: {error}")))??;
     Ok(Json(result))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v2/analysis/postprocessing/trajectories/fem-mode",
+    request_body = TrajectoryPipelineSpec,
+    responses(
+        (status = 200, description = "One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node.", content_type = "application/octet-stream"),
+        (status = 400, description = "A FEM magnetization trajectory and one focus frequency are required"),
+        (status = 409, description = "FEM geometry or canonical node ordering could not be established")
+    ),
+    tag = "analysis"
+)]
+pub async fn get_postprocessing_trajectory_fem_mode(
+    State(state): State<Arc<AppState>>,
+    Json(mut spec): Json<TrajectoryPipelineSpec>,
+) -> Result<Response, ApiError> {
+    let path = resolve_trajectory_path(&state, &spec.path).await?;
+    if spec.operation != TrajectoryOperation::TemporalFft
+        || !spec.focus_frequency_hz.is_some_and(|f| f.is_finite() && f > 0.0)
+        || !spec.focus_frequencies_hz.is_empty()
+    {
+        return Err(ApiError::bad_request("FEM mode requires a single positive temporal FFT focus frequency"));
+    }
+    if let Some(raw) = spec.reference_m0_path.as_deref().filter(|value| !value.trim().is_empty()) {
+        let candidate = Path::new(raw);
+        let reference = if candidate.is_absolute() {
+            candidate.to_owned()
+        } else {
+            path.parent().unwrap_or(&path).join(candidate)
+        };
+        let resolved = resolve_trajectory_path(&state, &reference.to_string_lossy()).await?;
+        spec.reference_m0_path = Some(resolved.to_string_lossy().into_owned());
+    }
+    let mut live_meshes = Vec::new();
+    if let Some(snapshot) = state.current_live_state.read().await.as_ref() {
+        if let Some(mesh) = snapshot.fem_mesh.as_ref() {
+            live_meshes.push((mesh.clone(), snapshot.mesh_revision.max(1)));
+        }
+    }
+    for (_, ctx) in state.all_live_sessions() {
+        if let Some(snapshot) = ctx.current_live_state.read().await.as_ref() {
+            if let Some(mesh) = snapshot.fem_mesh.as_ref() {
+                live_meshes.push((mesh.clone(), snapshot.mesh_revision.max(1)));
+            }
+        }
+    }
+    let submit_store_root = state.submit_store_root.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        let linked_attempt = linked_trajectory_attempt(&path, submit_store_root.as_deref());
+        let mut input = read_fem_mode_support(&path, spec.array_name.as_deref(), linked_attempt.as_deref())?;
+        if input.mesh.is_none() {
+            if let Some(expected) = input.topology_fingerprint.as_deref() {
+                input.mesh = live_meshes.into_iter().find_map(|(mesh, revision)| {
+                    let fingerprint = mesh.topology_fingerprint().to_owned();
+                    fem_mesh_matches_fingerprint(&mesh, &fingerprint, expected).then(|| RunScopedFemMesh {
+                        payload: (*mesh).clone(),
+                        mesh_revision: revision,
+                        topology_fingerprint: fingerprint,
+                    })
+                });
+            }
+        }
+        let mesh = input.mesh.ok_or_else(|| ApiError::conflict(
+            "The trajectory has no available FEM mesh with matching canonical node ordering.",
+        ))?;
+        spec.component = TrajectoryComponent::All;
+        spec.extract_mode_3d = true;
+        spec.persist_to_results = false;
+        spec.array_name = Some(input.array_name);
+        let result = run_trajectory_pipeline_inner(&path, &spec, None, true)?;
+        let mode = result.mode_volumes_3d.as_ref().and_then(|modes| modes.first())
+            .ok_or_else(|| ApiError::conflict("FEM mode extraction returned no nodal values"))?;
+        encode_fem_mode(&mesh, input.magnetic_mask.as_deref(), mode)
+    }).await.map_err(|error| ApiError::internal(format!("FEM trajectory mode task failed: {error}")))??;
+
+    Ok(([("content-type", "application/octet-stream"), ("cache-control", "no-store")], body).into_response())
 }
 
 #[utoipa::path(
@@ -3050,22 +3131,66 @@ fn resolve_cell_size_m(array: &ZarrArrayMeta, index: &ZarrStoreIndex) -> [f64; 3
     [dx, dy, dz]
 }
 
+fn positive_dt(value: Option<&Value>) -> Option<f64> {
+    value?.as_f64().filter(|v| v.is_finite() && *v > 0.0)
+}
+
 fn resolve_dt_attr(array: &ZarrArrayMeta, index: &ZarrStoreIndex) -> Option<f64> {
-    lookup_attr_value(
+    positive_dt(lookup_attr_value(
         array,
         index,
-        &[
-            "dt_s",
-            "dt",
-            "time_step_s",
-            "sampling_dt_s",
-            "delta_t_s",
-            "t_sampl",
-            "t_sample",
-        ],
-    )
-    .and_then(Value::as_f64)
-    .filter(|&v| v.is_finite() && v > 0.0)
+        &["dt_s", "dt", "time_step_s", "sampling_dt_s", "delta_t_s", "t_sampl", "t_sample"],
+    ))
+}
+
+fn stage_field_path(array: &ZarrArrayMeta) -> Option<(&str, &str)> {
+    let (stage, quantity) = array.rel_prefix.rsplit_once("/fields/")?;
+    (!quantity.is_empty() && !quantity.contains('/')).then_some((stage, quantity))
+}
+
+fn autosave_field_interval(doc: &Value, stage: &str, quantity: &str) -> Option<f64> {
+    let stage_policy = doc.get("stages").and_then(Value::as_array).and_then(|stages| {
+        stages.iter().find(|entry| {
+            let id = entry.get("stage_id").or_else(|| entry.get("id")).and_then(Value::as_str);
+            let name = stage.rsplit('/').next().unwrap_or(stage);
+            id.is_some_and(|id| name == id || name.get(10..) == Some(id))
+        })
+    });
+    let policy = stage_policy.unwrap_or(doc);
+    let autosave = policy.get("autosave")
+        .or_else(|| policy.pointer("/sampling/stage_autosave"))?;
+    let Some(fields) = autosave.get("fields") else {
+        return positive_dt(autosave.get("every_seconds").or_else(|| autosave.get("interval_s")));
+    };
+    let field = fields.as_array()?.iter()
+        .find(|f| f.get("quantity").and_then(Value::as_str) == Some(quantity))?;
+    positive_dt(field.get("every_seconds").or_else(|| field.get("interval_s")).or_else(|| field.pointer("/schedule/interval_s")))
+}
+
+fn declared_zarr_dt(
+    source: &mut ZarrSource,
+    index: &ZarrStoreIndex,
+    primary: &ZarrArrayMeta,
+) -> Option<f64> {
+    resolve_dt_attr(primary, index).or_else(|| {
+        let (stage, quantity) = stage_field_path(primary)?;
+        let stage_manifest = source.read_json_optional(&format!("{stage}/manifest.json")).ok().flatten();
+        if let Some(dt) = stage_manifest.as_ref().and_then(|doc| {
+            positive_dt(doc.get("dt_s")).or_else(|| autosave_field_interval(doc, stage, quantity))
+        }) {
+            return Some(dt);
+        }
+        let manifest = source.read_json_optional("fullmag-run.json").ok().flatten().or_else(|| {
+            let ZarrSource::Dir(root) = source else { return None };
+            let path = root.parent()?.join("fullmag-run.json");
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.is_file() || meta.len() > 1024 * 1024 {
+                return None;
+            }
+            serde_json::from_slice(&fs::read(path).ok()?).ok()
+        })?;
+        autosave_field_interval(&manifest, stage, quantity)
+    })
 }
 
 fn merged_zarr_attrs(primary: &ZarrArrayMeta, index: &ZarrStoreIndex) -> Map<String, Value> {
@@ -3112,137 +3237,454 @@ fn parse_samples_csv_times(bytes: &[u8], expected_nt: usize) -> Option<Vec<f64>>
     }
 }
 
-fn parse_continuous_index_jsonl_times(bytes: &[u8], expected_nt: usize) -> Option<Vec<f64>> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut times = Vec::with_capacity(expected_nt);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+fn read_small_local_json(path: &Path) -> Option<Value> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn run_manifest_near_trajectory(path: &Path) -> Option<Value> {
+    if path.is_dir() {
+        if let Some(doc) = read_small_local_json(&path.join("fullmag-run.json")) {
+            return Some(doc);
         }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(t) = val
-                .get("time")
-                .or_else(|| val.get("time_s"))
-                .or_else(|| val.get("t"))
-                .and_then(Value::as_f64)
-            {
-                if t.is_finite() {
-                    times.push(t);
+    }
+    read_small_local_json(&path.parent()?.join("fullmag-run.json"))
+}
+
+fn zarr_fem_magnetization(path: &Path, primary: &ZarrArrayMeta, index: &ZarrStoreIndex) -> bool {
+    let compatible = matches!(primary.shape.as_slice(), [_, width] if *width > 0 && width % 3 == 0)
+        || matches!(primary.shape.as_slice(), [_, _, 3]);
+    if !compatible || !matches!(primary.name.rsplit('/').next(), Some("m" | "m_t" | "magnetization")) {
+        return false;
+    }
+    let provenance = lookup_attr_value(primary, index, &["provenance"]);
+    let execution = provenance.and_then(|doc| {
+        doc.pointer("/execution_resolution/resolved_execution/backend")
+            .or_else(|| doc.get("execution_engine"))
+    });
+    let backend = execution.or_else(|| lookup_attr_value(primary, index, &["backend"]))
+        .and_then(Value::as_str);
+    if let Some(backend) = backend {
+        return backend.to_ascii_lowercase().starts_with("fem");
+    }
+    if let Some(doc) = run_manifest_near_trajectory(path) {
+        if let Some(backend) = doc.pointer("/resolved/backend").and_then(Value::as_str) {
+            return backend.eq_ignore_ascii_case("fem");
+        }
+    }
+    // A standalone store may carry its own solver mesh but no run manifest.
+    stage_field_path(primary).is_some_and(|(stage, _)| path.join(stage).join("fem_mesh.json").is_file())
+        || lookup_attr_value(primary, index, &["topology_fingerprint"]).is_some()
+        || path.join("fem_mesh.json").is_file()
+        || path.join("mesh/fem_mesh.json").is_file()
+        || path.parent().is_some_and(|dir| {
+            dir.join("fem_mesh.json").is_file() || dir.join("mesh/fem_mesh.json").is_file()
+        })
+}
+
+fn resolve_zarr_spatial_layout(
+    path: &Path,
+    source: &mut ZarrSource,
+    index: &ZarrStoreIndex,
+    primary: &ZarrArrayMeta,
+) -> Result<(SpatialLayout, bool), ApiError> {
+    if zarr_fem_magnetization(path, primary, index) {
+        let legacy_component_major = stage_field_path(primary).is_some()
+            && matches!(primary.shape.as_slice(), [_, _]);
+        let component_major = lookup_attr_value(primary, index, &["storage_layout"])
+            .and_then(Value::as_str)
+            .map_or(legacy_component_major, |layout| layout == "soa_component_major");
+        return Ok((SpatialLayout {
+            nt: primary.shape[0],
+            nx: if primary.shape.len() == 2 { primary.shape[1] / 3 } else { primary.shape[1] },
+            ny: 1,
+            nz: 1,
+            nc: 3,
+            axis_order: if component_major {
+                SpatialAxisOrder::FullmagSoaTCCell
+            } else {
+                SpatialAxisOrder::FlatTCellC
+            },
+        }, true));
+    }
+    let grid_hint = resolve_grid_hint_from_zarr(primary, index, source);
+    let attrs = merged_zarr_attrs(primary, index);
+    Ok((SpatialLayout::from_shape_attrs_and_hint(&primary.shape, &attrs, grid_hint)?, false))
+}
+
+struct FemModeSupport {
+    array_name: String,
+    topology_fingerprint: Option<String>,
+    magnetic_mask: Option<Vec<bool>>,
+    mesh: Option<RunScopedFemMesh>,
+}
+
+fn fem_mesh_matches_fingerprint(
+    mesh: &fullmag_runner::FemMeshPayload,
+    binary_fingerprint: &str,
+    expected: &str,
+) -> bool {
+    binary_fingerprint == expected
+        || fullmag_ir::fem_mesh_topology_fingerprint_v2(
+            &mesh.nodes, &mesh.cells, &mesh.element_markers, &mesh.facets,
+            &mesh.boundary_markers, &mesh.periodic_boundary_pairs, &mesh.periodic_node_pairs,
+        ) == expected
+}
+
+fn read_fem_plan_mesh_with_source_fingerprint(root: &Path, fingerprint: &str) -> Option<RunScopedFemMesh> {
+    let path = root.join("metadata.json");
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file()
+        || metadata.len() > crate::router_v2::handlers::data::fields::MAX_CAS_FEM_MESH_JSON_BYTES
+    {
+        return None;
+    }
+    let doc: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let plan = crate::shared_json::SharedJson::from(doc).execution_plan()?;
+    let fullmag_ir::BackendPlanIR::Fem(fem) = &plan.backend_plan else { return None };
+    // Final magnetization records the solver's raw (periodic v6) mesh. FMVP and
+    // FMMT bind the normalized display mesh using the mixed topology v3 digest.
+    if fem.mesh.topology_fingerprint_v6() != fingerprint {
+        return None;
+    }
+    let payload = fullmag_runner::FemMeshPayload::from(fem);
+    let topology_fingerprint = fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+    Some(RunScopedFemMesh { payload, mesh_revision: 1, topology_fingerprint })
+}
+
+fn linked_trajectory_attempt(path: &Path, submit_store_root: Option<&Path>) -> Option<PathBuf> {
+    let store_runs = fs::canonicalize(submit_store_root?.join("runs")).ok()?;
+    let publication = read_small_local_json(&path.parent()?.join("run.json"))?;
+    if publication.get("schema").and_then(Value::as_str) != Some("fullmag.accepted_project_output.v1") {
+        return None;
+    }
+    let attempt = PathBuf::from(publication.get("attempt_receipt_directory")?.as_str()?);
+    if !attempt.is_absolute() {
+        return None;
+    }
+    let attempt = fs::canonicalize(attempt).ok()?;
+    (attempt.is_dir() && attempt != store_runs && attempt.starts_with(store_runs)).then_some(attempt)
+}
+
+fn read_fem_mode_support(
+    path: &Path,
+    array_name: Option<&str>,
+    linked_attempt: Option<&Path>,
+) -> Result<FemModeSupport, ApiError> {
+    let format = detect_trajectory_format(path)?;
+    let mut source = match format {
+        TrajectoryFormat::Hdf5 => return Err(ApiError::bad_request("FEM mode requires a Zarr trajectory")),
+        TrajectoryFormat::ZarrZip => ZarrSource::open_zip(path)?,
+        _ => ZarrSource::open_dir(path),
+    };
+    let index = index_zarr_store(&mut source, format)?;
+    let primary = select_primary_array(&index, array_name)?;
+    if !zarr_fem_magnetization(path, primary, &index) {
+        return Err(ApiError::bad_request("FEM mode requires a nodal magnetization trajectory"));
+    }
+    let mut expected = lookup_attr_value(primary, &index, &["topology_fingerprint"])
+        .and_then(Value::as_str).map(str::to_owned);
+    let mut magnetic_mask = None;
+    let mut mesh = None;
+    let mut roots = vec![(path.to_path_buf(), true)];
+    if let Some(parent) = path.parent() {
+        let manifest_owns_store = run_manifest_near_trajectory(path)
+            .and_then(|doc| doc.get("outputs").and_then(Value::as_array).cloned())
+            .is_some_and(|outputs| outputs.iter().any(|entry| {
+                entry.get("path").and_then(Value::as_str).map(Path::new) == path.file_name().map(Path::new)
+            }));
+        if manifest_owns_store || stage_field_path(primary).is_some() {
+            if let Some(doc) = read_small_local_json(&parent.join("solver/m_final.json")) {
+                let final_fingerprint = doc.pointer("/layout/topology_fingerprint").and_then(Value::as_str);
+                let final_layout_matches = doc.pointer("/layout/n_nodes").and_then(Value::as_u64)
+                    .is_some_and(|n| Some(n as usize) == primary.shape[1..].iter().try_fold(1usize, |a, b| a.checked_mul(*b)).map(|width| width / 3))
+                    && final_fingerprint.is_some()
+                    && expected.as_deref().is_none_or(|fingerprint| final_fingerprint == Some(fingerprint));
+                if final_layout_matches {
+                    expected = final_fingerprint.map(str::to_owned);
+                    magnetic_mask = doc.pointer("/layout/field_semantics/active_node_mask")
+                        .and_then(Value::as_array)
+                        .and_then(|items| items.iter().map(Value::as_bool).collect());
                 }
             }
         }
+        roots.push((parent.to_path_buf(), manifest_owns_store));
+        roots.push((parent.join("artifacts"), manifest_owns_store));
     }
-    if times.len() == expected_nt {
-        Some(times)
+    if let Some(attempt) = linked_attempt {
+        // This reference crosses the output directory boundary, so it always
+        // requires a topology fingerprint from the selected trajectory or its final state.
+        roots.push((attempt.to_path_buf(), false));
+    }
+    let mesh_member = stage_field_path(primary).map(|(stage, _)| format!("{stage}/fem_mesh.json"));
+    for member in mesh_member.as_deref().into_iter().chain(["fem_mesh.json"]) {
+        let Ok(Some(bytes)) = source.read_optional_bytes(member) else { continue };
+        if let Ok(payload) = serde_json::from_slice::<fullmag_runner::FemMeshPayload>(&bytes) {
+            let fingerprint = fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+            if expected.as_deref().is_none_or(|value| fem_mesh_matches_fingerprint(&payload, &fingerprint, value)) {
+                mesh = Some(RunScopedFemMesh { payload, mesh_revision: 1, topology_fingerprint: fingerprint });
+                break;
+            }
+        }
+    }
+    for (root, owns) in roots {
+        if mesh.is_some() || (!owns && expected.is_none()) || !root.is_dir() {
+            continue;
+        }
+        if let Some(candidate) = load_run_scoped_fem_mesh(&root)? {
+            if expected.as_deref().is_none_or(|fingerprint| {
+                fem_mesh_matches_fingerprint(&candidate.payload, &candidate.topology_fingerprint, fingerprint)
+            }) {
+                mesh = Some(candidate);
+            }
+        }
+        if mesh.is_none() {
+            mesh = expected.as_deref().and_then(|fingerprint| {
+                read_fem_plan_mesh_with_source_fingerprint(&root, fingerprint)
+            });
+        }
+    }
+    Ok(FemModeSupport {
+        array_name: primary.name.clone(),
+        topology_fingerprint: expected,
+        magnetic_mask,
+        mesh,
+    })
+}
+
+fn magnetic_fem_mode_values(
+    mesh: &RunScopedFemMesh,
+    magnetic_mask: Option<&[bool]>,
+    mode: &TrajectoryModeVolume3D,
+) -> Result<(Vec<u32>, Vec<f64>), ApiError> {
+    let full_count = mesh.payload.nodes.len();
+    let mut magnetic = magnetic_node_index_set(&mesh.payload);
+    if let Some(mask) = magnetic_mask {
+        if mask.len() != full_count {
+            return Err(ApiError::conflict("FEM magnetic mask does not match the mesh node count"));
+        }
+        let from_mask: BTreeSet<_> = (0..full_count).filter(|&node| mask[node]).collect();
+        if !magnetic.is_empty() && from_mask != magnetic {
+            return Err(ApiError::conflict("FEM magnetic mask disagrees with the saved topology"));
+        }
+        magnetic = from_mask;
+    }
+    if magnetic.is_empty() && mesh.payload.element_markers.is_empty() {
+        magnetic.extend(0..full_count);
+    }
+    let full_domain = mode.nx == full_count;
+    let magnetic_prefix = magnetic.len() == mode.nx && magnetic.iter().copied().eq(0..mode.nx);
+    let scalar_count = mode.nx.checked_mul(3).unwrap_or(0);
+    if magnetic.is_empty() || magnetic.last().is_some_and(|&index| index >= full_count)
+        || !(full_domain || magnetic_prefix) || mode.ny != 1 || mode.nz != 1
+        || mode.components != ["mx", "my", "mz"]
+        || mode.re.len() != scalar_count || mode.im.len() != scalar_count
+    {
+        return Err(ApiError::conflict("FEM mode values do not match the canonical node layout"));
+    }
+    let mut indices = Vec::with_capacity(magnetic.len());
+    let mut values = Vec::with_capacity(magnetic.len() * 6);
+    // Autosave uses canonical node ordinals within each component block. Periodic
+    // core classes constrain the solve but are never used as trajectory row indices.
+    for index in magnetic {
+        indices.push(u32::try_from(index).map_err(|_| ApiError::conflict("FEM node index exceeds FMVP capacity"))?);
+        for i in index * 3..index * 3 + 3 {
+            values.extend([mode.re[i], mode.im[i]]);
+        }
+    }
+    Ok((indices, values))
+}
+
+fn encode_fem_mode(
+    mesh: &RunScopedFemMesh,
+    magnetic_mask: Option<&[bool]>,
+    mode: &TrajectoryModeVolume3D,
+) -> Result<Vec<u8>, ApiError> {
+    let (indices, values) = magnetic_fem_mode_values(mesh, magnetic_mask, mode)?;
+    let topology = crate::field_store::serialize_fem_mesh_topology_binary_v2(&mesh.payload)
+        .map_err(ApiError::unprocessable)?;
+    let domain = mesh.payload.generation_id.as_deref().unwrap_or(&mesh.topology_fingerprint);
+    let field = serialize_analysis_field_vector_binary_for_run_mesh(
+        domain, Some(mesh), "trajectory/mode", 6,
+        [u32::try_from(indices.len()).map_err(|_| ApiError::conflict("FEM mode is too large"))?, 1, 1],
+        &values, Some(&indices),
+    )?;
+    let size = u32::try_from(topology.len()).map_err(|_| ApiError::conflict("FEM mesh is too large"))?;
+    let mut payload = Vec::with_capacity(4 + topology.len() + field.bytes.len());
+    payload.extend_from_slice(&size.to_le_bytes());
+    payload.extend(topology);
+    payload.extend(field.bytes);
+    Ok(payload)
+}
+
+const TIME_NAMES: [&str; 4] = ["time_s", "t", "times", "time"];
+const ASSUMED_SAMPLING: &str = "assumed_1ps";
+
+fn parse_continuous_index_jsonl_times(
+    bytes: &[u8],
+    primary: &ZarrArrayMeta,
+) -> Option<Vec<f64>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let nt = primary.shape[0];
+    let mut times = vec![None; nt];
+    let mut legacy_times = Vec::new();
+    let prefix = format!("{}/", primary.rel_prefix);
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let entry: Value = serde_json::from_str(line).ok()?;
+        if let Some(payload) = entry.get("payload_ref").and_then(Value::as_str) {
+            let Some(row) = payload.strip_prefix(&prefix).and_then(|row| row.parse::<usize>().ok()) else {
+                continue;
+            };
+            let Some(slot) = times.get_mut(row) else { continue };
+            let coordinate = entry.get("coordinate")?;
+            if coordinate.get("kind").and_then(Value::as_str) != Some("physical_time") || slot.is_some() {
+                return None;
+            }
+            *slot = Some(coordinate.get("time_s")?.as_f64()?);
+        } else if let Some(time) = TIME_NAMES.iter().find_map(|name| entry.get(*name)?.as_f64()) {
+            legacy_times.push(time);
+        }
+    }
+    if times.iter().any(Option::is_some) {
+        times.into_iter().collect()
     } else {
-        None
+        (legacy_times.len() == nt && stage_field_path(primary).is_none()).then_some(legacy_times)
     }
+}
+
+fn read_stage_table_axis(
+    source: &mut ZarrSource,
+    index: &ZarrStoreIndex,
+    primary: &ZarrArrayMeta,
+) -> Result<Option<Vec<f64>>, ApiError> {
+    let Some((stage, _)) = stage_field_path(primary) else { return Ok(None) };
+    let nt = primary.shape[0];
+    let path = format!("{stage}/table");
+    let Some(table) = index.arrays.iter().find(|a| a.rel_prefix == path) else { return Ok(None) };
+    let [rows, width] = table.shape.as_slice() else { return Ok(None) };
+    if *rows != nt || *width == 0 { return Ok(None); }
+    let columns = ["quantities", "table_quantities_json", "table_quantities", "columns"]
+        .iter().find_map(|key| table.attrs.get(*key))
+        .cloned()
+        .or_else(|| source.read_json_optional(&format!("{stage}/table_quantities_json")).ok().flatten())
+        .or_else(|| source.read_json_optional(&format!("{stage}/table_quantities_json.json")).ok().flatten());
+    let column = match columns {
+        Some(columns) => {
+            let columns = if let Some(text) = columns.as_str() {
+                serde_json::from_str(text).ok()
+            } else {
+                Some(columns)
+            };
+            let Some(column) = columns.as_ref().and_then(Value::as_array).and_then(|names| {
+                names.iter().position(|name| {
+                    name.as_str().is_some_and(|name| {
+                        TIME_NAMES.iter().any(|key| name.trim().eq_ignore_ascii_case(key))
+                    })
+                })
+            }) else { return Ok(None) };
+            column
+        }
+        None => 0,
+    };
+    if column >= *width { return Ok(None); }
+
+    let mut reader = ZarrChunkReader::new(source, table);
+    let [chunk_rows, chunk_cols] = [table.chunks[0], table.chunks[1]];
+    let mut times = Vec::with_capacity(nt);
+    for row in 0..nt {
+        let chunk = reader.load_chunk(&[row / chunk_rows, column / chunk_cols])?;
+        times.push(chunk[(row % chunk_rows) * chunk_cols + column % chunk_cols]);
+    }
+    Ok(Some(times))
+}
+
+struct ZarrTimeAxis {
+    times: Vec<f64>,
+    dt_s: f64,
+    uniform: bool,
+    method: &'static str,
 }
 
 fn read_time_axis(
     source: &mut ZarrSource,
     index: &ZarrStoreIndex,
     primary: &ZarrArrayMeta,
-) -> Result<(Vec<f64>, f64, bool), ApiError> {
+) -> Result<ZarrTimeAxis, ApiError> {
     let nt = primary.shape[0];
-    let parent_prefix = primary
-        .rel_prefix
-        .rsplit_once('/')
-        .map(|(p, _)| p)
-        .unwrap_or("");
-    let time_candidates = ["time_s", "t", "times", "time"];
-    let time_meta = time_candidates.iter().find_map(|cand| {
-        let same_group = if parent_prefix.is_empty() {
-            (*cand).to_string()
-        } else {
-            format!("{parent_prefix}/{cand}")
-        };
-        index
-            .arrays
-            .iter()
-            .find(|a| a.shape == [nt] && (a.name == same_group || a.name == *cand))
-            .cloned()
-    });
+    let parent = primary.rel_prefix.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let stage = stage_field_path(primary).map(|(stage, _)| stage);
+    let join = |group: &str, name: &str| {
+        if group.is_empty() { name.to_owned() } else { format!("{group}/{name}") }
+    };
+    let declared_dt = declared_zarr_dt(source, index, primary);
+    let measured = |times: Vec<f64>, method| {
+        let (dt_s, uniform) = analyze_time_axis(&times, declared_dt);
+        ZarrTimeAxis { times, dt_s, uniform, method }
+    };
 
-    if let Some(meta) = time_meta {
-        let mut reader = ZarrChunkReader::new(source, &meta);
-        let times = reader.read_all_1d()?;
-        let (dt_s, uniform) = analyze_time_axis(&times, resolve_dt_attr(primary, index));
-        return Ok((times, dt_s, uniform));
+    if let Some(times) = primary.attrs.get("time_s").and_then(Value::as_array)
+        .filter(|times| times.len() == nt)
+        .and_then(|times| times.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
+    {
+        return Ok(measured(times, "field_time_attribute"));
     }
-
-    // Check Fullmag `ZarrFieldSeriesWriter` sibling `samples.csv` (inside array dir, parent dir,
-    // or ancestor stage directory on disk when opening e.g. `stage_0/fields/m.zarr` directly).
-    let sample_csv_name = primary
-        .attrs
-        .get("sample_index_file")
-        .and_then(Value::as_str)
-        .unwrap_or("samples.csv");
-    for rel in [
-        if primary.rel_prefix.is_empty() {
-            sample_csv_name.to_string()
-        } else {
-            format!("{}/{sample_csv_name}", primary.rel_prefix)
-        },
-        if parent_prefix.is_empty() {
-            sample_csv_name.to_string()
-        } else {
-            format!("{parent_prefix}/{sample_csv_name}")
-        },
-    ] {
-        if let Ok(Some(bytes)) = source.read_optional_bytes(&rel) {
-            if let Some(times) = parse_samples_csv_times(&bytes, nt) {
-                let (dt_s, uniform) = analyze_time_axis(&times, resolve_dt_attr(primary, index));
-                return Ok((times, dt_s, uniform));
+    for group in [Some(primary.rel_prefix.as_str()), Some(parent), stage, stage.is_none().then_some("")]
+        .into_iter().flatten()
+    {
+        for name in TIME_NAMES {
+            let path = join(group, name);
+            if let Some(meta) = index.arrays.iter().find(|a| a.shape == [nt] && a.rel_prefix == path) {
+                let times = ZarrChunkReader::new(source, meta).read_all_1d()?;
+                return Ok(measured(times, "time_array"));
             }
         }
+    }
+
+    let sample_csv = primary.attrs.get("sample_index_file").and_then(Value::as_str)
+        .filter(|name| Path::new(name).components().count() == 1
+            && matches!(Path::new(name).components().next(), Some(Component::Normal(_))))
+        .unwrap_or("samples.csv");
+    for group in [Some(primary.rel_prefix.as_str()), Some(parent), stage].into_iter().flatten() {
+        if let Ok(Some(bytes)) = source.read_optional_bytes(&join(group, sample_csv)) {
+            if let Some(times) = parse_samples_csv_times(&bytes, nt) {
+                return Ok(measured(times, "samples_csv"));
+            }
+        }
+    }
+    for group in [stage, Some("")].into_iter().flatten() {
+        if let Ok(Some(bytes)) = source.read_optional_bytes(&join(group, "continuous/index.jsonl")) {
+            if let Some(times) = parse_continuous_index_jsonl_times(&bytes, primary) {
+                return Ok(measured(times, "continuous_index"));
+            }
+        }
+    }
+    if let Some(times) = read_stage_table_axis(source, index, primary)? {
+        return Ok(measured(times, "stage_table"));
     }
     if let ZarrSource::Dir(root) = source {
-        let mut ancestor: Option<&Path> = root.parent();
-        for _ in 0..2 {
-            let Some(dir) = ancestor else { break };
-            let csv_path = dir.join(sample_csv_name);
-            if let Ok(bytes) = fs::read(&csv_path) {
-                if let Some(times) = parse_samples_csv_times(&bytes, nt) {
-                    let (dt_s, uniform) = analyze_time_axis(&times, resolve_dt_attr(primary, index));
-                    return Ok((times, dt_s, uniform));
+        if stage.is_none() {
+            for ancestor in root.ancestors().skip(1).take(2) {
+                if let Ok(bytes) = fs::read(ancestor.join(sample_csv)) {
+                    if let Some(times) = parse_samples_csv_times(&bytes, nt) {
+                        return Ok(measured(times, "samples_csv"));
+                    }
+                }
+                if let Ok(bytes) = fs::read(ancestor.join("continuous/index.jsonl")) {
+                    if let Some(times) = parse_continuous_index_jsonl_times(&bytes, primary) {
+                        return Ok(measured(times, "continuous_index"));
+                    }
                 }
             }
-            let jsonl_path = dir.join("continuous").join("index.jsonl");
-            if let Ok(bytes) = fs::read(&jsonl_path) {
-                if let Some(times) = parse_continuous_index_jsonl_times(&bytes, nt) {
-                    let (dt_s, uniform) = analyze_time_axis(&times, resolve_dt_attr(primary, index));
-                    return Ok((times, dt_s, uniform));
-                }
-            }
-            ancestor = dir.parent();
         }
     }
 
-    // Check Fullmag `ZarrAutosaveWriter` stage `continuous/index.jsonl`.
-    let mut walk = parent_prefix;
-    loop {
-        let rel = if walk.is_empty() {
-            "continuous/index.jsonl".to_string()
-        } else {
-            format!("{walk}/continuous/index.jsonl")
-        };
-        if let Ok(Some(bytes)) = source.read_optional_bytes(&rel) {
-            if let Some(times) = parse_continuous_index_jsonl_times(&bytes, nt) {
-                let (dt_s, uniform) = analyze_time_axis(&times, resolve_dt_attr(primary, index));
-                return Ok((times, dt_s, uniform));
-            }
-        }
-        match walk.rsplit_once('/') {
-            Some((p, _)) => walk = p,
-            None => break,
-        }
-    }
-
-    let dt_s = resolve_dt_attr(primary, index).unwrap_or(DEFAULT_DT_S);
+    let dt_s = declared_dt.unwrap_or(DEFAULT_DT_S);
+    let method = if declared_dt.is_some() { "declared_interval" } else { ASSUMED_SAMPLING };
     let times = (0..nt).map(|i| i as f64 * dt_s).collect();
-    Ok((times, dt_s, true))
+    Ok(ZarrTimeAxis { times, dt_s, uniform: true, method })
 }
 
 fn analyze_time_axis(times: &[f64], dt_attr: Option<f64>) -> (f64, bool) {
@@ -3329,17 +3771,12 @@ pub(crate) fn inspect_trajectory_on_disk(
             };
             let index = index_zarr_store(&mut source, format)?;
             let primary = select_primary_array(&index, array_name)?.clone();
-            let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
-            let attrs = merged_zarr_attrs(&primary, &index);
-            let layout = SpatialLayout::from_shape_attrs_and_hint(
-                &primary.shape,
-                &attrs,
-                grid_hint,
-            )?;
+            let (layout, fem_nodal) = resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
             let cell_size_m = resolve_cell_size_m(&primary, &index);
-            let (times, dt_s, uniform_sampling) = read_time_axis(&mut source, &index, &primary)?;
+            let ZarrTimeAxis { times, dt_s, uniform: uniform_sampling, method } =
+                read_time_axis(&mut source, &index, &primary)?;
             let nyquist_hz = if dt_s > 0.0 { 0.5 / dt_s } else { 0.0 };
-            let k_max_rad_per_m = compute_k_max(layout, cell_size_m);
+            let k_max_rad_per_m = if fem_nodal { 0.0 } else { compute_k_max(layout, cell_size_m) };
 
             // Build bounded time & mean_m preview (zero full-tensor load!).
             let total_elems: usize = primary.shape.iter().product();
@@ -3347,9 +3784,14 @@ pub(crate) fn inspect_trajectory_on_disk(
             let stride = if total_elems <= SMALL_TRAJECTORY_ELEMENTS && layout.nt <= 256 {
                 1usize
             } else {
-                layout.nt.div_ceil(MAX_PREVIEW_FRAMES).max(1)
+                layout.nt.div_ceil(MAX_PREVIEW_FRAMES - 1).max(1)
             };
-            let preview_indices: Vec<usize> = (0..layout.nt).step_by(stride).collect();
+            let mut preview_indices: Vec<usize> = (0..layout.nt).step_by(stride).collect();
+            if let Some(last) = layout.nt.checked_sub(1) {
+                if preview_indices.last().copied() != Some(last) {
+                    preview_indices.push(last);
+                }
+            }
             let time_s_preview: Vec<f64> = preview_indices.iter().map(|&i| times[i]).collect();
 
             // Prefer precomputed `mean_m` [Nt, 3] if present for O(1) preview.
@@ -3386,6 +3828,7 @@ pub(crate) fn inspect_trajectory_on_disk(
                 selected_array: primary.name,
                 arrays: index.arrays.iter().map(ZarrArrayMeta::info).collect(),
                 dt_s,
+                time_sampling_method: Some(method.to_owned()),
                 uniform_sampling,
                 nyquist_hz,
                 k_max_rad_per_m,
@@ -3394,7 +3837,7 @@ pub(crate) fn inspect_trajectory_on_disk(
                 mean_m_preview: [mean_x, mean_y, mean_z],
                 grid_shape: [layout.nx, layout.ny, layout.nz],
                 total_frames: layout.nt,
-                axis_order: layout.axis_order_label().to_string(),
+                axis_order: if fem_nodal { "fem_nodal" } else { layout.axis_order_label() }.to_string(),
                 estimated_full_bytes,
                 device_info: cached_postprocess_device_info(),
             })
@@ -3477,13 +3920,7 @@ pub(crate) fn read_trajectory_frame_on_disk(
             };
             let index = index_zarr_store(&mut source, format)?;
             let primary = select_primary_array(&index, array_name)?.clone();
-            let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
-            let attrs = merged_zarr_attrs(&primary, &index);
-            let layout = SpatialLayout::from_shape_attrs_and_hint(
-                &primary.shape,
-                &attrs,
-                grid_hint,
-            )?;
+            let (layout, _) = resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
             if frame_index >= layout.nt {
                 return Err(ApiError::bad_request(format!(
                     "frame_index {frame_index} out of bounds for trajectory with {} frames",
@@ -3491,7 +3928,7 @@ pub(crate) fn read_trajectory_frame_on_disk(
                 )));
             }
             let cell_size_m = resolve_cell_size_m(&primary, &index);
-            let (times, dt_s, _) = read_time_axis(&mut source, &index, &primary)?;
+            let ZarrTimeAxis { times, dt_s, .. } = read_time_axis(&mut source, &index, &primary)?;
             let time_s = times
                 .get(frame_index)
                 .copied()
@@ -4196,6 +4633,7 @@ fn inspect_hdf5_on_disk(
         selected_array: selected.name,
         arrays,
         dt_s,
+        time_sampling_method: None,
         uniform_sampling,
         nyquist_hz: if dt_s > 0.0 { 0.5 / dt_s } else { 0.0 },
         k_max_rad_per_m: compute_k_max(layout, cell_size_m),
@@ -4441,8 +4879,16 @@ fn validate_pipeline_spec(spec: &TrajectoryPipelineSpec) -> Result<(), ApiError>
     Ok(())
 }
 
-fn compute_cache_key(path: &Path, spec: &TrajectoryPipelineSpec) -> String {
+fn compute_cache_key(path: &Path, spec: &TrajectoryPipelineSpec, axis: Option<&ZarrTimeAxis>) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(b"trajectory-postprocess-v2|");
+    if let Some(axis) = axis {
+        hasher.update(axis.method.as_bytes());
+        hasher.update(axis.dt_s.to_le_bytes());
+        for time in &axis.times {
+            hasher.update(time.to_le_bytes());
+        }
+    }
     hasher.update(path.to_string_lossy().as_bytes());
     hasher.update(b"|");
     if let Ok(meta) = fs::metadata(path) {
@@ -4485,6 +4931,15 @@ pub(crate) fn run_trajectory_pipeline_on_disk(
     spec: &TrajectoryPipelineSpec,
     artifact_dir: Option<&Path>,
 ) -> Result<TrajectoryPostprocessResult, ApiError> {
+    run_trajectory_pipeline_inner(path, spec, artifact_dir, false)
+}
+
+fn run_trajectory_pipeline_inner(
+    path: &Path,
+    spec: &TrajectoryPipelineSpec,
+    artifact_dir: Option<&Path>,
+    include_fem_mode: bool,
+) -> Result<TrajectoryPostprocessResult, ApiError> {
     validate_pipeline_spec(spec)?;
     let format = detect_trajectory_format(path)?;
     // Validate the selected Zarr array before accepting any cached transform.
@@ -4498,10 +4953,17 @@ pub(crate) fn run_trajectory_pipeline_on_disk(
             };
             let index = index_zarr_store(&mut source, format)?;
             let primary = select_primary_array(&index, spec.array_name.as_deref())?.clone();
-            Some((source, index, primary))
+            let axis = read_time_axis(&mut source, &index, &primary)?;
+            Some((source, index, primary, axis))
         }
     };
-    let cache_key = compute_cache_key(path, spec);
+    let cache_key = compute_cache_key(path, spec, zarr_input.as_ref().map(|(_, _, _, axis)| axis));
+
+    let cache_key = if include_fem_mode {
+        format!("{cache_key}:fem-mode")
+    } else {
+        cache_key
+    };
 
     // 1. Check in-memory cache first.
     if let Ok(guard) = result_cache().read() {
@@ -4537,33 +4999,49 @@ pub(crate) fn run_trajectory_pipeline_on_disk(
     // 3. Execute out-of-core transform.
     let mut result = match zarr_input {
         None => run_hdf5_pipeline(path, spec, &cache_key)?,
-        Some((mut source, index, primary)) => {
-            let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
-            let attrs = merged_zarr_attrs(&primary, &index);
-            let layout = SpatialLayout::from_shape_attrs_and_hint(
-                &primary.shape,
-                &attrs,
-                grid_hint,
-            )?;
+        Some((mut source, index, primary, axis)) => {
+            let (layout, fem_nodal) = resolve_zarr_spatial_layout(path, &mut source, &index, &primary)?;
+            if include_fem_mode && !fem_nodal {
+                return Err(ApiError::conflict("The selected trajectory no longer identifies a FEM magnetization field"));
+            }
+            if fem_nodal && (spec.operation != TrajectoryOperation::TemporalFft && spec.operation != TrajectoryOperation::Stft
+                || spec.roi_box.is_some() || spec.z_range.is_some() || spec.roi_crop_absorber
+                || spec.downsample_shape.is_some()
+                || spec.strides.is_some_and(|[_, z, y, x]| [z, y, x] != [1, 1, 1]))
+            {
+                return Err(ApiError::bad_request("FEM nodal trajectories require temporal analysis without regular-grid cropping or spatial resampling"));
+            }
             let cell_size_m = resolve_cell_size_m(&primary, &index);
             let absorber_hint = resolve_absorber_cells_attr(&primary, &index);
-            let (times, dt_s, _) = read_time_axis(&mut source, &index, &primary)?;
             let mut provider = ZarrFrameProvider {
                 reader: ZarrChunkReader::new(&mut source, &primary),
             };
-            execute_transform_pipeline(
+            let mut result = execute_transform_pipeline(
                 &mut provider,
                 path,
                 index.format,
                 &primary.name,
                 layout,
-                &times,
-                dt_s,
+                &axis.times,
+                axis.dt_s,
                 cell_size_m,
                 absorber_hint,
                 spec,
                 &cache_key,
-            )?
+            )?;
+            result.fem_nodal = fem_nodal.then_some(true);
+            if fem_nodal {
+                result.mode_slice_2d = None;
+                if !include_fem_mode {
+                    result.mode_volumes_3d = None;
+                }
+                result.effective_grid_shape = None;
+                result.effective_cell_size_m = None;
+            }
+            if result.time_sampling_method.as_deref() == Some("uniform_measured") {
+                result.time_sampling_method = Some(axis.method.to_owned());
+            }
+            result
         }
     };
 
@@ -4757,10 +5235,10 @@ fn execute_transform_pipeline(
         format,
         array_name,
         spec,
-        eff_dt_s,
+        dt_s,
         cell_size_m,
-        times[t_idx_start],
-        times[t_idx_end - 1],
+        t_idx_start,
+        t_idx_end,
     );
 
     let mut result = match spec.operation {
@@ -4962,13 +5440,8 @@ fn load_reference_m0_roi_zyxc(
             };
             let index = index_zarr_store(&mut source, fmt)?;
             let primary = select_primary_array(&index, array_name)?.clone();
-            let grid_hint = resolve_grid_hint_from_zarr(&primary, &index, &mut source);
-            let attrs = merged_zarr_attrs(&primary, &index);
-            let ref_layout = SpatialLayout::from_shape_attrs_and_hint(
-                &primary.shape,
-                &attrs,
-                grid_hint,
-            )?;
+            let (ref_layout, _) =
+                resolve_zarr_spatial_layout(&resolved, &mut source, &index, &primary)?;
             if roi.x1 > ref_layout.nx || roi.y1 > ref_layout.ny || roi.z1 > ref_layout.nz {
                 return Err(ApiError::bad_request(format!(
                     "reference_m0 grid ({}x{}x{}) is smaller than ROI",
@@ -5939,6 +6412,7 @@ fn run_temporal_fft(
             surface_3d_freq_hz: None,
             mode_slice_2d,
             mode_volumes_3d,
+            fem_nodal: None,
             folded_k_axis_rad_per_m: None,
             folded_heatmap_2d: None,
             stft_times_s: Vec::new(),
@@ -6282,6 +6756,7 @@ fn run_temporal_fft(
         surface_3d_freq_hz: None,
         mode_slice_2d,
         mode_volumes_3d,
+        fem_nodal: None,
         folded_k_axis_rad_per_m: None,
         folded_heatmap_2d: None,
         stft_times_s: Vec::new(),
@@ -6432,6 +6907,7 @@ fn run_dispersion_1d(
             surface_3d_freq_hz: None,
             mode_slice_2d: None,
             mode_volumes_3d: None,
+            fem_nodal: None,
             folded_k_axis_rad_per_m: native.folded_k_axis,
             folded_heatmap_2d,
             stft_times_s: Vec::new(),
@@ -6791,6 +7267,7 @@ fn run_dispersion_1d(
         surface_3d_freq_hz: None,
         mode_slice_2d: None,
         mode_volumes_3d: None,
+        fem_nodal: None,
         folded_k_axis_rad_per_m,
         folded_heatmap_2d,
         stft_times_s: Vec::new(),
@@ -6915,6 +7392,7 @@ fn run_dispersion_3d(
             }),
             mode_slice_2d: None,
             mode_volumes_3d: None,
+            fem_nodal: None,
             folded_k_axis_rad_per_m: None,
             folded_heatmap_2d: None,
             stft_times_s: Vec::new(),
@@ -7185,6 +7663,7 @@ fn run_dispersion_3d(
         }),
         mode_slice_2d: None,
         mode_volumes_3d: None,
+        fem_nodal: None,
         folded_k_axis_rad_per_m: None,
         folded_heatmap_2d: None,
         stft_times_s: Vec::new(),
@@ -7369,6 +7848,7 @@ fn run_stft(
         surface_3d_freq_hz: None,
         mode_slice_2d: None,
         mode_volumes_3d: None,
+        fem_nodal: None,
         folded_k_axis_rad_per_m: None,
         folded_heatmap_2d: None,
         stft_times_s,
@@ -7602,6 +8082,7 @@ fn run_core_tracking(
         surface_3d_freq_hz: None,
         mode_slice_2d: None,
         mode_volumes_3d: None,
+        fem_nodal: None,
         folded_k_axis_rad_per_m: None,
         folded_heatmap_2d: None,
         stft_times_s: Vec::new(),
@@ -7689,20 +8170,20 @@ fn generate_python_script(
     spec: &TrajectoryPipelineSpec,
     dt_s: f64,
     cell_size_m: [f64; 3],
-    t_start_s: f64,
-    t_end_s: f64,
+    frame_start: usize,
+    frame_end: usize,
 ) -> String {
     let escaped_path = path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let array_name_py = serde_json::to_string(array_name).expect("array name is serializable");
+    let zarr_loader = || {
+        let helper = include_str!("trajectory_time_axis.py");
+        format!("import json\nfrom pathlib import Path\nimport zarr\n{helper}\nARRAY_NAME = {array_name_py}\nroot = _open_zarr(PATH)\nARRAY_NAME, array = _select_zarr_array(root, ARRAY_NAME)\ndata = np.asarray(array, dtype=np.float64)\ntime_s = _zarr_time_axis(root, array, ARRAY_NAME, PATH)\nif data.ndim == 2 and ARRAY_NAME.endswith('/fields/m') and data.shape[1] % 3 == 0:\n    fem = _stage_field_is_component_major(root, array, ARRAY_NAME)\n    data = data.reshape(data.shape[0], 3, -1).transpose(0, 2, 1) if fem else data.reshape(data.shape[0], -1, 3)")
+    };
     let loader_block = match format {
         TrajectoryFormat::Hdf5 => format!(
             "import h5py\nwith h5py.File(PATH, \"r\") as f:\n    data = np.asarray(f[\"{array_name}\"], dtype=np.float64)\n    time_s = np.asarray(f[\"time_s\"], dtype=np.float64) if \"time_s\" in f else np.arange(data.shape[0]) * DT_S"
         ),
-        TrajectoryFormat::ZarrZip => format!(
-            "import zarr\nstore = zarr.ZipStore(PATH, mode=\"r\")\nroot = zarr.open(store, mode=\"r\")\ndata = np.asarray(root[\"{array_name}\"], dtype=np.float64)\ntime_s = np.asarray(root[\"time_s\"], dtype=np.float64) if \"time_s\" in root else np.arange(data.shape[0]) * DT_S"
-        ),
-        TrajectoryFormat::ZarrV2 | TrajectoryFormat::ZarrV3 => format!(
-            "import zarr\nroot = zarr.open(PATH, mode=\"r\")\ndata = np.asarray(root[\"{array_name}\"], dtype=np.float64)\ntime_s = np.asarray(root[\"time_s\"], dtype=np.float64) if \"time_s\" in root else np.arange(data.shape[0]) * DT_S"
-        ),
+        TrajectoryFormat::ZarrZip | TrajectoryFormat::ZarrV2 | TrajectoryFormat::ZarrV3 => zarr_loader(),
     };
 
     let is_transverse = matches!(spec.component, TrajectoryComponent::Transverse);
@@ -7879,8 +8360,8 @@ from scipy import signal
 PATH = "{escaped_path}"
 DT_S = {dt_s:.6e}
 CELL_SIZE_M = ({dx:.6e}, {dy:.6e}, {dz:.6e})
-T_START_S = {t_start_s:.6e}
-T_END_S = {t_end_s:.6e}
+FRAME_START = {frame_start}
+FRAME_END = {frame_end}
 ROI_CROP_ABSORBER = {roi_crop}
 ROI_BOX = {roi_box_py}
 STRIDES_TZYX = {strides_py}
@@ -7889,8 +8370,7 @@ FFT_METHOD = "{fft_method_py}"
 
 {loader_block}
 
-mask = (time_s >= T_START_S - 1e-18) & (time_s <= T_END_S + 1e-18)
-t_win = time_s[mask][::STRIDES_TZYX[0]]
+t_win = time_s[FRAME_START:FRAME_END:STRIDES_TZYX[0]]
 if len(t_win) >= 2:
     _dts = np.diff(t_win)
     if not np.all(np.isfinite(_dts)) or np.any(_dts <= 0.0):
@@ -7899,7 +8379,7 @@ if len(t_win) >= 2:
 else:
     dt_eff = DT_S * STRIDES_TZYX[0]
 
-roi = data[mask][::STRIDES_TZYX[0]]
+roi = data[FRAME_START:FRAME_END:STRIDES_TZYX[0]]
 # 1) Apply ROI crop BEFORE spatial striding/downsampling (matches Fullmag backend)
 if ROI_BOX is not None and roi.ndim >= 4:
     x0, x1, y0, y1 = ROI_BOX
@@ -8134,7 +8614,7 @@ mod tests {
         .unwrap();
         let mut spec = base_spec(&bundle, TrajectoryOperation::TemporalFft);
         spec.compute_device = TrajectoryComputeDevice::Cpu;
-        let cached_key = compute_cache_key(&bundle, &spec);
+        let cached_key = compute_cache_key(&bundle, &spec, None);
         run_trajectory_pipeline_on_disk(&bundle, &spec, None).unwrap();
         assert!(
             run_trajectory_pipeline_on_disk(&bundle, &spec, None)
@@ -8166,7 +8646,7 @@ mod tests {
                     matches!(frame, Err(error) if error.message.contains("FEM mesh-aware analysis"))
                 );
             }
-            assert_eq!(compute_cache_key(&bundle, &spec), cached_key);
+            assert_eq!(compute_cache_key(&bundle, &spec, None), cached_key);
             let transform = run_trajectory_pipeline_on_disk(&bundle, &spec, None);
             assert!(
                 matches!(transform, Err(error) if error.message.contains("FEM mesh-aware analysis"))
@@ -8214,6 +8694,112 @@ mod tests {
             "metadata-first inspect took {} ms, expected < 50 ms",
             elapsed.as_millis()
         );
+    }
+
+    #[test]
+    fn fem_stage_zarr_fft_uses_the_named_table_time_column_and_preserves_nodal_phase() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("results.zarr");
+        let stage = store.join("stages/stage_0001_ringdown");
+        let array_name = "stages/stage_0001_ringdown/fields/m";
+        let nt = 10_000usize;
+        let dt = 10e-12;
+        let f1 = 7.80e9;
+        let f2 = 10.39e9;
+        let nodes = 5;
+        let write_array = |path: &Path, width: usize, attrs: Value, values: Vec<f64>| {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join(".zarray"), serde_json::to_vec(&serde_json::json!({
+                "zarr_format": 2, "shape": [nt, width], "chunks": [nt, width],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "filters": null,
+                "order": "C", "dimension_separator": "."
+            })).unwrap()).unwrap();
+            fs::write(path.join(".zattrs"), serde_json::to_vec(&attrs).unwrap()).unwrap();
+            fs::write(path.join("0.0"), values.into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>()).unwrap();
+        };
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(store.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        let table = (0..nt).flat_map(|it| [it as f64, 0.3e-9 + it as f64 * dt]).collect();
+        write_array(&stage.join("table"), 2, serde_json::json!({"quantities":["step","t"]}), table);
+        let mut frames = Vec::new();
+        for it in 0..nt {
+            let time = it as f64 * dt;
+            let a = 2.0 * PI * f1 * time;
+            let b = 2.0 * PI * f2 * time;
+            // Each component is contiguous. The last node belongs only to air.
+            frames.extend((0..nodes).map(|node| (node + 1) as f64 * a.cos()));
+            frames.extend((0..nodes).map(|node| (node + 1) as f64 * a.sin()));
+            frames.extend((0..nodes).map(|node| if node < 4 { 2.0 * a.cos() + b.cos() } else { 0.0 }));
+        }
+        write_array(&store.join(array_name), nodes * 3, serde_json::json!({
+            "quantity":"m", "dt_s": 1.0e-12, "provenance": {"execution_engine":"fem_native_gpu"}
+        }), frames);
+        let payload = fullmag_runner::FemMeshPayload {
+            mesh_name: "ringdown".into(),
+            mesh_id: "ringdown:test".into(),
+            nodes: vec![[0.,0.,0.], [1e-9,0.,0.], [0.,1e-9,0.], [0.,0.,1e-9], [0.,0.,-1e-9]],
+            cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0,1,2,3], [0,2,1,4]]),
+            facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0,1,3], [0,2,4]]),
+            element_markers: vec![1,0],
+            boundary_markers: vec![1, 0],
+            periodic_boundary_pairs: vec![],
+            periodic_node_pairs: vec![],
+            object_segments: vec![],
+            mesh_parts: vec![],
+            domain_mesh_mode: Some("shared_domain_mesh_with_air".into()),
+            domain_frame: None,
+            generation_id: Some("ringdown:test".into()),
+            per_domain_quality: Default::default(),
+            build_report: None,
+        };
+        fs::write(stage.join("fem_mesh.json"), serde_json::to_vec(&payload).unwrap()).unwrap();
+        let meta = inspect_trajectory_on_disk(&store, Some(array_name)).unwrap();
+        assert_eq!(meta.axis_order, "fem_nodal");
+        assert_eq!(meta.time_sampling_method.as_deref(), Some("stage_table"));
+        assert!((meta.dt_s - dt).abs() < 1e-22);
+        let mut spec = base_spec(&store, TrajectoryOperation::TemporalFft);
+        spec.array_name = Some(array_name.to_owned());
+        spec.window = TrajectoryWindow::Rect;
+        spec.zero_pad_factor = 1;
+        spec.compute_device = TrajectoryComputeDevice::Cpu;
+        let result = run_trajectory_pipeline_on_disk(&store, &spec, None).unwrap();
+        assert!((result.dt_s_effective.unwrap() - dt).abs() < 1e-22);
+        assert!(result.fem_nodal.unwrap());
+        assert!(result.mode_slice_2d.is_none() && result.mode_volumes_3d.is_none());
+        assert!(result.peaks.iter().any(|peak| (peak.frequency_hz - f1).abs() < 1.0));
+        assert!(result.peaks.iter().any(|peak| (peak.frequency_hz - f2).abs() < 1.0));
+
+        spec.focus_frequency_hz = Some(f1);
+        spec.extract_mode_3d = true;
+        spec.component = TrajectoryComponent::All;
+        let mode = run_trajectory_pipeline_inner(&store, &spec, None, true).unwrap()
+            .mode_volumes_3d.unwrap().remove(0);
+        let support = read_fem_mode_support(&store, Some(array_name), None).unwrap();
+        let mesh = support.mesh.unwrap();
+        let (indices, values) = magnetic_fem_mode_values(&mesh, None, &mode).unwrap();
+        assert_eq!(indices, [0, 1, 2, 3]);
+        for (index, node) in values.chunks_exact(6).enumerate() {
+            let amplitude = (index + 1) as f64;
+            for (actual, expected) in node.iter().zip([amplitude, 0., 0., -amplitude, 2., 0.]) {
+                assert!((actual - expected).abs() < 1e-7, "node {index}: {node:?}");
+            }
+        }
+        let bytes = encode_fem_mode(&mesh, None, &mode).unwrap();
+        let topology_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[4..8], b"FMMT");
+        assert_eq!(&bytes[4+topology_len..8+topology_len], b"FMVP");
+    }
+
+    #[test]
+    fn zarr_field_index_selects_only_the_requested_stage_and_quantity() {
+        let primary = parse_zarr_v2_array("stages/stage_0001_ringdown/fields/m", &serde_json::json!({
+            "shape":[2,6], "chunks":[1,6], "dtype":"<f8"
+        }), Map::new()).unwrap();
+        let bytes = br#"{"payload_ref":"stages/stage_0000_relax/fields/m/0","coordinate":{"kind":"physical_time","time_s":0.0}}
+{"payload_ref":"stages/stage_0001_ringdown/fields/h/0","coordinate":{"kind":"physical_time","time_s":0.1}}
+{"payload_ref":"stages/stage_0001_ringdown/fields/m/1","coordinate":{"kind":"physical_time","time_s":0.3}}
+{"payload_ref":"stages/stage_0001_ringdown/fields/m/0","coordinate":{"kind":"physical_time","time_s":0.2}}"#;
+        assert_eq!(parse_continuous_index_jsonl_times(bytes, &primary), Some(vec![0.2, 0.3]));
     }
 
     #[test]

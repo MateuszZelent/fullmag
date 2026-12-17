@@ -23,7 +23,7 @@ use crate::fdm::gpu::cuda::native::{
 use crate::native_fem::{NativeFemFieldSnapshot, NativeFemFieldSnapshotInfo};
 use crate::schedules::FieldScheduleClock;
 use crate::table_autosave::{TableAutosaveConfig, TableStore};
-use crate::types::{ExecutionProvenance, FieldSnapshot, RunError, SolverAttemptRecord, StepStats};
+use crate::types::{ExecutionProvenance, FemMeshPayload, FieldSnapshot, RunError, SolverAttemptRecord, StepStats};
 use fullmag_engine::{
     AdaptiveAttemptDecision, AdaptiveAttemptReason, AdaptiveAttemptRecord,
     MAX_ADAPTIVE_ATTEMPT_RECORDS,
@@ -831,9 +831,17 @@ impl ArtifactPipeline {
             .sampling()
             .stage_autosave
             .clone()
-            .map(|policy| StageAutosavePipelineConfig {
-                stage_id: stage_id.clone(),
-                policy,
+            .map(|policy| {
+                let mesh = match &plan.backend_plan {
+                    fullmag_ir::BackendPlanIR::Fem(fem)
+                        if policy.format == fullmag_ir::AutosaveFormatIR::Zarr
+                            && policy.fields.iter().any(|field| field.quantity == "m") =>
+                    {
+                        Some(Box::new(FemMeshPayload::from(fem)))
+                    }
+                    _ => None,
+                };
+                StageAutosavePipelineConfig { stage_id: stage_id.clone(), policy, mesh }
             });
         let physics_execution_context =
             crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_plan(
@@ -1117,6 +1125,7 @@ impl ArtifactPipeline {
 struct StageAutosavePipelineConfig {
     stage_id: String,
     policy: fullmag_ir::StageAutosaveIR,
+    mesh: Option<Box<FemMeshPayload>>,
 }
 
 enum StageAutosaveWriter {
@@ -1226,7 +1235,10 @@ impl StageAutosaveRuntime {
                 StageAutosaveWriter::Txt(crate::autosave_txt::TxtAutosaveWriter::new(output_dir))
             }
             fullmag_ir::AutosaveFormatIR::Zarr => {
-                StageAutosaveWriter::Zarr(crate::autosave_zarr::ZarrAutosaveWriter::new(output_dir))
+                StageAutosaveWriter::Zarr(
+                    crate::autosave_zarr::ZarrAutosaveWriter::new(output_dir)
+                        .with_fem_mesh(config.mesh),
+                )
             }
             fullmag_ir::AutosaveFormatIR::Hdf5 => {
                 #[cfg(feature = "stage-autosave-hdf5")]
@@ -3405,6 +3417,7 @@ mod tests {
         };
         let stage_autosave = StageAutosavePipelineConfig {
             stage_id: "run".into(),
+            mesh: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),
@@ -4745,6 +4758,7 @@ mod tests {
     fn physical_field_autosave_config(period: f64) -> StageAutosavePipelineConfig {
         StageAutosavePipelineConfig {
             stage_id: "run".into(),
+            mesh: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),
@@ -4928,6 +4942,7 @@ mod tests {
         };
         let stage_autosave = StageAutosavePipelineConfig {
             stage_id: "run".into(),
+            mesh: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),
@@ -5005,6 +5020,7 @@ mod tests {
         };
         let stage_autosave = StageAutosavePipelineConfig {
             stage_id: "relax".into(),
+            mesh: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),
@@ -5122,6 +5138,7 @@ mod tests {
         };
         let stage_autosave = StageAutosavePipelineConfig {
             stage_id: "relax".into(),
+            mesh: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),
@@ -5305,6 +5322,7 @@ mod tests {
         };
         let stage_autosave = StageAutosavePipelineConfig {
             stage_id: "relax".into(),
+            mesh: None,
             policy: fullmag_ir::StageAutosaveIR {
                 kind: "stage_autosave".into(),
                 target: "state".into(),

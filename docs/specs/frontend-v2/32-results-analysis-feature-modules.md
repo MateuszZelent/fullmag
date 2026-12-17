@@ -139,6 +139,7 @@ GET      /v2/workspace/browse?path=...
 GET      /v2/analysis/postprocessing/trajectories/list
 POST     /v2/analysis/postprocessing/trajectories/inspect
 POST     /v2/analysis/postprocessing/trajectories/run          (z opcjonalnym roi_box: [x0, x1, y0, y1])
+POST     /v2/analysis/postprocessing/trajectories/fem-mode     (binarny mod FEM przy wybranej częstotliwości)
 POST     /v2/analysis/postprocessing/trajectories/scan-folder  (< 150 ms, auto-wykrywanie sweepu)
 GET      /v2/analysis/runs/{run_id}/datasets                   (?folder_path=...&project_id=...)
 GET      /v2/analysis/runs/{run_id}/fields/{quantity_id}/samples/vector  (FMVP v5, walidacja wobec siatki biegu)
@@ -146,6 +147,22 @@ GET      /v2/analysis/runs/{run_id}/fields/{quantity_id}/mesh            (FMMT v
 GET      /v2/analysis/runs/{run_id}/hysteresis/{stage_id}/{points,metrics,branches,minor-loops,steps/{point_id}}
 GET/PUT  /v2/analysis/persistence/sidecar?folder_path=...      (.fullmag-analysis.json)
 ```
+
+Dla etapowych trajektorii Zarr Postprocess używa rzeczywistych czasów klatek.
+Czyta oś pola, indeks próbek lub kolumnę czasu tabeli tego samego etapu, jeśli
+liczba wierszy zgadza się z liczbą klatek. W dalszej kolejności używa zadeklarowanego
+odstępu. Odpowiedź oznacza brak fizycznego czasu jako `assumed_1ps`.
+
+`fem-mode` odpowiada binarnie. Pierwsze cztery bajty to długość FMMT v2
+jako `u32` little-endian. Za topologią znajduje się FMVP v5 z jawnymi
+indeksami magnetycznych węzłów i sześcioma wartościami
+`Re(mx), Im(mx), Re(my), Im(my), Re(mz), Im(mz)` na węzeł.
+Identyfikator topologii wiąże wartości z kolejnością siatki. Nowe zapisy FEM
+zawierają siatkę w katalogu etapu Zarr. Starsze zapisane wyniki mogą użyć siatki
+z metadanych przypiętej próby, jeśli odcisk topologii jest zgodny. Archiwum bez
+odpowiadającej siatki nadal obsługuje widmo czasowe. Zasób modu zwraca wtedy
+konflikt z informacją o brakującej geometrii.
+
 
 - **Polityka ścieżek (Call C):** Akceptowane są jawne, zkanonizowane ścieżki bezwzględne na hoście (`std::fs::canonicalize`, spójnie z `workspace_items.rs`); względne `..`, zerwane dowiązania symboliczne oraz nieczytelne lub błędne typy ścieżek są odrzucane (`400`/`403`).
 - **Mostkowanie projektów:** `results.rs::load_result_indices_for_run` obsługuje również `/v2/persistence/projects/{project_id}/runs/{run_id}` (`study-results`, `solution-sets`) z `capabilities.comparison = true` przy >1 biegu.

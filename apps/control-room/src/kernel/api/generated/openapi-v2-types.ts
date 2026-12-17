@@ -20,6 +20,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/analysis/postprocessing/trajectories/fem-mode": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_postprocessing_trajectories_fem_mode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/postprocessing/trajectories/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_postprocessing_trajectories_inspect"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/analysis/postprocessing/trajectories/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_analysis_postprocessing_trajectories_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/analysis/runs": {
         parameters: {
             query?: never;
@@ -2419,6 +2467,38 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["analysis_patch_sessions_current_analysis_postprocessing_definitions_definition_id"];
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/postprocessing/trajectories/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_sessions_current_analysis_postprocessing_trajectories_inspect"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/current/analysis/postprocessing/trajectories/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_sessions_current_analysis_postprocessing_trajectories_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v2/sessions/current/analysis/references/analytic-models": {
@@ -7422,6 +7502,38 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["analysis_patch_sessions_session_id_analysis_postprocessing_definitions_definition_id"];
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/postprocessing/trajectories/inspect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_sessions_session_id_analysis_postprocessing_trajectories_inspect"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/sessions/{session_id}/analysis/postprocessing/trajectories/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["analysis_post_sessions_session_id_analysis_postprocessing_trajectories_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v2/sessions/{session_id}/analysis/references/analytic-models": {
@@ -21262,6 +21374,40 @@ export interface components {
             status: string;
         };
         PositiveThreadCountSchema: number;
+        PostprocessComputeTelemetry: {
+            backend_label: string;
+            /** Format: double */
+            elapsed_ms: number;
+            /** Format: int64 */
+            estimated_vram_bytes: number;
+            executed_mode: string;
+            fallback_reason?: string | null;
+            /** Format: int64 */
+            free_vram_bytes: number;
+            requested_device: string;
+            /** Format: int32 */
+            tile_count: number;
+            /** Format: int64 */
+            usable_vram_bytes: number;
+        };
+        PostprocessDeviceInfo: {
+            /** Format: int32 */
+            cpu_threads: number;
+            /** Format: int32 */
+            cuda_device_count: number;
+            device_name: string;
+            /** Format: int64 */
+            free_vram_bytes: number;
+            has_cublas: boolean;
+            has_cuda: boolean;
+            has_cudss: boolean;
+            has_cufft: boolean;
+            has_mkl_dfti: boolean;
+            has_openmp: boolean;
+            native_linked: boolean;
+            /** Format: int64 */
+            total_vram_bytes: number;
+        };
         /** @description Published data identity a definition refers to; never array indices. */
         PostprocessingDataRef: {
             branch_id?: string | null;
@@ -27283,6 +27429,257 @@ export interface components {
             message: string;
             severity: string;
         };
+        TrajectoryArrayInfo: {
+            chunks: number[];
+            dtype: string;
+            name: string;
+            shape: number[];
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        /** @enum {string} */
+        TrajectoryBaseline: "initial" | "mean" | "raw" | "initial_and_mean" | "reference_m0";
+        /** @enum {string} */
+        TrajectoryComponent: "mx" | "my" | "mz" | "transverse" | "all" | "mx_my" | "mx_mz" | "my_mz";
+        /** @enum {string} */
+        TrajectoryComputeDevice: "auto" | "gpu" | "cpu";
+        TrajectoryCoreTrajectory: {
+            /** Format: double */
+            gyrotropic_frequency_hz?: number | null;
+            t_s: number[];
+            topological_charge: number[];
+            x_m: number[];
+            y_m: number[];
+        };
+        /** @enum {string} */
+        TrajectoryDetrend: "none" | "mean" | "linear";
+        /** @enum {string} */
+        TrajectoryFftMethod: "coherent_mean" | "incoherent_power";
+        /** @enum {string} */
+        TrajectoryFoldAgg: "sum" | "max";
+        /** @enum {string} */
+        TrajectoryFormat: "zarr_v2" | "zarr_v3" | "zarr_zip" | "hdf5";
+        TrajectoryHeatmap2D: {
+            /** @description `[rows, cols]`. */
+            shape: number[];
+            /** @description Row-major flattened values of length `shape[0] * shape[1]`. */
+            values: number[];
+        };
+        TrajectoryInspectRequest: {
+            array_name?: string | null;
+            path: string;
+        };
+        TrajectoryInspectResponse: {
+            arrays: components["schemas"]["TrajectoryArrayInfo"][];
+            /** @description Detected storage axis order (e.g. `t_x_y_z_c`, `t_z_y_x_c`, `soa_t_c_cell`, `stage_2d`). */
+            axis_order?: string;
+            cell_size_m: number[];
+            device_info?: null | components["schemas"]["PostprocessDeviceInfo"];
+            /** Format: double */
+            dt_s: number;
+            /**
+             * Format: int64
+             * @description Estimated f64 memory footprint of the full selected array in bytes.
+             */
+            estimated_full_bytes?: number;
+            format: components["schemas"]["TrajectoryFormat"];
+            /** @description Canonical `[nx, ny, nz]` spatial grid dimensions of `selected_array`. */
+            grid_shape?: number[];
+            /** Format: double */
+            k_max_rad_per_m: number;
+            mean_m_preview: number[][];
+            /** Format: double */
+            nyquist_hz: number;
+            path: string;
+            selected_array: string;
+            time_s_preview: number[];
+            /** @description Source of the Zarr time scale. `assumed_1ps` indicates an unverified physical axis. */
+            time_sampling_method?: string | null;
+            /** @description Total number of time samples along axis 0 of `selected_array`. */
+            total_frames?: number;
+            uniform_sampling: boolean;
+        };
+        TrajectoryModeSlice2D: {
+            /** @description Row-major `ny * nx` (index `y * nx + x`) amplitude `|m_tilde(x, y, f0)|`. */
+            amplitude: number[];
+            /** @description Effective spatial cell spacing `[dx, dy, dz]` in meters after striding/downsampling. */
+            cell_size_m?: number[] | null;
+            /** @description Component channel represented by this 2D slice (`mx`, `my`, `mz`, `transverse`, `all`). */
+            component?: string | null;
+            /** Format: double */
+            focus_frequency_hz: number;
+            /** @description Equilibrium magnetization unit vector `m0` estimated from the ROI initial frame. */
+            m0_dir?: number[] | null;
+            nx: number;
+            ny: number;
+            /** @description Row-major `ny * nx` (index `y * nx + x`) phase `arg(m_tilde(x, y, f0))` in radians `[-pi, pi]`. */
+            phase: number[];
+        };
+        TrajectoryModeVolume3D: {
+            cell_size_m: number[];
+            /** @description Ordered list of extracted components (e.g. `["mx", "my", "mz"]` or `["mz"]`). */
+            components: string[];
+            /** Format: double */
+            focus_frequency_hz: number;
+            /** @description Flattened `[((iz * ny + iy) * nx + ix) * n_comp + ch]` imaginary part. */
+            im: number[];
+            /** @description Equilibrium magnetization unit vector `m0` estimated from the ROI initial frame. */
+            m0_dir?: number[] | null;
+            nx: number;
+            ny: number;
+            nz: number;
+            /** @description Flattened `[((iz * ny + iy) * nx + ix) * n_comp + ch]` real part. */
+            re: number[];
+        };
+        /** @enum {string} */
+        TrajectoryOperation: "temporal_fft" | "dispersion_1d" | "dispersion_3d" | "stft" | "core_tracking";
+        /** @enum {string} */
+        TrajectoryOrthAvgMode: "coherent_magnetization" | "incoherent_power";
+        TrajectoryPipelineSpec: {
+            absorber_margin_cells?: number | null;
+            /** Format: double */
+            als_lambda?: number | null;
+            /** Format: double */
+            als_p?: number | null;
+            /** @description Optional Asymmetric Least Squares (ALS / Tikhonov) background removal on output PSD / heatmap. */
+            apply_als_baseline?: boolean;
+            array_name?: string | null;
+            /** Format: double */
+            axis_angle_deg?: number | null;
+            baseline?: components["schemas"]["TrajectoryBaseline"];
+            component?: components["schemas"]["TrajectoryComponent"];
+            /** @description Execution device policy (`auto` = GPU with automatic VRAM check & CPU fallback, `gpu`, `cpu`). */
+            compute_device?: components["schemas"]["TrajectoryComputeDevice"];
+            detrend?: components["schemas"]["TrajectoryDetrend"];
+            /** @description Optional block-mean spatial downsampling target `[tz, ty, tx]` (e.g. `[1, 50, 50]` for fast draft FFT). */
+            downsample_shape?: number[] | null;
+            /** @description When true, also return full 3D complex vector mode volumes (`mode_volumes_3d`). */
+            extract_mode_3d?: boolean;
+            /** Format: double */
+            f_max_hz?: number | null;
+            /**
+             * Format: double
+             * @description Optional frequency band cutoff `[f_min_hz, f_max_hz]`.
+             */
+            f_min_hz?: number | null;
+            fft_method?: components["schemas"]["TrajectoryFftMethod"];
+            /** @description Optional batch of focus frequencies for simultaneous multi-peak mode extraction. */
+            focus_frequencies_hz?: number[];
+            /** Format: double */
+            focus_frequency_hz?: number | null;
+            fold_agg?: components["schemas"]["TrajectoryFoldAgg"];
+            /**
+             * Format: double
+             * @description Optional lattice period `a` in meters for 1st Brillouin zone folding `[-pi/a, +pi/a]`.
+             */
+            fold_period_m?: number | null;
+            frame_end?: number | null;
+            /** @description Optional explicit frame index range `[frame_start, frame_end)` (overrides `t_start_s`/`t_end_s` when set). */
+            frame_start?: number | null;
+            /**
+             * Format: int32
+             * @description Spatial zero-padding factor (`1`, `2`, `4`) for dispersion k-space interpolation.
+             */
+            k_zero_pad_factor?: number;
+            operation?: components["schemas"]["TrajectoryOperation"];
+            /** @description Orthogonal axis reduction mode for dispersion (`coherent_magnetization` or `incoherent_power`). */
+            orth_avg_mode?: components["schemas"]["TrajectoryOrthAvgMode"];
+            path: string;
+            persist_to_results?: boolean;
+            /** @description Optional path to an external equilibrium / post-relaxation trajectory or snapshot for `reference_m0`. */
+            reference_m0_path?: string | null;
+            /** @description Explicitly zero the 0 Hz (DC) frequency bin after FFT. */
+            remove_dc_bin?: boolean;
+            /** @description Optional explicit 2D spatial crop `[x0, x1, y0, y1]` (half-open cell indices). */
+            roi_box?: number[] | null;
+            roi_crop_absorber?: boolean;
+            /** @description Spatial window applied before k-space FFT in dispersion transforms. */
+            space_window?: components["schemas"]["TrajectoryWindow"];
+            /** Format: double */
+            space_window_param?: number | null;
+            stft_hop_samples?: number | null;
+            stft_window_samples?: number | null;
+            /** @description Optional decimation strides `[st, sz, sy, sx]` (e.g. `[1, 1, 2, 2]` = `[::1, ::1, ::2, ::2]`). */
+            strides?: number[] | null;
+            /** Format: double */
+            t_end_s?: number | null;
+            /** Format: double */
+            t_start_s?: number | null;
+            /**
+             * Format: int64
+             * @description Optional VRAM budget cap in MiB for GPU execution / testing VRAM fallback.
+             */
+            vram_budget_mb?: number | null;
+            window?: components["schemas"]["TrajectoryWindow"];
+            /**
+             * Format: double
+             * @description Optional window shape parameter (Kaiser `beta`, default `6.0`; Tukey `alpha`, default `0.5`).
+             */
+            window_param?: number | null;
+            /** @description Optional Z-layer range `[z0, z1)` (half-open cell indices). */
+            z_range?: number[] | null;
+            /** Format: int32 */
+            zero_pad_factor?: number;
+        };
+        TrajectoryPostprocessResult: {
+            als_baseline?: number[] | null;
+            amplitude_spectrum?: number[] | null;
+            cache_key: string;
+            cached: boolean;
+            chi_imag: number[];
+            chi_real: number[];
+            compute_telemetry?: null | components["schemas"]["PostprocessComputeTelemetry"];
+            core_trajectory?: null | components["schemas"]["TrajectoryCoreTrajectory"];
+            /** Format: double */
+            dt_s_effective?: number | null;
+            effective_cell_size_m?: number[] | null;
+            effective_grid_shape?: number[] | null;
+            effective_nt?: number | null;
+            /** @description The spatial carrier is canonical FEM nodes. Use the binary FEM mode resource at a selected peak. */
+            fem_nodal?: boolean | null;
+            folded_heatmap_2d?: null | components["schemas"]["TrajectoryHeatmap2D"];
+            folded_k_axis_rad_per_m?: number[] | null;
+            frequencies_hz: number[];
+            heatmap_2d?: null | components["schemas"]["TrajectoryHeatmap2D"];
+            k2_axis_rad_per_m: number[];
+            k_axis_rad_per_m: number[];
+            mode_slice_2d?: null | components["schemas"]["TrajectoryModeSlice2D"];
+            mode_volumes_3d?: components["schemas"]["TrajectoryModeVolume3D"][] | null;
+            n_fft?: number | null;
+            operation: components["schemas"]["TrajectoryOperation"];
+            peaks: components["schemas"]["TrajectorySpectralPeak"][];
+            persisted_artifact_path?: string | null;
+            power_spectrum?: number[] | null;
+            psd: number[];
+            psd_unit?: string | null;
+            python_script: string;
+            spectrum_quantity?: string | null;
+            stft_times_s: number[];
+            surface_3d_freq_hz?: null | components["schemas"]["TrajectorySurface3D"];
+            time_sampling_method?: string | null;
+        };
+        TrajectorySpectralPeak: {
+            /** Format: double */
+            frequency_hz: number;
+            /** Format: double */
+            fwhm_hz?: number | null;
+            /** Format: double */
+            power: number;
+            /** Format: double */
+            q_factor?: number | null;
+        };
+        TrajectorySurface3D: {
+            /** Format: double */
+            focus_frequency_hz: number;
+            /** @description Row-major iso-frequency contour slice `S(k1, k2, focus_frequency_hz)`. */
+            ifc_slice_values?: number[];
+            /** @description `[nk1, nk2]`. */
+            shape: number[];
+            /** @description Row-major flattened ridge frequencies in Hz of length `shape[0] * shape[1]`. */
+            values: number[];
+        };
+        /** @enum {string} */
+        TrajectoryWindow: "hann" | "hamming" | "blackman_harris" | "kaiser" | "tukey" | "flattop" | "rect";
         TransportAuthoringCapability: {
             authoring_allowed: boolean;
             reason: string;
@@ -28114,6 +28511,167 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    analysis_post_analysis_postprocessing_trajectories_fem_mode: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrajectoryPipelineSpec"];
+            };
+        };
+        responses: {
+            /** @description One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description A FEM magnetization trajectory and one focus frequency are required */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description FEM geometry or canonical node ordering could not be established */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_analysis_postprocessing_trajectories_inspect: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrajectoryInspectRequest"];
+            };
+        };
+        responses: {
+            /** @description Metadata-first trajectory inspection */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrajectoryInspectResponse"];
+                };
+            };
+            /** @description Invalid trajectory path or format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Trajectory not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description HDF5 support disabled at build time */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_analysis_postprocessing_trajectories_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrajectoryPipelineSpec"];
+            };
+        };
+        responses: {
+            /** @description Trajectory postprocessing result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrajectoryPostprocessResult"];
+                };
+            };
+            /** @description Invalid pipeline specification */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Trajectory or array not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description HDF5 support disabled at build time */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -37168,6 +37726,124 @@ export interface operations {
             };
             /** @description Revision conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_sessions_current_analysis_postprocessing_trajectories_inspect: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrajectoryInspectRequest"];
+            };
+        };
+        responses: {
+            /** @description Metadata-first trajectory inspection */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrajectoryInspectResponse"];
+                };
+            };
+            /** @description Invalid trajectory path or format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Trajectory not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description HDF5 support disabled at build time */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_sessions_current_analysis_postprocessing_trajectories_run: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrajectoryPipelineSpec"];
+            };
+        };
+        responses: {
+            /** @description Trajectory postprocessing result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrajectoryPostprocessResult"];
+                };
+            };
+            /** @description Invalid pipeline specification */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Trajectory or array not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description HDF5 support disabled at build time */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -58035,6 +58711,130 @@ export interface operations {
             };
             /** @description Revision conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_sessions_session_id_analysis_postprocessing_trajectories_inspect: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrajectoryInspectRequest"];
+            };
+        };
+        responses: {
+            /** @description Metadata-first trajectory inspection */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrajectoryInspectResponse"];
+                };
+            };
+            /** @description Invalid trajectory path or format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Trajectory not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description HDF5 support disabled at build time */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    analysis_post_sessions_session_id_analysis_postprocessing_trajectories_run: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional current-session identity in canonical form `session=<encodeURIComponent(session_id)>&epoch=<encodeURIComponent(session_epoch)>&request_scope_epoch=<encodeURIComponent(request_scope_epoch)>`. Bootstrap, legacy, and input-only inspection requests may omit it; context-bound current-session handlers reject a stale value with 409. */
+                "x-fullmag-session-scope"?: components["parameters"]["FullmagSessionScope"];
+            };
+            path: {
+                /** @description Live session identifier */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrajectoryPipelineSpec"];
+            };
+        };
+        responses: {
+            /** @description Trajectory postprocessing result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrajectoryPostprocessResult"];
+                };
+            };
+            /** @description Invalid pipeline specification */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Trajectory or array not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description HDF5 support disabled at build time */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };

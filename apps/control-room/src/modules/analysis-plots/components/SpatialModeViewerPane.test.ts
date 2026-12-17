@@ -722,14 +722,13 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
       ]),
     };
 
-    const result = spatialFieldFromDecodedComplex(
-      complex as unknown as Parameters<typeof spatialFieldFromDecodedComplex>[0],
-      topology as unknown as Parameters<typeof spatialFieldFromDecodedComplex>[1],
-      { label: "CoFeB Mode 3" },
+    const result = resolveSpatialFieldDataFromPayload(
+      { field: complex, topology },
+      null,
     );
-
-    expect(result.kind).toBe("fem-surface");
-    if (result.kind === "fem-surface") {
+    expect(result).not.toBeNull();
+    expect(result?.kind).toBe("fem-surface");
+    if (result?.kind === "fem-surface") {
       // Compacted strictly to the 4 magnetic nodes (excludes airbox node 4 at z = -2e-6)
       expect(result.positions.length).toBe(4 * 3);
       // Magnetic tet has 4 triangular faces -> 12 triangle indices
