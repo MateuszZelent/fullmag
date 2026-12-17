@@ -880,6 +880,13 @@ pub(super) enum HybridRunStatus {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RunRecovery {
+    ResumeOrStop,
+    ConfirmStop,
+}
+
 impl HybridRunStatus {
     fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
@@ -905,6 +912,8 @@ pub(super) struct HybridRunSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) workspace_project_id: Option<String>,
     pub(super) status: HybridRunStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) recovery: Option<RunRecovery>,
     pub(super) transfer_mode: TransferMode,
     pub(super) total_stages: usize,
     pub(super) completed_stages: usize,
@@ -975,6 +984,8 @@ pub(super) struct HybridRunDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) reservation_id: Option<String>,
     pub(super) status: HybridRunStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) recovery: Option<RunRecovery>,
     pub(super) transfer_mode: TransferMode,
     pub(super) output_directory: String,
     pub(super) stages: Vec<HybridStageExecution>,
@@ -1220,9 +1231,14 @@ struct HybridRunInner {
     updated_at_ms: u64,
     ended_at_ms: Option<u64>,
     cancel_requested: bool,
+    recovery: Option<RunRecovery>,
 }
 
 impl HybridRunInner {
+    fn blocks_new_compute(&self) -> bool {
+        !self.status.is_terminal() || self.recovery.is_some()
+    }
+
     fn summary(&self) -> HybridRunSummary {
         let completed = self
             .stages
@@ -1239,6 +1255,7 @@ impl HybridRunInner {
             name: self.name.clone(),
             workspace_project_id: self.workspace_project_id.clone(),
             status: self.status,
+            recovery: self.recovery,
             transfer_mode: self.transfer_mode,
             total_stages: self.stages.len(),
             completed_stages: completed,
@@ -2192,6 +2209,7 @@ impl HybridEngineCoordinator {
                 updated_at_ms: now,
                 ended_at_ms: None,
                 cancel_requested: false,
+                recovery: None,
             }),
             notify: Notify::new(),
         });
@@ -2235,10 +2253,10 @@ impl HybridEngineCoordinator {
                         && other
                             .inner
                             .lock()
-                            .map(|s| s.workspace_project_id == workspace && !s.status.is_terminal())
+                            .map(|s| s.workspace_project_id == workspace && s.blocks_new_compute())
                             .unwrap_or(true)
                 }) {
-                    return Err(ApiError::conflict_with_code("remote_engine_study_running","A run for this session is already active. Open Compute Engine to follow it."));
+                    return Err(ApiError::conflict_with_code("remote_engine_study_running","Open Compute Engine to finish, resume or stop the previous run for this session."));
                 }
                 if guard.policy != entry.policy {
                     return Err(ApiError::conflict_with_code(
@@ -2313,6 +2331,7 @@ impl HybridEngineCoordinator {
                     let failed = guard.status == HybridRunStatus::Failed;
                     guard.cancel_requested = true;
                     guard.status = HybridRunStatus::Cancelling;
+                    guard.recovery = None;
                     guard.ended_at_ms = None;
                     guard.updated_at_ms = unix_time_ms();
                     failed
@@ -2352,6 +2371,7 @@ impl HybridEngineCoordinator {
                             )
                         })?;
                     guard.cancel_requested = false;
+                    guard.recovery = None;
                     guard.status = HybridRunStatus::Running;
                     guard.ended_at_ms = None;
                     guard.updated_at_ms = unix_time_ms();
@@ -2444,9 +2464,12 @@ impl HybridEngineCoordinator {
                     }
                 }
                 Err(err_msg) => {
+                    let needs_recovery =
+                        entry.attempts.lock().map(|a| !a.is_empty()).unwrap_or(true);
                     let cancelled = if let Ok(mut guard) = entry.inner.lock() {
                         if !guard.cancel_requested {
                             guard.status = HybridRunStatus::Failed;
+                            guard.recovery = needs_recovery.then_some(RunRecovery::ResumeOrStop);
                             guard.ended_at_ms = Some(ended);
                             if let Some(st) = guard.stages.get_mut(stage.stage_index) {
                                 st.status = HybridStageStatus::Failed;
@@ -2490,6 +2513,7 @@ impl HybridEngineCoordinator {
         let error = self.reconcile_stops(entry).await.err();
         if let Ok(mut guard) = entry.inner.lock() {
             let ended = unix_time_ms();
+            guard.recovery = error.as_ref().map(|_| RunRecovery::ConfirmStop);
             guard.status = if error.is_some() {
                 HybridRunStatus::Failed
             } else {
@@ -2847,6 +2871,7 @@ fn build_run_detail(entry: &HybridRunEntry) -> Result<HybridRunDetail, ApiError>
         project_id: entry.project_id,
         reservation_id: entry.reservation_id.clone(),
         status: guard.status,
+        recovery: guard.recovery,
         transfer_mode: guard.transfer_mode,
         output_directory: entry.output_directory.to_string_lossy().into_owned(),
         stages: guard.stages.clone(),
@@ -2946,10 +2971,7 @@ fn prune_terminal_runs(map: &mut HashMap<String, Arc<HybridRunEntry>>) {
                 return None;
             }
             let guard = entry.inner.lock().ok()?;
-            guard
-                .status
-                .is_terminal()
-                .then_some((guard.updated_at_ms, id.clone()))
+            (!guard.blocks_new_compute()).then_some((guard.updated_at_ms, id.clone()))
         })
         .collect();
     stale.sort_by_key(|(ts, _)| *ts);
@@ -3535,6 +3557,12 @@ mod tests {
             final_run =
                 serde_json::from_slice(&to_bytes(poll.into_body(), 32_768).await.unwrap()).unwrap();
             if final_run["status"] == "failed" && resumed < 2 {
+                assert_eq!(final_run["recovery"], "resume_or_stop");
+                assert!(coord.inner.lock().unwrap().runs[&run_id]
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .blocks_new_compute());
                 assert_eq!(solves.lock().unwrap().len(), 1 + resumed, "{final_run}");
                 assert_eq!(acks.load(Ordering::SeqCst), 1 + 2 * resumed, "{final_run}");
                 if resumed == 1 {
@@ -3568,6 +3596,12 @@ mod tests {
         assert_eq!(final_run["stages"][0]["status"], "completed");
         assert_eq!(final_run["stages"][1]["status"], "completed");
         assert_eq!(resumed, 2);
+        assert!(final_run.get("recovery").is_none());
+        assert!(!coord.inner.lock().unwrap().runs[&run_id]
+            .inner
+            .lock()
+            .unwrap()
+            .blocks_new_compute());
         assert_eq!(solves.lock().unwrap().len(), 2);
         assert_eq!(acks.load(Ordering::SeqCst), 3);
         assert_eq!(upload_count.load(Ordering::SeqCst), 4);

@@ -33351,6 +33351,7 @@ export interface operations {
                             id: number;
                             name: string;
                         }[];
+                        temporary_engine_protocol?: number;
                         workers: {
                             id: number;
                             name: string;
@@ -33927,6 +33928,8 @@ export interface operations {
                         name: string;
                         output_directory: string;
                         project_id?: number;
+                        /** @enum {string} */
+                        recovery?: "resume_or_stop" | "confirm_stop";
                         reservation_id?: string;
                         /** Format: uuid */
                         run_id: string;
@@ -34158,6 +34161,8 @@ export interface operations {
                             failed_stages: number;
                             name: string;
                             output_directory: string;
+                            /** @enum {string} */
+                            recovery?: "resume_or_stop" | "confirm_stop";
                             /** Format: uuid */
                             run_id: string;
                             /** @enum {string} */

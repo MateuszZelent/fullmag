@@ -2292,6 +2292,7 @@ export interface HybridRunSummary {
   readonly name: string;
   readonly workspace_project_id?: string;
   readonly status: HybridRunStatus;
+  readonly recovery?: "resume_or_stop" | "confirm_stop";
   readonly transfer_mode: TransferMode;
   readonly total_stages: number;
   readonly completed_stages: number;
@@ -2329,6 +2330,7 @@ export interface HybridRunDetail {
   readonly project_id?: number;
   readonly reservation_id?: string;
   readonly status: HybridRunStatus;
+  readonly recovery?: "resume_or_stop" | "confirm_stop";
   readonly transfer_mode: TransferMode;
   readonly output_directory: string;
   readonly stages: readonly HybridStageExecution[];

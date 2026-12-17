@@ -77,7 +77,7 @@ describe("ComputeEngineDialog", () => {
     const policy = createDefaultRemoteEnginePolicy(FALLBACK_STAGE_CATALOG);
     const updatePolicy = vi.fn().mockResolvedValue({});
     const createReservation = vi.fn().mockResolvedValue({ task_id: 1 });
-    mockQueue.mockResolvedValue({ operation: "catalog", enabled: true,
+    mockQueue.mockResolvedValue({ operation: "catalog", enabled: true, temporary_engine_protocol: 1,
       partitions: ["proxima", "standard", "proxima-cpu"], projects: [{ id: 8, name: "Ångström" }] });
     mockRemoteEngine.mockReturnValue({
       microLabEnabled: true, sessionHandle: "session-handle", signedIn: true,
@@ -123,12 +123,30 @@ describe("ComputeEngineDialog", () => {
     expect(close).toHaveBeenCalledWith(false);
   });
 
+  it("blocks an older MicroLab before a reservation but keeps Local usable", async () => {
+    const { policy, updatePolicy, createReservation } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: 8 },
+    } });
+    mockQueue.mockResolvedValue({ operation: "catalog", enabled: true,
+      partitions: ["proxima", "standard"], projects: [{ id: 8, name: "Ångström" }] });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    expect(document.body.textContent).toContain("MicroLab needs an update");
+    expect(button("Apply").disabled).toBe(true);
+    expect(createReservation).not.toHaveBeenCalled();
+    await act(async () => radio("local").click());
+    expect(button("Apply").disabled).toBe(false);
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).toHaveBeenCalledOnce();
+  });
+
   it("blocks an unavailable saved GPU partition even when the project still exists", async () => {
     const { policy } = setup();
     mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
       ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: 8, partition: "proxima" },
     } });
-    mockQueue.mockResolvedValue({ operation: "catalog", enabled: true,
+    mockQueue.mockResolvedValue({ operation: "catalog", enabled: true, temporary_engine_protocol: 1,
       partitions: ["standard"], projects: [{ id: 8, name: "Ångström" }] });
     await mountDialog();
     await act(async () => radio("pcss").click());
@@ -177,6 +195,50 @@ describe("ComputeEngineDialog", () => {
     expect(createReservation).toHaveBeenCalledWith(expect.objectContaining({
       request_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
       project_id: 8, workspace_project_id: "session-1", requested_device: "gpu",
+    }));
+  });
+
+  it("lets a user retry an unconfirmed release without creating a replacement", async () => {
+    const { policy, createReservation } = setup();
+    const controlReservation = vi.fn().mockResolvedValue({ status: "released" });
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), controlReservation, receivedAt: 1000,
+      policy: { ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: 8 } },
+      reservations: [{
+        ...policy.pcss_defaults, project_id: 8, reservation_id: "r1", status: "releasing",
+        attached_workspace_project_id: "session-1", task_id: 99, created_at_ms: 500,
+        last_error: "Release unconfirmed",
+      }],
+    });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    await act(async () => document.querySelectorAll<HTMLInputElement>('.fm-ce__toggle input')[1].click());
+    expect(document.body.textContent).not.toContain("Apply & reserve");
+    expect(button("Retry release").disabled).toBe(false);
+    await act(async () => button("Retry release").click());
+    await act(async () => button("Confirm release").click());
+    expect(controlReservation).toHaveBeenCalledWith("r1", { action: "release" });
+    expect(createReservation).not.toHaveBeenCalled();
+  });
+
+  it("does not interpret a blank idle time as disabling automatic release", async () => {
+    const { policy, updatePolicy } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: 8 },
+    } });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    await act(async () => document.querySelectorAll<HTMLInputElement>('.fm-ce__toggle input')[1].click());
+    const idle = document.querySelector<HTMLInputElement>('.fm-ce__advanced input[type=number]')!;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      set.call(idle, "");
+      idle.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(button("Apply & reserve").disabled).toBe(true);
+    await act(async () => radio("local").click());
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).toHaveBeenCalledWith(expect.objectContaining({
+      pcss_defaults: { ...policy.pcss_defaults, project_id: 8 },
     }));
   });
 });

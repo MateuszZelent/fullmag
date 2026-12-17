@@ -3,12 +3,9 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 import type {
-  CreateHybridRunRequest,
   CreateReservationRequest,
-  HybridExecutionPlan,
   HybridRunControlAction,
   HybridRunDetail,
-  PlanDagRequest,
   RemoteEnginePolicy,
   RemoteEngineStateResource,
   ReservationControlRequest,
@@ -38,16 +35,11 @@ export interface UseRemoteEngineOptions {
   readonly pollActive?: boolean;
 }
 
-export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
-  const { enabled = true, pollActive = false } = options;
-  const kernel = useKernel();
-  const microLabEnabled = useMicroLabEnabled();
-  const microLabApi = kernel.api?.microLab;
-  const microLabSession = useMicroLabSession(microLabApi);
-
-  const remoteEngineApi = microLabApi?.remoteEngine;
-  const sessionHandle = microLabEnabled ? getMicroLabSessionHandle(microLabApi) : null;
-
+function useEngineSnapshot(
+  remoteEngineApi: object | undefined,
+  microLabEnabled: boolean,
+  sessionHandle: string | null,
+) {
   const storeSnapshot = useSyncExternalStore(
     useCallback(
       (onStoreChange: () => void) => {
@@ -64,10 +56,52 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     () => DEFAULT_SNAPSHOT,
   );
 
-  const { catalog, state, receivedAt, loadError } = microLabEnabled && storeSnapshot.handle === sessionHandle
+  return microLabEnabled && storeSnapshot.handle === sessionHandle
     ? storeSnapshot : DEFAULT_SNAPSHOT;
-  const [plan, setPlan] = useState<HybridExecutionPlan | null>(null);
-  const [activeRunDetail, setActiveRunDetail] = useState<HybridRunDetail | null>(null);
+}
+
+function useActiveEnginePolling(
+  enabled: boolean,
+  state: RemoteEngineStateResource | null,
+  fetchSnapshot: (signal: AbortSignal) => Promise<void>,
+) {
+  const active = enabled && (state?.reservations.some(r =>
+    ["provisioning", "busy", "releasing", "ready", "detached"].includes(r.status)) ||
+    state?.runs.some(r => isEngineRunActive(r.status)));
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    let pending = false;
+    const timer = window.setInterval(async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        await fetchSnapshot(controller.signal);
+      } finally {
+        pending = false;
+      }
+    }, 3_500);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [active, fetchSnapshot]);
+}
+
+export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
+  const { enabled = true, pollActive = false } = options;
+  const kernel = useKernel();
+  const microLabEnabled = useMicroLabEnabled();
+  const microLabApi = kernel.api?.microLab;
+  const microLabSession = useMicroLabSession(microLabApi);
+
+  const remoteEngineApi = microLabApi?.remoteEngine;
+  const sessionHandle = microLabEnabled ? getMicroLabSessionHandle(microLabApi) : null;
+
+  const { catalog, state, receivedAt, loadError } = useEngineSnapshot(
+    remoteEngineApi, microLabEnabled, sessionHandle,
+  );
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -119,26 +153,7 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     return () => controller.abort();
   }, [enabled, remoteEngineApi, microLabEnabled, fetchSnapshot]);
 
-  // Refresh active reservations or hybrid runs while they are in flight.
-  const hasLiveActivity = Boolean(
-    microLabEnabled &&
-      (state?.reservations.some((r) => ["provisioning", "busy", "releasing", "ready", "detached"].includes(r.status)) ||
-        state?.runs.some((r) => isEngineRunActive(r.status))),
-  );
-
-  useEffect(() => {
-    if (!enabled || !microLabEnabled || !pollActive || !hasLiveActivity) return;
-    const controller = new AbortController();
-    let timer: number;
-    const schedule = () => {
-      timer = window.setTimeout(async () => {
-        await fetchSnapshot(controller.signal);
-        if (!controller.signal.aborted) schedule();
-      }, 3_500);
-    };
-    schedule();
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [enabled, microLabEnabled, pollActive, hasLiveActivity, fetchSnapshot]);
+  useActiveEnginePolling(enabled && microLabEnabled && pollActive, state, fetchSnapshot);
 
   const updatePolicy = useCallback(
     async (policy: RemoteEnginePolicy): Promise<RemoteEngineStateResource | null> => {
@@ -234,50 +249,6 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     [remoteEngineApi, sessionHandle, refresh],
   );
 
-  const planDag = useCallback(
-    async (req: PlanDagRequest): Promise<HybridExecutionPlan | null> => {
-      if (!remoteEngineApi) return null;
-      try {
-        const computed = await remoteEngineApi.planDag(req, sessionHandle ?? undefined);
-        setPlan(computed);
-        return computed;
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : "Failed to compute hybrid DAG plan.");
-        return null;
-      }
-    },
-    [remoteEngineApi, sessionHandle],
-  );
-
-  const launchRun = useCallback(
-    async (req: CreateHybridRunRequest): Promise<HybridRunDetail | null> => {
-      if (!remoteEngineApi || !sessionHandle) {
-        setError("Sign in to MicroLab before launching a hybrid PCSS run.");
-        return null;
-      }
-      setBusyAction("run");
-      setError(null);
-      try {
-        const detail = await remoteEngineApi.createRun(sessionHandle, req);
-        setActiveRunDetail(detail);
-        toast.success(
-          `Hybrid run launched: ${detail.name}`,
-          `${detail.stages.length} stage(s) scheduled (${detail.transfer_mode}).`,
-        );
-        await refresh();
-        return detail;
-      } catch (cause) {
-        const msg = cause instanceof Error ? cause.message : "Failed to launch hybrid run.";
-        setError(msg);
-        toast.error("Hybrid run launch failed", msg);
-        return null;
-      } finally {
-        setBusyAction(null);
-      }
-    },
-    [remoteEngineApi, sessionHandle, refresh],
-  );
-
   const controlRun = useCallback(
     async (runId: string, action: HybridRunControlAction): Promise<HybridRunDetail | null> => {
       if (!remoteEngineApi || !sessionHandle) return null;
@@ -285,7 +256,6 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
       setError(null);
       try {
         const updated = await remoteEngineApi.controlRun(sessionHandle, runId, action);
-        setActiveRunDetail(updated);
         await refresh();
         return updated;
       } catch (cause) {
@@ -316,8 +286,6 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     runs: state?.runs ?? [],
     cacheStats: state?.cache_stats ?? { entries: 0, total_bytes: 0, hit_count: 0, saved_bytes: 0 },
     canonicalPythonSnippet: state?.canonical_python_snippet ?? "",
-    plan,
-    activeRunDetail,
     loading,
     busyAction,
     error: error ?? loadError,
@@ -325,8 +293,6 @@ export function useRemoteEngine(options: UseRemoteEngineOptions = {}) {
     updatePolicy,
     createReservation,
     controlReservation,
-    planDag,
-    launchRun,
     controlRun,
   };
 }

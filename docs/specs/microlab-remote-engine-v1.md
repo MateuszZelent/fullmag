@@ -45,6 +45,11 @@ rezerwację z potwierdzonym właścicielem trzeba ponownie podłączyć. Fullmag
 weryfikuje połączenie z tym samym zadaniem. Sam zapis na dysku nie
 potwierdza gotowości procesu.
 
+Przed przydziałem Fullmag sprawdza, czy katalog MicroLaba potwierdza
+`temporary_engine_protocol=1` i dostępność partycji. Starszy serwer nadal
+obsłuży zwykłe pule. Obliczenie wymagające tymczasowego katalogu pozostanie
+zablokowane do czasu aktualizacji MicroLaba.
+
 MicroLab otrzymuje `POST /api/v1/tasks/fullmag` z `operation=enqueue`,
 `mode=remote-controlled`, `workspace=temporary`, `scripts=[]` i UUID żądania.
 Brama tego przydziału udostępnia wyłącznie uwierzytelniony protokół silnika.
@@ -137,7 +142,10 @@ projektów i profil użytkownika pozostają poza operacją sprzątania.
 5. Przy przerwie w transferze wybierz wznowienie. Klient oczekuje tego
    samego przydziału i próby, pomija zweryfikowane pliki i pobiera
    niedokończony plik od początku. Anulowanie wymaga potwierdzenia.
-   Przy braku potwierdzenia sprawdź stan w MicroLabie przed ponownym
+   Jeśli pozostaje nierozliczona próba, kolejne Compute w tej samej sesji
+   jest zablokowane. Wybierz **Resume** lub **Stop**. Po niepotwierdzonym
+   zatrzymaniu **Retry stop** sprawdzi to samo zadanie. Jeśli brakuje
+   identyfikatora przydziału, sprawdź kolejkę MicroLaba przed nowym
    zgłoszeniem. Zamknięcie okna nie potwierdza odbioru ani anulowania.
 
 Ustawienia i metadane rezerwacji są zapisywane lokalnie bez tokenów bramy.

@@ -1,5 +1,6 @@
 import type { RemoteEnginePolicy, ReservedEngineLease } from "@/kernel/api/apiTypes";
 import type { CommandContext, CommandResult } from "@/kernel/commands/commandTypes";
+import { matchesAllocation } from "@/kernel/layout/compute-engine/allocationRules";
 import { requestComputeEngineDialogOpen } from "@/kernel/layout/compute-engine/computeEngineDialogRequest";
 import {
   extractStudyDagStages, forSession, studyTargets,
@@ -34,11 +35,7 @@ export function eligibleReservations(
   const eligible = leases.filter(r =>
     (r.status === "ready" || r.status === "detached") &&
     r.task_id != null && r.ready_at_ms != null &&
-    r.project_id === p.project_id && r.partition === p.partition &&
-    r.requested_device === p.requested_device &&
-    r.num_cpus === p.num_cpus && r.memory_gb === p.memory_gb &&
-    (r.expires_at_ms == null || r.expires_at_ms > Date.now()) &&
-    (p.share_reservation_across_projects || r.attached_workspace_project_id === sessionId));
+    matchesAllocation(r, p, Date.now(), sessionId));
   const attached = eligible.filter(r => sessionId && r.attached_workspace_project_id === sessionId);
   return attached.length ? attached : eligible;
 }
@@ -69,6 +66,9 @@ export async function routeStudyCompute(
       const state = await api.state(handle ?? undefined, context.signal);
       if (stale()) return { status: "cancelled" };
       updateStoreEntry(api, { state, handle });
+      if (state.runs.some(run => run.workspace_project_id === sessionId && run.recovery)) {
+        return settings("Resume or stop the previous PCSS task before starting a new run.");
+      }
       if (state.runs.some(run => run.workspace_project_id === sessionId && isEngineRunActive(run.status))) {
         return settings("This study is already running. Follow its progress in Compute Engine.");
       }

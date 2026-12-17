@@ -233,6 +233,8 @@ struct File {
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Reply {
     Catalog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temporary_engine_protocol: Option<u32>,
         projects: Vec<Project>,
         workers: Vec<Worker>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -567,6 +569,46 @@ fn is_terminal_status(status: &str) -> bool {
             | "DEADLINE"
             | "PREEMPTED"
     )
+}
+
+// An older deployment may reject or ignore new queue fields. Verify support
+// before allocating a worker, including requests from Python and saved policies.
+pub(super) async fn require_temporary_engine(
+    access_token: &str,
+    partition: Partition,
+) -> Result<(), String> {
+    let reply = ReqwestQueueTransport
+        .request(
+            reqwest::Method::POST,
+            QUEUE_URL.to_owned(),
+            access_token,
+            Some(serde_json::json!({"operation": "catalog"})),
+            2 * 1024 * 1024,
+        )
+        .await
+        .map_err(|_| "Could not check MicroLab Compute Engine support.".to_owned())?;
+    if reply.status != StatusCode::OK {
+        return Err(format!("MicroLab project catalog returned HTTP {}.", reply.status));
+    }
+    check_engine_catalog(&reply.bytes, partition)
+}
+
+fn check_engine_catalog(bytes: &[u8], partition: Partition) -> Result<(), String> {
+    match serde_json::from_slice::<Reply>(bytes) {
+        Ok(Reply::Catalog {
+            temporary_engine_protocol: Some(1),
+            enabled: true,
+            partitions: Some(partitions),
+            ..
+        }) if partitions.contains(&partition) => Ok(()),
+        Ok(Reply::Catalog { temporary_engine_protocol: Some(1), .. }) => {
+            Err("The selected PCSS partition is unavailable for Fullmag.".into())
+        }
+        Ok(Reply::Catalog { .. }) => Err(
+            "MicroLab needs an update to support temporary Compute Engine jobs. No job was queued.".into(),
+        ),
+        _ => Err("Invalid MicroLab project catalog. No job was queued.".into()),
+    }
 }
 
 async fn send(
@@ -1183,6 +1225,27 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn temporary_engine_needs_protocol_and_partition_but_legacy_catalog_still_works() {
+        let mut catalog = serde_json::json!({
+            "operation": "catalog", "enabled": true, "workers": [], "projects": [],
+            "partitions": ["standard"],
+        });
+        let previous = serde_json::to_vec(&catalog).unwrap();
+        let reply: Reply = serde_json::from_slice(&previous).unwrap();
+        assert_eq!(serde_json::to_value(reply).unwrap(), catalog);
+        assert!(check_engine_catalog(&previous, Partition::Standard).is_err());
+        for version in [2, 1] {
+            catalog["temporary_engine_protocol"] = version.into();
+            let bytes = serde_json::to_vec(&catalog).unwrap();
+            assert_eq!(check_engine_catalog(&bytes, Partition::Standard).is_ok(), version == 1);
+            assert!(check_engine_catalog(&bytes, Partition::Proxima).is_err());
+        }
+        catalog["enabled"] = false.into();
+        let disabled = serde_json::to_vec(&catalog).unwrap();
+        assert!(check_engine_catalog(&disabled, Partition::Standard).is_err());
     }
 
     #[test]

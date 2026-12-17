@@ -571,19 +571,23 @@ fn worker_enqueue_body(
     time_limit: &str,
     request_id: Uuid,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "operation": "enqueue",
         "project_id": project_id,
         "name": name,
         "mode": "remote-controlled",
-        "workspace": if temporary_engine { "temporary" } else { "project" },
         "scripts": [],
         "partition": partition,
         "num_cpus": num_cpus,
         "memory_gb": memory_gb,
         "time_limit": time_limit,
         "request_id": request_id.to_string(),
-    })
+    });
+    // Older MicroLab versions reject unknown fields on ordinary pool requests.
+    if temporary_engine {
+        body["workspace"] = "temporary".into();
+    }
+    body
 }
 
 fn format_upstream_http_error(action: &str, status: StatusCode, body: &[u8]) -> String {
@@ -710,6 +714,9 @@ impl PoolControlDriver for ReqwestPoolControlDriver {
     ) -> BoxFuture<'a, Result<u64, String>> {
         Box::pin(async move {
             let client = self.microlab_client()?;
+            if self.temporary_engine {
+                super::queue::require_temporary_engine(access_token, partition).await?;
+            }
             let body = worker_enqueue_body(
                 self.temporary_engine, project_id, name, partition, num_cpus, memory_gb, time_limit, request_id,
             );
@@ -3001,7 +3008,8 @@ mod tests {
         ] {
             let body = worker_enqueue_body(true, 1, "test-engine", partition, 8, 32, "01:00:00", id);
             assert_eq!(body["workspace"], "temporary");
-            assert_eq!(worker_enqueue_body(false, 1, "pool", partition, 8, 32, "01:00:00", id)["workspace"], "project");
+            let ordinary = worker_enqueue_body(false, 1, "pool", partition, 8, 32, "01:00:00", id);
+            assert!(ordinary.get("workspace").is_none());
             assert_eq!(body["operation"], "enqueue");
             assert_eq!(body["mode"], "remote-controlled");
             assert_eq!(body["partition"], wire_name);

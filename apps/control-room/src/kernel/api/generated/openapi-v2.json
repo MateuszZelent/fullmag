@@ -71311,6 +71311,10 @@
                           },
                           "type": "array"
                         },
+                        "temporary_engine_protocol": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
                         "workers": {
                           "items": {
                             "additionalProperties": false,
@@ -72926,6 +72930,13 @@
                     "project_id": {
                       "type": "integer"
                     },
+                    "recovery": {
+                      "enum": [
+                        "resume_or_stop",
+                        "confirm_stop"
+                      ],
+                      "type": "string"
+                    },
                     "reservation_id": {
                       "type": "string"
                     },
@@ -73588,6 +73599,13 @@
                             "type": "string"
                           },
                           "output_directory": {
+                            "type": "string"
+                          },
+                          "recovery": {
+                            "enum": [
+                              "resume_or_stop",
+                              "confirm_stop"
+                            ],
                             "type": "string"
                           },
                           "run_id": {

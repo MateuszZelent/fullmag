@@ -27,6 +27,9 @@ export function useEngineProjects(handle: string | null) {
       if (reply.operation !== "catalog" || !Array.isArray(reply.projects)) {
         throw new Error("MicroLab did not return a project list.");
       }
+      if (reply.temporary_engine_protocol !== 1) {
+        throw new Error("MicroLab needs an update to run temporary Compute Engine jobs. You can still use Local.");
+      }
       if (!reply.enabled || !reply.partitions?.length) {
         throw new Error("No PCSS partition is currently available for Fullmag.");
       }

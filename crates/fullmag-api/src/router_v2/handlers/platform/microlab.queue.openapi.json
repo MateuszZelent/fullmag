@@ -315,6 +315,10 @@
                     "enabled": {
                       "type": "boolean"
                     },
+                    "temporary_engine_protocol": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
                     "partitions": {
                       "type": "array",
                       "items": {

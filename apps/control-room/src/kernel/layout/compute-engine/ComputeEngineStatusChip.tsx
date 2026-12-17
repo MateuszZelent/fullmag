@@ -8,6 +8,7 @@ import { useRemoteEngine } from "@/kernel/resources/useRemoteEngine";
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import { useIsRemoteBackend } from "@/kernel/runtime/useRuntimeContext";
 
+import { matchesAllocation } from "./allocationRules";
 import { forSession, summarizeActiveComputeChip } from "./computeEngineModel";
 
 export interface ComputeEngineStatusChipProps {
@@ -20,23 +21,25 @@ export function ComputeEngineStatusChip(props: ComputeEngineStatusChipProps) {
   return enabled && !remote ? <ActiveComputeChip {...props} /> : null;
 }
 
+function chipState(engine: ReturnType<typeof useRemoteEngine>, sessionId?: string) {
+  if (engine.error) return { label: "Engine unavailable", tone: "warn" };
+  if (!engine.state) return { label: "Compute Engine", tone: "local" };
+  const run = engine.runs.find(r => r.workspace_project_id === sessionId);
+  if (run?.status === "failed") return { label: "Run failed", tone: "warn" };
+  if (run?.status === "cancelling") return { label: "Stopping…", tone: "remote" };
+  if (run && isEngineRunActive(run.status)) {
+    return { label: "Computing · " + run.completed_stages + "/" + run.total_stages, tone: "remote" };
+  }
+  const policy = forSession(engine.policy, sessionId);
+  const lease = engine.reservations.find(r =>
+    matchesAllocation(r, policy.pcss_defaults, engine.receivedAt, sessionId));
+  return summarizeActiveComputeChip(true, engine.signedIn, policy, lease?.status ?? null);
+}
+
 function ActiveComputeChip({ onOpen }: ComputeEngineStatusChipProps) {
   const engine = useRemoteEngine({ pollActive: true });
   const sessionId = useSessionResourceIdentity()?.sessionId;
-  const policy = forSession(engine.policy, sessionId);
-  const lease = engine.reservations.find(r =>
-    r.project_id === policy.pcss_defaults.project_id && r.partition === policy.pcss_defaults.partition &&
-    ["ready", "busy", "provisioning"].includes(r.status));
-  const summary = summarizeActiveComputeChip(true, engine.signedIn, policy, lease?.status ?? null);
-  const run = engine.runs.find(r => r.workspace_project_id === sessionId);
-  const active = run && isEngineRunActive(run.status);
-  const tone = engine.error || run?.status === "failed" ? "warn" : active ? "remote" : summary.tone;
-  const label = engine.error ? "Engine unavailable"
-    : !engine.state ? "Compute Engine"
-    : run?.status === "failed" ? "Run failed"
-    : run?.status === "cancelling" ? "Stopping…"
-    : active ? "Computing · " + run.completed_stages + "/" + run.total_stages
-    : summary.label;
+  const { label, tone } = chipState(engine, sessionId);
   const Icon = tone === "local" ? Monitor : Server;
   return (
     <button type="button" className={"fm-compute-engine-chip fm-compute-engine-chip--" + tone}

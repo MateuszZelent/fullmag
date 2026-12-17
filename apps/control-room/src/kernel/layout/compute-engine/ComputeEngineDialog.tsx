@@ -13,7 +13,8 @@ import {
 } from "@/shared/ui/Dialog";
 
 import { ComputeActivity, Reservations } from "./ComputeActivity";
-import { allocationProblem, ComputeAllocation } from "./ComputeAllocation";
+import { allocationProblem, matchesAllocation } from "./allocationRules";
+import { ComputeAllocation } from "./ComputeAllocation";
 import {
   canSplitStudy, describeHandoff, extractStudyDagStages, forSession, setStudyRouting,
   studyMode, studyTargets, type ComputeMode, type RemoteTarget, type StudyDagStageItem,
@@ -99,12 +100,7 @@ export function ComputeEngineDialog({ open, message, onOpenChange, onNavigateToH
     : mode === "hybrid" && (!split || local.size === 0 || local.size === stages.length)
       ? "Assign at least one stage to each engine."
       : remote && signedIn ? allocationProblem(p, target, catalog) : null;
-  const matchingLease = engine.reservations.find(r =>
-    !["failed", "released"].includes(r.status) && r.project_id === p.project_id &&
-    r.partition === p.partition && r.requested_device === p.requested_device &&
-    r.num_cpus === p.num_cpus && r.memory_gb === p.memory_gb &&
-    (r.expires_at_ms == null || r.expires_at_ms > engine.receivedAt) &&
-    (p.share_reservation_across_projects || r.attached_workspace_project_id === sessionId));
+  const matchingLease = engine.reservations.find(r => matchesAllocation(r, p, engine.receivedAt, sessionId));
   const reserve = remote && target === "pcss_reserved" && !matchingLease;
   const activity = engine.runs.find(r => r.workspace_project_id === sessionId);
   const mayApply = !locked && !issue && (!remote || signedIn) && (draft !== null || reserve);
@@ -116,13 +112,23 @@ export function ComputeEngineDialog({ open, message, onOpenChange, onNavigateToH
 
   function route(nextMode: ComputeMode, nextTarget = target, selected?: ReadonlySet<string>) {
     const next = setStudyRouting(policy, nextMode, nextTarget, stages, sessionId, selected);
-    edit(next, nextMode, nextTarget);
+    // Never submit unfinished, now hidden PCSS inputs when switching back to Local.
+    edit(nextMode === "local" ? { ...next, pcss_defaults: source.pcss_defaults } : next, nextMode, nextTarget);
   }
 
   function change(patch: Partial<PcssEngineDefaults>, nextTarget = target) {
     const routed = nextTarget === target ? policy
       : setStudyRouting(policy, mode, nextTarget, stages, sessionId, local);
-    edit({ ...routed, pcss_defaults: { ...p, ...patch } }, mode, nextTarget);
+    const defaults = { ...p, ...patch };
+    if (nextTarget !== target) {
+      if (nextTarget === "pcss_reserved") {
+        defaults.per_compute_time_limit = source.pcss_defaults.per_compute_time_limit;
+      } else {
+        defaults.idle_auto_release_minutes = source.pcss_defaults.idle_auto_release_minutes;
+        defaults.reserved_duration_minutes = source.pcss_defaults.reserved_duration_minutes;
+      }
+    }
+    edit({ ...routed, pcss_defaults: defaults }, mode, nextTarget);
   }
 
   function close(destination: "settings" | "close", discard = false) {
@@ -223,14 +229,15 @@ export function ComputeEngineDialog({ open, message, onOpenChange, onNavigateToH
                   )}
                   {remote && signedIn && <>
                     <ComputeAllocation data={p} target={target} catalog={catalog} change={change} />
-                    {matchingLease && target === "pcss_reserved" &&
+                    {matchingLease && matchingLease.status !== "releasing" && target === "pcss_reserved" &&
                       <p role="status">Using reservation #{matchingLease.task_id} · {matchingLease.status}. Changing resources requires a new reservation.</p>}
                     <details className="fm-ce__advanced">
                       <summary>Advanced settings</summary>
                       {target === "pcss_reserved" && (
                         <label className="fm-ce__field">Release after idle minutes (0 disables)
-                          <input type="number" min={0} max={p.reserved_duration_minutes} value={p.idle_auto_release_minutes}
-                            onChange={e => change({ idle_auto_release_minutes: Number(e.target.value) })} />
+                          <input type="number" min={0} max={p.reserved_duration_minutes} required
+                            value={Number.isFinite(p.idle_auto_release_minutes) ? p.idle_auto_release_minutes : ""}
+                            onChange={e => change({ idle_auto_release_minutes: e.currentTarget.valueAsNumber })} />
                         </label>
                       )}
                       <label className="fm-ce__field">Local results folder

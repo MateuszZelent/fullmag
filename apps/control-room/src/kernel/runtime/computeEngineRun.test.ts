@@ -105,6 +105,18 @@ describe("Compute Engine command dispatch", () => {
     expect(createRun).not.toHaveBeenCalled();
   });
 
+  it.each(["resume_or_stop", "confirm_stop"])("blocks a second allocation while an earlier attempt needs %s", async recovery => {
+    const { context, createRun, state, policy } = fixture();
+    state.mockResolvedValueOnce({
+      policy, auth_preflight: { signed_in: true },
+      runs: [{ workspace_project_id: sessionId, status: "failed", recovery }],
+    });
+    expect(await routeStudyCompute(context, input)).toMatchObject({
+      status: "failed", message: expect.stringContaining("previous PCSS task"),
+    });
+    expect(createRun).not.toHaveBeenCalled();
+  });
+
   it("requires login, a project, a unique compatible reservation and the original workspace", async () => {
     const { context, createRun, state, policy } = fixture();
     auth.handle = null;

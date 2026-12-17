@@ -211,6 +211,7 @@
                         "type": "string",
                         "enum": ["planned", "running", "cancelling", "completed", "failed", "cancelled"]
                       },
+                      "recovery": { "type": "string", "enum": ["resume_or_stop", "confirm_stop"] },
                       "transfer_mode": {
                         "type": "string",
                         "enum": ["smart_sync", "full_mirror", "metadata_only"]
