@@ -311,6 +311,12 @@ pub struct HysteresisSettleTraceEntry {
     pub protocol_role: Option<String>,
     pub field_value_mT: f64,
     pub step_index: usize,
+    /// Local solver step at the end of this attempt, before sweep renumbering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver_steps: Option<u64>,
+    /// Includes backend setup. Excludes the subsequent point snapshot write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solve_wall_time_ns: Option<u64>,
     pub algorithm_id: String,
     pub method: String,
     pub status: String,
@@ -3465,6 +3471,7 @@ fn run_settle_at_field_with_session_and_vortex(
                 }
                 SettleStepIR::Minimize { .. } => pipeline_common_alpha,
             };
+            let solve_start = std::time::Instant::now();
             let mut executed_run = execute_settle_step_at_field(
                 backend_plan,
                 fem_mesh_generation_id,
@@ -3487,6 +3494,7 @@ fn run_settle_at_field_with_session_and_vortex(
                 backend_session,
                 terminal_vortex,
             )?;
+            let solve_wall_time_ns = solve_start.elapsed().as_nanos() as u64;
             if executed_run
                 .result
                 .steps
@@ -3506,7 +3514,7 @@ fn run_settle_at_field_with_session_and_vortex(
             merge_hysteresis_execution_provenance(&mut final_provenance, &executed_run.provenance);
             let settle_status = settle_status_for_step(&step, &executed_run.result);
             if let Some(progress) = hysteresis_progress.as_ref() {
-                trace.push(settle_trace_entry(
+                let mut entry = settle_trace_entry(
                     progress.point_idx,
                     Some(progress.point_role),
                     progress.field_m_t,
@@ -3518,7 +3526,9 @@ fn run_settle_at_field_with_session_and_vortex(
                     Some(resolved_timestep),
                     executed_run.result.completion.as_ref(),
                     executed_run.result.steps.last(),
-                ));
+                );
+                entry.solve_wall_time_ns = Some(solve_wall_time_ns);
+                trace.push(entry);
             }
             if settle_status != "non_converged"
                 || settle_step_on_non_convergence(&step) != "retry_with_smaller_dt"
@@ -4576,6 +4586,8 @@ fn settle_trace_entry(
         protocol_role: protocol_role.map(str::to_string),
         field_value_mT,
         step_index,
+        solver_steps: stats.map(|stats| stats.step),
+        solve_wall_time_ns: None,
         algorithm_id: format!(
             "settle_step_{:03}_{}",
             step_index,
@@ -10991,6 +11003,7 @@ mod tests {
             retry_max_attempts: None,
         };
         let stats = StepStats {
+            step: 200,
             max_torque_Apm: 7.0,
             e_total: -3.5,
             ..StepStats::default()
@@ -11023,6 +11036,8 @@ mod tests {
         assert_eq!(entry.protocol_role.as_deref(), Some("major"));
         assert_eq!(entry.field_value_mT, -25.0);
         assert_eq!(entry.step_index, 1);
+        assert_eq!(entry.solver_steps, Some(200));
+        assert_eq!(entry.solve_wall_time_ns, None);
         assert_eq!(entry.algorithm_id, "settle_step_001_minimize");
         assert_eq!(entry.method, "projected_gradient_bb");
         assert_eq!(entry.status, "non_converged");
@@ -12076,6 +12091,8 @@ mod tests {
             protocol_role: Some("major".to_string()),
             field_value_mT: 25.0,
             step_index: 0,
+            solver_steps: Some(12),
+            solve_wall_time_ns: Some(3456),
             algorithm_id: "relax:0".to_string(),
             method: "llg_overdamped".to_string(),
             status: "Completed".to_string(),
@@ -12131,7 +12148,12 @@ mod tests {
             "zarr_v2_json_fallback",
         );
         assert!(output_dir.join("hysteresis_metrics.json").exists());
-        assert!(output_dir.join("hysteresis_settle_trace.json").exists());
+        let trace: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(output_dir.join("hysteresis_settle_trace.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(trace[0]["solver_steps"], 12);
+        assert_eq!(trace[0]["solve_wall_time_ns"], 3456);
 
         std::fs::remove_dir_all(output_dir)
             .expect("temporary artifact directory should be removed");

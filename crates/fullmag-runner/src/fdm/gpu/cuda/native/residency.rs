@@ -1468,6 +1468,7 @@ pub(super) fn query_execution_receipt(
         adaptive_numerics: Some(adaptive_numerics),
         local_pipeline: Some(local_pipeline),
         gpu_workspace: Some(gpu_workspace),
+        persistent_session: None,
         precision_policy: Some(precision_policy),
         cuda_wait_mode: Some(cuda_wait_mode),
         validation_state: "unvalidated".to_string(),

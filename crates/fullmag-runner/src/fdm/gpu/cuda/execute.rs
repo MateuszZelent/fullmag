@@ -195,7 +195,8 @@ fn save_cuda_llg_step_checkpoint(
 use crate::types::{
     ExecutionProvenance, FdmGpuEndpointCacheTelemetry, FdmGpuObservationPolicyProvenance,
     LiveFieldMaterializationState, LiveFieldMaterializationStatus, LivePreviewField,
-    LivePreviewRequest, RunResult, RunStatus, StepAction, StepStats, StepUpdate,
+    LivePreviewRequest, PersistentCudaFdmSessionStats, RunResult, RunStatus, StepAction, StepStats,
+    StepUpdate,
 };
 #[cfg(feature = "cuda")]
 use crate::{
@@ -1735,15 +1736,6 @@ fn execute_pure_elastic_fdm_gpu(
 }
 
 #[cfg(feature = "cuda")]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PersistentCudaFdmSessionStats {
-    pub(crate) create_count: usize,
-    pub(crate) reuse_count: usize,
-    pub(crate) magnetization_upload_count: usize,
-    pub(crate) magnetization_upload_skipped_count: usize,
-}
-
-#[cfg(feature = "cuda")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CudaFdmSessionKey {
     requested_backend: fullmag_ir::BackendTarget,
@@ -2266,6 +2258,7 @@ fn execute_cuda_fdm_impl(
             session.clear();
             None
         };
+        let setup_start = Instant::now();
         if let Some(mut backend) = existing_backend {
             let resident = session.resident_magnetization.take();
             session.key = None;
@@ -2280,12 +2273,14 @@ fn execute_cuda_fdm_impl(
                 reused_without_upload = true;
             }
             session.stats.reuse_count += 1;
+            session.stats.reuse_wall_time_ns += setup_start.elapsed().as_nanos() as u64;
             backend
         } else {
             session.clear();
             configured_vortex_key = None;
             let backend = create_backend()?;
             session.stats.create_count += 1;
+            session.stats.create_wall_time_ns += setup_start.elapsed().as_nanos() as u64;
             session.stats.magnetization_upload_count += 1;
             backend
         }
@@ -3659,7 +3654,7 @@ fn execute_cuda_fdm_impl(
         Some(&mut artifacts),
         Ok(()),
     )?;
-    let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
+    let (field_snapshots, field_snapshot_count, mut provenance) = artifacts.finish();
     if let Some(context) = terminal.as_mut() {
         (context.drain_writer)()?;
     }
@@ -3723,6 +3718,9 @@ fn execute_cuda_fdm_impl(
     }
 
     if let (Some(session), Some(key)) = (persistent_session, persistent_key) {
+        if let Some(receipt) = provenance.fdm_gpu_execution_receipt.as_mut() {
+            receipt.persistent_session = Some(session.stats);
+        }
         session.backend = Some(backend);
         session.key = Some(key);
         session.configured_vortex_key = configured_vortex_key;
