@@ -1250,4 +1250,223 @@ describe("RefcountedNetworkRegistry Multi-GPU isolation & non-blocking cleanup l
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("executes LATE_UI_CHECKOUT cleanup preserving warm frontend slot and refuses to release recorder or concurrently leased slots", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "fmv-late-ui-cleanup-"));
+    const mainRepo = path.join(dir, "fullmag");
+    const dbPath = path.join(dir, "hub.sqlite");
+    const artifactsDir = path.join(dir, "artifacts");
+    const stateFile = path.join(dir, "network-attachments.json");
+    mkdirSync(mainRepo, { recursive: true });
+    mkdirSync(artifactsDir, { recursive: true });
+    writeFileSync(path.join(mainRepo, "README.md"), "repo\n");
+    execFileSync("git", ["init", "-b", "master"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@fullmag.local"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["add", "."], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: mainRepo, stdio: "ignore" });
+    const shaUi = execFileSync("git", ["rev-parse", "HEAD"], { cwd: mainRepo, encoding: "utf8" }).trim();
+
+    const store = new TestLabStore({ dbPath, artifactsDir });
+    const server = createPortalServer({ store, provisionerToken: "prov-tok" });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const abortController = new AbortController();
+    let loopsPromise: Promise<void> | undefined;
+
+    try {
+      const resetCalls: string[] = [];
+      const execStub = async (bin: string, args: string[]) => {
+        if (bin === "python3" && args.includes("scripts/fullmag_storage.py")) {
+          return { exitCode: 0, stdout: storageReply(args), stderr: "" };
+        }
+        if (bin === "python3" && args.includes("scripts/docker_dev.py")) {
+          return { exitCode: 0, stdout: "ok", stderr: "" };
+        }
+        if (bin === "docker") {
+          if (args[0] === "exec") return { exitCode: 0, stdout: "CLEAN", stderr: "" };
+          if (args[0] === "network") return { exitCode: 0, stdout: "", stderr: "" };
+          if (args[0] === "ps") return { exitCode: 0, stdout: "", stderr: "" };
+          return { exitCode: 0, stdout: "[]", stderr: "" };
+        }
+        if (bin === "git") return defaultExecCommand(bin, args);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      };
+
+      const pool = new SlotPoolManager({
+        mainRepo,
+        projectRoot: dir,
+        nodeId: "eos",
+        maxSlots: 2,
+        execCommand: execStub,
+        diskProbe: async () => ({ freeBytes: 200 * 1024 ** 3, usedPct: 10 }),
+        checkReadiness: async ({ composeProject }) => ({
+          cleanGit: true,
+          backendCommitSha: shaUi,
+          frontendHttpOk: true,
+          backendApiUrl: `http://${composeProject}-backend-1:8081`,
+          frontendUrl: `http://${composeProject}-frontend-1:8080`,
+        }),
+        resetSession: async ({ slotId }) => {
+          resetCalls.push(slotId);
+        },
+      });
+
+      const netReg = new RefcountedNetworkRegistry({
+        stateFile,
+        dockerExec: async (args: string[]) => {
+          if (args[0] === "network" && args[1] === "inspect") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                {
+                  Name: args[2],
+                  Containers: {
+                    c1: { Name: "/testlab-runner-ui-1" },
+                  },
+                },
+              ]),
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+
+      // Acquire slot 1 for a UI attempt that will later be abandoned and cleaned via LATE_UI_CHECKOUT.
+      const lease1 = await pool.acquireSlot({ attemptId: "att_late_ui_1", commitSha: shaUi, needsUi: true });
+      assert.equal(lease1.slotId, "valid-slot-1");
+      await netReg.attach("testlab-runner-ui-1", `${lease1.composeProject}_fullmag`, "att_late_ui_1");
+
+      // Acquire slot 2 for an active recorder session (no attemptId).
+      const leaseRec = await pool.acquireSlot({
+        attemptId: null,
+        recorderSessionId: "rec_active_1",
+        commitSha: shaUi,
+        needsUi: true,
+      });
+      assert.equal(leaseRec.slotId, "valid-slot-2");
+
+      // Direct SlotPoolManager guard: releaseSlot without matching recorderSessionId must throw SLOT_LEASE_MISMATCH.
+      await assert.rejects(
+        () => pool.releaseSlot({ slotId: "valid-slot-2", attemptId: "att_stale_ui", recorderSessionId: null }),
+        (err: any) => err?.code === "SLOT_LEASE_MISMATCH",
+      );
+      assert.equal(pool.getSlot("valid-slot-2")?.state, "leased");
+      assert.equal(pool.getSlot("valid-slot-2")?.leased_recorder_session_id, "rec_active_1");
+
+      loopsPromise = runConcurrentProvisionerLoops({
+        portalUrl: baseUrl,
+        token: "prov-tok",
+        nodeId: "eos",
+        mainRepo,
+        maxSlots: 2,
+        slotPool: pool,
+        networkRegistry: netReg,
+        execCommand: execStub,
+        runnerUiContainer: "testlab-runner-ui-1",
+        runnerSolverContainer: "testlab-runner-solver-1",
+        pollIdleMs: 25,
+        signal: abortController.signal,
+      });
+
+      const waitForJob = async (jobId: string) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const rec = store.getProvisionJob(jobId);
+          if (rec?.status === "completed" || rec?.status === "failed") return rec;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return store.getProvisionJob(jobId);
+      };
+
+      // 1. Late UI cleanup matching the abandoned attempt releases valid-slot-1 cleanly to warm_idle (frontend_ready=true).
+      const lateUiJob = store.enqueueProvisionJob({
+        node_id: "eos",
+        lane: "cleanup",
+        slot_id: "valid-slot-1",
+        requested_commit_sha: shaUi,
+        payload: {
+          mode: "cleanup",
+          reason: "LATE_UI_CHECKOUT",
+          ephemeral_attempt_id: "att_late_ui_1",
+          worker_id: "runner-ui-orion",
+          checkout_id: "valid-slot-1",
+          needs_frontend: true,
+          backend_container: `${lease1.composeProject}-backend-1`,
+          ephemeral_dir: "/tmp/testlab-ephemeral-att_late_ui_1",
+          attached_network: `${lease1.composeProject}_fullmag`,
+          attached_container: "testlab-runner-ui-1",
+        },
+      });
+      const lateDone = await waitForJob(lateUiJob.job_id);
+      assert.equal(lateDone?.status, "completed");
+      assert.equal(pool.getSlot("valid-slot-1")?.state, "warm_idle");
+      assert.equal(pool.getSlot("valid-slot-1")?.frontend_ready, true);
+      assert.equal(pool.getSlot("valid-slot-1")?.leased_attempt_id, null);
+      assert.deepEqual(resetCalls, ["valid-slot-1"]);
+
+      // 2. A stale LATE_UI_CHECKOUT referencing slot 2 (now leased to rec_active_1) must NOT release the recorder slot.
+      const staleRecorderJob = store.enqueueProvisionJob({
+        node_id: "eos",
+        lane: "cleanup",
+        slot_id: "valid-slot-2",
+        requested_commit_sha: shaUi,
+        payload: {
+          mode: "cleanup",
+          reason: "LATE_UI_CHECKOUT",
+          ephemeral_attempt_id: "att_stale_ui_2",
+          worker_id: "runner-ui-orion",
+          checkout_id: "valid-slot-2",
+          needs_frontend: true,
+          backend_container: `${leaseRec.composeProject}-backend-1`,
+          ephemeral_dir: "/tmp/testlab-ephemeral-att_stale_ui_2",
+          attached_network: `${leaseRec.composeProject}_fullmag`,
+          attached_container: "testlab-runner-ui-1",
+        },
+      });
+      const staleRecDone = await waitForJob(staleRecorderJob.job_id);
+      assert.equal(staleRecDone?.status, "completed");
+      assert.equal(pool.getSlot("valid-slot-2")?.state, "leased");
+      assert.equal(pool.getSlot("valid-slot-2")?.leased_recorder_session_id, "rec_active_1");
+
+      // 3. Re-acquire slot 1 for a newer attempt without calling attemptToSlot manually;
+      //    a stale LATE_UI_CHECKOUT for an older attempt must NOT release the newer attempt's lease.
+      const leaseNew = await pool.acquireSlot({ attemptId: "att_newer_ui_3", commitSha: shaUi, needsUi: true });
+      assert.equal(leaseNew.slotId, "valid-slot-1");
+      const staleNewJob = store.enqueueProvisionJob({
+        node_id: "eos",
+        lane: "cleanup",
+        slot_id: "valid-slot-1",
+        requested_commit_sha: shaUi,
+        payload: {
+          mode: "cleanup",
+          reason: "LATE_UI_CHECKOUT",
+          ephemeral_attempt_id: "att_stale_ui_old",
+          worker_id: "runner-ui-orion",
+          checkout_id: "valid-slot-1",
+          needs_frontend: true,
+          backend_container: `${lease1.composeProject}-backend-1`,
+          ephemeral_dir: "/tmp/testlab-ephemeral-att_stale_ui_old",
+          attached_network: `${lease1.composeProject}_fullmag`,
+          attached_container: "testlab-runner-ui-1",
+        },
+      });
+      const staleNewDone = await waitForJob(staleNewJob.job_id);
+      assert.equal(staleNewDone?.status, "completed");
+      assert.equal(pool.getSlot("valid-slot-1")?.state, "leased");
+      assert.equal(pool.getSlot("valid-slot-1")?.leased_attempt_id, "att_newer_ui_3");
+
+      abortController.abort();
+      await loopsPromise;
+    } finally {
+      abortController.abort();
+      await loopsPromise?.catch(() => {});
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

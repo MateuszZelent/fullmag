@@ -1276,24 +1276,37 @@ export async function executeCleanupJob(job, ctx) {
 
     let releasedSlotState = null;
     if (slotId && ctx.slotPool) {
-      if (attemptKey) {
+      if (attemptKey && ctx.attemptToSlot.get(attemptKey) === slotId) {
         ctx.attemptToSlot.delete(attemptKey);
       }
       const currentSlot = ctx.slotPool.getSlot(slotId);
       const remainingRefs = currentSlot ? slotAttempts(ctx.networkRegistry, currentSlot.compose_project).size : 0;
+      const requestedRecorderId =
+        typeof payload.recorder_session_id === "string" && payload.recorder_session_id.trim()
+          ? payload.recorder_session_id.trim()
+          : null;
+      const recorderOwnedByOther =
+        Boolean(currentSlot?.leased_recorder_session_id) &&
+        currentSlot.leased_recorder_session_id !== requestedRecorderId;
+      const isLateCheckoutCleanup =
+        payload.reason === "LATE_UI_CHECKOUT" || payload.reason === "LATE_SOLVER_CHECKOUT";
       const currentLeaseStillActive =
         currentSlot?.leased_attempt_id &&
         attemptKey &&
         currentSlot.leased_attempt_id !== attemptKey &&
         ctx.attemptToSlot.get(currentSlot.leased_attempt_id) === slotId;
-      const leasedMatches = currentSlot?.state === "leased" && !currentLeaseStillActive;
+      const leasedMatches = isLateCheckoutCleanup
+        ? Boolean(attemptKey) &&
+          currentSlot?.state === "leased" &&
+          currentSlot.leased_attempt_id === attemptKey
+        : currentSlot?.state === "leased" && !currentLeaseStillActive;
 
-      if (remainingRefs === 0 && leasedMatches) {
+      if (remainingRefs === 0 && leasedMatches && !recorderOwnedByOther) {
         try {
           const released = await ctx.slotPool.releaseSlot({
             slotId,
-            attemptId: currentSlot.leased_attempt_id ?? attemptKey,
-            recorderSessionId: payload.recorder_session_id ?? null,
+            attemptId: isLateCheckoutCleanup ? attemptKey : (currentSlot.leased_attempt_id ?? attemptKey),
+            recorderSessionId: requestedRecorderId,
             forceEvict: Boolean(payload.force_evict),
           });
           releasedSlotState = released.state;
@@ -2312,17 +2325,20 @@ export async function runConcurrentProvisionerLoops(config = {}) {
       gitLock: withGitLock,
     });
 
+  const runnerUiContainer = config.runnerUiContainer || RUNNER_UI_CONTAINER;
+  const runnerSolverContainer = config.runnerSolverContainer || RUNNER_SOLVER_CONTAINER;
+  const attemptToSlot = new Map();
+
   const previousOnSlotChange = slotPool.onSlotChange;
   slotPool.onSlotChange = async (slotRecord) => {
+    if (slotRecord?.state === "leased" && slotRecord.leased_attempt_id) {
+      attemptToSlot.set(slotRecord.leased_attempt_id, slotRecord.slot_id);
+    }
     if (typeof previousOnSlotChange === "function") {
       await previousOnSlotChange(slotRecord);
     }
     await syncSlotsToHub([slotRecord]);
   };
-
-  const runnerUiContainer = config.runnerUiContainer || RUNNER_UI_CONTAINER;
-  const runnerSolverContainer = config.runnerSolverContainer || RUNNER_SOLVER_CONTAINER;
-  const attemptToSlot = new Map();
 
   const networkRegistry =
     config.networkRegistry ??
