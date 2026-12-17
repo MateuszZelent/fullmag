@@ -2,9 +2,11 @@
 """Reconcile an initial DEV startup timeout before Compose/group-ledger creation.
 
 Preview is read-only. Apply publishes a failure-only receipt after re-observing
-that neither ``compose.json``, ``group-ledger.json``, nor any service
+that no development Compose file, group ledger, or service
 container/network was created while the original BuildControl helper retains its
-active lease. Never deletes ``/control/active`` directly or interrupts services.
+active lease. An explicit image pin selects the earlier backend-image space
+probe, before BuildKit admission, with a separate build-only Compose file.
+Never deletes ``/control/active`` directly or interrupts services.
 """
 from __future__ import annotations
 
@@ -17,6 +19,8 @@ import time
 from docker_build_control import (
     BuildControl,
     BuildControlError,
+    _volume_build_tag,
+    build_input_digest,
     bounded_capture,
     canonical,
     docker_capture,
@@ -54,6 +58,10 @@ GROUP_DAEMON_INFO_ERROR = (
     "Docker observation exceeded its time/output budget during docker_capture "
     "(timeout=120s); daemon resources retained"
 )
+IMAGE_SPACE_ERROR = (
+    "Docker observation exceeded its time/output budget during space "
+    "(timeout=60s); daemon resources retained"
+)
 FORBIDDEN_RECEIPT_KEYS = {
     "backend_container_id",
     "frontend_container_id",
@@ -69,6 +77,51 @@ FORBIDDEN_RECEIPT_KEYS = {
 }
 
 
+def _image_pin(args: argparse.Namespace) -> str | None:
+    value = getattr(args, "image_backend_compose_sha256", None)
+    if value is not None:
+        return _require_sha(value, "image-backend-compose-sha256")
+    return None
+
+
+def _validate_image_inputs(receipt, identity, project, compose):
+    # Image receipts record the parent and manifest instead of development
+    # source identity. Bind those to the exact registered build-only document.
+    inputs = receipt.get("inputs")
+    require(isinstance(inputs, dict) and set(inputs) == {"files", "parent_image_id"}
+            and isinstance(inputs["files"], list) and inputs["files"]
+            and isinstance(inputs["parent_image_id"], str)
+            and re.fullmatch("sha256:[0-9a-f]{64}", inputs["parent_image_id"]),
+            "Unexpected initial backend image inputs")
+    checksum = build_input_digest(inputs)
+    expected = {"name": project, "services": {"image-backend": {
+        "image": _volume_build_tag(project, "development-backend", checksum),
+        "build": {"context": identity["source_root"], "dockerfile": "docker/all-in-one/Dockerfile.backend",
+                  "args": {"FULLMAG_DOCKER_HELPERS": "docker/all-in-one/",
+                           "DEV_BASE": "fullmag/" + project + "-base:sha-" + inputs["parent_image_id"][7:]},
+                  "labels": {"org.fullmag.compose.project": project,
+                             "org.fullmag.build.input-digest": checksum}},
+    }}}
+    require(compose == canonical(expected) + b"\n", "Image recipe differs from the selected checkout")
+    require(receipt.get("cache_hit") is False and receipt.get("error") == IMAGE_SPACE_ERROR
+            and not {"filesystem_before_build", "filesystem_after", "source_digest", "image_id",
+                     "backend_container", "frontend_container", "ledger_profile"} & receipt.keys(),
+            "Backend image may already have crossed BuildKit admission")
+
+
+def _check_attempt_files(control, root, image_pin):
+    compose = read_raw(control, root + "/compose.json", optional=True)
+    if image_pin is None:
+        require(compose is None, "Pre-compose reconciliation refuses when compose.json already exists")
+    else:
+        require(compose is not None and digest(compose) == image_pin,
+                "Backend image recipe differs from the operator pin")
+        require(read_raw(control, root + "/build.log") == b"", "Expected an empty pre-build log")
+    require(read_raw(control, root + "/group-ledger.json", optional=True) is None,
+            "Pre-compose reconciliation refuses when group-ledger.json already exists")
+    return compose
+
+
 def validate_precompose_receipt(
     receipt: object,
     *,
@@ -76,12 +129,13 @@ def validate_precompose_receipt(
     project: str,
     volume: str,
     identity: dict[str, str],
+    image_compose: bytes | None = None,
 ) -> str:
     """Authenticate an unknown pre-compose initial development receipt."""
     require(isinstance(receipt, dict), "Original development receipt is malformed")
     require(
         receipt.get("schema") == "fullmag.docker-build-operation.v1"
-        and receipt.get("phase") == "development"
+        and receipt.get("phase") == ("image-backend" if image_compose is not None else "development")
         and receipt.get("state") == "outcome-unknown-resources-retained"
         and receipt.get("attempt") == attempt
         and receipt.get("compose_project") == project
@@ -89,6 +143,13 @@ def validate_precompose_receipt(
         and receipt.get("helper_container") == "fullmag-control-" + attempt,
         "Only the exact unknown pre-compose initial development operation is admissible",
     )
+    require(
+        not (FORBIDDEN_RECEIPT_KEYS & set(receipt)),
+        "Original receipt crossed a compose-preflight, container-creation, or publication boundary",
+    )
+    if image_compose is not None:
+        _validate_image_inputs(receipt, identity, project, image_compose)
+        return IMAGE_SPACE_ERROR
     inputs = receipt.get("inputs")
     require(
         isinstance(inputs, dict)
@@ -97,10 +158,6 @@ def validate_precompose_receipt(
         and inputs.get("source_worktree_id") == identity["worktree_id"]
         and inputs.get("source_checkout_kind") == identity["checkout_kind"],
         "Original development source identity differs from the selected checkout",
-    )
-    require(
-        not (FORBIDDEN_RECEIPT_KEYS & set(receipt)),
-        "Original receipt crossed a compose-preflight, container-creation, or publication boundary",
     )
     error = receipt.get("error")
     require(
@@ -111,9 +168,9 @@ def validate_precompose_receipt(
     return error
 
 
-def _publication_paths(attempt: str) -> dict[str, str]:
+def _publication_paths(attempt: str, phase: str) -> dict[str, str]:
     require(isinstance(attempt, str) and TOKEN.fullmatch(attempt) is not None, "Invalid attempt")
-    root = "development/attempts/" + attempt + "/reconciliation"
+    root = phase + "/attempts/" + attempt + "/reconciliation"
     return {
         "proof": root + "/precompose-timeout-proof.json",
         "result": root + "/result.json",
@@ -132,7 +189,9 @@ def _observe(
     )
     volume_evidence = _control_volume_evidence(control)
     helper_name = "fullmag-control-" + args.attempt
-    root = "development/attempts/" + args.attempt
+    image_pin = _image_pin(args)
+    phase = "image-backend" if image_pin else "development"
+    root = phase + "/attempts/" + args.attempt
     original_raw = read_raw(control, root + "/receipt.json")
     require(
         digest(original_raw) == args.receipt_sha256,
@@ -145,17 +204,10 @@ def _observe(
         project=control.project,
         volume=control.volume,
         identity=identity,
-    )
-    require(
-        read_raw(control, root + "/compose.json", optional=True) is None,
-        "Pre-compose reconciliation refuses when compose.json already exists",
-    )
-    require(
-        read_raw(control, root + "/group-ledger.json", optional=True) is None,
-        "Pre-compose reconciliation refuses when group-ledger.json already exists",
+        image_compose=_check_attempt_files(control, root, image_pin),
     )
 
-    helper, helper_id = _validate_helper(control, helper_name, args.attempt, phase="development")
+    helper, helper_id = _validate_helper(control, helper_name, args.attempt, phase=phase)
     log_tail = _validate_helper_logged(helper_id)
     require(
         "READY\n" in log_tail and "LOGGED\n" in log_tail,
@@ -170,8 +222,8 @@ def _observe(
         "Original helper no longer owns the active marker",
     )
     publications = {
-        "development/current.json": read_raw(control, "development/current.json", optional=True),
-        "development/verified.json": read_raw(control, "development/verified.json", optional=True),
+        phase + "/current.json": read_raw(control, phase + "/current.json", optional=True),
+        phase + "/verified.json": read_raw(control, phase + "/verified.json", optional=True),
         root + "/terminal.json": read_raw(control, root + "/terminal.json", optional=True),
         root + "/unknown-receipt.json": read_raw(
             control, root + "/unknown-receipt.json", optional=True
@@ -192,10 +244,15 @@ def _observe(
     )
     absent = dict(publications)
     absent.pop(root + "/unknown-receipt.json")
-    validate_absent_publications(absent, args.attempt)
+    inventory_script = _attempt_inventory_script(control, phase=phase)
+    if image_pin:
+        require(all(value is None for value in absent.values()), "Image or runtime publication exists")
+        inventory_script = "test ! -L /control/development; test ! -e /control/development; " + inventory_script
+    else:
+        validate_absent_publications(absent, args.attempt)
 
     attempts_result = bounded_capture(
-        control.helper_args(_attempt_inventory_script(control)), data=b"", timeout=60
+        control.helper_args(inventory_script), data=b"", timeout=60
     )
     require(attempts_result.returncode == 0, "Development attempt inventory could not be read")
     try:
@@ -230,11 +287,7 @@ def _observe(
         digest(read_raw(control, root + "/receipt.json")) == args.receipt_sha256,
         "Original receipt changed during observation",
     )
-    require(
-        read_raw(control, root + "/compose.json", optional=True) is None
-        and read_raw(control, root + "/group-ledger.json", optional=True) is None,
-        "compose.json or group-ledger.json appeared during observation",
-    )
+    _check_attempt_files(control, root, image_pin)
 
     return {
         "schema": OBSERVATION_SCHEMA,
@@ -254,8 +307,10 @@ def _observe(
         "helper_log_sha256": helper_log_sha,
         **volume_evidence,
         "container_inventory": inventory,
-        "development_attempts": attempts,
-        "admission_scope": "precompose-timeout-failure-only-group-local",
+        **({"image_backend_attempts": attempts, "image_backend_compose_sha256": image_pin}
+           if image_pin else {"development_attempts": attempts}),
+        "admission_scope": ("image-space-timeout-failure-only-group-local" if image_pin
+                            else "precompose-timeout-failure-only-group-local"),
     }
 
 
@@ -278,7 +333,8 @@ def _proof_bytes(observation: dict[str, object], original: dict[str, object]) ->
                 "control_volume_fingerprint": observation["control_volume_fingerprint"],
                 "control_volume_mountpoint": observation["control_volume_mountpoint"],
                 "container_inventory": observation["container_inventory"],
-                "development_attempts": observation["development_attempts"],
+                **{key: observation[key] for key in ("development_attempts", "image_backend_attempts",
+                                                      "image_backend_compose_sha256") if key in observation},
                 "admission_scope": observation["admission_scope"],
                 "original_error_sha256": digest(str(original["error"]).encode("utf-8")),
             }
@@ -315,16 +371,18 @@ def _cas_script(
     result_sha: str,
     prepared_sha: str,
     prepared_documents: dict[str, bytes],
+    image_pin: str | None = None,
 ) -> str:
-    root = control.path("development/attempts/" + attempt)
-    current = control.path("development/current.json")
-    verified = control.path("development/verified.json")
+    phase = "image-backend" if image_pin is not None else "development"
+    root = control.path(phase + "/attempts/" + attempt)
+    current = control.path(phase + "/current.json")
+    verified = control.path(phase + "/verified.json")
     receipt = root + "/receipt.json"
     terminal = root + "/terminal.json"
     archive = root + "/unknown-receipt.json"
     compose = root + "/compose.json"
     group_ledger = root + "/group-ledger.json"
-    paths = _publication_paths(attempt)
+    paths = _publication_paths(attempt, phase)
     proof, result, prepared = (control.path(paths[key]) for key in ("proof", "result", "prepared"))
     lock = root + "/precompose-timeout-reconcile.lock"
     active = control.path("active")
@@ -344,10 +402,21 @@ def _cas_script(
         f"test \"$(stat -Lc '%d:%i' /proc/self/fd/8)\" = \"$(stat -Lc '%d:%i' '{operation_lock}')\"; "
         'if flock -n -E 72 8; then exit 73; else test "$?" = 72; fi; '
     )
+    if image_pin is not None:
+        _require_sha(image_pin, "image-backend-compose-sha256")
+        log = root + "/build.log"
+        development = control.path("development")
+        boundary_check = (
+            f"test ! -L '{compose}'; test -f '{compose}'; test $(stat -c %h '{compose}') = 1; "
+            f"test \"$(sha256sum '{compose}' | cut -d' ' -f1)\" = '{image_pin}'; "
+            f"test ! -L '{log}'; test -f '{log}'; test ! -s '{log}'; test $(stat -c %h '{log}') = 1; "
+            f"test ! -L '{development}'; test ! -e '{development}'; "
+        )
+    else:
+        boundary_check = f"test ! -L '{compose}'; test ! -e '{compose}'; "
     absent_checks = " ".join(
         f"test ! -L '{path}'; test ! -e '{path}';"
         for path in (
-            compose,
             group_ledger,
             current,
             verified,
@@ -375,6 +444,7 @@ def _cas_script(
         + owner_check
         + f"test \"$(cat '{active}')\" = '{attempt}'; "
         + f"test \"$(sha256sum '{receipt}' | cut -d' ' -f1)\" = '{original_sha}'; "
+        + boundary_check
         + absent_checks
         + f" test ! -L '{lock}'; test ! -e '{lock}'; set -C; exec 7>'{lock}'; set +C; flock -n 7; "
         + f"test ! -L '{reconciliation}'; "
@@ -401,7 +471,7 @@ def _cas_script(
         + f"test \"$(sha256sum '{proof}' | cut -d' ' -f1)\" = '{proof_sha}'; "
         + f"test \"$(sha256sum '{result}' | cut -d' ' -f1)\" = '{result_sha}'; "
         + f"test \"$(sha256sum '{prepared}' | cut -d' ' -f1)\" = '{prepared_sha}'; "
-        + f"test ! -L '{compose}'; test ! -e '{compose}'; "
+        + boundary_check
         + f"test ! -L '{group_ledger}'; test ! -e '{group_ledger}'; "
         + f"test ! -L '{current}'; test ! -e '{current}'; "
         + f"test ! -L '{verified}'; test ! -e '{verified}'; "
@@ -440,6 +510,7 @@ def reconcile(args: argparse.Namespace) -> dict[str, object]:
         and "\x00" not in args.engine_id,
         "engine-id is not a bounded Docker engine identity",
     )
+    _image_pin(args)
     _, identity, control = _identity_and_control(args.source_root)
     first = _observe(control, identity, args)
     time.sleep(0.5)
@@ -449,7 +520,9 @@ def reconcile(args: argparse.Namespace) -> dict[str, object]:
         "Full Docker/control observation changed during the stability window",
     )
 
-    root = "development/attempts/" + args.attempt
+    image_pin = _image_pin(args)
+    phase = "image-backend" if image_pin else "development"
+    root = phase + "/attempts/" + args.attempt
     original_raw = read_raw(control, root + "/receipt.json")
     require(
         digest(original_raw) == args.receipt_sha256,
@@ -458,7 +531,7 @@ def reconcile(args: argparse.Namespace) -> dict[str, object]:
     original = _json(original_raw, "Original development receipt")
     proof_raw = _proof_bytes(second, original)
     result_raw = _failure_result(original_raw, proof_raw, second)
-    paths = _publication_paths(args.attempt)
+    paths = _publication_paths(args.attempt, phase)
     proof_relative, result_relative, prepared_relative = (
         paths[key] for key in ("proof", "result", "prepared")
     )
@@ -489,16 +562,16 @@ def reconcile(args: argparse.Namespace) -> dict[str, object]:
     if not args.apply:
         return summary
 
+    _check_attempt_files(control, root, image_pin)
     for relative in (
-        root + "/compose.json",
         root + "/group-ledger.json",
         root + "/unknown-receipt.json",
         proof_relative,
         result_relative,
         prepared_relative,
         root + "/precompose-timeout-reconcile.lock",
-        "development/current.json",
-        "development/verified.json",
+        phase + "/current.json",
+        phase + "/verified.json",
         root + "/terminal.json",
     ):
         require(
@@ -529,6 +602,7 @@ def reconcile(args: argparse.Namespace) -> dict[str, object]:
                 digest(result_raw),
                 digest(prepared_raw),
                 prepared_documents,
+                image_pin,
             )
         ),
         data=_prepared_input(prepared_documents),
@@ -539,13 +613,13 @@ def reconcile(args: argparse.Namespace) -> dict[str, object]:
         "Failure publication outcome is unknown; preserve exact attempt and inspect its receipts: "
         + committed.stderr.decode("utf-8", "replace")[-1024:],
     )
-    for relative in (root + "/receipt.json", "development/current.json", root + "/terminal.json"):
+    for relative in (root + "/receipt.json", phase + "/current.json", root + "/terminal.json"):
         require(
             read_raw(control, relative) == result_raw,
             "Failure terminal publication differs from its exact prepared result",
         )
     require(
-        read_raw(control, "development/verified.json", optional=True) is None,
+        read_raw(control, phase + "/verified.json", optional=True) is None,
         "Failure reconciliation unexpectedly published a verified pointer",
     )
 
@@ -574,6 +648,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--attempt", required=True)
     parser.add_argument("--receipt-sha256", required=True)
     parser.add_argument("--engine-id", required=True)
+    parser.add_argument("--image-backend-compose-sha256",
+                        help="select an initial image-backend space timeout and pin its build recipe")
     parser.add_argument(
         "--apply",
         action="store_true",

@@ -34,6 +34,12 @@ najwyżej połowę czasu dzierżawy i do 15 minut. Nie zleca drugi raz
 obliczeń i nie przedłuża limitu przygotowania ani czasu solvera.
 Odrzucenie dzierżawy kończy ponawianie.
 
+Jeśli Hub zwróci HTTP 503 z kodem `PROVISIONER_OFFLINE` przed utworzeniem
+pierwszego zadania przygotowania przypiętego backendu, wykonawca może
+ponowić zgłoszenie co 5 sekund przez maksymalnie minutę, do połowy czasu
+dzierżawy. Utrata odpowiedzi lub inny błąd HTTP wyklucza ponowienie.
+Ta reguła dotyczy wyłącznie przygotowania środowiska.
+
 Po zakończeniu obliczeń Fullmaga provisioner czeka na potwierdzenie odbioru
 przez Hub. Przy przejściowej awarii łączności ponawia przez maksymalnie
 30 minut wysyłkę tego samego wyniku dla tego samego zlecenia. Nie uruchamia

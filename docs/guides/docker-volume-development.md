@@ -256,6 +256,35 @@ dla każdego takiego czytnika. Kontroler weryfikuje grupę, obraz, komendę,
 uprawnienia i montowanie, kończy pierwotny odczyt i sprawdza automatyczne
 usunięcie kontenera przez Dockera. Opcja jest niedostępna przy `--apply`.
 
+### Przerwanie przygotowania środowiska przed uruchomieniem solvera
+
+W obu przypadkach najpierw sprawdź stan kolejki, właściciela próby,
+identyfikator silnika i dokładne sumy SHA-256 plików. Użyj podglądu
+bez flagi wykonania. Pierwotny proces kontrolny musi nadal posiadać blokadę
+i potwierdzić zapis logu. Procedury zachowują zasoby oraz zapisują wyłącznie
+potwierdzenie niepowodzenia. Nie ponawiają obliczeń.
+
+- Przy pierwszym budowaniu obrazu backendu pomiar miejsca może przekroczyć
+  60 s przed uruchomieniem BuildKit. Wskaż pliki z katalogu
+  `image-backend/attempts/<attempt>`. Wymagany jest pusty log, brak pomiaru
+  sprzed budowania oraz brak usług i sieci grupy.
+
+  ```bash
+  python3 -B scripts/docker_volume_precompose_timeout_reconcile.py --source-root "$PWD" \
+    --attempt "$attempt" --engine-id "$engine_id" --receipt-sha256 "$receipt_sha256" \
+    --image-backend-compose-sha256 "$compose_sha256"
+  ```
+
+  Po sprawdzeniu podglądu powtórz polecenie z `--apply`.
+
+- Przy pierwszej próbie GPU bez interfejsu sterownik może zgłosić
+  `nvml error: driver not loaded` przed startem backendu. Użyj opisanego
+  wyżej polecenia `docker_volume_publication_timeout.py` dla fazy
+  `development`, dodając `--nvml-prestart`. Obie usługi muszą pozostawać
+  w stanie `created` bez śladów startu. Po sprawdzeniu planu dodaj
+  `--apply --expected-plan-sha256 "$plan_sha256"`. Przed kolejnym
+  zadaniem GPU sprawdź dostępność sterownika na hoście i w wykonawcy.
+
 Profil GPU udostępnia CPU i po jednej ofercie dla każdej karty z pełnym
 UUID. Każda oferta musi odpowiadać tej samej karcie w wykazie urządzeń,
 raporcie gotowości i budżecie VRAM. Jeden proces obliczeniowy wybiera jedną

@@ -34,6 +34,7 @@ from docker_volume_activation_reconcile import (
 from docker_volume_reconcile import digest, fingerprint, read_raw, require
 
 SCHEMA = "fullmag.docker-development-network-failure-reconciliation.v1"
+NVML_PRESTART_SCHEMA = "fullmag.docker-development-nvml-prestart.v1"
 PUBLICATION_TIMEOUT_SCHEMA = "fullmag.docker-development-publication-timeout.v1"
 TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -248,8 +249,9 @@ def validate_absent_publications(values: dict[str, bytes | None], attempt: str) 
             "A current, terminal, runtime provenance, or prior-owner publication exists")
 
 
-def _attempt_inventory_script(control: BuildControl) -> str:
-    path = control.path("development/attempts")
+def _attempt_inventory_script(control: BuildControl, *, phase: str = "development") -> str:
+    require(phase in ("development", "image-backend"), "Unsupported attempt inventory")
+    path = control.path(phase + "/attempts")
     return (
         f"test ! -L '{path}'; test -d '{path}'; test \"$(readlink -f '{path}')\" = '{path}'; "
         f"find '{path}' -mindepth 1 -maxdepth 1 -printf '%f\\t%y\\n' | LC_ALL=C sort"
@@ -544,8 +546,10 @@ def _publication_paths(attempt: str, recovery_id: str | None = None, *, schema=S
         require(isinstance(recovery_id, str) and TOKEN.fullmatch(recovery_id) is not None,
                 "Recovery identity must be a complete lowercase token")
         root += "/recoveries/" + recovery_id
-    require(schema in (SCHEMA, PUBLICATION_TIMEOUT_SCHEMA), "Unknown failure publication")
-    name = "network-failure" if schema == SCHEMA else "publication-timeout"
+    names = {SCHEMA: "network-failure", PUBLICATION_TIMEOUT_SCHEMA: "publication-timeout",
+             NVML_PRESTART_SCHEMA: "nvml-prestart"}
+    require(schema in names, "Unknown failure publication")
+    name = names[schema]
     return {"proof": root + "/" + name + "-proof.json",
             "result": root + "/result.json", "prepared": root + "/prepared.json"}
 
@@ -654,9 +658,9 @@ def _cas_script(control: BuildControl, attempt: str, original_sha: str, compose_
     terminal = root + "/terminal.json"
     archive = root + "/unknown-receipt.json"
     compose = root + "/compose.json"
-    if schema == PUBLICATION_TIMEOUT_SCHEMA:
+    if schema in (PUBLICATION_TIMEOUT_SCHEMA, NVML_PRESTART_SCHEMA):
         require(not recover_absent_helper and recovery is None and retained_records is None
-                and prepared_documents is not None, "A publication timeout requires the original live helper")
+                and prepared_documents is not None, "Initial startup recovery requires the original live helper")
     paths = _publication_paths(attempt, recovery["recovery_id"] if recovery else None, schema=schema)
     proof, result, prepared = (control.path(paths[key]) for key in ("proof", "result", "prepared"))
     previous_files = recovery["previous_files"] if recovery else {}

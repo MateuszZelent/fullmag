@@ -23,6 +23,7 @@ async function run(t: TestContext, options: {
   leaseTtlS?: number;
   backendOnly?: boolean;
   readFailures?: (number | "fetch")[];
+  admissionFailures?: ("offline" | "proxy" | "lost" | "fetch")[];
 }) {
   t.mock.timers.enable({ apis: options.cancelDuringBuild ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   let polls = 0;
@@ -52,6 +53,15 @@ async function run(t: TestContext, options: {
     appendLogs: async () => {},
     requestProvision: async () => {
       result.requests++;
+      const failure = options.admissionFailures?.[result.requests - 1];
+      if (failure) {
+        if (failure === "fetch") throw new TypeError("fetch failed");
+        if (failure === "offline") setImmediate(() => t.mock.timers.tick(5000));
+        throw Object.assign(new Error("Hub unavailable"), {
+          status: failure === "lost" ? 409 : 503,
+          body: { code: failure === "proxy" ? "UNAVAILABLE" : "PROVISIONER_OFFLINE" },
+        });
+      }
       return { job_id: "job", status: "pending" };
     },
     getProvisionJob: async (_id: string, jobId: string) => {
@@ -97,6 +107,8 @@ async function run(t: TestContext, options: {
     },
   });
   assert.equal(await loop.runOnce(), true);
+  // Drain a scheduled clock tick even if the last rejection was terminal.
+  if (options.admissionFailures) await new Promise<void>((resolve) => setImmediate(resolve));
   return { ...result, polls };
 }
 
@@ -110,6 +122,36 @@ test("an explicit shorter lease applies to both claim and renewal", async (t) =>
   const result = await run(t, { leaseTtlS: 90 });
   assert.equal(result.claimTtl, 90);
   assert.deepEqual(result.renewals, [90]);
+});
+
+test("an explicit pre-admission offline reply can recover without duplicating a build", async (t) => {
+  const result = await run(t, { admissionFailures: ["offline", "offline"] });
+  assert.equal(result.verdict, "passed");
+  assert.equal(result.requests, 3);
+  assert.equal(result.polls, 1);
+  assert.equal(result.starts, 1);
+});
+
+for (const failure of ["proxy", "fetch", "lost"] as const) {
+  test("never replay checkout POST on " + failure, async (t) => {
+    const result = await run(t, { admissionFailures: [failure] });
+    assert.equal(result.requests, 1);
+    assert.equal(result.polls, 0);
+    assert.equal(result.starts, 0);
+  });
+}
+
+test("checkout admission stops retrying after twelve five-second waits", async (t) => {
+  const result = await run(t, { admissionFailures: Array(20).fill("offline") });
+  assert.equal(result.requests, 13);
+  assert.equal(result.polls, 0);
+  assert.equal(result.starts, 0);
+});
+
+test("never replay the execution POST even if the provisioner is offline", async (t) => {
+  const result = await run(t, { admissionFailures: ["offline"], backendOnly: true });
+  assert.equal(result.requests, 1);
+  assert.equal(result.starts, 0);
 });
 
 test("transient Hub errors retry only the same checkout status read", async (t) => {

@@ -548,7 +548,20 @@ class BuildControl:
                                MIN_FREE_BUILD_BYTES, "cold helper pull admission refused")
 
     def space(self):
-        result = bounded_capture(self.helper_args("df -Pk /control"), data=b"", timeout=60)
+        operation = self._active_operation
+        if operation is None:
+            result = bounded_capture(self.helper_args("df -Pk /control"), data=b"", timeout=60)
+        else:
+            # The pinned helper already mounts the exact filesystem. Starting
+            # another container here can stall both admission and finalization.
+            identifier = self._assert_live_operation_helper(operation)
+            command = [*docker_argv("exec"), "--user", "65532:65532", identifier,
+                       "/bin/bash", "-euo", "pipefail", "-c", self._namespace_guard("df -Pk /control")]
+            try:
+                result = bounded_capture(command, timeout=60)
+            finally:
+                if self._assert_live_operation_helper(operation) != identifier:
+                    raise ControlOutcomeUnknown("Control helper changed during space observation; resources retained")
         if result.returncode:
             raise BuildControlError("Cannot measure Docker build filesystem")
         fields = result.stdout.decode("utf-8").strip().splitlines()[-1].split()
