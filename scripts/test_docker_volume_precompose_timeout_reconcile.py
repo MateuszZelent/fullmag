@@ -1,4 +1,4 @@
-"""Unit tests for pre-compose docker_capture(timeout=30s) failure reconciliation."""
+"""Unit tests for pre-compose docker_capture failure reconciliation."""
 from __future__ import annotations
 
 import base64
@@ -202,6 +202,21 @@ class PrecomposeTimeoutReconcileTests(unittest.TestCase):
         self.assertEqual(result["state"], "failed-confirmed")
         self.assertEqual(result["build_data_qualification"], "NOT VERIFIED")
         self.assertEqual(result["reconciliation"]["schema"], reconcile.SCHEMA)
+
+    def test_group_ledger_probe_timeout_allows_only_a_precompose_failure(self):
+        error = reconcile.EXPECTED_ERROR.replace("30s", "120s")
+        receipt = base_receipt(error=error, ledger_profile="group-ledger-v1")
+        key = f"development/attempts/{ATTEMPT}/receipt.json"
+        files = {key: canonical(receipt), "active": (ATTEMPT + "\n").encode()}
+        preview, _ = self._run_reconcile(files, apply=False)
+        self.assertEqual(preview["state"], "validated-only")
+        for change in ({"ledger_profile": "host-ledger-v1"}, {"error": error.replace("120s", "90s")},
+                       {"compose_preflight": "PASS"}):
+            with self.subTest(change=change), self.assertRaises(BuildControlError):
+                self._run_reconcile({**files, key: canonical({**receipt, **change})}, apply=False)
+        for blocker in ("compose.json", "group-ledger.json"):
+            with self.subTest(blocker=blocker), self.assertRaises(BuildControlError):
+                self._run_reconcile({**files, f"development/attempts/{ATTEMPT}/{blocker}": b"{}"}, apply=False)
 
     def test_rejects_when_compose_or_group_ledger_exists(self):
         raw_receipt = canonical(base_receipt()) + b"\n"
