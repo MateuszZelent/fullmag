@@ -1192,6 +1192,7 @@ struct ResolvedStageShard {
 struct HybridRunEntry {
     policy: RemoteEnginePolicy,
     canonical_study: bool,
+    study_identity: Option<(String, u64)>,
     attempts: Mutex<HashMap<(usize, usize), execution::Attempt>>,
     submissions: Mutex<HashMap<(usize, usize), Uuid>>,
     completed_shards: Mutex<HashMap<(usize, usize), StageExecOutcome>>,
@@ -2163,6 +2164,10 @@ impl HybridEngineCoordinator {
         let now = unix_time_ms();
         let entry = Arc::new(HybridRunEntry {
             canonical_study,
+            study_identity: req
+                .current_study
+                .as_ref()
+                .map(|study| (study.session_id.clone(), study.scene_revision)),
             policy,
             attempts: Mutex::new(HashMap::new()),
             submissions: Mutex::new(HashMap::new()),
@@ -2199,6 +2204,8 @@ impl HybridEngineCoordinator {
             }
             if let Some(existing) = guard.runs.get(&run_id) {
                 if existing.owner_id == entry.owner_id
+                    && existing.study_identity == entry.study_identity
+                    && existing.reservation_id == entry.reservation_id
                     && existing.project_id == entry.project_id
                     && existing.policy == entry.policy
                     && existing.output_directory == entry.output_directory

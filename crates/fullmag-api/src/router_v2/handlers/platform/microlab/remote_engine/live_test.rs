@@ -82,6 +82,20 @@ async fn packaged_study_roundtrips_final_magnetization_and_erases_only_acknowled
     })).unwrap();
     request.stages = study::export(root, temp.path(), &scene, &policy).unwrap();
     assert_eq!(request.stages.len(), 3);
+    // Exercise both proxy limits (32 MiB requests and 64 MiB responses),
+    // including the final short part, using the worker's verified input mirror.
+    let payload = temp.path().join("transfer.bin");
+    let payload_size = 65 * 1024 * 1024 + 3;
+    fs::File::create(&payload)
+        .unwrap()
+        .set_len(payload_size)
+        .unwrap();
+    request.stages[1].input_assets.push(
+        serde_json::from_value(serde_json::json!({
+            "remote_name":"transfer.bin", "local_path":payload
+        }))
+        .unwrap(),
+    );
     let response = coord
         .start_frozen_run(request, policy, handle, user, session.access_token.clone())
         .unwrap();
@@ -120,6 +134,9 @@ async fn packaged_study_roundtrips_final_magnetization_and_erases_only_acknowled
                 .unwrap()
         })
         .collect();
+    let copied = roots[1].join("transfer.bin");
+    assert_eq!(fs::metadata(&copied).unwrap().len(), payload_size);
+    assert_eq!(fs::read(&copied).unwrap(), fs::read(&payload).unwrap());
     for pair in roots.windows(2) {
         let state = |dir: &Path, name: &str| {
             let file = dir.join(format!("results.zarr/artifacts/m_{name}.json"));

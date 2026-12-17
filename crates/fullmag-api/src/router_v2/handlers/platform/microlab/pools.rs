@@ -2259,15 +2259,35 @@ pub(super) fn output_path_parts(path: &str) -> Result<(&str, &str), ShardExecErr
 }
 
 pub(super) async fn persist_worker_download(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     directory: &Path,
     name: &str,
     expected_size: u64,
     expected_hash: Option<&str>,
 ) -> Result<String, ShardExecError> {
+    let mut response = Some(response);
+    persist_download_parts(directory, name, expected_size, expected_hash, u64::MAX, move |_| {
+        std::future::ready(response.take().ok_or_else(|| invalid_artifact("Unexpected artifact part")))
+    }).await
+}
+
+/// Publish a single file only after verifying all bytes in order, even when
+/// the proxy requires multiple bounded responses for the same artifact.
+pub(super) async fn persist_download_parts<F, Fut>(
+    directory: &Path,
+    name: &str,
+    expected_size: u64,
+    expected_hash: Option<&str>,
+    part_bytes: u64,
+    mut fetch: F,
+) -> Result<String, ShardExecError>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, ShardExecError>>,
+{
     use tokio::io::AsyncWriteExt;
-    if response.status() != StatusCode::OK {
-        return Err(classify_http_failure(response, "download artifact").await);
+    if part_bytes == 0 {
+        return Err(invalid_artifact("Invalid artifact part size"));
     }
     let failure = |e: std::io::Error| ShardExecError::Deterministic {
         summary: format!("Cannot persist output artifact '{name}'."),
@@ -2278,21 +2298,31 @@ pub(super) async fn persist_worker_download(
     let mut file = tokio::fs::File::from_std(file);
     let mut size = 0u64;
     let mut hasher = Sha256::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| ShardExecError::Transient(format!("Download interrupted: {e}")))?
-    {
-        size = size.checked_add(chunk.len() as u64)
-            .filter(|&n| n <= expected_size)
-            .ok_or_else(|| invalid_artifact("Artifact exceeds declared length"))?;
-        hasher.update(&chunk);
-        file.write_all(&chunk).await.map_err(failure)?;
-    }
-    if size != expected_size {
-        return Err(ShardExecError::Transient(format!(
-            "Short artifact download ({size}/{expected_size} bytes)."
-        )));
+    loop {
+        let mut response = fetch(size).await?;
+        if response.status() != StatusCode::OK {
+            return Err(classify_http_failure(response, "download artifact").await);
+        }
+        let end = size.saturating_add(part_bytes).min(expected_size);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| ShardExecError::Transient(format!("Download interrupted: {}", e.without_url())))?
+        {
+            size = size.checked_add(chunk.len() as u64)
+                .filter(|&n| n <= end)
+                .ok_or_else(|| invalid_artifact("Artifact exceeds declared length"))?;
+            hasher.update(&chunk);
+            file.write_all(&chunk).await.map_err(failure)?;
+        }
+        if size != end {
+            return Err(ShardExecError::Transient(format!(
+                "Short artifact download ({size}/{end} bytes)."
+            )));
+        }
+        if size == expected_size {
+            break;
+        }
     }
     let digest = format!("{:x}", hasher.finalize());
     if expected_hash.is_some_and(|s| !s.eq_ignore_ascii_case(&digest)) {
@@ -2888,6 +2918,34 @@ mod tests {
         assert_eq!(actual, sha256_hex(b"new"));
         assert_eq!(fs::read(&target).unwrap(), b"new");
         assert!(prepare_output_file(dir, "../escape").is_err());
+    }
+
+    #[tokio::test]
+    async fn multipart_download_verifies_boundaries_before_replacing_an_existing_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("precious.bin");
+        fs::write(&target, b"old").unwrap();
+        for (middle, ok) in [("", false), ("defg", false), ("dxf", false), ("def", true)] {
+            let hash = sha256_hex(b"abcdefgh");
+            let result = persist_download_parts(
+                temp.path(), "precious.bin", 8, Some(&hash), 3,
+                |offset| async move {
+                    let part = match offset {
+                        0 => "abc",
+                        3 => middle,
+                        6 => "gh",
+                        _ => panic!("unexpected offset: {offset}"),
+                    };
+                    Ok(axum::http::Response::new(part).into())
+                },
+            ).await;
+            assert_eq!(result.is_ok(), ok);
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                if ok { b"abcdefgh".as_slice() } else { b"old".as_slice() }
+            );
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        }
     }
 
     #[tokio::test]

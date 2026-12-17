@@ -1,6 +1,6 @@
 //! Headless execution and receipt-based transfers for temporary engine jobs.
 //! Interactive sessions and ordinary batch jobs never use this protocol.
-use super::super::pools::{output_path_parts, persist_worker_download};
+use super::super::pools::{output_path_parts, persist_download_parts};
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
@@ -137,15 +137,89 @@ fn final_magnetization(files: &[PoolOutputFile]) -> Result<&PoolOutputFile, Stri
         })
 }
 
-fn require_handoff(
+#[derive(Deserialize, PartialEq, Eq)]
+struct StateIdentity {
+    schema_version: String,
+    backend: String,
+    layout_sha256: String,
+    sample_count: u64,
+}
+
+fn state_identity(file: &Path) -> Result<StateIdentity, String> {
+    // Skip vector values while decoding. A state may be many GiB on disk.
+    #[derive(Deserialize)]
+    struct Artifact {
+        state_identity: StateIdentity,
+    }
+    let input = std::io::BufReader::new(regular_file(file)?);
+    let id = serde_json::from_reader::<_, Artifact>(input)
+        .map_err(|_| "Cannot verify magnetization layout. Run the study on one engine.")?
+        .state_identity;
+    if id.schema_version != "magnetization_state.v1"
+        || !matches!(id.backend.as_str(), "fdm" | "fem")
+        || id.sample_count == 0
+        || id.layout_sha256.len() != 64
+        || !id.layout_sha256.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("Invalid magnetization identity. Run the study on one engine.".into());
+    }
+    Ok(id)
+}
+
+async fn require_handoff(
     entry: &HybridRunEntry,
     stage: &ResolvedHybridStage,
+    directory: &Path,
     files: &[PoolOutputFile],
 ) -> Result<(), String> {
-    if entry.canonical_study && stage.stage_index + 1 < entry.resolved_stages.len() {
-        final_magnetization(files)?;
+    if !entry.canonical_study || entry.resolved_stages.len() == 1 {
+        return Ok(());
     }
-    Ok(())
+    let previous = handoff(entry, stage).await?;
+    let initial = if previous.is_some() {
+        let file = files
+            .iter()
+            .find(|f| f.path == "results.zarr/artifacts/m_initial.json")
+            .filter(|f| f.size > 0 && f.sha256.is_some())
+            .ok_or("Missing initial magnetization. Cannot verify study continuation.")?;
+        Some(directory.join(&file.path))
+    } else {
+        None
+    };
+    let next = if stage.stage_index + 1 < entry.resolved_stages.len() {
+        Some(directory.join(&final_magnetization(files)?.path))
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        if let (Some((previous, _)), Some(initial)) = (previous, initial) {
+            if state_identity(&previous)? != state_identity(&initial)? {
+                return Err("The magnetization layout changed between engines. Run the study on one engine.".into());
+            }
+        }
+        if let Some(next) = next {
+            state_identity(&next)?;
+        }
+        Ok(())
+    }).await.map_err(|_| "Magnetization verification interrupted.".to_string())?
+}
+
+#[cfg(test)]
+#[test]
+fn state_identity_requires_the_same_layout_even_when_the_vector_count_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.json");
+    let write = |sha: &str| {
+        let artifact = json!({"values":[[0.0,1.0,0.0]], "state_identity":{
+            "schema_version":"magnetization_state.v1","backend":"fem","sample_count":1,"layout_sha256":sha,
+        }});
+        fs::write(&path, serde_json::to_vec(&artifact).unwrap()).unwrap();
+        state_identity(&path)
+    };
+    assert!(write("").is_err());
+    let original = write(&"a".repeat(64)).unwrap();
+    assert!(original == write(&"a".repeat(64)).unwrap());
+    assert!(original != write(&"b".repeat(64)).unwrap());
 }
 
 pub(super) async fn handoff(
@@ -258,7 +332,7 @@ pub(super) async fn local(
     let output_files = tokio::task::spawn_blocking(move || local_outputs(&dir))
         .await
         .map_err(|_| "Local output verification interrupted.".to_string())??;
-    require_handoff(entry, stage, &output_files)?;
+    require_handoff(entry, stage, &attempt, &output_files).await?;
     let checkpoint_path =
         write_stage_checkpoint(&attempt, stage, &resolved_execution, &output_files)?;
     Ok(StageExecOutcome {
@@ -297,6 +371,9 @@ impl Attempt {
     }
 }
 
+// Match the MicroLab engine protocol, below both proxy body limits.
+const ENGINE_PART_BYTES: u64 = 16 * 1024 * 1024;
+
 struct Worker {
     client: reqwest::Client,
     token: String,
@@ -329,23 +406,43 @@ impl Worker {
 
     async fn upload(
         &self,
+        entry: &HybridRunEntry,
         name: &str,
         sha: &str,
         size: u64,
-        body: impl Into<reqwest::Body>,
+        mut input: impl tokio::io::AsyncRead + Unpin,
     ) -> Result<(), String> {
+        use tokio::io::AsyncReadExt;
         let key = URL_SAFE_NO_PAD.encode(name);
-        let upload = self
-            .request(reqwest::Method::PUT, &format!("input/{sha}/{key}"))
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(header::CONTENT_LENGTH, size)
-            .timeout(Duration::from_secs(3600))
-            .body(body);
-        let response = Self::json(upload).await?;
-        if response["sha256"] != sha || response["size"] != size {
-            return Err(format!("Worker could not verify input {name}."));
+        let mut offset = 0;
+        loop {
+            if is_run_cancelled(entry) {
+                return Err("Input transfer cancelled.".into());
+            }
+            let mut op = format!("input/{sha}/{key}");
+            if size > ENGINE_PART_BYTES {
+                op.push_str(&format!("/{offset}/{size}"));
+            }
+            let length = (size - offset).min(ENGINE_PART_BYTES);
+            let mut bytes = vec![0; length as usize];
+            input.read_exact(&mut bytes).await.map_err(io_error)?;
+            let upload = self
+                .request(reqwest::Method::PUT, &op)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .timeout(Duration::from_secs(3600))
+                .body(bytes);
+            let response = Self::json(upload).await?;
+            offset += length;
+            if offset == size {
+                if response["sha256"] != sha || response["size"] != size {
+                    return Err(format!("Worker could not verify input {name}."));
+                }
+                return Ok(());
+            }
+            if response["received"] != offset {
+                return Err(format!("Missing input part for {name}."));
+            }
         }
-        Ok(())
     }
 
     async fn manifest(&self, offset: usize) -> Result<Value, String> {
@@ -424,18 +521,37 @@ async fn download(
                     .await
                     .is_ok_and(|(size, sha)| size == item.size && sha == checksum);
             if !reuse {
-                let response = worker
-                    .request(reqwest::Method::GET, &format!("file/{}", files.len()))
-                    .timeout(Duration::from_secs(3600))
-                    .send()
-                    .await
-                    .map_err(|e| format!("Result transfer interrupted: {}", e.without_url()))?;
-                persist_worker_download(
-                    response,
+                let index = files.len();
+                let size = item.size;
+                persist_download_parts(
                     &destination.join(parent),
                     name,
-                    item.size,
+                    size,
                     Some(checksum),
+                    ENGINE_PART_BYTES,
+                    |offset| async move {
+                        if is_run_cancelled(entry) {
+                            return Err(ShardExecError::Transient(
+                                "Result transfer cancelled.".into(),
+                            ));
+                        }
+                        let operation = if size > ENGINE_PART_BYTES {
+                            format!("file/{index}/{offset}")
+                        } else {
+                            format!("file/{index}")
+                        };
+                        worker
+                            .request(reqwest::Method::GET, &operation)
+                            .timeout(Duration::from_secs(3600))
+                            .send()
+                            .await
+                            .map_err(|e| {
+                                ShardExecError::Transient(format!(
+                                    "Result transfer interrupted: {}",
+                                    e.without_url()
+                                ))
+                            })
+                    },
                 )
                 .await
                 .map_err(format_shard_err)?;
@@ -498,10 +614,11 @@ impl HybridEngineCoordinator {
                 let size = file.bytes.len() as u64;
                 worker
                     .upload(
+                        entry,
                         &file.remote_rel_path,
                         &file.sha256,
                         size,
-                        file.bytes.as_ref().clone(),
+                        file.bytes.as_slice(),
                     )
                     .await?;
                 uploaded += size;
@@ -509,10 +626,11 @@ impl HybridEngineCoordinator {
             let size = stage.script_source.len() as u64;
             worker
                 .upload(
+                    entry,
                     "stage.py",
                     &stage.script_sha256,
                     size,
-                    stage.script_source.clone(),
+                    stage.script_source.as_bytes(),
                 )
                 .await?;
             uploaded += size;
@@ -522,6 +640,7 @@ impl HybridEngineCoordinator {
                 let size = input.metadata().map_err(io_error)?.len();
                 worker
                     .upload(
+                        entry,
                         "previous.json",
                         &sha,
                         size,
@@ -627,7 +746,7 @@ impl HybridEngineCoordinator {
             let (files, digest, downloaded) =
                 download(&worker, entry, stage, attempt, &destination).await?;
             let execution = verified_manifest(&destination, &stage.script_sha256, device)?;
-            require_handoff(entry, stage, &files)?;
+            require_handoff(entry, stage, &destination, &files).await?;
             let checkpoint = write_stage_checkpoint(&destination, stage, &execution, &files)?;
             attempt.receipt = Some((
                 digest,
