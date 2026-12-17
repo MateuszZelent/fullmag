@@ -229,7 +229,10 @@ export function WorkspaceShellClient() {
   useEffect(() => {
     const previous = shownScopeKey.current;
     shownScopeKey.current = sessionScopeKey;
-    if (previous === null && sessionScopeKey !== null) return;
+    // Route sync may have opened /home/<section> before the first collection
+    // request. Neither mounting the start screen nor confirming that session
+    // counts as changing a previously visible workspace.
+    if (previous === null && (startOwnsPage || sessionScopeKey !== null)) return;
     homeView.closeForActiveSession();
   }, [sessionScopeKey, startOwnsPage]);
 
