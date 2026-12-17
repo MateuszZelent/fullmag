@@ -2346,9 +2346,6 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     if (!static_field_probe && !context_refresh_observables(*ctx)) {
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
-    if (!context_build_workspace_dependency_identity_v1(*ctx, *plan)) {
-        return reinterpret_cast<fullmag_fdm_backend *>(ctx);
-    }
 
     // Query device info
     context_query_device_info(*ctx);
@@ -2380,7 +2377,15 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
 fullmag_fdm_backend *fullmag_fdm_backend_create(
     const fullmag_fdm_plan_desc *plan)
 {
-    return fullmag_fdm_backend_create_impl(plan, false, ExchangeOperatorInput{}, true);
+    auto *handle = fullmag_fdm_backend_create_impl(plan, false, ExchangeOperatorInput{}, true);
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx && ctx->last_error.empty()) {
+        // A failed identity build leaves the diagnostic on the returned handle.
+        context_build_workspace_dependency_identity_v1(*ctx, *plan);
+    }
+#endif
+    return handle;
 }
 
 static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
@@ -2476,9 +2481,7 @@ static int fullmag_fdm_backend_create_time_policy_v2_checked_impl(
         }
         fullmag_fdm_commit_operator_residency(*ctx);
     }
-    // The legacy constructor cannot see the v2 rotated-DMI extension.  Rebuild
-    // the dependency identity after importing it so checkpoint/workspace
-    // compatibility is keyed by the complete material interaction state.
+    // Hash only the final state, including the v2 material extensions.
     if (!context_build_workspace_dependency_identity_v1(*ctx, plan->base)) {
         return FULLMAG_FDM_OK;
     }

@@ -292,6 +292,13 @@ endif()
 if(FULLMAG_ENABLE_CUDA)
     target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_HAS_CUDA=1)
 
+    # Stream large FFT spectra through the platform SHA-256 provider when available.
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if(TARGET OpenSSL::Crypto)
+        target_link_libraries(fullmag_fdm PRIVATE OpenSSL::Crypto)
+        target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_FDM_OPENSSL_SHA256=1)
+    endif()
+
     # CUDA 13's CCCL requires the conforming MSVC preprocessor.  NVCC passes
     # host compiler options separately, so spell out both language paths.
     if(MSVC)
