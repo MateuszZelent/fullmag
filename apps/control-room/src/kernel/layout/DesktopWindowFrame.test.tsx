@@ -111,6 +111,17 @@ describe("desktop window frame", () => {
     ]);
   });
 
+  it("does not subscribe to the window if attach finishes after unmount", async () => {
+    let finish!: (state: { maximized: boolean }) => void;
+    invoke.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await mount();
+    expect(invoke).toHaveBeenCalledOnce();
+    await act(async () => root.render(null));
+    await act(async () => finish({ maximized: true }));
+    expect(focusEvent.has("focus")).toBe(false);
+    expect(focusEvent.has("resize")).toBe(false);
+  });
+
   it("tracks window manager changes and removes listeners on unmount", async () => {
     await mount();
     maximized = false;
@@ -119,6 +130,28 @@ describe("desktop window frame", () => {
     await act(async () => root.render(null));
     expect(focusEvent.has("focus")).toBe(false);
     expect(focusEvent.has("resize")).toBe(false);
+  });
+
+  it("keeps a single subscription during resize and cancels pending work on unmount", async () => {
+    await mount();
+    const resize = focusEvent.get("resize")!;
+    const scheduled = vi.spyOn(window, "setTimeout");
+    const cancelled = vi.spyOn(window, "clearTimeout");
+    try {
+      resize();
+      const first = scheduled.mock.results.at(-1)?.value;
+      expect(first).toBeDefined();
+      resize();
+      expect(cancelled).toHaveBeenCalledWith(first);
+      const last = scheduled.mock.results.at(-1)?.value;
+      await act(async () => buttons()[1]!.click());
+      expect(focusEvent.get("resize")).toBe(resize);
+      await act(async () => root.render(null));
+      expect(cancelled).toHaveBeenCalledWith(last);
+    } finally {
+      scheduled.mockRestore();
+      cancelled.mockRestore();
+    }
   });
 
   it("retires custom controls only when the host confirms the system frame was restored", async () => {
