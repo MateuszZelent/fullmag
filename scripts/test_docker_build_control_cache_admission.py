@@ -671,6 +671,39 @@ class DevelopmentCachePublicationTests(unittest.TestCase):
         self.addCleanup(handle.stop)
         return handle.start()
 
+    def test_build_space_uses_live_lease_and_preserves_outside_probe(self):
+        self.capture.return_value.stdout = b"Filesystem blocks used free capacity path\n/dev/sda 30 10 20 33% /control\n"
+        self.control._windows_backing_volume = lambda: None
+        self.control.namespace = "retained"
+        self.control.namespace_registry_sha256 = "e" * 64
+        self.assertEqual(self.control.space()["available_bytes"], 20480)
+        cmd = self.capture.call_args.args[0]
+        self.assertEqual(cmd[:5], ["docker", "exec", "--user", "65532:65532", self.helper])
+        self.assertIn(self.control.namespace_registry_sha256, cmd[-1])
+        self.assertIn("df -Pk /control", cmd[-1])
+        self.control.helper_args.assert_not_called()
+        self.control._active_operation = None
+        self.assertEqual(self.control.space()["used_bytes"], 10240)
+        self.control.helper_args.assert_called_once_with("df -Pk /control")
+
+    def test_space_rejects_lost_lease_before_or_during_measurement(self):
+        self.operation["logger"].poll.return_value = 1
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.space()
+        self.capture.assert_not_called()
+        self.operation["logger"].poll.side_effect = [None, 1]
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.space()
+        self.capture.assert_called_once()
+        self.control.helper_args.assert_not_called()
+
+    def test_failed_space_probe_does_not_spawn_a_fallback(self):
+        self.capture.side_effect = control.DockerObservationBudgetExceeded("timeout")
+        with self.assertRaises(control.DockerObservationBudgetExceeded):
+            self.control.require_build_space(operation=self.operation)
+        self.assertNotIn("filesystem_before_build", self.operation["receipt"])
+        self.control.helper_args.assert_not_called()
+
     def test_only_the_two_early_cache_publications_exec_in_the_existing_lease(self):
         for path in (self.root + "/backend-cache.json", "backend/group-storage.json"):
             self.control.write_bytes(path, b"cache profile\n")
