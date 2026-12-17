@@ -42,8 +42,8 @@ describe("telemetry", () => {
   it("never claims that data is sent", () => {
     expect(telemetryStatusText(false)).toBe(TELEMETRY_OFF_TEXT);
     expect(telemetryStatusText(true)).toBe(TELEMETRY_ON_TEXT);
-    expect(TELEMETRY_OFF_TEXT).toBe("Telemetry off — this build sends no data");
-    expect(TELEMETRY_ON_TEXT).toBe("Telemetry on — no collector is configured in this build");
+    expect(TELEMETRY_OFF_TEXT).toBe("Telemetry off — this build sends no usage data");
+    expect(TELEMETRY_ON_TEXT).toBe("Telemetry on — preference saved, no usage data is sent");
     expect(TELEMETRY_ON_TEXT.toLowerCase()).not.toMatch(/sending|sent to|uploads?/);
   });
 });

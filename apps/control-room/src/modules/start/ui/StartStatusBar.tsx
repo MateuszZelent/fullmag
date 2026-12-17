@@ -12,12 +12,6 @@ export interface StartStatusBarProps {
   readonly preferences?: StartPreferencesController;
 }
 
-/**
- * The bottom strip of the mockup. Every item is something this page knows.
- * The telemetry switch records a preference and says plainly that this build
- * sends nothing; the update notice appears only when an updater stored one.
- * The mockup's build number stays out until the host exposes it.
- */
 export function StartStatusBar({ compute, index, preferences, sessionLabel = "No active session" }: StartStatusBarProps) {
   const items = [
     sessionLabel,
@@ -31,7 +25,7 @@ export function StartStatusBar({ compute, index, preferences, sessionLabel = "No
           {item}
         </span>
       ))}
-      {preferences?.state.kind === "ready" ? <UpdateNoticeItem notice={preferences.state.update} /> : null}
+      <UpdateNoticeItem notice={preferences?.update} />
       {preferences ? (
         <TelemetrySwitch onChange={preferences.setTelemetry} saving={preferences.saving} state={preferences.state} />
       ) : null}

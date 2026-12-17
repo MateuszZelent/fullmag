@@ -190,18 +190,16 @@ Host (needs work outside the renderer):
 Packaging and process:
 
 - `docs:bundle --if-present` runs inside `pnpm --dir apps/control-room build`, so every build route bundles the documentation when the Sphinx site has been built first; no route builds Sphinx itself.
-- **Status strip, telemetry and update notice.** The strip shows a Telemetry
-  switch backed by the per-user setting `telemetry.enabled` (workspace database
-  `kv`, default off) through `GET|PUT /v2/workspace/settings/{key}`. This build
-  has **no telemetry sender and no collector**: the text reads "Telemetry off -
-  this build sends no data" or "Telemetry on - no collector is configured in
-  this build", and an info popover says the switch only stores a preference.
-  The update notice appears only when `update.available` (kv, written by a
-  future updater; the API refuses to write it) holds a value; otherwise it is
-  absent. No network call is made by either. If the backend lacks the route the
-  switch is disabled and says so. The mockup's build number is still absent.
-  Verified by Rust route tests and vitest (parsers, switch and strip markup);
-  the popover and toggle were not exercised in a browser.
+- **Status strip, telemetry and update notice.** Click Telemetry or focus the
+  switch and press Space. The switch reflects the value confirmed by the
+  workspace database (`telemetry.enabled`, off by default). Fullmag collects
+  no usage data. The info popover explains what is saved and how this differs
+  from solver statistics. If the setting is unavailable, the footer explains
+  why. A failed write keeps the previous value and allows another try.
+  The optional, read-only `update.available` notice loads independently.
+  Both settings use `/v2/workspace/settings/{key}`. The browser check in
+  `scripts/smoke-start-compute.mjs` uses in-memory settings so it cannot change
+  a user's preference.
 - **Open recent (quick switch)** is `Ctrl Alt O`, not the design's `Ctrl ⇧ O`, which
   is already `study.import-state` (Restore Runtime State). It focuses the list and
   selects the first project.

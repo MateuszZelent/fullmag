@@ -2163,8 +2163,8 @@
 }
 
 .fm-start-status__item + .fm-start-status__item {
-  border-left: 1px solid var(--fm-border-subtle);
-  padding-left: var(--fm-space-4);
+  border-inline-start: 1px solid var(--fm-border-subtle);
+  padding-inline-start: var(--fm-space-4);
 }
 
 /* ── Provenance tabs ──────────────────────────────────────────────────── */
@@ -3052,53 +3052,44 @@
 }
 
 .fm-start-telemetry {
-  position: relative;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fm-space-1);
+  margin-inline-start: auto;
+}
+
+.fm-start-telemetry__label {
   display: inline-flex;
   align-items: center;
   gap: var(--fm-space-2);
-  margin-left: auto;
-}
-
-.fm-start-switch {
-  position: relative;
-  width: 26px;
-  height: 14px;
-  border: 1px solid var(--fm-border-default);
-  border-radius: var(--fm-radius-pill);
-  background: var(--fm-bg-panel-raised);
+  min-block-size: var(--fm-space-6);
+  color: var(--fm-text-secondary);
   cursor: pointer;
-  padding: 0;
 }
 
-.fm-start-switch[data-checked="true"] {
-  border-color: var(--fm-accent);
-  background: var(--fm-accent-soft);
+.fm-start-telemetry__value {
+  min-inline-size: 3ch;
 }
 
-.fm-start-switch:disabled {
-  border-color: var(--fm-border-disabled);
-  cursor: default;
+.fm-start-telemetry__message {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-.fm-start-switch__thumb,
-.fm-start-switch > .fm-switch__thumb {
-  position: absolute;
-  top: 1px;
-  left: 1px;
-  width: 10px;
-  height: 10px;
-  border-radius: var(--fm-radius-pill);
-  background: var(--fm-text-secondary);
+.fm-start-telemetry__message:empty {
+  display: none;
 }
 
-.fm-start-switch[data-checked="true"] .fm-start-switch__thumb,
-.fm-start-switch[data-checked="true"] > .fm-switch__thumb {
-  left: 13px;
-  background: var(--fm-accent);
+.fm-start-switch[aria-busy="true"] {
+  cursor: progress;
 }
 
 .fm-start-status__info {
   display: inline-grid;
+  min-inline-size: var(--fm-space-6);
+  min-block-size: var(--fm-space-6);
+  border-radius: var(--fm-radius-pill);
   place-items: center;
   border: 0;
   background: transparent;
@@ -3120,8 +3111,9 @@
   white-space: normal;
 }
 
-.fm-start-telemetry__failure {
-  color: var(--fm-start-meta);
+.fm-start-status__info:hover {
+  background: var(--fm-bg-panel-raised);
+  color: var(--fm-text-primary);
 }
 
 /* ── About section/inspector (token-based replacements for former inline styles) ── */
@@ -3306,7 +3298,7 @@
   }
 
   .fm-start-status__item + .fm-start-status__item {
-    padding-left: var(--fm-space-2);
+    padding-inline-start: var(--fm-space-2);
   }
 }
 
